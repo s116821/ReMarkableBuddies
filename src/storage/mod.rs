@@ -632,6 +632,7 @@ impl Store {
                         &index,
                         &batch.records,
                         &batch.manifests[0].scope,
+                        feedback_generation::Admission::Recover,
                     )
                     .is_ok()
                     && Self::can_apply(&index, &batch.records).is_ok()
@@ -1321,6 +1322,7 @@ impl Store {
             &inner.index,
             &records,
             &manifest.scope,
+            feedback_generation::Admission::Commit,
         )?;
         Self::can_apply(&inner.index, &records)?;
         notebook_generation::validate_records(&root, &inner.index, &records)?;

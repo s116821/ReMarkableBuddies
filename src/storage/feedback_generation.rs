@@ -157,6 +157,11 @@ pub(crate) fn prepare(
     hook(PreparationStage::AfterCapabilities)?;
     Ok(())
 }
+pub(super) enum Admission {
+    Recover,
+    Commit,
+}
+
 pub(super) fn admit(
     root: &Path,
     actor: Uuid,
@@ -164,6 +169,7 @@ pub(super) fn admit(
     index: &Index,
     records: &[(Envelope, String)],
     scope: &Scope,
+    admission: Admission,
 ) -> Result<()> {
     let feedback: Vec<_> = records
         .iter()
@@ -176,14 +182,19 @@ pub(super) fn admit(
         *scope == Scope::LocalTransaction,
         "feedback is not selected/group data"
     );
-    ensure!(
-        matches!(
-            version(root)?,
-            VERSION | notebook_generation::VERSION | compound_generation::VERSION
-        ) && index.unavailable == 0,
-        "feedback requires prepared complete generation"
-    );
-    validate(root, actor, generation, false)?;
+    let family = version(root)?;
+    ensure!(index.unavailable == 0, "feedback history is incomplete");
+    match (family, admission) {
+        (VERSION | notebook_generation::VERSION | compound_generation::VERSION, _) => {}
+        (target_generation::VERSION, Admission::Recover) => {
+            // Target preparation preserves the actor-bound feedback feature.
+            // These are existing commits from before the Store was upgraded.
+            ensure!(root.join(MARKER).try_exists()?, "feedback feature absent");
+            target_generation::validate_feature(root, actor, generation)?;
+        }
+        _ => anyhow::bail!("feedback requires prepared complete generation"),
+    }
+    validate_version(root, actor, generation, family, false)?;
     let mut ids: BTreeSet<_> = index
         .heads
         .keys()
