@@ -674,6 +674,97 @@ fn changed_config_between_admission_and_capture_cannot_replace_original() {
     assert_eq!(engine.state.settled_stage, Some(original.id));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn live_preference_save_before_capture_allows_the_next_backup_after_restart() {
+    let local = Local::new();
+    local.commit();
+    let path = local.fixture.root.join("config.json");
+    let config = Config::load(Some(path.clone())).unwrap();
+    let _service =
+        crate::config::personalization::start_live(&config, local.store.clone()).unwrap();
+    let mut engine = local.engine(local.group).unwrap();
+    assert_eq!(engine.step().unwrap(), Status::Pending);
+    let original = engine.state.attempt.as_ref().unwrap();
+    assert!(original.marker.is_none());
+    assert!(original.objects.is_empty());
+    assert!(!engine.staging.join(original.id.to_string()).exists());
+    assert!(local.wire.uploads_sent().is_empty());
+
+    crate::config::personalization::fixture_save_live(&path, "Prefer a concise answer.").unwrap();
+    let saved = digest(&fs::read(&path).unwrap());
+    assert_ne!(original.source.config_sha256, saved);
+    drop(engine);
+
+    let mut reopened = local.engine(local.group).unwrap();
+    let requests = local.wire.requests();
+    assert_eq!(reopened.step().unwrap(), Status::Pending);
+    assert!(reopened.state.attempt.is_none());
+    assert_eq!(local.wire.requests(), requests);
+    Local::finish(&mut reopened);
+    assert_eq!(
+        reopened.state.latest.as_ref().unwrap().source.config_sha256,
+        saved
+    );
+    assert_eq!(
+        local
+            .wire
+            .uploads_sent()
+            .iter()
+            .filter(|(_, props)| props["kind"] == "marker")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn config_restored_after_sampling_keeps_the_original_reservation() {
+    let local = Local::new();
+    local.commit();
+    let mut engine = local.engine(local.group).unwrap();
+    assert_eq!(engine.step().unwrap(), Status::Pending);
+    let original = engine.state.attempt.as_ref().unwrap().clone();
+    let path = engine.saved_config.clone();
+    let exact = fs::read(&path).unwrap();
+    let mut edited = exact.clone();
+    edited.push(b'\n');
+    fs::write(&path, edited).unwrap();
+    let requests = local.wire.requests();
+
+    let status = engine
+        .stage_after_check(&original, || {
+            fs::write(&path, exact)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(status, Status::Pending);
+    assert_eq!(engine.state.attempt.as_ref().unwrap().id, original.id);
+    assert_eq!(local.wire.requests(), requests);
+    Local::finish(&mut engine);
+    assert_eq!(engine.state.settled_stage, Some(original.id));
+}
+
+#[test]
+fn invalid_saved_config_preserves_the_uncaptured_attempt() {
+    let local = Local::new();
+    local.commit();
+    let mut engine = local.engine(local.group).unwrap();
+    assert_eq!(engine.step().unwrap(), Status::Pending);
+    let original = engine.state.attempt.as_ref().unwrap().id;
+    let path = engine.saved_config.clone();
+    let exact = fs::read(&path).unwrap();
+    let requests = local.wire.requests();
+
+    fs::write(&path, b"invalid configuration").unwrap();
+    assert_eq!(engine.step().unwrap(), Status::Pending);
+    assert_eq!(engine.state.attempt.as_ref().unwrap().id, original);
+    assert_eq!(local.wire.requests(), requests);
+
+    fs::write(&path, exact).unwrap();
+    Local::finish(&mut engine);
+    assert_eq!(engine.state.settled_stage, Some(original));
+}
+
 #[test]
 fn commits_during_publication_leave_frozen_revision_verified_and_new_work_pending() {
     let local = Local::new();

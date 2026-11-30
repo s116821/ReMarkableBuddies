@@ -337,10 +337,11 @@ impl Engine {
 
     fn authorized(&mut self) -> Result<()> {
         if self.qualified_root {
-            integrity(
-                self.store
-                    .check_isolated_saved_config(&self.saved_config, &self.staging),
-            )?;
+            integrity(self.store.check_isolated_saved_config(
+                &self.saved_config,
+                &self.staging,
+                None,
+            ))?;
             self.transport.qualify_isolated_grant(&self.binding.grant)?;
             if !self
                 .transport
@@ -449,7 +450,7 @@ impl Engine {
     fn stage_after_check(
         &mut self,
         attempt: &Attempt,
-        before_capture: impl FnOnce() -> Result<()>,
+        after_source_read: impl FnOnce() -> Result<()>,
     ) -> Result<Status> {
         let root = self.staging.join(attempt.id.to_string());
         if !integrity(absent(&root))? {
@@ -457,11 +458,27 @@ impl Engine {
             // authorize its first provider mutation.
             return Err(InvalidRemoteData.into());
         }
-        if !self.still_current(&attempt.source) {
+        let Ok(Some(current)) = self.current_source() else {
             self.stale = true;
             return Ok(Status::Pending);
+        };
+        self.stale = !attempt.source.same_generation_and_config(&current);
+        after_source_read()?;
+        if self.stale {
+            if current.generation == attempt.source.generation
+                && current.config_path == attempt.source.config_path
+                && self
+                    .store
+                    .check_isolated_saved_config(&self.saved_config, &self.staging, Some(&current))
+                    .is_ok()
+            {
+                // No package or provider IDs exist yet. Reserve the edited
+                // configuration under a fresh attempt on the next poll.
+                self.state.attempt = None;
+                self.save()?;
+            }
+            return Ok(Status::Pending);
         }
-        before_capture()?;
         let captured = self.store.freeze_isolated_package(
             &self.lease,
             &root,
@@ -813,10 +830,10 @@ impl Engine {
             self.release_settled(stage)?;
         }
         if let Some(attempt) = self.state.attempt.clone() {
-            self.stale = !self.still_current(&attempt.source);
             let Some(marker) = attempt.marker.clone() else {
                 return self.stage(&attempt);
             };
+            self.stale = !self.still_current(&attempt.source);
             self.load_members(&attempt, &marker)?;
             let package = &self.members.as_ref().context("missing package")?.1;
             if package.largest_media > self.policy.max_media_bytes {
