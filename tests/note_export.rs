@@ -302,6 +302,7 @@ struct CapacitiesApi {
     writable_content: bool,
     valid_tag: bool,
     fail_readback: bool,
+    next_write_reply: Option<(u16, Value)>,
     page: Option<Value>,
 }
 
@@ -315,11 +316,20 @@ impl CapacitiesApi {
             writable_content: true,
             valid_tag: true,
             fail_readback: false,
+            next_write_reply: None,
             page: None,
         }
     }
 
     fn respond(&mut self, method: &str, path: &str, body: &Value) -> (u16, Value) {
+        if matches!(
+            (method, path),
+            ("POST", "/object") | ("PATCH", "/blocks/block")
+        ) {
+            if let Some(reply) = self.next_write_reply.take() {
+                return reply;
+            }
+        }
         match (method, path) {
             ("GET", "/space") => (
                 200,
@@ -405,6 +415,16 @@ struct Api {
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Api {
+    fn reply_to_next_capacities_write(&self, status: u16, body: Value) {
+        self.state
+            .lock()
+            .unwrap()
+            .capacities
+            .as_mut()
+            .unwrap()
+            .next_write_reply = Some((status, body));
+    }
+
     fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}/", listener.local_addr().unwrap());
@@ -1668,6 +1688,74 @@ async fn capacities_unrepresentable_markdown_never_contacts_provider() {
         );
     }
     assert_eq!(api.count("GET") + api.count("POST") + api.count("PATCH"), 0);
+}
+
+#[tokio::test]
+async fn capacities_rejected_update_keeps_the_verified_target_for_a_new_edit() {
+    let local = LocalStore::new();
+    let (ledger, conversation) = local.ledger();
+    let mut note = prepared(conversation);
+    let api = Api::new();
+    let fixture = CapacitiesApi::fixture();
+    let original_id = fixture.object.to_string();
+    let client = api.capacities_client(fixture.space, fixture.tag);
+    api.state.lock().unwrap().capacities = Some(fixture);
+    let (_tx, rx) = watch::channel(false);
+    assert_eq!(
+        client.export(&ledger, &note, rx.clone()).await.status,
+        ExportStatus::VerifiedCurrent
+    );
+
+    note.effect_operation = Uuid::new_v4();
+    note.source_revision = "r2".into();
+    note.markdown = "Revised equation.".into();
+    api.reply_to_next_capacities_write(400, json!({"code":"cap_invalid_input"}));
+    let rejected = client.export(&ledger, &note, rx.clone()).await;
+    assert_eq!(rejected.status, ExportStatus::Refused);
+    assert_eq!(rejected.failure, Some(note_export::Failure::InvalidInput));
+    drop(ledger);
+
+    let ledger = Ledger::new(local.open());
+    assert_eq!(
+        client.export(&ledger, &note, rx.clone()).await.status,
+        ExportStatus::Refused
+    );
+    assert_eq!(api.count("PATCH"), 1);
+    note.effect_operation = Uuid::new_v4();
+    let updated = client.export(&ledger, &note, rx).await;
+    assert_eq!(updated.status, ExportStatus::VerifiedCurrent);
+    assert_eq!(updated.native_note, Some(original_id));
+    assert_eq!(api.count("POST"), 1);
+    assert_eq!(api.count("PATCH"), 2);
+}
+
+#[tokio::test]
+async fn capacities_unrecognized_write_replies_keep_the_original_attempt_unresolved() {
+    for (status, body) in [
+        (503, json!({"code":"cap_service_unavailable"})),
+        (429, json!({"code":"cap_server_error"})),
+        (200, json!({})),
+    ] {
+        let local = LocalStore::new();
+        let (ledger, conversation) = local.ledger();
+        let mut note = prepared(conversation);
+        let api = Api::new();
+        let fixture = CapacitiesApi::fixture();
+        let client = api.capacities_client(fixture.space, fixture.tag);
+        api.state.lock().unwrap().capacities = Some(fixture);
+        api.reply_to_next_capacities_write(status, body);
+        let (_tx, rx) = watch::channel(false);
+        assert_eq!(
+            client.export(&ledger, &note, rx.clone()).await.status,
+            ExportStatus::ReconcileRequired
+        );
+        note.effect_operation = Uuid::new_v4();
+        assert_eq!(
+            client.export(&ledger, &note, rx).await.status,
+            ExportStatus::ReconcileRequired
+        );
+        assert_eq!(api.count("POST"), 1);
+    }
 }
 
 #[tokio::test]

@@ -14,7 +14,7 @@ use crate::{
 };
 use reqwest::{
     header::{HeaderMap, HeaderValue, AUTHORIZATION},
-    Client, Method, StatusCode, Url,
+    Client, Method, Response, StatusCode, Url,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -79,6 +79,11 @@ struct Object {
 struct VerifiedBody {
     id: String,
     identity_sha256: Option<String>,
+}
+
+enum WriteReply {
+    Accepted(Uuid),
+    Rejected(Failure),
 }
 
 impl CapacitiesDestination {
@@ -179,14 +184,14 @@ impl CapacitiesDestination {
         })
     }
 
-    async fn request<T: DeserializeOwned>(
+    async fn send(
         &self,
         method: Method,
         path: &str,
         id: Option<Uuid>,
         payload: Option<Value>,
         budget: Budget,
-    ) -> Result<T> {
+    ) -> Result<Response> {
         let mut url = self.origin.join(path).map_err(|_| Failure::InvalidInput)?;
         if let Some(id) = id {
             url.query_pairs_mut().append_pair("id", &id.to_string());
@@ -200,36 +205,24 @@ impl CapacitiesDestination {
         if let Some(payload) = payload {
             request = request.json(&payload);
         }
-        let mut response = request.send().await.map_err(transport)?;
+        request.send().await.map_err(transport)
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        id: Option<Uuid>,
+        budget: Budget,
+    ) -> Result<T> {
+        let response = self.send(Method::GET, path, id, None, budget).await?;
         if !response.status().is_success() {
-            return Err(match response.status() {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Authentication,
-                StatusCode::TOO_MANY_REQUESTS => Failure::RateLimited,
-                StatusCode::NOT_FOUND | StatusCode::CONFLICT => Failure::Conflict,
-                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => Failure::InvalidInput,
-                _ => Failure::Transport,
-            });
+            return Err(http_failure(response.status()));
         }
-        if response
-            .content_length()
-            .is_some_and(|size| size > MAX_RESPONSE as u64)
-        {
-            return Err(Failure::InvalidResponse);
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport)? {
-            if chunk.len() > MAX_RESPONSE - bytes.len() {
-                return Err(Failure::InvalidResponse);
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse)
+        response_json(response).await
     }
 
     async fn verify_space(&self, budget: Budget) -> Result<()> {
-        let space: Space = self
-            .request(Method::GET, "space", None, None, budget)
-            .await?;
+        let space: Space = self.get("space", None, budget).await?;
         if space.id != self.space {
             return Err(Failure::Conflict);
         }
@@ -240,9 +233,7 @@ impl CapacitiesDestination {
         self.verify_space(budget).await?;
         self.writable_page(true, budget).await?;
         for tag in &self.tags {
-            let found: ObjectIdentity = self
-                .request(Method::GET, "object", Some(*tag), None, budget)
-                .await?;
+            let found: ObjectIdentity = self.get("object", Some(*tag), budget).await?;
             if found.id.is_nil() || found.id != *tag || found.structure_id != "RootTag" {
                 return Err(Failure::Conflict);
             }
@@ -251,9 +242,7 @@ impl CapacitiesDestination {
     }
 
     async fn writable_page(&self, creating: bool, budget: Budget) -> Result<()> {
-        let shapes: Structures = self
-            .request(Method::GET, "space/structures", None, None, budget)
-            .await?;
+        let shapes: Structures = self.get("space/structures", None, budget).await?;
         let mut pages = shapes
             .structures
             .iter()
@@ -275,30 +264,53 @@ impl CapacitiesDestination {
         Ok(())
     }
 
-    async fn create(&self, payload: Value, budget: Budget) -> Result<Uuid> {
-        let found: ObjectIdentity = self
-            .request(Method::POST, "object", None, Some(payload), budget)
-            .await?;
-        if found.id.is_nil() || found.structure_id != CAPACITIES_PAGE {
-            return Err(Failure::InvalidResponse);
-        }
-        Ok(found.id)
-    }
-
     async fn write(
         &self,
         payload: Value,
         attempt: &CapacitiesAttempt,
         budget: Budget,
-    ) -> Result<Uuid> {
-        if let Some(baseline) = attempt.managed.as_ref().and_then(|m| m.baseline.as_ref()) {
-            let _: Value = self
-                .request(Method::PATCH, "blocks/block", None, Some(payload), budget)
-                .await?;
-            // The acknowledgement cannot authorize rebinding to a different object.
-            Ok(baseline.object)
+    ) -> Result<WriteReply> {
+        let baseline = attempt.managed.as_ref().and_then(|m| m.baseline.as_ref());
+        let (method, path) = if baseline.is_some() {
+            (Method::PATCH, "blocks/block")
         } else {
-            self.create(payload, budget).await
+            (Method::POST, "object")
+        };
+        let response = self.send(method, path, None, Some(payload), budget).await?;
+        let status = response.status();
+        if status.is_client_error() {
+            #[derive(Deserialize)]
+            struct ProviderError {
+                code: String,
+            }
+            let error: ProviderError = response_json(response).await?;
+            return match (status, error.code.as_str()) {
+                (StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE, "cap_invalid_input")
+                | (StatusCode::UNAUTHORIZED, "cap_not_authenticated")
+                | (StatusCode::FORBIDDEN, "cap_scope_insufficient")
+                | (StatusCode::NOT_FOUND, "cap_not_found")
+                | (StatusCode::TOO_MANY_REQUESTS, "cap_rate_limit_exceeded") => {
+                    Ok(WriteReply::Rejected(http_failure(status)))
+                }
+                (StatusCode::FORBIDDEN, "objectCreationQuotaReached") if baseline.is_none() => {
+                    Ok(WriteReply::Rejected(Failure::RateLimited))
+                }
+                _ => Err(http_failure(status)),
+            };
+        }
+        if !status.is_success() {
+            return Err(http_failure(status));
+        }
+        if let Some(baseline) = baseline {
+            let _: Value = response_json(response).await?;
+            // The acknowledgement cannot authorize rebinding to a different object.
+            Ok(WriteReply::Accepted(baseline.object))
+        } else {
+            let found: ObjectIdentity = response_json(response).await?;
+            if found.id.is_nil() || found.structure_id != CAPACITIES_PAGE {
+                return Err(Failure::InvalidResponse);
+            }
+            Ok(WriteReply::Accepted(found.id))
         }
     }
 
@@ -306,9 +318,7 @@ impl CapacitiesDestination {
         if let Some(baseline) = attempt.managed.as_ref().and_then(|m| m.baseline.as_ref()) {
             self.verify_space(budget).await?;
             self.writable_page(false, budget).await?;
-            let object: Object = self
-                .request(Method::GET, "object", Some(baseline.object), None, budget)
-                .await?;
+            let object: Object = self.get("object", Some(baseline.object), budget).await?;
             let blocks = object_content(&object, attempt, baseline.object)?;
             let group = blocks
                 .iter()
@@ -331,9 +341,7 @@ impl CapacitiesDestination {
         budget: Budget,
     ) -> Result<VerifiedBody> {
         self.verify_space(budget).await?;
-        let found: Object = self
-            .request(Method::GET, "object", Some(id), None, budget)
-            .await?;
+        let found: Object = self.get("object", Some(id), budget).await?;
         verify_object(&found, attempt, id)
     }
 
@@ -638,7 +646,18 @@ impl CapacitiesDestination {
             c.observation.write_polled |= polled;
         }
         match result {
-            Ok(Some(candidate)) => {
+            Ok(Some(WriteReply::Rejected(failure))) => {
+                transition(&mut association, Outcome::Failed, "write-rejected");
+                if store_state(ledger, association.clone()).is_err() {
+                    return with_failure(
+                        &association,
+                        ExportStatus::ReconcileRequired,
+                        Failure::Storage,
+                    );
+                }
+                with_failure(&association, ExportStatus::Refused, failure)
+            }
+            Ok(Some(WriteReply::Accepted(candidate))) => {
                 association
                     .capacities
                     .as_mut()
@@ -897,6 +916,35 @@ fn no_send(
     let mut result = terminal(&association);
     result.failure = failure;
     result
+}
+
+fn http_failure(status: StatusCode) -> Failure {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Failure::Authentication,
+        StatusCode::TOO_MANY_REQUESTS => Failure::RateLimited,
+        StatusCode::NOT_FOUND | StatusCode::CONFLICT => Failure::Conflict,
+        StatusCode::BAD_REQUEST
+        | StatusCode::PAYLOAD_TOO_LARGE
+        | StatusCode::UNPROCESSABLE_ENTITY => Failure::InvalidInput,
+        _ => Failure::Transport,
+    }
+}
+
+async fn response_json<T: DeserializeOwned>(mut response: Response) -> Result<T> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > MAX_RESPONSE as u64)
+    {
+        return Err(Failure::InvalidResponse);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(transport)? {
+        if chunk.len() > MAX_RESPONSE - bytes.len() {
+            return Err(Failure::InvalidResponse);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidResponse)
 }
 
 fn transport(error: reqwest::Error) -> Failure {

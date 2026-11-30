@@ -105,7 +105,13 @@ impl CapacitiesAttempt {
             Outcome::ReconcileRequired => "candidate",
             Outcome::Completed => "completed",
             Outcome::Canceled if self.candidate.is_none() || update => "canceled-no-send",
-            Outcome::Failed if self.candidate.is_none() || update => "failed-no-send",
+            Outcome::Failed if self.candidate.is_none() || update => {
+                if association.operation == Self::stage_id(self.id, "write-rejected") {
+                    "write-rejected"
+                } else {
+                    "failed-no-send"
+                }
+            }
             _ => bail!("invalid Capacities export stage"),
         };
         ensure!(

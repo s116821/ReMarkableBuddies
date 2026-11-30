@@ -155,6 +155,53 @@ fn writer_capacities_owned_create_reopen_replay_and_space_isolation() {
 }
 
 #[test]
+fn writer_capacities_rejected_create_can_export_the_saved_draft_after_restart() {
+    let local = LocalStore::new();
+    let (ledger, conversation) = local.ledger();
+    let api = Api::new();
+    let (client, _) = destination(&api);
+    api.reply_to_next_capacities_write(429, json!({"code":"cap_rate_limit_exceeded"}));
+    let mut model = Model(0);
+    let correlation = Uuid::new_v4();
+    let original = request(conversation, correlation);
+    let rejected = run(&ledger, &mut model, &client, &original);
+    assert_eq!(rejected.status, writer_flow::Status::Refused);
+    assert_eq!(
+        rejected.export.unwrap().failure,
+        Some(note_export::Failure::RateLimited)
+    );
+    assert!(rejected.observation.write_polled);
+    assert_eq!(rejected.observation.no_send_recorded, None);
+    assert_eq!(api.count("POST"), 1);
+    drop(ledger);
+
+    let ledger = Ledger::new(local.open());
+    let reconcile = writer_flow::Request::ReconcileExport {
+        conversation,
+        correlation,
+    };
+    assert_eq!(
+        run(&ledger, &mut model, &client, &reconcile).status,
+        writer_flow::Status::Refused
+    );
+    assert_eq!(api.count("POST"), 1);
+    let retry = writer_flow::Request::ExportDraft {
+        outer_operation: Uuid::new_v4(),
+        conversation,
+        draft: rejected.draft.unwrap(),
+        correlation,
+        effect_operation: Uuid::new_v4(),
+    };
+    assert_eq!(
+        run(&ledger, &mut model, &client, &retry).status,
+        writer_flow::Status::Exported
+    );
+    assert_eq!(model.0, 1);
+    assert_eq!(api.count("POST"), 2);
+    assert_eq!(api.count("PATCH"), 0);
+}
+
+#[test]
 fn writer_capacities_unknown_create_blocks_model_and_never_resends_while_candidate_reconciles() {
     for lost_id in [true, false] {
         let local = LocalStore::new();
