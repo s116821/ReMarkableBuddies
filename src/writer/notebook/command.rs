@@ -45,6 +45,7 @@ pub enum Request {
         conversation: Uuid,
         operation: Uuid,
         request: String,
+        guidance: Option<String>,
     },
     GenerateNotebookAndExport {
         outer_operation: Uuid,
@@ -461,14 +462,18 @@ fn prepare_inner(
             )?;
             (source, archive, None)
         }
-        Request::GenerateAcquiredNotebook { conversation, .. } => {
+        Request::GenerateAcquiredNotebook {
+            conversation,
+            guidance,
+            ..
+        } => {
             let source = frozen.context("acquired notebook source unavailable")?;
             let archive = ArchivedNormalizedSource::from_notebook(
                 *conversation,
                 user_id,
                 &source,
                 TextScope::SuppliedNotebook,
-                None,
+                guidance.clone(),
             )?;
             (source, archive, None)
         }

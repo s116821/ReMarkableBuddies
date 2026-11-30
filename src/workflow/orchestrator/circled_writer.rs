@@ -18,6 +18,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     pub(super) fn run_resident_circled_writer(
         &mut self,
         request: String,
+        guidance: Option<String>,
         candidate: target::Candidate,
         capture: &ResidentSourceCapture,
         dispatch: &Dispatch<'_>,
@@ -108,7 +109,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             expected_root,
             target,
             request,
-            guidance: None,
+            guidance,
         };
         self.require_same_resident_source(deadline)?;
         let mut produced = None;

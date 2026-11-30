@@ -20,6 +20,12 @@ mod current_page_writer;
 mod ordinary_pdf;
 #[cfg(target_os = "linux")]
 mod researched;
+#[cfg(any(test, all(target_os = "linux", feature = "installed-resident-output")))]
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "installed-resident-output")),
+    allow(dead_code)
+)]
+mod source_recognition;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod source_submission;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -400,8 +406,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             if self.workflow.uses_installed_reader_history()
                 && dispatch.shared_source_writer_enabled()
             {
-                use source_submission::SourceIntent;
-                let intent =
+                use source_recognition::SourceIntent;
+                let (intent, guidance) =
                     self.classify_source_submission(capture, dispatch, opened.as_deref_mut())?;
                 if let (Some(opened), Some((request, stage))) =
                     (opened.as_deref_mut(), intent.writer_exchange())
@@ -423,18 +429,21 @@ impl<M: LLMEngine> Orchestrator<M> {
                         return Ok(());
                     }
                     SourceIntent::Reader => {}
-                    SourceIntent::WriterCurrentPage { request } => {
-                        return self
-                            .run_resident_current_page_writer(request, capture, dispatch, None);
+                    SourceIntent::WriterCurrentPage { request, .. } => {
+                        return self.run_resident_current_page_writer(
+                            request, guidance, capture, dispatch, None,
+                        );
                     }
                     SourceIntent::WriterExportCurrentPage {
                         request,
                         separate_note,
+                        ..
                     } => {
                         use current_page_writer::NoteExport;
                         let export = NoteExport::from_separate(separate_note);
                         return self.run_resident_current_page_writer(
                             request,
+                            guidance,
                             capture,
                             dispatch,
                             Some(export),
@@ -443,35 +452,43 @@ impl<M: LLMEngine> Orchestrator<M> {
                     SourceIntent::ClarifyExport { request } => {
                         return self.clarify_resident_export(&request, capture);
                     }
-                    SourceIntent::WriterCircled { request, target } => {
-                        return self
-                            .run_resident_circled_writer(request, target, capture, dispatch, None);
+                    SourceIntent::WriterCircled {
+                        request, target, ..
+                    } => {
+                        return self.run_resident_circled_writer(
+                            request, guidance, target, capture, dispatch, None,
+                        );
                     }
                     SourceIntent::WriterExportCircled {
                         request,
                         target,
                         separate_note,
+                        ..
                     } => {
                         use current_page_writer::NoteExport;
                         return self.run_resident_circled_writer(
                             request,
+                            guidance,
                             target,
                             capture,
                             dispatch,
                             Some(NoteExport::from_separate(separate_note)),
                         );
                     }
-                    SourceIntent::WriterWholeNotebook { request } => {
-                        return self
-                            .run_resident_whole_notebook_writer(request, capture, dispatch, None);
+                    SourceIntent::WriterWholeNotebook { request, .. } => {
+                        return self.run_resident_whole_notebook_writer(
+                            request, guidance, capture, dispatch, None,
+                        );
                     }
                     SourceIntent::WriterExportWholeNotebook {
                         request,
                         separate_note,
+                        ..
                     } => {
                         use current_page_writer::NoteExport;
                         return self.run_resident_whole_notebook_writer(
                             request,
+                            guidance,
                             capture,
                             dispatch,
                             Some(NoteExport::from_separate(separate_note)),
