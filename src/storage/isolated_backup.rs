@@ -43,7 +43,6 @@ impl IsolatedArchive {
         }
     }
 
-    #[cfg(test)]
     pub(super) fn inspect(&self, path: &Path) -> Result<BackupInspection> {
         match self {
             Self::Ordinary(backup) => backup.inspect(path),
