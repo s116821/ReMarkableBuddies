@@ -159,57 +159,41 @@ fn without_personalization(mut value: Value) -> Value {
 }
 
 #[test]
-fn verified_edits_reload_from_the_same_saved_config_source() {
+fn offline_edits_remain_restart_required_and_optional_absence_keeps_defaults() {
     let f = Fixture::new(4);
-    let startup = Config::load(Some(f.path.clone())).unwrap();
-    let text = "Brief notes.\r\nKeep α.";
-    assert!(startup
-        .reload_personalization()
-        .unwrap()
-        .effective_text()
-        .is_none());
-    assert_eq!(f.run(Operation::Set, &f.set(text)).status, Status::Ok);
-    let in_flight = startup.reload_personalization().unwrap();
-    assert_eq!(in_flight.effective_text(), Some(text));
-    assert_eq!(f.run(Operation::Disable, &f.request()).status, Status::Ok);
-    assert!(startup
-        .reload_personalization()
-        .unwrap()
-        .effective_text()
-        .is_none());
-    assert_eq!(in_flight.effective_text(), Some(text));
-    assert_eq!(f.run(Operation::Set, &f.set("Edited.")).status, Status::Ok);
-    assert_eq!(
-        startup.reload_personalization().unwrap().effective_text(),
-        Some("Edited.")
-    );
-    assert_eq!(f.run(Operation::Clear, &f.request()).status, Status::Ok);
-    assert_eq!(
-        startup.reload_personalization().unwrap(),
-        Personalization::default().snapshot().unwrap()
-    );
-    fs::remove_file(&f.path).unwrap();
-    assert!(startup.reload_personalization().is_err());
-}
-
-#[test]
-fn missing_optional_saved_file_and_foreign_owner_do_not_supply_a_new_preference() {
-    let f = Fixture::new(4);
-    let config = Config::load(Some(f.path.clone())).unwrap();
+    let initial = Config::load(Some(f.path.clone())).unwrap();
     let startup = Config {
         source_snapshot: Some(super::super::SourceSnapshot::observed(f.path.clone(), None)),
-        ..config
+        ..initial
     };
-    let enabled = f.set("Verified optional preference.");
-    assert_eq!(f.run(Operation::Set, &enabled).status, Status::Ok);
-    let good = startup.reload_personalization().unwrap();
-    let mut foreign = f.raw();
-    foreign["paths"]["data"] = serde_json::to_value(f.root.join("foreign-data")).unwrap();
-    fs::write(&f.path, serde_json::to_vec(&foreign).unwrap()).unwrap();
-    assert!(startup.reload_personalization().is_err());
+    assert!(startup
+        .request_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+    let enabled = f.set("Verified offline preference.");
+    let report = f.run(Operation::Set, &enabled);
+    assert_eq!(report.status, Status::Ok);
+    assert_eq!(report.runtime_activation, "restart-required");
+    assert!(startup
+        .request_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+    assert_eq!(
+        Config::load(Some(f.path.clone()))
+            .unwrap()
+            .request_personalization()
+            .unwrap()
+            .effective_text(),
+        Some("Verified offline preference.")
+    );
     fs::remove_file(&f.path).unwrap();
-    assert!(startup.reload_personalization().is_err());
-    assert_eq!(good.effective_text(), Some("Verified optional preference."));
+    assert!(startup
+        .request_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
 }
 
 #[cfg(target_os = "linux")]
@@ -219,7 +203,14 @@ fn live_personalization_preserves_the_lease_receipt_and_exact_policy_pin() {
     let startup = Config::load(Some(f.path.clone())).unwrap();
     let pinned = startup.saved_revision().unwrap();
     let store = std::sync::Arc::new(Store::open_source_target_startup(&startup).unwrap());
+    let mut legacy_drive = startup.clone();
+    legacy_drive.sync.enabled = true;
+    assert!(start_live(&legacy_drive, store.clone()).is_err());
     let endpoint = start_live(&startup, store.clone()).unwrap();
+    // This authenticated client never finishes its input. Other maintenance
+    // commands must still be admitted, and teardown must cancel the waiter.
+    let _stalled =
+        std::os::unix::net::UnixStream::connect_addr(&live::address(&f.path).unwrap()).unwrap();
     let first = f.set("First.\r\nα");
     assert_eq!(f.run(Operation::Set, &first).status, Status::Busy);
     let edit = |operation, input: &Value| {
@@ -234,6 +225,17 @@ fn live_personalization_preserves_the_lease_receipt_and_exact_policy_pin() {
     assert_eq!(saved.status, Status::Ok);
     assert_eq!(saved.runtime_activation, "next-request");
     assert!(saved.disk_reload_verified && pinned.current());
+    let in_flight = startup.request_personalization().unwrap();
+    assert_eq!(in_flight.effective_text(), Some("First.\r\nα"));
+    let verified_bytes = fs::read(&f.path).unwrap();
+    fs::remove_file(&f.path).unwrap();
+    assert_eq!(startup.request_personalization().unwrap(), in_flight);
+    let mut foreign: Value = serde_json::from_slice(&verified_bytes).unwrap();
+    foreign["paths"]["data"] = serde_json::to_value(f.root.join("foreign-data")).unwrap();
+    foreign["personalization"]["text"] = json!("Foreign preference.");
+    files::atomic(&f.path, &serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert_eq!(startup.request_personalization().unwrap(), in_flight);
+    files::atomic(&f.path, &verified_bytes).unwrap();
     let mut reads = crate::storage::selection::SelectedReadBudget::new(0, 1, MAX_RECORD as u64, 0);
     store.check_runtime_policy(&mut reads).unwrap();
     assert_eq!(without_personalization(f.raw()), old);
@@ -241,10 +243,20 @@ fn live_personalization_preserves_the_lease_receipt_and_exact_policy_pin() {
     let disable = edit(Operation::Disable, &f.request());
     assert_eq!(disable.status, Status::Ok);
     assert_eq!(disable.personalization.unwrap().text, "First.\r\nα");
+    assert!(startup
+        .request_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+    assert_eq!(in_flight.effective_text(), Some("First.\r\nα"));
     assert!(pinned.current());
     let clear = edit(Operation::Clear, &f.request());
     assert_eq!(clear.status, Status::Ok);
     assert_eq!(clear.personalization.unwrap(), Personalization::default());
+    assert_eq!(
+        startup.request_personalization().unwrap(),
+        Personalization::default().snapshot().unwrap()
+    );
     assert!(pinned.current());
     let verified_bytes = fs::read(&f.path).unwrap();
     let equivalent = serde_json::to_vec_pretty(&f.raw()).unwrap();

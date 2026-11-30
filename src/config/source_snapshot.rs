@@ -7,6 +7,7 @@ pub struct SourceSnapshot {
     path: PathBuf,
     sha256: Option<String>,
     live_revision: Arc<RwLock<Option<String>>>,
+    live_preference: Arc<RwLock<Option<PersonalizationSnapshot>>>,
 }
 impl SourceSnapshot {
     pub(super) fn observed(path: PathBuf, bytes: Option<&[u8]>) -> Self {
@@ -14,26 +15,19 @@ impl SourceSnapshot {
             path,
             sha256: bytes.map(digest),
             live_revision: Arc::default(),
+            live_preference: Arc::default(),
         }
     }
-    pub(super) fn reload_personalization(
-        &self,
-        startup: &Config,
-    ) -> Result<PersonalizationSnapshot> {
-        let _revision = self
-            .live_revision
-            .read()
-            .map_err(|_| anyhow::anyhow!("configuration revision unavailable"))?;
-        let (config, _, _) = personalization::load(&self.path)?;
-        ensure!(
-            config.paths == startup.paths
-                && startup.reader.selection.is_none()
-                && startup.memory.selection.is_none()
-                && config.reader.selection.is_none()
-                && config.memory.selection.is_none(),
-            "saved personalization owner differs"
-        );
-        config.personalization_snapshot()
+    pub(super) fn live_preference(&self) -> Option<PersonalizationSnapshot> {
+        self.live_preference.read().ok()?.clone()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn publish_preference(&self, preference: PersonalizationSnapshot) {
+        *self
+            .live_preference
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(preference);
     }
 
     #[cfg(target_os = "linux")]

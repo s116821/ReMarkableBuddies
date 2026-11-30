@@ -1948,117 +1948,147 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
     use SubmissionFailure::{
         CircledOperandAsRequest, MarkedVerificationRefused, Provider, SourceReadback,
     };
-    for (only_mode, submission, reuse, switch_page, failure, after_oversized) in [
-        (
-            Some(Mode::Reader),
-            Submission::Reader,
-            false,
-            false,
-            None,
-            None,
-        ),
-        (
-            Some(Mode::Writer),
-            Submission::Reader,
-            false,
-            false,
-            None,
-            None,
-        ),
-        (None, Submission::Reader, false, false, None, None),
-        (None, Submission::Reader, true, false, None, None),
-        (None, Submission::Unclear, false, false, None, None),
-        (
-            None,
-            Submission::Circled(Circled::MissingOutline),
-            false,
-            false,
-            None,
-            None,
-        ),
-        (None, Submission::CurrentPage, false, false, None, None),
-        (None, Submission::Reader, false, true, None, None),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(Provider(0)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(Provider(1)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(Provider(2)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(MarkedVerificationRefused),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(Provider(3)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(CircledOperandAsRequest),
-            None,
-        ),
-        (
-            None,
-            Submission::CurrentPage,
-            false,
-            false,
-            Some(Provider(1)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(SourceReadback),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            None,
-            Some(OversizedObservation::NativeRefusal),
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            None,
-            Some(OversizedObservation::FullOrder),
-        ),
-    ] {
+    check_ordinary_submissions(
+        [
+            (
+                Some(Mode::Reader),
+                Submission::Reader,
+                false,
+                false,
+                None,
+                None,
+            ),
+            (
+                Some(Mode::Writer),
+                Submission::Reader,
+                false,
+                false,
+                None,
+                None,
+            ),
+            (None, Submission::Reader, false, false, None, None),
+            (None, Submission::Reader, true, false, None, None),
+            (None, Submission::Unclear, false, false, None, None),
+            (
+                None,
+                Submission::Circled(Circled::MissingOutline),
+                false,
+                false,
+                None,
+                None,
+            ),
+            (None, Submission::CurrentPage, false, false, None, None),
+            (None, Submission::Reader, false, true, None, None),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(Provider(0)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(Provider(1)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(Provider(2)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(MarkedVerificationRefused),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(Provider(3)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(CircledOperandAsRequest),
+                None,
+            ),
+            (
+                None,
+                Submission::CurrentPage,
+                false,
+                false,
+                Some(Provider(1)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SourceReadback),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                None,
+                Some(OversizedObservation::NativeRefusal),
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                None,
+                Some(OversizedObservation::FullOrder),
+            ),
+        ],
+        false,
+    )
+}
+
+#[test]
+fn installed_writer_keeps_its_preference_during_a_live_save() -> Result<()> {
+    check_ordinary_submissions(
+        [(None, Submission::CurrentPage, false, false, None, None)],
+        true,
+    )
+}
+
+type SubmissionCase = (
+    Option<Mode>,
+    Submission,
+    bool,
+    bool,
+    Option<SubmissionFailure>,
+    Option<OversizedObservation>,
+);
+
+fn check_ordinary_submissions(
+    cases: impl IntoIterator<Item = SubmissionCase>,
+    edit_preference: bool,
+) -> Result<()> {
+    use SubmissionFailure::{
+        CircledOperandAsRequest, MarkedVerificationRefused, Provider, SourceReadback,
+    };
+    for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
         let refuse_at = match failure {
             Some(Provider(step)) => Some(step),
             Some(MarkedVerificationRefused) => Some(2),
@@ -2181,8 +2211,6 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
         let dispatch =
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
-        let edit_preference =
-            submission == Submission::CurrentPage && failure.is_none() && after_oversized.is_none();
         let model = PageFirstModel {
             inner: SubmissionModel {
                 submission,

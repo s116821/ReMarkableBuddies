@@ -280,16 +280,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             let _timing = crate::measurement::Span::new("reader.trigger_wait");
             self.workflow.wait_for_trigger()?;
         }
-        // Freeze the saved preference at the input boundary. All model stages
-        // in this iteration use that value. Keep the last verified snapshot if
-        // a concurrent edit cannot be read or validated.
+        // Freeze the last verified preference at the input boundary for every
+        // model stage. Acceptance is independent of any save in progress.
         if let Some(settings) = config.or_else(|| local.map(|dispatch| dispatch.config)) {
-            match settings.reload_personalization() {
-                Ok(preference) => self.set_personalization(preference),
-                Err(_) => {
-                    log::debug!("Saved personalization unavailable; retaining previous preference")
-                }
-            }
+            self.set_personalization(settings.request_personalization()?);
         }
         let _active = crate::measurement::Span::new("reader.active");
         log::debug!(

@@ -225,10 +225,14 @@ fn installed_reader_uses_only_its_notebook_and_global_memory_after_transcription
         check_captured_page(case)
             .with_context(|| format!("Captured notebook Reader case {case:?}"))?;
     }
-    check_bound_reader_page(BoundStart::Original)
-        .context("Reader on an adjacent and current bound page")?;
     check_bound_reader_page(BoundStart::Legacy).context("Reader with a legacy original capture")?;
     check_bound_reader_page(BoundStart::Blank).context("Reader after blank start")
+}
+
+#[test]
+fn installed_reader_applies_live_personalization_on_the_next_request() -> Result<()> {
+    check_bound_reader_page(BoundStart::Original)
+        .context("Reader on an adjacent and current bound page")
 }
 
 #[test]
@@ -490,20 +494,19 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
         }
         let preference = if start == BoundStart::Original {
             // Use the negotiated maintenance path while Reader retains the Store.
-            let text = if round == 0 {
-                "Brief answers."
-            } else {
-                "Include units.\nUse α."
-            };
             if round == 2 {
-                let mut changed = raw.clone();
-                changed["personalization"] =
-                    json!({"schema_version":2,"enabled":true,"text":"Invalid edit."});
-                crate::storage::files::atomic(&path, &serde_json::to_vec(&changed)?)?;
+                use crate::config::personalization::{fixture_edit_live, Operation};
+                fixture_edit_live(&path, Operation::Disable, None)?;
+                None
             } else {
+                let text = if round == 0 {
+                    "Brief answers."
+                } else {
+                    "Include units.\nUse α."
+                };
                 crate::config::personalization::fixture_save_live(&path, text)?;
+                Some(text)
             }
-            Some(text)
         } else {
             None
         };
@@ -518,6 +521,11 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
                 assert!(frame.0.iter().all(|part| !part.contains(preference)));
             }
             assert_eq!(answer.0.iter().filter(|part| **part == prompt).count(), 1);
+        } else {
+            assert!(answer
+                .0
+                .iter()
+                .all(|part| !part.starts_with("PERSONALIZATION:")));
         }
         assert_eq!(analysis.1, verification.1);
         let payload: Value = serde_json::from_str(&answer.0[1])?;

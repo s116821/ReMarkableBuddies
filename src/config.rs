@@ -277,11 +277,13 @@ impl Config {
         self.personalization.snapshot()
     }
 
-    pub(crate) fn reload_personalization(&self) -> Result<PersonalizationSnapshot> {
-        self.source_snapshot.as_ref().map_or_else(
-            || self.personalization_snapshot(),
-            |source| source.reload_personalization(self),
-        )
+    pub(crate) fn request_personalization(&self) -> Result<PersonalizationSnapshot> {
+        // Admission observes only the startup preference or a verified edit
+        // published by this Store owner. File IO never holds the preference lock.
+        self.source_snapshot
+            .as_ref()
+            .and_then(SourceSnapshot::live_preference)
+            .map_or_else(|| self.personalization_snapshot(), Ok)
     }
 
     /// Pure saved declaration/default capture; no file or runtime lookup.

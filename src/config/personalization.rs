@@ -55,12 +55,12 @@ impl Personalization {
     }
     pub fn snapshot(&self) -> Result<PersonalizationSnapshot> {
         self.validate()?;
-        Ok(PersonalizationSnapshot(self.clone()))
+        Ok(PersonalizationSnapshot(std::sync::Arc::new(self.clone())))
     }
 }
 /// Immutable validated preference; callers must keep it separate from authority.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PersonalizationSnapshot(Personalization);
+pub struct PersonalizationSnapshot(std::sync::Arc<Personalization>);
 impl PersonalizationSnapshot {
     pub fn schema_version(&self) -> u32 {
         self.0.schema_version
@@ -182,15 +182,26 @@ pub(crate) fn run_negotiated(
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) fn fixture_save_live(path: &Path, text: &str) -> Result<()> {
+    fixture_edit_live(path, Operation::Set, Some(text))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fixture_edit_live(
+    path: &Path,
+    operation: Operation,
+    text: Option<&str>,
+) -> Result<()> {
     let bytes = files::read(path, MAX_RECORD as u64)?;
-    let input = serde_json::json!({
+    let mut input = serde_json::json!({
         "contract_version": 1,
         "expected_config_sha256": digest(&bytes),
-        "enabled": true,
-        "text": text,
     });
+    if let Some(text) = text {
+        input["enabled"] = true.into();
+        input["text"] = text.into();
+    }
     let report = run_negotiated(
-        Operation::Set,
+        operation,
         Some(path.to_owned()),
         &mut serde_json::to_vec(&input)?.as_slice(),
     );

@@ -883,9 +883,11 @@ mod tests {
             ..Config::default()
         };
         let config_path = fixture.0.join("config.json");
-        let mut saved = serde_json::to_value(&config)?;
+        let saved = serde_json::to_value(&config)?;
         crate::storage::files::atomic(&config_path, &serde_json::to_vec(&saved)?)?;
         let config = Config::load(Some(config_path.clone()))?;
+        #[cfg(target_os = "linux")]
+        let _live = crate::config::personalization::start_live(&config, ledger.store().clone())?;
         let one = fixture_png(17)?;
         let blank = fixture_png(29)?;
         let last = fixture_png(41)?;
@@ -1010,9 +1012,12 @@ mod tests {
             ledger.request_evidence(conversation, user, operation)
         };
         let question = "Pressure compensation?";
-        let preference = "Use short paragraphs.\nRetain α.";
-        saved["personalization"] = json!({"enabled": true, "text": preference});
-        crate::storage::files::atomic(&config_path, &serde_json::to_vec(&saved)?)?;
+        #[cfg(target_os = "linux")]
+        let preference = {
+            let text = "Use short paragraphs.\nRetain α.";
+            crate::config::personalization::fixture_save_live(&config_path, text)?;
+            format!("PERSONALIZATION: {}", serde_json::to_string(text)?)
+        };
         let second_output = dispatch.reader_with_notebook(
             &ledger,
             &mut model,
@@ -1027,7 +1032,7 @@ mod tests {
             use_saved_policy(&second, question),
             &mut || Ok(buddy.clone()),
         )?;
-        let preference = format!("PERSONALIZATION: {}", serde_json::to_string(preference)?);
+        #[cfg(target_os = "linux")]
         assert_eq!(
             model.model.seen[1]
                 .0

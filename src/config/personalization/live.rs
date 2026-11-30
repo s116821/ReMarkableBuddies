@@ -1,62 +1,49 @@
 //! Linux-only transport to the ordinary service that already owns the Store.
 use super::*;
 use anyhow::Context;
-use nix::libc;
+use serde_json::value::RawValue;
 use std::{
     fs,
-    io::Write,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
         linux::net::SocketAddrExt,
-        unix::{
-            fs::MetadataExt,
-            net::{SocketAddr, UnixListener, UnixStream},
-        },
+        unix::{ffi::OsStrExt, fs::MetadataExt, net::SocketAddr},
     },
     sync::Arc,
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    runtime::{Builder, Runtime},
+    sync::{oneshot, Semaphore},
+    task::JoinSet,
 };
 
 pub(super) const OPT_IN: &str = "REMARKABLE_BUDDIES_PERSONALIZATION_NEXT_REQUEST";
-const TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CLIENTS: usize = 8;
+const MAX_EDIT: usize = MAX_IO_BYTES + 128;
 
-fn name(path: &Path) -> Result<String> {
-    use std::os::unix::ffi::OsStrExt;
+pub(super) fn address(path: &Path) -> Result<SocketAddr> {
     files::safe_path(path)?;
     let identity = digest(path.as_os_str().as_bytes());
-    // Include the entire digest. Abstract addresses have no files to clean up
-    // after a crash, and a second owner cannot replace a bound listener.
-    Ok(format!("rmb-personalization-v1-{identity}"))
+    Ok(SocketAddr::from_abstract_name(format!(
+        "rmb-personalization-v1-{identity}"
+    ))?)
 }
 
 fn same_executable(peer: &UnixStream) -> Result<()> {
-    let mut credentials = libc::ucred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of_val(&credentials) as libc::socklen_t;
-    // SAFETY: the kernel fills the supplied ucred and its length and borrows
-    // the open socket only for this call.
-    let status = unsafe {
-        libc::getsockopt(
-            peer.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut credentials as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
+    let credentials = peer.peer_cred()?;
+    // SAFETY: geteuid reads the process credential and takes no arguments.
     ensure!(
-        status == 0
-            && len as usize == std::mem::size_of_val(&credentials)
-            && credentials.pid > 0
-            && credentials.uid == unsafe { libc::geteuid() },
-        "personalization peer credentials differ"
+        credentials.uid() == unsafe { nix::libc::geteuid() },
+        "personalization peer UID differs"
     );
+    let pid = credentials
+        .pid()
+        .filter(|pid| *pid > 0)
+        .context("personalization peer PID absent")?;
     let current = fs::metadata("/proc/self/exe")?;
-    let remote = fs::metadata(format!("/proc/{}/exe", credentials.pid))?;
+    let remote = fs::metadata(format!("/proc/{pid}/exe"))?;
     ensure!(
         (current.dev(), current.ino()) == (remote.dev(), remote.ino()),
         "personalization peer executable differs"
@@ -64,95 +51,29 @@ fn same_executable(peer: &UnixStream) -> Result<()> {
     Ok(())
 }
 
-fn connect(name: &str) -> Result<UnixStream> {
-    // SAFETY: a zero-initialized sockaddr_un is valid before populating it.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+fn runtime() -> Result<Runtime> {
+    Ok(Builder::new_current_thread().enable_io().build()?)
+}
+
+async fn read_bounded(reader: impl AsyncRead + Unpin, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take((limit + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
     ensure!(
-        name.len() < addr.sun_path.len(),
-        "personalization endpoint name too long"
+        bytes.len() <= limit,
+        "personalization message exceeds bound"
     );
-    for (slot, byte) in addr.sun_path[1..].iter_mut().zip(name.bytes()) {
-        *slot = byte as libc::c_char;
-    }
-    let len =
-        (std::mem::offset_of!(libc::sockaddr_un, sun_path) + 1 + name.len()) as libc::socklen_t;
-    // SAFETY: socket creates a new descriptor. A full accept queue returns
-    // immediately rather than blocking the maintenance command.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_UNIX,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
-            0,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: this function is the unique owner of the new descriptor.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: addr is initialized and len covers its abstract address.
-    if unsafe {
-        libc::connect(
-            fd.as_raw_fd(),
-            (&addr as *const libc::sockaddr_un).cast(),
-            len,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let stream = UnixStream::from(fd);
-    stream.set_nonblocking(false)?;
-    Ok(stream)
+    Ok(bytes)
 }
 
-fn timeout(deadline: Instant) -> Result<Duration> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    ensure!(
-        !remaining.is_zero(),
-        "personalization request deadline elapsed"
-    );
-    Ok(remaining)
-}
-
-fn receive(stream: &mut UnixStream, mut bytes: &mut [u8], deadline: Instant) -> Result<()> {
-    while !bytes.is_empty() {
-        stream.set_read_timeout(Some(timeout(deadline)?))?;
-        let size = stream.read(bytes)?;
-        ensure!(size != 0, "personalization frame ended early");
-        bytes = &mut bytes[size..];
-    }
-    Ok(())
-}
-
-fn send(stream: &mut UnixStream, mut bytes: &[u8], deadline: Instant) -> Result<()> {
-    while !bytes.is_empty() {
-        stream.set_write_timeout(Some(timeout(deadline)?))?;
-        let size = stream.write(bytes)?;
-        ensure!(size != 0, "personalization frame could not be delivered");
-        bytes = &bytes[size..];
-    }
-    Ok(())
-}
-
-fn receive_frame(stream: &mut UnixStream, deadline: Instant) -> Result<Vec<u8>> {
-    let mut size = [0; 4];
-    receive(stream, &mut size, deadline)?;
-    let size = u32::from_be_bytes(size) as usize;
-    ensure!(size <= MAX_IO_BYTES, "personalization frame exceeds bound");
-    let mut frame = vec![0; size];
-    receive(stream, &mut frame, deadline)?;
-    Ok(frame)
-}
-
-fn send_frame(stream: &mut UnixStream, input: &[u8], deadline: Instant) -> Result<()> {
-    ensure!(
-        input.len() <= MAX_IO_BYTES,
-        "personalization frame exceeds bound"
-    );
-    send(stream, &(input.len() as u32).to_be_bytes(), deadline)?;
-    send(stream, input, deadline)
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Edit<'a> {
+    operation: Operation,
+    #[serde(borrow)]
+    input: &'a RawValue,
 }
 
 #[derive(Deserialize)]
@@ -167,17 +88,18 @@ struct Reply {
     personalization: Option<Personalization>,
 }
 
-fn forward_verified(stream: &mut UnixStream, operation: Operation, input: &[u8]) -> Result<Report> {
-    let deadline = Instant::now() + TIMEOUT;
-    let code = match operation {
-        Operation::Set => 1,
-        Operation::Disable => 2,
-        Operation::Clear => 3,
-        Operation::Inspect => anyhow::bail!("inspection is never forwarded"),
-    };
-    send(stream, &[code], deadline)?;
-    send_frame(stream, input, deadline)?;
-    let reply: Reply = serde_json::from_slice(&receive_frame(stream, deadline)?)?;
+async fn send_edit(stream: &mut UnixStream, operation: Operation, input: &[u8]) -> Result<Report> {
+    let request = serde_json::to_vec(&Edit {
+        operation,
+        input: serde_json::from_slice(input)?,
+    })?;
+    ensure!(
+        request.len() <= MAX_EDIT,
+        "personalization edit exceeds bound"
+    );
+    stream.write_all(&request).await?;
+    stream.shutdown().await?;
+    let reply: Reply = serde_json::from_slice(&read_bounded(stream, MAX_IO_BYTES).await?)?;
     ensure!(
         reply.report_version == 1 && reply.operation == operation,
         "personalization reply differs"
@@ -208,71 +130,124 @@ fn forward_verified(stream: &mut UnixStream, operation: Operation, input: &[u8])
 }
 
 pub(super) fn forward(operation: Operation, path: &Path, input: &[u8]) -> Report {
-    let stream = name(path).and_then(|name| connect(&name));
-    let Ok(mut stream) = stream else {
+    let (Ok(runtime), Ok(address)) = (runtime(), address(path)) else {
         return Report::new(operation, Status::Busy);
     };
-    if same_executable(&stream).is_err() {
-        return Report::new(operation, Status::Busy);
-    }
-    // Once bytes can reach the owner, failure may mean a lost receipt.
-    // Never fall back to another writer or repeat the edit.
-    forward_verified(&mut stream, operation, input)
-        .unwrap_or_else(|_| Report::new(operation, Status::Failed))
+    runtime.block_on(async {
+        let Ok(mut stream) = UnixStream::connect_addr(&address.into()).await else {
+            return Report::new(operation, Status::Busy);
+        };
+        if same_executable(&stream).is_err() {
+            return Report::new(operation, Status::Busy);
+        }
+        // The wired maintenance caller already bounds the command. If it
+        // closes after submission, the edit may still complete. Never replay it.
+        send_edit(&mut stream, operation, input)
+            .await
+            .unwrap_or_else(|_| Report::new(operation, Status::Failed))
+    })
 }
 
-fn serve(
-    mut stream: UnixStream,
-    path: &Path,
-    source: &super::super::SourceSnapshot,
-    store: &Store,
-) -> Result<()> {
-    same_executable(&stream)?;
-    let deadline = Instant::now() + TIMEOUT;
-    let mut operation = [0];
-    receive(&mut stream, &mut operation, deadline)?;
-    let operation = match operation[0] {
-        1 => Operation::Set,
-        2 => Operation::Disable,
-        3 => Operation::Clear,
-        _ => anyhow::bail!("unsupported live personalization operation"),
-    };
-    let input = receive_frame(&mut stream, deadline)?;
-    let report = run_edit(
-        operation,
-        Some(path.to_path_buf()),
-        &mut input.as_slice(),
-        |config, path, expected, bytes, _| {
-            if config.paths != store.paths
-                || config.reader.selection.is_some()
-                || config.memory.selection.is_some()
-            {
-                return Err(Report::new(operation, Status::Unsupported));
-            }
-            let revision = verified(
-                operation,
-                store.replace_live_personalization(source, path, expected, bytes),
-            )?;
-            Ok(Published {
-                revision,
-                activation: "next-request",
-                _offline_owner: None,
-            })
-        },
+struct Owner {
+    path: PathBuf,
+    source: crate::config::SourceSnapshot,
+    store: Arc<Store>,
+    writer: Arc<Semaphore>,
+}
+
+impl Owner {
+    fn edit(&self, operation: Operation, input: &[u8]) -> Report {
+        let report = run_edit(
+            operation,
+            Some(self.path.clone()),
+            &mut &input[..],
+            |config, path, expected, bytes, _| {
+                if config.paths != self.store.paths
+                    || config.sync.enabled
+                    || config.reader.selection.is_some()
+                    || config.memory.selection.is_some()
+                {
+                    return Err(Report::new(operation, Status::Unsupported));
+                }
+                let revision = verified(
+                    operation,
+                    self.store
+                        .replace_live_personalization(&self.source, path, expected, bytes),
+                )?;
+                Ok(Published {
+                    revision,
+                    activation: "next-request",
+                    _offline_owner: None,
+                })
+            },
+        );
+        if let Some(preference) = report
+            .personalization
+            .as_ref()
+            .and_then(|value| value.snapshot().ok())
+        {
+            self.source.publish_preference(preference);
+        }
+        report
+    }
+}
+
+async fn serve(mut stream: UnixStream, owner: Arc<Owner>) -> Result<()> {
+    let bytes = read_bounded(&mut stream, MAX_EDIT).await?;
+    let edit: Edit<'_> = serde_json::from_slice(&bytes)?;
+    ensure!(
+        edit.operation != Operation::Inspect,
+        "inspection never uses live publication"
     );
-    send_frame(&mut stream, &serde_json::to_vec(&report)?, deadline)
+    let operation = edit.operation;
+    let input = edit.input.get().as_bytes().to_owned();
+    // A stalled sender has no permit. A complete message is admitted once,
+    // and the permit covers the Store publication and preference handoff.
+    let writer = owner.writer.clone().acquire_owned().await?;
+    let report = tokio::task::spawn_blocking(move || {
+        let _writer = writer;
+        owner.edit(operation, &input)
+    })
+    .await?;
+    let reply = serde_json::to_vec(&report)?;
+    ensure!(
+        reply.len() <= MAX_IO_BYTES,
+        "personalization report exceeds bound"
+    );
+    stream.write_all(&reply).await?;
+    Ok(())
+}
+
+async fn accept(listener: UnixListener, owner: Arc<Owner>, mut stop: oneshot::Receiver<()>) {
+    let mut clients = JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            result = listener.accept() => match result {
+                Ok((stream, _)) => {
+                    if clients.len() < MAX_CLIENTS && same_executable(&stream).is_ok() {
+                        clients.spawn(serve(stream, owner.clone()));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            },
+            _ = clients.join_next(), if !clients.is_empty() => {}
+        }
+    }
+    clients.shutdown().await;
 }
 
 pub struct LivePersonalization {
-    listener: UnixListener,
+    stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Drop for LivePersonalization {
     fn drop(&mut self) {
-        // SAFETY: shutdown borrows the open socket and wakes accept on the
-        // worker's duplicate of the same Linux listening socket.
-        unsafe { libc::shutdown(self.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -288,27 +263,30 @@ pub fn start_live(config: &Config, store: Arc<Store>) -> Result<LivePersonalizat
     ensure!(
         revision.is_some()
             && config.paths == store.paths
+            && !config.sync.enabled
             && config.reader.selection.is_none()
             && config.memory.selection.is_none(),
         "unsupported live personalization owner"
     );
-    let path = path.to_owned();
-    let addr = SocketAddr::from_abstract_name(name(&path)?)?;
-    let listener = UnixListener::bind_addr(&addr)?;
-    let accepting = listener.try_clone()?;
+    let listener = std::os::unix::net::UnixListener::bind_addr(&address(path)?)?;
+    listener.set_nonblocking(true)?;
+    let runtime = runtime()?;
+    let listener = {
+        let _entered = runtime.enter();
+        UnixListener::from_std(listener)?
+    };
+    let owner = Arc::new(Owner {
+        path: path.to_owned(),
+        source,
+        store,
+        writer: Arc::new(Semaphore::new(1)),
+    });
+    let (stop, stopped) = oneshot::channel();
     let worker = thread::Builder::new()
         .name("buddy-personalization".into())
-        .spawn(move || loop {
-            match accepting.accept() {
-                Ok((stream, _)) => {
-                    let _ = serve(stream, &path, &source, &store);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
-            }
-        })?;
+        .spawn(move || runtime.block_on(accept(listener, owner, stopped)))?;
     Ok(LivePersonalization {
-        listener,
+        stop: Some(stop),
         worker: Some(worker),
     })
 }

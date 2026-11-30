@@ -62,7 +62,6 @@ pub struct Dispatch<'a> {
     #[cfg(target_os = "linux")]
     regional_writer_model: Option<String>,
     input_events: std::collections::BTreeSet<Uuid>,
-    personalization: crate::config::PersonalizationSnapshot,
     #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
     pub(super) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
 }
@@ -102,7 +101,6 @@ impl<'a> Dispatch<'a> {
             #[cfg(target_os = "linux")]
             regional_writer_model: None,
             input_events: Default::default(),
-            personalization: config.personalization_snapshot()?,
             #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
             test_note_destination: None,
         })
@@ -143,13 +141,6 @@ impl<'a> Dispatch<'a> {
 
     pub fn local_memory(&self) -> Option<Arc<crate::memory::LocalMemory>> {
         self.memory.clone()
-    }
-
-    fn accept_preference(&mut self) -> crate::config::PersonalizationSnapshot {
-        if let Ok(preference) = self.config.reload_personalization() {
-            self.personalization = preference;
-        }
-        self.personalization.clone()
     }
 
     pub(super) fn require_ledger(&self, ledger: &Ledger) -> Result<()> {
@@ -269,7 +260,7 @@ impl<'a> Dispatch<'a> {
             );
         }
         admitted.check(ledger, observe)?;
-        let preference = self.accept_preference();
+        let preference = self.config.request_personalization()?;
         let mut canceled = || !observe().is_ok_and(|current| current == admitted.source);
         let (report, selection) = if let Some(provider) = self.memory.as_deref() {
             writer::run_receiving_with_memory(
@@ -323,7 +314,7 @@ impl<'a> Dispatch<'a> {
             "invalid Reader request"
         );
         admitted.check(ledger, observe)?;
-        let preference = self.accept_preference();
+        let preference = self.config.request_personalization()?;
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let installed_binding = match ledger.inspect_page_association(
             admitted.conversation,
@@ -518,7 +509,7 @@ impl<'a> Dispatch<'a> {
         research: FollowupResearch<'_>,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
-        let preference = self.accept_preference();
+        let preference = self.config.request_personalization()?;
         self.reader_with_original(
             ledger,
             engine,
@@ -551,7 +542,7 @@ impl<'a> Dispatch<'a> {
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         admitted.check(ledger, observe)?;
-        let preference = self.accept_preference();
+        let preference = self.config.request_personalization()?;
         let mut check = |_| {
             research.check(admitted, request)?;
             (notebook.check)()
