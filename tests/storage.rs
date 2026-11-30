@@ -191,6 +191,10 @@ fn retry_identity_conflicts_tombstones_and_stale_resolution_survive_restore() {
     sb.commit(vec![right.clone()], BTreeMap::new()).unwrap();
     replicate(&sa, &sb);
     replicate(&sb, &sa);
+    // A new transaction can also carry a previously superseded revision.
+    let unrelated = record(&sa, Namespace::Conversation);
+    sa.commit(vec![original.clone(), unrelated], BTreeMap::new())
+        .unwrap();
     assert_eq!(
         sa.heads(original.namespace, original.record_id)
             .unwrap()

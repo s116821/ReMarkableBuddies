@@ -704,24 +704,25 @@ impl Store {
                 .or_default()
                 .insert(manifest.transaction_id);
         }
-        for (e, hash) in records {
-            index.operations.insert(e.operation_id, hash.clone());
-            index.records.insert(e.revision_id, (e, hash));
+        // A previously imported revision may already have been superseded.
+        for (record, _) in &records {
+            if !index.records.contains_key(&record.revision_id) {
+                index
+                    .heads
+                    .entry((record.namespace, record.record_id))
+                    .or_default()
+                    .insert(record.revision_id);
+            }
         }
-        index.heads.clear();
-        for (e, _) in index.records.values() {
-            index
-                .heads
-                .entry((e.namespace, e.record_id))
-                .or_default()
-                .insert(e.revision_id);
-        }
-        for (e, _) in index.records.values() {
-            if let Some(heads) = index.heads.get_mut(&(e.namespace, e.record_id)) {
-                for parent in &e.parents {
+        // Remove parents after adding all candidates, including parents listed last.
+        for (record, hash) in records {
+            if let Some(heads) = index.heads.get_mut(&(record.namespace, record.record_id)) {
+                for parent in &record.parents {
                     heads.remove(parent);
                 }
             }
+            index.operations.insert(record.operation_id, hash.clone());
+            index.records.insert(record.revision_id, (record, hash));
         }
         index.manifests.insert(manifest.transaction_id, manifest);
     }
