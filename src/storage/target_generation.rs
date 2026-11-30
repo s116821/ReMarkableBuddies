@@ -996,11 +996,11 @@ mod tests {
         drop(first_start);
         let reopened = Store::open_source_target_startup(&config).unwrap();
         assert_eq!(reopened.unavailable_commits().unwrap(), 0);
-        assert_eq!(
+        assert!(
             reopened
                 .value(Namespace::UnassociatedFeedback, saved.record)
-                .unwrap(),
-            Some(original)
+                .unwrap()
+                == Some(original)
         );
         let archive = fixture.0.join("backup");
         let report = reopened.export_notebook_backup(&archive).unwrap();
