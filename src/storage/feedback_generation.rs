@@ -157,8 +157,9 @@ pub(crate) fn prepare(
     hook(PreparationStage::AfterCapabilities)?;
     Ok(())
 }
-pub(super) enum Admission {
-    Recover,
+#[derive(Clone, Copy)]
+pub(super) enum Admission<'a> {
+    Recover(Option<&'a BTreeMap<String, Uuid>>),
     Commit,
 }
 
@@ -169,7 +170,7 @@ pub(super) fn admit(
     index: &Index,
     records: &[(Envelope, String)],
     scope: &Scope,
-    admission: Admission,
+    admission: Admission<'_>,
 ) -> Result<()> {
     let feedback: Vec<_> = records
         .iter()
@@ -186,7 +187,7 @@ pub(super) fn admit(
     ensure!(index.unavailable == 0, "feedback history is incomplete");
     match (family, admission) {
         (VERSION | notebook_generation::VERSION | compound_generation::VERSION, _) => {}
-        (target_generation::VERSION, Admission::Recover) => {
+        (target_generation::VERSION, Admission::Recover(_)) => {
             // Target preparation preserves the actor-bound feedback feature.
             // These are existing commits from before the Store was upgraded.
             ensure!(root.join(MARKER).try_exists()?, "feedback feature absent");
@@ -202,7 +203,11 @@ pub(super) fn admit(
         .map(|(_, id)| *id)
         .collect();
     for (envelope, hash) in feedback {
-        unassociated_feedback::validate_envelope(envelope, actor)?;
+        let author = match admission {
+            Admission::Recover(Some(authors)) => authors.get(hash).copied().unwrap_or(actor),
+            _ => actor,
+        };
+        unassociated_feedback::validate_envelope(envelope, author)?;
         if let Some(heads) = index
             .heads
             .get(&(Namespace::UnassociatedFeedback, envelope.record_id))

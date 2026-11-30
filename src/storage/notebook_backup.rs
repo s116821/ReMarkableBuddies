@@ -25,6 +25,44 @@ pub(super) struct NotebookBackup {
         deserialize_with = "present_target_feature"
     )]
     target_feature: Option<target_generation::ArchiveOrigin>,
+    /// Original authors of actor-bound records inherited by a replacement tablet.
+    /// The hash names the exact immutable record, including its original author.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "present_retained_authors"
+    )]
+    retained_authors: BTreeMap<String, Uuid>,
+}
+
+fn present_retained_authors<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<BTreeMap<String, Uuid>, D::Error> {
+    let authors = BTreeMap::deserialize(input)?;
+    if authors.is_empty() {
+        return Err(serde::de::Error::custom(
+            "empty historical notebook authors",
+        ));
+    }
+    Ok(authors)
+}
+
+pub(super) fn actor_bound(record: &Envelope) -> bool {
+    matches!(
+        record.domain_schema_version,
+        3 | crate::conversation::target::SCHEMA
+    ) || record.namespace == Namespace::UnassociatedFeedback
+}
+
+fn validate_retained_authors(authors: &BTreeMap<String, Uuid>, owner: Uuid) -> Result<()> {
+    ensure!(
+        authors.len() <= MAX_ITEMS
+            && authors
+                .iter()
+                .all(|(hash, actor)| valid_digest(hash) && !actor.is_nil() && *actor != owner),
+        "invalid historical notebook authors"
+    );
+    Ok(())
 }
 fn present_target_feature<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -45,15 +83,23 @@ impl TargetArchiveContext<'_> {
         &self,
         root: &Path,
         envelope: &Envelope,
+        hash: &str,
     ) -> Result<()> {
         ensure!(
-            root == self.root && envelope.actor_id == self.archive.origin_actor,
+            root == self.root && envelope.actor_id == self.archive.author(hash),
             "target archive record origin differs"
         );
         Ok(())
     }
 }
 impl NotebookBackup {
+    fn author(&self, hash: &str) -> Uuid {
+        self.retained_authors
+            .get(hash)
+            .copied()
+            .unwrap_or(self.origin_actor)
+    }
+
     fn build(
         paths: &StorePaths,
         root: &Path,
@@ -127,6 +173,7 @@ impl NotebookBackup {
             complete_media: true,
             config_snapshot: None,
             target_feature,
+            retained_authors: target_restore::retained_authors(root)?,
         })
     }
 
@@ -158,8 +205,9 @@ impl NotebookBackup {
                 && !self.origin_generation.is_nil(),
             "unsupported notebook backup"
         );
+        validate_retained_authors(&self.retained_authors, self.origin_actor)?;
         match (self.format, &self.target_feature) {
-            (4, None) => Ok(()),
+            (4, None) if self.retained_authors.is_empty() => Ok(()),
             (6, Some(origin)) => origin.validate(self.origin_actor, self.origin_generation),
             _ => anyhow::bail!("unsupported notebook backup"),
         }
@@ -211,6 +259,7 @@ impl NotebookBackup {
         let mut records = BTreeMap::new();
         let mut bytes = 0u64;
         let mut record_hashes = BTreeSet::new();
+        let mut historical = BTreeSet::new();
         for manifest in &self.manifests {
             ensure!(
                 matches!(manifest.scope, Scope::LocalTransaction),
@@ -249,7 +298,14 @@ impl NotebookBackup {
                         self.feedback_feature,
                         "feedback feature absent from notebook archive"
                     );
-                    crate::unassociated_feedback::validate_envelope(&record, self.origin_actor)?;
+                    crate::unassociated_feedback::validate_envelope(&record, self.author(&hash))?;
+                }
+                if let Some(actor) = self.retained_authors.get(&hash) {
+                    ensure!(
+                        actor_bound(&record) && record.actor_id == *actor,
+                        "historical author differs from record"
+                    );
+                    historical.insert(hash.clone());
                 }
                 if let Some((_, previous)) =
                     records.insert(record.revision_id, (record, hash.clone()))
@@ -258,6 +314,10 @@ impl NotebookBackup {
                 }
             }
         }
+        ensure!(
+            historical.len() == self.retained_authors.len(),
+            "unreachable historical notebook record"
+        );
         ensure!(
             required.len() == inventory.len(),
             "unreachable notebook backup inventory"
@@ -386,7 +446,7 @@ impl Store {
         {
             let (backup, hash) = conditional_restore::read_archive(source)?;
             let expected = self
-                .notebook_restore_plan(&inner, source, &backup, hash, Uuid::new_v4())?
+                .notebook_restore_plan(&inner, source, &backup, hash, Uuid::new_v4(), false)?
                 .conditions;
             return self.restore_target_locked(&mut inner, source, backup, &expected, &mut false);
         }

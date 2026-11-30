@@ -580,7 +580,12 @@ impl Store {
         self.paths.data.join("generations").join(id.to_string())
     }
     fn recover(&self, generation: Uuid) -> Result<Index> {
-        self.recover_target_restore(generation, None)
+        let root = self.generation(generation);
+        let original = recovery::notebook_backup::target_restore::verified_original(&root, None)?;
+        let context = original.as_ref().map(|o| {
+            recovery::notebook_backup::target_restore::RestoreContext::for_generation(&root, o)
+        });
+        self.recover_target_restore(generation, context.as_ref())
     }
     fn recover_target_restore(
         &self,
@@ -632,7 +637,7 @@ impl Store {
                         &index,
                         &batch.records,
                         &batch.manifests[0].scope,
-                        feedback_generation::Admission::Recover,
+                        feedback_generation::Admission::Recover(context.map(|c| c.authors())),
                     )
                     .is_ok()
                     && Self::can_apply(&index, &batch.records).is_ok()
@@ -794,18 +799,32 @@ impl Store {
             envelope.validate()?;
             if envelope.domain_schema_version == crate::conversation::target::SCHEMA {
                 if let Some(archive) = target_archive {
-                    archive.validate_record(root, &envelope)?;
+                    archive.validate_record(root, &envelope, &item.sha256)?;
                 } else if let Some(restore) = target_restore {
-                    restore.validate_record(root, &envelope)?;
+                    restore.validate_record(root, &envelope, &item.sha256)?;
                 } else {
                     ensure!(
                         notebook_archive_actor.is_none(),
                         "target records require explicit archive format6"
                     );
-                    target_generation::validate_ready_root_with_budget(
+                    let (kind, owner) = target_generation::validate_ready_root_with_budget(
                         root,
                         budget.as_deref_mut(),
                     )?;
+                    if kind == target_generation::BaseKind::OrdinaryNotebook
+                        && envelope.actor_id != owner
+                    {
+                        let original =
+                            recovery::notebook_backup::target_restore::verified_original(
+                                root,
+                                budget.as_deref_mut(),
+                            )?
+                            .context("foreign target record has no original restore")?;
+                        recovery::notebook_backup::target_restore::RestoreContext::for_generation(
+                            root, &original,
+                        )
+                        .validate_record(root, &envelope, &item.sha256)?;
+                    }
                 }
             }
             if envelope.namespace == Namespace::PortableConfiguration {
@@ -822,7 +841,11 @@ impl Store {
                     .map_err(|_| anyhow::anyhow!("invalid portable configuration declaration"))?;
             }
             if envelope.domain_schema_version == 3 {
-                if let Some(actor) = notebook_archive_actor {
+                if let Some(archive) = target_archive {
+                    archive.validate_record(root, &envelope, &item.sha256)?;
+                } else if let Some(restore) = target_restore {
+                    restore.validate_record(root, &envelope, &item.sha256)?;
+                } else if let Some(actor) = notebook_archive_actor {
                     ensure!(
                         envelope.actor_id == actor,
                         "notebook archive actor mismatch"
@@ -842,14 +865,34 @@ impl Store {
                             .and_then(|s| s.to_str())
                             .context("invalid notebook generation path")?,
                     )?;
-                    notebook_generation::validate_version(
+                    let local = notebook_generation::validate_version(
                         root,
                         envelope.actor_id,
                         generation,
                         notebook_generation::VERSION,
                         false,
                         budget.as_deref_mut(),
-                    )?;
+                    );
+                    if let Err(error) = local {
+                        let Some(original) =
+                            recovery::notebook_backup::target_restore::verified_original(
+                                root,
+                                budget.as_deref_mut(),
+                            )?
+                        else {
+                            return Err(error);
+                        };
+                        let origin = recovery::notebook_backup::target_restore::RestoreContext::for_generation(root, &original);
+                        origin.validate_record(root, &envelope, &item.sha256)?;
+                        notebook_generation::validate_version(
+                            root,
+                            origin.actor(),
+                            generation,
+                            notebook_generation::VERSION,
+                            false,
+                            budget.as_deref_mut(),
+                        )?;
+                    }
                 }
                 if let crate::conversation::Record::ArchivedNormalizedSource(source) =
                     crate::conversation::Ledger::decode(&envelope)?

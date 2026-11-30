@@ -237,6 +237,67 @@ fn installed_ordinary_notebook_can_enable_isolated_backup_and_restore_after_a_ne
             files::read(&data.join("objects").join(&object.sha256), MAX_MEDIA).unwrap()
         );
     }
+
+    // A replacement starts with the identity created by ordinary initialization.
+    let replacement = ordinary_restore::tests::Fixture::new();
+    let destination = Store::open(replacement.paths()).unwrap();
+    let new_actor = destination.actor_id;
+    assert_ne!(new_actor, actor);
+    let plan = destination
+        .prepare_replacement_restore(&data, || Ok(()))
+        .unwrap();
+    assert!(matches!(
+        destination
+            .apply_replacement_restore(&data, &plan.conditions, || Ok(()))
+            .unwrap(),
+        ordinary_restore::Publication::Verified(_)
+    ));
+    drop(destination);
+
+    let destination = Arc::new(Store::open(replacement.paths()).unwrap());
+    assert_eq!(destination.actor_id, new_actor);
+    assert_eq!(destination.manifests().unwrap(), manifests);
+    let ledger = Ledger::new(destination.clone());
+    assert_eq!(ledger.inspect(reader, false).unwrap(), retained_reader);
+    assert_eq!(ledger.inspect(writer, false).unwrap(), original_writer);
+    let mut turn = user(reader);
+    turn.text = Some("Continue on the replacement tablet.".into());
+    ledger
+        .append(
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, reader).unwrap(),
+            turn,
+            vec![],
+        )
+        .unwrap();
+    let continued = ledger.inspect(reader, false).unwrap();
+    assert_ne!(continued, retained_reader);
+    drop(ledger);
+    drop(destination);
+
+    let destination = Arc::new(Store::open(replacement.paths()).unwrap());
+    assert_eq!(
+        Ledger::new(destination.clone())
+            .inspect(reader, false)
+            .unwrap(),
+        continued
+    );
+    assert!(destination
+        .prepare_replacement_restore(&data, || Ok(()))
+        .is_err());
+    let next_backup = replacement.root.join("next-backup");
+    let report = destination.export_notebook_backup(&next_backup).unwrap();
+    assert_eq!(
+        Store::inspect_notebook_backup(&next_backup).unwrap(),
+        report
+    );
+    let mut next = NotebookBackup::read(&next_backup).unwrap();
+    assert_eq!(next.origin_actor, new_actor);
+    assert!(!next.retained_authors.is_empty());
+    assert!(next.retained_authors.values().all(|a| *a == actor));
+    next.retained_authors
+        .insert(digest(b"unrelated revision"), actor);
+    assert!(next.inspect(&next_backup).is_err());
 }
 
 fn check_empty_restore(archive_targets: bool, base_targets: bool, conditional: bool) {

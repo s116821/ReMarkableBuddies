@@ -52,6 +52,10 @@ pub(in crate::storage) struct Original {
     paths_sha256: String,
     base: Option<target_generation::ArchiveOrigin>,
     archive: Option<target_generation::ArchiveOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replacement_source: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retained_authors: BTreeMap<String, Uuid>,
     flags: (bool, bool),
     history_sha256: String,
     work: u64,
@@ -65,8 +69,14 @@ impl Original {
     }
     pub(in crate::storage) fn validate(&self) -> Result<()> {
         let c = &self.conditions;
+        let expected_format =
+            if self.replacement_source.is_some() || !self.retained_authors.is_empty() {
+                2
+            } else {
+                1
+            };
         ensure!(
-            self.format == 1
+            self.format == expected_format
                 && !self.actor.is_nil()
                 && !c.base_generation.is_nil()
                 && !c.target_generation.is_nil()
@@ -98,11 +108,21 @@ impl Original {
                 && self.metadata > 0,
             "invalid original target restore"
         );
+        validate_retained_authors(&self.retained_authors, self.actor)?;
+        if let Some(source) = self.replacement_source {
+            ensure!(
+                !source.is_nil()
+                    && source != self.actor
+                    && self.archive.is_some()
+                    && c.staged_configuration_sha256.is_none(),
+                "invalid replacement source"
+            );
+        }
         if let Some(base) = &self.base {
             base.validate(self.actor, c.base_generation)?;
         }
         if let Some(archive) = &self.archive {
-            archive.validate_actor(self.actor)?;
+            archive.validate_actor(self.replacement_source.unwrap_or(self.actor))?;
         }
         Ok(())
     }
@@ -155,6 +175,28 @@ impl Receipt {
 pub(in crate::storage) fn read_original(root: &Path) -> Result<Original> {
     read_original_with_budget(root, None)
 }
+/// Only the generation's original, content-pinned restore can admit a foreign author.
+pub(in crate::storage) fn retained_authors(root: &Path) -> Result<BTreeMap<String, Uuid>> {
+    Ok(verified_original(root, None)?
+        .map(|o| o.retained_authors)
+        .unwrap_or_default())
+}
+pub(in crate::storage) fn verified_original(
+    root: &Path,
+    mut budget: Option<&mut selection::SelectedReadBudget>,
+) -> Result<Option<Original>> {
+    if !command::regular_if_present(&root.join(ORIGINAL))? {
+        return Ok(None);
+    }
+    let original = read_original_with_budget(root, budget.as_deref_mut())?;
+    target_generation::validate_feature_with_budget(
+        root,
+        original.actor,
+        original.conditions.target_generation,
+        budget,
+    )?;
+    Ok(Some(original))
+}
 pub(in crate::storage) fn read_original_with_budget(
     root: &Path,
     budget: Option<&mut selection::SelectedReadBudget>,
@@ -168,16 +210,32 @@ pub(in crate::storage) struct RestoreContext<'a> {
     root: &'a Path,
 }
 impl RestoreContext<'_> {
+    pub(in crate::storage) fn for_generation<'a>(
+        root: &'a Path,
+        original: &'a Original,
+    ) -> RestoreContext<'a> {
+        RestoreContext { original, root }
+    }
     pub(in crate::storage) fn actor(&self) -> Uuid {
         self.original.actor
+    }
+    pub(in crate::storage) fn authors(&self) -> &BTreeMap<String, Uuid> {
+        &self.original.retained_authors
     }
     pub(in crate::storage) fn validate_record(
         &self,
         root: &Path,
         envelope: &Envelope,
+        hash: &str,
     ) -> Result<()> {
         ensure!(
-            root == self.root && envelope.actor_id == self.original.actor,
+            root == self.root
+                && envelope.actor_id
+                    == self
+                        .authors()
+                        .get(hash)
+                        .copied()
+                        .unwrap_or(self.original.actor),
             "restored target record differs from its original plan"
         );
         Ok(())
@@ -238,10 +296,15 @@ fn history(
     source: &Path,
     backup: &NotebookBackup,
 ) -> Result<History> {
-    let mut result = store.notebook_restore_history(inner)?;
+    let mut result = store.notebook_restore_base(inner, backup.origin_actor != store.actor_id)?;
     let context = backup.target_context(source)?;
     for manifest in &backup.manifests {
-        result.add_with_archive(source, manifest, Some(store.actor_id), context.as_ref())?;
+        result.add_with_archive(
+            source,
+            manifest,
+            Some(backup.origin_actor),
+            context.as_ref(),
+        )?;
     }
     result.validate()?;
     ensure!(
@@ -308,15 +371,21 @@ impl Store {
         expected: &Conditions,
         attempted: &mut bool,
     ) -> Result<()> {
-        self.notebook_archive_custody(inner)?;
         refuse_pending(&self.paths)?;
         let hash = digest(&files::read(
             &source.join("backup.json"),
             MAX_METADATA as u64,
         )?);
         ensure!(
-            self.notebook_restore_plan(inner, source, &backup, hash, expected.target_generation)?
-                .conditions
+            self.notebook_restore_plan(
+                inner,
+                source,
+                &backup,
+                hash,
+                expected.target_generation,
+                backup.origin_actor != self.actor_id
+            )?
+            .conditions
                 == *expected,
             "original target restore plan changed"
         );
@@ -345,8 +414,17 @@ impl Store {
             metadata * 3,
             media.checked_mul(3).context("restore work overflow")?,
         );
+        let replacement_source =
+            (backup.origin_actor != self.actor_id).then_some(backup.origin_actor);
+        let retained_authors = combined.retained_notebook_authors(self.actor_id);
         let original = Original {
-            format: 1,
+            format: if replacement_source.is_some() || !retained_authors.is_empty() {
+                2
+            } else {
+                1
+            },
+            replacement_source,
+            retained_authors,
             operation: Uuid::new_v5(&expected.target_generation, b"ordinary-target-restore-v1"),
             actor: self.actor_id,
             conditions: expected.clone(),
@@ -420,13 +498,18 @@ impl Store {
                             &original.source,
                             &backup,
                             hash,
-                            c.target_generation
+                            c.target_generation,
+                            original.replacement_source.is_some(),
                         )?
                         .conditions
                         == *c,
                 "original target restore conditions changed"
             );
             let combined = history(self, inner, &original.source, &backup)?;
+            ensure!(
+                combined.retained_notebook_authors(self.actor_id) == original.retained_authors,
+                "original historical authors changed"
+            );
             let manifests = combined.manifests.values().cloned().collect::<Vec<_>>();
             let raw = encode_history(&manifests)?;
             ensure!(
@@ -651,7 +734,10 @@ pub(in crate::storage) fn resume_existing(paths: &StorePaths) -> Result<Option<S
     if custody.generation == receipt.original.conditions.base_generation {
         // Compare bounded manifest metadata before reading any changed base media.
         let base_root = store.generation(custody.generation);
-        notebook_generation::validate_ready(&store.paths, store.actor_id, custody.generation)?;
+        let replacement = receipt.original.replacement_source.is_some();
+        if !replacement || feedback_generation::version(&base_root)? != FORMAT {
+            notebook_generation::validate_ready(&store.paths, store.actor_id, custody.generation)?;
+        }
         let manifests = metadata(&base_root)?;
         let raw_hash = ordinary_restore::history_hash(
             &manifests
@@ -662,11 +748,15 @@ pub(in crate::storage) fn resume_existing(paths: &StorePaths) -> Result<Option<S
         let origin =
             target_generation::archive_origin(&base_root, store.actor_id, custody.generation)?;
         ensure!(
-            conditional::target_base_digest(
-                &raw_hash,
-                conditional::features(&base_root)?,
-                store.actor_id,
-                &origin
+            conditional::bind_destination(
+                conditional::target_base_digest(
+                    &raw_hash,
+                    conditional::features(&base_root)?,
+                    store.actor_id,
+                    &origin
+                )?,
+                &base_root,
+                replacement
             )? == receipt.original.conditions.base_history_sha256,
             "original restore base metadata changed"
         );

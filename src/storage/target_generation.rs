@@ -221,7 +221,7 @@ fn capabilities_with_budget(
 pub(super) fn validate_ready_root_with_budget(
     root: &Path,
     mut budget: Option<&mut selection::SelectedReadBudget>,
-) -> Result<()> {
+) -> Result<(BaseKind, Uuid)> {
     let data = data(root)?;
     let cap: serde_json::Value = files::json_with_budget(
         &data.join("capabilities.json"),
@@ -231,7 +231,8 @@ pub(super) fn validate_ready_root_with_budget(
     let paths: StorePaths = serde_json::from_value(cap["paths"].clone())?;
     ensure!(paths.data == data, "target capabilities data root differs");
     let value = feature_with_budget(root, budget.as_deref_mut())?;
-    validate_ready_with_budget(&paths, value.actor, value.generation, budget)
+    validate_ready_with_budget(&paths, value.actor, value.generation, budget)?;
+    Ok((value.base_kind, value.actor))
 }
 pub(crate) fn validate_ready(paths: &StorePaths, actor: Uuid, generation: Uuid) -> Result<()> {
     validate_ready_with_budget(paths, actor, generation, None)

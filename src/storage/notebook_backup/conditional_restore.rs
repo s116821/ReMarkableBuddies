@@ -54,6 +54,16 @@ pub(super) fn target_base_hash(
 ) -> Result<String> {
     target_base_digest(&history.hash()?, flags, actor, origin)
 }
+pub(super) fn bind_destination(hash: String, root: &Path, replacement: bool) -> Result<String> {
+    if !replacement {
+        return Ok(hash);
+    }
+    Ok(digest(&serde_json::to_vec(&(
+        "empty-replacement-notebook-v1",
+        feedback_generation::version(root)?,
+        hash,
+    ))?))
+}
 pub(super) fn target_base_digest(
     hash: &str,
     flags: (bool, bool),
@@ -99,6 +109,40 @@ pub(super) fn target_history_hash(
     }
 }
 impl Store {
+    pub(super) fn notebook_restore_base(
+        &self,
+        inner: &Inner,
+        replacement: bool,
+    ) -> Result<History> {
+        if !replacement {
+            return self.notebook_restore_history(inner);
+        }
+        ensure_condition(
+            inner.index.unavailable == 0 && inner.index.manifests.is_empty(),
+            Refused::Conflict,
+        )?;
+        let root = self.generation(inner.generation);
+        if feedback_generation::version(&root)? != FORMAT {
+            return self.notebook_restore_history(inner);
+        }
+        ensure_condition(
+            sync::mode::ordinary_local(self)?
+                && inner.mode_handles == 0
+                && inner.local_domain_handles == 0
+                && inner.legacy_sync_handles == 0
+                && inner.legacy_publisher_handles == 0
+                && !self.writer_active.load(std::sync::atomic::Ordering::SeqCst)
+                && !self.export_active.load(std::sync::atomic::Ordering::SeqCst),
+            Refused::Conflict,
+        )?;
+        let empty = History::empty();
+        ensure_condition(
+            self.ordinary_export_fingerprint(inner)? == empty.hash()?,
+            Refused::Conflict,
+        )?;
+        Ok(empty)
+    }
+
     pub(super) fn notebook_restore_history(&self, inner: &Inner) -> Result<History> {
         self.notebook_archive_custody(inner)?;
         let root = self.generation(inner.generation);
@@ -123,14 +167,28 @@ impl Store {
         backup: &NotebookBackup,
         hash: String,
         target: Uuid,
+        replacement: bool,
     ) -> Result<Plan> {
-        ensure_condition(backup.origin_actor == self.actor_id, Refused::Unsupported)?;
+        ensure_condition(
+            if replacement {
+                backup.origin_actor != self.actor_id
+                    && backup.format == 6
+                    && backup.config_snapshot.is_none()
+            } else {
+                backup.origin_actor == self.actor_id
+            },
+            Refused::Unsupported,
+        )?;
         let root = self.generation(inner.generation);
-        let mut history = self.notebook_restore_history(inner)?;
+        let mut history = self.notebook_restore_base(inner, replacement)?;
         let base_flags = features(&root)?;
         let base_origin =
             target_generation::archive_origin(&root, self.actor_id, inner.generation)?;
-        let base_hash = target_base_hash(&history, base_flags, self.actor_id, &base_origin)?;
+        let base_hash = bind_destination(
+            target_base_hash(&history, base_flags, self.actor_id, &base_origin)?,
+            &root,
+            replacement,
+        )?;
         let before = history.manifests.len();
         let archive_context = backup.target_context(source)?;
         for manifest in &backup.manifests {
@@ -138,7 +196,7 @@ impl Store {
                 .add_with_archive(
                     source,
                     manifest,
-                    Some(self.actor_id),
+                    Some(backup.origin_actor),
                     archive_context.as_ref(),
                 )
                 .map_err(|_| Refused::Conflict)?;
@@ -186,6 +244,21 @@ impl Store {
         source: &Path,
         binding: impl FnOnce() -> Result<()>,
     ) -> Result<Plan> {
+        self.prepare_notebook_destination(source, false, binding)
+    }
+    pub(crate) fn prepare_replacement_restore(
+        &self,
+        source: &Path,
+        binding: impl FnOnce() -> Result<()>,
+    ) -> Result<Plan> {
+        self.prepare_notebook_destination(source, true, binding)
+    }
+    fn prepare_notebook_destination(
+        &self,
+        source: &Path,
+        replacement: bool,
+        binding: impl FnOnce() -> Result<()>,
+    ) -> Result<Plan> {
         let inner = self.inner.lock().map_err(|_| Refused::Unavailable)?;
         binding()?;
         target_restore::refuse_pending(&self.paths)?;
@@ -195,12 +268,29 @@ impl Store {
             next != inner.generation && absent(&self.generation(next)),
             Refused::Conflict,
         )?;
-        self.notebook_restore_plan(&inner, source, &backup, hash, next)
+        self.notebook_restore_plan(&inner, source, &backup, hash, next, replacement)
     }
     pub(crate) fn apply_notebook_restore(
         &self,
         source: &Path,
         expected: &Conditions,
+        binding: impl FnOnce() -> Result<()>,
+    ) -> Result<Publication> {
+        self.apply_notebook_destination(source, expected, false, binding)
+    }
+    pub(crate) fn apply_replacement_restore(
+        &self,
+        source: &Path,
+        expected: &Conditions,
+        binding: impl FnOnce() -> Result<()>,
+    ) -> Result<Publication> {
+        self.apply_notebook_destination(source, expected, true, binding)
+    }
+    fn apply_notebook_destination(
+        &self,
+        source: &Path,
+        expected: &Conditions,
+        replacement: bool,
         binding: impl FnOnce() -> Result<()>,
     ) -> Result<Publication> {
         let mut inner = self.inner.lock().map_err(|_| Refused::Unavailable)?;
@@ -213,7 +303,14 @@ impl Store {
         let (backup, hash) = read_archive(source)?;
         ensure_condition(hash == expected.archive_sha256, Refused::Conflict)?;
         let actual = self
-            .notebook_restore_plan(&inner, source, &backup, hash, expected.target_generation)?
+            .notebook_restore_plan(
+                &inner,
+                source,
+                &backup,
+                hash,
+                expected.target_generation,
+                replacement,
+            )?
             .conditions;
         ensure_condition(
             actual.base_history_sha256 == expected.base_history_sha256
