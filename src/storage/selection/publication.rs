@@ -468,19 +468,19 @@ impl Store {
             files::object(&root.join("objects").join(&hash), &hash, &bytes)?;
         }
         Self::trip(inner, Fault::AfterObjects)?;
-        let parts = validate_closure(root, &transaction)?;
-        let records: Vec<_> = parts
-            .iter()
-            .flat_map(|(_, rs)| rs.iter().cloned())
-            .collect();
-        // Deduplicate identical retained references before global identity checks.
-        let unique: BTreeMap<_, _> = records
-            .iter()
-            .cloned()
-            .map(|r| (r.0.revision_id, r))
-            .collect();
-        Self::can_apply(&inner.index, &unique.into_values().collect::<Vec<_>>())?;
-        for (manifest, _) in &parts {
+        let mut manifests = Vec::new();
+        let mut unique = BTreeMap::new();
+        for (manifest, records) in validate_closure(root, &transaction)? {
+            manifests.push(manifest);
+            for record in records {
+                unique.insert(record.0.revision_id, record);
+            }
+        }
+        // A retained revision can name a parent in a later manifest. Validate and
+        // publish the same set of revisions as one batch, keeping each manifest's refs.
+        let records: Vec<_> = unique.into_values().collect();
+        Self::can_apply(&inner.index, &records)?;
+        for manifest in &manifests {
             if let Some(prior) = inner.index.manifests.get(&manifest.transaction_id) {
                 ensure!(prior == manifest, "selection manifest identity collision");
             }
@@ -507,9 +507,7 @@ impl Store {
             inner.index = self.recover(inner.generation)?;
             return Err(error);
         }
-        for (manifest, records) in parts {
-            Self::apply_index(&mut inner.index, manifest, records);
-        }
+        Self::apply_index(&mut inner.index, manifests, records);
         Self::trip(inner, Fault::AfterCommit)?;
         Self::trip(inner, Fault::AfterActivation)?;
         receipt(transaction, false)

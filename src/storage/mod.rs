@@ -510,7 +510,7 @@ impl Store {
                     && Self::can_apply(&index, records).is_ok()
                     && notebook_generation::validate_records(&root, &index, records).is_ok()
                 {
-                    Self::apply_index(&mut index, manifest.clone(), records.clone());
+                    Self::apply_index(&mut index, [manifest.clone()], records.clone());
                     false
                 } else {
                     true
@@ -693,16 +693,23 @@ impl Store {
         }
         Ok(())
     }
-    fn apply_index(index: &mut Index, manifest: Manifest, records: Vec<(Envelope, String)>) {
-        for reference in &manifest.records {
-            index
-                .record_refs
-                .insert(reference.sha256.clone(), reference.clone());
-            index
-                .record_transactions
-                .entry(reference.sha256.clone())
-                .or_default()
-                .insert(manifest.transaction_id);
+    fn apply_index(
+        index: &mut Index,
+        manifests: impl IntoIterator<Item = Manifest>,
+        records: Vec<(Envelope, String)>,
+    ) {
+        for manifest in manifests {
+            for reference in &manifest.records {
+                index
+                    .record_refs
+                    .insert(reference.sha256.clone(), reference.clone());
+                index
+                    .record_transactions
+                    .entry(reference.sha256.clone())
+                    .or_default()
+                    .insert(manifest.transaction_id);
+            }
+            index.manifests.insert(manifest.transaction_id, manifest);
         }
         // A previously imported revision may already have been superseded.
         for (record, _) in &records {
@@ -724,7 +731,6 @@ impl Store {
             index.operations.insert(record.operation_id, hash.clone());
             index.records.insert(record.revision_id, (record, hash));
         }
-        index.manifests.insert(manifest.transaction_id, manifest);
     }
     pub fn heads(&self, namespace: Namespace, record: Uuid) -> Result<Vec<Envelope>> {
         let inner = self
@@ -1095,11 +1101,12 @@ impl Store {
             &manifest,
         )?;
         let after_commit = inner.fault == Fault::AfterCommit;
-        Self::apply_index(&mut inner.index, manifest.clone(), records);
+        let transaction_id = manifest.transaction_id;
+        Self::apply_index(&mut inner.index, [manifest], records);
         if after_commit {
             Self::trip(inner, Fault::AfterCommit)?;
         }
-        Ok((manifest.transaction_id, true))
+        Ok((transaction_id, true))
     }
     fn notify_commit(&self) {
         if let Ok(wake) = self.wake.lock() {
