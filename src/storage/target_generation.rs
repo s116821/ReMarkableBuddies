@@ -969,6 +969,60 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+
+    #[test]
+    fn notebook_startup_reopens_and_backs_up_previously_saved_feedback() {
+        use crate::conversation::AttemptReason;
+        use crate::unassociated_feedback::{Feedback, Observation};
+
+        let fixture = Fixture::new();
+        let feedback = Feedback::prepare(fixture.paths()).unwrap();
+        let saved = feedback
+            .retain(Uuid::new_v4(), 1, AttemptReason::ProviderFailure, false)
+            .unwrap();
+        let original = feedback
+            .store()
+            .value(Namespace::UnassociatedFeedback, saved.record)
+            .unwrap()
+            .unwrap();
+        drop(feedback);
+
+        let config = crate::config::Config {
+            paths: fixture.paths(),
+            ..Default::default()
+        };
+        let first_start = Store::open_source_target_startup(&config).unwrap();
+        assert!(first_start.source_target_generation().unwrap().is_some());
+        drop(first_start);
+        let reopened = Store::open_source_target_startup(&config).unwrap();
+        assert_eq!(reopened.unavailable_commits().unwrap(), 0);
+        assert_eq!(
+            reopened
+                .value(Namespace::UnassociatedFeedback, saved.record)
+                .unwrap(),
+            Some(original)
+        );
+        let archive = fixture.0.join("backup");
+        let report = reopened.export_notebook_backup(&archive).unwrap();
+        assert_eq!(report.format, VERSION);
+        assert_eq!(report.manifests, 1);
+        assert_eq!(Store::inspect_notebook_backup(&archive).unwrap(), report);
+
+        let new_feedback = Observation {
+            schema: 1,
+            actor: reopened.actor_id,
+            operation: Uuid::new_v4(),
+            observed_at: 2,
+            reason: AttemptReason::NoSelection,
+            reconciliation: false,
+        }
+        .envelope()
+        .unwrap();
+        assert!(reopened
+            .commit(vec![new_feedback], BTreeMap::new())
+            .is_err());
+    }
+
     #[test]
     fn target_startup_preserves_local_selected_history_but_never_bypasses_an_original_or_marker() {
         use crate::conversation::Ledger;
