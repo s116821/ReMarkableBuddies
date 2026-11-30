@@ -30,9 +30,8 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 
 ## Using Reader on the tablet
 
-On a reMarkable 2 with firmware 3.28.0.172, Buddy's complete resident
-installation includes an automatic answer-page mode. With that mode enabled,
-start with a single notebook page.
+On a reMarkable 2 with the [matching resident package](#installation), enable
+automatic answer-page mode and start with a single notebook page.
 
 1. Circle `24 / 6` and write “What is the answer to this?” beside it. You can also highlight a passage or draw another closed shape around your subject.
 2. Hold one finger in the **lower-right corner** for three seconds, then release once.
@@ -46,8 +45,9 @@ the request fails. [Preview change](https://github.com/s116821/ReMarkableBuddies
 With the complete resident installation running v0.78.6, Buddy verifies the
 handwritten question before opening the answer page. [v0.78.6 release notes](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.78.6)
 
-If you installed the standalone binary archive, prepare a blank page immediately
-after the source before the hold, or use an existing Reader answer page there.
+For the standalone workflow on supported firmware, prepare a blank page
+immediately after the source before the hold, or use an existing Reader answer
+page there.
 See [manual answer-page setup](#manual-workflow-cannot-find-an-answer-page).
 
 The circle selects the topic to explain. Answers may use surrounding page content
@@ -85,14 +85,20 @@ using other controls, starting another Reader iteration or restarting the proces
 forgets the record. Returning to the page does not revive it.
 
 The initial contract is RM2 firmware 3.28.0.172, ASCII Q&As of at most 2000 characters
-and 32 paragraphs. Other devices/firmware and larger answers keep ordinary Reader
-rendering without undo ownership. Missing current-document identity, unexpected
-text or a native operation failure also disables history; there is no automatic
-repair or retry. A native restart can leave identity unavailable until the
-document is reopened; only a new successful Reader iteration can create history.
+and 32 paragraphs. On a compatible Reader installation, larger answers can still
+render normally. Missing current-document identity, unexpected text or a native
+operation failure also disables history. Buddy does not repair or retry these
+failures automatically. A native restart can leave identity unavailable until the
+document is reopened. Only a new successful Reader iteration can create history.
 Synthetic native tests do not establish physical-finger or Paper Pro acceptance.
 
 ## Installation
+
+The signed resident package for Buddy's automatic one-page workflow targets
+reMarkable 2 firmware `3.28.0.172`. Manager can read tablet status on RM2 firmware
+`3.29.2.1`. On that firmware, capturing the source, automatically opening the
+adjacent Buddy page, and showing the answer await a matching signed resident
+package. [SDK firmware comparison](https://github.com/s116821/ReMarkableOpenSDK/blob/main/docs/native/resident-components.md#rm2-firmware-comparison)
 
 ### Prerequisites
 
@@ -160,9 +166,10 @@ rustup target add armv7-unknown-linux-gnueabihf aarch64-unknown-linux-gnu
 
 ### Deploying
 
-#### Option 1: Download Pre-built Binary (Recommended)
+#### Option 1: Download the Standalone Binary
 
-Download the latest release from the [Releases page](https://github.com/s116821/ReMarkableBuddies/releases):
+For manual answer-page setup on supported firmware, choose the standalone archive
+for your device from the [Releases page](https://github.com/s116821/ReMarkableBuddies/releases).
 
 ```bash
 # Extract the binary
