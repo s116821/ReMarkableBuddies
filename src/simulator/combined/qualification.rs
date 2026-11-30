@@ -492,6 +492,7 @@ fn notebook(
         model,
         &request,
         Some(frozen),
+        &config.personalization_snapshot()?,
         &admitted,
         &mut || Ok(source.clone()),
     )?;

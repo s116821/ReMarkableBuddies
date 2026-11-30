@@ -280,6 +280,11 @@ impl<M: LLMEngine> Orchestrator<M> {
             let _timing = crate::measurement::Span::new("reader.trigger_wait");
             self.workflow.wait_for_trigger()?;
         }
+        // Freeze the last verified preference at the input boundary for every
+        // model stage. Acceptance is independent of any save in progress.
+        if let Some(settings) = config.or_else(|| local.map(|dispatch| dispatch.config)) {
+            self.set_personalization(settings.request_personalization()?);
+        }
         let _active = crate::measurement::Span::new("reader.active");
         log::debug!(
             "timing_origin run={} origin={}",
@@ -782,6 +787,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &mut || self.workflow.check_request_progress().is_err(),
             writer::target::TargetRun {
                 config,
+                personalization: &self.personalization,
                 model_profile,
                 owner: &owner,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),

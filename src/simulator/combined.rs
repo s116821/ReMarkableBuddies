@@ -739,6 +739,7 @@ fn whole_notebook_writer_uses_complete_ordered_images() -> Result<()> {
             &images,
             &receipt,
             "fixture",
+            &config.personalization_snapshot()?,
             &ready,
             &mut observe,
         ) else {
@@ -760,6 +761,7 @@ fn whole_notebook_writer_uses_complete_ordered_images() -> Result<()> {
         &images,
         &receipt,
         "fixture",
+        &config.personalization_snapshot()?,
         &revised_scope,
         &mut || Ok(revised_source.clone()),
     ) else {
@@ -796,6 +798,7 @@ fn whole_notebook_writer_uses_complete_ordered_images() -> Result<()> {
             &images,
             &receipt,
             "fixture",
+            &config.personalization_snapshot()?,
             &unavailable,
             &mut observe,
         ) else {
@@ -841,6 +844,7 @@ fn whole_notebook_writer_uses_complete_ordered_images() -> Result<()> {
             &images,
             &receipt,
             "fixture",
+            &config.personalization_snapshot()?,
             &interrupted,
             &mut || {
                 if streaming.get() {
@@ -887,6 +891,7 @@ fn whole_notebook_writer_uses_complete_ordered_images() -> Result<()> {
             &images,
             &receipt,
             "fixture",
+            &config.personalization_snapshot()?,
             &interrupted,
             &mut observe_until_publication,
         )?;
@@ -913,6 +918,7 @@ fn whole_notebook_writer_uses_complete_ordered_images() -> Result<()> {
         &images,
         &receipt,
         "fixture",
+        &config.personalization_snapshot()?,
         &ready,
         &mut observe,
     )?;
@@ -1097,6 +1103,7 @@ fn whole_notebook_writer_batches_ocr_before_planning_one_complete_draft() -> Res
             &images,
             &receipt,
             "fixture",
+            &config.personalization_snapshot()?,
             &refused,
             &mut || Ok(source.clone()),
         )
@@ -1134,6 +1141,7 @@ fn whole_notebook_writer_batches_ocr_before_planning_one_complete_draft() -> Res
         &images,
         &receipt,
         "fixture",
+        &config.personalization_snapshot()?,
         &ready,
         &mut || Ok(source.clone()),
     )?;
@@ -1261,6 +1269,7 @@ fn whole_notebook_writer_uses_confirmed_handwriting_only_in_ocr_batches() -> Res
             &images,
             &receipt,
             "fixture",
+            &config.personalization_snapshot()?,
             &request,
             &mut || Ok(source.clone()),
         )?;
@@ -1427,6 +1436,7 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
         &mut model,
         &request,
         Some(frozen.clone()),
+        &config.personalization_snapshot()?,
         &admitted,
         &mut observe,
     )?;
@@ -1545,6 +1555,7 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
                 &mut model,
                 &request,
                 Some(frozen),
+                &config.personalization_snapshot()?,
                 &repeated,
                 &mut observe
             )
@@ -1592,11 +1603,18 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
         })),
         ..Model::default()
     };
-    let (refused, output) =
-        dispatch.notebook(&ledger, &mut late, &request, None, &refinement, &mut || {
+    let (refused, output) = dispatch.notebook(
+        &ledger,
+        &mut late,
+        &request,
+        None,
+        &config.personalization_snapshot()?,
+        &refinement,
+        &mut || {
             ensure!(!cancel.get(), "simulated notebook cancellation");
             Ok(source.clone())
-        })?;
+        },
+    )?;
     ensure!(
         refused.status == Status::Canceled && output.is_none() && late.seen.len() == 1,
         "canceled notebook refinement continued"

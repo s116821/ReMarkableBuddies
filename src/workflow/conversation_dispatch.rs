@@ -260,7 +260,7 @@ impl<'a> Dispatch<'a> {
             );
         }
         admitted.check(ledger, observe)?;
-        let preference = self.config.personalization_snapshot()?;
+        let preference = self.config.request_personalization()?;
         let mut canceled = || !observe().is_ok_and(|current| current == admitted.source);
         let (report, selection) = if let Some(provider) = self.memory.as_deref() {
             writer::run_receiving_with_memory(
@@ -314,6 +314,7 @@ impl<'a> Dispatch<'a> {
             "invalid Reader request"
         );
         admitted.check(ledger, observe)?;
+        let preference = self.config.request_personalization()?;
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let installed_binding = match ledger.inspect_page_association(
             admitted.conversation,
@@ -430,7 +431,7 @@ impl<'a> Dispatch<'a> {
             bound_page
                 .as_ref()
                 .map(|source| (&persisted_user, source.as_ref())),
-            &self.config.personalization_snapshot()?,
+            &preference,
             self.memory
                 .as_deref()
                 .map(|provider| (provider, memory_document, timestamp)),
@@ -508,6 +509,7 @@ impl<'a> Dispatch<'a> {
         research: FollowupResearch<'_>,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
+        let preference = self.config.request_personalization()?;
         self.reader_with_original(
             ledger,
             engine,
@@ -517,6 +519,7 @@ impl<'a> Dispatch<'a> {
             source,
             original,
             None,
+            &preference,
             research,
             observe,
         )
@@ -539,6 +542,7 @@ impl<'a> Dispatch<'a> {
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         admitted.check(ledger, observe)?;
+        let preference = self.config.request_personalization()?;
         let mut check = |_| {
             research.check(admitted, request)?;
             (notebook.check)()
@@ -561,6 +565,7 @@ impl<'a> Dispatch<'a> {
             source,
             Some(retrieval),
             Some(&original),
+            &preference,
             research,
             observe,
         )
@@ -577,6 +582,7 @@ impl<'a> Dispatch<'a> {
         source: SourceDirective,
         original: Option<FollowupSource<'_>>,
         notebook: Option<&SuppliedNotebook<'_>>,
+        preference: &crate::config::PersonalizationSnapshot,
         research: FollowupResearch<'_>,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
@@ -694,6 +700,7 @@ impl<'a> Dispatch<'a> {
             engine,
             context,
             self.config,
+            preference,
             self.memory.as_deref(),
             timestamp,
             policy,
@@ -746,6 +753,7 @@ impl<'a> Dispatch<'a> {
         images: &OrderedNotebookImages<'_>,
         receipt: &NotebookSourceReceipt,
         model_profile: &str,
+        preference: &crate::config::PersonalizationSnapshot,
         admitted: &RequestScope,
         visit: &mut dyn NotebookVisit,
     ) -> Result<(writer::notebook::runner::Report, Option<PendingOutput>)> {
@@ -820,15 +828,25 @@ impl<'a> Dispatch<'a> {
         drop(handwriting);
         let bytes = serde_json::to_vec(&normalized)?;
         let frozen = ValidatedNotebook::from_bytes(&bytes, &crate::storage::digest(&bytes))?;
-        self.notebook(ledger, engine, &request, Some(frozen), admitted, visit)
+        self.notebook(
+            ledger,
+            engine,
+            &request,
+            Some(frozen),
+            preference,
+            admitted,
+            visit,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn notebook<E: LLMEngine>(
         &self,
         ledger: &Ledger,
         engine: &mut E,
         request: &writer::notebook::command::Request,
         frozen: Option<writer::notebook::ValidatedNotebook>,
+        preference: &crate::config::PersonalizationSnapshot,
         admitted: &RequestScope,
         visit: &mut dyn NotebookVisit,
     ) -> Result<(writer::notebook::runner::Report, Option<PendingOutput>)> {
@@ -844,7 +862,7 @@ impl<'a> Dispatch<'a> {
         let input = command::prepare_receiving(
             ledger,
             request,
-            &self.config.personalization_snapshot()?,
+            preference,
             frozen,
             &admitted.root,
             admitted.source.document,

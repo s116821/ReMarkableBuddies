@@ -131,6 +131,9 @@ pub fn run<E: LLMEngine>(
     let Some(owner) = Owner::acquire(ledger.store()) else {
         return report(input, Status::Busy, None);
     };
+    let Ok(personalization) = config.personalization_snapshot() else {
+        return report(input, Status::Refused, Some(Failure::InvalidInput));
+    };
     let mut produced = None;
     run_owned(
         ledger,
@@ -139,6 +142,7 @@ pub fn run<E: LLMEngine>(
         canceled,
         TargetRun {
             config,
+            personalization: &personalization,
             model_profile,
             owner: &owner,
             deadline,
@@ -150,6 +154,7 @@ pub fn run<E: LLMEngine>(
 }
 pub(crate) struct TargetRun<'a, 'store> {
     pub(crate) config: &'a Config,
+    pub(crate) personalization: &'a crate::config::PersonalizationSnapshot,
     pub(crate) model_profile: &'a str,
     pub(crate) owner: &'a Owner<'store>,
     pub(crate) deadline: Instant,
@@ -166,6 +171,7 @@ pub(crate) fn run_owned<E: LLMEngine>(
 ) -> Report {
     let TargetRun {
         config,
+        personalization,
         model_profile,
         owner,
         deadline,
@@ -363,7 +369,6 @@ pub(crate) fn run_owned<E: LLMEngine>(
             selection: TextScope::Page { page: 1 },
             guidance,
         };
-        let preference = config.personalization_snapshot()?;
         // Writer's own preparation advances root and pins its exact regional source.
         // From this point its existing currentness guard owns root progression.
         let expected = frame.expected_root();
@@ -374,7 +379,7 @@ pub(crate) fn run_owned<E: LLMEngine>(
             &mut generation,
             &request,
             super::ReceivingPreferences {
-                personalization: &preference,
+                personalization,
                 memory: dispatch
                     .local_memory()
                     .as_deref()

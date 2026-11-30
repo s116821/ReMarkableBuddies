@@ -131,6 +131,7 @@ pub(in crate::workflow) fn answer(
     engine: &mut dyn LLMEngine,
     context: FrozenRequestContext,
     config: &Config,
+    preference: &crate::config::PersonalizationSnapshot,
     memory: Option<&LocalMemory>,
     timestamp: u64,
     policy: ResearchPolicy,
@@ -138,7 +139,6 @@ pub(in crate::workflow) fn answer(
     check: &impl Fn() -> Result<()>,
     submit: impl Fn(&mut dyn FnMut() -> Result<()>) -> Result<()>,
 ) -> Result<String> {
-    let preference = config.personalization_snapshot()?;
     let count = |text: &str| Ok(text.len());
     check()?;
     let images = FollowupAttachments::acquire(
@@ -224,7 +224,7 @@ pub(in crate::workflow) fn answer(
             &context,
             engine,
             &images,
-            &preference,
+            preference,
             count,
             &mut |_| check(),
             handoff,

@@ -164,10 +164,10 @@ impl Config {
     }
 
     pub(crate) fn saved_revision(&self) -> Option<SavedRevision> {
-        let (path, sha256) = self.source_snapshot.as_ref()?.fingerprint();
+        let source = self.source_snapshot.as_ref()?;
+        source.fingerprint().1?;
         Some(SavedRevision {
-            path: path.into(),
-            sha256: sha256?.into(),
+            source: source.clone(),
         })
     }
 
@@ -277,6 +277,15 @@ impl Config {
         self.personalization.snapshot()
     }
 
+    pub(crate) fn request_personalization(&self) -> Result<PersonalizationSnapshot> {
+        // Admission observes only the startup preference or a verified edit
+        // published by this Store owner. File IO never holds the preference lock.
+        self.source_snapshot
+            .as_ref()
+            .and_then(SourceSnapshot::live_preference)
+            .map_or_else(|| self.personalization_snapshot(), Ok)
+    }
+
     /// Pure saved declaration/default capture; no file or runtime lookup.
     pub fn research_policy_snapshot(&self) -> Result<research_settings::ResearchPolicySnapshot> {
         research_settings::ResearchPolicySnapshot::capture(self)
@@ -286,15 +295,13 @@ impl Config {
 #[derive(Clone)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct SavedRevision {
-    path: PathBuf,
-    sha256: String,
+    source: SourceSnapshot,
 }
 
 impl SavedRevision {
     #[cfg(target_os = "linux")]
     pub(crate) fn current(&self) -> bool {
-        files::read(&self.path, MAX_RECORD as u64)
-            .is_ok_and(|bytes| crate::storage::digest(&bytes) == self.sha256)
+        self.source.current()
     }
 }
 

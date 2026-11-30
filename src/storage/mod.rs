@@ -50,7 +50,7 @@ impl std::fmt::Display for Conflict {
 }
 impl std::error::Error for Conflict {}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct StorePaths {
     pub data: PathBuf,

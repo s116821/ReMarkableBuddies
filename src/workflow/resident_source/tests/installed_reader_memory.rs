@@ -225,10 +225,14 @@ fn installed_reader_uses_only_its_notebook_and_global_memory_after_transcription
         check_captured_page(case)
             .with_context(|| format!("Captured notebook Reader case {case:?}"))?;
     }
-    check_bound_reader_page(BoundStart::Original)
-        .context("Reader on an adjacent and current bound page")?;
     check_bound_reader_page(BoundStart::Legacy).context("Reader with a legacy original capture")?;
     check_bound_reader_page(BoundStart::Blank).context("Reader after blank start")
+}
+
+#[test]
+fn installed_reader_applies_live_personalization_on_the_next_request() -> Result<()> {
+    check_bound_reader_page(BoundStart::Original)
+        .context("Reader on an adjacent and current bound page")
 }
 
 #[test]
@@ -398,6 +402,11 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
     seed_memory(&store, profile, document)?;
     config.memory.enabled = true;
     config.memory.profile = Some(profile);
+    let path = base.join("config.json");
+    let raw = serde_json::to_value(&config)?;
+    std::fs::write(&path, serde_json::to_vec(&raw)?)?;
+    let config = crate::config::Config::load(Some(path.clone()))?;
+    let live = crate::config::personalization::start_live(&config, store.clone())?;
     let calls = Rc::new(RefCell::new(vec![]));
     let model = ReaderModel {
         parts: vec![],
@@ -451,7 +460,7 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
             crate::conversation::feedback::describe_stored(&ledger, conversation, fact.id)?.code,
             "RMB-RESPONSE-UNAVAILABLE",
         );
-        drop((dispatch, reader, ledger, store));
+        drop((live, dispatch, reader, ledger, store));
         std::fs::remove_dir_all(base)?;
         return Ok(());
     }
@@ -483,11 +492,41 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
             std::fs::write(&position, b"buddy")?;
             continue;
         }
+        let preference = if start == BoundStart::Original {
+            // Use the negotiated maintenance path while Reader retains the Store.
+            if round == 2 {
+                use crate::config::personalization::{fixture_edit_live, Operation};
+                fixture_edit_live(&path, Operation::Disable, None)?;
+                None
+            } else {
+                let text = if round == 0 {
+                    "Brief answers."
+                } else {
+                    "Include units.\nUse α."
+                };
+                crate::config::personalization::fixture_save_live(&path, text)?;
+                Some(text)
+            }
+        } else {
+            None
+        };
         reader.run_iteration_with_trigger(true, Some(&dispatch), Some(&config))?;
         let frames = std::mem::take(&mut *calls.borrow_mut());
         let [analysis, verification, answer] = frames.as_slice() else {
             anyhow::bail!("Expected two readings and an answer for round {round}");
         };
+        if let Some(preference) = preference {
+            let prompt = format!("PERSONALIZATION: {}", serde_json::to_string(preference)?);
+            for frame in [analysis, verification] {
+                assert!(frame.0.iter().all(|part| !part.contains(preference)));
+            }
+            assert_eq!(answer.0.iter().filter(|part| **part == prompt).count(), 1);
+        } else {
+            assert!(answer
+                .0
+                .iter()
+                .all(|part| !part.starts_with("PERSONALIZATION:")));
+        }
         assert_eq!(analysis.1, verification.1);
         let payload: Value = serde_json::from_str(&answer.0[1])?;
         let request = &payload["context"]["request_context"];
@@ -545,7 +584,7 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
             .count(),
         2
     );
-    drop((dispatch, reader, ledger, store));
+    drop((live, dispatch, reader, ledger, store));
     std::fs::remove_dir_all(base)?;
     Ok(())
 }

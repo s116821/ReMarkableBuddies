@@ -698,7 +698,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(operation) = args.personalization_operation {
-        let report = config::personalization::run(
+        let report = config::personalization::run_command(
             operation,
             std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into),
             &mut std::io::stdin().lock(),
@@ -882,6 +882,18 @@ fn main() -> Result<()> {
     let mut orchestrator = Orchestrator::new(workflow, llm, ledger);
     orchestrator.set_personalization(personalization);
     orchestrator.set_subject_memory(reader_memory);
+    #[cfg(target_os = "linux")]
+    let _live_personalization = if route == RuntimeRoute::OrdinaryLocal {
+        match config::personalization::start_live(&config, store) {
+            Ok(owner) => Some(owner),
+            Err(_) => {
+                log::debug!("Live personalization editor unavailable");
+                None
+            }
+        }
+    } else {
+        None
+    };
     info!("Initialization complete; starting main loop");
     match dispatch {
         None => orchestrator.run_reader_loop(&config),

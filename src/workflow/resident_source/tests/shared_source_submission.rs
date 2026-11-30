@@ -1780,7 +1780,11 @@ struct PageFirstModel {
     fail_source_readback: Option<Arc<Store>>,
     marked_arithmetic_question: bool,
     fresh_page: bool,
+    preference_file: Option<std::path::PathBuf>,
 }
+
+const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
+const IN_FLIGHT_WRITER_EDIT: &str = "Use a different style.";
 
 const ARITHMETIC_QUESTION: &str = "What is the answer to this?";
 const ARITHMETIC_PROPOSAL: &str = "\
@@ -1828,6 +1832,9 @@ impl crate::LLMEngine for PageFirstModel {
     fn execute(&mut self) -> Result<String> {
         if self.first {
             self.first = false;
+            if let Some(path) = &self.preference_file {
+                crate::config::personalization::fixture_save_live(path, IN_FLIGHT_WRITER_EDIT)?;
+            }
             // Keep the response gated on an independent resident Observe.
             // The old router-first order reaches this gate before the marker.
             let opened = std::fs::read_to_string(&self.observed_open_page)
@@ -1843,6 +1850,23 @@ impl crate::LLMEngine for PageFirstModel {
                     store.set_fault(crate::storage::Fault::ReadObject)?;
                 }
             }
+        }
+        if self.preference_file.is_some() {
+            let snapshot =
+                crate::config::personalization::receiving_prompt_part(NEXT_WRITER_PREFERENCE);
+            assert_eq!(
+                self.inner
+                    .text
+                    .iter()
+                    .filter(|part| **part == snapshot)
+                    .count(),
+                usize::from(self.inner.steps.get() == 2),
+            );
+            assert!(self
+                .inner
+                .text
+                .iter()
+                .all(|part| !part.contains(IN_FLIGHT_WRITER_EDIT)));
         }
         if self.inner.steps.get() == 3 {
             if let Some(switch) = &self.switch_to_source {
@@ -1924,117 +1948,147 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
     use SubmissionFailure::{
         CircledOperandAsRequest, MarkedVerificationRefused, Provider, SourceReadback,
     };
-    for (only_mode, submission, reuse, switch_page, failure, after_oversized) in [
-        (
-            Some(Mode::Reader),
-            Submission::Reader,
-            false,
-            false,
-            None,
-            None,
-        ),
-        (
-            Some(Mode::Writer),
-            Submission::Reader,
-            false,
-            false,
-            None,
-            None,
-        ),
-        (None, Submission::Reader, false, false, None, None),
-        (None, Submission::Reader, true, false, None, None),
-        (None, Submission::Unclear, false, false, None, None),
-        (
-            None,
-            Submission::Circled(Circled::MissingOutline),
-            false,
-            false,
-            None,
-            None,
-        ),
-        (None, Submission::CurrentPage, false, false, None, None),
-        (None, Submission::Reader, false, true, None, None),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(Provider(0)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(Provider(1)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(Provider(2)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(MarkedVerificationRefused),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(Provider(3)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(CircledOperandAsRequest),
-            None,
-        ),
-        (
-            None,
-            Submission::CurrentPage,
-            false,
-            false,
-            Some(Provider(1)),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            Some(SourceReadback),
-            None,
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            None,
-            Some(OversizedObservation::NativeRefusal),
-        ),
-        (
-            None,
-            Submission::Reader,
-            false,
-            false,
-            None,
-            Some(OversizedObservation::FullOrder),
-        ),
-    ] {
+    check_ordinary_submissions(
+        [
+            (
+                Some(Mode::Reader),
+                Submission::Reader,
+                false,
+                false,
+                None,
+                None,
+            ),
+            (
+                Some(Mode::Writer),
+                Submission::Reader,
+                false,
+                false,
+                None,
+                None,
+            ),
+            (None, Submission::Reader, false, false, None, None),
+            (None, Submission::Reader, true, false, None, None),
+            (None, Submission::Unclear, false, false, None, None),
+            (
+                None,
+                Submission::Circled(Circled::MissingOutline),
+                false,
+                false,
+                None,
+                None,
+            ),
+            (None, Submission::CurrentPage, false, false, None, None),
+            (None, Submission::Reader, false, true, None, None),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(Provider(0)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(Provider(1)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(Provider(2)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(MarkedVerificationRefused),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(Provider(3)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(CircledOperandAsRequest),
+                None,
+            ),
+            (
+                None,
+                Submission::CurrentPage,
+                false,
+                false,
+                Some(Provider(1)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SourceReadback),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                None,
+                Some(OversizedObservation::NativeRefusal),
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                None,
+                Some(OversizedObservation::FullOrder),
+            ),
+        ],
+        false,
+    )
+}
+
+#[test]
+fn installed_writer_keeps_its_preference_during_a_live_save() -> Result<()> {
+    check_ordinary_submissions(
+        [(None, Submission::CurrentPage, false, false, None, None)],
+        true,
+    )
+}
+
+type SubmissionCase = (
+    Option<Mode>,
+    Submission,
+    bool,
+    bool,
+    Option<SubmissionFailure>,
+    Option<OversizedObservation>,
+);
+
+fn check_ordinary_submissions(
+    cases: impl IntoIterator<Item = SubmissionCase>,
+    edit_preference: bool,
+) -> Result<()> {
+    use SubmissionFailure::{
+        CircledOperandAsRequest, MarkedVerificationRefused, Provider, SourceReadback,
+    };
+    for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
         let refuse_at = match failure {
             Some(Provider(step)) => Some(step),
             Some(MarkedVerificationRefused) => Some(2),
@@ -2050,7 +2104,7 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
         let mode = "reconnect-source-handoff-open-first";
         let base =
             std::env::temp_dir().join(format!("open-before-model-{}", ConversationId::new_v4()));
-        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+        let raw = serde_json::json!({
             "paths": StorePaths {
                 data: base.join("data"),
                 cache: base.join("cache"),
@@ -2058,7 +2112,11 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             },
             "research_policy": "disabled",
             "product_settings": { "reader_enabled": reader_enabled, "writer_enabled": writer_enabled }
-        }))?;
+        });
+        std::fs::create_dir(&base)?;
+        let config_path = base.join("config.json");
+        crate::storage::files::atomic(&config_path, &serde_json::to_vec(&raw)?)?;
+        let config = crate::config::Config::load(Some(config_path.clone()))?;
         let store = Arc::new(Store::open(config.paths.clone())?);
         let ledger = Ledger::new(store.clone());
         let (mut workflow, events, _notify) =
@@ -2170,9 +2228,20 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             fail_source_readback: readback_failed.then(|| store.clone()),
             marked_arithmetic_question,
             fresh_page: !reuse,
+            preference_file: edit_preference.then(|| config_path.clone()),
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
+        let live = if edit_preference {
+            let endpoint = crate::config::personalization::start_live(&config, store.clone())?;
+            crate::config::personalization::fixture_save_live(
+                &config_path,
+                NEXT_WRITER_PREFERENCE,
+            )?;
+            Some(endpoint)
+        } else {
+            None
+        };
         if let Some((observation, path)) = oversized_source {
             let error = service
                 .run_iteration_with_trigger(false, Some(&dispatch), Some(&config))
@@ -2426,7 +2495,7 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 if target.page.as_bytes() == opened.as_bytes())
             );
         }
-        drop((service, dispatch, ledger, store));
+        drop((live, service, dispatch, ledger, store));
         std::fs::remove_dir_all(base)?;
     }
     Ok(())
