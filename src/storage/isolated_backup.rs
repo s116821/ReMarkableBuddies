@@ -301,8 +301,17 @@ impl Store {
         &self,
         path: &Path,
         staging: &Path,
+        expected: Option<&PublicationSource>,
     ) -> Result<()> {
-        capture_saved(self, path, staging).map(|_| ())
+        let (canonical, sha256, _) = capture_saved(self, path, staging)?;
+        if let Some(source) = expected {
+            ensure!(
+                source.config_sha256 == sha256
+                    && source.config_path == digest(&serde_json::to_vec(&canonical)?),
+                "saved backup configuration changed during validation"
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn ordinary_isolated_family(&self) -> Result<bool> {

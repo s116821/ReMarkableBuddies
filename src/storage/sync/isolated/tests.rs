@@ -718,6 +718,33 @@ fn live_preference_save_before_capture_allows_the_next_backup_after_restart() {
 }
 
 #[test]
+fn config_restored_after_sampling_keeps_the_original_reservation() {
+    let local = Local::new();
+    local.commit();
+    let mut engine = local.engine(local.group).unwrap();
+    assert_eq!(engine.step().unwrap(), Status::Pending);
+    let original = engine.state.attempt.as_ref().unwrap().clone();
+    let path = engine.saved_config.clone();
+    let exact = fs::read(&path).unwrap();
+    let mut edited = exact.clone();
+    edited.push(b'\n');
+    fs::write(&path, edited).unwrap();
+    let requests = local.wire.requests();
+
+    let status = engine
+        .stage_after_check(&original, || {
+            fs::write(&path, exact)?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(status, Status::Pending);
+    assert_eq!(engine.state.attempt.as_ref().unwrap().id, original.id);
+    assert_eq!(local.wire.requests(), requests);
+    Local::finish(&mut engine);
+    assert_eq!(engine.state.settled_stage, Some(original.id));
+}
+
+#[test]
 fn invalid_saved_config_preserves_the_uncaptured_attempt() {
     let local = Local::new();
     local.commit();

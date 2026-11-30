@@ -337,10 +337,11 @@ impl Engine {
 
     fn authorized(&mut self) -> Result<()> {
         if self.qualified_root {
-            integrity(
-                self.store
-                    .check_isolated_saved_config(&self.saved_config, &self.staging),
-            )?;
+            integrity(self.store.check_isolated_saved_config(
+                &self.saved_config,
+                &self.staging,
+                None,
+            ))?;
             self.transport.qualify_isolated_grant(&self.binding.grant)?;
             if !self
                 .transport
@@ -449,7 +450,7 @@ impl Engine {
     fn stage_after_check(
         &mut self,
         attempt: &Attempt,
-        before_capture: impl FnOnce() -> Result<()>,
+        after_source_read: impl FnOnce() -> Result<()>,
     ) -> Result<Status> {
         let root = self.staging.join(attempt.id.to_string());
         if !integrity(absent(&root))? {
@@ -462,12 +463,13 @@ impl Engine {
             return Ok(Status::Pending);
         };
         self.stale = !attempt.source.same_generation_and_config(&current);
+        after_source_read()?;
         if self.stale {
             if current.generation == attempt.source.generation
                 && current.config_path == attempt.source.config_path
                 && self
                     .store
-                    .check_isolated_saved_config(&self.saved_config, &self.staging)
+                    .check_isolated_saved_config(&self.saved_config, &self.staging, Some(&current))
                     .is_ok()
             {
                 // No package or provider IDs exist yet. Reserve the edited
@@ -477,7 +479,6 @@ impl Engine {
             }
             return Ok(Status::Pending);
         }
-        before_capture()?;
         let captured = self.store.freeze_isolated_package(
             &self.lease,
             &root,
