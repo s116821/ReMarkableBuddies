@@ -510,6 +510,18 @@ impl RegionSource {
             {
                 "notebook-ocr-confirmed-v2:"
             }
+            (Some(1), Some("transcribe-writer-region-guidance-v1"))
+                if profile.get("confirmed_context").is_none()
+                    && self.normalized.guidance.is_some() =>
+            {
+                "notebook-ocr-writer-region-guidance-v1:"
+            }
+            (Some(2), Some("transcribe-writer-region-guidance-confirmed-v1"))
+                if profile["confirmed_context"].is_object()
+                    && self.normalized.guidance.is_some() =>
+            {
+                "notebook-ocr-writer-region-guidance-confirmed-v1:"
+            }
             _ => anyhow::bail!("region requires complete-image normalization profile"),
         };
         ensure!(
@@ -885,10 +897,13 @@ impl TargetView {
 /// Original-frame geometry contract shared by Reader and fresh Writer.
 pub(crate) const GEOMETRY_CONTRACT: &str = "Also emit one TARGET_JSON: line before --- with strict JSON {\"subject\":\"concise selected concept\",\"geometry\":{\"components\":[[[0,0],[1000000,0],[1000000,1000000],[0,1000000]]]},\"understanding\":{\"status\":\"interpreted\"}}. Replace the example polygon with the actual selected-content boundary; coordinates are integers on the full-page original image, top-left origin, normalized edge scale 1000000. The overview is a full-frame resize, so normalized coordinates map directly to the original. Exclude the handwritten instruction/question. At most 8 simple polygons, 3..64 vertices each, 512 total; canonical positive image-axis shoelace orientation, lexicographically first start and sorted components. Do not expand a point into a guessed rectangle. Subject is one line <=512 UTF-8 bytes. If the target is ambiguous return geometry:null and understanding:{\"status\":\"uncertain\",\"reason\":\"brief uncertainty\"}. The subject is inference, not confirmed transcription.";
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "development-resident-bootstrap",
-    feature = "development-input-diagnostics"
+#[cfg(any(
+    test,
+    all(
+        target_os = "linux",
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    )
 ))]
 pub(crate) fn candidate_geometry_contract() -> &'static str {
     // Reader retains its exact wire-header instruction; Writer requests just the

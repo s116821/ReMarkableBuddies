@@ -259,7 +259,9 @@ pub(crate) fn run_owned<E: LLMEngine>(
             bytes: masked.len() as u64,
             media_type: "image/png".into(),
         };
-        let admitted = notebook::admit_target(1, masked.clone(), &mut |_| progress())?;
+        let marked_guidance = accepted.and(guidance.as_deref());
+        let admitted = notebook::admit_target(1, masked.clone(), &mut |_| progress())?
+            .with_marked_writer_guidance(marked_guidance);
         let capture = dispatch.handwriting_runtime(ledger)?.map(|runtime| {
             runtime.capture(
                 ledger.store(),

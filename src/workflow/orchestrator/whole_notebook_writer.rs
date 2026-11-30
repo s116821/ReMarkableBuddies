@@ -38,6 +38,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     pub(super) fn run_resident_whole_notebook_writer(
         &mut self,
         request: String,
+        guidance: Option<String>,
         capture: &ResidentSourceCapture,
         dispatch: &Dispatch<'_>,
         export: Option<NoteExport>,
@@ -144,6 +145,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &self.ledger,
                 &mut engine,
                 &request,
+                guidance.as_deref(),
                 images,
                 &receipt,
                 model_profile,

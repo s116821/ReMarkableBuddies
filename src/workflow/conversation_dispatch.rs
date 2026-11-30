@@ -750,6 +750,7 @@ impl<'a> Dispatch<'a> {
         ledger: &Ledger,
         engine: &mut E,
         text: &str,
+        guidance: Option<&str>,
         images: &OrderedNotebookImages<'_>,
         receipt: &NotebookSourceReceipt,
         model_profile: &str,
@@ -777,6 +778,7 @@ impl<'a> Dispatch<'a> {
             conversation: admitted.conversation,
             operation: admitted.operation,
             request: text.into(),
+            guidance: guidance.map(str::to_owned),
         };
         request.preflight()?;
         admitted.check(ledger, &mut || visit.observe())?;
@@ -808,6 +810,7 @@ impl<'a> Dispatch<'a> {
         );
         let normalized = originals.normalize(
             model_profile,
+            guidance,
             handwriting
                 .as_ref()
                 .and_then(|capture| capture.context.as_deref()),
