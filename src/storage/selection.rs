@@ -506,7 +506,7 @@ pub(crate) fn refuse_selected_maintenance(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn recover_selected(root: &Path, generation: Uuid) -> Result<Vec<ValidatedManifest>> {
+pub(super) fn recover_selected(root: &Path, generation: Uuid) -> Result<Vec<IndexBatch>> {
     let mut pending = Vec::new();
     let directory = root.join("selections");
     files::safe_path(&directory)?;
@@ -525,7 +525,7 @@ pub(crate) fn recover_selected(root: &Path, generation: Uuid) -> Result<Vec<Vali
         );
         let scope = current.scope.clone();
         for transaction in publication::history(root, generation, &scope, current)? {
-            pending.extend(publication::validate_closure(root, &transaction)?);
+            pending.push(publication::validate_index_batch(root, &transaction)?);
         }
     }
     Ok(pending)

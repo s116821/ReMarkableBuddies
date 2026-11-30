@@ -206,6 +206,29 @@ pub(super) fn validate_closure_with_budget(
     closure_index(&unique.into_values().collect::<Vec<_>>(), false)?;
     Ok(parts)
 }
+pub(super) fn validate_index_batch(
+    root: &Path,
+    transaction: &SelectionTransaction,
+) -> Result<IndexBatch> {
+    let mut manifests = BTreeMap::new();
+    let mut unique = BTreeMap::new();
+    for (manifest, records) in validate_closure(root, transaction)? {
+        if let Some(prior) = manifests.get(&manifest.transaction_id) {
+            ensure!(prior == &manifest, "selection manifest identity collision");
+        }
+        manifests.insert(manifest.transaction_id, manifest);
+        for record in records {
+            unique.insert(record.0.revision_id, record);
+        }
+    }
+    // A retained revision can depend on a parent in another manifest. The
+    // whole closure is one index update, with each manifest's refs kept intact.
+    Ok(IndexBatch {
+        manifests: manifests.into_values().collect(),
+        records: unique.into_values().collect(),
+    })
+}
+
 pub(super) fn request(
     kind: &str,
     scope: &SelectionScope,
@@ -468,23 +491,12 @@ impl Store {
             files::object(&root.join("objects").join(&hash), &hash, &bytes)?;
         }
         Self::trip(inner, Fault::AfterObjects)?;
-        let mut manifests = Vec::new();
-        let mut unique = BTreeMap::new();
-        for (manifest, records) in validate_closure(root, &transaction)? {
-            manifests.push(manifest);
-            for record in records {
-                unique.insert(record.0.revision_id, record);
-            }
-        }
-        // A retained revision can name a parent in a later manifest. Validate and
-        // publish the same set of revisions as one batch, keeping each manifest's refs.
-        let records: Vec<_> = unique.into_values().collect();
-        Self::can_apply(&inner.index, &records)?;
-        for manifest in &manifests {
-            if let Some(prior) = inner.index.manifests.get(&manifest.transaction_id) {
-                ensure!(prior == manifest, "selection manifest identity collision");
-            }
-        }
+        let batch = validate_index_batch(root, &transaction)?;
+        Self::can_apply(&inner.index, &batch.records)?;
+        ensure!(
+            batch.manifest_ids_match(&inner.index),
+            "selection manifest identity collision"
+        );
         files::directory(&root.join("selections"))?;
         files::directory(&root.join("selection-history"))?;
         if let Some(previous) = previous {
@@ -507,7 +519,7 @@ impl Store {
             inner.index = self.recover(inner.generation)?;
             return Err(error);
         }
-        Self::apply_index(&mut inner.index, manifests, records);
+        Self::apply_index(&mut inner.index, batch.manifests, batch.records);
         Self::trip(inner, Fault::AfterCommit)?;
         Self::trip(inner, Fault::AfterActivation)?;
         receipt(transaction, false)
