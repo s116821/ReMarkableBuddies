@@ -65,6 +65,7 @@ impl Drop for Local {
 }
 struct Reply {
     body: Option<String>,
+    finish_reason: &'static str,
     hook: Option<Box<dyn FnOnce() + Send>>,
 }
 struct Api {
@@ -121,14 +122,22 @@ impl Api {
                     .lock()
                     .unwrap()
                     .push(serde_json::from_slice(&bytes[end..end + size]).unwrap());
-                let Reply { body, hook } = replies
+                let Reply {
+                    body,
+                    finish_reason,
+                    hook,
+                } = replies
                     .pop_front()
                     .expect("unexpected additional provider dispatch");
                 if let Some(hook) = hook {
                     hook()
                 }
                 if let Some(body) = body {
-                    let response = json!({"choices":[{"message":{"content":body}}]}).to_string();
+                    let response = json!({"choices":[{
+                        "message": {"content": body},
+                        "finish_reason": finish_reason
+                    }]})
+                    .to_string();
                     let _=write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response);
                 }
             }
@@ -167,6 +176,7 @@ impl Drop for Api {
 fn reply(body: &str) -> Reply {
     Reply {
         body: Some(body.into()),
+        finish_reason: "stop",
         hook: None,
     }
 }
@@ -553,6 +563,7 @@ fn shared_store_excludes_overlapping_provider_invocations() {
     let (release, go) = mpsc::channel();
     let api = Api::new(vec![Reply {
         body: Some("# Note\n\nx = 7 (page 1).".into()),
+        finish_reason: "stop",
         hook: Some(Box::new(move || {
             entered.send(()).unwrap();
             go.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -594,6 +605,7 @@ fn cancellation_and_invalid_or_lost_provider_replies_never_become_drafts() {
         };
         let api = Api::new(vec![Reply {
             body,
+            finish_reason: "stop",
             hook: if case == 0 {
                 Some(Box::new(move || flag.store(true, Ordering::Release)))
             } else {
@@ -635,6 +647,7 @@ fn unrelated_root_change_refuses_a_late_result() {
     let other = Ledger::new(ledger.store().clone());
     let api = Api::new(vec![Reply {
         body: Some("# Stale\n\nMust not publish.".into()),
+        finish_reason: "stop",
         hook: Some(Box::new(move || {
             let t = Turn {
                 id: Uuid::new_v4(),
@@ -913,7 +926,13 @@ fn actual_one_shot_command_generates_then_prepares_without_model_credentials() {
     };
     let path = local.0.join("config.json");
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let api = Api::new(vec![reply("# Command note\n\nx = 7 (page 1).")]);
+    let api = Api::new(vec![
+        reply("# Command note\n\nx = 7 (page 1)."),
+        Reply {
+            finish_reason: "length",
+            ..reply("# Command note\n\nThe important exception is")
+        },
+    ]);
     let invoke = |request: &Request, with_model: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_reader-buddy"));
         command
@@ -946,19 +965,36 @@ fn actual_one_shot_command_generates_then_prepares_without_model_credentials() {
     let generated = invoke(&request(id), true);
     assert_eq!(generated["status"], "generated");
     let draft = Uuid::parse_str(generated["draft"].as_str().unwrap()).unwrap();
-    let exported = invoke(
-        &Request::PrepareExport {
-            conversation: id,
-            draft,
-            correlation: Uuid::new_v4(),
-            effect_operation: Uuid::new_v4(),
-        },
-        false,
-    );
+    let prepare = |draft| {
+        invoke(
+            &Request::PrepareExport {
+                conversation: id,
+                draft,
+                correlation: Uuid::new_v4(),
+                effect_operation: Uuid::new_v4(),
+            },
+            false,
+        )
+    };
+    let refine = Request::Refine {
+        conversation: id,
+        operation: Uuid::new_v4(),
+        request: "Include the exception.".into(),
+        draft,
+    };
+    let incomplete = invoke(&refine, true);
+    assert_eq!(incomplete["status"], "failed");
+    let failed_draft = Uuid::parse_str(incomplete["draft"].as_str().unwrap()).unwrap();
+    let refused = prepare(failed_draft);
+    assert_eq!(refused["status"], "refused");
+    assert!(refused["prepared_note"].is_null());
+    assert_eq!(invoke(&refine, true)["status"], "failed");
+
+    let exported = prepare(draft);
     assert_eq!(exported["status"], "prepared-export");
     assert_eq!(exported["prepared_note"]["title"], "Command note");
     assert_eq!(exported["prepared_note"]["markdown"], "x = 7 (page 1).");
-    assert_eq!(api.count(), 1);
+    assert_eq!(api.count(), 2);
 }
 
 #[test]

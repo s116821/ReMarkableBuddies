@@ -228,15 +228,49 @@ fn parse_response(body_text: &str) -> Result<String> {
     // Extract the response text
     let response_text = json["choices"][0]["message"]["content"]
         .as_str()
-        .ok_or_else(|| anyhow::anyhow!("No response content found"))?
-        .to_string();
+        .ok_or_else(|| anyhow::anyhow!("No response content found"))?;
 
-    Ok(response_text)
+    // Some compatible endpoints omit the finish reason. When supplied, only
+    // a normal stop completes the text; a length-limited draft can look valid.
+    if let Some(reason) = json["choices"][0].get("finish_reason") {
+        anyhow::ensure!(
+            reason.as_str() == Some("stop"),
+            "Model did not return a complete text response"
+        );
+    }
+
+    Ok(response_text.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::parse_response;
+
+    #[test]
+    fn only_complete_text_choices_are_returned_when_a_finish_reason_is_present() {
+        use serde_json::json;
+
+        let mut choice = json!({"message": {"content": "  Original wording.\n"}});
+        for reason in [
+            json!("length"),
+            json!("content_filter"),
+            json!("tool_calls"),
+            json!("function_call"),
+            json!("private-provider-reason"),
+            serde_json::Value::Null,
+        ] {
+            choice["finish_reason"] = reason;
+            let body = json!({"choices": [&choice]}).to_string();
+            let error = parse_response(&body).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Model did not return a complete text response"
+            );
+        }
+        choice["finish_reason"] = json!("stop");
+        let body = json!({"choices": [choice]}).to_string();
+        assert_eq!(parse_response(&body).unwrap(), "  Original wording.\n");
+    }
 
     #[test]
     fn response_errors_do_not_panic_or_echo_response_content() {
