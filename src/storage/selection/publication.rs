@@ -270,6 +270,7 @@ pub(super) fn validate_index_batch(
     Ok(IndexBatch {
         manifests: manifests.into_values().collect(),
         records: unique.into_values().collect(),
+        selected_publication: true,
     })
 }
 

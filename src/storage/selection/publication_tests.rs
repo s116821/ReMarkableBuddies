@@ -22,6 +22,39 @@ impl Fixture {
     fn store(&self) -> Store {
         Store::open(self.paths()).unwrap()
     }
+    fn shared_target_store(&self, scope: &SelectionScope) -> Store {
+        let base = Store::prepare_notebook(self.paths()).unwrap();
+        let mode = serde_json::to_value(base.sync_mode_snapshot().unwrap().token).unwrap();
+        let request = compound_generation::Request {
+            operation: Uuid::new_v4(),
+            actor: base.actor_id,
+            source_generation: base.inner.lock().unwrap().generation,
+            group: scope.group,
+            binding_sha256: scope.binding_sha256.clone(),
+            expected_mode: serde_json::from_value(mode).unwrap(),
+        };
+        drop(base);
+        let mut store = Store::prepare_shared_notebook(self.paths(), request).unwrap();
+        store
+            .set_sync_mode(
+                &store.sync_mode_snapshot().unwrap().token,
+                Uuid::new_v4(),
+                sync::mode::SyncModeChoice::SharedGroup {
+                    group: scope.group,
+                    binding_sha256: scope.binding_sha256.clone(),
+                    root_id: "test-root".into(),
+                },
+            )
+            .unwrap();
+        target_generation::prepare(
+            &mut store,
+            &digest(b"selected target test"),
+            target_generation::BaseKind::CompoundSelected,
+            |_| Ok(()),
+        )
+        .unwrap();
+        store
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -527,6 +560,100 @@ fn interleaved_retained_manifests_survive_reopen_and_backup() {
         Store::inspect_backup(&backup).unwrap().manifests,
         manifests.len()
     );
+}
+
+#[test]
+fn historical_target_uses_its_published_user_turn_after_reopen() {
+    use crate::conversation::{
+        target::{Action, TargetUse},
+        Mode, Outcome, Record, Role, Turn,
+    };
+
+    for retained in [false, true] {
+        let fixture = Fixture::new();
+        let scope = scope();
+        let store = fixture.shared_target_store(&scope);
+        let mut original = record(&store);
+        let mut turn = Turn {
+            id: original.record_id,
+            conversation: Uuid::new_v4(),
+            exchange: Uuid::new_v4(),
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Interpreted,
+            text: Some("Original question".into()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: 0,
+            updated_ms: 0,
+            completion: None,
+        };
+        original.payload = serde_json::to_value(Record::Turn(turn.clone())).unwrap();
+        let mut old_turn = edit(&original);
+        turn.text = Some("First edit".into());
+        old_turn.payload = serde_json::to_value(Record::Turn(turn.clone())).unwrap();
+        let mut new_turn = edit(&original);
+        turn.text = Some("Other edit".into());
+        new_turn.payload = serde_json::to_value(Record::Turn(turn.clone())).unwrap();
+
+        let mut target_use = record(&store);
+        target_use.record_id = TargetUse::id(turn.id);
+        target_use.domain_schema_version = crate::conversation::target::SCHEMA;
+        target_use.payload = serde_json::to_value(Record::TargetUse(Box::new(TargetUse {
+            id: target_use.record_id,
+            conversation: turn.conversation,
+            turn: turn.id,
+            action: Action::None,
+            target: None,
+            about: None,
+            inline_body_sha256: None,
+        })))
+        .unwrap();
+        let independent = record(&store);
+        let records = [original.clone(), old_turn, target_use.clone()];
+        let (first, objects) = if retained {
+            let (mut first, mut objects) = change(std::slice::from_ref(&independent));
+            let (manifest, more) = closure(&records, BTreeMap::new());
+            first.retained.push(manifest);
+            objects.extend(more);
+            (first, objects)
+        } else {
+            let mut selected = records.to_vec();
+            selected.push(independent.clone());
+            change(&selected)
+        };
+        let initial = store.initialize_selected(&scope, first, objects).unwrap();
+        let (missing_turn, objects) = change(std::slice::from_ref(&target_use));
+        assert!(store
+            .activate_selected(&initial.token, missing_turn, objects)
+            .is_err());
+        let (second, objects) = change(&[original, new_turn]);
+        store
+            .activate_selected(&initial.token, second, objects)
+            .unwrap();
+
+        let check = |store: &Store| {
+            assert_eq!(store.unavailable_commits().unwrap(), 0);
+            assert_eq!(
+                store.heads(Namespace::Conversation, turn.id).unwrap().len(),
+                2
+            );
+            for fact in [&independent, &target_use] {
+                assert_eq!(
+                    store
+                        .value(fact.namespace, fact.record_id)
+                        .unwrap()
+                        .unwrap()
+                        .revision_id,
+                    fact.revision_id
+                );
+            }
+        };
+        check(&store);
+        drop(store);
+        check(&fixture.store());
+    }
 }
 
 #[test]

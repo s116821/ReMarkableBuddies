@@ -652,57 +652,22 @@ impl Store {
     }
 }
 
-pub(super) fn validate_batch(index: &Index, batch: &IndexBatch) -> Result<()> {
-    if let [manifest] = batch.manifests.as_slice() {
-        return validate_records(index, &batch.records, &manifest.records);
-    }
-    if !batch
-        .records
-        .iter()
-        .any(|(e, _)| e.domain_schema_version == crate::conversation::target::SCHEMA)
-    {
-        return Ok(());
-    }
-    // A retained alternative can contain another head of the same user turn.
-    // Check each manifest's links in its own view of the previously committed index.
-    let by_hash: BTreeMap<_, _> = batch
-        .records
-        .iter()
-        .map(|record| (record.1.as_str(), record))
-        .collect();
-    for manifest in &batch.manifests {
-        let records = manifest
-            .records
-            .iter()
-            .map(|reference| {
-                by_hash
-                    .get(reference.sha256.as_str())
-                    .copied()
-                    .context("target manifest record absent")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        validate_records(index, records.iter().copied(), &manifest.records)?;
-    }
-    Ok(())
-}
-
 /// Exact target closure over committed facts or this publication. No extra object
 /// lookup, current-head substitution, allocation of budget or provider action.
-pub(super) fn validate_records<'a>(
+pub(super) fn validate_records(
     index: &Index,
-    records: impl IntoIterator<Item = &'a (Envelope, String)> + Clone,
+    records: &[(Envelope, String)],
     references: &[ObjectRef],
 ) -> Result<()> {
     use crate::conversation::{Ledger, Record};
     if !records
-        .clone()
-        .into_iter()
+        .iter()
         .any(|(e, _)| e.domain_schema_version == crate::conversation::target::SCHEMA)
     {
         return Ok(());
     }
     let mut all = BTreeMap::new();
-    for (e, hash) in index.records.values().chain(records.clone()) {
+    for (e, hash) in index.records.values().chain(records.iter()) {
         if let Some((old, old_hash)) = all.insert(e.revision_id, (e, hash)) {
             ensure!(
                 old == e && old_hash == hash,
@@ -749,7 +714,7 @@ pub(super) fn validate_records<'a>(
         Ok(turn)
     };
     for (e, _) in records
-        .into_iter()
+        .iter()
         .filter(|(e, _)| e.domain_schema_version == crate::conversation::target::SCHEMA)
     {
         crate::conversation::target::validate_links(&Ledger::decode(e)?, &exact, &turn)?;

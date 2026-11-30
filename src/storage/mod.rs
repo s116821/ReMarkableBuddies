@@ -118,6 +118,7 @@ struct Index {
 struct IndexBatch {
     manifests: Vec<Manifest>,
     records: Vec<(Envelope, String)>,
+    selected_publication: bool,
 }
 impl IndexBatch {
     fn manifest_ids_match(&self, index: &Index) -> bool {
@@ -127,6 +128,14 @@ impl IndexBatch {
                 .get(&manifest.transaction_id)
                 .is_none_or(|prior| prior == manifest)
         })
+    }
+
+    fn target_links_valid(&self, index: &Index) -> bool {
+        // Selected targets have already been checked against each manifest's own
+        // user turns. The global index can include conflicting historical alternatives.
+        self.selected_publication
+            || target_generation::validate_records(index, &self.records, &self.manifests[0].records)
+                .is_ok()
     }
 }
 
@@ -606,6 +615,7 @@ impl Store {
                 Ok((manifest, records)) => pending.push(IndexBatch {
                     manifests: vec![manifest],
                     records,
+                    selected_publication: false,
                 }),
                 Err(_) => index.unavailable += 1,
             }
@@ -626,7 +636,7 @@ impl Store {
                     .is_ok()
                     && Self::can_apply(&index, &batch.records).is_ok()
                     && notebook_generation::validate_records(&root, &index, &batch.records).is_ok()
-                    && target_generation::validate_batch(&index, batch).is_ok()
+                    && batch.target_links_valid(&index)
                 {
                     Self::apply_index(
                         &mut index,
