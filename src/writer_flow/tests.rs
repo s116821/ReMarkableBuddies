@@ -130,6 +130,7 @@ struct Remote {
     discovers: usize,
     writes: usize,
     lose_ack: bool,
+    discovery_failure: Option<note_export::Failure>,
     discovery_hook: Option<Box<dyn FnOnce() + Send>>,
 }
 #[derive(Default)]
@@ -149,6 +150,9 @@ impl NoteDestination for Destination {
         let hook = {
             let mut s = self.0.lock().unwrap();
             s.discovers += 1;
+            if let Some(failure) = s.discovery_failure.take() {
+                return Err(failure);
+            }
             s.discovery_hook.take()
         };
         if let Some(h) = hook {
@@ -190,6 +194,10 @@ impl Destination {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn lose_next_ack(&self) {
         self.0.lock().unwrap().lose_ack = true;
+    }
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn rate_limit_next_discovery(&self) {
+        self.0.lock().unwrap().discovery_failure = Some(note_export::Failure::RateLimited);
     }
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn on_next_discovery(&self, hook: impl FnOnce() + Send + 'static) {

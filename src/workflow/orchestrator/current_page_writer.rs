@@ -344,7 +344,10 @@ impl<M: LLMEngine> Orchestrator<M> {
         destination: &impl crate::note_export::dispatch::OwnedDestination,
         mut check_saved_source: impl FnMut(&mut Workflow, &Ledger) -> Result<()>,
     ) -> Result<(WriterSelection, &'static str)> {
-        use crate::writer_flow::{Phase, Request, Status};
+        use crate::{
+            note_export::{ExportStatus, Failure},
+            writer_flow::{Phase, Request, Status},
+        };
 
         let ledger = Ledger::new(self.ledger.store().clone());
         let draft = selected.draft_value()?;
@@ -427,12 +430,18 @@ impl<M: LLMEngine> Orchestrator<M> {
             selected.same_draft_and_source(&visible),
             "Writer draft changed during export"
         );
+        let limit_refused = report.export.is_some_and(|export| {
+            export.status == ExportStatus::Refused && export.failure == Some(Failure::RateLimited)
+        });
         let result = match report.status {
             Status::Exported | Status::HistoricalExport => {
                 "Saved to your configured note destination."
             }
             Status::ReconcileRequired => {
                 "The destination may have received the note. Check the destination before retrying."
+            }
+            Status::Refused if limit_refused => {
+                "Your note destination reached a limit. Try exporting again later."
             }
             _ => "Draft saved. Export could not be verified.",
         };
