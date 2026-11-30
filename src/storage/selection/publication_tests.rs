@@ -166,22 +166,23 @@ fn interleaved_retained_manifests_survive_reopen_and_backup() {
     manifests.push(published.transaction.selected);
     manifests.sort_by_key(|manifest| manifest.transaction_id);
 
-    let assert_state = |store: &Store| {
+    let assert_state = |store: &Store, phase: &str| {
         assert_eq!(
             store
                 .value(c.namespace, c.record_id)
                 .unwrap()
                 .map(|r| r.revision_id),
-            Some(c.revision_id)
+            Some(c.revision_id),
+            "retained head {phase}"
         );
         assert_eq!(store.unavailable_commits().unwrap(), 0);
         assert_eq!(store.manifests().unwrap(), manifests);
     };
-    assert_state(&store);
+    assert_state(&store, "after publication");
     drop(store);
 
     let reopened = fixture.store();
-    assert_state(&reopened);
+    assert_state(&reopened, "after reopen");
     let backup = fixture.0.join("backup");
     let inspection = reopened.export_selected(&backup).unwrap();
     assert_eq!(inspection.manifests, manifests.len());
