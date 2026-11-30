@@ -526,20 +526,14 @@ impl<M: LLMEngine> Orchestrator<M> {
         let result = self.run_prepared(&mut attempt);
         match &result {
             Err(error) if attempt.user.outcome == Outcome::Prepared => {
-                if let Err(recording) = attempt.outcome(
-                    &self.ledger,
-                    false,
-                    if self.workflow.input_failed() {
-                        Outcome::Canceled
-                    } else {
-                        Outcome::Failed
-                    },
-                    if self.workflow.input_failed() {
-                        AttemptReason::Canceled
-                    } else {
-                        AttemptReason::RequestFailed
-                    },
-                ) {
+                let (outcome, reason) = if self.workflow.input_failed() {
+                    (Outcome::Canceled, AttemptReason::Canceled)
+                } else if error.is::<crate::llm::ProviderRefused>() {
+                    (Outcome::Failed, AttemptReason::ProviderFailure)
+                } else {
+                    (Outcome::Failed, AttemptReason::RequestFailed)
+                };
+                if let Err(recording) = attempt.outcome(&self.ledger, false, outcome, reason) {
                     return Err(anyhow::anyhow!(
                         "{}; terminal recording failed: {recording:#}",
                         error

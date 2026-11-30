@@ -390,7 +390,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     prepared,
                     source,
                     marked,
-                    AttemptReason::NoSelection,
+                    AttemptReason::ProviderFailure,
                 );
             }
             (Err(error), _) => return Err(error),
