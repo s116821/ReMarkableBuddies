@@ -139,6 +139,12 @@ fn actual_notebook_restore_selectors_keep_media_identity_and_legacy_refusal() {
     assert_ne!(desired, before);
     // Status has no source-archive dependency and never resubmits Apply.
     fs::rename(&archive, target.root.join("held-archive")).unwrap();
+    let mut wrong_protocol = body.clone();
+    wrong_protocol["intent"]["restore_version"] = json!(3);
+    assert_eq!(
+        run(&target, "status-replacement", &wrong_protocol)["outcome"],
+        "unresolved"
+    );
     assert_eq!(
         run(&target, "status-notebook", &body)["outcome"],
         "desired-generation-observed"
@@ -320,6 +326,12 @@ fn replacement_restore_cli_keeps_original_history_under_a_new_local_actor() {
         "{observed}"
     );
     assert_eq!(observed["report_version"], 3);
+    let mut wrong_protocol = body.clone();
+    wrong_protocol["intent"]["restore_version"] = json!(2);
+    assert_eq!(
+        run(&target, "status-notebook", &wrong_protocol)["outcome"],
+        "unresolved"
+    );
     assert_eq!(target.inventory(), applied_inventory);
     fs::rename(&held, &archive).unwrap();
     assert_ne!(

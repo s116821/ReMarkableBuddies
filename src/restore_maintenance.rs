@@ -558,6 +558,10 @@ fn intent_operation_with(
                 custody
                     .store
                     .observe_ordinary_restore(&conditions, || document.original())
+            } else if matches!(operation, Operation::StatusReplacement) {
+                custody
+                    .store
+                    .observe_replacement_restore(&conditions, || document.original())
             } else {
                 custody
                     .store

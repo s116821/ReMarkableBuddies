@@ -670,10 +670,12 @@ pub(super) fn observe(
     store: &Store,
     inner: &Inner,
     expected: &Conditions,
+    replacement: bool,
 ) -> Result<Option<Summary>> {
     let root = store.generation(inner.generation);
     let original = read_original(&root)?;
     if original.conditions != *expected
+        || original.replacement_source.is_some() != replacement
         || !config_matches(&root, &expected.staged_configuration_sha256)?
     {
         return Ok(None);

@@ -342,7 +342,7 @@ impl Store {
             });
         }
         Ok(
-            match self.observe_notebook_restore_locked(&inner, expected) {
+            match self.observe_notebook_restore_locked(&inner, expected, replacement) {
                 Ok(Some(summary)) => Publication::Verified(summary),
                 _ => Publication::Unknown,
             },
@@ -352,6 +352,7 @@ impl Store {
         &self,
         inner: &Inner,
         expected: &Conditions,
+        replacement: bool,
     ) -> Result<Option<Summary>> {
         let current: Uuid = files::json(&self.paths.data.join("CURRENT"), 128)?;
         if current != inner.generation || current != expected.target_generation {
@@ -359,7 +360,10 @@ impl Store {
         }
         let root = self.generation(current);
         if target_generation::is_target(&root)? {
-            return target_restore::observe(self, inner, expected);
+            return target_restore::observe(self, inner, expected, replacement);
+        }
+        if replacement {
+            return Ok(None);
         }
         let history = self.notebook_restore_history(inner)?;
         if history_hash(&history, features(&root)?, self.actor_id)?
@@ -388,6 +392,15 @@ impl Store {
     ) -> Result<Option<Summary>> {
         let inner = self.inner.lock().map_err(|_| Refused::Unavailable)?;
         binding()?;
-        self.observe_notebook_restore_locked(&inner, expected)
+        self.observe_notebook_restore_locked(&inner, expected, false)
+    }
+    pub(crate) fn observe_replacement_restore(
+        &self,
+        expected: &Conditions,
+        binding: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<Summary>> {
+        let inner = self.inner.lock().map_err(|_| Refused::Unavailable)?;
+        binding()?;
+        self.observe_notebook_restore_locked(&inner, expected, true)
     }
 }
