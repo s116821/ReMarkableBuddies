@@ -8,17 +8,17 @@ mod conditional_restore;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NotebookBackup {
+pub(super) struct NotebookBackup {
     format: u32,
     origin_actor: Uuid,
     origin_generation: Uuid,
     notebook_feature: u32,
     feedback_feature: bool,
     selected_feature: bool,
-    manifests: Vec<Manifest>,
-    objects: Vec<ObjectRef>,
+    pub(super) manifests: Vec<Manifest>,
+    pub(super) objects: Vec<ObjectRef>,
     complete_media: bool,
-    config_snapshot: Option<crate::config::Config>,
+    pub(super) config_snapshot: Option<crate::config::Config>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -62,6 +62,35 @@ impl NotebookBackup {
         manifests: Vec<Manifest>,
         mut budget: Option<&mut selection::SelectedReadBudget>,
     ) -> Result<Self> {
+        let mut archive =
+            Self::data_only(root, actor, generation, manifests, budget.as_deref_mut())?;
+        let snapshot = paths.data.join("config.snapshot.json");
+        let config_snapshot = if budget.is_some() {
+            match command::regular_if_present(&snapshot)? {
+                true => Some(serde_json::from_slice::<crate::config::Config>(
+                    &files::read_with_budget(&snapshot, MAX_RECORD as u64, budget)?,
+                )?),
+                false => None,
+            }
+        } else if snapshot.exists() {
+            Some(files::json(&snapshot, MAX_RECORD as u64)?)
+        } else {
+            None
+        };
+        if let Some(config) = &config_snapshot {
+            config.validate()?;
+        }
+        archive.config_snapshot = config_snapshot;
+        Ok(archive)
+    }
+
+    pub(super) fn data_only(
+        root: &Path,
+        actor: Uuid,
+        generation: Uuid,
+        manifests: Vec<Manifest>,
+        budget: Option<&mut selection::SelectedReadBudget>,
+    ) -> Result<Self> {
         let mut inventory = BTreeMap::new();
         for manifest in &manifests {
             ensure!(
@@ -81,27 +110,11 @@ impl NotebookBackup {
                 .all(|coverage| inventory.contains_key(coverage.hash())),
             "incomplete notebook backup"
         );
-        if let Some(reads) = budget.as_deref_mut() {
+        if let Some(reads) = budget {
             // Fixed readiness/origin reads retain the command's original allowance.
             reads.charge(0, 16, 16 * MAX_RECORD as u64, 0)?;
         }
         let target_feature = target_generation::archive_origin(root, actor, generation)?;
-        let snapshot = paths.data.join("config.snapshot.json");
-        let config_snapshot = if budget.is_some() {
-            match command::regular_if_present(&snapshot)? {
-                true => Some(serde_json::from_slice::<crate::config::Config>(
-                    &files::read_with_budget(&snapshot, MAX_RECORD as u64, budget)?,
-                )?),
-                false => None,
-            }
-        } else if snapshot.exists() {
-            Some(files::json(&snapshot, MAX_RECORD as u64)?)
-        } else {
-            None
-        };
-        if let Some(config) = &config_snapshot {
-            config.validate()?;
-        }
         Ok(Self {
             format: if target_feature.is_some() { 6 } else { 4 },
             origin_actor: actor,
@@ -112,12 +125,12 @@ impl NotebookBackup {
             manifests,
             objects: inventory.into_values().collect(),
             complete_media: true,
-            config_snapshot,
+            config_snapshot: None,
             target_feature,
         })
     }
 
-    fn encode(&self) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
         let bytes = serde_json::to_vec(self)?;
         ensure!(
             bytes.len() <= MAX_METADATA
@@ -158,7 +171,7 @@ impl NotebookBackup {
             root,
         }))
     }
-    fn inspect(&self, source: &Path) -> Result<BackupInspection> {
+    pub(super) fn inspect(&self, source: &Path) -> Result<BackupInspection> {
         self.inspect_with_budget(source, None)
     }
     fn inspect_with_budget(
@@ -344,15 +357,7 @@ impl Store {
             sync::mode::ordinary_local(self)?,
             "notebook archive requires local mode"
         );
-        let root = self.generation(inner.generation);
-        selection::refuse_selected_maintenance(&root)?;
-        let retained = root.join("selection-history");
-        files::safe_path(&retained)?;
-        ensure!(
-            !retained.exists() || fs::read_dir(&retained)?.next().is_none(),
-            "retained selected notebook archive unsupported"
-        );
-        Ok(())
+        require_unselected(&self.generation(inner.generation))
     }
     /// Additive same-actor restore; no selected/group/cross-actor activation.
     /// A lost activation/capabilities acknowledgment requires explicit inspection
@@ -470,6 +475,17 @@ impl Store {
         Self::trip(inner, Fault::AfterActivation)?;
         Ok(())
     }
+}
+
+pub(super) fn require_unselected(root: &Path) -> Result<()> {
+    selection::refuse_selected_maintenance(root)?;
+    let retained = root.join("selection-history");
+    files::safe_path(&retained)?;
+    ensure!(
+        !retained.exists() || fs::read_dir(&retained)?.next().is_none(),
+        "retained selected notebook archive unsupported"
+    );
+    Ok(())
 }
 
 #[cfg(test)]

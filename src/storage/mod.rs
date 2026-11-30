@@ -1276,7 +1276,10 @@ impl Store {
             notebook_generation::validate_ready(&self.paths, self.actor_id, inner.generation)?;
             ensure!(
                 inner.index.unavailable == 0
-                    && sync::mode::ordinary_local(self)?
+                    && sync::mode::ordinary_writes(
+                        self,
+                        local && target_generation::is_target(&root)?
+                    )?
                     && manifest.scope == Scope::LocalTransaction,
                 "notebook publication requires complete ordinary local custody"
             );

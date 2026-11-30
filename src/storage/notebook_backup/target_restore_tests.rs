@@ -33,6 +33,212 @@ fn empty_store(root: &Path, actor: Uuid, targets: bool) -> Store {
     }
 }
 
+#[test]
+fn installed_ordinary_notebook_can_enable_isolated_backup_and_restore_after_a_new_turn() {
+    use crate::{
+        conversation::{
+            target_source::tests::{populate, user},
+            Ledger,
+        },
+        mode_maintenance::{self, Operation},
+        reader_runtime,
+        workflow::conversation_dispatch::Dispatch,
+    };
+    use serde_json::{json, Value};
+    use std::sync::Arc;
+
+    let fixture = ordinary_restore::tests::Fixture::new();
+    let saved = fixture.root.join("config.json");
+    files::atomic_json(
+        &saved,
+        &json!({
+            "paths": fixture.paths(),
+            "model": "PRIVATE_MODEL",
+            "product_settings": {"reader_enabled":true, "writer_enabled":true},
+            "personalization": {"enabled":true, "text":"Keep the equations."}
+        }),
+    )
+    .unwrap();
+    let config = crate::config::Config::load(Some(saved.clone())).unwrap();
+    let open = || {
+        let admitted = match reader_runtime::startup(&config) {
+            reader_runtime::StartupDecision::Ordinary(store) => store,
+            reader_runtime::StartupDecision::Report(report) => {
+                panic!("{}", report.into_ordinary_startup_error())
+            }
+        };
+        reader_runtime::ordinary_store(&config, admitted)
+            .map_err(|report| report.into_ordinary_startup_error())
+            .unwrap()
+    };
+    let choose = |request: &Value| {
+        let bytes = serde_json::to_vec(request).unwrap();
+        let report = mode_maintenance::run(
+            Operation::Choose,
+            Some(Path::new("-")),
+            Some(saved.clone()),
+            &mut bytes.as_slice(),
+        );
+        let mut output = Vec::new();
+        report.write_to(&mut output).unwrap();
+        serde_json::from_slice::<Value>(&output).unwrap()
+    };
+
+    let source = open();
+    let actor = source.actor_id;
+    let generation = source.inner.lock().unwrap().generation;
+    assert_eq!(
+        feedback_generation::version(&source.generation(generation)).unwrap(),
+        6
+    );
+    let ledger = Ledger::new(source.clone());
+    let dispatch = Dispatch::local(&config, &ledger).unwrap();
+    let (reader, _) = populate(&ledger);
+    let (writer, _) =
+        compound_generation::tests::produce_notebook_with_conversation(source.clone());
+    let original_writer = ledger.inspect(writer, false).unwrap();
+    let original_reader = ledger.inspect(reader, false).unwrap();
+    let original_manifests = source.manifests().unwrap();
+    let expected = source.sync_mode_snapshot().unwrap().token;
+    let local = json!({"operation":Uuid::new_v4(),"expected":expected,
+        "choice":{"kind":"local-only"}});
+    assert_eq!(choose(&local)["status"], "busy");
+    drop(dispatch);
+    drop(ledger);
+    drop(source);
+
+    let local_chosen = choose(&local);
+    assert_eq!(local_chosen["status"], "ok", "{local_chosen}");
+    assert_eq!(
+        local_chosen["data"]["current_snapshot"]["mode"]["kind"],
+        "local-only"
+    );
+    let expected = &local_chosen["data"]["current_snapshot"]["token"];
+    let source = open();
+    assert_eq!(source.inner.lock().unwrap().generation, generation);
+    assert_eq!(source.manifests().unwrap(), original_manifests);
+    drop(source);
+
+    let shared = json!({"operation":Uuid::new_v4(),"expected":expected,
+        "choice":{"kind":"shared-group","group":Uuid::new_v4(),
+            "binding_sha256":digest(b"fixture binding"),"root_id":"fixture-root"}});
+    assert_eq!(choose(&shared)["status"], "unsupported");
+    let request = json!({"operation":Uuid::new_v4(),"expected":expected,
+        "choice":{"kind":"isolated-backup","binding_sha256":digest(b"fixture binding")}});
+    let chosen = choose(&request);
+    assert_eq!(chosen["status"], "ok", "{chosen}");
+    assert_eq!(choose(&request), chosen);
+
+    let source = open();
+    assert_eq!(source.inner.lock().unwrap().generation, generation);
+    let ledger = Ledger::new(source.clone());
+    let dispatch = Dispatch::local(&config, &ledger).unwrap();
+    let lease = source
+        .sync_mode_lease(&source.sync_mode_snapshot().unwrap().token)
+        .unwrap();
+    let before = source
+        .isolated_publication_source(&lease, &saved)
+        .unwrap()
+        .unwrap();
+    assert_eq!(ledger.inspect(reader, false).unwrap(), original_reader);
+    assert_eq!(ledger.inspect(writer, false).unwrap(), original_writer);
+    let mut followup = user(reader);
+    followup.text = Some("Keep using the same source.".into());
+    ledger
+        .append(
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, reader).unwrap(),
+            followup,
+            vec![],
+        )
+        .unwrap();
+    let after = source
+        .isolated_publication_source(&lease, &saved)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.generation, after.generation);
+    assert_ne!(before.history, after.history);
+    let retained_reader = ledger.inspect(reader, false).unwrap();
+    assert_ne!(retained_reader, original_reader);
+    let manifests = source.manifests().unwrap();
+    assert!(manifests.iter().flat_map(|m| &m.media).count() >= 2);
+
+    files::atomic(
+        &source.paths.data.join("config.snapshot.json"),
+        b"PRIVATE_SNAPSHOT",
+    )
+    .unwrap();
+    let package = fixture.root.join("isolated-package");
+    let mut marker = None;
+    let inspection = source
+        .export_isolated_package(&lease, &package, &saved, &mut marker)
+        .unwrap()
+        .unwrap();
+    let marker = marker.unwrap();
+    assert_eq!(inspection.data.format, target_generation::VERSION);
+    assert!(inspection.data.complete_media && !inspection.data.configuration_included);
+    let data = package.join("data");
+    let marker_json: Value =
+        files::json(&package.join("isolated-backup.json"), MAX_RECORD as u64).unwrap();
+    assert_eq!(marker_json["isolated_backup_version"], 1);
+    assert_eq!(
+        Store::inspect_isolated_package(&package, Some(&marker)).unwrap(),
+        inspection
+    );
+    let members =
+        crate::storage::recovery::isolated_backup::package_members(&package, &marker).unwrap();
+    assert_eq!(members.marker.sha256, marker);
+    assert!(members.complete_media);
+    assert_eq!(members.objects.len(), inspection.data.objects + 2);
+    let preferences = Store::isolated_package_preferences(&package, &marker).unwrap();
+    assert_eq!(
+        preferences.value()["settings"]["personalization"]["text"],
+        "Keep the equations."
+    );
+    assert!(preferences.value()["settings"].get("model").is_none());
+    assert!(!String::from_utf8(
+        files::read(&data.join("backup.json"), MAX_METADATA as u64).unwrap()
+    )
+    .unwrap()
+    .contains("PRIVATE_"));
+
+    drop(lease);
+    drop(dispatch);
+    drop(ledger);
+    assert!(source.prepare_notebook_restore(&data, || Ok(())).is_err());
+    let leave = json!({"operation":Uuid::new_v4(),"expected":source.sync_mode_snapshot().unwrap().token,
+        "choice":{"kind":"local-only"}});
+    drop(source);
+    assert_eq!(choose(&leave)["status"], "ok");
+    assert_eq!(choose(&request)["data"]["receipt_status"], "historical");
+
+    // This fixture stands in for a retained actor with an older local Store.
+    let restored = empty_store(&fixture.root.join("same-actor"), actor, true);
+    let paths = restored.paths.clone();
+    let plan = restored.prepare_notebook_restore(&data, || Ok(())).unwrap();
+    assert!(matches!(
+        restored
+            .apply_notebook_restore(&data, &plan.conditions, || Ok(()))
+            .unwrap(),
+        ordinary_restore::Publication::Verified(_)
+    ));
+    drop(restored);
+    let restored = Arc::new(Store::open(paths).unwrap());
+    let ledger = Ledger::new(restored.clone());
+    assert_eq!(ledger.inspect(reader, false).unwrap(), retained_reader);
+    assert_eq!(ledger.inspect(writer, false).unwrap(), original_writer);
+    assert_eq!(restored.manifests().unwrap(), manifests);
+    for object in manifests
+        .iter()
+        .flat_map(|m| m.records.iter().chain(&m.media))
+    {
+        assert_eq!(
+            restored.read_object(object).unwrap(),
+            files::read(&data.join("objects").join(&object.sha256), MAX_MEDIA).unwrap()
+        );
+    }
+}
+
 fn check_empty_restore(archive_targets: bool, base_targets: bool, conditional: bool) {
     let fixture =
         Fixture(std::env::temp_dir().join(format!("target-empty-restore-{}", Uuid::new_v4())));

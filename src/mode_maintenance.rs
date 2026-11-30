@@ -232,6 +232,7 @@ fn mutation_status(error: &anyhow::Error) -> Status {
             Status::InvalidInput
         }
         "stop existing publisher leases before mode change" => Status::Busy,
+        "notebook storage does not support this sync mode transition" => Status::Unsupported,
         _ => Status::Failed,
     }
 }
@@ -543,7 +544,7 @@ pub(crate) fn admit_isolated_local_dispatch(
     let lease = store.sync_mode_lease(&current.token)?;
     ensure!(
         store.ordinary_isolated_family()?,
-        "isolated ordinary runtime requires format 1"
+        "isolated ordinary runtime requires an admitted ordinary generation"
     );
     Ok(LocalDispatchLifetime {
         store: store.clone(),

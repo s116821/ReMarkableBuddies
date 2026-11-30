@@ -305,10 +305,14 @@ fn load_at(
 /// Read-only distinction for ordinary successor consumers. Mode-handle counts
 /// also include valid ordinary leases and cannot identify a sync publisher.
 pub(crate) fn ordinary_local(store: &Store) -> Result<bool> {
-    Ok(matches!(
-        snapshot(store, &load(store)?)?.mode,
-        None | Some(SyncMode::LocalOnly)
-    ))
+    ordinary_writes(store, false)
+}
+pub(in crate::storage) fn ordinary_writes(store: &Store, allow_isolated: bool) -> Result<bool> {
+    Ok(match snapshot(store, &load(store)?)?.mode {
+        None | Some(SyncMode::LocalOnly) => true,
+        Some(SyncMode::IsolatedBackup { .. }) => allow_isolated,
+        Some(SyncMode::SharedGroup { .. }) => false,
+    })
 }
 fn snapshot(store: &Store, state: &Option<ModeState>) -> Result<SyncModeSnapshot> {
     let current = state.as_ref().and_then(|s| s.transitions.last());
@@ -633,12 +637,20 @@ impl Store {
             .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
         let root = self.generation(inner.generation);
         let version = target_generation::base_version(&root)?;
-        ensure!(
-            version != notebook_generation::VERSION
-                && (!root.join(notebook_generation::MARKER).exists()
-                    || version == compound_generation::VERSION),
-            "notebook storage does not support sync mode transitions"
-        );
+        if version == notebook_generation::VERSION
+            || (root.join(notebook_generation::MARKER).exists()
+                && version != compound_generation::VERSION)
+        {
+            ensure!(
+                matches!(
+                    choice,
+                    SyncModeChoice::LocalOnly | SyncModeChoice::IsolatedBackup { .. }
+                ) && self.isolated_archive_format_locked(&inner)?
+                    == Some(target_generation::VERSION),
+                "notebook storage does not support this sync mode transition"
+            );
+            super::super::recovery::notebook_backup::target_restore::refuse_pending(&self.paths)?;
+        }
         if version == compound_generation::VERSION {
             compound_generation::validate_ready(&self.paths, self.actor_id, inner.generation)?;
         }

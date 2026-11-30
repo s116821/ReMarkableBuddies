@@ -594,7 +594,7 @@ pub(in crate::storage::sync) fn launch_rooted(
     };
     ensure!(
         !policy.enabled && store.ordinary_isolated_family()?,
-        "isolated Worker requires ordinary format 1"
+        "isolated Worker requires an admitted ordinary generation"
     );
     let directory = checkpoint_dir(&store, backup);
     let path = directory.join("publisher.json");
