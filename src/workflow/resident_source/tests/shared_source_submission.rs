@@ -29,16 +29,22 @@ enum Save {
     Separate,
     Compact,
     CompactUncertain,
+    CompactRateLimited,
     Ambiguous,
 }
 impl Save {
     fn compact(self) -> bool {
-        matches!(self, Self::Compact | Self::CompactUncertain)
+        matches!(
+            self,
+            Self::Compact | Self::CompactUncertain | Self::CompactRateLimited
+        )
     }
 
     fn wording(self) -> &'static str {
         match self {
-            Self::Explicit | Self::Compact | Self::CompactUncertain => SAVE,
+            Self::Explicit | Self::Compact | Self::CompactUncertain | Self::CompactRateLimited => {
+                SAVE
+            }
             Self::Update => UPDATED_SAVE,
             Self::Separate => SEPARATE_SAVE,
             Self::Ambiguous => AMBIGUOUS_SAVE,
@@ -1612,6 +1618,11 @@ fn shared_lower_right_submission_routes_reader_and_unqueued_writer() -> Result<(
 }
 
 #[test]
+fn installed_writer_shows_a_retryable_export_limit_and_keeps_the_draft() -> Result<()> {
+    check_shared_lower_right_submissions([(true, Submission::Save(Save::CompactRateLimited))], None)
+}
+
+#[test]
 fn installed_writer_guidance_mark_is_separate_from_current_and_circled_source() -> Result<()> {
     check_shared_lower_right_submissions(
         [
@@ -1751,6 +1762,8 @@ fn check_shared_lower_right_submissions(
         dispatch.test_note_destination = Some(destination.clone());
         if save == Some(Save::CompactUncertain) {
             destination.lose_next_ack();
+        } else if save == Some(Save::CompactRateLimited) {
+            destination.rate_limit_next_discovery();
         }
         let steps = Rc::new(Cell::new(0));
         let source = Rc::new(RefCell::new(None));
@@ -1912,10 +1925,15 @@ fn check_shared_lower_right_submissions(
             assert!(fits_test_keyboard(WriterSourceDraft(&draft_only), true));
             assert!(fits_test_keyboard(WriterSourceDraft(&complete_save), false));
             assert!(!fits_test_keyboard(WriterSourceDraft(&complete_save), true));
-            let (status, outcome) = if save == Some(Save::CompactUncertain) {
-                (UNCERTAIN, Outcome::ReconcileRequired)
-            } else {
-                (SAVED, Outcome::Completed)
+            let (status, outcome, writes) = match save {
+                Some(Save::CompactUncertain) => (UNCERTAIN, Outcome::ReconcileRequired, 1),
+                Some(Save::CompactRateLimited) => (
+                    "Your note destination reached a limit. Try exporting again later.",
+                    Outcome::Failed,
+                    0,
+                ),
+                Some(Save::Compact) => (SAVED, Outcome::Completed, 1),
+                _ => unreachable!("compact export case"),
             };
             assert_eq!(
                 written.borrow().as_slice(),
@@ -1929,7 +1947,7 @@ fn check_shared_lower_right_submissions(
                 if export.outcome == outcome)));
             assert_eq!(
                 destination.counts().2,
-                1,
+                writes,
                 "presentation must not resend the write"
             );
         } else if writer_request {
