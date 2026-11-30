@@ -402,6 +402,7 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
     let raw = serde_json::to_value(&config)?;
     std::fs::write(&path, serde_json::to_vec(&raw)?)?;
     let config = crate::config::Config::load(Some(path.clone()))?;
+    let live = crate::config::personalization::start_live(&config, store.clone())?;
     let calls = Rc::new(RefCell::new(vec![]));
     let model = ReaderModel {
         parts: vec![],
@@ -455,7 +456,7 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
             crate::conversation::feedback::describe_stored(&ledger, conversation, fact.id)?.code,
             "RMB-RESPONSE-UNAVAILABLE",
         );
-        drop((dispatch, reader, ledger, store));
+        drop((live, dispatch, reader, ledger, store));
         std::fs::remove_dir_all(base)?;
         return Ok(());
     }
@@ -488,26 +489,19 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
             continue;
         }
         let preference = if start == BoundStart::Original {
-            // Model a verified file publication while the same service retains the
-            // Store. External maintenance currently cannot acquire this Store.
+            // Use the negotiated maintenance path while Reader retains the Store.
             let text = if round == 0 {
                 "Brief answers."
             } else {
                 "Include units.\nUse α."
             };
-            let mut changed = raw.clone();
-            changed["personalization"] = json!({"enabled":true,"text":text});
             if round == 2 {
+                let mut changed = raw.clone();
                 changed["personalization"] =
                     json!({"schema_version":2,"enabled":true,"text":"Invalid edit."});
                 crate::storage::files::atomic(&path, &serde_json::to_vec(&changed)?)?;
             } else {
-                use crate::storage::{digest, ConfigPublication};
-                let expected = digest(&std::fs::read(&path)?);
-                assert!(matches!(
-                    store.replace_config_document(&path, &expected, &serde_json::to_vec(&changed)?),
-                    ConfigPublication::Verified(_)
-                ));
+                crate::config::personalization::fixture_save_live(&path, text)?;
             }
             Some(text)
         } else {
@@ -582,7 +576,7 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
             .count(),
         2
     );
-    drop((dispatch, reader, ledger, store));
+    drop((live, dispatch, reader, ledger, store));
     std::fs::remove_dir_all(base)?;
     Ok(())
 }

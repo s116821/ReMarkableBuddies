@@ -1833,9 +1833,7 @@ impl crate::LLMEngine for PageFirstModel {
         if self.first {
             self.first = false;
             if let Some(path) = &self.preference_file {
-                let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-                raw["personalization"]["text"] = IN_FLIGHT_WRITER_EDIT.into();
-                crate::storage::files::atomic(path, &serde_json::to_vec(&raw)?)?;
+                crate::config::personalization::fixture_save_live(path, IN_FLIGHT_WRITER_EDIT)?;
             }
             // Keep the response gated on an independent resident Observe.
             // The old router-first order reaches this gate before the marker.
@@ -2206,20 +2204,16 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
-        if edit_preference {
-            let mut changed = raw;
-            changed["personalization"] =
-                serde_json::json!({"enabled":true,"text":NEXT_WRITER_PREFERENCE});
-            let expected = crate::storage::digest(&std::fs::read(&config_path)?);
-            assert!(matches!(
-                store.replace_config_document(
-                    &config_path,
-                    &expected,
-                    &serde_json::to_vec(&changed)?
-                ),
-                crate::storage::ConfigPublication::Verified(_)
-            ));
-        }
+        let live = if edit_preference {
+            let endpoint = crate::config::personalization::start_live(&config, store.clone())?;
+            crate::config::personalization::fixture_save_live(
+                &config_path,
+                NEXT_WRITER_PREFERENCE,
+            )?;
+            Some(endpoint)
+        } else {
+            None
+        };
         if let Some((observation, path)) = oversized_source {
             let error = service
                 .run_iteration_with_trigger(false, Some(&dispatch), Some(&config))
@@ -2473,7 +2467,7 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 if target.page.as_bytes() == opened.as_bytes())
             );
         }
-        drop((service, dispatch, ledger, store));
+        drop((live, service, dispatch, ledger, store));
         std::fs::remove_dir_all(base)?;
     }
     Ok(())

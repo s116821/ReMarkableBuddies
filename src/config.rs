@@ -164,10 +164,10 @@ impl Config {
     }
 
     pub(crate) fn saved_revision(&self) -> Option<SavedRevision> {
-        let (path, sha256) = self.source_snapshot.as_ref()?.fingerprint();
+        let source = self.source_snapshot.as_ref()?;
+        source.fingerprint().1?;
         Some(SavedRevision {
-            path: path.into(),
-            sha256: sha256?.into(),
+            source: source.clone(),
         })
     }
 
@@ -184,7 +184,7 @@ impl Config {
             ensure!(!explicit, "selected configuration is missing");
             (Self::default(), None)
         };
-        config.source_snapshot = Some(SourceSnapshot::observed(path, bytes.as_deref(), explicit));
+        config.source_snapshot = Some(SourceSnapshot::observed(path, bytes.as_deref()));
         Self::validate(&config)?;
         Ok(config)
     }
@@ -280,7 +280,7 @@ impl Config {
     pub(crate) fn reload_personalization(&self) -> Result<PersonalizationSnapshot> {
         self.source_snapshot.as_ref().map_or_else(
             || self.personalization_snapshot(),
-            SourceSnapshot::reload_personalization,
+            |source| source.reload_personalization(self),
         )
     }
 
@@ -293,15 +293,13 @@ impl Config {
 #[derive(Clone)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) struct SavedRevision {
-    path: PathBuf,
-    sha256: String,
+    source: SourceSnapshot,
 }
 
 impl SavedRevision {
     #[cfg(target_os = "linux")]
     pub(crate) fn current(&self) -> bool {
-        files::read(&self.path, MAX_RECORD as u64)
-            .is_ok_and(|bytes| crate::storage::digest(&bytes) == self.sha256)
+        self.source.current()
     }
 }
 

@@ -193,6 +193,74 @@ fn verified_edits_reload_from_the_same_saved_config_source() {
 }
 
 #[test]
+fn missing_optional_saved_file_and_foreign_owner_do_not_supply_a_new_preference() {
+    let f = Fixture::new(4);
+    let config = Config::load(Some(f.path.clone())).unwrap();
+    let startup = Config {
+        source_snapshot: Some(super::super::SourceSnapshot::observed(f.path.clone(), None)),
+        ..config
+    };
+    let enabled = f.set("Verified optional preference.");
+    assert_eq!(f.run(Operation::Set, &enabled).status, Status::Ok);
+    let good = startup.reload_personalization().unwrap();
+    let mut foreign = f.raw();
+    foreign["paths"]["data"] = serde_json::to_value(f.root.join("foreign-data")).unwrap();
+    fs::write(&f.path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert!(startup.reload_personalization().is_err());
+    fs::remove_file(&f.path).unwrap();
+    assert!(startup.reload_personalization().is_err());
+    assert_eq!(good.effective_text(), Some("Verified optional preference."));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn live_personalization_preserves_the_lease_receipt_and_exact_policy_pin() {
+    let f = Fixture::new(4);
+    let startup = Config::load(Some(f.path.clone())).unwrap();
+    let pinned = startup.saved_revision().unwrap();
+    let store =
+        std::sync::Arc::new(Store::open_existing_for_personalization(f.paths.clone()).unwrap());
+    let endpoint = start_live(&startup, store.clone()).unwrap();
+    let first = f.set("First.\r\nα");
+    assert_eq!(f.run(Operation::Set, &first).status, Status::Busy);
+    let edit = |operation, input: &Value| {
+        run_negotiated(
+            operation,
+            Some(f.path.clone()),
+            &mut serde_json::to_vec(input).unwrap().as_slice(),
+        )
+    };
+    let old = without_personalization(f.raw());
+    let saved = edit(Operation::Set, &first);
+    assert_eq!(saved.status, Status::Ok);
+    assert_eq!(saved.runtime_activation, "next-request");
+    assert!(saved.disk_reload_verified && pinned.current());
+    assert_eq!(without_personalization(f.raw()), old);
+    assert_eq!(edit(Operation::Set, &first).status, Status::Conflict);
+    let disable = edit(Operation::Disable, &f.request());
+    assert_eq!(disable.status, Status::Ok);
+    assert_eq!(disable.personalization.unwrap().text, "First.\r\nα");
+    assert!(pinned.current());
+    let clear = edit(Operation::Clear, &f.request());
+    assert_eq!(clear.status, Status::Ok);
+    assert_eq!(clear.personalization.unwrap(), Personalization::default());
+    assert!(pinned.current());
+    let mut foreign = f.raw();
+    foreign["model"] = json!("external model change");
+    files::atomic(&f.path, &serde_json::to_vec(&foreign).unwrap()).unwrap();
+    assert!(!pinned.current());
+    assert_ne!(edit(Operation::Set, &f.set("Refuse.")).status, Status::Ok);
+    assert_eq!(f.raw(), foreign);
+    drop(endpoint);
+    assert_eq!(edit(Operation::Set, &f.set("Busy.")).status, Status::Busy);
+    drop(store);
+    assert_eq!(
+        edit(Operation::Set, &f.set("Offline.")).runtime_activation,
+        "restart-required"
+    );
+}
+
+#[test]
 fn raw_declarations_and_retained_records_survive_all_mutations_and_reload() {
     for version in [1, 4] {
         for local in [false, true] {

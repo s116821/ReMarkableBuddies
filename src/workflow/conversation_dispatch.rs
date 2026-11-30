@@ -62,6 +62,7 @@ pub struct Dispatch<'a> {
     #[cfg(target_os = "linux")]
     regional_writer_model: Option<String>,
     input_events: std::collections::BTreeSet<Uuid>,
+    personalization: crate::config::PersonalizationSnapshot,
     #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
     pub(super) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
 }
@@ -101,6 +102,7 @@ impl<'a> Dispatch<'a> {
             #[cfg(target_os = "linux")]
             regional_writer_model: None,
             input_events: Default::default(),
+            personalization: config.personalization_snapshot()?,
             #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
             test_note_destination: None,
         })
@@ -141,6 +143,13 @@ impl<'a> Dispatch<'a> {
 
     pub fn local_memory(&self) -> Option<Arc<crate::memory::LocalMemory>> {
         self.memory.clone()
+    }
+
+    fn accept_preference(&mut self) -> crate::config::PersonalizationSnapshot {
+        if let Ok(preference) = self.config.reload_personalization() {
+            self.personalization = preference;
+        }
+        self.personalization.clone()
     }
 
     pub(super) fn require_ledger(&self, ledger: &Ledger) -> Result<()> {
@@ -260,7 +269,7 @@ impl<'a> Dispatch<'a> {
             );
         }
         admitted.check(ledger, observe)?;
-        let preference = self.config.personalization_snapshot()?;
+        let preference = self.accept_preference();
         let mut canceled = || !observe().is_ok_and(|current| current == admitted.source);
         let (report, selection) = if let Some(provider) = self.memory.as_deref() {
             writer::run_receiving_with_memory(
@@ -314,6 +323,7 @@ impl<'a> Dispatch<'a> {
             "invalid Reader request"
         );
         admitted.check(ledger, observe)?;
+        let preference = self.accept_preference();
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let installed_binding = match ledger.inspect_page_association(
             admitted.conversation,
@@ -430,7 +440,7 @@ impl<'a> Dispatch<'a> {
             bound_page
                 .as_ref()
                 .map(|source| (&persisted_user, source.as_ref())),
-            &self.config.personalization_snapshot()?,
+            &preference,
             self.memory
                 .as_deref()
                 .map(|provider| (provider, memory_document, timestamp)),
@@ -508,6 +518,7 @@ impl<'a> Dispatch<'a> {
         research: FollowupResearch<'_>,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
+        let preference = self.accept_preference();
         self.reader_with_original(
             ledger,
             engine,
@@ -517,6 +528,7 @@ impl<'a> Dispatch<'a> {
             source,
             original,
             None,
+            &preference,
             research,
             observe,
         )
@@ -539,6 +551,7 @@ impl<'a> Dispatch<'a> {
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         admitted.check(ledger, observe)?;
+        let preference = self.accept_preference();
         let mut check = |_| {
             research.check(admitted, request)?;
             (notebook.check)()
@@ -561,6 +574,7 @@ impl<'a> Dispatch<'a> {
             source,
             Some(retrieval),
             Some(&original),
+            &preference,
             research,
             observe,
         )
@@ -577,6 +591,7 @@ impl<'a> Dispatch<'a> {
         source: SourceDirective,
         original: Option<FollowupSource<'_>>,
         notebook: Option<&SuppliedNotebook<'_>>,
+        preference: &crate::config::PersonalizationSnapshot,
         research: FollowupResearch<'_>,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
@@ -694,7 +709,7 @@ impl<'a> Dispatch<'a> {
             engine,
             context,
             self.config,
-            &self.config.personalization_snapshot()?,
+            preference,
             self.memory.as_deref(),
             timestamp,
             policy,

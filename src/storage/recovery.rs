@@ -17,6 +17,13 @@ pub(crate) enum ConfigPublication {
     Refused,
     Unknown,
 }
+
+enum ConfigVerification {
+    None,
+    Readback,
+    #[cfg(target_os = "linux")]
+    LivePersonalization,
+}
 #[cfg(test)]
 pub(crate) enum ConfigFault {
     AtomicCall,
@@ -842,7 +849,7 @@ impl Store {
             || Ok(serde_json::to_vec(config)?),
             &mut false,
             files::atomic,
-            false,
+            ConfigVerification::None,
         )
     }
 
@@ -853,7 +860,41 @@ impl Store {
         expected: &str,
         bytes: &[u8],
     ) -> ConfigPublication {
-        self.replace_config_document_with(path, expected, bytes, files::atomic)
+        self.replace_config_document_with(
+            path,
+            expected,
+            bytes,
+            ConfigVerification::Readback,
+            files::atomic,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn replace_live_personalization(
+        &self,
+        source: &crate::config::SourceSnapshot,
+        path: &Path,
+        expected: &str,
+        bytes: &[u8],
+    ) -> ConfigPublication {
+        if source.fingerprint().0 != path {
+            return ConfigPublication::Refused;
+        }
+        let mut outcome = ConfigPublication::Refused;
+        let _ = source.with_live_revision(expected, || {
+            outcome = self.replace_config_document_with(
+                path,
+                expected,
+                bytes,
+                ConfigVerification::LivePersonalization,
+                files::atomic,
+            );
+            match &outcome {
+                ConfigPublication::Verified(revision) => Ok(((), revision.clone())),
+                _ => anyhow::bail!("live personalization publication did not verify"),
+            }
+        });
+        outcome
     }
 
     #[cfg(test)]
@@ -864,17 +905,25 @@ impl Store {
         bytes: &[u8],
         fault: ConfigFault,
     ) -> ConfigPublication {
-        self.replace_config_document_with(path, expected, bytes, |path, bytes| {
-            if matches!(fault, ConfigFault::AtomicCall) {
-                anyhow::bail!("injected atomic call failure");
-            }
-            files::atomic(path, bytes)?;
-            match fault {
-                ConfigFault::AfterPublication => anyhow::bail!("injected post-publication failure"),
-                ConfigFault::ChangedReadback => files::atomic(path, b"{}"),
-                ConfigFault::AtomicCall => unreachable!(),
-            }
-        })
+        self.replace_config_document_with(
+            path,
+            expected,
+            bytes,
+            ConfigVerification::Readback,
+            |path, bytes| {
+                if matches!(fault, ConfigFault::AtomicCall) {
+                    anyhow::bail!("injected atomic call failure");
+                }
+                files::atomic(path, bytes)?;
+                match fault {
+                    ConfigFault::AfterPublication => {
+                        anyhow::bail!("injected post-publication failure")
+                    }
+                    ConfigFault::ChangedReadback => files::atomic(path, b"{}"),
+                    ConfigFault::AtomicCall => unreachable!(),
+                }
+            },
+        )
     }
 
     fn replace_config_document_with(
@@ -882,6 +931,7 @@ impl Store {
         path: &Path,
         expected: &str,
         bytes: &[u8],
+        verification: ConfigVerification,
         publish: impl FnOnce(&Path, &[u8]) -> Result<()>,
     ) -> ConfigPublication {
         let Ok((config, _)) = crate::config::inspection::document(bytes) else {
@@ -902,7 +952,7 @@ impl Store {
             || Ok(bytes.to_vec()),
             &mut attempted,
             publish,
-            true,
+            verification,
         );
         match result {
             Ok(hash) => ConfigPublication::Verified(hash),
@@ -919,7 +969,7 @@ impl Store {
         encode: impl FnOnce() -> Result<Vec<u8>>,
         attempted: &mut bool,
         publish: impl FnOnce(&Path, &[u8]) -> Result<()>,
-        verify: bool,
+        verification: ConfigVerification,
     ) -> Result<String> {
         files::safe_path(path)?;
         ensure!(
@@ -932,19 +982,39 @@ impl Store {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
+        #[cfg(target_os = "linux")]
+        if matches!(verification, ConfigVerification::LivePersonalization) {
+            self.admit_live_personalization(&_inner)?;
+        }
         let current = if path.exists() {
-            Some(digest(&files::read(path, MAX_RECORD as u64)?))
+            Some(files::read(path, MAX_RECORD as u64)?)
         } else {
             None
         };
-        if current.as_deref() != expected {
+        if current.as_ref().map(|bytes| digest(bytes)).as_deref() != expected {
             return Err(ConfigRevisionChanged.into());
         }
         let bytes = encode()?;
         ensure!(bytes.len() <= MAX_RECORD, "configuration exceeds bound");
+        #[cfg(target_os = "linux")]
+        if matches!(verification, ConfigVerification::LivePersonalization) {
+            let without_preference = |bytes: &[u8]| -> Result<serde_json::Value> {
+                let (_, mut raw) = crate::config::inspection::document(bytes)
+                    .map_err(|_| anyhow::anyhow!("invalid live configuration document"))?;
+                raw.as_object_mut()
+                    .context("live configuration is not an object")?
+                    .remove("personalization");
+                Ok(raw)
+            };
+            ensure!(
+                without_preference(current.as_deref().context("live configuration absent")?)?
+                    == without_preference(&bytes)?,
+                "live edit changes unrelated configuration"
+            );
+        }
         *attempted = true;
         publish(path, &bytes)?;
-        if verify {
+        if !matches!(verification, ConfigVerification::None) {
             ensure!(
                 files::read(path, MAX_RECORD as u64)? == bytes,
                 "configuration readback changed"
