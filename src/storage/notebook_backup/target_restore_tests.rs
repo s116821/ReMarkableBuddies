@@ -583,6 +583,92 @@ fn target_restore_original_recovers_frozen_closure_and_budget_across_activation_
 }
 
 #[test]
+fn replacement_restore_resumes_original_plan_from_an_empty_format_one_store() {
+    use crate::{conversation::Ledger, reader_runtime};
+    use std::sync::Arc;
+
+    let (fixture, ledger, conversation, _) = crate::conversation::target_source::tests::fixture();
+    let source_actor = ledger.store().actor_id;
+    let history = ledger.inspect(conversation, false).unwrap();
+    let archive = fixture.0.join("replacement-archive");
+    let report = ledger.store().export_notebook_backup(&archive).unwrap();
+    assert_eq!(report.format, 6);
+    assert!(!report.configuration_included);
+    drop(ledger);
+
+    for fault in [Fault::BeforeActivation, Fault::AfterCommit] {
+        let destination = ordinary_restore::tests::Fixture::new();
+        let paths = destination.paths();
+        let store = Store::open(paths.clone()).unwrap();
+        let actor = store.actor_id;
+        assert_ne!(actor, source_actor);
+        let plan = store
+            .prepare_replacement_restore(&archive, || Ok(()))
+            .unwrap();
+        let conditions = &plan.conditions;
+        assert_eq!(
+            feedback_generation::version(&store.generation(conditions.base_generation)).unwrap(),
+            FORMAT
+        );
+        store.set_fault(fault).unwrap();
+        let result = store
+            .apply_replacement_restore(&archive, conditions, || Ok(()))
+            .unwrap();
+        let current_path = paths.data.join("CURRENT");
+        if fault == Fault::BeforeActivation {
+            assert!(matches!(
+                result,
+                ordinary_restore::Publication::NotActivated
+            ));
+            assert_eq!(
+                files::json::<Uuid>(&current_path, 128).unwrap(),
+                conditions.base_generation
+            );
+        } else {
+            assert!(matches!(result, ordinary_restore::Publication::Unknown));
+            assert_eq!(
+                files::json::<Uuid>(&current_path, 128).unwrap(),
+                conditions.target_generation
+            );
+            fs::rename(&archive, fixture.0.join("retired-archive")).unwrap();
+        }
+        let receipt_path = store
+            .generation(conditions.target_generation)
+            .join(target_restore::ORIGINAL);
+        let before: serde_json::Value = files::json(&receipt_path, MAX_RECORD as u64).unwrap();
+        assert_eq!(
+            before["original"]["replacement_source"],
+            source_actor.to_string()
+        );
+        drop(store);
+
+        let config = crate::config::Config {
+            paths: paths.clone(),
+            ..Default::default()
+        };
+        let reader_runtime::StartupDecision::Ordinary(Some(restored)) =
+            reader_runtime::startup(&config)
+        else {
+            panic!("ordinary startup did not resume {fault:?}");
+        };
+        assert_eq!(restored.actor_id, actor);
+        target_generation::validate_ready(&paths, actor, conditions.target_generation).unwrap();
+        let after: serde_json::Value = files::json(&receipt_path, MAX_RECORD as u64).unwrap();
+        assert_eq!(after["original"], before["original"]);
+        assert_eq!(
+            Ledger::new(Arc::clone(&restored))
+                .inspect(conversation, false)
+                .unwrap(),
+            history
+        );
+        assert!(restored
+            .observe_replacement_restore(conditions, || Ok(()))
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
 fn target_restore_original_refuses_changed_staged_history_or_configuration() {
     for changed in ["history", "configuration"] {
         let (fixture, ledger, _, _) = crate::conversation::target_source::tests::fixture();
