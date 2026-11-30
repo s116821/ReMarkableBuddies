@@ -543,7 +543,7 @@ pub(crate) fn admit_isolated_local_dispatch(
     let lease = store.sync_mode_lease(&current.token)?;
     ensure!(
         store.ordinary_isolated_family()?,
-        "isolated ordinary runtime requires format 1"
+        "isolated ordinary runtime requires an admitted ordinary generation"
     );
     Ok(LocalDispatchLifetime {
         store: store.clone(),

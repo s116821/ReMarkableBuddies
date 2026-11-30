@@ -295,7 +295,7 @@ impl Store {
             self.export_write_locked(
                 inner,
                 destination,
-                backup,
+                backup.objects(),
                 bytes,
                 &mut false,
                 |path, bytes| {
@@ -311,7 +311,7 @@ impl Store {
         &self,
         lease: &sync::mode::SyncModeLease,
         destination: &Path,
-        prepare: impl FnOnce(&Inner, &Backup, &[u8]) -> Result<T>,
+        prepare: impl FnOnce(&Inner, &isolated_backup::IsolatedArchive, &[u8]) -> Result<T>,
     ) -> Result<Option<T>> {
         let destination = canonical_archive_path(destination)?;
         require_archive_disjoint(
@@ -323,28 +323,31 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
         lease.require_isolated_locked(self)?;
-        let current: Uuid = files::json(&self.paths.data.join("CURRENT"), 128)?;
-        ensure!(
-            current == inner.generation,
-            "isolated backup store generation changed"
-        );
         ensure!(
             inner.index.unavailable == 0,
             "unavailable commits prevent complete export"
         );
-        ensure!(
-            feedback_generation::version(&self.generation(inner.generation))? == FORMAT,
-            "isolated snapshot requires ordinary format-1 storage"
-        );
-        let backup = self.collect_backup_locked(&inner, false)?;
-        if backup.manifests.is_empty() {
+        let format = self
+            .isolated_archive_format_locked(&inner)?
+            .context("unsupported isolated backup generation")?;
+        let root = self.generation(inner.generation);
+        if inner.index.manifests.is_empty() {
+            selection::refuse_selected_maintenance(&root)?;
             return Ok(None);
         }
-        let bytes = serde_json::to_vec(&backup)?;
-        ensure!(
-            bytes.len() <= MAX_METADATA,
-            "backup metadata exceeds supported restore bound"
-        );
+        use isolated_backup::IsolatedArchive;
+        let backup = if format == FORMAT {
+            IsolatedArchive::Ordinary(self.collect_backup_locked(&inner, false)?)
+        } else {
+            IsolatedArchive::Notebook(notebook_backup::NotebookBackup::data_only(
+                &root,
+                self.actor_id,
+                inner.generation,
+                inner.index.manifests.values().cloned().collect(),
+                None,
+            )?)
+        };
+        let bytes = backup.encode()?;
         prepare(&inner, &backup, &bytes).map(Some)
     }
 
@@ -378,7 +381,7 @@ impl Store {
         self.export_write_locked(
             &inner,
             destination,
-            &backup,
+            &backup.objects,
             &backup_bytes,
             &mut false,
             files::atomic,
@@ -451,13 +454,13 @@ impl Store {
         &self,
         inner: &Inner,
         destination: &Path,
-        backup: &Backup,
+        objects: &[ObjectRef],
         backup_bytes: &[u8],
         attempted: &mut bool,
         publish: impl FnOnce(&Path, &[u8]) -> Result<T>,
     ) -> Result<T> {
         let root = self.generation(inner.generation);
-        for item in &backup.objects {
+        for item in objects {
             let path = root.join("objects").join(&item.sha256);
             files::safe_path(&path)?;
             files::copy_verified(

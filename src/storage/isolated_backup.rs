@@ -1,6 +1,7 @@
 //! Local ordinary isolated backup package with an explicit completion marker.
 use super::*;
 use crate::config::{self, portable};
+use notebook_backup::NotebookBackup;
 
 pub(in crate::storage) const MARKER: &str = "isolated-backup.json";
 const DATA: &str = "data";
@@ -15,6 +16,72 @@ struct Marker {
     isolated_backup_version: u32,
     data_backup: ObjectRef,
     portable_configuration: ObjectRef,
+}
+
+pub(super) enum IsolatedArchive {
+    Ordinary(Backup),
+    Notebook(NotebookBackup),
+}
+
+impl IsolatedArchive {
+    pub(super) fn encode(&self) -> Result<Vec<u8>> {
+        let bytes = match self {
+            Self::Ordinary(backup) => serde_json::to_vec(backup)?,
+            Self::Notebook(backup) => backup.encode()?,
+        };
+        ensure!(
+            bytes.len() <= MAX_METADATA,
+            "backup metadata exceeds supported restore bound"
+        );
+        Ok(bytes)
+    }
+
+    pub(super) fn objects(&self) -> &[ObjectRef] {
+        match self {
+            Self::Ordinary(backup) => &backup.objects,
+            Self::Notebook(backup) => &backup.objects,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect(&self, path: &Path) -> Result<BackupInspection> {
+        match self {
+            Self::Ordinary(backup) => backup.inspect(path),
+            Self::Notebook(backup) => backup.inspect(path),
+        }
+    }
+
+    fn parse(path: &Path, bytes: &[u8]) -> Result<(Self, BackupInspection)> {
+        #[derive(Deserialize)]
+        struct Header {
+            format: u32,
+        }
+        match serde_json::from_slice::<Header>(bytes)?.format {
+            FORMAT => {
+                let (archive, inspection) = ordinary_restore::parse_archive(path, bytes)?;
+                Ok((Self::Ordinary(archive), inspection))
+            }
+            target_generation::VERSION => {
+                let raw = config::inspection::strict_json(bytes)
+                    .map_err(|_| anyhow::anyhow!("invalid isolated notebook archive"))?;
+                let archive: NotebookBackup = serde_json::from_value(raw)?;
+                ensure!(
+                    archive.config_snapshot.is_none(),
+                    "isolated archive contains configuration"
+                );
+                let inspection = archive.inspect(path)?;
+                Ok((Self::Notebook(archive), inspection))
+            }
+            _ => anyhow::bail!("unsupported isolated data format"),
+        }
+    }
+
+    fn into_members(self) -> (Vec<Manifest>, Vec<ObjectRef>) {
+        match self {
+            Self::Ordinary(backup) => (backup.manifests, backup.objects),
+            Self::Notebook(backup) => (backup.manifests, backup.objects),
+        }
+    }
 }
 
 /// Redacted inspection of a complete package. Hashes refer to raw file bytes.
@@ -82,15 +149,13 @@ fn inspect_components(root: &Path, marker_bytes: &[u8]) -> Result<VerifiedPackag
     let data = root.join(DATA);
     members(&data, [BACKUP, OBJECTS])?;
     let bytes = read_component(&data.join(BACKUP), &marker.data_backup, MAX_METADATA as u64)?;
-    let (backup, inspection) = ordinary_restore::parse_archive(&data, &bytes)?;
+    let (backup, inspection) = IsolatedArchive::parse(&data, &bytes)?;
+    let (manifests, objects) = backup.into_members();
     ensure!(
-        backup.config_snapshot.is_none() && !backup.manifests.is_empty(),
+        !inspection.configuration_included && !manifests.is_empty(),
         "isolated package requires data-only nonempty history"
     );
-    members(
-        &data.join(OBJECTS),
-        backup.objects.iter().map(|item| &item.sha256),
-    )?;
+    members(&data.join(OBJECTS), objects.iter().map(|item| &item.sha256))?;
     let bytes = read_component(
         &root.join(PREFERENCES),
         &marker.portable_configuration,
@@ -111,14 +176,13 @@ fn inspect_components(root: &Path, marker_bytes: &[u8]) -> Result<VerifiedPackag
     Ok(VerifiedPackage {
         inspection,
         artifact,
-        largest_media: backup
-            .manifests
+        largest_media: manifests
             .iter()
             .flat_map(|manifest| &manifest.media)
             .map(|item| item.bytes)
             .max()
             .unwrap_or(0),
-        objects: backup.objects,
+        objects,
     })
 }
 
@@ -319,12 +383,40 @@ impl Store {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
+        Ok(self.isolated_archive_format_locked(&inner)?.is_some())
+    }
+
+    pub(in crate::storage) fn isolated_archive_format_locked(
+        &self,
+        inner: &Inner,
+    ) -> Result<Option<u32>> {
         let current: Uuid = files::json(&self.paths.data.join("CURRENT"), 128)?;
         ensure!(
             current == inner.generation,
             "isolated Store generation changed"
         );
-        Ok(feedback_generation::version(&self.generation(current))? == FORMAT)
+        let root = self.generation(current);
+        let format = feedback_generation::version(&root)?;
+        if format == FORMAT {
+            return Ok(Some(FORMAT));
+        }
+        if format != target_generation::VERSION
+            || target_generation::base_version(&root)? != notebook_generation::VERSION
+        {
+            return Ok(None);
+        }
+        notebook_generation::validate_ready(&self.paths, self.actor_id, current)?;
+        notebook_backup::require_unselected(&root)?;
+        ensure!(
+            inner.index.unavailable == 0
+                && inner
+                    .index
+                    .manifests
+                    .values()
+                    .all(|manifest| manifest.scope == Scope::LocalTransaction),
+            "isolated notebook storage requires complete ordinary history"
+        );
+        Ok(Some(format))
     }
 
     /// Inspect the explicit package root. Ordinary archive readers still accept
@@ -427,8 +519,8 @@ impl Store {
             "isolated source custody changed"
         );
         ensure!(
-            feedback_generation::version(&self.generation(current))? == FORMAT,
-            "isolated publication requires ordinary format 1"
+            self.isolated_archive_format_locked(&inner)?.is_some(),
+            "unsupported isolated publication generation"
         );
         if inner.index.manifests.is_empty() {
             return Ok(None);
@@ -460,7 +552,14 @@ impl Store {
             reserve_archive_root(destination)?;
             let data = destination.join(DATA);
             files::directory(&data.join(OBJECTS))?;
-            self.export_write_locked(inner, &data, backup, bytes, &mut false, files::atomic)?;
+            self.export_write_locked(
+                inner,
+                &data,
+                backup.objects(),
+                bytes,
+                &mut false,
+                files::atomic,
+            )?;
             files::atomic(&destination.join(PREFERENCES), &artifact)?;
             let marker = Marker {
                 isolated_backup_version: 1,

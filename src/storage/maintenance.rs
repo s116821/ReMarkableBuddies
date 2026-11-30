@@ -76,7 +76,7 @@ enum NotebookAdmission {
     Restore,
     Preferences,
     ReadyOrdinary,
-    SelectedMode,
+    SyncMode,
     Handwriting,
 }
 
@@ -217,7 +217,7 @@ impl Store {
         Self::open_existing_using(
             paths,
             true,
-            NotebookAdmission::SelectedMode,
+            NotebookAdmission::SyncMode,
             |_, _| Ok(()),
             |store, generation| store.recover(generation),
         )
@@ -388,9 +388,9 @@ fn admit_generation(
     let generation_root = paths.data.join("generations").join(generation.to_string());
     files::safe_path(&generation_root.join(super::notebook_generation::MARKER))
         .map_err(|_| Refusal::Unsupported)?;
+    let format = record::<u32>(&generation_root.join("format.json"), 64)?;
     let notebook = admission == NotebookAdmission::Restore
-        || record::<u32>(&generation_root.join("format.json"), 64)?
-            == super::notebook_generation::VERSION
+        || format == super::notebook_generation::VERSION
         || generation_root
             .join(super::notebook_generation::MARKER)
             .exists();
@@ -402,11 +402,13 @@ fn admit_generation(
         // preparation/history/backup use their separately validated APIs.
         return Err(Refusal::Unsupported);
     }
-    if admission == NotebookAdmission::SelectedMode
+    let base = super::target_generation::base_version(&generation_root)
+        .map_err(|_| Refusal::Unsupported)?;
+    if admission == NotebookAdmission::SyncMode
         && notebook
-        && super::target_generation::base_version(&generation_root)
-            .map_err(|_| Refusal::Unsupported)?
-            != super::compound_generation::VERSION
+        && base != super::compound_generation::VERSION
+        && !(format == super::target_generation::VERSION
+            && base == super::notebook_generation::VERSION)
     {
         return Err(Refusal::Unsupported);
     }
@@ -417,10 +419,8 @@ fn admit_generation(
     ] {
         directory(path)?;
     }
-    if super::target_generation::base_version(&generation_root).map_err(|_| Refusal::Unsupported)?
-        == super::compound_generation::VERSION
-    {
-        if admission != NotebookAdmission::SelectedMode {
+    if base == super::compound_generation::VERSION {
+        if admission != NotebookAdmission::SyncMode {
             return Err(Refusal::Unsupported);
         }
         super::compound_generation::validate_ready(paths, actor, generation)
@@ -431,7 +431,7 @@ fn admit_generation(
     } else if selected_aware {
         super::selection::validate_generation(&generation_root, actor, generation)
             .map_err(|_| Refusal::Unsupported)?;
-    } else if record::<u32>(&generation_root.join("format.json"), 64)? != FORMAT {
+    } else if format != FORMAT {
         return Err(Refusal::Unsupported);
     }
     let notebook_preferences = notebook

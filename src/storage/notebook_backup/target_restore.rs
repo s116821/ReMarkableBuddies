@@ -291,7 +291,7 @@ fn pending(paths: &StorePaths) -> Result<Option<PathBuf>> {
     }
     Ok(found)
 }
-pub(super) fn refuse_pending(paths: &StorePaths) -> Result<()> {
+pub(in crate::storage) fn refuse_pending(paths: &StorePaths) -> Result<()> {
     ensure!(
         pending(paths)?.is_none(),
         "an original target restore requires completion"
