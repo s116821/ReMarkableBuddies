@@ -1778,7 +1778,7 @@ struct PageFirstModel {
     first: bool,
     refuse_at: Option<usize>,
     fail_source_readback: Option<Arc<Store>>,
-    verify_circled_operand: bool,
+    marked_arithmetic_question: bool,
     fresh_page: bool,
 }
 
@@ -1850,6 +1850,7 @@ impl crate::LLMEngine for PageFirstModel {
             }
         }
         if self.refuse_at == Some(self.inner.steps.get()) {
+            self.refuse_at = None;
             return Err(crate::llm::ProviderRefused.into());
         }
         if self.inner.submission == Submission::Reader && self.inner.steps.get() == 3 {
@@ -1880,7 +1881,7 @@ impl crate::LLMEngine for PageFirstModel {
                 assert!(!instructions.contains("The tablet has room for at most"));
             }
         }
-        if self.verify_circled_operand {
+        if self.marked_arithmetic_question {
             match self.inner.steps.get() {
                 1 => {
                     self.inner.steps.set(2);
@@ -1913,13 +1914,16 @@ enum OversizedObservation {
 #[derive(Clone, Copy, Debug)]
 enum SubmissionFailure {
     Provider(usize),
+    MarkedVerificationRefused,
     SourceReadback,
     CircledOperandAsRequest,
 }
 
 #[test]
 fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_page() -> Result<()> {
-    use SubmissionFailure::{CircledOperandAsRequest, Provider, SourceReadback};
+    use SubmissionFailure::{
+        CircledOperandAsRequest, MarkedVerificationRefused, Provider, SourceReadback,
+    };
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in [
         (
             Some(Mode::Reader),
@@ -1956,6 +1960,30 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             false,
             false,
             Some(Provider(0)),
+            None,
+        ),
+        (
+            None,
+            Submission::Reader,
+            false,
+            false,
+            Some(Provider(1)),
+            None,
+        ),
+        (
+            None,
+            Submission::Reader,
+            false,
+            false,
+            Some(Provider(2)),
+            None,
+        ),
+        (
+            None,
+            Submission::Reader,
+            false,
+            false,
+            Some(MarkedVerificationRefused),
             None,
         ),
         (
@@ -2009,10 +2037,14 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
     ] {
         let refuse_at = match failure {
             Some(Provider(step)) => Some(step),
+            Some(MarkedVerificationRefused) => Some(2),
             _ => None,
         };
         let readback_failed = matches!(failure, Some(SourceReadback));
-        let verify_circled_operand = matches!(failure, Some(CircledOperandAsRequest));
+        let marked_arithmetic_question = matches!(
+            failure,
+            Some(CircledOperandAsRequest | MarkedVerificationRefused)
+        );
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
         let mode = "reconnect-source-handoff-open-first";
@@ -2136,7 +2168,7 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             first: true,
             refuse_at,
             fail_source_readback: readback_failed.then(|| store.clone()),
-            verify_circled_operand,
+            marked_arithmetic_question,
             fresh_page: !reuse,
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
@@ -2188,7 +2220,7 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                         (None, "I couldn't tell what you wanted. Clarify your request on the source page and try again.")
                     }
                 }
-                (false, None) if verify_circled_operand => {
+                (false, None) if matches!(failure, Some(CircledOperandAsRequest)) => {
                     assert_eq!(
                         steps.get(),
                         3,
@@ -2224,15 +2256,22 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                     )
                 }
                 (true, None) => (Some(QUESTION), "This request was canceled."),
-                (_, Some(0)) => (
-                    None,
-                    "The response service could not complete this request.",
-                ),
-                (_, Some(3)) => (
-                    Some(QUESTION),
-                    "The response service could not complete this request.",
-                ),
-                (_, Some(1)) => (Some(NOTE), "This request could not be completed."),
+                (_, Some(step)) => {
+                    assert_eq!(steps.get(), step, "a declined request must not be retried");
+                    let request = match (submission, step) {
+                        (Submission::CurrentPage, 1) => Some(NOTE),
+                        (Submission::Reader, 2) if marked_arithmetic_question => {
+                            Some(ARITHMETIC_QUESTION)
+                        }
+                        (Submission::Reader, 3) => Some(QUESTION),
+                        (Submission::Reader, 0..=2) => None,
+                        _ => unreachable!(),
+                    };
+                    (
+                        request,
+                        "The response service could not complete this request.",
+                    )
+                }
                 _ => unreachable!(),
             };
             let budget = ContextBudget {

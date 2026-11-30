@@ -4,7 +4,10 @@ use super::{
     valid_text_controls, ConfirmedContext, Content, Options, PageImage, PatternedPaper, Progress,
     SourceUnit, STANDARD,
 };
-use crate::{config::inspection::strict_json, llm::LLMEngine};
+use crate::{
+    config::inspection::strict_json,
+    llm::{LLMEngine, ProviderRefused},
+};
 use anyhow::{ensure, Result};
 use base64::Engine as _;
 use serde::Deserialize;
@@ -140,7 +143,11 @@ pub(super) fn extract(
         Ok(())
     });
     ensure!(!stopped, "notebook progress refused");
-    let reply = reply.map_err(|_| anyhow::anyhow!("notebook engine failed"))?;
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) if error.is::<ProviderRefused>() => return Err(ProviderRefused.into()),
+        Err(_) => anyhow::bail!("notebook engine failed"),
+    };
     progress(Progress::AfterResponse)?;
     ensure!(
         reply.len() <= options.max_response_bytes,

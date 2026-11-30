@@ -783,29 +783,28 @@ impl Store {
             &transaction,
             guard.as_mut().map(|g| &mut *g.reads),
         )?;
+        let mut manifests = Vec::with_capacity(parts.len());
+        let mut unique = BTreeMap::new();
         // Live publication and reopen validate identical notebook closure
         // semantics. A retained original is its own complete historical graph.
-        for (manifest, records) in &parts {
+        for (manifest, records) in parts {
             notebook_generation::validate_records_with_budget(
                 root,
                 &Index::default(),
-                records,
+                &records,
                 guard.as_mut().map(|g| &mut *g.reads),
             )?;
-            target_generation::validate_records(&Index::default(), records, &manifest.records)?;
+            target_generation::validate_records(&Index::default(), &records, &manifest.records)?;
+            manifests.push(manifest);
+            for record in records {
+                unique.insert(record.0.revision_id, record);
+            }
         }
-        let records: Vec<_> = parts
-            .iter()
-            .flat_map(|(_, rs)| rs.iter().cloned())
-            .collect();
-        // Deduplicate identical retained references before global identity checks.
-        let unique: BTreeMap<_, _> = records
-            .iter()
-            .cloned()
-            .map(|r| (r.0.revision_id, r))
-            .collect();
-        Self::can_apply(&inner.index, &unique.into_values().collect::<Vec<_>>())?;
-        for (manifest, _) in &parts {
+        // A retained revision can name a parent in a later manifest. Validate and
+        // publish the same set of revisions as one batch, keeping each manifest's refs.
+        let records: Vec<_> = unique.into_values().collect();
+        Self::can_apply(&inner.index, &records)?;
+        for manifest in &manifests {
             if let Some(prior) = inner.index.manifests.get(&manifest.transaction_id) {
                 ensure!(prior == manifest, "selection manifest identity collision");
             }
@@ -871,9 +870,7 @@ impl Store {
                 return Err(error);
             }
         };
-        for (manifest, records) in parts {
-            Self::apply_index(&mut inner.index, manifest, records);
-        }
+        Self::apply_index(&mut inner.index, manifests, records);
         self.notify_commit();
         if let Some(error) = uncertain {
             return Err(error);
