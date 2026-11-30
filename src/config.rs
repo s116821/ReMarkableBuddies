@@ -184,7 +184,7 @@ impl Config {
             ensure!(!explicit, "selected configuration is missing");
             (Self::default(), None)
         };
-        config.source_snapshot = Some(SourceSnapshot::observed(path, bytes.as_deref()));
+        config.source_snapshot = Some(SourceSnapshot::observed(path, bytes.as_deref(), explicit));
         Self::validate(&config)?;
         Ok(config)
     }
@@ -275,6 +275,13 @@ impl Config {
     /// Snapshot a verified preference without changing request/history or authority.
     pub fn personalization_snapshot(&self) -> Result<PersonalizationSnapshot> {
         self.personalization.snapshot()
+    }
+
+    pub(crate) fn reload_personalization(&self) -> Result<PersonalizationSnapshot> {
+        self.source_snapshot.as_ref().map_or_else(
+            || self.personalization_snapshot(),
+            SourceSnapshot::reload_personalization,
+        )
     }
 
     /// Pure saved declaration/default capture; no file or runtime lookup.

@@ -280,6 +280,17 @@ impl<M: LLMEngine> Orchestrator<M> {
             let _timing = crate::measurement::Span::new("reader.trigger_wait");
             self.workflow.wait_for_trigger()?;
         }
+        // Freeze the saved preference at the input boundary. All model stages
+        // in this iteration use that value. Keep the last verified snapshot if
+        // a concurrent edit cannot be read or validated.
+        if let Some(settings) = config.or_else(|| local.map(|dispatch| dispatch.config)) {
+            match settings.reload_personalization() {
+                Ok(preference) => self.set_personalization(preference),
+                Err(_) => {
+                    log::debug!("Saved personalization unavailable; retaining previous preference")
+                }
+            }
+        }
         let _active = crate::measurement::Span::new("reader.active");
         log::debug!(
             "timing_origin run={} origin={}",
@@ -782,6 +793,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &mut || self.workflow.check_request_progress().is_err(),
             writer::target::TargetRun {
                 config,
+                personalization: &self.personalization,
                 model_profile,
                 owner: &owner,
                 deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),

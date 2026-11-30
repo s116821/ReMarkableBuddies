@@ -119,6 +119,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &mut || self.workflow.check_request_progress().is_err(),
             writer::target::TargetRun {
                 config,
+                personalization: &self.personalization,
                 model_profile,
                 owner: &owner,
                 deadline,

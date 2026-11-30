@@ -137,7 +137,7 @@ struct Set {
     enabled: bool,
     text: String,
 }
-fn load(path: &Path) -> Result<(Config, serde_json::Value, String)> {
+pub(super) fn load(path: &Path) -> Result<(Config, serde_json::Value, String)> {
     let bytes = files::read(path, MAX_RECORD as u64)?;
     let (config, raw) = inspection::document(&bytes)
         .map_err(|_| anyhow::anyhow!("invalid configuration document"))?;

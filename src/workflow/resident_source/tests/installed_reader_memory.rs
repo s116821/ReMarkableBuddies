@@ -398,6 +398,10 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
     seed_memory(&store, profile, document)?;
     config.memory.enabled = true;
     config.memory.profile = Some(profile);
+    let path = base.join("config.json");
+    let raw = serde_json::to_value(&config)?;
+    std::fs::write(&path, serde_json::to_vec(&raw)?)?;
+    let config = crate::config::Config::load(Some(path.clone()))?;
     let calls = Rc::new(RefCell::new(vec![]));
     let model = ReaderModel {
         parts: vec![],
@@ -483,11 +487,44 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
             std::fs::write(&position, b"buddy")?;
             continue;
         }
+        let preference = if start == BoundStart::Original {
+            // Model a verified file publication while the same service retains the
+            // Store. External maintenance currently cannot acquire this Store.
+            let text = if round == 0 {
+                "Brief answers."
+            } else {
+                "Include units.\nUse α."
+            };
+            let mut changed = raw.clone();
+            changed["personalization"] = json!({"enabled":true,"text":text});
+            if round == 2 {
+                changed["personalization"] =
+                    json!({"schema_version":2,"enabled":true,"text":"Invalid edit."});
+                crate::storage::files::atomic(&path, &serde_json::to_vec(&changed)?)?;
+            } else {
+                use crate::storage::{digest, ConfigPublication};
+                let expected = digest(&std::fs::read(&path)?);
+                assert!(matches!(
+                    store.replace_config_document(&path, &expected, &serde_json::to_vec(&changed)?),
+                    ConfigPublication::Verified(_)
+                ));
+            }
+            Some(text)
+        } else {
+            None
+        };
         reader.run_iteration_with_trigger(true, Some(&dispatch), Some(&config))?;
         let frames = std::mem::take(&mut *calls.borrow_mut());
         let [analysis, verification, answer] = frames.as_slice() else {
             anyhow::bail!("Expected two readings and an answer for round {round}");
         };
+        if let Some(preference) = preference {
+            let prompt = format!("PERSONALIZATION: {}", serde_json::to_string(preference)?);
+            for frame in [analysis, verification] {
+                assert!(frame.0.iter().all(|part| !part.contains(preference)));
+            }
+            assert_eq!(answer.0.iter().filter(|part| **part == prompt).count(), 1);
+        }
         assert_eq!(analysis.1, verification.1);
         let payload: Value = serde_json::from_str(&answer.0[1])?;
         let request = &payload["context"]["request_context"];

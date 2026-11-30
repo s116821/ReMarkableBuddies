@@ -1780,7 +1780,11 @@ struct PageFirstModel {
     fail_source_readback: Option<Arc<Store>>,
     marked_arithmetic_question: bool,
     fresh_page: bool,
+    preference_file: Option<std::path::PathBuf>,
 }
+
+const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
+const IN_FLIGHT_WRITER_EDIT: &str = "Use a different style.";
 
 const ARITHMETIC_QUESTION: &str = "What is the answer to this?";
 const ARITHMETIC_PROPOSAL: &str = "\
@@ -1828,6 +1832,11 @@ impl crate::LLMEngine for PageFirstModel {
     fn execute(&mut self) -> Result<String> {
         if self.first {
             self.first = false;
+            if let Some(path) = &self.preference_file {
+                let mut raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+                raw["personalization"]["text"] = IN_FLIGHT_WRITER_EDIT.into();
+                crate::storage::files::atomic(path, &serde_json::to_vec(&raw)?)?;
+            }
             // Keep the response gated on an independent resident Observe.
             // The old router-first order reaches this gate before the marker.
             let opened = std::fs::read_to_string(&self.observed_open_page)
@@ -1843,6 +1852,23 @@ impl crate::LLMEngine for PageFirstModel {
                     store.set_fault(crate::storage::Fault::ReadObject)?;
                 }
             }
+        }
+        if self.preference_file.is_some() {
+            let snapshot =
+                crate::config::personalization::receiving_prompt_part(NEXT_WRITER_PREFERENCE);
+            assert_eq!(
+                self.inner
+                    .text
+                    .iter()
+                    .filter(|part| **part == snapshot)
+                    .count(),
+                usize::from(self.inner.steps.get() == 2),
+            );
+            assert!(self
+                .inner
+                .text
+                .iter()
+                .all(|part| !part.contains(IN_FLIGHT_WRITER_EDIT)));
         }
         if self.inner.steps.get() == 3 {
             if let Some(switch) = &self.switch_to_source {
@@ -2050,7 +2076,7 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
         let mode = "reconnect-source-handoff-open-first";
         let base =
             std::env::temp_dir().join(format!("open-before-model-{}", ConversationId::new_v4()));
-        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+        let raw = serde_json::json!({
             "paths": StorePaths {
                 data: base.join("data"),
                 cache: base.join("cache"),
@@ -2058,7 +2084,11 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             },
             "research_policy": "disabled",
             "product_settings": { "reader_enabled": reader_enabled, "writer_enabled": writer_enabled }
-        }))?;
+        });
+        std::fs::create_dir(&base)?;
+        let config_path = base.join("config.json");
+        crate::storage::files::atomic(&config_path, &serde_json::to_vec(&raw)?)?;
+        let config = crate::config::Config::load(Some(config_path.clone()))?;
         let store = Arc::new(Store::open(config.paths.clone())?);
         let ledger = Ledger::new(store.clone());
         let (mut workflow, events, _notify) =
@@ -2153,6 +2183,8 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
         let dispatch =
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
+        let edit_preference =
+            submission == Submission::CurrentPage && failure.is_none() && after_oversized.is_none();
         let model = PageFirstModel {
             inner: SubmissionModel {
                 submission,
@@ -2170,9 +2202,24 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             fail_source_readback: readback_failed.then(|| store.clone()),
             marked_arithmetic_question,
             fresh_page: !reuse,
+            preference_file: edit_preference.then(|| config_path.clone()),
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
+        if edit_preference {
+            let mut changed = raw;
+            changed["personalization"] =
+                serde_json::json!({"enabled":true,"text":NEXT_WRITER_PREFERENCE});
+            let expected = crate::storage::digest(&std::fs::read(&config_path)?);
+            assert!(matches!(
+                store.replace_config_document(
+                    &config_path,
+                    &expected,
+                    &serde_json::to_vec(&changed)?
+                ),
+                crate::storage::ConfigPublication::Verified(_)
+            ));
+        }
         if let Some((observation, path)) = oversized_source {
             let error = service
                 .run_iteration_with_trigger(false, Some(&dispatch), Some(&config))

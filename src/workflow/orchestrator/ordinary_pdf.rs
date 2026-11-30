@@ -712,6 +712,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &mut self.llm,
                 context,
                 dispatch.config,
+                &self.personalization,
                 dispatch.local_memory().as_deref(),
                 timestamp,
                 policy,

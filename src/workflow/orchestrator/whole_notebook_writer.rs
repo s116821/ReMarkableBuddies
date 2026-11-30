@@ -147,6 +147,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 images,
                 &receipt,
                 model_profile,
+                &self.personalization,
                 &admitted,
                 &mut ResidentNotebookVisit {
                     workflow: &mut self.workflow,

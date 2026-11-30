@@ -159,6 +159,40 @@ fn without_personalization(mut value: Value) -> Value {
 }
 
 #[test]
+fn verified_edits_reload_from_the_same_saved_config_source() {
+    let f = Fixture::new(4);
+    let startup = Config::load(Some(f.path.clone())).unwrap();
+    let text = "Brief notes.\r\nKeep α.";
+    assert!(startup
+        .reload_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+    assert_eq!(f.run(Operation::Set, &f.set(text)).status, Status::Ok);
+    let in_flight = startup.reload_personalization().unwrap();
+    assert_eq!(in_flight.effective_text(), Some(text));
+    assert_eq!(f.run(Operation::Disable, &f.request()).status, Status::Ok);
+    assert!(startup
+        .reload_personalization()
+        .unwrap()
+        .effective_text()
+        .is_none());
+    assert_eq!(in_flight.effective_text(), Some(text));
+    assert_eq!(f.run(Operation::Set, &f.set("Edited.")).status, Status::Ok);
+    assert_eq!(
+        startup.reload_personalization().unwrap().effective_text(),
+        Some("Edited.")
+    );
+    assert_eq!(f.run(Operation::Clear, &f.request()).status, Status::Ok);
+    assert_eq!(
+        startup.reload_personalization().unwrap(),
+        Personalization::default().snapshot().unwrap()
+    );
+    fs::remove_file(&f.path).unwrap();
+    assert!(startup.reload_personalization().is_err());
+}
+
+#[test]
 fn raw_declarations_and_retained_records_survive_all_mutations_and_reload() {
     for version in [1, 4] {
         for local in [false, true] {

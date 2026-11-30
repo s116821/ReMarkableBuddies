@@ -694,6 +694,7 @@ impl<'a> Dispatch<'a> {
             engine,
             context,
             self.config,
+            &self.config.personalization_snapshot()?,
             self.memory.as_deref(),
             timestamp,
             policy,
@@ -746,6 +747,7 @@ impl<'a> Dispatch<'a> {
         images: &OrderedNotebookImages<'_>,
         receipt: &NotebookSourceReceipt,
         model_profile: &str,
+        preference: &crate::config::PersonalizationSnapshot,
         admitted: &RequestScope,
         visit: &mut dyn NotebookVisit,
     ) -> Result<(writer::notebook::runner::Report, Option<PendingOutput>)> {
@@ -820,15 +822,25 @@ impl<'a> Dispatch<'a> {
         drop(handwriting);
         let bytes = serde_json::to_vec(&normalized)?;
         let frozen = ValidatedNotebook::from_bytes(&bytes, &crate::storage::digest(&bytes))?;
-        self.notebook(ledger, engine, &request, Some(frozen), admitted, visit)
+        self.notebook(
+            ledger,
+            engine,
+            &request,
+            Some(frozen),
+            preference,
+            admitted,
+            visit,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn notebook<E: LLMEngine>(
         &self,
         ledger: &Ledger,
         engine: &mut E,
         request: &writer::notebook::command::Request,
         frozen: Option<writer::notebook::ValidatedNotebook>,
+        preference: &crate::config::PersonalizationSnapshot,
         admitted: &RequestScope,
         visit: &mut dyn NotebookVisit,
     ) -> Result<(writer::notebook::runner::Report, Option<PendingOutput>)> {
@@ -844,7 +856,7 @@ impl<'a> Dispatch<'a> {
         let input = command::prepare_receiving(
             ledger,
             request,
-            &self.config.personalization_snapshot()?,
+            preference,
             frozen,
             &admitted.root,
             admitted.source.document,
