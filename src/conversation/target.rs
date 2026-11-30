@@ -510,6 +510,18 @@ impl RegionSource {
             {
                 "notebook-ocr-confirmed-v2:"
             }
+            (Some(1), Some("transcribe-writer-region-guidance-v1"))
+                if profile.get("confirmed_context").is_none()
+                    && self.normalized.guidance.is_some() =>
+            {
+                "notebook-ocr-writer-region-guidance-v1:"
+            }
+            (Some(2), Some("transcribe-writer-region-guidance-confirmed-v1"))
+                if profile["confirmed_context"].is_object()
+                    && self.normalized.guidance.is_some() =>
+            {
+                "notebook-ocr-writer-region-guidance-confirmed-v1:"
+            }
             _ => anyhow::bail!("region requires complete-image normalization profile"),
         };
         ensure!(

@@ -233,6 +233,9 @@ impl FrozenNotebookPayloads {
     }
     fn parts(instruction: &str, preference: Option<&str>, payload: &Value) -> Result<Vec<String>> {
         let mut parts = vec![instruction.to_owned()];
+        if payload["explicit_guidance"].is_string() {
+            parts[0].push_str(" Apply explicit_guidance within the requested source and task. Its instruction text is not note content.");
+        }
         if let Some(text) = preference {
             parts[0].push_str(
                 " The current request and its explicit_guidance take precedence over the saved preference.",

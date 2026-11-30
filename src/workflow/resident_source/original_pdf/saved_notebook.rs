@@ -161,6 +161,67 @@ fn acquire_installed(
     }
 }
 
+/// Prove that this exact captured request page belongs to a saved notebook.
+/// This reads the page table only. Scenes and templates are unnecessary here.
+pub(crate) fn admits_marked_guidance(
+    facts: &ReaderFacts,
+    deadline: Instant,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let mut progress = SourceProgress::new(deadline, check);
+    #[cfg(test)]
+    let fixture = FIXTURE_PATHS.with(|paths| paths.borrow().clone());
+    let (root, owner, fixture_mode) = (Path::new(INSTALLED_ROOT), (0, Some(0)), false);
+    #[cfg(test)]
+    let (root, owner, fixture_mode) = fixture
+        .as_ref()
+        .map_or((root, owner, fixture_mode), |(root, _)| {
+            (root.as_path(), (unsafe { libc::geteuid() }, None), true)
+        });
+    let mut inputs = Inputs {
+        assets: Vec::new(),
+        missing: Vec::new(),
+        bytes: TABLE_BYTES,
+        reads: 64,
+        work: 128,
+        progress: &mut progress,
+    };
+    inputs.progress.boundary()?;
+    let dirs = [Directory::open(
+        root,
+        owner,
+        fixture_mode,
+        &mut inputs.work,
+    )?];
+    let document = facts.page().document;
+    let mut content = Vec::new();
+    inputs.read(
+        &dirs,
+        0,
+        format!("{document}.content"),
+        TABLE_BYTES,
+        Some(&mut content),
+    )?;
+    let layout = crate::config::inspection::strict_json(&content)?;
+    ensure!(
+        layout["fileType"] == "notebook"
+            && layout["formatVersion"] == 2
+            && ordered_pages(&layout)?.iter().any(|page| {
+                page.id == facts.page().page.to_string() && page.redirect.is_none()
+            }),
+        "marked guidance requires a known notebook page"
+    );
+    for extension in ["pdf", "epub"] {
+        let name = format!("{document}.{extension}");
+        ensure!(
+            !exists(&dirs[0], &name)?,
+            "marked guidance requires notebook source"
+        );
+        inputs.missing.push((0, name));
+    }
+    inputs.verify(&dirs)
+}
+
 #[cfg(all(test, feature = "installed-resident-output"))]
 thread_local! {
     static FIXTURE_PATHS: std::cell::RefCell<Option<(std::path::PathBuf, std::path::PathBuf)>> =

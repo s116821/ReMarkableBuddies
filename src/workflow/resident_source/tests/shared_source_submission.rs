@@ -310,7 +310,102 @@ fn draft_at_export_display_boundary() -> String {
     format!("# Page note\n\n{body}")
 }
 
+const GUIDE_TEXT: &str = "Keep the equations.";
+const OTHER_PAGE_NOTE: &str = "△ Keep scratch notes.";
+
+#[derive(Clone, Copy)]
+enum GuidanceMark {
+    Inscribed,
+    Document,
+    Delta,
+    Nabla,
+    Circle,
+    Diagram,
+    Ambiguous,
+}
+
+impl GuidanceMark {
+    fn writer_text(self) -> Option<&'static str> {
+        matches!(self, Self::Inscribed).then_some(GUIDE_TEXT)
+    }
+
+    fn recognition(self) -> serde_json::Value {
+        let marker = match self {
+            Self::Inscribed | Self::Document => "inscribed-triangle",
+            Self::Delta => "delta",
+            Self::Nabla => "nabla",
+            Self::Circle => "circle",
+            Self::Diagram => "diagram",
+            Self::Ambiguous => "uncertain",
+        };
+        serde_json::json!({"marker":marker,"text":GUIDE_TEXT})
+    }
+
+    fn image(self) -> Result<Vec<u8>> {
+        use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+        use imageproc::drawing::draw_line_segment_mut;
+        let mut canvas = RgbImage::from_pixel(192, 128, Rgb([255; 3]));
+        let mut ink = |from, to| draw_line_segment_mut(&mut canvas, from, to, Rgb([0; 3]));
+        // A separate selected equation and the ordinary draft command.
+        for (a, b) in [
+            ((29., 31.), (37., 31.)),
+            ((34., 31.), (34., 38.)),
+            ((28., 53.), (61., 53.)),
+            ((30., 55.), (60., 55.)),
+            ((113., 93.), (121., 92.)),
+            ((117., 92.), (117., 99.)),
+            ((125., 94.), (132., 99.)),
+            ((132., 99.), (136., 93.)),
+        ] {
+            ink(a, b);
+        }
+        let outline = [
+            (147., 21.),
+            (155., 23.),
+            (162., 31.),
+            (162., 40.),
+            (158., 46.),
+            (150., 50.),
+            (141., 48.),
+            (134., 44.),
+            (132., 37.),
+            (134., 29.),
+            (139., 23.),
+            (147., 21.),
+        ];
+        if matches!(
+            self,
+            Self::Inscribed | Self::Document | Self::Circle | Self::Diagram | Self::Ambiguous
+        ) {
+            for pair in outline.windows(2) {
+                ink(pair[0], pair[1]);
+            }
+        }
+        let corners = match self {
+            Self::Inscribed | Self::Document => Some([(147., 21.), (158., 46.), (134., 44.)]),
+            Self::Ambiguous => Some([(147., 21.), (158., 46.), (138., 40.)]),
+            Self::Diagram => Some([(146., 28.), (154., 41.), (140., 41.)]),
+            Self::Delta => Some([(147., 21.), (158., 46.), (134., 44.)]),
+            Self::Nabla => Some([(147., 46.), (158., 21.), (134., 21.)]),
+            Self::Circle => None,
+        };
+        if let Some([a, b, c]) = corners {
+            for (from, to) in [(a, b), (b, c), (c, a)] {
+                ink(from, to);
+            }
+        }
+        // A few irregular handwriting strokes represent the associated line.
+        for x in [120., 128., 135., 145., 152., 165., 172.] {
+            ink((x, 64.), (x + 2., 73.));
+            ink((x + 2., 73.), (x + 5., 67.));
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(canvas).write_to(&mut png, ImageFormat::Png)?;
+        Ok(png.into_inner())
+    }
+}
 struct SubmissionModel {
+    guidance: Option<GuidanceMark>,
     submission: Submission,
     last_visible_text: Option<String>,
     steps: Rc<Cell<usize>>,
@@ -352,6 +447,77 @@ impl crate::LLMEngine for SubmissionModel {
     }
 
     fn execute(&mut self) -> Result<String> {
+        let step = self.steps.get();
+        if let Some(mark) = self.guidance {
+            if step == 1 {
+                let parts = self.text.join("\n");
+                assert_eq!(
+                    parts.contains("marked_writer_guidance"),
+                    mark.writer_text().is_some()
+                );
+                if mark.writer_text().is_some() {
+                    assert!(parts.contains(GUIDE_TEXT));
+                }
+                if matches!(self.submission, Submission::SaveNotebook(_)) {
+                    let manifest = self
+                        .text
+                        .iter()
+                        .filter_map(|part| serde_json::from_str::<serde_json::Value>(part).ok())
+                        .find(|value| value["protocol"] == "writer-notebook-page-evidence-v1")
+                        .context("missing ordered notebook manifest")?;
+                    assert_eq!(
+                        manifest["marked_writer_guidance"],
+                        serde_json::json!({"page": 1, "text": GUIDE_TEXT})
+                    );
+                }
+            } else if step >= 2 {
+                let payload: serde_json::Value = serde_json::from_str(self.text.last().unwrap())?;
+                assert_eq!(
+                    payload["explicit_guidance"],
+                    serde_json::json!(mark.writer_text())
+                );
+                let source = if matches!(self.submission, Submission::SaveNotebook(_)) {
+                    let chunk = payload["chunk"].to_string();
+                    if step == 2 {
+                        assert!(chunk.contains(OTHER_PAGE_NOTE));
+                    }
+                    chunk
+                } else {
+                    payload["source_units"].to_string()
+                };
+                if mark.writer_text().is_some() {
+                    assert!(!source.contains(GUIDE_TEXT));
+                } else {
+                    assert!(source.contains(GUIDE_TEXT));
+                }
+            }
+        }
+        let reply = self.scripted_reply()?;
+        if let Some(mark) = self.guidance {
+            if step == 0 {
+                assert!(self.text[0].contains("three separate vertices all clearly meet"));
+                assert_eq!(STANDARD.decode(&self.images[0])?, mark.image()?);
+                let mut response: serde_json::Value = serde_json::from_str(&reply)?;
+                response["guidance"] = mark.recognition();
+                return Ok(response.to_string());
+            }
+            if step == 1 && mark.writer_text().is_none() {
+                let mut response: serde_json::Value = serde_json::from_str(&reply)?;
+                response["pages"][0]["writing"] = format!("{PAGE_TEXT} {GUIDE_TEXT}").into();
+                return Ok(response.to_string());
+            }
+            if step == 1 && matches!(self.submission, Submission::SaveNotebook(_)) {
+                let mut response: serde_json::Value = serde_json::from_str(&reply)?;
+                response["pages"][1]["writing"] = format!("Last page. {OTHER_PAGE_NOTE}").into();
+                return Ok(response.to_string());
+            }
+        }
+        Ok(reply)
+    }
+}
+
+impl SubmissionModel {
+    fn scripted_reply(&mut self) -> Result<String> {
         let step = self.steps.get();
         self.steps.set(step + 1);
         if let Submission::SaveRegion(action, shape, revision) = self.submission {
@@ -544,8 +710,13 @@ impl crate::LLMEngine for SubmissionModel {
                 let masked = image::load_from_memory(&STANDARD.decode(masked)?)?.to_rgb8();
                 assert_eq!(masked.dimensions(), original.dimensions());
                 assert_eq!(masked.get_pixel(32, 32), original.get_pixel(32, 32));
-                assert_ne!(original.get_pixel(150, 30).0, [255, 255, 255]);
-                assert_eq!(masked.get_pixel(150, 30).0, [255, 255, 255]);
+                let (x, y) = if self.guidance.is_some() {
+                    (147, 21)
+                } else {
+                    (150, 30)
+                };
+                assert_ne!(original.get_pixel(x, y).0, [255, 255, 255]);
+                assert_eq!(masked.get_pixel(x, y).0, [255, 255, 255]);
                 Ok(serde_json::json!({"pages":[{"page":1,"status":"transcribed","text":REGION_TEXT}]}).to_string())
             }
             (1, true) => {
@@ -614,7 +785,13 @@ impl crate::LLMEngine for SubmissionModel {
                         );
                         return Ok(case.draft().expect("refused pages cannot generate").into());
                     }
-                    assert_eq!(input["source_units"][0]["text"], PAGE_TEXT);
+                    let expected = match self.guidance {
+                        Some(mark) if mark.writer_text().is_none() => {
+                            format!("{PAGE_TEXT} {GUIDE_TEXT}")
+                        }
+                        _ => PAGE_TEXT.to_owned(),
+                    };
+                    assert_eq!(input["source_units"][0]["text"], expected);
                     match self.submission.save() {
                         Some(Save::Update) => Ok("# Page note\n\nThe page computes four from twenty-four divided by six.".into()),
                         Some(save) if save.compact() => Ok(draft_at_export_display_boundary()),
@@ -822,6 +999,7 @@ fn installed_circled_save_keeps_an_exact_region_association() -> Result<()> {
         );
         let steps = Rc::new(Cell::new(0));
         let model = SubmissionModel {
+            guidance: None,
             submission: Submission::SaveRegion(action, shape, index),
             last_visible_text: None,
             steps: steps.clone(),
@@ -948,15 +1126,23 @@ fn installed_circled_save_keeps_an_exact_region_association() -> Result<()> {
 
 #[test]
 fn installed_notebook_save_reuses_one_external_note_across_original_pages() -> Result<()> {
-    check_installed_notebook_save(false)
+    check_installed_notebook_save(false, None)
 }
 
 #[test]
 fn installed_ordinary_reader_leaves_archived_notebook_text_out_of_the_request() -> Result<()> {
-    check_installed_notebook_save(true)
+    check_installed_notebook_save(true, None)
 }
 
-fn check_installed_notebook_save(check_reader_scope: bool) -> Result<()> {
+#[test]
+fn installed_notebook_writer_guidance_is_scoped_to_the_request_page() -> Result<()> {
+    check_installed_notebook_save(false, Some(GuidanceMark::Inscribed))
+}
+
+fn check_installed_notebook_save(
+    check_reader_scope: bool,
+    guidance: Option<GuidanceMark>,
+) -> Result<()> {
     use std::{
         fs,
         io::Write,
@@ -1051,6 +1237,7 @@ fn check_installed_notebook_save(check_reader_scope: bool) -> Result<()> {
         (Save::Separate, Displayed, 5, 3),
     ]
     .into_iter()
+    .take(if guidance.is_some() { 1 } else { usize::MAX })
     .enumerate()
     {
         let mode = if path == Displayed {
@@ -1069,6 +1256,9 @@ fn check_installed_notebook_save(check_reader_scope: bool) -> Result<()> {
         };
         native.declare_source(document, current);
         native.declare_source_order(&pages);
+        if let Some(mark) = guidance {
+            native.declare_displayed_writer_png(&mark.image()?);
+        }
         let position = native.successor_position();
         let runtime = native.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
         let owner = workflow.resident_source.as_mut().unwrap();
@@ -1103,6 +1293,7 @@ fn check_installed_notebook_save(check_reader_scope: bool) -> Result<()> {
         let revision = format!("Draft revision {}.", index + 1);
         let draft = complete_notebook_draft(&revision);
         let model = SubmissionModel {
+            guidance,
             submission: Submission::SaveNotebook(save),
             last_visible_text: Some(revision),
             steps: steps.clone(),
@@ -1265,6 +1456,7 @@ fn installed_source_page_saves_reuse_the_note_after_placement_refusal() -> Resul
         );
         let steps = Rc::new(Cell::new(0));
         let model = SubmissionModel {
+            guidance: None,
             submission: Submission::Save(save),
             last_visible_text: None,
             steps: steps.clone(),
@@ -1363,31 +1555,67 @@ fn installed_source_page_saves_reuse_the_note_after_placement_refusal() -> Resul
 
 #[test]
 fn shared_lower_right_submission_routes_reader_and_unqueued_writer() -> Result<()> {
-    for (reader_enabled, submission) in [
-        (true, Submission::Reader),
-        (true, Submission::CurrentPage),
-        (false, Submission::CurrentPage),
-        (true, Submission::PageVisual(PageVisual::DrawingOnly)),
-        (false, Submission::PageVisual(PageVisual::Mixed)),
-        (true, Submission::PageVisual(PageVisual::LabelPrefix)),
-        (true, Submission::PageVisual(PageVisual::Blank)),
-        (true, Submission::PageVisual(PageVisual::Unreadable)),
-        (true, Submission::PageVisual(PageVisual::InlineRequestEcho)),
-        (
-            true,
-            Submission::PageVisual(PageVisual::MultilineRequestEcho),
-        ),
-        (true, Submission::BoundHistory),
-        (true, Submission::Circled(Circled::Selected)),
-        (false, Submission::Circled(Circled::Selected)),
-        (true, Submission::Circled(Circled::MissingOutline)),
-        (true, Submission::WholeNotebook),
-        (false, Submission::WholeNotebook),
-        (true, Submission::Save(Save::Explicit)),
-        (false, Submission::Save(Save::Ambiguous)),
-        (true, Submission::Save(Save::Compact)),
-        (false, Submission::Save(Save::CompactUncertain)),
+    check_shared_lower_right_submissions(
+        [
+            (true, Submission::Reader),
+            (true, Submission::CurrentPage),
+            (false, Submission::CurrentPage),
+            (true, Submission::PageVisual(PageVisual::DrawingOnly)),
+            (false, Submission::PageVisual(PageVisual::Mixed)),
+            (true, Submission::PageVisual(PageVisual::LabelPrefix)),
+            (true, Submission::PageVisual(PageVisual::Blank)),
+            (true, Submission::PageVisual(PageVisual::Unreadable)),
+            (true, Submission::PageVisual(PageVisual::InlineRequestEcho)),
+            (
+                true,
+                Submission::PageVisual(PageVisual::MultilineRequestEcho),
+            ),
+            (true, Submission::BoundHistory),
+            (true, Submission::Circled(Circled::Selected)),
+            (false, Submission::Circled(Circled::Selected)),
+            (true, Submission::Circled(Circled::MissingOutline)),
+            (true, Submission::WholeNotebook),
+            (false, Submission::WholeNotebook),
+            (true, Submission::Save(Save::Explicit)),
+            (false, Submission::Save(Save::Ambiguous)),
+            (true, Submission::Save(Save::Compact)),
+            (false, Submission::Save(Save::CompactUncertain)),
+        ],
+        None,
+    )
+}
+
+#[test]
+fn installed_writer_guidance_mark_is_separate_from_current_and_circled_source() -> Result<()> {
+    check_shared_lower_right_submissions(
+        [
+            (true, Submission::CurrentPage),
+            (true, Submission::Circled(Circled::Selected)),
+        ],
+        Some(GuidanceMark::Inscribed),
+    )
+}
+
+#[test]
+fn installed_writer_leaves_lookalike_marks_in_source() -> Result<()> {
+    for mark in [
+        GuidanceMark::Delta,
+        GuidanceMark::Nabla,
+        GuidanceMark::Circle,
+        GuidanceMark::Diagram,
+        GuidanceMark::Ambiguous,
+        GuidanceMark::Document,
     ] {
+        check_shared_lower_right_submissions([(true, Submission::CurrentPage)], Some(mark))?;
+    }
+    Ok(())
+}
+
+fn check_shared_lower_right_submissions(
+    cases: impl IntoIterator<Item = (bool, Submission)>,
+    guidance: Option<GuidanceMark>,
+) -> Result<()> {
+    for (reader_enabled, submission) in cases {
         let writer_request = submission.expects_writer_output();
         let circled = submission.circled();
         let bound_history = submission == Submission::BoundHistory;
@@ -1425,7 +1653,9 @@ fn shared_lower_right_submission_routes_reader_and_unqueued_writer() -> Result<(
         let document = ConversationId::new_v4();
         let page = ConversationId::new_v4();
         native.declare_source(document, page);
-        if let Submission::PageVisual(case) = submission {
+        if let Some(mark) = guidance {
+            native.declare_displayed_writer_png(&mark.image()?);
+        } else if let Submission::PageVisual(case) = submission {
             native.declare_displayed_writer_png(&case.display_png()?);
         }
         let position = native.successor_position();
@@ -1480,6 +1710,7 @@ fn shared_lower_right_submission_routes_reader_and_unqueued_writer() -> Result<(
         let steps = Rc::new(Cell::new(0));
         let source = Rc::new(RefCell::new(None));
         let model = SubmissionModel {
+            guidance,
             submission,
             last_visible_text,
             steps: steps.clone(),
@@ -1490,7 +1721,31 @@ fn shared_lower_right_submission_routes_reader_and_unqueued_writer() -> Result<(
 
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
-        let result = service.run_iteration_with_trigger(false, Some(&dispatch), Some(&config));
+        let mut run = || service.run_iteration_with_trigger(false, Some(&dispatch), Some(&config));
+        let result = if let Some(mark) = guidance {
+            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+            let root = base.join("saved-guide-source");
+            std::fs::DirBuilder::new().mode(0o700).create(&root)?;
+            let file_type = if matches!(mark, GuidanceMark::Document) {
+                "pdf"
+            } else {
+                "notebook"
+            };
+            let layout = serde_json::json!({
+                "fileType": file_type, "formatVersion": 2,
+                "cPages": {"pages": [{"id": page, "idx": {"value": "a"}}]}
+            });
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(root.join(format!("{document}.content")))?
+                .write_all(&serde_json::to_vec(&layout)?)?;
+            super::original_pdf::saved_notebook::with_fixture_paths(&root, &root, run)
+        } else {
+            run()
+        };
         if let Submission::PageVisual(case) = submission {
             if case.draft().is_none() {
                 let error = result.expect_err("displayed input without usable source must refuse");
@@ -2213,6 +2468,7 @@ fn check_ordinary_submissions(
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
         let model = PageFirstModel {
             inner: SubmissionModel {
+                guidance: None,
                 submission,
                 last_visible_text: None,
                 steps: steps.clone(),

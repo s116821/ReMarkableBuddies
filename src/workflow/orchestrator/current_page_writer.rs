@@ -102,6 +102,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     pub(super) fn run_resident_current_page_writer(
         &mut self,
         request: String,
+        guidance: Option<String>,
         capture: &ResidentSourceCapture,
         dispatch: &Dispatch<'_>,
         export: Option<NoteExport>,
@@ -171,6 +172,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             capture.document(),
             model_profile,
             &request,
+            guidance.as_deref(),
             handwriting
                 .as_ref()
                 .and_then(|capture| capture.context.as_deref()),
@@ -192,7 +194,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             request,
             document,
             selection: TextScope::Page { page },
-            guidance: None,
+            guidance,
         };
         let memory = dispatch.local_memory();
         let mut produced = None;
