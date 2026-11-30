@@ -1607,25 +1607,16 @@ fn ordinary_marked_sdk_reader_composes_one_erase_with_the_saved_user_projection(
             .any(|r| matches!(r, Record::Turn(t) if t.correction_of.is_some())));
         reader.set_subject_memory(None);
         let mode = ledger.store().sync_mode_snapshot()?;
-        let transition = ledger.store().set_sync_mode(
+        // Switching to local-only after Reader exits verifies that its request lease was released.
+        ledger.store().set_sync_mode(
             &mode.token,
             Uuid::new_v4(),
             crate::storage::sync::mode::SyncModeChoice::LocalOnly,
+        )?;
+        assert_eq!(
+            ledger.store().sync_mode_snapshot()?.mode,
+            Some(crate::storage::sync::mode::SyncMode::LocalOnly)
         );
-        if case == PairAbout {
-            // Notebook storage rejects mode transitions independently of the
-            // request lease. The other cases verify release via a transition.
-            assert_eq!(
-                transition
-                    .err()
-                    .context("notebook mode transition unexpectedly accepted")?
-                    .to_string(),
-                "notebook storage does not support sync mode transitions"
-            );
-            assert_eq!(ledger.store().sync_mode_snapshot()?.token, mode.token);
-        } else {
-            transition?;
-        }
         if let Some(user) =
             interpreted.filter(|_| navigated && !matches!(case, FailedPresentation | PairRefused))
         {
