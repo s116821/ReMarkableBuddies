@@ -469,6 +469,7 @@ fn ordinary_preference_yields_to_current_request_and_stays_out_of_history() {
     );
     assert_eq!(generated.status, Status::Generated);
     let baseline = default_parts.unwrap();
+    assert!(baseline[0].contains("Apply explicit_guidance within the requested source and task."));
     assert_eq!(
         engine.sent,
         [
@@ -480,6 +481,10 @@ fn ordinary_preference_yields_to_current_request_and_stays_out_of_history() {
     let original_request = serde_json::to_value(&generate).unwrap()["request"].clone();
     let generated_payload: Value = serde_json::from_str(&engine.sent[2]).unwrap();
     assert_eq!(generated_payload["request"], original_request);
+    assert_eq!(
+        generated_payload["explicit_guidance"],
+        "Preserve equations; use useful page citations."
+    );
     let draft = generated.draft.unwrap();
     drop(ledger);
 
@@ -503,9 +508,14 @@ fn ordinary_preference_yields_to_current_request_and_stays_out_of_history() {
     assert_eq!(result.status, Status::Generated);
     assert!(result.prepared_note.is_none());
     assert_eq!(engine.sent.len(), 3);
+    assert_eq!(engine.sent[0], baseline[0]);
     assert_eq!(engine.sent[1], format!("{PREFIX}{updated}"));
     let payload: Value = serde_json::from_str(&engine.sent[2]).unwrap();
     assert_eq!(payload["request"], refined_text);
+    assert_eq!(
+        payload["explicit_guidance"],
+        generated_payload["explicit_guidance"]
+    );
     assert_eq!(payload["source_units"], generated_payload["source_units"]);
     assert_eq!(payload["selected_draft"], "# Draft\n\nRetain x = 7.");
     assert!(!engine.sent[2].contains("Export everything."));
