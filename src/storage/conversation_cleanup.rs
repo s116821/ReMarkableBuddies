@@ -384,7 +384,7 @@ fn rebuild(inv: &Inventory, budget: &mut Budget) -> Result<Index> {
                         .map(|(e, _)| 2 + e.parents.len() as u64)
                         .sum::<u64>();
                     budget.charge(0, visits)?;
-                    Store::apply_index(&mut index, m, r);
+                    Store::apply_index(&mut index, [m], r);
                 }
                 Err(e) => {
                     if budget.visits >= 65536 {

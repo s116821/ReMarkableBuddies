@@ -459,6 +459,32 @@ fn selected_handoff_checks_current_token_operation_and_deadline_under_store_mute
 }
 
 #[test]
+fn retained_child_before_its_parent_has_the_same_head_before_and_after_reopen() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let parent = record(&store);
+    let child = edit(&parent);
+    let (mut change, mut objects) = change(&[record(&store)]);
+    for revision in [&child, &parent] {
+        let (manifest, more) = closure(std::slice::from_ref(revision), BTreeMap::new());
+        change.retained.push(manifest);
+        objects.extend(more);
+    }
+    store
+        .initialize_selected(&scope(), change, objects)
+        .unwrap();
+
+    let assert_head = |store: &Store| {
+        let heads = store.heads(child.namespace, child.record_id).unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].revision_id, child.revision_id);
+    };
+    assert_head(&store);
+    drop(store);
+    assert_head(&fixture.store());
+}
+
+#[test]
 fn all_activation_faults_reopen_old_or_complete_new_winner_and_retained_media() {
     for fault in [
         Fault::BeforeObjects,
