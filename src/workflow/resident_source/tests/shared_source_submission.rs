@@ -316,7 +316,8 @@ const OTHER_PAGE_NOTE: &str = "△ Keep scratch notes.";
 #[derive(Clone, Copy)]
 enum GuidanceMark {
     Inscribed,
-    Document,
+    DocumentHandwriting,
+    DocumentPrint,
     Delta,
     Nabla,
     Circle,
@@ -326,26 +327,44 @@ enum GuidanceMark {
 
 impl GuidanceMark {
     fn writer_text(self) -> Option<&'static str> {
-        matches!(self, Self::Inscribed).then_some(GUIDE_TEXT)
+        matches!(self, Self::Inscribed | Self::DocumentHandwriting).then_some(GUIDE_TEXT)
     }
 
     fn recognition(self) -> serde_json::Value {
         let marker = match self {
-            Self::Inscribed | Self::Document => "inscribed-triangle",
+            Self::Inscribed | Self::DocumentHandwriting | Self::DocumentPrint => {
+                "inscribed-triangle"
+            }
             Self::Delta => "delta",
             Self::Nabla => "nabla",
             Self::Circle => "circle",
             Self::Diagram => "diagram",
             Self::Ambiguous => "uncertain",
         };
-        serde_json::json!({"marker":marker,"text":GUIDE_TEXT})
+        let origin = if matches!(self, Self::DocumentPrint) {
+            "printed"
+        } else {
+            "handwriting"
+        };
+        serde_json::json!({"marker":marker,"origin":origin,"text":GUIDE_TEXT})
     }
 
     fn image(self) -> Result<Vec<u8>> {
         use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
         use imageproc::drawing::draw_line_segment_mut;
         let mut canvas = RgbImage::from_pixel(192, 128, Rgb([255; 3]));
-        let mut ink = |from, to| draw_line_segment_mut(&mut canvas, from, to, Rgb([0; 3]));
+        if matches!(self, Self::DocumentHandwriting | Self::DocumentPrint) {
+            // Four uniformly aligned rules represent the printed document layer.
+            for y in [10, 18, 26, 34] {
+                draw_line_segment_mut(&mut canvas, (7., y as f32), (92., y as f32), Rgb([86; 3]));
+            }
+        }
+        let marker_color = if matches!(self, Self::DocumentHandwriting) {
+            [37, 76, 129]
+        } else {
+            [0; 3]
+        };
+        let mut ink = |from, to| draw_line_segment_mut(&mut canvas, from, to, Rgb(marker_color));
         // A separate selected equation and the ordinary draft command.
         for (a, b) in [
             ((29., 31.), (37., 31.)),
@@ -375,14 +394,21 @@ impl GuidanceMark {
         ];
         if matches!(
             self,
-            Self::Inscribed | Self::Document | Self::Circle | Self::Diagram | Self::Ambiguous
+            Self::Inscribed
+                | Self::DocumentHandwriting
+                | Self::DocumentPrint
+                | Self::Circle
+                | Self::Diagram
+                | Self::Ambiguous
         ) {
             for pair in outline.windows(2) {
                 ink(pair[0], pair[1]);
             }
         }
         let corners = match self {
-            Self::Inscribed | Self::Document => Some([(147., 21.), (158., 46.), (134., 44.)]),
+            Self::Inscribed | Self::DocumentHandwriting | Self::DocumentPrint => {
+                Some([(147., 21.), (158., 46.), (134., 44.)])
+            }
             Self::Ambiguous => Some([(147., 21.), (158., 46.), (138., 40.)]),
             Self::Diagram => Some([(146., 28.), (154., 41.), (140., 41.)]),
             Self::Delta => Some([(147., 21.), (158., 46.), (134., 44.)]),
@@ -1597,6 +1623,25 @@ fn installed_writer_guidance_mark_is_separate_from_current_and_circled_source() 
 }
 
 #[test]
+fn installed_writer_accepts_handwritten_guidance_over_document_source() -> Result<()> {
+    check_shared_lower_right_submissions(
+        [
+            (true, Submission::CurrentPage),
+            (true, Submission::Circled(Circled::Selected)),
+        ],
+        Some(GuidanceMark::DocumentHandwriting),
+    )
+}
+
+#[test]
+fn a_guidance_mark_does_not_supply_a_missing_selection() -> Result<()> {
+    check_shared_lower_right_submissions(
+        [(true, Submission::Circled(Circled::MissingOutline))],
+        Some(GuidanceMark::Inscribed),
+    )
+}
+
+#[test]
 fn installed_writer_leaves_lookalike_marks_in_source() -> Result<()> {
     for mark in [
         GuidanceMark::Delta,
@@ -1604,7 +1649,7 @@ fn installed_writer_leaves_lookalike_marks_in_source() -> Result<()> {
         GuidanceMark::Circle,
         GuidanceMark::Diagram,
         GuidanceMark::Ambiguous,
-        GuidanceMark::Document,
+        GuidanceMark::DocumentPrint,
     ] {
         check_shared_lower_right_submissions([(true, Submission::CurrentPage)], Some(mark))?;
     }
@@ -1722,17 +1767,17 @@ fn check_shared_lower_right_submissions(
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
         let mut run = || service.run_iteration_with_trigger(false, Some(&dispatch), Some(&config));
-        let result = if let Some(mark) = guidance {
+        let result = if guidance.is_some_and(|mark| {
+            matches!(
+                mark,
+                GuidanceMark::DocumentHandwriting | GuidanceMark::DocumentPrint
+            )
+        }) {
             use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
             let root = base.join("saved-guide-source");
             std::fs::DirBuilder::new().mode(0o700).create(&root)?;
-            let file_type = if matches!(mark, GuidanceMark::Document) {
-                "pdf"
-            } else {
-                "notebook"
-            };
             let layout = serde_json::json!({
-                "fileType": file_type, "formatVersion": 2,
+                "fileType": "pdf", "formatVersion": 2,
                 "cPages": {"pages": [{"id": page, "idx": {"value": "a"}}]}
             });
             use std::io::Write as _;
