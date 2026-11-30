@@ -169,6 +169,237 @@ fn actual_notebook_restore_selectors_keep_media_identity_and_legacy_refusal() {
         .iter()
         .any(|record| record.revision_id == revision));
 }
+
+#[test]
+fn replacement_restore_cli_keeps_original_history_under_a_new_local_actor() {
+    use buddy::conversation::{ImageUse, Ledger, Mode, Outcome, Role, SourceObservation, Turn};
+    use buddy::storage::{Media, ObjectRef};
+    use std::{io::Cursor, sync::Arc};
+
+    let source = Fixture::new();
+    let config = buddy::config::Config {
+        paths: source.paths(),
+        ..Default::default()
+    };
+    let source_store = buddy::reader_runtime::ordinary_store(&config, None)
+        .map_err(|report| report.into_ordinary_startup_error())
+        .unwrap();
+    let source_actor = source_store.actor_id;
+    let ledger = Ledger::new(source_store.clone());
+    let conversation = Uuid::new_v4();
+    ledger.create(conversation, Uuid::new_v4(), 1).unwrap();
+    let turn = |text: &str, sources: Vec<Uuid>, time| Turn {
+        id: Uuid::new_v4(),
+        conversation,
+        exchange: Uuid::new_v4(),
+        sequence: 0,
+        role: Role::User,
+        mode: Mode::Reader,
+        outcome: Outcome::Interpreted,
+        text: Some(text.into()),
+        sources,
+        correction_of: None,
+        created_ms: time,
+        updated_ms: time,
+        completion: None,
+    };
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::new_luma8(2, 2)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let evidence = ObjectRef {
+        sha256: digest(&png),
+        bytes: png.len() as u64,
+    };
+    let media = Media {
+        sha256: evidence.sha256.clone(),
+        bytes: evidence.bytes,
+        media_type: "image/png".into(),
+    };
+    ledger.stage_image(&media, png.as_slice()).unwrap();
+    let source_id = Uuid::new_v4();
+    let first = turn("Explain this equation.", vec![source_id], 2);
+    let first_id = first.id;
+    let image = ImageUse {
+        id: source_id,
+        conversation,
+        turn: first_id,
+        image: media,
+        observation: SourceObservation {
+            document: Uuid::new_v4(),
+            page: Uuid::new_v4(),
+            session: "synthetic".into(),
+            visit: "synthetic".into(),
+            content_revision: None,
+            order_revision: None,
+            capability_revision: "synthetic".into(),
+            evidence_procedure: "fixture".into(),
+        },
+        width: 2,
+        height: 2,
+        purpose: "overview".into(),
+        ordinal: 0,
+        parent: None,
+        parent_dimensions: None,
+        crop: None,
+        transform: [0.5, 0., 0., 0.5, 0., 0.],
+        target: None,
+        captured_ms: 2,
+    };
+    ledger
+        .append(
+            Uuid::new_v4(),
+            ledger
+                .expected(Namespace::Conversation, conversation)
+                .unwrap(),
+            first,
+            vec![image],
+        )
+        .unwrap();
+    let original = source_store
+        .value(Namespace::Conversation, first_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.actor_id, source_actor);
+    let history = ledger.inspect(conversation, false).unwrap();
+    drop(ledger);
+    let archive = source.root.join("notebook-data");
+    let exported = source_store.export_notebook_backup(&archive).unwrap();
+    assert_eq!(exported.format, 6);
+    assert!(exported.complete_media && !exported.configuration_included);
+    drop(source_store);
+
+    let request = json!({"restore_version":3,"operation":Uuid::new_v4(),"source":archive});
+    let target = Fixture::new();
+    let target_store = Store::open(target.paths()).unwrap();
+    let actor = target_store.actor_id;
+    assert_ne!(actor, source_actor);
+    assert!(target_store.manifests().unwrap().is_empty());
+    assert_eq!(
+        run(&target, "prepare-replacement", &request)["status"],
+        "busy"
+    );
+    drop(target_store);
+    let before = target.inventory();
+    let prepared = run(&target, "prepare-replacement", &request);
+    assert_eq!(prepared["outcome"], "prepared", "{prepared}");
+    assert_eq!(prepared["report_version"], 3);
+    let intent = &prepared["data"]["intent"];
+    assert_eq!(intent["restore_version"], 3);
+    assert_eq!(intent["actor"], json!(actor));
+    assert_eq!(intent["operation"], request["operation"]);
+    let body = json!({"source":archive,"intent":intent});
+    let mut wrong_actor = body.clone();
+    wrong_actor["intent"]["actor"] = json!(source_actor);
+    assert_eq!(
+        run(&target, "status-replacement", &wrong_actor)["status"],
+        "conflict"
+    );
+    assert_eq!(
+        run(&target, "apply-notebook", &body)["status"],
+        "unsupported"
+    );
+    assert_eq!(
+        run(&target, "status-replacement", &body)["outcome"],
+        "unresolved"
+    );
+    assert_eq!(target.inventory(), before);
+
+    let applied = run(&target, "apply-replacement", &body);
+    assert_eq!(applied["outcome"], "restored", "{applied}");
+    assert_eq!(applied["report_version"], 3);
+    assert_eq!(applied["disk_readback_verified"], true);
+    assert_eq!(applied["data"]["configuration_applied"], false);
+    let held = source.root.join("held-notebook-data");
+    fs::rename(&archive, &held).unwrap();
+    let applied_inventory = target.inventory();
+    let observed = run(&target, "status-replacement", &body);
+    assert_eq!(
+        observed["outcome"], "desired-generation-observed",
+        "{observed}"
+    );
+    assert_eq!(observed["report_version"], 3);
+    assert_eq!(target.inventory(), applied_inventory);
+    fs::rename(&held, &archive).unwrap();
+    assert_ne!(
+        run(&target, "apply-replacement", &body)["outcome"],
+        "restored"
+    );
+    assert_eq!(target.inventory(), applied_inventory);
+
+    let reopened = Arc::new(Store::open(target.paths()).unwrap());
+    assert_eq!(reopened.actor_id, actor);
+    assert!(reopened.value(Namespace::Conversation, first_id).unwrap() == Some(original));
+    assert_eq!(reopened.read_object(&evidence).unwrap(), png);
+    let ledger = Ledger::new(reopened.clone());
+    assert_eq!(ledger.inspect(conversation, false).unwrap(), history);
+    let next = turn("Show the next step.", vec![], 3);
+    let next_id = next.id;
+    ledger
+        .append(
+            Uuid::new_v4(),
+            ledger
+                .expected(Namespace::Conversation, conversation)
+                .unwrap(),
+            next,
+            vec![],
+        )
+        .unwrap();
+    let next = reopened
+        .value(Namespace::Conversation, next_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.actor_id, actor);
+    drop(ledger);
+    drop(reopened);
+    let reopened = Store::open(target.paths()).unwrap();
+    assert!(reopened.value(Namespace::Conversation, next_id).unwrap() == Some(next));
+    let second = target.root.join("second-notebook-data");
+    let exported = reopened.export_notebook_backup(&second).unwrap();
+    assert_eq!(exported.format, 6);
+    assert!(exported.complete_media && !exported.configuration_included);
+    assert_eq!(Store::inspect_notebook_backup(&second).unwrap(), exported);
+    assert_eq!(
+        fs::read(second.join("objects").join(&evidence.sha256)).unwrap(),
+        png
+    );
+    drop(reopened);
+
+    let assert_refused = |fixture: &Fixture| {
+        let inventory = fixture.inventory();
+        let refused = run(fixture, "prepare-replacement", &request);
+        assert_eq!(refused["report_version"], 3);
+        assert_eq!(refused["outcome"], "not-dispatched", "{refused}");
+        assert!(refused["data"].is_null());
+        assert_eq!(fixture.inventory(), inventory);
+    };
+    assert_refused(&target);
+    let shared = Fixture::new();
+    let store = Store::open(shared.paths()).unwrap();
+    store
+        .set_sync_mode(
+            &store.sync_mode_snapshot().unwrap().token,
+            Uuid::new_v4(),
+            SyncModeChoice::SharedGroup {
+                group: Uuid::new_v4(),
+                binding_sha256: digest(b"fixture binding"),
+                root_id: "fixture-root".into(),
+            },
+        )
+        .unwrap();
+    drop(store);
+    assert_refused(&shared);
+    assert_refused(&Fixture::new());
+
+    let notebook = Fixture::new();
+    drop(Store::prepare_notebook(notebook.paths()).unwrap());
+    let before = notebook.inventory();
+    let preview = run(&notebook, "prepare-replacement", &request);
+    assert_eq!(preview["outcome"], "prepared", "{preview}");
+    assert_eq!(notebook.inventory(), before);
+}
+
 #[test]
 fn actual_restore_additive_readback_source_config_privacy_and_archive_absent_status() {
     let source = Fixture::new();
