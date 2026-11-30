@@ -218,8 +218,7 @@ fn live_personalization_preserves_the_lease_receipt_and_exact_policy_pin() {
     let f = Fixture::new(4);
     let startup = Config::load(Some(f.path.clone())).unwrap();
     let pinned = startup.saved_revision().unwrap();
-    let store =
-        std::sync::Arc::new(Store::open_existing_for_personalization(f.paths.clone()).unwrap());
+    let store = std::sync::Arc::new(Store::open_source_target_startup(&startup).unwrap());
     let endpoint = start_live(&startup, store.clone()).unwrap();
     let first = f.set("First.\r\nα");
     assert_eq!(f.run(Operation::Set, &first).status, Status::Busy);
@@ -235,6 +234,8 @@ fn live_personalization_preserves_the_lease_receipt_and_exact_policy_pin() {
     assert_eq!(saved.status, Status::Ok);
     assert_eq!(saved.runtime_activation, "next-request");
     assert!(saved.disk_reload_verified && pinned.current());
+    let mut reads = crate::storage::selection::SelectedReadBudget::new(0, 1, MAX_RECORD as u64, 0);
+    store.check_runtime_policy(&mut reads).unwrap();
     assert_eq!(without_personalization(f.raw()), old);
     assert_eq!(edit(Operation::Set, &first).status, Status::Conflict);
     let disable = edit(Operation::Disable, &f.request());
@@ -244,6 +245,20 @@ fn live_personalization_preserves_the_lease_receipt_and_exact_policy_pin() {
     let clear = edit(Operation::Clear, &f.request());
     assert_eq!(clear.status, Status::Ok);
     assert_eq!(clear.personalization.unwrap(), Personalization::default());
+    assert!(pinned.current());
+    let verified_bytes = fs::read(&f.path).unwrap();
+    let equivalent = serde_json::to_vec_pretty(&f.raw()).unwrap();
+    assert_ne!(verified_bytes, equivalent);
+    files::atomic(&f.path, &equivalent).unwrap();
+    assert!(!pinned.current());
+    let mut reads = crate::storage::selection::SelectedReadBudget::new(0, 1, MAX_RECORD as u64, 0);
+    assert!(store.check_runtime_policy(&mut reads).is_err());
+    assert_ne!(
+        edit(Operation::Set, &f.set("Refuse equivalent rewrite.")).status,
+        Status::Ok
+    );
+    assert_eq!(fs::read(&f.path).unwrap(), equivalent);
+    files::atomic(&f.path, &verified_bytes).unwrap();
     assert!(pinned.current());
     let mut foreign = f.raw();
     foreign["model"] = json!("external model change");

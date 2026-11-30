@@ -20,6 +20,10 @@ impl SourceSnapshot {
         &self,
         startup: &Config,
     ) -> Result<PersonalizationSnapshot> {
+        let _revision = self
+            .live_revision
+            .read()
+            .map_err(|_| anyhow::anyhow!("configuration revision unavailable"))?;
         let (config, _, _) = personalization::load(&self.path)?;
         ensure!(
             config.paths == startup.paths
