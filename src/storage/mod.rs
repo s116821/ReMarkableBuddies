@@ -113,6 +113,23 @@ struct Index {
     record_transactions: BTreeMap<String, BTreeSet<Uuid>>,
     unavailable: usize,
 }
+
+/// One ordinary commit or one selected publication with its retained manifests.
+struct IndexBatch {
+    manifests: Vec<Manifest>,
+    records: Vec<(Envelope, String)>,
+}
+impl IndexBatch {
+    fn manifest_ids_match(&self, index: &Index) -> bool {
+        self.manifests.iter().all(|manifest| {
+            index
+                .manifests
+                .get(&manifest.transaction_id)
+                .is_none_or(|prior| prior == manifest)
+        })
+    }
+}
+
 struct Inner {
     generation: Uuid,
     index: Index,
@@ -586,36 +603,46 @@ impl Store {
                 Ok::<_, anyhow::Error>((manifest, records))
             })();
             match result {
-                Ok(item) => pending.push(item),
+                Ok((manifest, records)) => pending.push(IndexBatch {
+                    manifests: vec![manifest],
+                    records,
+                }),
                 Err(_) => index.unavailable += 1,
             }
         }
         pending.extend(selection::recover_selected(&root, generation)?);
         while !pending.is_empty() {
             let before = pending.len();
-            pending.retain(|(manifest, records)| {
-                if feedback_generation::admit(
-                    &root,
-                    self.actor_id,
-                    generation,
-                    &index,
-                    records,
-                    &manifest.scope,
-                )
-                .is_ok()
-                    && Self::can_apply(&index, records).is_ok()
-                    && notebook_generation::validate_records(&root, &index, records).is_ok()
-                    && target_generation::validate_records(&index, records, &manifest.records)
-                        .is_ok()
+            pending.retain_mut(|batch| {
+                if batch.manifest_ids_match(&index)
+                    && feedback_generation::admit(
+                        &root,
+                        self.actor_id,
+                        generation,
+                        &index,
+                        &batch.records,
+                        &batch.manifests[0].scope,
+                    )
+                    .is_ok()
+                    && Self::can_apply(&index, &batch.records).is_ok()
+                    && notebook_generation::validate_records(&root, &index, &batch.records).is_ok()
+                    && target_generation::validate_batch(&index, batch).is_ok()
                 {
-                    Self::apply_index(&mut index, [manifest.clone()], records.clone());
+                    Self::apply_index(
+                        &mut index,
+                        std::mem::take(&mut batch.manifests),
+                        std::mem::take(&mut batch.records),
+                    );
                     false
                 } else {
                     true
                 }
             });
             if pending.len() == before {
-                index.unavailable += pending.len();
+                index.unavailable += pending
+                    .iter()
+                    .map(|batch| batch.manifests.len())
+                    .sum::<usize>();
                 break;
             }
         }
