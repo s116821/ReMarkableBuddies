@@ -20,6 +20,12 @@ mod current_page_writer;
 mod ordinary_pdf;
 #[cfg(target_os = "linux")]
 mod researched;
+#[cfg(any(test, all(target_os = "linux", feature = "installed-resident-output")))]
+#[cfg_attr(
+    not(all(target_os = "linux", feature = "installed-resident-output")),
+    allow(dead_code)
+)]
+mod source_recognition;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod source_submission;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -400,7 +406,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             if self.workflow.uses_installed_reader_history()
                 && dispatch.shared_source_writer_enabled()
             {
-                use source_submission::SourceIntent;
+                use source_recognition::SourceIntent;
                 let (intent, guidance) =
                     self.classify_source_submission(capture, dispatch, opened.as_deref_mut())?;
                 if let (Some(opened), Some((request, stage))) =
