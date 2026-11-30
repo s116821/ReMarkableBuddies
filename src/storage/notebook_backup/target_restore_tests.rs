@@ -669,6 +669,39 @@ fn replacement_restore_resumes_original_plan_from_an_empty_format_one_store() {
 }
 
 #[test]
+fn completed_same_tablet_restore_rechecks_target_record_readiness() {
+    let (fixture, ledger, _, _) = crate::conversation::target_source::tests::fixture();
+    let source = ledger.store();
+    let archive = fixture.0.join("archive");
+    source.export_notebook_backup(&archive).unwrap();
+    let destination = empty_store(&fixture.0.join("restore"), source.actor_id, false);
+    let plan = destination
+        .prepare_notebook_restore(&archive, || Ok(()))
+        .unwrap();
+    assert!(matches!(
+        destination
+            .apply_notebook_restore(&archive, &plan.conditions, || Ok(()))
+            .unwrap(),
+        ordinary_restore::Publication::Verified(_)
+    ));
+    let generation = plan.conditions.target_generation;
+    let ready = destination.recover(generation).unwrap();
+    assert_eq!(ready.unavailable, 0);
+    assert!(ready.records.values().any(|(record, _)| {
+        record.domain_schema_version == crate::conversation::target::SCHEMA
+    }));
+
+    // Keep the original restore receipt intact while breaking the ready contract.
+    let capabilities = destination.paths.data.join("capabilities.json");
+    files::atomic_json(&capabilities, &serde_json::json!({})).unwrap();
+    let incomplete = destination.recover(generation).unwrap();
+    assert!(incomplete.unavailable > 0);
+    assert!(incomplete.records.values().all(|(record, _)| {
+        record.domain_schema_version != crate::conversation::target::SCHEMA
+    }));
+}
+
+#[test]
 fn target_restore_original_refuses_changed_staged_history_or_configuration() {
     for changed in ["history", "configuration"] {
         let (fixture, ledger, _, _) = crate::conversation::target_source::tests::fixture();

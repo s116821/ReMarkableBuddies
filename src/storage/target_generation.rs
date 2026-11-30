@@ -975,6 +975,7 @@ mod tests {
     #[test]
     fn notebook_startup_reopens_and_backs_up_previously_saved_feedback() {
         use crate::conversation::AttemptReason;
+        use crate::storage::ordinary_restore::Publication;
         use crate::unassociated_feedback::{Feedback, Observation};
 
         let fixture = Fixture::new();
@@ -1002,7 +1003,8 @@ mod tests {
             reopened
                 .value(Namespace::UnassociatedFeedback, saved.record)
                 .unwrap()
-                == Some(original)
+                .as_ref()
+                == Some(&original)
         );
         let archive = fixture.0.join("backup");
         let report = reopened.export_notebook_backup(&archive).unwrap();
@@ -1023,6 +1025,31 @@ mod tests {
         assert!(reopened
             .commit(vec![new_feedback], BTreeMap::new())
             .is_err());
+        let replacement = Fixture::new();
+        let paths = replacement.paths();
+        let destination = Store::open(paths.clone()).unwrap();
+        let new_actor = destination.actor_id;
+        assert_ne!(new_actor, original.actor_id);
+        let plan = destination
+            .prepare_replacement_restore(&archive, || Ok(()))
+            .unwrap();
+        assert!(matches!(
+            destination
+                .apply_replacement_restore(&archive, &plan.conditions, || Ok(()))
+                .unwrap(),
+            Publication::Verified(_)
+        ));
+        drop(destination);
+
+        let restored = Store::open(paths).unwrap();
+        assert_eq!(restored.actor_id, new_actor);
+        assert_eq!(restored.unavailable_commits().unwrap(), 0);
+        assert!(
+            restored
+                .value(Namespace::UnassociatedFeedback, saved.record)
+                .unwrap()
+                == Some(original)
+        );
     }
 
     #[test]

@@ -67,6 +67,22 @@ impl Original {
     pub(in crate::storage) fn sha256(&self) -> Result<String> {
         Ok(digest(&serde_json::to_vec(self)?))
     }
+    pub(in crate::storage) fn validate_author(
+        &self,
+        envelope: &Envelope,
+        hash: &str,
+    ) -> Result<()> {
+        let author = self
+            .retained_authors
+            .get(hash)
+            .copied()
+            .unwrap_or(self.actor);
+        ensure!(
+            envelope.actor_id == author,
+            "restored target record differs from its original plan"
+        );
+        Ok(())
+    }
     pub(in crate::storage) fn validate(&self) -> Result<()> {
         let c = &self.conditions;
         let expected_format =
@@ -210,17 +226,8 @@ pub(in crate::storage) struct RestoreContext<'a> {
     root: &'a Path,
 }
 impl RestoreContext<'_> {
-    pub(in crate::storage) fn for_generation<'a>(
-        root: &'a Path,
-        original: &'a Original,
-    ) -> RestoreContext<'a> {
-        RestoreContext { original, root }
-    }
     pub(in crate::storage) fn actor(&self) -> Uuid {
         self.original.actor
-    }
-    pub(in crate::storage) fn authors(&self) -> &BTreeMap<String, Uuid> {
-        &self.original.retained_authors
     }
     pub(in crate::storage) fn validate_record(
         &self,
@@ -228,17 +235,8 @@ impl RestoreContext<'_> {
         envelope: &Envelope,
         hash: &str,
     ) -> Result<()> {
-        ensure!(
-            root == self.root
-                && envelope.actor_id
-                    == self
-                        .authors()
-                        .get(hash)
-                        .copied()
-                        .unwrap_or(self.original.actor),
-            "restored target record differs from its original plan"
-        );
-        Ok(())
+        ensure!(root == self.root, "staged restore generation differs");
+        self.original.validate_author(envelope, hash)
     }
 }
 
@@ -634,7 +632,11 @@ impl Store {
             original,
             root: &root,
         };
-        let rebuilt = self.recover_target_restore(c.target_generation, Some(&context))?;
+        let rebuilt = self.recover_generation(
+            c.target_generation,
+            Some(&context),
+            &original.retained_authors,
+        )?;
         ensure!(
             rebuilt.unavailable == 0
                 && rebuilt.manifests.values().cloned().collect::<Vec<_>>() == manifests,

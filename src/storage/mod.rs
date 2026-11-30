@@ -581,16 +581,14 @@ impl Store {
     }
     fn recover(&self, generation: Uuid) -> Result<Index> {
         let root = self.generation(generation);
-        let original = recovery::notebook_backup::target_restore::verified_original(&root, None)?;
-        let context = original.as_ref().map(|o| {
-            recovery::notebook_backup::target_restore::RestoreContext::for_generation(&root, o)
-        });
-        self.recover_target_restore(generation, context.as_ref())
+        let retained_authors = recovery::notebook_backup::target_restore::retained_authors(&root)?;
+        self.recover_generation(generation, None, &retained_authors)
     }
-    fn recover_target_restore(
+    fn recover_generation(
         &self,
         generation: Uuid,
-        context: Option<&recovery::notebook_backup::target_restore::RestoreContext<'_>>,
+        staged_restore: Option<&recovery::notebook_backup::target_restore::RestoreContext<'_>>,
+        retained_authors: &BTreeMap<String, Uuid>,
     ) -> Result<Index> {
         let root = self.generation(generation);
         let mut index = Index::default();
@@ -609,9 +607,9 @@ impl Store {
                     &root,
                     &manifest,
                     None,
-                    context.map(|c| c.actor()),
+                    staged_restore.map(|restore| restore.actor()),
                     None,
-                    context,
+                    staged_restore,
                     true,
                 )?;
                 Ok::<_, anyhow::Error>((manifest, records))
@@ -637,7 +635,7 @@ impl Store {
                         &index,
                         &batch.records,
                         &batch.manifests[0].scope,
-                        feedback_generation::Admission::Recover(context.map(|c| c.authors())),
+                        feedback_generation::Admission::Recover(Some(retained_authors)),
                     )
                     .is_ok()
                     && Self::can_apply(&index, &batch.records).is_ok()
@@ -820,10 +818,7 @@ impl Store {
                                 budget.as_deref_mut(),
                             )?
                             .context("foreign target record has no original restore")?;
-                        recovery::notebook_backup::target_restore::RestoreContext::for_generation(
-                            root, &original,
-                        )
-                        .validate_record(root, &envelope, &item.sha256)?;
+                        original.validate_author(&envelope, &item.sha256)?;
                     }
                 }
             }
@@ -882,11 +877,10 @@ impl Store {
                         else {
                             return Err(error);
                         };
-                        let origin = recovery::notebook_backup::target_restore::RestoreContext::for_generation(root, &original);
-                        origin.validate_record(root, &envelope, &item.sha256)?;
+                        original.validate_author(&envelope, &item.sha256)?;
                         notebook_generation::validate_version(
                             root,
-                            origin.actor(),
+                            original.actor,
                             generation,
                             notebook_generation::VERSION,
                             false,
