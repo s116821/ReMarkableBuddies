@@ -2,6 +2,7 @@
 pub mod basic;
 pub mod capacities;
 pub mod credential_reference;
+mod initial;
 pub mod inspection;
 pub mod memory_settings;
 pub mod model_credential;
