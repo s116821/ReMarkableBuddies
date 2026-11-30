@@ -697,6 +697,10 @@ fn live_preference_save_before_capture_allows_the_next_backup_after_restart() {
     drop(engine);
 
     let mut reopened = local.engine(local.group).unwrap();
+    let requests = local.wire.requests();
+    assert_eq!(reopened.step().unwrap(), Status::Pending);
+    assert!(reopened.state.attempt.is_none());
+    assert_eq!(local.wire.requests(), requests);
     Local::finish(&mut reopened);
     assert_eq!(
         reopened.state.latest.as_ref().unwrap().source.config_sha256,
@@ -711,6 +715,27 @@ fn live_preference_save_before_capture_allows_the_next_backup_after_restart() {
             .count(),
         1
     );
+}
+
+#[test]
+fn invalid_saved_config_preserves_the_uncaptured_attempt() {
+    let local = Local::new();
+    local.commit();
+    let mut engine = local.engine(local.group).unwrap();
+    assert_eq!(engine.step().unwrap(), Status::Pending);
+    let original = engine.state.attempt.as_ref().unwrap().id;
+    let path = engine.saved_config.clone();
+    let exact = fs::read(&path).unwrap();
+    let requests = local.wire.requests();
+
+    fs::write(&path, b"invalid configuration").unwrap();
+    assert_eq!(engine.step().unwrap(), Status::Pending);
+    assert_eq!(engine.state.attempt.as_ref().unwrap().id, original);
+    assert_eq!(local.wire.requests(), requests);
+
+    fs::write(&path, exact).unwrap();
+    Local::finish(&mut engine);
+    assert_eq!(engine.state.settled_stage, Some(original));
 }
 
 #[test]
