@@ -301,7 +301,7 @@ struct CapacitiesApi {
     writable_tags: bool,
     writable_content: bool,
     valid_tag: bool,
-    fail_readback: bool,
+    readback_error: Option<(u16, Value)>,
     next_write_reply: Option<(u16, Value)>,
     page: Option<Value>,
 }
@@ -315,7 +315,7 @@ impl CapacitiesApi {
             writable_tags: true,
             writable_content: true,
             valid_tag: true,
-            fail_readback: false,
+            readback_error: None,
             next_write_reply: None,
             page: None,
         }
@@ -355,8 +355,8 @@ impl CapacitiesApi {
                 (200, json!({"id": self.tag, "structureId": kind}))
             }
             ("GET", path) if path == format!("/object?id={}", self.object) => {
-                if self.fail_readback {
-                    (503, Value::Null)
+                if let Some(error) = &self.readback_error {
+                    error.clone()
                 } else {
                     (200, self.page.clone().expect("page must have been created"))
                 }
@@ -1352,7 +1352,7 @@ async fn capacities_candidate_survives_reopen_and_reconciles_only_its_exact_obje
 
     let api = Api::new();
     let mut fixture = CapacitiesApi::fixture();
-    fixture.fail_readback = true;
+    fixture.readback_error = Some((404, json!({"code":"cap_not_found"})));
     let (space, object, tag) = (fixture.space, fixture.object, fixture.tag);
     api.state.lock().unwrap().capacities = Some(fixture);
     let destination = api.capacities_client(space, tag);
@@ -1384,7 +1384,7 @@ async fn capacities_candidate_survives_reopen_and_reconciles_only_its_exact_obje
     {
         let mut state = api.state.lock().unwrap();
         let provider = state.capacities.as_mut().unwrap();
-        provider.fail_readback = false;
+        provider.readback_error = None;
         let page = provider.page.as_mut().unwrap();
         page["properties"]["title"]["title"]["value"] = json!("Edited title");
         page["blocks"]["content"]
@@ -1713,18 +1713,21 @@ async fn capacities_rejected_update_keeps_the_verified_target_for_a_new_edit() {
     let rejected = client.export(&ledger, &note, rx.clone()).await;
     assert_eq!(rejected.status, ExportStatus::Refused);
     assert_eq!(rejected.failure, Some(note_export::Failure::InvalidInput));
+    let rejected_note = note.clone();
     drop(ledger);
 
     let ledger = Ledger::new(local.open());
-    assert_eq!(
-        client.export(&ledger, &note, rx.clone()).await.status,
-        ExportStatus::Refused
-    );
+    let replay = client.export(&ledger, &note, rx.clone()).await;
+    assert_eq!(replay.status, ExportStatus::Refused);
+    assert_eq!(replay.failure, rejected.failure);
     assert_eq!(api.count("PATCH"), 1);
     note.effect_operation = Uuid::new_v4();
-    let updated = client.export(&ledger, &note, rx).await;
+    let updated = client.export(&ledger, &note, rx.clone()).await;
     assert_eq!(updated.status, ExportStatus::VerifiedCurrent);
     assert_eq!(updated.native_note, Some(original_id));
+    let historical = client.export(&ledger, &rejected_note, rx).await;
+    assert_eq!(historical.status, ExportStatus::Refused);
+    assert_eq!(historical.failure, rejected.failure);
     assert_eq!(api.count("POST"), 1);
     assert_eq!(api.count("PATCH"), 2);
 }

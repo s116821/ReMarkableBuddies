@@ -180,9 +180,11 @@ fn writer_capacities_rejected_create_can_export_the_saved_draft_after_restart() 
         conversation,
         correlation,
     };
+    let historical = run(&ledger, &mut model, &client, &reconcile);
+    assert_eq!(historical.status, writer_flow::Status::Refused);
     assert_eq!(
-        run(&ledger, &mut model, &client, &reconcile).status,
-        writer_flow::Status::Refused
+        historical.export.unwrap().failure,
+        Some(note_export::Failure::RateLimited)
     );
     assert_eq!(api.count("POST"), 1);
     let retry = writer_flow::Request::ExportDraft {
@@ -211,7 +213,8 @@ fn writer_capacities_unknown_create_blocks_model_and_never_resends_while_candida
         {
             let mut state = api.state.lock().unwrap();
             state.lose_ack = lost_id;
-            state.capacities.as_mut().unwrap().fail_readback = !lost_id;
+            state.capacities.as_mut().unwrap().readback_error =
+                (!lost_id).then_some((503, Value::Null));
         }
         let mut model = Model(0);
         let correlation = Uuid::new_v4();
@@ -245,7 +248,7 @@ fn writer_capacities_unknown_create_blocks_model_and_never_resends_while_candida
             .capacities
             .as_mut()
             .unwrap()
-            .fail_readback = false;
+            .readback_error = None;
         let gets = api.count("GET");
         let reconcile = writer_flow::Request::ReconcileExport {
             conversation,

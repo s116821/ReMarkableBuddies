@@ -7,8 +7,8 @@ use super::{
 use crate::{
     config::capacities::configured::Access,
     conversation::{
-        CapacitiesAttempt, CapacitiesBaseline, CapacitiesManaged, ExportAction, Ledger, Outcome,
-        CAPACITIES_BACKEND, CAPACITIES_PAGE,
+        CapacitiesAttempt, CapacitiesBaseline, CapacitiesManaged, CapacitiesWriteRejection,
+        ExportAction, Ledger, Outcome, CAPACITIES_BACKEND, CAPACITIES_PAGE,
     },
     storage::{digest, Namespace},
 };
@@ -83,7 +83,18 @@ struct VerifiedBody {
 
 enum WriteReply {
     Accepted(Uuid),
-    Rejected(Failure),
+    Rejected(CapacitiesWriteRejection),
+}
+
+impl From<CapacitiesWriteRejection> for Failure {
+    fn from(rejection: CapacitiesWriteRejection) -> Self {
+        match rejection {
+            CapacitiesWriteRejection::InvalidInput => Self::InvalidInput,
+            CapacitiesWriteRejection::Authentication => Self::Authentication,
+            CapacitiesWriteRejection::NotFound => Self::Conflict,
+            CapacitiesWriteRejection::RateLimited => Self::RateLimited,
+        }
+    }
 }
 
 impl CapacitiesDestination {
@@ -284,19 +295,24 @@ impl CapacitiesDestination {
                 code: String,
             }
             let error: ProviderError = response_json(response).await?;
-            return match (status, error.code.as_str()) {
-                (StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE, "cap_invalid_input")
-                | (StatusCode::UNAUTHORIZED, "cap_not_authenticated")
-                | (StatusCode::FORBIDDEN, "cap_scope_insufficient")
-                | (StatusCode::NOT_FOUND, "cap_not_found")
-                | (StatusCode::TOO_MANY_REQUESTS, "cap_rate_limit_exceeded") => {
-                    Ok(WriteReply::Rejected(http_failure(status)))
+            let rejection = match (status, error.code.as_str()) {
+                (StatusCode::BAD_REQUEST | StatusCode::PAYLOAD_TOO_LARGE, "cap_invalid_input") => {
+                    CapacitiesWriteRejection::InvalidInput
+                }
+                (StatusCode::UNAUTHORIZED, "cap_not_authenticated")
+                | (StatusCode::FORBIDDEN, "cap_scope_insufficient") => {
+                    CapacitiesWriteRejection::Authentication
+                }
+                (StatusCode::NOT_FOUND, "cap_not_found") => CapacitiesWriteRejection::NotFound,
+                (StatusCode::TOO_MANY_REQUESTS, "cap_rate_limit_exceeded") => {
+                    CapacitiesWriteRejection::RateLimited
                 }
                 (StatusCode::FORBIDDEN, "objectCreationQuotaReached") if baseline.is_none() => {
-                    Ok(WriteReply::Rejected(Failure::RateLimited))
+                    CapacitiesWriteRejection::RateLimited
                 }
-                _ => Err(http_failure(status)),
+                _ => return Err(Failure::InvalidResponse),
             };
+            return Ok(WriteReply::Rejected(rejection));
         }
         if !status.is_success() {
             return Err(http_failure(status));
@@ -646,7 +662,12 @@ impl CapacitiesDestination {
             c.observation.write_polled |= polled;
         }
         match result {
-            Ok(Some(WriteReply::Rejected(failure))) => {
+            Ok(Some(WriteReply::Rejected(reason))) => {
+                association
+                    .capacities
+                    .as_mut()
+                    .expect("Capacities plan")
+                    .write_rejection = Some(reason);
                 transition(&mut association, Outcome::Failed, "write-rejected");
                 if store_state(ledger, association.clone()).is_err() {
                     return with_failure(
@@ -655,7 +676,7 @@ impl CapacitiesDestination {
                         Failure::Storage,
                     );
                 }
-                with_failure(&association, ExportStatus::Refused, failure)
+                terminal(&association)
             }
             Ok(Some(WriteReply::Accepted(candidate))) => {
                 association
@@ -1054,6 +1075,7 @@ fn prepare(
         grant_id,
         candidate: baseline.as_ref().map(|b| b.object),
         verified_body_block: None,
+        write_rejection: original.and_then(|attempt| attempt.write_rejection),
         managed: Some(CapacitiesManaged {
             mapping_revision: 1,
             action: if baseline.is_some() {
@@ -1121,6 +1143,7 @@ fn prepare_legacy(
         grant_id,
         candidate: None,
         verified_body_block: None,
+        write_rejection: None,
         managed: None,
     };
     Ok((payload, attempt))
@@ -1297,14 +1320,20 @@ fn transition(association: &mut ExportAssociation, outcome: Outcome, stage: &str
 }
 
 fn terminal(association: &ExportAssociation) -> ExportReport {
-    report(
+    let mut result = report(
         association,
         match association.outcome {
             Outcome::Completed => ExportStatus::HistoricalCompleted,
             Outcome::Canceled => ExportStatus::CanceledNoEffect,
             _ => ExportStatus::Refused,
         },
-    )
+    );
+    result.failure = association
+        .capacities
+        .as_ref()
+        .and_then(|attempt| attempt.write_rejection)
+        .map(Failure::from);
+    result
 }
 
 fn with_failure(
