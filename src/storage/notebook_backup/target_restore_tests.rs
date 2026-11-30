@@ -61,7 +61,13 @@ fn installed_ordinary_notebook_can_enable_isolated_backup_and_restore_after_a_ne
     .unwrap();
     let config = crate::config::Config::load(Some(saved.clone())).unwrap();
     let open = || {
-        reader_runtime::ordinary_store(&config, None)
+        let admitted = match reader_runtime::startup(&config) {
+            reader_runtime::StartupDecision::Ordinary(store) => store,
+            reader_runtime::StartupDecision::Report(report) => {
+                panic!("{}", report.into_ordinary_startup_error())
+            }
+        };
+        reader_runtime::ordinary_store(&config, admitted)
             .map_err(|report| report.into_ordinary_startup_error())
             .unwrap()
     };
@@ -92,18 +98,33 @@ fn installed_ordinary_notebook_can_enable_isolated_backup_and_restore_after_a_ne
         compound_generation::tests::produce_notebook_with_conversation(source.clone());
     let original_writer = ledger.inspect(writer, false).unwrap();
     let original_reader = ledger.inspect(reader, false).unwrap();
+    let original_manifests = source.manifests().unwrap();
     let expected = source.sync_mode_snapshot().unwrap().token;
-    let request = json!({"operation":Uuid::new_v4(),"expected":expected,
-        "choice":{"kind":"isolated-backup","binding_sha256":digest(b"fixture binding")}});
-    assert_eq!(choose(&request)["status"], "busy");
+    let local = json!({"operation":Uuid::new_v4(),"expected":expected,
+        "choice":{"kind":"local-only"}});
+    assert_eq!(choose(&local)["status"], "busy");
     drop(dispatch);
     drop(ledger);
+    drop(source);
+
+    let local_chosen = choose(&local);
+    assert_eq!(local_chosen["status"], "ok", "{local_chosen}");
+    assert_eq!(
+        local_chosen["data"]["current_snapshot"]["mode"]["kind"],
+        "local-only"
+    );
+    let expected = &local_chosen["data"]["current_snapshot"]["token"];
+    let source = open();
+    assert_eq!(source.inner.lock().unwrap().generation, generation);
+    assert_eq!(source.manifests().unwrap(), original_manifests);
     drop(source);
 
     let shared = json!({"operation":Uuid::new_v4(),"expected":expected,
         "choice":{"kind":"shared-group","group":Uuid::new_v4(),
             "binding_sha256":digest(b"fixture binding"),"root_id":"fixture-root"}});
-    assert_ne!(choose(&shared)["status"], "ok");
+    assert_eq!(choose(&shared)["status"], "unsupported");
+    let request = json!({"operation":Uuid::new_v4(),"expected":expected,
+        "choice":{"kind":"isolated-backup","binding_sha256":digest(b"fixture binding")}});
     let chosen = choose(&request);
     assert_eq!(chosen["status"], "ok", "{chosen}");
     assert_eq!(choose(&request), chosen);
@@ -164,6 +185,11 @@ fn installed_ordinary_notebook_can_enable_isolated_backup_and_restore_after_a_ne
         Store::inspect_isolated_package(&package, Some(&marker)).unwrap(),
         inspection
     );
+    let members =
+        crate::storage::recovery::isolated_backup::package_members(&package, &marker).unwrap();
+    assert_eq!(members.marker.sha256, marker);
+    assert!(members.complete_media);
+    assert_eq!(members.objects.len(), inspection.data.objects + 2);
     let preferences = Store::isolated_package_preferences(&package, &marker).unwrap();
     assert_eq!(
         preferences.value()["settings"]["personalization"]["text"],
@@ -179,10 +205,11 @@ fn installed_ordinary_notebook_can_enable_isolated_backup_and_restore_after_a_ne
     drop(lease);
     drop(dispatch);
     drop(ledger);
-    let local = json!({"operation":Uuid::new_v4(),"expected":source.sync_mode_snapshot().unwrap().token,
+    assert!(source.prepare_notebook_restore(&data, || Ok(())).is_err());
+    let leave = json!({"operation":Uuid::new_v4(),"expected":source.sync_mode_snapshot().unwrap().token,
         "choice":{"kind":"local-only"}});
     drop(source);
-    assert_eq!(choose(&local)["status"], "ok");
+    assert_eq!(choose(&leave)["status"], "ok");
     assert_eq!(choose(&request)["data"]["receipt_status"], "historical");
 
     // This fixture stands in for a retained actor with an older local Store.

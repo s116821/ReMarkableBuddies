@@ -232,6 +232,7 @@ fn mutation_status(error: &anyhow::Error) -> Status {
             Status::InvalidInput
         }
         "stop existing publisher leases before mode change" => Status::Busy,
+        "notebook storage does not support this sync mode transition" => Status::Unsupported,
         _ => Status::Failed,
     }
 }

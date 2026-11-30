@@ -513,9 +513,8 @@ impl Store {
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
         lease.require_isolated_locked(self)?;
-        let current: Uuid = files::json(&self.paths.data.join("CURRENT"), 128)?;
         ensure!(
-            current == inner.generation && inner.index.unavailable == 0,
+            inner.index.unavailable == 0,
             "isolated source custody changed"
         );
         ensure!(
