@@ -24,7 +24,18 @@ pub struct CapacitiesAttempt {
     pub candidate: Option<Uuid>,
     pub verified_body_block: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_rejection: Option<CapacitiesWriteRejection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub managed: Option<CapacitiesManaged>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CapacitiesWriteRejection {
+    InvalidInput,
+    Authentication,
+    NotFound,
+    RateLimited,
 }
 
 /// Version-three readable content; older evidence remains literal Markdown.
@@ -105,11 +116,18 @@ impl CapacitiesAttempt {
             Outcome::ReconcileRequired => "candidate",
             Outcome::Completed => "completed",
             Outcome::Canceled if self.candidate.is_none() || update => "canceled-no-send",
-            Outcome::Failed if self.candidate.is_none() || update => "failed-no-send",
+            Outcome::Failed if self.candidate.is_none() || update => {
+                if self.write_rejection.is_some() {
+                    "write-rejected"
+                } else {
+                    "failed-no-send"
+                }
+            }
             _ => bail!("invalid Capacities export stage"),
         };
         ensure!(
             association.backend == CAPACITIES_BACKEND
+                && (self.write_rejection.is_none() || association.outcome == Outcome::Failed)
                 && matches!(
                     (self.evidence_version, self.grant_id),
                     (1, None) | (2, Some(_)) | (3, _)
