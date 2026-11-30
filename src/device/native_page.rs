@@ -88,7 +88,7 @@ fn documents(root: &Path) -> Result<Vec<(String, Value)>> {
     Ok(entries)
 }
 
-fn page_identity(content: &Value, expected_index: usize) -> Result<(String, String)> {
+fn last_opened_identity(content: &Value) -> Result<(&str, &str)> {
     let last = &content["cPages"]["lastOpened"];
     let page = last["value"].as_str().context("Missing native page ID")?;
     ensure!(uuid(page), "Invalid native page ID");
@@ -100,6 +100,11 @@ fn page_identity(content: &Value, expected_index: usize) -> Result<(String, Stri
         .context("Invalid native visit revision")?;
     author.parse::<u64>()?;
     revision.parse::<u64>()?;
+    Ok((page, visit))
+}
+
+fn page_identity(content: &Value, expected_index: usize) -> Result<(String, String)> {
+    let (page, visit) = last_opened_identity(content)?;
     let pages = content["cPages"]["pages"]
         .as_array()
         .context("Missing native page order")?;
@@ -411,16 +416,11 @@ fn navigation_metadata(
 ) -> Result<NavigationMetadata> {
     ensure!(uuid(&document), "Invalid navigation document ID");
     let order = ordered_pages(content)?;
-    let page = content["cPages"]["lastOpened"]["value"]
-        .as_str()
-        .context("Missing navigation current page")?;
+    let (page, visit) = last_opened_identity(content)?;
     let current_index = order
         .iter()
         .position(|entry| entry.id == page)
         .context("Navigation current page absent from order")?;
-    // Reuse the validated visit parser; use the actual order position so an
-    // independently lagging metadata index remains explicitly pending.
-    let (page, visit) = page_identity(content, current_index)?;
     let index = usize::try_from(
         metadata["lastOpenedPage"]
             .as_u64()
@@ -433,8 +433,8 @@ fn navigation_metadata(
     Ok(NavigationMetadata {
         owner: Owner {
             document,
-            page,
-            visit,
+            page: page.into(),
+            visit: visit.into(),
             session,
         },
         order,
@@ -736,6 +736,8 @@ mod tests {
             );
         }
         assert_eq!(parsed.order[1].redirect, None);
+        assert_eq!(parsed.owner.page, note);
+        assert_eq!(parsed.owner.visit, "1:5");
         assert!(parsed.index_matches);
         assert!(
             !navigation_metadata(
@@ -747,13 +749,15 @@ mod tests {
             .unwrap()
             .index_matches
         );
-        for fault in 0..5 {
+        for fault in 0..7 {
             let mut bad = content.clone();
             match fault {
                 0 => bad["cPages"]["pages"][0]["id"] = json!(PAGE),
                 1 => bad["cPages"]["pages"][0]["idx"]["value"] = json!("a"),
                 2 => bad["cPages"]["pages"][0]["redir"]["value"] = json!(-1),
                 3 => bad["cPages"]["pages"][0]["redir"]["value"] = json!(2),
+                4 => bad["cPages"]["lastOpened"]["value"] = json!(DOC),
+                5 => bad["cPages"]["lastOpened"]["timestamp"] = json!("1:5:0"),
                 _ => bad["cPages"]["pages"][0]["deleted"] = json!({"value":"unknown"}),
             }
             assert!(navigation_metadata(DOC.into(), "5:6".into(), &meta, &bad).is_err());
