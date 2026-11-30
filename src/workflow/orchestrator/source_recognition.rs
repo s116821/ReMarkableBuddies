@@ -148,7 +148,6 @@ fn live_writer_guidance_recognition() -> Result<()> {
     use crate::{
         config::{self, Config, Environment, Overrides},
         llm::LLMEngine,
-        writer::ModelStage,
         OpenAI,
     };
     use anyhow::{ensure, Context};
@@ -191,14 +190,21 @@ fn live_writer_guidance_recognition() -> Result<()> {
         model.clear_content();
         model.add_text_content(&routing_prompt(ExportDestination::Disabled));
         model.add_image_content(&base64::engine::general_purpose::STANDARD.encode(png));
-        let reply = ModelStage::new(
-            &mut model,
-            Instant::now() + crate::llm::openai::DEFAULT_TIMEOUT,
-        )
-        .execute_with_progress(&mut || Ok(()))
-        .map_err(|_| {
-            anyhow::anyhow!("protected provider request did not complete for {fixture}")
-        })?;
+        let reply = model
+            .execute_with_deadline(
+                &mut || Ok(()),
+                &mut |submit| submit(),
+                Instant::now() + crate::llm::openai::DEFAULT_TIMEOUT,
+            )
+            .map_err(|error| {
+                if error.is::<crate::llm::ProviderRefused>() {
+                    anyhow::anyhow!(
+                        "official provider declined the configured request for {fixture}"
+                    )
+                } else {
+                    anyhow::anyhow!("protected provider request did not complete for {fixture}")
+                }
+            })?;
         ensure!(reply.len() <= 8192, "source intent exceeds request bound");
         let (intent, guidance) = parse_source_submission(&reply)?;
         let exact_route = matches!(intent, SourceIntent::WriterCurrentPage { request } if request == "Make a note from this page.");
