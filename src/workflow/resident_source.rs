@@ -1922,11 +1922,15 @@ impl ResidentSourceOwner {
         let watch = match (text, association) {
             (super::resident_output::ResidentOutputText::Reader { answer, .. }, Some(binding))
                 if already_open
-                    && newly_created
                     && self.installed_output_selected()
                     && binding.receipt().acquisition.is_inserted() =>
             {
-                match backend.watch_reader_save(&runtime, &target, binding) {
+                let watch = if newly_created {
+                    backend.watch_reader_save(&runtime, &target, binding)
+                } else {
+                    backend.watch_reused_reader_save(&runtime, &target, binding)
+                };
+                match watch {
                     Ok(watch) => watch.map(|watch| (watch, answer, binding.binding_revision())),
                     Err(_) => {
                         log::debug!("Resident Reader save witness could not be armed");
@@ -3660,13 +3664,25 @@ pub(crate) mod tests {
             let Some(scene) = &self.saved_reader_scene else {
                 return Ok(None);
             };
-            ensure!(scene.borrow().is_empty(), "fixture page has an old scene");
+            let previous = scene.borrow().last().cloned().unwrap_or_default();
             let target = facts.page();
             Ok(Some(Box::new(shared_source_submission::SavedScene {
                 scene: scene.clone(),
+                previous,
                 document: ConversationId::from_bytes(*target.document.as_bytes()),
                 page: ConversationId::from_bytes(*target.page.as_bytes()),
             })))
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn watch_reused_reader_save(
+            &self,
+            runtime: &RuntimeIdentity,
+            facts: &ReaderFacts,
+            binding: &HistoricalPageAssociation,
+        ) -> Result<Option<Box<dyn crate::workflow::resident_output::ReaderSaveObservation>>>
+        {
+            self.watch_reader_save(runtime, facts, binding)
         }
 
         #[cfg(feature = "installed-resident-output")]
@@ -3862,7 +3878,10 @@ pub(crate) mod tests {
                 }
                 let output = RecordedOutput(preview.clone());
                 if self.saved_reader_scene.is_some() {
-                    return Ok(Box::new(shared_source_submission::SavedSceneOutput(output)));
+                    return Ok(Box::new(shared_source_submission::SavedSceneOutput(
+                        output,
+                        _newly_created,
+                    )));
                 }
                 return Ok(Box::new(output));
             }

@@ -648,6 +648,25 @@ impl NativeOutputBackend {
     pub(crate) fn accepts_blank_start(&self) -> bool {
         matches!(self.pin.as_ref(), OutputPin::Installed(_))
     }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn reader_save_watch(
+        &self,
+        runtime: &RuntimeIdentity,
+        target: &ReaderFacts,
+        fresh_revision: Option<&str>,
+    ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
+        let OutputPin::Installed(pin) = self.pin.as_ref() else {
+            return Ok(None);
+        };
+        pin.current()?;
+        ensure!(pin.admits(runtime), "Reader save runtime differs");
+        Ok(Some(Box::new(saved_reader::Watch::new(
+            runtime,
+            target,
+            fresh_revision,
+        )?)))
+    }
 }
 
 impl ResidentOutputBackend for NativeOutputBackend {
@@ -658,16 +677,20 @@ impl ResidentOutputBackend for NativeOutputBackend {
         target: &ReaderFacts,
         binding: &HistoricalPageAssociation,
     ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
-        let OutputPin::Installed(pin) = self.pin.as_ref() else {
+        self.reader_save_watch(runtime, target, Some(&binding.receipt().persisted_revision))
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn watch_reused_reader_save(
+        &self,
+        runtime: &RuntimeIdentity,
+        target: &ReaderFacts,
+        binding: &HistoricalPageAssociation,
+    ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
+        if binding.receipt().source.evidence_procedure != UNIFIED_BINDING_PROCEDURE {
             return Ok(None);
-        };
-        pin.current()?;
-        ensure!(pin.admits(runtime), "Reader save runtime differs");
-        Ok(Some(Box::new(saved_reader::Watch::new(
-            runtime,
-            target,
-            &binding.receipt().persisted_revision,
-        )?)))
+        }
+        self.reader_save_watch(runtime, target, None)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1386,7 +1409,10 @@ impl ResidentRenderer for Renderer {
 #[cfg(feature = "installed-resident-output")]
 mod saved_reader {
     use super::*;
-    use crate::device::native_page;
+    use crate::device::{
+        native_page,
+        native_text::{self, NativeText},
+    };
     use nix::{
         errno::Errno,
         sys::inotify::{AddWatchFlags as Event, InitFlags, Inotify},
@@ -1397,6 +1423,7 @@ mod saved_reader {
         owner: crate::workflow::history::Owner,
         runtime: RuntimeIdentity,
         baseline: String,
+        previous: Option<NativeText>,
     }
 
     struct SceneEvents {
@@ -1491,7 +1518,7 @@ mod saved_reader {
         pub(super) fn new(
             runtime: &RuntimeIdentity,
             target: &ReaderFacts,
-            binding_revision: &str,
+            fresh_revision: Option<&str>,
         ) -> Result<Self> {
             let owner = current_owner(runtime)?;
             ensure!(
@@ -1502,10 +1529,27 @@ mod saved_reader {
             let scene = SceneEvents::new(NativeOutputBackend::page_path(target))?;
             let before = NativeOutputBackend::page_file(target)?;
             let baseline = crate::storage::digest(&before);
+            let previous = if let Some(revision) = fresh_revision {
+                ensure!(
+                    baseline == revision && native_text::recognizes_ink_only(&before)?,
+                    "Reader save baseline differs from the new page binding"
+                );
+                None
+            } else {
+                let previous = native_text::read(&before)?;
+                ensure!(
+                    previous
+                        .text()
+                        .split_once("\n\n")
+                        .is_some_and(|(title, history)| title
+                            == crate::conversation_layout::CONVERSATION_TITLE
+                            && !history.is_empty()),
+                    "Reader save baseline has no unified conversation history"
+                );
+                Some(previous)
+            };
             ensure!(
-                baseline == binding_revision
-                    && crate::device::native_text::recognizes_ink_only(&before)?
-                    && current_owner(runtime)? == owner,
+                (previous.is_none() || !scene.drain()?) && current_owner(runtime)? == owner,
                 "Reader save baseline or visit changed before typing"
             );
             Ok(Self {
@@ -1513,10 +1557,11 @@ mod saved_reader {
                 owner,
                 runtime: runtime.clone(),
                 baseline,
+                previous,
             })
         }
 
-        fn read_scene(&self) -> Result<Option<(String, String)>> {
+        fn read_scene(&self, expected: &str) -> Result<Option<String>> {
             ensure!(
                 current_owner(&self.runtime)? == self.owner,
                 "Reader save visit changed"
@@ -1526,13 +1571,66 @@ mod saved_reader {
             if revision == self.baseline {
                 return Ok(None);
             }
-            let text = crate::device::native_text::read(&bytes)?.text();
+            let saved = native_text::read(&bytes)?;
+            let complete = matches_saved_exchange(self.previous.as_ref(), &saved, expected)?;
             ensure!(
                 current_owner(&self.runtime)? == self.owner,
                 "Reader save visit changed"
             );
-            Ok(Some((text, revision)))
+            Ok(complete.then_some(revision))
         }
+    }
+
+    // Compare the complete saved page with its pre-render state. A matching
+    // answer elsewhere in the old history does not establish a new exchange.
+    fn matches_saved_exchange(
+        previous: Option<&NativeText>,
+        saved: &NativeText,
+        expected: &str,
+    ) -> Result<bool> {
+        let text = saved.text();
+        let Some(previous) = previous else {
+            ensure!(expected.starts_with(&text), "Reader save text differs");
+            return Ok(text == expected);
+        };
+        let before = previous.text();
+        if let Some(added) = text
+            .strip_prefix(&before)
+            .filter(|added| expected.starts_with(*added))
+        {
+            if crate::workflow::history::preserves_prior(previous, saved) {
+                return Ok(added == expected);
+            }
+        }
+        // On newest-first pages the whole new exchange sits directly below
+        // the title. The retained earlier paragraphs include their formatting.
+        let (_, history) = before
+            .split_once("\n\n")
+            .context("Reader save title absent")?;
+        let title = &before[..before.len() - history.len()];
+        let (heading_paragraphs, older_paragraphs) = previous
+            .paragraphs
+            .split_at_checked(2)
+            .context("Reader save header paragraphs absent")?;
+        let added = text
+            .strip_prefix(title)
+            .and_then(|body| body.strip_suffix(history))
+            .context("Reader save changed earlier conversation text")?;
+        ensure!(
+            expected.starts_with(added)
+                && saved.root_layout == previous.root_layout
+                && saved.scene_records == previous.scene_records
+                && saved.paragraphs.starts_with(heading_paragraphs),
+            "Reader save changed the submitted exchange or the prior scene"
+        );
+        if added != expected {
+            return Ok(false);
+        }
+        ensure!(
+            expected.ends_with('\n') && saved.paragraphs.ends_with(older_paragraphs),
+            "Reader save changed earlier paragraph formatting"
+        );
+        Ok(true)
     }
 
     impl ReaderSaveObservation for Watch {
@@ -1540,19 +1638,13 @@ mod saved_reader {
             if !self.scene.ready()? {
                 return Ok(None);
             }
-            let readback = self.read_scene();
+            let readback = self.read_scene(expected);
             if !self.scene.stable()? {
                 return Ok(None);
             }
-            let Some((text, revision)) = readback? else {
+            let Some(revision) = readback? else {
                 return Ok(None);
             };
-            if text != expected {
-                // The guard is still quiet. A save during typing can precede
-                // the full scene. Only an exact match can become evidence.
-                ensure!(expected.starts_with(&text), "Reader save text differs");
-                return Ok(None);
-            }
             Ok(Some(SourceObservation {
                 document: self.owner.document.parse()?,
                 page: self.owner.page.parse()?,
@@ -1561,9 +1653,49 @@ mod saved_reader {
                 content_revision: Some(revision),
                 order_revision: None,
                 capability_revision: hex(&self.runtime.profile_sha256),
-                evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1".into(),
+                evidence_procedure: if self.previous.is_some() {
+                    "installed-quiet-reused-scene-exact-readback-v1"
+                } else {
+                    "installed-quiet-fresh-scene-exact-readback-v1"
+                }
+                .into(),
             }))
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reused_reader_save_preserves_the_whole_prior_scene() -> Result<()> {
+        let before = native_text::read(include_bytes!(
+            "../../../tests/fixtures/native-history/ink-before.rm"
+        ))?;
+        let applied = native_text::read(include_bytes!(
+            "../../../tests/fixtures/native-history/ink-applied.rm"
+        ))?;
+        let added = "Q: REM15?\n\nA: a+b=c; x^2 +/- 1.\n---\n";
+        assert!(matches_saved_exchange(Some(&before), &applied, added)?);
+        assert!(!matches_saved_exchange(Some(&before), &before, added)?);
+        assert!(matches_saved_exchange(Some(&before), &applied, "Q: Another question\n").is_err());
+
+        // Use the same paragraphs at the start of history to exercise newest-first placement.
+        let start = before.paragraphs.len() - 1;
+        let inserted = &applied.paragraphs[start..applied.paragraphs.len() - 1];
+        let mut newest = before.clone();
+        newest.paragraphs.splice(2..2, inserted.iter().cloned());
+        assert!(matches_saved_exchange(Some(&before), &newest, added)?);
+        newest.paragraphs[2 + inserted.len()].style ^= 1;
+        assert!(matches_saved_exchange(Some(&before), &newest, added).is_err());
+
+        let mut partial = applied.clone();
+        partial.paragraphs.pop();
+        assert!(!matches_saved_exchange(Some(&before), &partial, added)?);
+        let mut edited = applied.clone();
+        edited.scene_records.pop();
+        assert!(matches_saved_exchange(Some(&before), &edited, added).is_err());
+        let mut moved = applied;
+        moved.root_layout.push(1);
+        assert!(matches_saved_exchange(Some(&before), &moved, added).is_err());
+        Ok(())
     }
 
     #[cfg(test)]

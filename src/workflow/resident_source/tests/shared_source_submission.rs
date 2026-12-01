@@ -2289,6 +2289,7 @@ enum SubmissionFailure {
 
 pub(super) struct SavedScene {
     pub(super) scene: Rc<RefCell<Vec<String>>>,
+    pub(super) previous: String,
     pub(super) document: ConversationId,
     pub(super) page: ConversationId,
 }
@@ -2299,8 +2300,11 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         let Some(saved) = scene.last() else {
             return Ok(None);
         };
+        if saved == &self.previous {
+            return Ok(None);
+        }
         ensure!(
-            saved == expected,
+            saved.strip_prefix(&self.previous) == Some(expected),
             "fixture scene differs from the submitted Reader output"
         );
         Ok(Some(SourceObservation {
@@ -2316,7 +2320,7 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
     }
 }
 
-pub(super) struct SavedSceneOutput(pub(super) RecordedOutput);
+pub(super) struct SavedSceneOutput(pub(super) RecordedOutput, pub(super) bool);
 
 impl ResidentRenderer for SavedSceneOutput {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
@@ -2328,7 +2332,7 @@ impl ResidentRenderer for SavedSceneOutput {
         text: ResidentOutputText<'_>,
         lease: &mut DevelopmentTargetLease<'_>,
     ) -> Result<Option<String>> {
-        let typed = crate::workflow::resident_output::development::test_keyboard_text(text, true)
+        let typed = crate::workflow::resident_output::development::test_keyboard_text(text, self.1)
             .context("expected qualified keyboard text")?;
         self.render(&typed, lease)?;
         Ok(Some(typed))
@@ -2363,6 +2367,18 @@ fn installed_reader_includes_only_the_exact_delayed_save_in_the_next_prompt() ->
     ] {
         check_ordinary_submissions(
             [(None, Submission::Reader, false, false, None, None)],
+            false,
+            Some(readback),
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn installed_reader_carries_a_saved_answer_from_a_reused_page_into_the_next_prompt() -> Result<()> {
+    for readback in [SavedReadback::Exact, SavedReadback::Edited] {
+        check_ordinary_submissions(
+            [(None, Submission::Reader, true, false, None, None)],
             false,
             Some(readback),
         )?;
@@ -2655,8 +2671,14 @@ fn check_ordinary_submissions(
         }));
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
+        let previous = if reuse {
+            "ReMarkableBuddies\n\nQ: Earlier question\n\nA: Earlier answer\n"
+        } else {
+            ""
+        };
         let scene = saved_readback.map(|readback| match readback {
             SavedReadback::DuringRender => written.clone(),
+            _ if reuse => Rc::new(RefCell::new(vec![previous.to_owned()])),
             _ => Rc::new(RefCell::new(Vec::new())),
         });
         let source_digest = Rc::new(RefCell::new(None));
@@ -2745,7 +2767,7 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
-        if saved_readback == Some(SavedReadback::Exact) {
+        if !reuse && saved_readback == Some(SavedReadback::Exact) {
             let performed =
                 crate::device::screenshot::Screenshot::reader_image_derivations() - derivations;
             eprintln!("Fresh installed Reader full image derivations: {performed}");
@@ -3046,12 +3068,21 @@ fn check_ordinary_submissions(
                     .is_some());
                 match readback {
                     SavedReadback::Exact | SavedReadback::StalePending => {
-                        scene.borrow_mut().push(written.borrow()[0].clone());
-                    }
-                    SavedReadback::Edited => {
                         scene
                             .borrow_mut()
-                            .push(written.borrow()[0].replace("Four.", "Five."));
+                            .push(format!("{previous}{}", written.borrow()[0]));
+                    }
+                    SavedReadback::Edited => {
+                        let saved = if reuse {
+                            format!(
+                                "{}{}",
+                                previous.replace("Earlier answer", "Changed"),
+                                written.borrow()[0]
+                            )
+                        } else {
+                            written.borrow()[0].replace("Four.", "Five.")
+                        };
+                        scene.borrow_mut().push(saved);
                     }
                     SavedReadback::Missing => {}
                     SavedReadback::DuringRender => unreachable!(),
@@ -3080,7 +3111,7 @@ fn check_ordinary_submissions(
                 (QUESTION, Some(("Four.", complete))),
                 None,
             )?;
-            if readback == SavedReadback::Exact {
+            if !reuse && readback == SavedReadback::Exact {
                 let capture = records
                     .iter()
                     .find_map(|record| match record {
