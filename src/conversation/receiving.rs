@@ -36,6 +36,8 @@ pub(crate) struct ModelHistoryTurn<'a> {
     text: Option<&'a str>,
     sources: &'a [Uuid],
     correction_of: Option<Uuid>,
+    created_ms: u64,
+    updated_ms: u64,
 }
 
 pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
@@ -52,6 +54,8 @@ pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
             text: turn.text.as_deref(),
             sources: &turn.sources,
             correction_of: turn.correction_of,
+            created_ms: turn.created_ms,
+            updated_ms: turn.updated_ms,
         })
         .collect()
 }

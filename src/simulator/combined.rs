@@ -331,6 +331,23 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             .is_err(),
         "stale Reader request accepted"
     );
+    drop(dispatch);
+    drop(ledger);
+    let ledger = fixture.open()?;
+    let saved_reader = ledger
+        .inspect(conversation, false)?
+        .into_iter()
+        .find_map(|record| match record {
+            Record::Turn(turn)
+                if turn.outcome == Outcome::Completed
+                    && turn.completion.as_ref() == Some(&reader_evidence) =>
+            {
+                Some(turn)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("saved Reader evidence missing after reopen"))?;
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
     let current = scope(&ledger, conversation, &source)?;
     let generation = writer::Request::Generate {
         conversation,
@@ -409,6 +426,7 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         "unexpected operation count"
     );
     let mut expected = vec!["Earlier image question?".to_owned(); 2];
+    let saved_reader_id = json!(saved_reader.id);
     let preference_part =
         crate::config::personalization::receiving_prompt_part(&config.personalization.text);
     for (index, ((text, images), request)) in engine.seen.iter().zip(&scenario.requests).enumerate()
@@ -426,13 +444,35 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("provider history absent"))?;
         ensure!(
-            !text[2].contains("synthetic-saved-reply-"),
-            "provider request {index} contained saved device readback"
+            history.iter().all(|turn| turn.get("completion").is_none()),
+            "provider request {index} contained saved completion evidence"
         );
+        if index > 0 {
+            // A custom scenario can also reuse the reply text in a later turn.
+            let expected_copies = expected.iter().filter(|text| *text == &first_reply).count();
+            ensure!(
+                history
+                    .iter()
+                    .filter(|turn| turn["text"].as_str() == Some(first_reply.as_str()))
+                    .count()
+                    == expected_copies,
+                "provider request {index} repeated or omitted the saved Reader answer"
+            );
+            let prior = history
+                .iter()
+                .find(|turn| turn["id"] == saved_reader_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("provider request {index} omitted the prior turn")
+                })?;
+            ensure!(
+                prior["created_ms"] == saved_reader.created_ms
+                    && prior["updated_ms"] == saved_reader.updated_ms,
+                "provider request {index} changed the saved Reader timestamps"
+            );
+        }
         ensure!(
             history.iter().all(|turn| {
-                turn.get("completion").is_none()
-                    && turn.get("sources").is_some()
+                turn.get("sources").is_some()
                     && turn.get("correction_of").is_some()
                     && turn["conversation"] == json!(conversation)
                     && turn["id"].is_string()
@@ -462,14 +502,6 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         "receiver presets changed"
     );
     let records = ledger.inspect(conversation, false)?;
-    ensure!(
-        records
-            .iter()
-            .any(|record| matches!(record, Record::Turn(turn)
-            if turn.outcome == Outcome::Completed
-                && turn.completion.as_ref() == Some(&reader_evidence))),
-        "saved Reader evidence changed"
-    );
     let users: Vec<_> = records
         .into_iter()
         .filter_map(|record| match record {
