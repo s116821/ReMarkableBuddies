@@ -206,7 +206,11 @@ pub(in crate::storage::sync) fn installed_eligible() -> bool {
     false
 }
 
-pub(crate) fn run(store: Arc<Store>, request: Request) -> std::result::Result<Outcome, Failure> {
+pub(crate) fn run(
+    store: Arc<Store>,
+    request: Request,
+    config: &Path,
+) -> std::result::Result<Outcome, Failure> {
     let token = request.token().map_err(|_| Failure::Conflict)?;
     let original = mode::isolated_original(&store, request.operation, &token)
         .map_err(|_| Failure::Recovery)?
@@ -225,7 +229,7 @@ pub(crate) fn run(store: Arc<Store>, request: Request) -> std::result::Result<Ou
         ));
     }
     let drive = GoogleDrive::open(store.paths.credentials.join("drive.json"));
-    run_with(store, request, drive)
+    run_with(store, request, config, drive)
 }
 
 fn outcome(request: &Request, original: &mode::IsolatedOriginal, state: State) -> Outcome {
@@ -325,6 +329,7 @@ fn map_provider(error: anyhow::Error, unknown: bool) -> State {
 pub(crate) fn run_with(
     store: Arc<Store>,
     request: Request,
+    config: &Path,
     drive: Result<GoogleDrive>,
 ) -> std::result::Result<Outcome, Failure> {
     let token = request.token().map_err(|_| Failure::Conflict)?;
@@ -346,7 +351,7 @@ pub(crate) fn run_with(
     } else {
         None
     };
-    let result = advance(&store, &request, &original, drive)?;
+    let result = advance(&store, &request, &original, config, drive)?;
     let mut result = outcome(&request, &original, result);
     if store
         .sync_mode_snapshot()
@@ -360,9 +365,10 @@ pub(crate) fn run_with(
 }
 
 fn advance(
-    store: &Store,
+    store: &Arc<Store>,
     request: &Request,
     original: &mode::IsolatedOriginal,
+    config: &Path,
     drive: Result<GoogleDrive>,
 ) -> std::result::Result<State, Failure> {
     let directory = checkpoint_dir(store, original.backup);
@@ -408,12 +414,18 @@ fn advance(
         None,
     );
     match custody {
-        Custody::Candidate(candidate) => {
-            advance_candidate(store, request, original, &path, candidate, &mut drive)
-        }
-        Custody::Publisher(checkpoint) => {
-            advance_verified(store, request, original, &path, *checkpoint, &mut drive)
-        }
+        Custody::Candidate(candidate) => advance_candidate(
+            store, request, original, config, &path, candidate, &mut drive,
+        ),
+        Custody::Publisher(checkpoint) => advance_verified(
+            store,
+            request,
+            original,
+            config,
+            &path,
+            *checkpoint,
+            &mut drive,
+        ),
     }
 }
 
@@ -426,9 +438,10 @@ fn ensure_current(original: &mode::IsolatedOriginal) -> std::result::Result<(), 
 }
 
 fn advance_candidate(
-    store: &Store,
+    store: &Arc<Store>,
     request: &Request,
     original: &mode::IsolatedOriginal,
+    config: &Path,
     path: &Path,
     mut candidate: Candidate,
     drive: &mut GoogleDrive,
@@ -440,7 +453,9 @@ fn advance_candidate(
     if candidate.root.is_none() && !reservation.current {
         return Ok(State::OutcomeUnknown);
     }
-    if let Err(error) = drive.qualify_isolated_grant(&candidate.grant) {
+    if let Err(error) =
+        drive.qualify_isolated_grant(&candidate.grant, store, config, &original.token)
+    {
         return Ok(map_provider(error, false));
     }
     if candidate.root.is_none() {
@@ -510,9 +525,10 @@ fn advance_candidate(
 }
 
 fn advance_verified(
-    store: &Store,
+    store: &Arc<Store>,
     request: &Request,
     original: &mode::IsolatedOriginal,
+    config: &Path,
     path: &Path,
     mut checkpoint: Checkpoint,
     drive: &mut GoogleDrive,
@@ -555,7 +571,9 @@ fn advance_verified(
             return Err(Failure::Conflict);
         }
     }
-    if let Err(error) = drive.qualify_isolated_grant(&record.binding.grant) {
+    if let Err(error) =
+        drive.qualify_isolated_grant(&record.binding.grant, store, config, &original.token)
+    {
         return Ok(map_provider(error, false));
     }
     match drive.observe_isolated_root(&record.binding.root, &record.binding.root_properties()) {

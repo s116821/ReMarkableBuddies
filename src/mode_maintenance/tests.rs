@@ -100,10 +100,11 @@ fn provision_command_uses_original_and_preserves_the_inspect_shape() {
             Some(Path::new("-")),
             Some(config.clone()),
             &mut data,
-            |store, request| {
+            |store, request, config| {
                 isolated_provision::run_with(
                     store,
                     request,
+                    config,
                     Ok(wire.client(credential.clone(), group)),
                 )
             },

@@ -342,7 +342,12 @@ impl Engine {
                 &self.staging,
                 None,
             ))?;
-            self.transport.qualify_isolated_grant(&self.binding.grant)?;
+            self.transport.qualify_isolated_grant(
+                &self.binding.grant,
+                &self.store,
+                &self.saved_config,
+                &self.lease.snapshot().token,
+            )?;
             if !self
                 .transport
                 .observe_isolated_root(&self.binding.root, &self.binding.root_properties())?

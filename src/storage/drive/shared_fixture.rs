@@ -35,6 +35,7 @@ struct Model {
     expire_once: bool,
     lose_marker_once: bool,
     about_status: Option<u16>,
+    rotating_refresh: Option<&'static str>,
     lose_root_once: bool,
     observer: Option<RequestObserver>,
 }
@@ -97,6 +98,9 @@ impl Wire {
             },
         )
         .unwrap();
+        self.reopen_client(credential_path)
+    }
+    pub fn reopen_client(&self, credential_path: PathBuf) -> GoogleDrive {
         let mut client = GoogleDrive::open(credential_path).unwrap();
         client.api = format!("{}/drive/v3", self.base);
         client.upload_api = format!("{}/upload/drive/v3", self.base);
@@ -143,6 +147,10 @@ impl Wire {
     }
     pub fn about_status(&self, status: u16) {
         self.model.lock().unwrap().about_status = Some(status);
+    }
+    #[cfg(target_os = "linux")]
+    pub fn rotate_refresh_once(&self) {
+        self.model.lock().unwrap().rotating_refresh = Some("shared-wire-refresh");
     }
     pub fn slot(&self, binding: &slot::SlotBinding, id: &str, bytes: Vec<u8>) {
         self.object(id, binding.group, bytes.clone());
@@ -445,13 +453,25 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
             (404, b"{}".to_vec())
         }
     } else if method == "POST" && path == "/token" {
-        (
-            200,
-            serde_json::to_vec(
-                &json!({"access_token":"shared-wire-token","expires_in":3600,"scope":APP_SCOPE}),
-            )
-            .unwrap(),
-        )
+        let mut reply =
+            json!({"access_token":"shared-wire-token","expires_in":3600,"scope":APP_SCOPE});
+        let mut status = 200;
+        if let Some(expected) = model.rotating_refresh {
+            let sent = std::str::from_utf8(body)
+                .unwrap()
+                .split('&')
+                .find_map(|field| field.strip_prefix("refresh_token="));
+            if sent != Some(expected) {
+                status = 400;
+                reply = json!({"error":"invalid_grant"});
+            } else if expected == "shared-wire-refresh" {
+                model.rotating_refresh = Some("wire-replacement");
+                reply["refresh_token"] = json!("wire-replacement");
+                reply["access_token"] = json!("wire-new-bearer");
+                reply["expires_in"] = json!(7200);
+            }
+        }
+        (status, serde_json::to_vec(&reply).unwrap())
     } else {
         panic!("unexpected shared wire request: {first}")
     };

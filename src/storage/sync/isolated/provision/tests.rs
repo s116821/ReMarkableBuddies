@@ -7,7 +7,6 @@ use crate::storage::{
 struct Setup {
     root: Fixture,
     wire: Wire,
-    group: Uuid,
     grant: String,
     store: Arc<Store>,
 }
@@ -24,7 +23,6 @@ impl Setup {
         Self {
             root,
             wire,
-            group,
             grant,
             store,
         }
@@ -53,11 +51,17 @@ impl Setup {
 
     fn client(&self) -> GoogleDrive {
         self.wire
-            .client(self.store.paths.credentials.join("drive.json"), self.group)
+            .reopen_client(self.store.paths.credentials.join("drive.json"))
     }
 
     fn execute(&self, request: &Request) -> Outcome {
-        run_with(self.store.clone(), request.clone(), Ok(self.client())).unwrap()
+        run_with(
+            self.store.clone(),
+            request.clone(),
+            &self.root.root.join("config.json"),
+            Ok(self.client()),
+        )
+        .unwrap()
     }
 
     fn checkpoint(&self, outcome: &Outcome) -> PathBuf {
@@ -98,7 +102,6 @@ fn root_lost_ack_reopens_original_and_worker_publishes_existing_v1_package() {
     let Setup {
         root,
         wire,
-        group,
         grant,
         store,
     } = test;
@@ -107,7 +110,6 @@ fn root_lost_ack_reopens_original_and_worker_publishes_existing_v1_package() {
     let test = Setup {
         root,
         wire,
-        group,
         grant,
         store,
     };
@@ -133,22 +135,100 @@ fn root_lost_ack_reopens_original_and_worker_publishes_existing_v1_package() {
     )
     .unwrap()
     .unwrap();
+    assert!(!wait_for_publication(&test.store, &worker)
+        .to_string()
+        .contains(&root_id));
+}
+
+fn wait_for_publication(store: &Store, worker: &Worker) -> Value {
     let deadline = std::time::Instant::now() + Duration::from_secs(12);
     loop {
         if let Ok(value) =
-            files::json::<Value>(&test.store.paths.data.join("sync/health.json"), 8 * 1024)
+            files::json::<Value>(&store.paths.data.join("sync/health.json"), 8 * 1024)
         {
             assert_ne!(value["status"], "recovery-required", "{value}");
             if value["latest_verified"].is_object() {
-                assert!(!value.to_string().contains(&root_id));
-                break;
+                break value;
             }
         }
         assert!(std::time::Instant::now() < deadline);
         let _ = worker.wake.try_send(());
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rotated_refresh_survives_restart_and_the_worker_publishes_without_reinstalling() {
+    use std::os::unix::fs::PermissionsExt;
+    let test = Setup::new();
+    let request = test.isolated();
+    let path = test.store.paths.credentials.join("drive.json");
+    let permissions = fs::metadata(&path).unwrap().permissions().mode();
+    let mut expected: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    test.wire.rotate_refresh_once();
+    assert_eq!(test.execute(&request).outcome, State::RootVerified);
+    expected["refresh_token"] = json!("wire-replacement");
+    let rotated = fs::read(&path).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&rotated).unwrap(), expected);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode(),
+        permissions
+    );
+
+    let Setup {
+        root, store, wire, ..
+    } = test;
+    drop(store);
+    let reopened = root.open();
+    reopened
+        .commit(vec![record(&reopened)], BTreeMap::new())
+        .unwrap();
+    let worker = launch_rooted(
+        reopened.clone(),
+        SyncPolicy::default(),
+        &root.root.join("config.json"),
+        Ok(wire.reopen_client(path.clone())),
+    )
+    .unwrap()
+    .unwrap();
+    wait_for_publication(&reopened, &worker);
     drop(worker);
+    assert_eq!(fs::read(path).unwrap(), rotated);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rotating_refresh_preserves_a_concurrent_disconnect_or_replacement() {
+    for disconnect in [true, false] {
+        let test = Setup::new();
+        let request = test.isolated();
+        let path = test.store.paths.credentials.join("drive.json");
+        let mut replacement: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        replacement["refresh_token"] = json!("new-manager-grant");
+        let changed = path.clone();
+        let updated = replacement.clone();
+        test.wire.rotate_refresh_once();
+        test.wire.observe_requests(move |line| {
+            if line.contains("/drive/v3/about?") {
+                if disconnect {
+                    fs::remove_file(&changed).unwrap();
+                } else {
+                    files::atomic_json(&changed, &updated).unwrap();
+                }
+            }
+        });
+        assert_eq!(test.execute(&request).outcome, State::AuthorizationRequired);
+        assert_eq!(test.allocations(), 0);
+        if disconnect {
+            assert!(!path.exists());
+        } else {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+                replacement
+            );
+        }
+    }
 }
 
 #[test]
