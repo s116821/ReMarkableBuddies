@@ -2304,12 +2304,27 @@ impl Ledger {
         let Record::Source(source) = Self::decode(&e)? else {
             bail!("invalid source record");
         };
-        self.live_root(source.conversation, None)?;
+        self.read_retained_image(
+            source.conversation,
+            &source.image,
+            source.width,
+            source.height,
+        )
+    }
+
+    pub(crate) fn read_retained_image(
+        &self,
+        conversation: Uuid,
+        media: &Media,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        self.live_root(conversation, None)?;
         let bytes = self.store.read_object(&ObjectRef {
-            sha256: source.image.sha256.clone(),
-            bytes: source.image.bytes,
+            sha256: media.sha256.clone(),
+            bytes: media.bytes,
         })?;
-        Self::validate_image_bytes(&source.image, &bytes, source.width, source.height)?;
+        Self::validate_image_bytes(media, &bytes, width, height)?;
         Ok(bytes)
     }
     /// Exact chronological facts. Drafts and machine instructions are not visible turns.

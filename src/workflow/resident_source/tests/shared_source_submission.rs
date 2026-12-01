@@ -3053,6 +3053,16 @@ fn check_ordinary_submissions(
                 (QUESTION, Some(("Four.", complete))),
                 None,
             )?;
+            if complete {
+                let capture = records
+                    .iter()
+                    .find_map(|record| match record {
+                        Record::ResidentCapture(capture) => Some(capture),
+                        _ => None,
+                    })
+                    .context("missing original Reader question image")?;
+                check_explicit_question_correction(&ledger, &config, opened, capture)?;
+            }
             assert!(ledger.inspect(conversation, false)?.iter().any(|record| {
                 matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
                     && (turn.outcome == Outcome::Completed) == complete)
@@ -3061,5 +3071,121 @@ fn check_ordinary_submissions(
         drop((live, workflow, dispatch, ledger, store));
         std::fs::remove_dir_all(base)?;
     }
+    Ok(())
+}
+
+fn check_explicit_question_correction(
+    ledger: &Ledger,
+    config: &crate::config::Config,
+    buddy: ConversationId,
+    capture: &crate::conversation::ResidentCaptureHistory,
+) -> Result<()> {
+    use crate::workflow::conversation_dispatch::{
+        handwriting::{ConfirmIntent, ImagePart, ImageRef},
+        RequestScope,
+    };
+    let mut config = config.clone();
+    config.handwriting.enabled = true;
+    config.handwriting.profile = Some(ConversationId::new_v4());
+    let mut dispatch = Dispatch::local(&config, ledger)?;
+    let conversation = capture.conversation;
+    let crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+        ledger.inspect_page_association(conversation, capture.before.document, buddy)?
+    else {
+        anyhow::bail!("expected the existing conversation page");
+    };
+    let mut visit = binding.receipt().source.clone();
+    visit.page = buddy;
+    visit.content_revision = Some("saved-question-and-reply".into());
+    let scope = RequestScope {
+        conversation,
+        operation: ConversationId::new_v4(),
+        root: ledger.expected(Namespace::Conversation, conversation)?,
+        source: visit.clone(),
+    };
+    let revision = |namespace, id| -> Result<ConversationId> {
+        Ok(ledger
+            .store()
+            .value(namespace, id)?
+            .context("expected a single current value")?
+            .revision_id)
+    };
+    let image = ImageRef {
+        source: capture.id,
+        revision: revision(Namespace::Source, capture.id)?,
+        turn: capture.turn,
+        turn_revision: revision(Namespace::Conversation, capture.turn)?,
+        part: ImagePart::ResidentOriginal,
+        page: 1,
+    };
+    let corrected_text = "What does the calculation on this page mean?";
+    let intent = |image| ConfirmIntent {
+        image,
+        corrected_text: corrected_text.into(),
+        normalized_source: None,
+    };
+    for invalid in [
+        ImageRef {
+            page: 2,
+            ..image.clone()
+        },
+        ImageRef {
+            part: ImagePart::ImageUse(0),
+            ..image.clone()
+        },
+        ImageRef {
+            revision: ConversationId::new_v4(),
+            ..image.clone()
+        },
+    ] {
+        assert!(dispatch
+            .prepare_handwriting_confirmation(ledger, &intent(invalid), &scope, &mut || Ok(
+                visit.clone()
+            ))
+            .is_err());
+    }
+    let unrelated = RequestScope {
+        conversation,
+        operation: ConversationId::new_v4(),
+        root: scope.root.clone(),
+        source: SourceObservation {
+            page: ConversationId::new_v4(),
+            ..visit.clone()
+        },
+    };
+    assert!(dispatch
+        .prepare_handwriting_confirmation(ledger, &intent(image.clone()), &unrelated, &mut || Ok(
+            unrelated.source.clone()
+        ))
+        .is_err());
+    assert!(ledger
+        .store()
+        .snapshot_revisions_matching(&[Namespace::Handwriting], 8, |_| true)?
+        .is_empty());
+
+    let prepared = dispatch.prepare_handwriting_confirmation(
+        ledger,
+        &intent(image.clone()),
+        &scope,
+        &mut || Ok(visit.clone()),
+    )?;
+    let result = prepared.execute(ledger, &mut || Ok(visit.clone()))?;
+    assert_eq!(result.report.status, crate::handwriting::Status::Complete);
+    let [fact] = result.report.facts.as_slice() else {
+        anyhow::bail!("expected one explicitly confirmed sample");
+    };
+    let saved = fact.value.as_ref().context("missing correction")?;
+    assert_eq!(saved.original_text.as_deref(), Some(QUESTION));
+    assert_eq!(saved.corrected_text, corrected_text);
+    assert_eq!(saved.sample, capture.original_png);
+    assert_eq!(
+        saved.provenance.source,
+        Some([conversation, capture.turn, capture.id])
+    );
+    assert_eq!(
+        revision(Namespace::Conversation, image.turn)?,
+        image.turn_revision
+    );
+    assert_eq!(revision(Namespace::Source, image.source)?, image.revision);
     Ok(())
 }

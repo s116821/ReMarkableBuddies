@@ -7,13 +7,19 @@ use crate::{
 };
 use std::{collections::BTreeSet, io::Write};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImagePart {
+    ImageUse(u32),
+    ResidentOriginal,
+}
+
 #[derive(Clone)]
 pub(crate) struct ImageRef {
     pub source: Uuid,
     pub revision: Uuid,
     pub turn: Uuid,
     pub turn_revision: Uuid,
-    pub ordinal: u32,
+    pub part: ImagePart,
     pub page: u32,
 }
 pub(crate) struct WriterImageRequest {
@@ -49,54 +55,132 @@ impl SourceReport {
         Ok(())
     }
 }
-fn resolve(
+fn pinned_records(
     ledger: &Ledger,
     scope: &RequestScope,
     image: &ImageRef,
-) -> Result<(
-    crate::conversation::ImageUse,
-    crate::conversation::Turn,
-    Vec<u8>,
-)> {
+) -> Result<(Record, Turn)> {
+    ledger.complete_store()?;
     ensure!(image.page > 0, "invalid image page");
-    ensure!(
-        ledger.expected(Namespace::Source, image.source)?.0 == BTreeSet::from([image.revision]),
-        "source revision changed"
-    );
-    ensure!(
-        ledger.expected(Namespace::Conversation, image.turn)?.0
-            == BTreeSet::from([image.turn_revision]),
-        "source turn revision changed"
-    );
     let source = ledger
         .store()
         .value(Namespace::Source, image.source)?
         .ok_or_else(|| anyhow::anyhow!("source absent"))?;
-    let Record::Source(source) = Ledger::decode(&source)? else {
-        anyhow::bail!("retained source has no exact ImageUse correspondence");
-    };
+    ensure!(
+        source.revision_id == image.revision,
+        "source revision changed"
+    );
     let turn = ledger
         .store()
         .value(Namespace::Conversation, image.turn)?
         .ok_or_else(|| anyhow::anyhow!("turn absent"))?;
+    ensure!(
+        turn.revision_id == image.turn_revision,
+        "source turn revision changed"
+    );
     let Record::Turn(turn) = Ledger::decode(&turn)? else {
         anyhow::bail!("source turn unavailable");
     };
     ensure!(
-        source.id == image.source
-            && source.ordinal == image.ordinal
-            && source.turn == image.turn
-            && source.conversation == scope.conversation
-            && turn.id == image.turn
+        turn.id == image.turn
             && turn.conversation == scope.conversation
             && turn.role == Role::User
-            && turn.sources.contains(&source.id)
+            && turn.sources.contains(&image.source),
+        "source turn association changed"
+    );
+    Ok((Ledger::decode(&source)?, turn))
+}
+
+fn checked_image_use(
+    source: Record,
+    scope: &RequestScope,
+    image: &ImageRef,
+) -> Result<crate::conversation::ImageUse> {
+    let Record::Source(source) = source else {
+        anyhow::bail!("retained source has no exact ImageUse correspondence");
+    };
+    ensure!(
+        image.part == ImagePart::ImageUse(source.ordinal)
+            && source.turn == image.turn
+            && source.conversation == scope.conversation
             && source.observation == scope.source,
         "source image association changed"
     );
-    let bytes = ledger.image(image.source)?;
+    Ok(source)
+}
+
+fn resolve(
+    ledger: &Ledger,
+    scope: &RequestScope,
+    image: &ImageRef,
+) -> Result<(crate::conversation::ImageUse, Turn, Vec<u8>)> {
+    let (record, turn) = pinned_records(ledger, scope, image)?;
+    let source = checked_image_use(record, scope, image)?;
+    let bytes = ledger.read_retained_image(
+        turn.conversation,
+        &source.image,
+        source.width,
+        source.height,
+    )?;
     Ok((source, turn, bytes))
 }
+
+fn confirmation_source(
+    ledger: &Ledger,
+    scope: &RequestScope,
+    image: &ImageRef,
+) -> Result<(Turn, crate::storage::Media, [u32; 2])> {
+    let (record, turn) = pinned_records(ledger, scope, image)?;
+    if image.part == ImagePart::ResidentOriginal {
+        let Record::ResidentCapture(capture) = record else {
+            anyhow::bail!("original Reader page capture absent");
+        };
+        ensure!(
+            turn.mode == Mode::Reader
+                && turn.outcome == Outcome::Interpreted
+                && turn.sources.as_slice() == [image.source]
+                && capture.turn == turn.id
+                && capture.conversation == scope.conversation
+                && capture.before.document == scope.source.document
+                && capture.before.page != scope.source.page
+                && capture.before.order.get((image.page - 1) as usize)
+                    == Some(&capture.before.page),
+            "original Reader page and interpreted question do not correspond"
+        );
+        let crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+            ledger.inspect_page_association(
+                scope.conversation,
+                scope.source.document,
+                scope.source.page,
+            )?
+        else {
+            anyhow::bail!("active Buddy page has no conversation binding");
+        };
+        ensure!(
+            binding.receipt().evidence_origin == "installed-native-guarded-v1"
+                && binding.receipt().source.page == capture.before.page,
+            "Buddy page is not bound to the question's source page"
+        );
+        return Ok((turn, capture.original_png, capture.original_dimensions));
+    }
+    let source = checked_image_use(record, scope, image)?;
+    Ok((turn, source.image, [source.width, source.height]))
+}
+
+fn confirmation_image(
+    ledger: &Ledger,
+    scope: &RequestScope,
+    image: &ImageRef,
+) -> Result<(Turn, Vec<u8>)> {
+    let (turn, media, [width, height]) = confirmation_source(ledger, scope, image)?;
+    ensure!(
+        media.bytes <= handwriting::MAX_SAMPLE as u64,
+        "retained sample exceeds correction bound"
+    );
+    let png = ledger.read_retained_image(turn.conversation, &media, width, height)?;
+    Ok((turn, png))
+}
+
 impl Dispatch<'_> {
     /// Called by an admitted typed image owner; native image ingress remains open.
     #[allow(dead_code)]
@@ -328,7 +412,7 @@ impl PreparedConfirmation {
             "confirmation receiving store changed"
         );
         self.scope.check(ledger, observe)?;
-        resolve(ledger, &self.scope, &self.image)?;
+        confirmation_image(ledger, &self.scope, &self.image)?;
         if let Some((id, revision)) = self.normalized_source {
             ensure!(
                 ledger.expected(Namespace::Source, id)?.0 == BTreeSet::from([revision]),
@@ -368,11 +452,7 @@ impl Dispatch<'_> {
             "handwriting profile disabled"
         );
         admitted.check(ledger, observe)?;
-        let (_, turn, png) = resolve(ledger, admitted, &intent.image)?;
-        ensure!(
-            png.len() <= handwriting::MAX_SAMPLE,
-            "retained sample exceeds correction bound"
-        );
+        let (turn, png) = confirmation_image(ledger, admitted, &intent.image)?;
         notebook::static_png(&png)?;
         let original = if turn.mode == Mode::Reader {
             ensure!(
@@ -481,7 +561,6 @@ impl Dispatch<'_> {
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PreparedConfirmation> {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        let (source, turn, _) = resolve(ledger, admitted, &intent.image)?;
         let profile = self
             .config
             .handwriting
@@ -491,7 +570,9 @@ impl Dispatch<'_> {
             &profile,
             format!(
                 "runtime-confirmed-v1:{}:{}:{}",
-                turn.id, source.id, source.image.sha256
+                intent.image.turn,
+                intent.image.source,
+                crate::storage::digest(png)
             )
             .as_bytes(),
         );
@@ -524,7 +605,7 @@ impl Dispatch<'_> {
             provenance: handwriting::Provenance {
                 kind,
                 description: "Explicit runtime handwriting confirmation; source IDs are caller assertions, not native revision authority.".into(),
-                source: Some([admitted.conversation, turn.id, source.id]),
+                source: Some([admitted.conversation, intent.image.turn, intent.image.source]),
             },
             sample_png_base64: STANDARD.encode(png),
         });
@@ -546,7 +627,7 @@ impl Dispatch<'_> {
         }
         .map_err(|_| anyhow::anyhow!("confirmed correction validation refused"))?;
         admitted.check(ledger, observe)?;
-        resolve(ledger, admitted, &intent.image)?;
+        confirmation_source(ledger, admitted, &intent.image)?;
         // Reuse Dispatch's bounded event admission; unknown effects cannot be re-prepared.
         let event = writer::stage(admitted.operation, "handwriting-confirmation");
         ensure!(
