@@ -107,6 +107,7 @@ impl PendingResidentReaderOutput {
 
 enum AdvanceReason {
     Ordinary(AttemptReason),
+    ReaderFollowupPreparationFailed,
     #[cfg(target_os = "linux")]
     RestoredPageOutputUnavailable,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1426,6 +1427,35 @@ impl Ledger {
         )
     }
 
+    pub(crate) fn fail_reader_follow_up_preparation(
+        &self,
+        expected_root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        mut request: Turn,
+    ) -> Result<WriteResult> {
+        ensure!(
+            request.role == Role::User
+                && request.mode == Mode::Reader
+                && request.outcome == Outcome::Interpreted
+                && request.id == crate::writer::stage(request.exchange, "reader-user"),
+            "unexpected Reader follow-up"
+        );
+        request.outcome = Outcome::Failed;
+        self.advance_with_capture(
+            crate::writer::stage(request.exchange, "reader-failure"),
+            expected_root,
+            expected_turn,
+            request,
+            Some(AdvanceReason::ReaderFollowupPreparationFailed),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .map(|(result, _)| result)
+    }
+
     #[cfg(target_os = "linux")]
     /// Settle only the pending root from this live request after a confirmed
     /// return to the source and a text refusal before insertion or typing.
@@ -1674,8 +1704,13 @@ impl Ledger {
         let saved = matches!(&reason, Some(AdvanceReason::SavedResidentReaderOutput));
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let saved = false;
+        let local_reader_failure = matches!(
+            &reason,
+            Some(AdvanceReason::ReaderFollowupPreparationFailed)
+        );
         let reason = reason.and_then(|reason| match reason {
             AdvanceReason::Ordinary(reason) => Some(reason),
+            AdvanceReason::ReaderFollowupPreparationFailed => Some(AttemptReason::RequestFailed),
             #[cfg(target_os = "linux")]
             AdvanceReason::RestoredPageOutputUnavailable => {
                 Some(AttemptReason::NativeOutputUnavailable)
@@ -1714,7 +1749,12 @@ impl Ledger {
                 None => Self::fingerprint(&("interpret-installed-reader", &turn, target))?,
             }
         } else if let Some(reason) = &reason {
-            Self::fingerprint(&("attempt-outcome", &turn, reason))?
+            let operation_kind = if local_reader_failure {
+                "reader-follow-up-preparation-failure"
+            } else {
+                "attempt-outcome"
+            };
+            Self::fingerprint(&(operation_kind, &turn, reason))?
         } else {
             Self::fingerprint(&("advance", &turn))?
         };
@@ -1780,11 +1820,12 @@ impl Ledger {
             && original.text == turn.text
             && original.completion.is_none()
             && turn.completion.is_none()
-            && matches!(
-                (&turn.outcome, &reason),
-                (Outcome::Failed, Some(AttemptReason::ProviderFailure))
-                    | (Outcome::Canceled, Some(AttemptReason::Canceled))
-            );
+            && (local_reader_failure && turn.outcome == Outcome::Failed
+                || matches!(
+                    (&turn.outcome, &reason),
+                    (Outcome::Failed, Some(AttemptReason::ProviderFailure))
+                        | (Outcome::Canceled, Some(AttemptReason::Canceled))
+                ));
         let explicit_reconciliation = original.outcome == Outcome::ReconcileRequired
             && matches!(
                 (&turn.outcome, &reason),
@@ -1812,6 +1853,8 @@ impl Ledger {
                 restored_page_refusal
             } else if saved {
                 saved_reader_completion
+            } else if local_reader_failure {
+                interpreted_reader_terminal
             } else {
                 permitted || explicit_reconciliation || interpreted_reader_terminal
             },
