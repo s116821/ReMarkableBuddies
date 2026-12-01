@@ -70,7 +70,7 @@ pub struct Dispatch<'a> {
 
 enum ReaderInput<'a> {
     Text(&'a str),
-    Submitted(ReaderSubmission),
+    Submitted(Box<ReaderSubmission>),
 }
 
 impl<'a> Dispatch<'a> {
@@ -338,7 +338,7 @@ impl<'a> Dispatch<'a> {
         self.receive_reader(
             ledger,
             engine,
-            ReaderInput::Submitted(submission),
+            ReaderInput::Submitted(Box::new(submission)),
             history_range,
             admitted,
             observe,
@@ -444,7 +444,7 @@ impl<'a> Dispatch<'a> {
                 let submission = ledger.append_reader_submission(admitted.root.clone(), user)?;
                 (submission, Ok(prepared))
             }
-            ReaderInput::Submitted(submission) => (submission, prepared),
+            ReaderInput::Submitted(submission) => (*submission, prepared),
         };
         let (root, user_heads) = submission.heads();
         let persisted_user = submission.turn();
@@ -472,7 +472,10 @@ impl<'a> Dispatch<'a> {
                 })
                 .transpose()?;
             #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
-            let bound_page: Option<Option<crate::conversation::Record>> = None;
+            let bound_page: Option<Option<crate::conversation::Record>> = {
+                let _ = installed_binding;
+                None
+            };
             let memory_document = match &bound_page {
                 Some(None) => None,
                 _ => Some(admitted.source.document),
