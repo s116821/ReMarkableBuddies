@@ -367,6 +367,9 @@ fn clear_proof_requires_a_retained_exact_user_turn_and_range() {
     drop(ledger);
     drop(store);
     let store = fixture.open();
+    assert!(submitted
+        .check_current(&Ledger::new(store.clone()))
+        .is_err());
     assert_eq!(attempts(&store).unwrap()[1].reply, Some(reply));
     assert!(claim(&store, conversation, &clear).is_err());
 }
