@@ -41,6 +41,14 @@ pub enum ResidentOutputOutcome {
     SubmittedUnverified,
 }
 
+#[cfg(all(
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(super) fn runtime_session(runtime: &RuntimeIdentity) -> String {
+    format!("{}:{}:{}", runtime.boot, runtime.pid, runtime.start_ticks)
+}
+
 /// A nonblocking saved-scene observation armed before typing.
 #[cfg(feature = "installed-resident-output")]
 pub trait ReaderSaveObservation {

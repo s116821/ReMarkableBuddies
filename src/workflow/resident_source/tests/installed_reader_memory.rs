@@ -608,6 +608,8 @@ pub(super) fn check_typed_reader_on_bound_page(
     };
     let mut visit = binding.receipt().source.clone();
     visit.page = buddy;
+    visit.session = "typed-follow-up-session".into();
+    visit.visit = "typed-follow-up-visit".into();
     visit.content_revision = Some("current-typed-fixture".into());
     let scope = crate::workflow::conversation_dispatch::RequestScope {
         conversation,

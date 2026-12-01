@@ -605,7 +605,7 @@ impl NativeOutputBackend {
             source: SourceObservation {
                 document: stored(original.page().document),
                 page: stored(original.page().page),
-                session: format!("{}:{}:{}", runtime.boot, runtime.pid, runtime.start_ticks),
+                session: runtime_session(runtime),
                 visit: operation.to_string(),
                 content_revision: None,
                 order_revision: None,
