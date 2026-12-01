@@ -1908,12 +1908,20 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
                 .0
                 .is_empty());
         }
+        assert!(ledger
+            .submit_composer_draft(scope.root.clone(), user.clone(), "double it")
+            .is_err());
+        assert_eq!(
+            ledger.expected(Namespace::Conversation, conversation)?,
+            scope.root
+        );
         if case == "lost acknowledgment" {
             ledger
                 .store()
                 .set_fault(crate::storage::Fault::AfterCommit)?;
         }
-        let submission = ledger.append_submitted_user(scope.root.clone(), user.clone());
+        let submission =
+            ledger.submit_composer_draft(scope.root.clone(), user.clone(), "double that");
         let original_head = ledger.expected(Namespace::Conversation, user.id)?;
         assert_eq!(original_head.0.len(), 1);
         assert!(ledger
