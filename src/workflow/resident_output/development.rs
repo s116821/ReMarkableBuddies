@@ -30,6 +30,7 @@ const ADOPTED_BINDING: &str = "installed-explicit-legacy-adoption-v1";
 pub(in crate::workflow) const UNIFIED_BINDING_PROCEDURE: &str =
     "installed-full-admission-fresh-observe-unified-display-v1";
 const KEYBOARD_MAX_CHARACTERS: usize = 512;
+const NATIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 pub(crate) const REPEAT_PROFILE: &str =
     "40b1ddfc7a85d856e8c0091f136196f57dbdef99df29886bcca0947911d68070";
 pub(crate) const REPEAT_ADAPTER: &str =
@@ -349,11 +350,14 @@ impl NativeOutputBackend {
         pin.current()?;
         Ok(Self::new(Some(plan), OutputPin::Fixture(pin), corner))
     }
-    fn page_file(facts: &ReaderFacts) -> Result<Vec<u8>> {
-        let path = PathBuf::from("/home/root/.local/share/remarkable/xochitl")
+    fn page_path(facts: &ReaderFacts) -> PathBuf {
+        PathBuf::from(NATIVE_ROOT)
             .join(facts.page().document.to_string())
-            .join(format!("{}.rm", facts.page().page));
-        Self::read_native_file(&path, 16 * 1024 * 1024)
+            .join(format!("{}.rm", facts.page().page))
+    }
+
+    fn page_file(facts: &ReaderFacts) -> Result<Vec<u8>> {
+        Self::read_native_file(&Self::page_path(facts), 16 * 1024 * 1024)
     }
 
     fn read_native_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -647,6 +651,25 @@ impl NativeOutputBackend {
 }
 
 impl ResidentOutputBackend for NativeOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn watch_reader_save(
+        &self,
+        runtime: &RuntimeIdentity,
+        target: &ReaderFacts,
+        binding: &HistoricalPageAssociation,
+    ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
+        let OutputPin::Installed(pin) = self.pin.as_ref() else {
+            return Ok(None);
+        };
+        pin.current()?;
+        ensure!(pin.admits(runtime), "Reader save runtime differs");
+        Ok(Some(Box::new(saved_reader::Watch::new(
+            runtime,
+            target,
+            &binding.receipt().persisted_revision,
+        )?)))
+    }
+
     #[cfg(feature = "installed-resident-output")]
     fn opens_submission_page(&self) -> bool {
         matches!(self.pin.as_ref(), OutputPin::Installed(_))
@@ -1296,21 +1319,28 @@ pub(in crate::workflow) fn fits_test_keyboard(
     text: ResidentOutputText<'_>,
     new_page: bool,
 ) -> bool {
-    DisplayFormat::Unified
-        .text_for_keyboard(new_page, text, str::is_ascii)
-        .is_some()
+    test_keyboard_text(text, new_page).is_some()
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_keyboard_text(
+    text: ResidentOutputText<'_>,
+    new_page: bool,
+) -> Option<String> {
+    DisplayFormat::Unified.text_for_keyboard(new_page, text, str::is_ascii)
 }
 
 impl ResidentRenderer for Renderer {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
         self.render_output(ResidentOutputText::Plain(text), lease)
+            .map(|_| ())
     }
 
     fn render_output(
         &mut self,
         text: ResidentOutputText<'_>,
         lease: &mut DevelopmentTargetLease<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let text = {
             let keyboard = self.keyboard.borrow();
             self.display
@@ -1348,7 +1378,232 @@ impl ResidentRenderer for Renderer {
             result?;
             release?;
             pulse()
-        })
+        })?;
+        Ok(Some(text))
+    }
+}
+
+#[cfg(feature = "installed-resident-output")]
+mod saved_reader {
+    use super::*;
+    use crate::device::native_page;
+    use nix::{
+        errno::Errno,
+        sys::inotify::{AddWatchFlags as Event, InitFlags, Inotify},
+    };
+
+    pub(super) struct Watch {
+        scene: SceneEvents,
+        owner: crate::workflow::history::Owner,
+        runtime: RuntimeIdentity,
+        baseline: String,
+    }
+
+    struct SceneEvents {
+        events: Inotify,
+        path: PathBuf,
+        retry: bool,
+    }
+
+    impl SceneEvents {
+        fn new(path: PathBuf) -> Result<Self> {
+            let events = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
+            events.add_watch(
+                path.parent().context("Reader save directory unavailable")?,
+                Event::IN_ONLYDIR
+                    | Event::IN_DONT_FOLLOW
+                    | Event::IN_CLOSE_WRITE
+                    | Event::IN_MOVED_TO
+                    | Event::IN_MOVED_FROM
+                    | Event::IN_DELETE
+                    | Event::IN_DELETE_SELF
+                    | Event::IN_MOVE_SELF,
+            )?;
+            Ok(Self {
+                events,
+                path,
+                retry: false,
+            })
+        }
+
+        fn drain(&self) -> Result<bool> {
+            let mut saved = false;
+            // Each read is nonblocking and bounded by nix's inotify buffer.
+            // Refuse a burst we cannot fully classify during an idle pulse.
+            for _ in 0..8 {
+                let events = match self.events.read_events() {
+                    Ok(events) => events,
+                    Err(Errno::EAGAIN) => return Ok(saved),
+                    Err(error) => return Err(error.into()),
+                };
+                for event in events {
+                    ensure!(
+                        !event.mask.intersects(
+                            Event::IN_Q_OVERFLOW
+                                | Event::IN_IGNORED
+                                | Event::IN_DELETE_SELF
+                                | Event::IN_MOVE_SELF
+                                | Event::IN_UNMOUNT
+                        ),
+                        "Reader save event continuity lost"
+                    );
+                    if event.name.as_deref() == self.path.file_name() {
+                        ensure!(
+                            event
+                                .mask
+                                .intersects(Event::IN_CLOSE_WRITE | Event::IN_MOVED_TO),
+                            "Reader save scene was removed"
+                        );
+                        saved = true;
+                    }
+                }
+            }
+            anyhow::bail!("Reader save event traffic exceeded readback bound")
+        }
+
+        fn ready(&mut self) -> Result<bool> {
+            let saved = self.drain()?;
+            Ok(std::mem::take(&mut self.retry) || saved)
+        }
+
+        fn stable(&mut self) -> Result<bool> {
+            self.retry = self.drain()?;
+            Ok(!self.retry)
+        }
+    }
+
+    fn current_owner(runtime: &RuntimeIdentity) -> Result<crate::workflow::history::Owner> {
+        let session = format!("{}:{}", runtime.pid, runtime.start_ticks);
+        ensure!(
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()
+                == runtime.boot.to_string()
+                && native_page::session_matches(Path::new("/proc"), &session)?,
+            "Reader save runtime changed"
+        );
+        native_page::observed_owner(
+            Path::new(NATIVE_ROOT),
+            Path::new("/home/root/.config/remarkable/xochitl.conf"),
+            session,
+        )
+    }
+
+    impl Watch {
+        pub(super) fn new(
+            runtime: &RuntimeIdentity,
+            target: &ReaderFacts,
+            binding_revision: &str,
+        ) -> Result<Self> {
+            let owner = current_owner(runtime)?;
+            ensure!(
+                owner.document == target.page().document.to_string()
+                    && owner.page == target.page().page.to_string(),
+                "Reader save target is not the open page"
+            );
+            let scene = SceneEvents::new(NativeOutputBackend::page_path(target))?;
+            let before = NativeOutputBackend::page_file(target)?;
+            let baseline = crate::storage::digest(&before);
+            ensure!(
+                baseline == binding_revision
+                    && crate::device::native_text::recognizes_ink_only(&before)?
+                    && current_owner(runtime)? == owner,
+                "Reader save baseline or visit changed before typing"
+            );
+            Ok(Self {
+                scene,
+                owner,
+                runtime: runtime.clone(),
+                baseline,
+            })
+        }
+
+        fn read_scene(&self) -> Result<Option<(String, String)>> {
+            ensure!(
+                current_owner(&self.runtime)? == self.owner,
+                "Reader save visit changed"
+            );
+            let bytes = NativeOutputBackend::read_native_file(&self.scene.path, 16 * 1024 * 1024)?;
+            let revision = crate::storage::digest(&bytes);
+            if revision == self.baseline {
+                return Ok(None);
+            }
+            let text = crate::device::native_text::read(&bytes)?.text();
+            ensure!(
+                current_owner(&self.runtime)? == self.owner,
+                "Reader save visit changed"
+            );
+            Ok(Some((text, revision)))
+        }
+    }
+
+    impl ReaderSaveObservation for Watch {
+        fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
+            if !self.scene.ready()? {
+                return Ok(None);
+            }
+            let readback = self.read_scene();
+            if !self.scene.stable()? {
+                return Ok(None);
+            }
+            let Some((text, revision)) = readback? else {
+                return Ok(None);
+            };
+            if text != expected {
+                // The guard is still quiet. A save during typing can precede
+                // the full scene. Only an exact match can become evidence.
+                ensure!(expected.starts_with(&text), "Reader save text differs");
+                return Ok(None);
+            }
+            Ok(Some(SourceObservation {
+                document: self.owner.document.parse()?,
+                page: self.owner.page.parse()?,
+                session: format!("{}:{}", self.runtime.boot, self.owner.session),
+                visit: self.owner.visit.clone(),
+                content_revision: Some(revision),
+                order_revision: None,
+                capability_revision: hex(&self.runtime.profile_sha256),
+                evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1".into(),
+            }))
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reader_save_events_ignore_neighbors_and_retry_target_changes() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("reader-save-events-{}", Uuid::new_v4()));
+        let notebook = root.join("notebook");
+        std::fs::create_dir_all(&notebook)?;
+        let target = notebook.join("target.rm");
+        let neighbor = notebook.join("neighbor.rm");
+        let staged = notebook.join("atomic-save.tmp");
+        let result = (|| {
+            std::fs::write(&target, b"baseline")?;
+            let mut events = SceneEvents::new(target.clone())?;
+            std::fs::write(&neighbor, b"unrelated save")?;
+            assert!(!events.ready()?);
+            std::fs::write(&target, b"first save")?;
+            assert!(events.ready()?);
+            std::fs::write(&neighbor, b"unrelated save during the read")?;
+            assert!(events.stable()?);
+
+            std::fs::write(&target, b"another save")?;
+            assert!(events.ready()?);
+            std::fs::write(&staged, b"latest save")?;
+            std::fs::rename(&staged, &target)?;
+            assert!(!events.stable()?);
+            assert!(events.ready()?, "target event must survive the final drain");
+            assert!(events.stable()?);
+            assert!(!events.ready()?);
+
+            std::fs::rename(&notebook, root.join("other-notebook"))?;
+            assert!(events
+                .ready()
+                .unwrap_err()
+                .to_string()
+                .contains("continuity lost"));
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root)?;
+        result
     }
 }
 

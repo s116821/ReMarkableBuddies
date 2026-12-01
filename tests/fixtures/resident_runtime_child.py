@@ -14,6 +14,9 @@ import zlib
 
 root = pathlib.Path(os.environ["RSDK_ACTIVATION_DIRECTORY"])
 mode = sys.argv[1]
+delayed_reader_save = mode == "reconnect-source-handoff-open-first-delayed-save"
+if delayed_reader_save:
+    mode = "reconnect-source-handoff-open-first"
 assert sys.argv[2:] == ["--system", "two words", "", "$(not-a-command); *", "λ"]
 assert "LD_PRELOAD" not in os.environ  # fixture-only launch, explicitly removed
 if mode == "reconnect-companion-term":
@@ -132,8 +135,10 @@ while True:
     # deadline; an idle fixture exit must not masquerade as absent-broker refusal.
     # Only the command-count probe deliberately spends up to its fixed 90s
     # request budget in pre-request admission; normal fixture timing is intact.
+    # The delayed-save regression performs several offline Reader passes on
+    # a debug build. Allow the mock socket to survive the host-side work.
     peer.settimeout(95 if mode == "reconnect-source-handoff-count-probe" else
-                    10 if mode.startswith("reconnect-companion-") else 3)
+                    10 if delayed_reader_save or mode.startswith("reconnect-companion-") else 3)
     credentials = peer.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
     assert struct.unpack("3i", credentials)[:2] == (os.getppid(), os.geteuid())
     try:
