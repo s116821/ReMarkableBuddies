@@ -2290,6 +2290,7 @@ enum SubmissionFailure {
 pub(super) struct SavedScene {
     pub(super) scene: Rc<RefCell<Vec<String>>>,
     pub(super) previous: String,
+    pub(super) session: String,
     pub(super) document: ConversationId,
     pub(super) page: ConversationId,
 }
@@ -2310,7 +2311,7 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         Ok(Some(SourceObservation {
             document: self.document,
             page: self.page,
-            session: "open-before-model-fixture".into(),
+            session: self.session.clone(),
             visit: "fixture-open-page-visit".into(),
             content_revision: Some(crate::storage::digest(saved.as_bytes())),
             order_revision: None,
@@ -2346,6 +2347,7 @@ enum SavedReadback {
     Edited,
     Missing,
     StalePending,
+    PriorSession,
 }
 
 #[test]
@@ -2375,8 +2377,12 @@ fn installed_reader_includes_only_the_exact_delayed_save_in_the_next_prompt() ->
 }
 
 #[test]
-fn installed_reader_carries_a_saved_answer_from_a_reused_page_into_the_next_prompt() -> Result<()> {
-    for readback in [SavedReadback::Exact, SavedReadback::Edited] {
+fn revisited_buddy_page_carries_only_the_answer_saved_in_the_current_session() -> Result<()> {
+    for readback in [
+        SavedReadback::Exact,
+        SavedReadback::Edited,
+        SavedReadback::PriorSession,
+    ] {
         check_ordinary_submissions(
             [(None, Submission::Reader, true, false, None, None)],
             false,
@@ -2692,11 +2698,13 @@ fn check_ordinary_submissions(
             }),
             rendered_text: Some(written.clone()),
             saved_reader_scene: scene.clone(),
+            report_binding_session: saved_readback == Some(SavedReadback::PriorSession),
             ..RecognitionProbe::default()
         };
         if reuse {
             let conversation = ConversationId::new_v4();
             ledger.create(conversation, ConversationId::new_v4(), 1)?;
+            // This page already belonged to the conversation before this session started.
             backend.bind_opened_page(&ledger, conversation, &existing_facts)?;
             backend.early_source.as_mut().unwrap().0 =
                 ReaderFacts::new(source_facts.page(), existing_facts.order().to_vec()).unwrap();
@@ -3067,7 +3075,9 @@ fn check_ordinary_submissions(
                     .reader_save
                     .is_some());
                 match readback {
-                    SavedReadback::Exact | SavedReadback::StalePending => {
+                    SavedReadback::Exact
+                    | SavedReadback::StalePending
+                    | SavedReadback::PriorSession => {
                         scene
                             .borrow_mut()
                             .push(format!("{previous}{}", written.borrow()[0]));

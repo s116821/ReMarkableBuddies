@@ -3,6 +3,8 @@
 #[allow(dead_code)]
 pub(super) mod original_pdf;
 
+#[cfg(feature = "installed-resident-output")]
+use super::resident_output::runtime_session;
 #[cfg(test)]
 use super::resident_runtime::ReadOnlyAdmission;
 #[cfg(all(
@@ -303,6 +305,7 @@ struct ReaderSave {
     expected: String,
     answer: String,
     binding_revision: crate::storage::Uuid,
+    render_session: String,
     pending: Option<crate::conversation::PendingResidentReaderOutput>,
     input: Option<RequestInput>,
 }
@@ -780,6 +783,7 @@ impl ResidentSourceOwner {
                 .as_ref()
                 .context("Reader save pending acknowledgment absent")?,
             save.binding_revision,
+            &save.render_session,
             observation,
             &save.answer,
         )?;
@@ -2008,6 +2012,7 @@ impl ResidentSourceOwner {
                 expected,
                 answer: answer.to_owned(),
                 binding_revision,
+                render_session: runtime_session(&rendered_runtime),
                 pending: None,
                 input: None,
             });
@@ -3466,6 +3471,10 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         saved_reader_scene: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
+        admitted_session: Option<String>,
+        #[cfg(feature = "installed-resident-output")]
+        report_binding_session: bool,
+        #[cfg(feature = "installed-resident-output")]
         book_edit_on_navigation: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         early_source: Option<(ReaderFacts, Rc<RefCell<Option<String>>>)>,
@@ -3656,9 +3665,9 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         fn watch_reader_save(
             &self,
-            _: &RuntimeIdentity,
+            runtime: &RuntimeIdentity,
             facts: &ReaderFacts,
-            _: &HistoricalPageAssociation,
+            binding: &HistoricalPageAssociation,
         ) -> Result<Option<Box<dyn crate::workflow::resident_output::ReaderSaveObservation>>>
         {
             let Some(scene) = &self.saved_reader_scene else {
@@ -3666,9 +3675,18 @@ pub(crate) mod tests {
             };
             let previous = scene.borrow().last().cloned().unwrap_or_default();
             let target = facts.page();
+            let session = runtime_session(runtime);
+            let session = if self.report_binding_session {
+                let earlier = &binding.receipt().source.session;
+                assert_ne!(&session, earlier);
+                earlier.clone()
+            } else {
+                session
+            };
             Ok(Some(Box::new(shared_source_submission::SavedScene {
                 scene: scene.clone(),
                 previous,
+                session,
                 document: ConversationId::from_bytes(*target.document.as_bytes()),
                 page: ConversationId::from_bytes(*target.page.as_bytes()),
             })))
@@ -3718,7 +3736,11 @@ pub(crate) mod tests {
                     source: SourceObservation {
                         document: stored(source.page().document),
                         page: stored(source.page().page),
-                        session: "open-before-model-fixture".into(),
+                        session: self
+                            .admitted_session
+                            .as_deref()
+                            .unwrap_or("prior-tablet-session")
+                            .into(),
                         visit: operation.to_string(),
                         content_revision: None,
                         order_revision: None,
@@ -3768,10 +3790,14 @@ pub(crate) mod tests {
 
         fn admit(
             &mut self,
-            _: &RuntimeIdentity,
+            _runtime: &RuntimeIdentity,
             _: Option<&HistoricalPageAssociation>,
             _: Instant,
         ) -> Result<()> {
+            #[cfg(feature = "installed-resident-output")]
+            {
+                self.admitted_session = Some(runtime_session(_runtime));
+            }
             Ok(())
         }
 
