@@ -734,6 +734,12 @@ impl ResidentSourceOwner {
     pub(super) fn progress_idle(&mut self, health: &mut ServiceHealth) -> Result<()> {
         self.progress(health)?;
         #[cfg(feature = "installed-resident-output")]
+        self.check_reader_save();
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn check_reader_save(&mut self) {
         if let Some(mut save) = self.reader_save.take() {
             match self.observe_reader_save(&mut save) {
                 Ok(false) => self.reader_save = Some(save),
@@ -741,7 +747,6 @@ impl ResidentSourceOwner {
                 Err(_) => log::debug!("Resident Reader save could not be verified"),
             }
         }
-        Ok(())
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1133,19 +1138,20 @@ impl ResidentSourceOwner {
     pub(super) fn finish(&mut self, health: &mut ServiceHealth) -> Result<()> {
         let result = self.progress(health);
         let canceled = result.is_err() && self.canceled && !self.fatal && !health.failed();
-        if let Some(session) = &mut self.session {
-            session.finish();
-            self.reconnect = true;
-        }
         #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
             if result.is_ok() && save.pending.is_some() {
-                // Preserve only a read-only witness through the delayed save.
-                // This guard can never make another request or lease live.
+                // A save may already be ready. Verify it while the request still
+                // owns the input witness. Later saves are checked at idle.
                 save.input = self.input.take();
+                self.check_reader_save();
             } else {
                 self.reader_save = None;
             }
+        }
+        if let Some(session) = &mut self.session {
+            session.finish();
+            self.reconnect = true;
         }
         self.input = None;
         self.gesture = None;
@@ -3454,7 +3460,7 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         rendered_text: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
-        saved_reader_scene: Option<Rc<RefCell<Option<String>>>>,
+        saved_reader_scene: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
         book_edit_on_navigation: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
@@ -3654,7 +3660,7 @@ pub(crate) mod tests {
             let Some(scene) = &self.saved_reader_scene else {
                 return Ok(None);
             };
-            ensure!(scene.borrow().is_none(), "fixture page has an old scene");
+            ensure!(scene.borrow().is_empty(), "fixture page has an old scene");
             let target = facts.page();
             Ok(Some(Box::new(shared_source_submission::SavedScene {
                 scene: scene.clone(),

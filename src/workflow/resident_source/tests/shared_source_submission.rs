@@ -2288,7 +2288,7 @@ enum SubmissionFailure {
 }
 
 pub(super) struct SavedScene {
-    pub(super) scene: Rc<RefCell<Option<String>>>,
+    pub(super) scene: Rc<RefCell<Vec<String>>>,
     pub(super) document: ConversationId,
     pub(super) page: ConversationId,
 }
@@ -2296,7 +2296,7 @@ pub(super) struct SavedScene {
 impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
     fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
         let scene = self.scene.borrow();
-        let Some(saved) = scene.as_ref() else {
+        let Some(saved) = scene.last() else {
             return Ok(None);
         };
         ensure!(
@@ -2337,10 +2337,20 @@ impl ResidentRenderer for SavedSceneOutput {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SavedReadback {
+    DuringRender,
     Exact,
     Edited,
     Missing,
     StalePending,
+}
+
+#[test]
+fn installed_reader_includes_an_immediately_saved_answer_without_an_idle_pulse() -> Result<()> {
+    check_ordinary_submissions(
+        [(None, Submission::Reader, false, false, None, None)],
+        false,
+        Some(SavedReadback::DuringRender),
+    )
 }
 
 #[test]
@@ -2645,7 +2655,10 @@ fn check_ordinary_submissions(
         }));
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
-        let scene = saved_readback.map(|_| Rc::new(RefCell::new(None)));
+        let scene = saved_readback.map(|readback| match readback {
+            SavedReadback::DuringRender => written.clone(),
+            _ => Rc::new(RefCell::new(Vec::new())),
+        });
         let source_digest = Rc::new(RefCell::new(None));
         let mut backend = RecognitionProbe {
             conversation: was_classified.clone(),
@@ -3004,46 +3017,60 @@ fn check_ordinary_submissions(
                     Record::Turn(turn) if turn.role == Role::Assistant => Some(turn.clone()),
                     _ => None,
                 })
-                .context("Expected the pending Reader answer")?;
-            assert_eq!(answer.outcome, Outcome::ReconcileRequired);
-            assert!(answer.completion.is_none());
+                .context("Expected the Reader answer")?;
             assert_eq!(answer.text.as_deref(), Some("Four."));
-            // The first idle pulse reports no saved scene. The later pulse
-            // through the real request wait observes the delayed save.
-            workflow
-                .resident_source
-                .as_mut()
-                .unwrap()
-                .progress_idle(workflow.service_health.as_mut().unwrap())?;
-            assert!(workflow
-                .resident_source
-                .as_ref()
-                .unwrap()
-                .reader_save
-                .is_some());
-            match readback {
-                SavedReadback::Exact | SavedReadback::StalePending => {
-                    *scene.borrow_mut() = Some(written.borrow()[0].clone());
+            if readback == SavedReadback::DuringRender {
+                assert_eq!(answer.outcome, Outcome::Completed);
+                assert!(answer.completion.is_some());
+                assert!(workflow
+                    .resident_source
+                    .as_ref()
+                    .unwrap()
+                    .reader_save
+                    .is_none());
+            } else {
+                assert_eq!(answer.outcome, Outcome::ReconcileRequired);
+                assert!(answer.completion.is_none());
+                // First return to idle with no saved scene, then deliver the
+                // delayed save through the ordinary request wait.
+                workflow
+                    .resident_source
+                    .as_mut()
+                    .unwrap()
+                    .progress_idle(workflow.service_health.as_mut().unwrap())?;
+                assert!(workflow
+                    .resident_source
+                    .as_ref()
+                    .unwrap()
+                    .reader_save
+                    .is_some());
+                match readback {
+                    SavedReadback::Exact | SavedReadback::StalePending => {
+                        scene.borrow_mut().push(written.borrow()[0].clone());
+                    }
+                    SavedReadback::Edited => {
+                        scene
+                            .borrow_mut()
+                            .push(written.borrow()[0].replace("Four.", "Five."));
+                    }
+                    SavedReadback::Missing => {}
+                    SavedReadback::DuringRender => unreachable!(),
                 }
-                SavedReadback::Edited => {
-                    *scene.borrow_mut() = Some(written.borrow()[0].replace("Four.", "Five."))
+                if readback == SavedReadback::StalePending {
+                    let turn = ledger.expected(Namespace::Conversation, answer.id)?;
+                    answer.updated_ms += 1;
+                    ledger.record_attempt_outcome(
+                        ConversationId::new_v4(),
+                        ledger.expected(Namespace::Conversation, conversation)?,
+                        turn,
+                        answer,
+                        crate::conversation::AttemptReason::SubmittedUnverified,
+                    )?;
                 }
-                SavedReadback::Missing => {}
+                assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
+                workflow.finish_request()?;
             }
-            if readback == SavedReadback::StalePending {
-                let turn = ledger.expected(Namespace::Conversation, answer.id)?;
-                answer.updated_ms += 1;
-                ledger.record_attempt_outcome(
-                    ConversationId::new_v4(),
-                    ledger.expected(Namespace::Conversation, conversation)?,
-                    turn,
-                    answer,
-                    crate::conversation::AttemptReason::SubmittedUnverified,
-                )?;
-            }
-            assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
-            workflow.finish_request()?;
-            let complete = readback == SavedReadback::Exact;
+            let complete = matches!(readback, SavedReadback::DuringRender | SavedReadback::Exact);
             super::installed_reader_memory::check_typed_reader_on_bound_page(
                 &ledger,
                 &config,
@@ -3053,7 +3080,7 @@ fn check_ordinary_submissions(
                 (QUESTION, Some(("Four.", complete))),
                 None,
             )?;
-            if complete {
+            if readback == SavedReadback::Exact {
                 let capture = records
                     .iter()
                     .find_map(|record| match record {
