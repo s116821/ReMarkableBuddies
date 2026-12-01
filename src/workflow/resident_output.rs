@@ -130,6 +130,17 @@ pub trait ResidentOutputBackend {
         Ok(None)
     }
 
+    /// A reused page also needs a baseline for the text and ink already on it.
+    #[cfg(feature = "installed-resident-output")]
+    fn watch_reused_reader_save(
+        &self,
+        _runtime: &RuntimeIdentity,
+        _facts: &ReaderFacts,
+        _binding: &HistoricalPageAssociation,
+    ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
+        Ok(None)
+    }
+
     #[cfg(feature = "installed-resident-output")]
     fn opens_submission_page(&self) -> bool {
         false
