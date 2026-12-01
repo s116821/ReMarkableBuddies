@@ -430,10 +430,17 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             "provider request {index} contained saved device readback"
         );
         ensure!(
-            history
-                .iter()
-                .all(|turn| turn.get("completion").is_none_or(Value::is_null)),
-            "provider request {index} contained saved completion evidence"
+            history.iter().all(|turn| {
+                turn.get("completion").is_none()
+                    && turn.get("sources").is_some()
+                    && turn.get("correction_of").is_some()
+                    && turn["conversation"] == json!(conversation)
+                    && turn["id"].is_string()
+                    && turn["exchange"].is_string()
+                    && turn["role"].is_string()
+                    && turn["mode"].is_string()
+            }),
+            "provider request {index} has the wrong history fields"
         );
         ensure!(
             history

@@ -164,7 +164,7 @@ pub(crate) fn follow_up(
     let payload = super::encoded(
         &serde_json::json!({
             "request":request,
-            "history":context.turns,
+            "history":super::model_history(&context.turns),
             "normalized_text":context.normalized_text,
             "archived_sources":context.archived_sources,
             "historical_images":images.associations,

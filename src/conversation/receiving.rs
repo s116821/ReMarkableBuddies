@@ -22,6 +22,40 @@ const FRAME_BYTES: usize = 512 * 1024;
 const TEXT_BYTES: usize = 64 * 1024;
 const RESULT_BYTES: usize = 16 * 1024;
 
+/// Turns are already selected for model use by the ledger. Keep their visible
+/// text and associations separate from the evidence used to admit them.
+#[derive(Serialize)]
+pub(crate) struct ModelHistoryTurn<'a> {
+    id: Uuid,
+    conversation: Uuid,
+    exchange: Uuid,
+    sequence: u64,
+    role: &'a Role,
+    mode: &'a Mode,
+    outcome: &'a Outcome,
+    text: Option<&'a str>,
+    sources: &'a [Uuid],
+    correction_of: Option<Uuid>,
+}
+
+pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
+    turns
+        .iter()
+        .map(|turn| ModelHistoryTurn {
+            id: turn.id,
+            conversation: turn.conversation,
+            exchange: turn.exchange,
+            sequence: turn.sequence,
+            role: &turn.role,
+            mode: &turn.mode,
+            outcome: &turn.outcome,
+            text: turn.text.as_deref(),
+            sources: &turn.sources,
+            correction_of: turn.correction_of,
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub enum RequestSource {
     /// Explicit caller declaration, not an inferred blank-page observation.
