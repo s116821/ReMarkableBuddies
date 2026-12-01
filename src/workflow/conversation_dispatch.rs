@@ -8,7 +8,7 @@ use crate::{
         evidence::{FollowupEvidence, ReaderSubmission},
         receiving::ReceivingBudget,
         resolution::SourceDirective,
-        ContextBudget, ExpectedHeads, Ledger, Mode, Outcome, Role, SourceObservation, Turn,
+        ContextBudget, ExpectedHeads, Ledger, Mode, Outcome, Record, Role, SourceObservation, Turn,
         TurnRange,
     },
     device::interaction::Interaction,
@@ -1069,18 +1069,8 @@ impl PendingOutput {
     }
 
     pub(crate) fn notebook_draft(&self, ledger: &Ledger) -> Result<Turn> {
-        ensure!(
-            self.mode == Mode::Writer
-                && ledger.expected(Namespace::Conversation, self.conversation)? == self.root
-                && ledger.expected(Namespace::Conversation, self.id)? == self.revision,
-            "notebook Writer draft changed before placement"
-        );
-        let draft = ledger.writer_turn(self.id, self.conversation)?;
-        ensure!(
-            draft.role == Role::Assistant && draft.outcome == Outcome::Generated,
-            "notebook Writer draft is no longer generated"
-        );
-        Ok(draft)
+        ensure!(self.mode == Mode::Writer, "notebook Writer draft required");
+        self.generated_turn(ledger)
     }
 }
 
@@ -1112,6 +1102,52 @@ struct FollowupOutput {
 }
 
 impl PendingOutput {
+    /// Read the exact committed draft for presentation. The page owner still
+    /// has to authorize the write and verify its result separately.
+    pub(crate) fn generated_turn(&self, ledger: &Ledger) -> Result<Turn> {
+        use anyhow::Context;
+
+        ensure!(
+            self.followup.is_none(),
+            "source-aware draft requires its own admission"
+        );
+        let store = ledger.store();
+        let unavailable_commits = store.unavailable_commits()?;
+        if unavailable_commits != 0 {
+            return Err(crate::conversation::IncompleteStore {
+                unavailable_commits,
+            }
+            .into());
+        }
+        let [root, draft] =
+            store.bounded_head_pair(Namespace::Conversation, self.conversation, self.id)?;
+        let root = root.context("output conversation absent")?;
+        let draft = draft.context("output draft absent")?;
+        ensure!(
+            self.root.0.len() == 1
+                && self.root.0.contains(&root.revision_id)
+                && self.revision.0.len() == 1
+                && self.revision.0.contains(&draft.revision_id),
+            "output draft or conversation changed"
+        );
+        ensure!(
+            matches!(Ledger::decode(&root)?, Record::Root(root) if root.id == self.conversation),
+            "invalid output conversation"
+        );
+        let Record::Turn(draft) = Ledger::decode(&draft)? else {
+            anyhow::bail!("output record is not a turn");
+        };
+        ensure!(
+            draft.id == self.id
+                && draft.conversation == self.conversation
+                && draft.mode == self.mode
+                && draft.role == Role::Assistant
+                && draft.outcome == Outcome::Generated,
+            "output draft is no longer the generated assistant turn"
+        );
+        Ok(draft)
+    }
+
     #[allow(dead_code)]
     pub(crate) fn admit_followup_output(
         &self,
