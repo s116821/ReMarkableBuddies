@@ -3,7 +3,7 @@
 use super::resident_runtime::ReadOnlyAdmission;
 use super::{
     resident_request::{FailureKind, RequestFailure},
-    resident_runtime::ReadOnlyRequest as Request,
+    resident_runtime::{ReadOnlyRequest as Request, ResidentRuntime},
     resident_supervisor::{
         health::ServiceHealth,
         recovery::activation::{InstalledReaderSelection, Session},
@@ -45,7 +45,10 @@ trait SourceSession {
         input: &mut RequestInput,
         deadline: Instant,
     ) -> std::result::Result<(), RequestFailure>;
-    fn identity(&self) -> RuntimeIdentity;
+    fn runtime(&self) -> &ResidentRuntime;
+    fn identity(&self) -> RuntimeIdentity {
+        self.runtime().identity().clone()
+    }
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
@@ -104,8 +107,8 @@ impl SourceSession for Session {
     ) -> std::result::Result<(), RequestFailure> {
         self.source_delivery(health, input, deadline)
     }
-    fn identity(&self) -> RuntimeIdentity {
-        self.source_identity()
+    fn runtime(&self) -> &ResidentRuntime {
+        self.source_runtime()
     }
     #[cfg(all(
         feature = "development-resident-bootstrap",
@@ -251,6 +254,32 @@ impl ResidentSourceOwner {
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
     ))]
+    pub(super) fn activate_at_ordinary_startup(
+        &mut self,
+        corner: crate::device::touch::TriggerCorner,
+        health: &mut ServiceHealth,
+    ) -> Result<()> {
+        ensure!(
+            !self.fatal && self.session.is_none() && self.input.is_none(),
+            "resident startup activation requires an unused owner"
+        );
+        let mut session = Session::activate_ordinary_startup(
+            self.store.clone(),
+            health,
+            &self.selection,
+            || RequestInput::new(corner.clone(), None),
+        )?;
+        session.finish_source_request();
+        self.session = Some(Box::new(session));
+        self.reconnect = true;
+        log::info!("Resident Reader activated before the first request");
+        Ok(())
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
     pub(super) fn activate_at_startup(
         &mut self,
         corner: crate::device::touch::TriggerCorner,
@@ -288,6 +317,22 @@ impl ResidentSourceOwner {
     }
     pub(super) fn blank_start_requested(&self) -> bool {
         self.gesture == Some(ResidentGesture::BlankStart)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn installed_output_selected(&self) -> bool {
+        self.selection.has_installed_output()
+    }
+
+    /// An unbound final page has no successor to reuse or adopt. The original
+    /// operation can block insertion even when it belongs to another notebook.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn blocked_unbound_insertion(&self) -> Option<OperationId> {
+        let source = self.captured_source.as_ref()?;
+        if self.installed_output_selected() && source.order().last() == Some(&source.page().page) {
+            return self.session.as_ref()?.runtime().unresolved_operation();
+        }
+        None
     }
 
     #[cfg(all(
@@ -526,6 +571,8 @@ impl ResidentSourceOwner {
 fn unsettled_output_insertion(
     ledger: &crate::conversation::Ledger,
     facts: &remarkable_open_sdk::native_adapter::ReaderFacts,
+    conversation: crate::storage::Uuid,
+    reader_boot: Option<Uuid>,
 ) -> Result<Option<Uuid>> {
     use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
     use crate::storage::Uuid as StoredUuid;
@@ -539,6 +586,16 @@ fn unsettled_output_insertion(
         let source = insertion.source.page();
         if source.document != page.document
             || (source.page != page.page && insertion.target != page.page)
+        {
+            continue;
+        }
+        // A terminated boot cannot complete its old request against this live order.
+        // Preserve the historical receipt and apply this evidence only to independent Reader output.
+        if attempt.conversation != conversation
+            && matches!(attempt.reply, Some(Reply::Indeterminate))
+            && reader_boot.is_some_and(|boot| boot != attempt.request.frame().scope.runtime.boot)
+            && facts == &insertion.source
+            && !facts.order().contains(&insertion.target)
         {
             continue;
         }
@@ -711,7 +768,7 @@ impl ResidentSourceOwner {
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
         ledger: &crate::conversation::Ledger,
         conversation: crate::storage::Uuid,
-        text: &str,
+        text: super::resident_output::ResidentOutputText<'_>,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::resident_output::ResidentOutputOutcome> {
@@ -723,7 +780,8 @@ impl ResidentSourceOwner {
         };
         // One original output deadline. Provider work cannot refresh this window;
         // later stages only clamp it, and synchronous work is checked on return.
-        let end = Instant::now() + Duration::from_secs(90);
+        let placement_started = Instant::now();
+        let end = placement_started + Duration::from_secs(90);
         self.selection.current(end)?;
         admitted_progress(end, || self.progress(health))?;
         let original = self
@@ -761,7 +819,13 @@ impl ResidentSourceOwner {
         }
         let fresh = self.output_observe(health, end)?;
         exact(&fresh, &original)?;
-        if let Some(target) = unsettled_output_insertion(ledger, &fresh)? {
+        let reader_boot = matches!(
+            text,
+            super::resident_output::ResidentOutputText::Reader { .. }
+        )
+        .then_some(runtime.boot);
+        if let Some(target) = unsettled_output_insertion(ledger, &fresh, conversation, reader_boot)?
+        {
             log::info!("Resident output requires reconciliation for historical insertion {target}");
             return Ok(Outcome::Unresolved);
         }
@@ -885,6 +949,10 @@ impl ResidentSourceOwner {
                             "insertion result does not match original source/allocated target/order");
                         log::info!("Resident insertion observed on {target}");
                     }
+                    Ok(Reply::Rejected(reason)) => {
+                        log::info!("Resident page insertion refused: {reason:?}");
+                        return Ok(Outcome::InsertionRefused);
+                    }
                     Ok(other) => {
                         anyhow::bail!("resident insertion unresolved; no retry: {other:?}")
                     }
@@ -929,6 +997,7 @@ impl ResidentSourceOwner {
         if text.is_empty() && !newly_created {
             return Ok(Outcome::ReusedWithoutWrite);
         }
+        let target_ready = Instant::now();
         // Fresh full service/broker admission plus a second exact Observe before
         // requesting a live render lease. Historical Insert/PNG are not that lease.
         let delivery =
@@ -975,7 +1044,15 @@ impl ResidentSourceOwner {
             end,
             steps: 0,
         };
-        renderer.render(text, &mut lease)?;
+        let render_started = Instant::now();
+        renderer.render_output(text, &mut lease)?;
+        let render_finished = Instant::now();
+        log::info!(
+            "Resident page text input finished: placement_ms={} render_setup_ms={} text_input_ms={}",
+            target_ready.duration_since(placement_started).as_millis(),
+            render_started.duration_since(target_ready).as_millis(),
+            render_finished.duration_since(render_started).as_millis(),
+        );
         lease.current()?;
         let rendered_target = lease.target.clone();
         let rendered_runtime = lease.runtime.clone();
@@ -983,7 +1060,10 @@ impl ResidentSourceOwner {
         drop(renderer);
         let rendered = self.output_capture(health, &rendered_target, end)?;
         backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
-        log::info!("Resident answer submitted; persistence remains unverified");
+        log::info!(
+            "Resident answer submitted; persistence remains unverified; post_render_ms={}",
+            render_finished.elapsed().as_millis(),
+        );
         Ok(Outcome::SubmittedUnverified)
     }
 }
@@ -1048,7 +1128,7 @@ impl DevelopmentTargetLease<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workflow::resident_runtime::{tests::Fixture, ResidentRuntime};
+    use crate::workflow::resident_runtime::tests::Fixture;
     use crate::workflow::{
         resident_client,
         resident_output::{
@@ -1128,8 +1208,8 @@ mod tests {
             );
             super::super::resident_request::finish(&mut self.runtime, result)
         }
-        fn identity(&self) -> RuntimeIdentity {
-            self.runtime.identity().clone()
+        fn runtime(&self) -> &ResidentRuntime {
+            &self.runtime
         }
         fn reconnect(
             &mut self,
@@ -1166,6 +1246,29 @@ mod tests {
             let result = self.runtime.request_read_only(
                 operation,
                 request,
+                deadline,
+                &mut OwnedAdmission {
+                    health,
+                    input,
+                    policy_fault: false,
+                },
+            );
+            super::super::resident_request::finish(&mut self.runtime, result)
+        }
+        fn insert(
+            &mut self,
+            health: &mut ServiceHealth,
+            input: &mut RequestInput,
+            conversation: ConversationId,
+            operation: OperationId,
+            insertion: InsertAfter,
+            deadline: Instant,
+        ) -> std::result::Result<Reply, RequestFailure> {
+            self.events.borrow_mut().push("insert");
+            let result = self.runtime.insert_admitted(
+                conversation,
+                operation,
+                insertion,
                 deadline,
                 &mut OwnedAdmission {
                     health,
@@ -1272,7 +1375,7 @@ mod tests {
         images: Vec<String>,
         payload_delay: Duration,
         kill_pid: Option<u32>,
-        no_selection: bool,
+        selection_subject: Option<&'static str>,
     }
     impl crate::LLMEngine for Provider {
         fn add_text_content(&mut self, _: &str) {}
@@ -1290,11 +1393,14 @@ mod tests {
             let index = self.calls.get();
             self.calls.set(index + 1);
             self.batches.borrow_mut().push(self.images.clone());
-            if self.no_selection {
+            let Some(subject) = self.selection_subject else {
                 return Ok("NONE".into());
-            }
-            Ok(if index.is_multiple_of(2) { "QUESTION: why?\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\n---\nANSWER: Because the model fixture says so." }
-                else { "TRANSCRIPTION: why?" }.into())
+            };
+            Ok(if index.is_multiple_of(2) {
+                format!("QUESTION: why?\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\nSELECTION_SUBJECT: {subject}\n---\nANSWER: Because the model fixture says so.")
+            } else {
+                "TRANSCRIPTION: why?".into()
+            })
         }
     }
     #[test]
@@ -1312,7 +1418,7 @@ mod tests {
             images: vec![],
             payload_delay: Duration::ZERO,
             kill_pid: None,
-            no_selection: false,
+            selection_subject: Some("24 / 6"),
         };
         let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
         reader.run_iteration().unwrap();
@@ -1376,6 +1482,168 @@ mod tests {
     #[derive(Default)]
     struct RecognitionProbe {
         conversation: Option<ConversationId>,
+        confirmed_source: bool,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn installed_reader_reopens_literal_history_with_the_original_overview_target() {
+        assert_installed_reader_subject_history("24 / 6", Some("24 / 6"));
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn installed_reader_keeps_an_uncertain_subject_out_of_history() {
+        assert_installed_reader_subject_history("NONE", None);
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn assert_installed_reader_subject_history(
+        proposed_subject: &'static str,
+        retained_subject: Option<&str>,
+    ) {
+        use crate::conversation::{receiving::answer::follow_up, ContextBudget, Role};
+
+        #[derive(Default)]
+        struct Continuation {
+            payload: serde_json::Value,
+            images: Vec<String>,
+            observed: Option<(serde_json::Value, Vec<String>)>,
+        }
+        impl crate::LLMEngine for Continuation {
+            fn add_text_content(&mut self, text: &str) {
+                if let Ok(payload) = serde_json::from_str(text) {
+                    self.payload = payload;
+                }
+            }
+            fn add_image_content(&mut self, image: &str) {
+                self.images.push(image.into());
+            }
+            fn clear_content(&mut self) {
+                self.payload = serde_json::Value::Null;
+                self.images.clear();
+            }
+            fn execute(&mut self) -> Result<String> {
+                self.observed = Some((self.payload.clone(), self.images.clone()));
+                Ok("follow-up fixture".into())
+            }
+        }
+
+        let (mut workflow, store, base, _events, _notify) = workflow(
+            "reconnect-source-handoff",
+            vec![released(Instant::now())],
+            Duration::ZERO,
+        );
+        workflow.resident_source.as_mut().unwrap().selection =
+            InstalledReaderSelection::fixture_with_installed_output();
+        let batches = Rc::new(RefCell::new(vec![]));
+        let calls = Rc::new(Cell::new(0));
+        let provider = Provider {
+            calls: calls.clone(),
+            batches: batches.clone(),
+            images: vec![],
+            payload_delay: Duration::ZERO,
+            kill_pid: None,
+            selection_subject: Some(proposed_subject),
+        };
+        let paths = store.paths.clone();
+        let mut reader = Orchestrator::new(workflow, provider, Ledger::new(store.clone()));
+        reader.run_iteration().unwrap();
+        let entries = store
+            .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
+            .unwrap();
+        let [entry] = entries.as_slice() else {
+            panic!("expected the original capture")
+        };
+        let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
+            panic!("resident capture")
+        };
+        let target = capture.reader_target.unwrap();
+        assert!((target[0] - 385.0 / 768.0).abs() < 1e-12);
+        assert!((target[1] - 230.0 / 1024.0).abs() < 1e-12);
+        assert_eq!(
+            capture.schema,
+            if retained_subject.is_some() { 3 } else { 2 }
+        );
+        assert_eq!(calls.get(), 2);
+        assert_eq!(
+            capture
+                .reader_subject
+                .as_ref()
+                .map(crate::analysis::ReaderSourceSubject::as_str),
+            retained_subject
+        );
+        drop(reader);
+        drop(store);
+        let ledger = Ledger::new(Arc::new(Store::open(paths).unwrap()));
+        let records = ledger.inspect(capture.conversation, false).unwrap();
+        let turns = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [question, answer] = turns.as_slice() else {
+            panic!("expected separate role turns")
+        };
+        assert_eq!(question.role, Role::User);
+        assert_eq!(question.text.as_deref(), Some("why?"));
+        assert_eq!(answer.role, Role::Assistant);
+        assert_eq!(
+            answer.text.as_deref(),
+            Some("Because the model fixture says so.")
+        );
+        assert_eq!(question.sources, vec![capture.id]);
+        assert_eq!(answer.sources, question.sources);
+        assert_eq!(answer.outcome, Outcome::Failed);
+        let context = ledger
+            .context(
+                capture.conversation,
+                &ContextBudget {
+                    max_text_bytes: 16 * 1024,
+                    max_turns: 64,
+                    provider_token_limit: Some(16 * 1024),
+                },
+                |_| Ok(10),
+            )
+            .unwrap();
+        let mut continuation = Continuation::default();
+        follow_up(
+            &ledger,
+            &mut continuation,
+            &context,
+            "Why again?",
+            &crate::config::Personalization::default()
+                .snapshot()
+                .unwrap(),
+            None,
+            &mut || Ok(()),
+        )
+        .unwrap();
+        let (payload, images) = continuation.observed.unwrap();
+        assert_eq!(payload["history"], serde_json::json!([question]));
+        assert_eq!(images, batches.borrow()[0]);
+        let images = payload["historical_images"].as_array().unwrap();
+        assert_eq!(images.len(), 4);
+        assert_eq!(images[0]["dimensions"], serde_json::json!([768, 1024]));
+        assert_eq!(images[0]["source"], serde_json::json!(capture.id));
+        assert_eq!(images[0]["sha256"], capture.images[0].media.sha256);
+        let mut expected_target = serde_json::json!({
+            "turn": question.id,
+            "document": capture.before.document,
+            "page": capture.before.page,
+            "normalized": target,
+        });
+        if let Some(subject) = retained_subject {
+            expected_target["subject"] = serde_json::json!(subject);
+        }
+        assert_eq!(images[0]["reader_target"], expected_target);
+        assert!(images[1..]
+            .iter()
+            .all(|image| image.get("reader_target").is_none()));
+        drop(ledger);
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     impl ResidentOutputBackend for RecognitionProbe {
@@ -1400,7 +1668,11 @@ mod tests {
             _: &mut dyn FnMut() -> Result<()>,
         ) -> Result<PageUse> {
             assert!(self.conversation.replace(conversation).is_none());
-            Ok(PageUse::Unresolved)
+            Ok(if self.confirmed_source {
+                PageUse::ConfirmedNonBuddy
+            } else {
+                PageUse::Unresolved
+            })
         }
 
         fn adopt(
@@ -1440,13 +1712,135 @@ mod tests {
     }
 
     #[test]
-    fn resident_output_fences_a_different_conversation_after_indeterminate_insertion() {
-        // R103 observed an indeterminate insertion with unchanged saved page
-        // order. A later conversation is a synthetic follow-on to that run.
-        // https://linear.app/magentumdragon/issue/REM-25#comment-ac409995-98cd-4235-887b-afb43cf85904
-        for seed_insertion in [false, true] {
+    fn reader_records_the_original_insertion_reply_on_the_generated_answer() {
+        use crate::conversation::{AttemptReason, Role};
+        use crate::workflow::selected_backend::RefusingBackend;
+        use remarkable_open_sdk::native_adapter::Rejection;
+
+        for (mode, reply, outcome, reason) in [
+            (
+                "reconnect-source-handoff-current-rejected",
+                Reply::Rejected(Rejection::ExecutorBeforeMutation),
+                Outcome::Failed,
+                AttemptReason::NoSuccessor,
+            ),
+            (
+                "reconnect-source-handoff-current-indeterminate",
+                Reply::Indeterminate,
+                Outcome::ReconcileRequired,
+                AttemptReason::DeviceUncertain,
+            ),
+        ] {
             let (mut workflow, store, base, events, _notify) =
-                workflow("reconnect-source-handoff", vec![], Duration::ZERO);
+                workflow(mode, vec![], Duration::ZERO);
+            let fixture = Fixture::new();
+            let runtime = fixture
+                .start_with_store(store.clone(), mode, Duration::from_secs(5))
+                .unwrap();
+            let owner = workflow.resident_source.as_mut().unwrap();
+            owner.selection = InstalledReaderSelection::fixture_for_output(
+                &base.join("output-profile"),
+                runtime.identity(),
+            )
+            .unwrap();
+            owner.session = Some(Box::new(OwnedSession {
+                runtime,
+                _fixture: fixture,
+                events: events.clone(),
+                delivery_fault: false,
+            }));
+            let source = RecognitionProbe {
+                confirmed_source: true,
+                ..RecognitionProbe::default()
+            };
+            workflow.device = Box::new(
+                RefusingBackend::with_resident_releases(vec![released(Instant::now())])
+                    .with_test_output(Box::new(source)),
+            );
+            let calls = Rc::new(Cell::new(0));
+            let model = Provider {
+                calls: calls.clone(),
+                batches: Rc::new(RefCell::new(vec![])),
+                images: vec![],
+                payload_delay: Duration::ZERO,
+                kill_pid: None,
+                selection_subject: Some("24 / 6"),
+            };
+            let ledger = Ledger::new(store.clone());
+            let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
+            let result = reader.run_iteration();
+            if reply == Reply::Indeterminate {
+                assert!(result.unwrap_err().to_string().contains("Indeterminate"));
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(calls.get(), 2);
+            assert_eq!(
+                events.borrow().iter().filter(|e| **e == "insert").count(),
+                1
+            );
+            let attempts = resident_client::attempts(&store).unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].reply.as_ref(), Some(&reply));
+            let records = ledger.inspect(attempts[0].conversation, false).unwrap();
+            let answer = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(turn) if turn.role == Role::Assistant => Some(turn),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(answer.outcome, outcome);
+            assert!(answer
+                .text
+                .as_deref()
+                .unwrap()
+                .contains("Because the model fixture says so."));
+            assert!(records.iter().any(|record| matches!(record,
+                Record::OutcomeFact(fact) if fact.turn == answer.id && fact.outcome == outcome && fact.reason == reason
+            )));
+            assert!(!records
+                .iter()
+                .any(|record| matches!(record, Record::Binding(_))));
+            drop(reader);
+            drop(ledger);
+            drop(store);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn resident_reader_rechecks_indeterminate_insertion_before_independent_placement() {
+        use super::super::resident_output::ResidentOutputText;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Prior {
+            None,
+            ExactEarlierBoot,
+            SameBoot,
+            ChangedOrder,
+            PresentTarget,
+            Reserved,
+            SameConversation,
+            Writer,
+        }
+        for case in [
+            Prior::None,
+            Prior::ExactEarlierBoot,
+            Prior::SameBoot,
+            Prior::ChangedOrder,
+            Prior::PresentTarget,
+            Prior::Reserved,
+            Prior::SameConversation,
+            Prior::Writer,
+        ] {
+            let mode = if case == Prior::PresentTarget {
+                "reconnect-source-handoff-indeterminate-successor"
+            } else {
+                "reconnect-source-handoff-current-rejected"
+            };
+            let (mut workflow, store, base, events, _notify) =
+                workflow(mode, vec![], Duration::ZERO);
             let owner = workflow.resident_source.as_mut().unwrap();
             let health = workflow.service_health.as_mut().unwrap();
             owner.begin(released(Instant::now()), health).unwrap();
@@ -1468,13 +1862,29 @@ mod tests {
                     .unwrap();
             }
             let journal = store.paths.data.join("native-insertion-attempts-v1.json");
-            let original_journal = if seed_insertion {
-                let source = owner.captured_source.clone().unwrap();
-                let target = operation().0;
+            let original_journal = if case != Prior::None {
+                let current = owner.captured_source.clone().unwrap();
+                let mut order = current.order().to_vec();
+                let target = if case == Prior::PresentTarget {
+                    order.pop().unwrap()
+                } else {
+                    operation().0
+                };
+                if case == Prior::ChangedOrder {
+                    order.push(operation().0);
+                }
+                let source = ReaderFacts::new(current.page(), order).unwrap();
                 assert!(!source.order().contains(&target));
                 let request = Frame {
                     scope: ConnectionIdentity {
-                        runtime,
+                        runtime: RuntimeIdentity {
+                            boot: if case == Prior::SameBoot {
+                                runtime.boot
+                            } else {
+                                operation().0
+                            },
+                            ..runtime
+                        },
                         connection: operation().0,
                         server_nonce: Some(operation().0),
                     },
@@ -1482,11 +1892,16 @@ mod tests {
                     operation: operation(),
                     message: Message::Request(Command::InsertAfter(InsertAfter { source, target })),
                 };
-                resident_client::seed_indeterminate_insertion(&store, prior, &request).unwrap();
+                let reply_received = case != Prior::Reserved;
+                resident_client::seed_unresolved_insertion(&store, prior, &request, reply_received)
+                    .unwrap();
                 let attempts = resident_client::attempts(&store).unwrap();
                 assert_eq!(attempts.len(), 1);
                 assert_eq!(attempts[0].conversation, prior);
-                assert_eq!(attempts[0].reply, Some(Reply::Indeterminate));
+                assert_eq!(
+                    attempts[0].reply,
+                    reply_received.then_some(Reply::Indeterminate)
+                );
                 Some(std::fs::read(&journal).unwrap())
             } else {
                 assert!(!journal.exists());
@@ -1498,35 +1913,253 @@ mod tests {
             };
             let original_state = conversation_state();
             events.borrow_mut().clear();
-            let mut backend = RecognitionProbe::default();
+            let mut backend = RecognitionProbe {
+                confirmed_source: case == Prior::ExactEarlierBoot,
+                ..RecognitionProbe::default()
+            };
+            let mut effects = 0;
+            let conversation = if case == Prior::SameConversation {
+                prior
+            } else {
+                next
+            };
+            let text = if case == Prior::Writer {
+                ResidentOutputText::Plain("New draft")
+            } else {
+                ResidentOutputText::Reader {
+                    question: "What is the answer to this?",
+                    answer: "4",
+                    center: crate::analysis::SelectionCenter::from_pixels(0.0, 0.0, 1, 1).unwrap(),
+                    subject: None,
+                }
+            };
 
             let outcome = owner
                 .render_answer(
                     health,
                     &mut backend,
                     &ledger,
-                    next,
-                    "answer for the new conversation",
+                    conversation,
+                    text,
                     None,
-                    &mut || panic!("unexpected effect callback"),
+                    &mut || {
+                        effects += 1;
+                        Ok(())
+                    },
                 )
                 .unwrap();
 
-            assert!(matches!(outcome, ResidentOutputOutcome::Unresolved));
-            // Acquisition retired its socket, so output must reconnect before
-            // observing the unchanged source on the same owned peer.
-            if let Some(bytes) = original_journal {
-                assert_eq!(&*events.borrow(), &["reconnect", "observe"]);
-                assert_eq!(backend.conversation, None);
-                assert_eq!(std::fs::read(journal).unwrap(), bytes);
-            } else {
-                assert_eq!(&*events.borrow(), &["reconnect", "observe", "capture"]);
+            if case == Prior::ExactEarlierBoot {
+                assert_eq!(outcome, ResidentOutputOutcome::InsertionRefused);
+                assert_eq!(
+                    &*events.borrow(),
+                    &["reconnect", "observe", "capture", "observe", "insert"]
+                );
                 assert_eq!(backend.conversation, Some(next));
-                assert!(!journal.exists());
+                assert_eq!(effects, 1);
+                let old: serde_json::Value =
+                    serde_json::from_slice(&original_journal.unwrap()).unwrap();
+                let new: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+                assert_eq!(new["attempts"][0], old["attempts"][0]);
+                let history = resident_client::attempts(&store).unwrap();
+                assert_eq!(history.len(), 2);
+                assert_eq!(history[1].conversation, next);
+                assert_ne!(
+                    history[1].request.frame().operation,
+                    history[0].request.frame().operation
+                );
+                let new_insertion = match &history[1].request.frame().message {
+                    Message::Request(Command::InsertAfter(insertion)) => insertion,
+                    _ => panic!("expected a new insertion"),
+                };
+                assert_eq!(
+                    &new_insertion.source,
+                    owner.captured_source.as_ref().unwrap()
+                );
+            } else {
+                assert_eq!(outcome, ResidentOutputOutcome::Unresolved, "{case:?}");
+                assert_eq!(effects, 0, "{case:?}");
+                if let Some(bytes) = original_journal {
+                    assert_eq!(&*events.borrow(), &["reconnect", "observe"], "{case:?}");
+                    assert_eq!(backend.conversation, None);
+                    assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+                } else {
+                    assert_eq!(&*events.borrow(), &["reconnect", "observe", "capture"]);
+                    assert_eq!(backend.conversation, Some(next));
+                    assert!(!journal.exists());
+                }
             }
             assert_eq!(conversation_state(), original_state);
 
             drop(workflow);
+            drop(ledger);
+            drop(store);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn reader_checks_original_insert_loss_before_paying_for_a_different_notebook() {
+        use crate::conversation::AttemptReason;
+        use remarkable_open_sdk::{native_adapter::Rejection, PageKey};
+
+        for (mode, prior_reply, blocked) in [
+            (
+                "reconnect-source-handoff-indeterminate",
+                Reply::Indeterminate,
+                true,
+            ),
+            (
+                "reconnect-source-handoff-indeterminate-last-page",
+                Reply::Indeterminate,
+                true,
+            ),
+            (
+                "reconnect-source-handoff-rejected",
+                Reply::Rejected(Rejection::Unsupported),
+                false,
+            ),
+            (
+                "reconnect-source-handoff-indeterminate-successor",
+                Reply::Indeterminate,
+                false,
+            ),
+        ] {
+            let mut releases = vec![released(Instant::now())];
+            if blocked {
+                releases.push(ReleasedReaderInput {
+                    gesture: ResidentGesture::BlankStart,
+                    ..released(Instant::now())
+                });
+            }
+            let (mut workflow, store, base, events, _notify) =
+                workflow(mode, releases, Duration::ZERO);
+            let fixture = Fixture::new();
+            let mut runtime = fixture
+                .start_with_store(store.clone(), mode, Duration::from_secs(5))
+                .unwrap();
+            let source = PageKey {
+                document: operation().0,
+                page: operation().0,
+            };
+            let original = operation();
+            let prior = ConversationId::new_v4();
+            let insertion = InsertAfter {
+                source: ReaderFacts::new(source, vec![source.page]).unwrap(),
+                target: operation().0,
+            };
+            assert_eq!(
+                runtime
+                    .connection()
+                    .unwrap()
+                    .insert_after(
+                        prior,
+                        original,
+                        insertion,
+                        Instant::now() + Duration::from_secs(3)
+                    )
+                    .unwrap(),
+                prior_reply
+            );
+            runtime.retire_connection();
+            let journal = store.paths.data.join("native-insertion-attempts-v1.json");
+            let bytes = std::fs::read(&journal).unwrap();
+            let history = resident_client::attempts(&store).unwrap();
+            assert_eq!(history.len(), 1);
+            assert_eq!(history[0].conversation, prior);
+            assert_eq!(history[0].request.frame().operation, original);
+            assert_eq!(history[0].reply.as_ref(), Some(&prior_reply));
+            let owner = workflow.resident_source.as_mut().unwrap();
+            owner.selection = InstalledReaderSelection::fixture_with_installed_output();
+            owner.session = Some(Box::new(OwnedSession {
+                runtime,
+                _fixture: fixture,
+                events: events.clone(),
+                delivery_fault: false,
+            }));
+            owner.reconnect = true;
+            let calls = Rc::new(Cell::new(0));
+            let model = Provider {
+                calls: calls.clone(),
+                batches: Rc::new(RefCell::new(vec![])),
+                images: vec![],
+                payload_delay: Duration::ZERO,
+                kill_pid: None,
+                selection_subject: None,
+            };
+            let ledger = Ledger::new(store.clone());
+            let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
+            let result = reader.run_iteration();
+            if blocked {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&original.0.to_string()));
+                assert_eq!(calls.get(), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(calls.get(), 1);
+            }
+            assert_eq!(&*events.borrow(), &["reconnect", "observe", "capture"]);
+            assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+            let entries = store
+                .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            let Record::ResidentCapture(capture) =
+                serde_json::from_value(entries[0].payload.clone()).unwrap()
+            else {
+                panic!("expected the second notebook capture");
+            };
+            assert_ne!(
+                capture.before.document.as_bytes(),
+                source.document.as_bytes()
+            );
+            assert_ne!(capture.conversation, prior);
+            let turns = ledger.inspect(capture.conversation, false).unwrap();
+            let reason = if blocked {
+                AttemptReason::NativeOutputUnavailable
+            } else {
+                AttemptReason::NoSelection
+            };
+            assert!(turns.iter().any(|r| matches!(r, Record::OutcomeFact(f) if f.outcome == Outcome::Failed && f.reason == reason)));
+            assert!(!turns.iter().any(
+                |r| matches!(r, Record::Turn(t) if t.role == crate::conversation::Role::Assistant)
+            ));
+            if blocked {
+                let saved_heads = || {
+                    store
+                        .snapshot_heads_matching(
+                            &[Namespace::Conversation, Namespace::Source],
+                            crate::storage::MAX_ITEMS,
+                            |_| true,
+                        )
+                        .unwrap()
+                };
+                let before = saved_heads();
+                let error = reader.run_iteration().unwrap_err();
+                assert!(error.to_string().contains(&original.0.to_string()));
+                assert!(
+                    saved_heads() == before,
+                    "blocked blank start changed Buddy history"
+                );
+                assert_eq!(calls.get(), 0);
+                assert_eq!(std::fs::read(&journal).unwrap(), bytes);
+                assert_eq!(
+                    &*events.borrow(),
+                    &[
+                        "reconnect",
+                        "observe",
+                        "capture",
+                        "reconnect",
+                        "observe",
+                        "capture"
+                    ]
+                );
+            }
+            drop(reader);
             drop(ledger);
             drop(store);
             std::fs::remove_dir_all(base).unwrap();
@@ -1549,7 +2182,7 @@ mod tests {
             images: vec![],
             payload_delay: Duration::ZERO,
             kill_pid: None,
-            no_selection: true,
+            selection_subject: None,
         };
         let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
 
@@ -1766,7 +2399,7 @@ mod tests {
             images: vec![],
             payload_delay: Duration::from_millis(1500),
             kill_pid: None,
-            no_selection: false,
+            selection_subject: Some("24 / 6"),
         };
         let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
         let error = reader.run_iteration().unwrap_err();
@@ -1856,7 +2489,7 @@ mod tests {
                         images: vec![],
                         payload_delay: Duration::ZERO,
                         kill_pid: Some(pid),
-                        no_selection: false,
+                        selection_subject: Some("24 / 6"),
                     };
                     let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
                     reader.set_trigger_enabled(false); // The real release was already consumed above.
@@ -1899,7 +2532,7 @@ mod tests {
             images: vec![],
             payload_delay: Duration::ZERO,
             kill_pid: None,
-            no_selection: false,
+            selection_subject: Some("24 / 6"),
         };
         let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
         assert!(reader.run_iteration().is_err());

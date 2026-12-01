@@ -122,6 +122,77 @@ fn selected(store: &Store, scope: &SelectionScope) -> SelectedSnapshot {
 }
 
 #[test]
+fn retained_child_before_its_parent_has_the_same_head_before_and_after_reopen() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let parent = record(&store);
+    let child = edit(&parent);
+    let (mut change, mut objects) = change(&[record(&store)]);
+    for revision in [&child, &parent] {
+        let (manifest, more) = closure(std::slice::from_ref(revision), BTreeMap::new());
+        change.retained.push(manifest);
+        objects.extend(more);
+    }
+    store
+        .initialize_selected(&scope(), change, objects)
+        .unwrap();
+
+    let assert_head = |store: &Store| {
+        let heads = store.heads(child.namespace, child.record_id).unwrap();
+        assert_eq!(heads.len(), 1);
+        assert_eq!(heads[0].revision_id, child.revision_id);
+    };
+    assert_head(&store);
+    drop(store);
+    assert_head(&fixture.store());
+}
+
+#[test]
+fn interleaved_retained_manifests_survive_reopen_and_backup() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let scope = scope();
+    let a = record(&store);
+    let b = edit(&a);
+    let c = edit(&b);
+    let (mut change, mut objects) = change(&[record(&store)]);
+    for revisions in [vec![a, c.clone()], vec![b]] {
+        let (manifest, more) = closure(&revisions, BTreeMap::new());
+        change.retained.push(manifest);
+        objects.extend(more);
+    }
+    let published = store.initialize_selected(&scope, change, objects).unwrap();
+    let mut manifests = published.transaction.retained.clone();
+    manifests.push(published.transaction.selected);
+    manifests.sort_by_key(|manifest| manifest.transaction_id);
+
+    let assert_state = |store: &Store, phase: &str| {
+        assert_eq!(
+            store
+                .value(c.namespace, c.record_id)
+                .unwrap()
+                .map(|r| r.revision_id),
+            Some(c.revision_id),
+            "retained head {phase}"
+        );
+        assert_eq!(store.unavailable_commits().unwrap(), 0);
+        assert_eq!(store.manifests().unwrap(), manifests);
+    };
+    assert_state(&store, "after publication");
+    drop(store);
+
+    let reopened = fixture.store();
+    assert_state(&reopened, "after reopen");
+    let backup = fixture.0.join("backup");
+    let inspection = reopened.export_selected(&backup).unwrap();
+    assert_eq!(inspection.manifests, manifests.len());
+    assert_eq!(
+        Store::inspect_backup(&backup).unwrap().manifests,
+        manifests.len()
+    );
+}
+
+#[test]
 fn all_activation_faults_reopen_old_or_complete_new_winner_and_retained_media() {
     for fault in [
         Fault::BeforeObjects,
