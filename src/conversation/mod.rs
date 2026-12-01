@@ -1,5 +1,7 @@
 //! Local-first conversation ledger. Stored facts are not native effect permissions.
 mod admission;
+mod submission;
+pub use submission::SubmittedUser;
 mod binding_projection;
 pub mod capture_facts;
 pub(crate) mod cleanup;
@@ -88,6 +90,14 @@ const TEXT_SOURCE_SCHEMA: u32 = 2;
 
 pub struct Ledger {
     store: Arc<Store>,
+}
+
+struct AppendBatch {
+    root: Envelope,
+    records: Vec<Envelope>,
+    binding: Option<Uuid>,
+    sequence: u64,
+    turn_revision: Uuid,
 }
 
 #[cfg(target_os = "linux")]
@@ -758,22 +768,16 @@ impl Ledger {
         &self,
         operation: Uuid,
         expected: ExpectedHeads,
-        mut turn: Turn,
+        turn: Turn,
         sources: Vec<ImageUse>,
         fingerprint: String,
         about_user: Option<Uuid>,
         captured: Option<&mut crate::storage::captured::Captured>,
         fresh_only: bool,
     ) -> Result<WriteResult> {
-        ensure!(
-            !turn.id.is_nil() && !turn.exchange.is_nil(),
-            "nil turn identity"
-        );
-        ensure!(sources.len() <= MAX_ITEMS, "too many source uses");
-        ensure!(turn.sequence == 0, "caller must not allocate chronology");
-        Self::validate_turn(&turn)?;
+        Self::validate_append_input(&turn, &sources)?;
         let turn_text = turn.text.clone();
-        let (_, mut root) = match self.live_root(turn.conversation, Some(&expected)) {
+        let (_, root) = match self.live_root(turn.conversation, Some(&expected)) {
             Ok(root) => root,
             Err(error) => {
                 // An identical winner can commit after the initial receipt read
@@ -786,6 +790,53 @@ impl Ledger {
                 return Err(error);
             }
         };
+        let batch = self.prepare_append(expected, turn, sources, root)?;
+        let mut records = batch.records;
+        if let Some(user) = about_user {
+            records.extend(self.target_presentation_records(
+                user,
+                turn_text.as_deref().context("target answer text absent")?,
+            )?);
+        }
+        let mut published = Vec::new();
+        let (result, fresh) = self.publish_with_capture(
+            operation,
+            fingerprint,
+            batch.root,
+            records,
+            batch.binding,
+            captured.as_deref(),
+            Some(&mut published),
+            None,
+        )?;
+        ensure!(
+            !fresh_only || fresh,
+            "Reader follow-up append is historical or uncertain"
+        );
+        if let Some(capture) = captured {
+            capture.advance(published)?;
+        }
+        Ok(result)
+    }
+
+    fn validate_append_input(turn: &Turn, sources: &[ImageUse]) -> Result<()> {
+        ensure!(
+            !turn.id.is_nil() && !turn.exchange.is_nil(),
+            "nil turn identity"
+        );
+        ensure!(sources.len() <= MAX_ITEMS, "too many source uses");
+        ensure!(turn.sequence == 0, "caller must not allocate chronology");
+        Self::validate_turn(turn)
+    }
+
+    /// Prepare the records once so a submitter can retain the revisions from its own commit.
+    fn prepare_append(
+        &self,
+        expected: ExpectedHeads,
+        mut turn: Turn,
+        sources: Vec<ImageUse>,
+        mut root: Root,
+    ) -> Result<AppendBatch> {
         turn.sequence = root.next_sequence;
         root.next_sequence = root
             .next_sequence
@@ -850,13 +901,16 @@ impl Ledger {
                 media,
             )?);
         }
-        records.push(self.envelope(
+        let sequence = turn.sequence;
+        let turn = self.envelope(
             Namespace::Conversation,
             turn.id,
             ExpectedHeads::default(),
             Record::Turn(turn),
             vec![],
-        )?);
+        )?;
+        let turn_revision = turn.revision_id;
+        records.push(turn);
         let binding = root.binding;
         let envelope = self.envelope(
             Namespace::Conversation,
@@ -865,31 +919,13 @@ impl Ledger {
             Record::Root(root),
             vec![],
         )?;
-        if let Some(user) = about_user {
-            records.extend(self.target_presentation_records(
-                user,
-                turn_text.as_deref().context("target answer text absent")?,
-            )?);
-        }
-        let mut published = Vec::new();
-        let (result, fresh) = self.publish_with_capture(
-            operation,
-            fingerprint,
-            envelope,
+        Ok(AppendBatch {
+            root: envelope,
             records,
             binding,
-            captured.as_deref(),
-            Some(&mut published),
-            None,
-        )?;
-        ensure!(
-            !fresh_only || fresh,
-            "Reader follow-up append is historical or uncertain"
-        );
-        if let Some(capture) = captured {
-            capture.advance(published)?;
-        }
-        Ok(result)
+            sequence,
+            turn_revision,
+        })
     }
     /// Prepare explicitly synthetic SDK fixture evidence; never grants native authority.
     pub fn prepare_sdk_fixture(
@@ -1434,7 +1470,7 @@ impl Ledger {
         mut request: Turn,
     ) -> Result<WriteResult> {
         ensure!(
-            evidence::ReaderSubmission::matches(&request),
+            SubmittedUser::matches_reader(&request),
             "unexpected Reader follow-up"
         );
         request.outcome = Outcome::Failed;

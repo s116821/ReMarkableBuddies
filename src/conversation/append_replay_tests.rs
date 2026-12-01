@@ -40,7 +40,7 @@ fn identical_winner_between_receipt_and_root_reads_replays_without_a_second_comm
         let request = Turn {
             id: Uuid::new_v4(),
             conversation,
-            exchange: Uuid::new_v4(),
+            exchange: operation,
             sequence: 0,
             role: Role::User,
             mode: Mode::Reader,
@@ -77,6 +77,9 @@ fn identical_winner_between_receipt_and_root_reads_replays_without_a_second_comm
             )
             .unwrap();
         assert_eq!(replay.historical, winner.historical);
+        assert!(ledger
+            .append_submitted_user(committed.clone(), request.clone())
+            .is_err());
         assert_eq!(
             ledger
                 .expected(Namespace::Conversation, conversation)
