@@ -806,21 +806,7 @@ mod tests {
             "oversized query admitted"
         );
         ensure!(model.seen.is_empty(), "refusal invoked model");
-        let id = writer::stage(admitted.operation, "reader-user");
-        let envelope = ledger
-            .store()
-            .value(crate::storage::Namespace::Conversation, id)?
-            .context("persisted request absent")?;
-        let Record::Turn(turn) = Ledger::decode(&envelope)? else {
-            anyhow::bail!("not a turn")
-        };
-        ensure!(
-            turn.outcome == Outcome::Failed
-                && turn.text.as_deref() == Some(&request)
-                && turn.completion.is_none(),
-            "failure lost original request"
-        );
-        Ok(())
+        crate::simulator::combined::assert_local_reader_failure(&ledger, &admitted, &request)
     }
 
     #[test]

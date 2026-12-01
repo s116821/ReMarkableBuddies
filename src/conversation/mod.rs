@@ -79,6 +79,12 @@ const TEXT_SOURCE_SCHEMA: u32 = 2;
 pub struct Ledger {
     store: Arc<Store>,
 }
+
+enum AttemptFact {
+    Explicit(AttemptReason),
+    ReaderPreparationFailed,
+}
+
 impl Ledger {
     fn complete_store(&self) -> Result<()> {
         let unavailable_commits = self.store.unavailable_commits()?;
@@ -1126,19 +1132,51 @@ impl Ledger {
             expected_root,
             expected_turn,
             turn,
-            Some(reason),
+            Some(AttemptFact::Explicit(reason)),
             None,
         )
     }
+
+    pub(crate) fn fail_reader_follow_up_preparation(
+        &self,
+        expected_root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        mut request: Turn,
+    ) -> Result<WriteResult> {
+        ensure!(
+            request.role == Role::User
+                && request.mode == Mode::Reader
+                && request.outcome == Outcome::Interpreted
+                && request.id == crate::writer::stage(request.exchange, "reader-user"),
+            "unexpected Reader follow-up"
+        );
+        request.outcome = Outcome::Failed;
+        self.advance_fact(
+            crate::writer::stage(request.exchange, "reader-failure"),
+            expected_root,
+            expected_turn,
+            request,
+            Some(AttemptFact::ReaderPreparationFailed),
+            None,
+        )
+    }
+
     fn advance_fact(
         &self,
         operation: Uuid,
         expected_root: ExpectedHeads,
         expected_turn: ExpectedHeads,
         turn: Turn,
-        reason: Option<AttemptReason>,
+        attempt: Option<AttemptFact>,
         resident_target: Option<(Uuid, &crate::analysis::ReaderSelection)>,
     ) -> Result<WriteResult> {
+        let (reason, local_reader_failure) = match attempt {
+            Some(AttemptFact::Explicit(reason)) => (Some(reason), false),
+            Some(AttemptFact::ReaderPreparationFailed) => {
+                (Some(AttemptReason::RequestFailed), true)
+            }
+            None => (None, false),
+        };
         let fingerprint = if let Some((capture, selection)) = resident_target {
             let target = (capture, selection.center.normalized());
             match selection.recognized_subject() {
@@ -1151,7 +1189,12 @@ impl Ledger {
                 None => Self::fingerprint(&("interpret-installed-reader", &turn, target))?,
             }
         } else if let Some(reason) = &reason {
-            Self::fingerprint(&("attempt-outcome", &turn, reason))?
+            let operation_kind = if local_reader_failure {
+                "reader-follow-up-preparation-failure"
+            } else {
+                "attempt-outcome"
+            };
+            Self::fingerprint(&(operation_kind, &turn, reason))?
         } else {
             Self::fingerprint(&("advance", &turn))?
         };
@@ -1206,11 +1249,12 @@ impl Ledger {
             && original.text == turn.text
             && original.completion.is_none()
             && turn.completion.is_none()
-            && matches!(
-                (&turn.outcome, &reason),
-                (Outcome::Failed, Some(AttemptReason::ProviderFailure))
-                    | (Outcome::Canceled, Some(AttemptReason::Canceled))
-            );
+            && (local_reader_failure
+                || matches!(
+                    (&turn.outcome, &reason),
+                    (Outcome::Failed, Some(AttemptReason::ProviderFailure))
+                        | (Outcome::Canceled, Some(AttemptReason::Canceled))
+                ));
         let explicit_reconciliation = original.outcome == Outcome::ReconcileRequired
             && matches!(
                 (&turn.outcome, &reason),
