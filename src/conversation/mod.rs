@@ -88,16 +88,16 @@ pub(crate) use writer_flow::{
 type TurnCounter<'a> = dyn Fn(&[Turn]) -> Result<usize> + 'a;
 const TEXT_SOURCE_SCHEMA: u32 = 2;
 
-pub struct Ledger {
-    store: Arc<Store>,
-}
-
 struct AppendBatch {
     root: Envelope,
     records: Vec<Envelope>,
     binding: Option<Uuid>,
     sequence: u64,
     turn_revision: Uuid,
+}
+
+pub struct Ledger {
+    store: Arc<Store>,
 }
 
 #[cfg(target_os = "linux")]
