@@ -213,12 +213,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             outcome: outcome.clone(),
             reason: if canceled {
                 AttemptReason::Canceled
-            } else if let Some(refused) = error.downcast_ref::<RefusedSubmission>() {
-                refused.0.clone()
-            } else if error.is::<crate::llm::ProviderRefused>() {
-                AttemptReason::ProviderFailure
             } else {
-                AttemptReason::RequestFailed
+                super::request_failure_reason(error)
             },
             settlement: None,
         };
