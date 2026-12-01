@@ -976,7 +976,7 @@ impl Workflow {
             let writer_enabled = config.is_none_or(|settings| settings.admits_writer(false));
             let released = match self
                 .device
-                .wait_for_resident_reader(writer_enabled, &mut || owner.progress(health))
+                .wait_for_resident_reader(writer_enabled, &mut || owner.progress_idle(health))
             {
                 Ok(released) => released,
                 Err(error) => {

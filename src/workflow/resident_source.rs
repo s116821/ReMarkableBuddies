@@ -297,6 +297,16 @@ struct OpenedOutput {
     render_started: bool,
 }
 
+#[cfg(feature = "installed-resident-output")]
+struct ReaderSave {
+    watch: Box<dyn super::resident_output::ReaderSaveObservation>,
+    expected: String,
+    answer: String,
+    binding_revision: crate::storage::Uuid,
+    pending: Option<crate::conversation::Acknowledgment>,
+    input: Option<RequestInput>,
+}
+
 pub(super) struct ResidentSourceOwner {
     selection: InstalledReaderSelection,
     store: Arc<Store>,
@@ -316,6 +326,8 @@ pub(super) struct ResidentSourceOwner {
     captured_source: Option<ReaderFacts>,
     #[cfg(feature = "installed-resident-output")]
     opened_output: Option<OpenedOutput>,
+    #[cfg(feature = "installed-resident-output")]
+    reader_save: Option<ReaderSave>,
     #[cfg(all(test, feature = "installed-resident-output"))]
     ordinary_pdf_fixture: Option<(std::path::PathBuf, std::path::PathBuf)>,
     #[cfg(all(feature = "installed-resident-output", test))]
@@ -347,6 +359,8 @@ impl ResidentSourceOwner {
             captured_source: None,
             #[cfg(feature = "installed-resident-output")]
             opened_output: None,
+            #[cfg(feature = "installed-resident-output")]
+            reader_save: None,
             #[cfg(all(test, feature = "installed-resident-output"))]
             ordinary_pdf_fixture: None,
             #[cfg(all(feature = "installed-resident-output", test))]
@@ -641,6 +655,10 @@ impl ResidentSourceOwner {
             !self.fatal && self.input.is_none(),
             "Resident source request cannot restart"
         );
+        #[cfg(feature = "installed-resident-output")]
+        {
+            self.reader_save = None;
+        }
         self.deadline = Some(released.released_at + acquisition);
         self.input = Some(released.input);
         self.gesture = Some(released.gesture);
@@ -711,6 +729,53 @@ impl ResidentSourceOwner {
         }
         ensure!(!self.canceled, "Resident source request canceled");
         Ok(())
+    }
+
+    pub(super) fn progress_idle(&mut self, health: &mut ServiceHealth) -> Result<()> {
+        self.progress(health)?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(mut save) = self.reader_save.take() {
+            match self.observe_reader_save(&mut save) {
+                Ok(false) => self.reader_save = Some(save),
+                Ok(true) => {}
+                Err(_) => log::debug!("Resident Reader save could not be verified"),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn defer_reader_save(
+        &mut self,
+        pending: &crate::conversation::Acknowledgment,
+    ) -> bool {
+        let Some(save) = self.reader_save.as_mut() else {
+            return false;
+        };
+        save.pending = Some(pending.clone());
+        true
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn observe_reader_save(&self, save: &mut ReaderSave) -> Result<bool> {
+        let input = save
+            .input
+            .as_mut()
+            .context("Reader save input witness absent")?;
+        input.require_quiet()?;
+        let Some(observation) = save.watch.observe(&save.expected)? else {
+            return Ok(false);
+        };
+        input.require_quiet()?;
+        crate::conversation::Ledger::new(self.store.clone()).complete_saved_reader_output(
+            save.pending
+                .as_ref()
+                .context("Reader save pending acknowledgment absent")?,
+            save.binding_revision,
+            observation,
+            &save.answer,
+        )?;
+        Ok(true)
     }
     pub(super) fn acquisition_current(&mut self, health: &mut ServiceHealth) -> Result<()> {
         let deadline = self
@@ -1069,6 +1134,16 @@ impl ResidentSourceOwner {
             session.finish();
             self.reconnect = true;
         }
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(save) = &mut self.reader_save {
+            if result.is_ok() && save.pending.is_some() {
+                // Preserve only a read-only witness through the delayed save.
+                // This guard can never make another request or lease live.
+                save.input = self.input.take();
+            } else {
+                self.reader_save = None;
+            }
+        }
         self.input = None;
         self.gesture = None;
         #[cfg(all(
@@ -1085,8 +1160,7 @@ impl ResidentSourceOwner {
             self.opened_output = None;
         }
         self.canceled = false;
-        // The old guard is gone, never renewed. Cancellation stayed sticky
-        // throughout its request; only a distinct release can begin another.
+        // Only a distinct release can begin another request.
         if canceled {
             Err(FinalizedCancellation.into())
         } else {
@@ -1835,6 +1909,24 @@ impl ResidentSourceOwner {
         exact(&observed, &target)?;
         before_effect()?;
         admitted_progress(end, || self.progress(health))?;
+        #[cfg(feature = "installed-resident-output")]
+        let watch = match (text, association) {
+            (super::resident_output::ResidentOutputText::Reader { answer, .. }, Some(binding))
+                if already_open
+                    && newly_created
+                    && self.installed_output_selected()
+                    && binding.receipt().acquisition.is_inserted() =>
+            {
+                match backend.watch_reader_save(&runtime, &target) {
+                    Ok(watch) => watch.map(|watch| (watch, answer, binding.binding_revision())),
+                    Err(_) => {
+                        log::debug!("Resident Reader save witness could not be armed");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         let mut renderer = backend.renderer(
             ledger,
             conversation,
@@ -1881,7 +1973,7 @@ impl ResidentSourceOwner {
             steps: 0,
         };
         let render_started = Instant::now();
-        renderer.render_output(text, &mut lease)?;
+        let _typed = renderer.render_output(text, &mut lease)?;
         let render_finished = Instant::now();
         log::info!(
             "Resident page text input finished: placement_ms={} render_setup_ms={} text_input_ms={}",
@@ -1896,6 +1988,17 @@ impl ResidentSourceOwner {
         drop(renderer);
         let rendered = self.output_capture(health, &rendered_target, end)?;
         backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
+        #[cfg(feature = "installed-resident-output")]
+        if let (Some((watch, answer, binding_revision)), Some(expected)) = (watch, _typed) {
+            self.reader_save = Some(ReaderSave {
+                watch,
+                expected,
+                answer: answer.to_owned(),
+                binding_revision,
+                pending: None,
+                input: None,
+            });
+        }
         log::info!(
             "Resident answer submitted; persistence remains unverified; post_render_ms={}",
             render_finished.elapsed().as_millis(),
@@ -3348,6 +3451,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         rendered_text: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
+        saved_reader_scene: Option<Rc<RefCell<Option<String>>>>,
+        #[cfg(feature = "installed-resident-output")]
         book_edit_on_navigation: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         early_source: Option<(ReaderFacts, Rc<RefCell<Option<String>>>)>,
@@ -3535,6 +3640,25 @@ pub(crate) mod tests {
     }
 
     impl ResidentOutputBackend for RecognitionProbe {
+        #[cfg(feature = "installed-resident-output")]
+        fn watch_reader_save(
+            &self,
+            _: &RuntimeIdentity,
+            facts: &ReaderFacts,
+        ) -> Result<Option<Box<dyn crate::workflow::resident_output::ReaderSaveObservation>>>
+        {
+            let Some(scene) = &self.saved_reader_scene else {
+                return Ok(None);
+            };
+            ensure!(scene.borrow().is_none(), "fixture page has an old scene");
+            let target = facts.page();
+            Ok(Some(Box::new(shared_source_submission::SavedScene {
+                scene: scene.clone(),
+                document: ConversationId::from_bytes(*target.document.as_bytes()),
+                page: ConversationId::from_bytes(*target.page.as_bytes()),
+            })))
+        }
+
         #[cfg(feature = "installed-resident-output")]
         fn opens_submission_page(&self) -> bool {
             self.early_source.is_some()
@@ -3726,7 +3850,11 @@ pub(crate) mod tests {
                     assert!(_newly_created);
                     assert_ne!(_target.page().page.as_bytes(), source.as_bytes());
                 }
-                return Ok(Box::new(RecordedOutput(preview.clone())));
+                let output = RecordedOutput(preview.clone());
+                if self.saved_reader_scene.is_some() {
+                    return Ok(Box::new(shared_source_submission::SavedSceneOutput(output)));
+                }
+                return Ok(Box::new(output));
             }
             panic!("unexpected renderer request");
         }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::conversation::{
-    BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads, Mode, Role,
+    BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads, Mode, Outcome, Role,
     SourceObservation, Turn,
 };
 use crate::workflow::{conversation_dispatch::Dispatch, selected_backend::RefusingBackend};
@@ -2261,6 +2261,79 @@ enum SubmissionFailure {
     CircledOperandAsRequest,
 }
 
+pub(super) struct SavedScene {
+    pub(super) scene: Rc<RefCell<Option<String>>>,
+    pub(super) document: ConversationId,
+    pub(super) page: ConversationId,
+}
+
+impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
+    fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
+        let scene = self.scene.borrow();
+        let Some(saved) = scene.as_ref() else {
+            return Ok(None);
+        };
+        ensure!(
+            saved == expected,
+            "fixture scene differs from the submitted Reader output"
+        );
+        Ok(Some(SourceObservation {
+            document: self.document,
+            page: self.page,
+            session: "open-before-model-fixture".into(),
+            visit: "fixture-open-page-visit".into(),
+            content_revision: Some(crate::storage::digest(saved.as_bytes())),
+            order_revision: None,
+            capability_revision: crate::storage::digest(b"profile"),
+            evidence_procedure: "fixture-quiet-fresh-scene".into(),
+        }))
+    }
+}
+
+pub(super) struct SavedSceneOutput(pub(super) RecordedOutput);
+
+impl ResidentRenderer for SavedSceneOutput {
+    fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
+        self.0.render(text, lease)
+    }
+
+    fn render_output(
+        &mut self,
+        text: ResidentOutputText<'_>,
+        lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<Option<String>> {
+        let typed = crate::workflow::resident_output::development::test_keyboard_text(text, true)
+            .context("expected qualified keyboard text")?;
+        self.render(&typed, lease)?;
+        Ok(Some(typed))
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SavedReadback {
+    Exact,
+    Edited,
+    Missing,
+    StalePending,
+}
+
+#[test]
+fn installed_reader_includes_only_the_exact_delayed_save_in_the_next_prompt() -> Result<()> {
+    for readback in [
+        SavedReadback::Exact,
+        SavedReadback::Edited,
+        SavedReadback::Missing,
+        SavedReadback::StalePending,
+    ] {
+        check_ordinary_submissions(
+            [(None, Submission::Reader, false, false, None, None)],
+            false,
+            Some(readback),
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_page() -> Result<()> {
     use SubmissionFailure::{
@@ -2379,6 +2452,7 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             ),
         ],
         false,
+        None,
     )
 }
 
@@ -2387,6 +2461,7 @@ fn installed_writer_keeps_its_preference_during_a_live_save() -> Result<()> {
     check_ordinary_submissions(
         [(None, Submission::CurrentPage, false, false, None, None)],
         true,
+        None,
     )
 }
 
@@ -2402,6 +2477,7 @@ type SubmissionCase = (
 fn check_ordinary_submissions(
     cases: impl IntoIterator<Item = SubmissionCase>,
     edit_preference: bool,
+    saved_readback: Option<SavedReadback>,
 ) -> Result<()> {
     use SubmissionFailure::{
         CircledOperandAsRequest, MarkedVerificationRefused, Provider, SourceReadback,
@@ -2499,6 +2575,7 @@ fn check_ordinary_submissions(
         }));
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
+        let scene = saved_readback.map(|_| Rc::new(RefCell::new(None)));
         let source_digest = Rc::new(RefCell::new(None));
         let mut backend = RecognitionProbe {
             conversation: was_classified.clone(),
@@ -2509,6 +2586,7 @@ fn check_ordinary_submissions(
                 interrupt_restore: false,
             }),
             rendered_text: Some(written.clone()),
+            saved_reader_scene: scene.clone(),
             ..RecognitionProbe::default()
         };
         if reuse {
@@ -2520,7 +2598,7 @@ fn check_ordinary_submissions(
         }
         workflow.device = Box::new(
             RefusingBackend::with_resident_releases(
-                (0..1 + usize::from(after_oversized.is_some()))
+                (0..1 + usize::from(after_oversized.is_some() || scene.is_some()))
                     .map(|_| released(Instant::now()))
                     .collect(),
             )
@@ -2814,7 +2892,69 @@ fn check_ordinary_submissions(
                 if target.page.as_bytes() == opened.as_bytes())
             );
         }
-        drop((live, service, dispatch, ledger, store));
+        let mut workflow = service.into_workflow();
+        if let (Some(scene), Some(readback)) = (scene, saved_readback) {
+            let mut answer = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(turn) if turn.role == Role::Assistant => Some(turn.clone()),
+                    _ => None,
+                })
+                .context("Expected the pending Reader answer")?;
+            assert_eq!(answer.outcome, Outcome::ReconcileRequired);
+            assert!(answer.completion.is_none());
+            assert_eq!(answer.text.as_deref(), Some("Four."));
+            // The first idle pulse reports no saved scene. The later pulse
+            // through the real request wait observes the delayed save.
+            workflow
+                .resident_source
+                .as_mut()
+                .unwrap()
+                .progress_idle(workflow.service_health.as_mut().unwrap())?;
+            assert!(workflow
+                .resident_source
+                .as_ref()
+                .unwrap()
+                .reader_save
+                .is_some());
+            match readback {
+                SavedReadback::Exact | SavedReadback::StalePending => {
+                    *scene.borrow_mut() = Some(written.borrow()[0].clone());
+                }
+                SavedReadback::Edited => {
+                    *scene.borrow_mut() = Some(written.borrow()[0].replace("Four.", "Five."))
+                }
+                SavedReadback::Missing => {}
+            }
+            if readback == SavedReadback::StalePending {
+                let turn = ledger.expected(Namespace::Conversation, answer.id)?;
+                answer.updated_ms += 1;
+                ledger.record_attempt_outcome(
+                    ConversationId::new_v4(),
+                    ledger.expected(Namespace::Conversation, conversation)?,
+                    turn,
+                    answer,
+                    crate::conversation::AttemptReason::SubmittedUnverified,
+                )?;
+            }
+            assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
+            workflow.finish_request()?;
+            let complete = readback == SavedReadback::Exact;
+            super::installed_reader_memory::check_typed_reader_on_bound_page(
+                &ledger,
+                &config,
+                conversation,
+                document,
+                opened,
+                (QUESTION, Some(("Four.", complete))),
+                None,
+            )?;
+            assert!(ledger.inspect(conversation, false)?.iter().any(|record| {
+                matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
+                    && (turn.outcome == Outcome::Completed) == complete)
+            }));
+        }
+        drop((live, workflow, dispatch, ledger, store));
         std::fs::remove_dir_all(base)?;
     }
     Ok(())

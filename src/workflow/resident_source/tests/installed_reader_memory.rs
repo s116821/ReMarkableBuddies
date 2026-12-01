@@ -589,14 +589,14 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
     Ok(())
 }
 
-fn check_typed_reader_on_bound_page(
+pub(super) fn check_typed_reader_on_bound_page(
     ledger: &Ledger,
     config: &crate::config::Config,
     conversation: ConversationId,
     document: ConversationId,
     buddy: ConversationId,
-    prior_question: &str,
-    original_images: &[String],
+    prior: (&str, Option<(&str, bool)>),
+    original_images: Option<&[String]>,
 ) -> Result<()> {
     // Model the typed receiving boundary with a verified owner observation.
     // The native keyboard event path is covered separately.
@@ -636,12 +636,23 @@ fn check_typed_reader_on_bound_page(
         };
         let frame: Value = serde_json::from_str(&parts[1])?;
         assert_eq!(frame["request"], typed);
-        assert!(frame["history"]
+        let history = frame["history"]
             .as_array()
-            .is_some_and(|turns| turns.iter().any(|turn| { turn["text"] == prior_question })));
+            .context("Expected prior Reader history")?;
+        assert!(history.iter().any(|turn| turn["text"] == prior.0));
+        if let Some((answer, included)) = prior.1 {
+            assert_eq!(
+                history
+                    .iter()
+                    .any(|turn| turn["role"] == "assistant" && turn["text"] == answer),
+                included
+            );
+        }
         assert_eq!(frame["archived_sources"], json!([]));
         assert_eq!(frame["normalized_text"], json!([]));
-        assert_eq!(images, original_images);
+        if let Some(original_images) = original_images {
+            assert_eq!(images, original_images);
+        }
     }
 
     Ok(())
@@ -827,8 +838,11 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
         conversation,
         document,
         buddy,
-        prior["text"].as_str().context("Writer request is absent")?,
-        &answer.1,
+        (
+            prior["text"].as_str().context("Writer request is absent")?,
+            None,
+        ),
+        Some(&answer.1),
     )?;
     let mut event = [0; 128];
     assert_eq!(

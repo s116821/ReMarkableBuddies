@@ -53,7 +53,7 @@ drive-slot-qualification = []
 development-input-diagnostics = []
 development-resident-bootstrap = []
 development-native-close = ["development-resident-bootstrap", "remarkable-open-sdk/development-native-close"]
-installed-resident-output = ["development-resident-bootstrap", "development-input-diagnostics"]
+installed-resident-output = ["development-resident-bootstrap", "development-input-diagnostics", "nix/inotify"]
 
 [[example]]
 name = "drive_slot_qualification"

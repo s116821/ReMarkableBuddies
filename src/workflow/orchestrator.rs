@@ -1306,26 +1306,31 @@ impl<M: LLMEngine> Orchestrator<M> {
             };
             let conversation = attempt.user.conversation;
             let association = attempt.resident_answer.clone();
-            let mut pending_root = None;
+            let mut pending_output = None;
             let rendered = self.workflow.render_resident_answer(
                 &self.ledger,
                 conversation,
                 text,
                 association.as_ref(),
                 &mut || {
-                    if pending_root.is_none() {
+                    if pending_output.is_none() {
                         before_output(&self.ledger)?;
-                        pending_root = Some(attempt.start_resident_output(&self.ledger)?);
+                        pending_output = Some(attempt.start_resident_output(&self.ledger)?);
                     }
                     Ok(())
                 },
             );
             let recorded = match &rendered {
                 Ok(super::resident_output::ResidentOutputOutcome::Unavailable) => {
-                    if let Some(root) = pending_root {
+                    if let Some(pending) = &pending_output {
                         // Placement can refuse text after successfully probing
                         // and restoring the source, before an insertion or write.
-                        attempt.refuse_after_restored_page(&self.ledger, root)
+                        attempt.refuse_after_restored_page(
+                            &self.ledger,
+                            crate::conversation::ExpectedHeads(
+                                [pending.applied_root_revision].into(),
+                            ),
+                        )
                     } else {
                         attempt.outcome(
                             &self.ledger,
@@ -1348,13 +1353,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                     Outcome::ReconcileRequired,
                     AttemptReason::DeviceUncertain,
                 ),
-                Ok(super::resident_output::ResidentOutputOutcome::SubmittedUnverified) => attempt
-                    .outcome(
+                Ok(super::resident_output::ResidentOutputOutcome::SubmittedUnverified) => {
+                    #[cfg(feature = "installed-resident-output")]
+                    if let (Some(pending), Some(owner)) =
+                        (&pending_output, self.workflow.resident_source.as_mut())
+                    {
+                        if owner.defer_reader_save(pending) {
+                            return Ok(());
+                        }
+                    }
+                    attempt.outcome(
                         &self.ledger,
                         true,
                         Outcome::ReconcileRequired,
                         AttemptReason::SubmittedUnverified,
-                    ),
+                    )
+                }
                 Ok(super::resident_output::ResidentOutputOutcome::ReusedWithoutWrite) => attempt
                     .outcome(
                         &self.ledger,
@@ -1363,7 +1377,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         AttemptReason::NativeOutputUnavailable,
                     ),
                 Err(_)
-                    if pending_root.is_none()
+                    if pending_output.is_none()
                         && self.workflow.input_failed()
                         && !self.workflow.runtime_failed() =>
                 {

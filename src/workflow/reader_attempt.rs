@@ -1164,7 +1164,7 @@ impl Attempt {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn start_resident_output(&mut self, ledger: &Ledger) -> Result<ExpectedHeads> {
+    pub(super) fn start_resident_output(&mut self, ledger: &Ledger) -> Result<Acknowledgment> {
         let written = self
             .record_outcome(
                 ledger,
@@ -1173,9 +1173,7 @@ impl Attempt {
                 AttemptReason::OutputPending,
             )?
             .context("Resident output did not record its pending state")?;
-        Ok(ExpectedHeads(
-            [written.historical.applied_root_revision].into(),
-        ))
+        Ok(written.historical)
     }
 
     #[cfg(target_os = "linux")]

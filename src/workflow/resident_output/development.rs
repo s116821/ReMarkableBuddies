@@ -30,6 +30,7 @@ const ADOPTED_BINDING: &str = "installed-explicit-legacy-adoption-v1";
 pub(in crate::workflow) const UNIFIED_BINDING_PROCEDURE: &str =
     "installed-full-admission-fresh-observe-unified-display-v1";
 const KEYBOARD_MAX_CHARACTERS: usize = 512;
+const NATIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 pub(crate) const REPEAT_PROFILE: &str =
     "40b1ddfc7a85d856e8c0091f136196f57dbdef99df29886bcca0947911d68070";
 pub(crate) const REPEAT_ADAPTER: &str =
@@ -349,11 +350,14 @@ impl NativeOutputBackend {
         pin.current()?;
         Ok(Self::new(Some(plan), OutputPin::Fixture(pin), corner))
     }
-    fn page_file(facts: &ReaderFacts) -> Result<Vec<u8>> {
-        let path = PathBuf::from("/home/root/.local/share/remarkable/xochitl")
+    fn page_path(facts: &ReaderFacts) -> PathBuf {
+        PathBuf::from(NATIVE_ROOT)
             .join(facts.page().document.to_string())
-            .join(format!("{}.rm", facts.page().page));
-        Self::read_native_file(&path, 16 * 1024 * 1024)
+            .join(format!("{}.rm", facts.page().page))
+    }
+
+    fn page_file(facts: &ReaderFacts) -> Result<Vec<u8>> {
+        Self::read_native_file(&Self::page_path(facts), 16 * 1024 * 1024)
     }
 
     fn read_native_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
@@ -647,6 +651,20 @@ impl NativeOutputBackend {
 }
 
 impl ResidentOutputBackend for NativeOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn watch_reader_save(
+        &self,
+        runtime: &RuntimeIdentity,
+        target: &ReaderFacts,
+    ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
+        let OutputPin::Installed(pin) = self.pin.as_ref() else {
+            return Ok(None);
+        };
+        pin.current()?;
+        ensure!(pin.admits(runtime), "Reader save runtime differs");
+        Ok(Some(Box::new(saved_reader::Watch::new(runtime, target)?)))
+    }
+
     #[cfg(feature = "installed-resident-output")]
     fn opens_submission_page(&self) -> bool {
         matches!(self.pin.as_ref(), OutputPin::Installed(_))
@@ -1296,21 +1314,28 @@ pub(in crate::workflow) fn fits_test_keyboard(
     text: ResidentOutputText<'_>,
     new_page: bool,
 ) -> bool {
-    DisplayFormat::Unified
-        .text_for_keyboard(new_page, text, str::is_ascii)
-        .is_some()
+    test_keyboard_text(text, new_page).is_some()
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_keyboard_text(
+    text: ResidentOutputText<'_>,
+    new_page: bool,
+) -> Option<String> {
+    DisplayFormat::Unified.text_for_keyboard(new_page, text, str::is_ascii)
 }
 
 impl ResidentRenderer for Renderer {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
         self.render_output(ResidentOutputText::Plain(text), lease)
+            .map(|_| ())
     }
 
     fn render_output(
         &mut self,
         text: ResidentOutputText<'_>,
         lease: &mut DevelopmentTargetLease<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         let text = {
             let keyboard = self.keyboard.borrow();
             self.display
@@ -1348,7 +1373,136 @@ impl ResidentRenderer for Renderer {
             result?;
             release?;
             pulse()
-        })
+        })?;
+        Ok(Some(text))
+    }
+}
+
+#[cfg(feature = "installed-resident-output")]
+mod saved_reader {
+    use super::*;
+    use crate::device::native_page;
+    use nix::{
+        errno::Errno,
+        sys::inotify::{AddWatchFlags as Event, InitFlags, Inotify},
+    };
+
+    pub(super) struct Watch {
+        events: Inotify,
+        path: PathBuf,
+        owner: crate::workflow::history::Owner,
+        runtime: RuntimeIdentity,
+    }
+
+    fn current_owner(runtime: &RuntimeIdentity) -> Result<crate::workflow::history::Owner> {
+        let session = format!("{}:{}", runtime.pid, runtime.start_ticks);
+        ensure!(
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()
+                == runtime.boot.to_string()
+                && native_page::session_matches(Path::new("/proc"), &session)?,
+            "Reader save runtime changed"
+        );
+        native_page::observed_owner(
+            Path::new(NATIVE_ROOT),
+            Path::new("/home/root/.config/remarkable/xochitl.conf"),
+            session,
+        )
+    }
+
+    impl Watch {
+        pub(super) fn new(runtime: &RuntimeIdentity, target: &ReaderFacts) -> Result<Self> {
+            let owner = current_owner(runtime)?;
+            ensure!(
+                owner.document == target.page().document.to_string()
+                    && owner.page == target.page().page.to_string(),
+                "Reader save target is not the open page"
+            );
+            let path = NativeOutputBackend::page_path(target);
+            let events = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
+            events.add_watch(
+                path.parent().context("Reader save directory unavailable")?,
+                Event::IN_ONLYDIR
+                    | Event::IN_DONT_FOLLOW
+                    | Event::IN_CLOSE_WRITE
+                    | Event::IN_MOVED_TO
+                    | Event::IN_MOVED_FROM
+                    | Event::IN_DELETE
+                    | Event::IN_DELETE_SELF
+                    | Event::IN_MOVE_SELF,
+            )?;
+            ensure!(
+                std::fs::symlink_metadata(&path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    && current_owner(runtime)? == owner,
+                "Reader save target has a scene or the visit changed before typing"
+            );
+            Ok(Self {
+                events,
+                path,
+                owner,
+                runtime: runtime.clone(),
+            })
+        }
+    }
+
+    impl ReaderSaveObservation for Watch {
+        fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
+            let events = match self.events.read_events() {
+                Ok(events) => events,
+                Err(Errno::EAGAIN) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let mut saved = false;
+            for event in events {
+                ensure!(
+                    !event.mask.intersects(
+                        Event::IN_Q_OVERFLOW
+                            | Event::IN_IGNORED
+                            | Event::IN_DELETE_SELF
+                            | Event::IN_MOVE_SELF
+                    ),
+                    "Reader save event continuity lost"
+                );
+                if event.name.as_deref() == self.path.file_name() {
+                    ensure!(
+                        event
+                            .mask
+                            .intersects(Event::IN_CLOSE_WRITE | Event::IN_MOVED_TO),
+                        "Reader save scene was removed"
+                    );
+                    saved = true;
+                }
+            }
+            if !saved {
+                return Ok(None);
+            }
+            ensure!(
+                current_owner(&self.runtime)? == self.owner,
+                "Reader save visit changed"
+            );
+            let bytes = NativeOutputBackend::read_native_file(&self.path, 16 * 1024 * 1024)?;
+            let text = crate::device::native_text::read(&bytes)?.text();
+            ensure!(
+                current_owner(&self.runtime)? == self.owner,
+                "Reader save visit changed"
+            );
+            if text != expected {
+                // The guard is still quiet. A save during typing can precede
+                // the full scene. Only an exact match can become evidence.
+                ensure!(expected.starts_with(&text), "Reader save text differs");
+                return Ok(None);
+            }
+            Ok(Some(SourceObservation {
+                document: self.owner.document.parse()?,
+                page: self.owner.page.parse()?,
+                session: format!("{}:{}", self.runtime.boot, self.owner.session),
+                visit: self.owner.visit.clone(),
+                content_revision: Some(crate::storage::digest(&bytes)),
+                order_revision: None,
+                capability_revision: hex(&self.runtime.profile_sha256),
+                evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1".into(),
+            }))
+        }
     }
 }
 

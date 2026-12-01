@@ -41,6 +41,13 @@ pub enum ResidentOutputOutcome {
     SubmittedUnverified,
 }
 
+/// A nonblocking saved-scene observation armed before typing.
+#[cfg(feature = "installed-resident-output")]
+pub trait ReaderSaveObservation {
+    fn observe(&mut self, expected: &str)
+        -> Result<Option<crate::conversation::SourceObservation>>;
+}
+
 pub enum SelectedConversationRequest {
     BlankStart(Option<Uuid>),
     /// Ordinary installed receivers cannot consume fresh regional generation.
@@ -113,6 +120,15 @@ impl ResidentOutputText<'_> {
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must use existing Ledger bindings/adoption, not a second map.
 pub trait ResidentOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn watch_reader_save(
+        &self,
+        _runtime: &RuntimeIdentity,
+        _facts: &ReaderFacts,
+    ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
+        Ok(None)
+    }
+
     #[cfg(feature = "installed-resident-output")]
     fn opens_submission_page(&self) -> bool {
         false
@@ -226,7 +242,7 @@ pub trait ResidentRenderer {
         &mut self,
         text: ResidentOutputText<'_>,
         lease: &mut DevelopmentTargetLease<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         match text {
             ResidentOutputText::Plain(text) | ResidentOutputText::WriterSourceDraft(text) => {
                 self.render(text, lease)
@@ -252,7 +268,8 @@ pub trait ResidentRenderer {
                     lease,
                 )
             }
-        }
+        }?;
+        Ok(None)
     }
 }
 pub(super) fn exact(actual: &ReaderFacts, expected: &ReaderFacts) -> Result<()> {

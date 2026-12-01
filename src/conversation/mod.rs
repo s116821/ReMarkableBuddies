@@ -94,6 +94,8 @@ enum AdvanceReason {
     Ordinary(AttemptReason),
     #[cfg(target_os = "linux")]
     RestoredPageOutputUnavailable,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    SavedResidentReaderOutput,
 }
 impl Ledger {
     fn complete_store(&self) -> Result<()> {
@@ -1487,6 +1489,96 @@ impl Ledger {
         )
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn complete_saved_reader_output(
+        &self,
+        pending: &Acknowledgment,
+        binding_revision: Uuid,
+        observation: SourceObservation,
+        answer: &str,
+    ) -> Result<()> {
+        let captured = self
+            .store
+            .capture(pending.conversation, evidence::matches)?;
+        let head = |id| {
+            captured
+                .records
+                .iter()
+                .map(|(head, _)| head)
+                .find(|head| head.namespace == Namespace::Conversation && head.record_id == id)
+        };
+        let receipt =
+            head(Self::receipt_id(pending.operation)).context("Reader save receipt absent")?;
+        ensure!(
+            matches!(Self::decode(receipt)?, Record::Receipt(receipt)
+                if &receipt.acknowledgment == pending && receipt.admitted_intent.is_none())
+                && receipt.actor_id == self.store.actor_id,
+            "Reader save did not originate from this Store actor"
+        );
+        let binding = Self::binding_id(observation.document, observation.page);
+        let binding_head = head(binding).context("Reader save binding absent")?;
+        ensure!(
+            pending.binding == Some(binding)
+                && binding_head.revision_id == binding_revision
+                && matches!(Self::decode(binding_head)?, Record::Binding(saved)
+                    if saved.conversation == pending.conversation
+                        && saved.receipt.acquisition.is_inserted()
+                        && saved.receipt.evidence_origin == "installed-native-guarded-v1"
+                        && saved.receipt.observed_document == observation.document
+                        && saved.receipt.observed_page == observation.page
+                        && saved.receipt.source.session == observation.session
+                        && saved.receipt.source.capability_revision == observation.capability_revision),
+            "Reader save binding changed"
+        );
+        let fact_id = Self::attempt_outcome_id(pending.operation);
+        let fact = head(fact_id).context("Reader save pending fact absent")?;
+        let Record::OutcomeFact(fact_record) = Self::decode(fact)? else {
+            bail!("Reader save pending fact type differs");
+        };
+        ensure!(
+            fact.operation_id == pending.operation
+                && fact.actor_id == self.store.actor_id
+                && fact_record.conversation == pending.conversation
+                && fact_record.reason == AttemptReason::OutputPending
+                && fact_record.outcome == Outcome::ReconcileRequired
+                && fact_record.settlement.is_none()
+                && pending.records.contains(&fact_id)
+                && pending.records.contains(&fact_record.turn),
+            "Reader save pending fact differs"
+        );
+        let draft = head(fact_record.turn).context("Reader save pending draft absent")?;
+        let Record::Turn(mut turn) = Self::decode(draft)? else {
+            bail!("Reader save pending draft type differs");
+        };
+        ensure!(
+            draft.operation_id == pending.operation
+                && draft.actor_id == self.store.actor_id
+                && turn.conversation == pending.conversation
+                && turn.text.as_deref() == Some(answer),
+            "Reader save pending assistant changed"
+        );
+        turn.outcome = Outcome::Completed;
+        turn.completion = Some(CompletionEvidence {
+            native_operation: pending.operation,
+            exact_text: answer.into(),
+            procedure: observation.evidence_procedure.clone(),
+            observation,
+        });
+        self.advance_with_capture(
+            Uuid::new_v4(),
+            ExpectedHeads([pending.applied_root_revision].into()),
+            ExpectedHeads([draft.revision_id].into()),
+            turn,
+            Some(AdvanceReason::SavedResidentReaderOutput),
+            None,
+            None,
+            Some(&captured),
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn advance_with_capture(
         &self,
@@ -1505,10 +1597,18 @@ impl Ledger {
         let restored = matches!(&reason, Some(AdvanceReason::RestoredPageOutputUnavailable));
         #[cfg(not(target_os = "linux"))]
         let restored = false;
-        let reason = reason.map(|reason| match reason {
-            AdvanceReason::Ordinary(reason) => reason,
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let saved = matches!(&reason, Some(AdvanceReason::SavedResidentReaderOutput));
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let saved = false;
+        let reason = reason.and_then(|reason| match reason {
+            AdvanceReason::Ordinary(reason) => Some(reason),
             #[cfg(target_os = "linux")]
-            AdvanceReason::RestoredPageOutputUnavailable => AttemptReason::NativeOutputUnavailable,
+            AdvanceReason::RestoredPageOutputUnavailable => {
+                Some(AttemptReason::NativeOutputUnavailable)
+            }
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            AdvanceReason::SavedResidentReaderOutput => None,
         });
         let fingerprint = if let Some((frame, candidate)) = target {
             frame.check(self)?;
@@ -1628,9 +1728,17 @@ impl Ledger {
             && original.mode == Mode::Reader
             && original.outcome == Outcome::ReconcileRequired
             && turn.outcome == Outcome::Failed;
+        let saved_reader_completion = saved
+            && captured.is_some()
+            && original.role == Role::Assistant
+            && original.mode == Mode::Reader
+            && original.outcome == Outcome::ReconcileRequired
+            && turn.outcome == Outcome::Completed;
         ensure!(
             if restored {
                 restored_page_refusal
+            } else if saved {
+                saved_reader_completion
             } else {
                 permitted || explicit_reconciliation || interpreted_reader_terminal
             },
