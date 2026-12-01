@@ -7,7 +7,7 @@ use crate::{
     retrieval::IndexKey,
     storage::{digest, Uuid},
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fmt, time::Instant};
 
@@ -242,15 +242,13 @@ pub(crate) fn follow_up(
         let checked = progress();
         progress_failed |= checked.is_err();
         checked
-    })?;
-    ensure!(
-        !progress_failed,
-        "Reader follow-up lost operation ownership"
-    );
+    });
+    ensure!(!progress_failed, AnswerRefusal::ProgressFailed);
+    let response = response.context(AnswerRefusal::EngineFailed)?;
     progress()?;
     ensure!(
         !response.trim().is_empty() && response.len() <= 16 * 1024 && !response.contains('\0'),
-        "invalid Reader follow-up draft"
+        AnswerRefusal::InvalidOutput
     );
     Ok(response)
 }
