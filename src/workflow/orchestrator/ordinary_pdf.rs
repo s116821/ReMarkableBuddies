@@ -644,7 +644,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                     expected: book.key.clone(),
                 })
             } else if let Some(binding) = attempt.current_reader_answer_page() {
-                let original = ledger.bound_resident_reader_capture(&attempt.user, binding)?;
+                let original =
+                    ledger.bound_resident_reader_capture(&attempt.user, binding, None)?;
                 SourceDirective::Explicit(original.map_or(RequestSource::NoDocument, |capture| {
                     RequestSource::CapturedPage {
                         origin_turn: capture.turn,

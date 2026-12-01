@@ -72,6 +72,7 @@ impl Ledger {
         &self,
         request: &Turn,
         binding: &super::BindingReceipt,
+        preferred_capture: Option<Uuid>,
     ) -> Result<Option<Box<super::ResidentCaptureHistory>>> {
         use std::collections::BTreeMap;
 
@@ -117,9 +118,66 @@ impl Ledger {
                 }
                 _ => None,
             })
-            .max_by_key(|(sequence, id, _)| (*sequence, *id))
+            .max_by_key(|(sequence, id, _)| (Some(*id) == preferred_capture, *sequence, *id))
             .map(|(_, _, capture)| capture.clone());
         Ok(original)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn bound_reader_followup_context(
+        &self,
+        request: &Turn,
+        binding: &super::BindingReceipt,
+    ) -> Result<super::ContextView> {
+        use super::target::{Action, TargetUse};
+        use crate::storage::Namespace;
+
+        let mut page = super::ContextView::default();
+        if let Some(envelope) = self
+            .store
+            .value(Namespace::Conversation, TargetUse::id(request.id))?
+        {
+            let Record::TargetUse(used) = Self::decode(&envelope)? else {
+                anyhow::bail!("Reader turn target use differs");
+            };
+            ensure!(
+                used.turn == request.id && used.conversation == request.conversation,
+                "Reader turn target owner differs"
+            );
+            if used.action == Action::Inherit {
+                page.targets = self.target_views(std::slice::from_ref(&*used))?;
+                page.target_uses.push(*used);
+            }
+        }
+        let preferred = page
+            .targets
+            .first()
+            .map(|view| view.target.source.record.record);
+        let Some(capture) = self.bound_resident_reader_capture(request, binding, preferred)? else {
+            return Ok(super::ContextView::default());
+        };
+        let original = match page.targets.first().map(|view| &view.source) {
+            Some(Record::ResidentCapture(pinned)) if pinned.id == capture.id => {
+                ensure!(
+                    pinned.conversation == request.conversation
+                        && pinned.turn == capture.turn
+                        && pinned.before.page == capture.before.page
+                        && pinned.before.document == capture.before.document,
+                    "Inherited Reader target source differs"
+                );
+                (**pinned).clone()
+            }
+            _ => {
+                page.targets.clear();
+                page.target_uses.clear();
+                *capture
+            }
+        };
+        let mut input = request.clone();
+        input.sources = vec![original.id];
+        page.resident_captures.push(original);
+        page.turns.push(input);
+        Ok(page)
     }
 
     /// Resolve the caller's declaration as ordinary historical data only.
