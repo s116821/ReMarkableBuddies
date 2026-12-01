@@ -5,7 +5,9 @@ pub(crate) mod handwriting;
 use crate::{
     config::Config,
     conversation::{
-        evidence::FollowupEvidence, receiving::ReceivingBudget, resolution::SourceDirective,
+        evidence::{FollowupEvidence, ReaderSubmission},
+        receiving::ReceivingBudget,
+        resolution::SourceDirective,
         ContextBudget, ExpectedHeads, Ledger, Mode, Outcome, Role, SourceObservation, Turn,
         TurnRange,
     },
@@ -64,6 +66,11 @@ pub struct Dispatch<'a> {
     input_events: std::collections::BTreeSet<Uuid>,
     #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
     pub(super) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
+}
+
+enum ReaderInput<'a> {
+    Text(&'a str),
+    Submitted(Box<ReaderSubmission>),
 }
 
 impl<'a> Dispatch<'a> {
@@ -307,159 +314,208 @@ impl<'a> Dispatch<'a> {
         admitted: &RequestScope,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
+        self.receive_reader(
+            ledger,
+            engine,
+            ReaderInput::Text(request),
+            history_range,
+            admitted,
+            observe,
+        )
+    }
+
+    /// The application input owner hands over one freshly committed turn.
+    #[allow(dead_code)] // The installed composer still needs a genuine Submit producer.
+    pub(crate) fn reader_submitted(
+        &mut self,
+        ledger: &Ledger,
+        engine: &mut dyn LLMEngine,
+        submission: ReaderSubmission,
+        history_range: Option<TurnRange>,
+        admitted: &RequestScope,
+        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+    ) -> Result<PendingOutput> {
+        self.receive_reader(
+            ledger,
+            engine,
+            ReaderInput::Submitted(Box::new(submission)),
+            history_range,
+            admitted,
+            observe,
+        )
+    }
+
+    fn receive_reader(
+        &mut self,
+        ledger: &Ledger,
+        engine: &mut dyn LLMEngine,
+        input: ReaderInput<'_>,
+        history_range: Option<TurnRange>,
+        admitted: &RequestScope,
+        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+    ) -> Result<PendingOutput> {
         use crate::conversation::{receiving::answer::AnswerRefusal, AttemptReason};
         use anyhow::Context;
 
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
-        ensure!(
-            !request.trim().is_empty() && request.len() <= 4096 && !request.contains('\0'),
-            "invalid Reader request"
-        );
-        admitted.check(ledger, observe)?;
-        let preference = self.config.request_personalization()?;
-        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        let installed_binding = match ledger.inspect_page_association(
-            admitted.conversation,
-            admitted.source.document,
-            admitted.source.page,
-        )? {
-            crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(
-                binding,
-            ) if binding.receipt().evidence_origin == "installed-native-guarded-v1" => {
-                Some(binding)
+        let before = match &input {
+            ReaderInput::Text(request) => {
+                ensure!(
+                    !request.trim().is_empty() && request.len() <= 4096 && !request.contains('\0'),
+                    "invalid Reader request"
+                );
+                admitted.check(ledger, observe)?;
+                None
             }
-            _ => None,
-        };
-        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
-        let installed_binding: Option<Box<crate::conversation::HistoricalPageAssociation>> = None;
-        let budget = ContextBudget {
-            max_text_bytes: 16 * 1024,
-            max_turns: 64,
-            provider_token_limit: Some(16 * 1024),
-        };
-        let count = |turns: &[Turn]| {
-            Ok(turns
-                .iter()
-                .map(|turn| turn.text.as_ref().map_or(0, String::len))
-                .sum())
-        };
-        let context = if installed_binding.is_some() {
-            crate::conversation::ContextView {
-                turns: ledger.model_turns(admitted.conversation, history_range, &budget, count)?,
-                ..Default::default()
+            ReaderInput::Submitted(submission) => {
+                submission.check_scope(
+                    admitted.conversation,
+                    admitted.operation,
+                    &admitted.root,
+                )?;
+                admitted.check_source(observe)?;
+                submission.check_current(ledger)?;
+                Some(submission.turn().sequence)
             }
-        } else {
-            ledger.context_range(admitted.conversation, history_range, &budget, count)?
         };
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis()
-            .try_into()?;
-        let user = Turn {
-            id: writer::stage(admitted.operation, "reader-user"),
-            conversation: admitted.conversation,
-            exchange: admitted.operation,
-            sequence: 0,
-            role: Role::User,
-            mode: Mode::Reader,
-            outcome: Outcome::Interpreted,
-            text: Some(request.to_owned()),
-            sources: vec![],
-            correction_of: None,
-            created_ms: timestamp,
-            updated_ms: timestamp,
-            completion: None,
+        let prepared = (|| -> Result<_> {
+            let preference = self.config.request_personalization()?;
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            let installed_binding = match ledger.inspect_page_association(
+                admitted.conversation,
+                admitted.source.document,
+                admitted.source.page,
+            )? {
+                crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(
+                    binding,
+                ) if binding.receipt().evidence_origin == "installed-native-guarded-v1" => {
+                    Some(binding)
+                }
+                _ => None,
+            };
+            #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+            let installed_binding: Option<
+                Box<crate::conversation::HistoricalPageAssociation>,
+            > = None;
+            let budget = ContextBudget {
+                max_text_bytes: 16 * 1024,
+                max_turns: 64,
+                provider_token_limit: Some(16 * 1024),
+            };
+            let count = |turns: &[Turn]| {
+                Ok(turns
+                    .iter()
+                    .map(|turn| turn.text.as_ref().map_or(0, String::len))
+                    .sum())
+            };
+            let context = ledger.reader_prior_context(
+                admitted.conversation,
+                history_range,
+                before,
+                installed_binding.is_none(),
+                &budget,
+                count,
+            )?;
+            Ok((preference, installed_binding, context))
+        })();
+        let (submission, prepared) = match input {
+            ReaderInput::Text(request) => {
+                let prepared = prepared?;
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?;
+                let user = Turn {
+                    id: writer::stage(admitted.operation, "reader-user"),
+                    conversation: admitted.conversation,
+                    exchange: admitted.operation,
+                    sequence: 0,
+                    role: Role::User,
+                    mode: Mode::Reader,
+                    outcome: Outcome::Interpreted,
+                    text: Some(request.to_owned()),
+                    sources: vec![],
+                    correction_of: None,
+                    created_ms: timestamp,
+                    updated_ms: timestamp,
+                    completion: None,
+                };
+                let submission = ledger.append_reader_submission(admitted.root.clone(), user)?;
+                (submission, Ok(prepared))
+            }
+            ReaderInput::Submitted(submission) => (*submission, prepared),
         };
-        ensure!(
-            ledger
-                .expected(Namespace::Conversation, user.id)?
-                .0
-                .is_empty(),
-            "duplicate Reader request"
-        );
-        let saved = ledger.append(
-            admitted.operation,
-            admitted.root.clone(),
-            user.clone(),
-            vec![],
-        )?;
-        let root = ExpectedHeads(
-            saved
-                .current_root
-                .iter()
-                .map(|value| value.revision_id)
-                .collect(),
-        );
-        let user_envelope = ledger
-            .store()
-            .value(Namespace::Conversation, user.id)?
-            .ok_or_else(|| anyhow::anyhow!("Reader request absent"))?;
-        let user_heads =
-            ExpectedHeads(std::collections::BTreeSet::from(
-                [user_envelope.revision_id],
-            ));
-        let crate::conversation::Record::Turn(persisted_user) = Ledger::decode(&user_envelope)?
-        else {
-            anyhow::bail!("Reader request changed");
-        };
+        let (root, user_heads) = submission.heads();
+        let persisted_user = submission.turn();
+        let request = persisted_user
+            .text
+            .as_deref()
+            .context("Reader submission text absent")?;
         let mut progress = || {
             admitted
                 .check_source(observe)
                 .context(AnswerRefusal::ProgressFailed)?;
-            let current_root = ledger
-                .expected(Namespace::Conversation, admitted.conversation)
-                .context(AnswerRefusal::ProgressFailed)?;
-            ensure!(current_root == root, AnswerRefusal::ProgressFailed);
-            Ok(())
+            submission
+                .check_current(ledger)
+                .context(AnswerRefusal::ProgressFailed)
         };
-        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        let bound_page = installed_binding
-            .as_ref()
-            .map(|binding| {
-                ledger
-                    .bound_resident_reader_capture(&persisted_user, binding.receipt())
-                    .map(|source| source.map(crate::conversation::Record::ResidentCapture))
-            })
-            .transpose()?;
-        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
-        let bound_page: Option<Option<crate::conversation::Record>> = None;
-        let memory_document = match &bound_page {
-            Some(None) => None,
-            _ => Some(admitted.source.document),
-        };
-        let answer = crate::conversation::receiving::answer::follow_up(
-            ledger,
-            engine,
-            &context,
-            request,
-            bound_page
+        let answer = (|| {
+            let (preference, installed_binding, context) = prepared?;
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            let bound_page = installed_binding
                 .as_ref()
-                .map(|source| (&persisted_user, source.as_ref())),
-            &preference,
-            self.memory
-                .as_deref()
-                .map(|provider| (provider, memory_document, timestamp)),
-            &mut progress,
-        );
+                .map(|binding| {
+                    ledger
+                        .bound_resident_reader_capture(persisted_user, binding.receipt())
+                        .map(|source| source.map(crate::conversation::Record::ResidentCapture))
+                })
+                .transpose()?;
+            #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+            let bound_page: Option<Option<crate::conversation::Record>> = {
+                let _ = installed_binding;
+                None
+            };
+            let memory_document = match &bound_page {
+                Some(None) => None,
+                _ => Some(admitted.source.document),
+            };
+            crate::conversation::receiving::answer::follow_up(
+                ledger,
+                engine,
+                &context,
+                request,
+                bound_page
+                    .as_ref()
+                    .map(|source| (persisted_user, source.as_ref())),
+                &preference,
+                self.memory
+                    .as_deref()
+                    .map(|provider| (provider, memory_document, persisted_user.created_ms)),
+                &mut progress,
+            )
+        })();
         let answer = match answer {
             Ok(answer) => answer,
             Err(error) => {
                 let refusal = error.downcast_ref::<AnswerRefusal>();
-                let (outcome, reason) = if refusal == Some(&AnswerRefusal::ProgressFailed)
-                    || progress().is_err()
-                {
-                    (Outcome::Canceled, AttemptReason::Canceled)
-                } else if matches!(
-                    refusal,
-                    Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
-                ) {
-                    (Outcome::Failed, AttemptReason::ProviderFailure)
-                } else {
-                    ledger.fail_reader_follow_up_preparation(root, user_heads, persisted_user)?;
-                    return Err(error);
-                };
-                let mut failed = persisted_user;
+                let (outcome, reason) =
+                    if refusal == Some(&AnswerRefusal::ProgressFailed) || progress().is_err() {
+                        (Outcome::Canceled, AttemptReason::Canceled)
+                    } else if matches!(
+                        refusal,
+                        Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
+                    ) {
+                        (Outcome::Failed, AttemptReason::ProviderFailure)
+                    } else {
+                        ledger.fail_reader_follow_up_preparation(
+                            root,
+                            user_heads,
+                            persisted_user.clone(),
+                        )?;
+                        return Err(error);
+                    };
+                let mut failed = persisted_user.clone();
                 failed.outcome = outcome;
                 ledger.record_attempt_outcome(
                     writer::stage(admitted.operation, "reader-failure"),
@@ -473,10 +529,11 @@ impl<'a> Dispatch<'a> {
         };
         let draft = Turn {
             id: writer::stage(admitted.operation, "reader-draft"),
+            sequence: 0,
             role: Role::Assistant,
             outcome: Outcome::Generated,
             text: Some(answer),
-            ..user
+            ..persisted_user.clone()
         };
         let saved = ledger.append(
             writer::stage(admitted.operation, "reader-answer"),

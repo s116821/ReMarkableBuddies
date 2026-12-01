@@ -1632,6 +1632,216 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
 }
 
 #[test]
+fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result<()> {
+    for case in [
+        "current",
+        "stale",
+        "lost acknowledgment",
+        "local preparation failed",
+    ] {
+        let fixture = SimulatorLedger::new();
+        let ledger = fixture.open()?;
+        let conversation = Uuid::new_v4();
+        ledger.create(conversation, Uuid::new_v4(), 1)?;
+        let source = fixture_source(Uuid::new_v4());
+        let config = Config::default();
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let mut model = Model {
+            replies: ["4".to_owned(), "8".to_owned()].into(),
+            ..Default::default()
+        };
+        let observe = &mut || Ok(source.clone());
+        let first = scope(&ledger, conversation, &source)?;
+        let draft = dispatch.reader(&ledger, &mut model, "24 / 6", None, &first, observe)?;
+        let output = scope(&ledger, conversation, &source)?;
+        dispatch.record_output(
+            &ledger,
+            &output,
+            &draft,
+            crate::conversation::CompletionEvidence {
+                native_operation: output.operation,
+                exact_text: "4".into(),
+                observation: source.clone(),
+                procedure: "combined-simulator-readback".into(),
+            },
+            observe,
+        )?;
+
+        let scope = scope(&ledger, conversation, &source)?;
+        let user = Turn {
+            id: writer::stage(scope.operation, "composer-user"),
+            conversation,
+            exchange: scope.operation,
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Interpreted,
+            text: Some("double that".into()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: 2,
+            updated_ms: 2,
+            completion: None,
+        };
+        let invalid = Config {
+            personalization: crate::config::Personalization {
+                schema_version: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if case == "local preparation failed" {
+            let mut invalid_dispatch = Dispatch::local(&invalid, &ledger)?;
+            let error = invalid_dispatch
+                .reader(&ledger, &mut model, "double that", None, &scope, observe)
+                .err()
+                .expect("invalid preference must stop before saving fresh text");
+            assert_eq!(error.to_string(), "unsupported personalization version");
+            assert_eq!(
+                ledger.expected(Namespace::Conversation, conversation)?,
+                scope.root
+            );
+            assert!(ledger
+                .expected(
+                    Namespace::Conversation,
+                    writer::stage(scope.operation, "reader-user")
+                )?
+                .0
+                .is_empty());
+        }
+        if case == "lost acknowledgment" {
+            ledger
+                .store()
+                .set_fault(crate::storage::Fault::AfterCommit)?;
+        }
+        let submission = ledger.append_reader_submission(scope.root.clone(), user.clone());
+        let original_head = ledger.expected(Namespace::Conversation, user.id)?;
+        assert_eq!(original_head.0.len(), 1);
+        assert!(ledger
+            .append_reader_submission(scope.root.clone(), user.clone())
+            .is_err());
+        if case == "current" {
+            let answer = dispatch.reader_submitted(
+                &ledger,
+                &mut model,
+                submission?,
+                None,
+                &scope,
+                observe,
+            )?;
+            assert_eq!(model.seen.len(), 2);
+            let request: Value = serde_json::from_str(&model.seen[1].0[1])?;
+            assert_eq!(request["request"], "double that");
+            let prior = request["history"].as_array().expect("prior Reader history");
+            assert_eq!(prior.len(), 2);
+            assert_eq!(prior[0]["text"], "24 / 6");
+            assert_eq!(prior[1]["text"], "4");
+            let answer_scope = super::combined::scope(&ledger, conversation, &source)?;
+            dispatch.record_output(
+                &ledger,
+                &answer_scope,
+                &answer,
+                crate::conversation::CompletionEvidence {
+                    native_operation: answer_scope.operation,
+                    exact_text: "8".into(),
+                    observation: source.clone(),
+                    procedure: "combined-simulator-readback".into(),
+                },
+                observe,
+            )?;
+        } else if case == "stale" {
+            ledger.append(
+                Uuid::new_v4(),
+                ledger.expected(Namespace::Conversation, conversation)?,
+                Turn {
+                    id: Uuid::new_v4(),
+                    exchange: Uuid::new_v4(),
+                    text: Some("Later turn".into()),
+                    ..user.clone()
+                },
+                vec![],
+            )?;
+            assert!(dispatch
+                .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
+                .is_err());
+        } else if case == "local preparation failed" {
+            let mut invalid_dispatch = Dispatch::local(&invalid, &ledger)?;
+            let error = invalid_dispatch
+                .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
+                .err()
+                .expect("invalid preference must fail the submitted turn");
+            assert_eq!(error.to_string(), "unsupported personalization version");
+        } else {
+            assert!(submission.is_err());
+        }
+        assert_eq!(model.seen.len(), if case == "current" { 2 } else { 1 });
+        drop((dispatch, ledger));
+        let reopened = fixture.open()?;
+        let persisted = reopened
+            .store()
+            .value(Namespace::Conversation, user.id)?
+            .expect("original Reader submission remains");
+        if case == "local preparation failed" {
+            assert_eq!(persisted.parents, original_head.0);
+        } else {
+            assert!(original_head.0.contains(&persisted.revision_id));
+        }
+        assert!(reopened
+            .append_reader_submission(
+                reopened.expected(Namespace::Conversation, conversation)?,
+                user.clone(),
+            )
+            .is_err());
+        let records = reopened.inspect(conversation, false)?;
+        let users: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.role == Role::User && turn.exchange == scope.operation =>
+                {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, user.id);
+        assert_eq!(users[0].text.as_deref(), Some("double that"));
+        if case == "local preparation failed" {
+            assert_eq!(users[0].outcome, Outcome::Failed);
+            let reasons: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::OutcomeFact(fact) if fact.turn == user.id => Some(&fact.reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                reasons,
+                [&crate::conversation::AttemptReason::RequestFailed]
+            );
+        }
+        let answers: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.role == Role::Assistant && turn.exchange == scope.operation =>
+                {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers.len(), usize::from(case == "current"));
+        if let [answer] = answers.as_slice() {
+            assert_eq!(answer.text.as_deref(), Some("8"));
+            assert_eq!(answer.outcome, Outcome::Completed);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unavailable_or_over_budget_history_never_reaches_the_reader_model() -> Result<()> {
     for missing in [true, false] {
         let fixture = SimulatorLedger::new();
