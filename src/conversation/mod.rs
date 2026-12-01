@@ -114,7 +114,7 @@ enum AdvanceReason {
     SavedResidentReaderOutput,
 }
 impl Ledger {
-    fn complete_store(&self) -> Result<()> {
+    pub(crate) fn complete_store(&self) -> Result<()> {
         let unavailable_commits = self.store.unavailable_commits()?;
         if unavailable_commits != 0 {
             return Err(IncompleteStore {

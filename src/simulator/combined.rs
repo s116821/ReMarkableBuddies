@@ -373,7 +373,10 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
     let output = scope(&ledger, conversation, &source)?;
     let reader_evidence = crate::conversation::CompletionEvidence {
         native_operation: output.operation,
-        exact_text: first_reply.clone(),
+        exact_text: reader_draft
+            .generated_turn(&ledger)?
+            .text
+            .ok_or_else(|| anyhow::anyhow!("combined Reader answer missing"))?,
         observation: source.clone(),
         procedure: "combined-simulator-readback".into(),
     };
@@ -1719,6 +1722,8 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
         let observe = &mut || Ok(source.clone());
         let first = scope(&ledger, conversation, &source)?;
         let draft = dispatch.reader(&ledger, &mut model, "24 / 6", None, &first, observe)?;
+        let first_text = draft.generated_turn(&ledger)?.text.expect("Reader answer");
+        assert_eq!(first_text, "4");
         let output = scope(&ledger, conversation, &source)?;
         dispatch.record_output(
             &ledger,
@@ -1726,7 +1731,7 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             &draft,
             crate::conversation::CompletionEvidence {
                 native_operation: output.operation,
-                exact_text: "4".into(),
+                exact_text: first_text,
                 observation: source.clone(),
                 procedure: "combined-simulator-readback".into(),
             },
@@ -1802,19 +1807,25 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             assert_eq!(prior.len(), 2);
             assert_eq!(prior[0]["text"], "24 / 6");
             assert_eq!(prior[1]["text"], "4");
+            let generated = answer.generated_turn(&ledger)?;
+            assert_eq!(generated.exchange, scope.operation);
+            assert!(generated.completion.is_none());
+            let displayed_text = generated.text.expect("submitted Reader answer");
+            assert_eq!(displayed_text, "8");
             let answer_scope = super::combined::scope(&ledger, conversation, &source)?;
-            dispatch.record_output(
-                &ledger,
-                &answer_scope,
-                &answer,
-                crate::conversation::CompletionEvidence {
-                    native_operation: answer_scope.operation,
-                    exact_text: "8".into(),
-                    observation: source.clone(),
-                    procedure: "combined-simulator-readback".into(),
-                },
-                observe,
-            )?;
+            let observed = crate::conversation::CompletionEvidence {
+                native_operation: answer_scope.operation,
+                exact_text: displayed_text,
+                observation: source.clone(),
+                procedure: "combined-simulator-readback".into(),
+            };
+            let mut edited = observed.clone();
+            edited.exact_text.push('!');
+            assert!(dispatch
+                .record_output(&ledger, &answer_scope, &answer, edited, observe)
+                .is_err());
+            dispatch.record_output(&ledger, &answer_scope, &answer, observed, observe)?;
+            assert!(answer.generated_turn(&ledger).is_err());
         } else if case == "stale" {
             ledger.append(
                 Uuid::new_v4(),
