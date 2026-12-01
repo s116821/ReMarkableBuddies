@@ -1033,12 +1033,13 @@ impl<'a> Dispatch<'a> {
             turn.sequence = 0;
             ledger.append(admitted.operation, admitted.root.clone(), turn, vec![])?;
         } else {
-            ledger.advance(
-                admitted.operation,
-                admitted.root.clone(),
-                expected_turn,
-                turn,
-            )?;
+            // The question and its verified answer are separate ledger writes.
+            let operation = if admitted.operation == turn.exchange {
+                writer::stage(turn.exchange, "reader-output")
+            } else {
+                admitted.operation
+            };
+            ledger.advance(operation, admitted.root.clone(), expected_turn, turn)?;
         }
         Ok(())
     }

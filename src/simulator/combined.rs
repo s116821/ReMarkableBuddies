@@ -1935,7 +1935,11 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             assert!(generated.completion.is_none());
             let displayed_text = generated.text.expect("submitted Reader answer");
             assert_eq!(displayed_text, "8");
-            let answer_scope = super::combined::scope(&ledger, conversation, &source)?;
+            // The same submitted exchange can receive the page owner's readback.
+            let answer_scope = RequestScope {
+                root: answer.root().clone(),
+                ..scope
+            };
             let observed = crate::conversation::CompletionEvidence {
                 native_operation: answer_scope.operation,
                 exact_text: displayed_text,
@@ -1947,7 +1951,10 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             assert!(dispatch
                 .record_output(&ledger, &answer_scope, &answer, edited, observe)
                 .is_err());
-            dispatch.record_output(&ledger, &answer_scope, &answer, observed, observe)?;
+            dispatch.record_output(&ledger, &answer_scope, &answer, observed.clone(), observe)?;
+            assert!(dispatch
+                .record_output(&ledger, &answer_scope, &answer, observed, observe)
+                .is_err());
             assert!(answer.generated_turn(&ledger).is_err());
         } else if case == "stale" {
             ledger.append(
@@ -2036,6 +2043,29 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
         if let [answer] = answers.as_slice() {
             assert_eq!(answer.text.as_deref(), Some("8"));
             assert_eq!(answer.outcome, Outcome::Completed);
+            let completion = answer.completion.as_ref().expect("verified readback");
+            assert_eq!(completion.native_operation, user.exchange);
+
+            let next = self::scope(&reopened, conversation, &source)?;
+            let mut dispatch = Dispatch::local(&config, &reopened)?;
+            model.replies.push_back("16".into());
+            dispatch.reader(
+                &reopened,
+                &mut model,
+                "double it again",
+                None,
+                &next,
+                observe,
+            )?;
+            let request: Value = serde_json::from_str(&model.seen[2].0[1])?;
+            let history = request["history"]
+                .as_array()
+                .expect("reopened Reader history");
+            let texts: Vec<_> = history.iter().map(|turn| turn["text"].as_str()).collect();
+            assert_eq!(
+                texts,
+                [Some("24 / 6"), Some("4"), Some("double that"), Some("8")]
+            );
         }
     }
     Ok(())
