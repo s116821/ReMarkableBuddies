@@ -825,14 +825,94 @@ mod tests {
     }
 
     #[test]
-    fn enabled_reader_cancellation_and_intervening_root_never_overwrite_a_winner() -> Result<()> {
-        for move_root in [false, true] {
+    fn failed_reader_follow_up_survives_reopen_and_stays_out_of_the_next_prompt() -> Result<()> {
+        use crate::conversation::receiving::answer::AnswerRefusal;
+
+        for (reply, expected) in [
+            (None, AnswerRefusal::EngineFailed),
+            (Some("  "), AnswerRefusal::InvalidOutput),
+        ] {
             let fixture = SimulatorLedger::new();
             let ledger = fixture.open()?;
             let conversation = Uuid::new_v4();
             ledger.create(conversation, Uuid::new_v4(), 1)?;
             let source = fixture_source(Uuid::new_v4());
-            let config = memory_config(&ledger, source.document, true)?;
+            let config = Config::default();
+            let mut dispatch = Dispatch::local(&config, &ledger)?;
+            let mut observe = || Ok(source.clone());
+            let admitted = scope(&ledger, conversation, &source)?;
+            let mut model = Model::default();
+            model.replies.extend(reply.map(String::from));
+            let request = "Double that.";
+            let error = dispatch
+                .reader(&ledger, &mut model, request, None, &admitted, &mut observe)
+                .err()
+                .context("failed model reply was accepted")?;
+            assert_eq!(error.downcast_ref::<AnswerRefusal>(), Some(&expected));
+            drop(dispatch);
+            drop(ledger);
+
+            let ledger = fixture.open()?;
+            let records = ledger.inspect(conversation, false)?;
+            let mut turns = records.iter().filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            });
+            let turn = turns.next().context("missing original turn")?;
+            assert!(turns.next().is_none());
+            assert_eq!(turn.id, writer::stage(admitted.operation, "reader-user"));
+            assert_eq!(turn.text.as_deref(), Some(request));
+            assert_eq!(turn.outcome, Outcome::Failed);
+            let mut facts = records.iter().filter_map(|record| match record {
+                Record::OutcomeFact(fact) => Some(fact),
+                _ => None,
+            });
+            let fact = facts.next().context("missing failure fact")?;
+            assert!(facts.next().is_none());
+            assert_eq!(fact.turn, turn.id);
+            assert_eq!(
+                fact.reason,
+                crate::conversation::AttemptReason::ProviderFailure
+            );
+            let feedback =
+                crate::conversation_feedback::describe(fact)?.context("missing feedback")?;
+            assert_eq!(feedback.code, "RMB-RESPONSE-UNAVAILABLE");
+
+            let admitted = scope(&ledger, conversation, &source)?;
+            let mut dispatch = Dispatch::local(&config, &ledger)?;
+            model.replies.push_back("8".into());
+            dispatch.reader(
+                &ledger,
+                &mut model,
+                "Double four.",
+                None,
+                &admitted,
+                &mut observe,
+            )?;
+            assert_eq!(model.seen.len(), 2);
+            let payload: Value =
+                serde_json::from_str(model.seen[1].0.last().context("missing prompt")?)?;
+            assert_eq!(payload["request"], "Double four.");
+            assert_eq!(payload["history"], json!([]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reader_cancellation_and_intervening_root_never_overwrite_a_winner() -> Result<()> {
+        // Observation two precedes the optional memory query; four is the model progress callback.
+        for (memory_enabled, move_root, interrupt_at) in [
+            (false, false, 4),
+            (false, true, 2),
+            (true, false, 2),
+            (true, true, 2),
+        ] {
+            let fixture = SimulatorLedger::new();
+            let ledger = fixture.open()?;
+            let conversation = Uuid::new_v4();
+            ledger.create(conversation, Uuid::new_v4(), 1)?;
+            let source = fixture_source(Uuid::new_v4());
+            let config = memory_config(&ledger, source.document, memory_enabled)?;
             let mut dispatch = Dispatch::local(&config, &ledger)?;
             let admitted = scope(&ledger, conversation, &source)?;
             let mut model = Model::default();
@@ -847,41 +927,36 @@ mod tests {
                 &admitted,
                 &mut || {
                     observations += 1;
-                    if observations > 1 {
+                    if observations == interrupt_at {
                         if !move_root {
                             anyhow::bail!("synthetic visit cancellation");
                         }
-                        if winner_root.is_none() {
-                            let turn = crate::conversation::Turn {
-                                id: winner_id,
-                                conversation,
-                                exchange: Uuid::new_v4(),
-                                sequence: 0,
-                                role: Role::User,
-                                mode: Mode::Reader,
-                                outcome: Outcome::Interpreted,
-                                text: Some("intervening winner".into()),
-                                sources: vec![],
-                                correction_of: None,
-                                created_ms: 1,
-                                updated_ms: 1,
-                                completion: None,
-                            };
-                            ledger.append(
-                                Uuid::new_v4(),
-                                ledger.expected(
-                                    crate::storage::Namespace::Conversation,
-                                    conversation,
-                                )?,
-                                turn,
-                                vec![],
-                            )?;
-                            winner_root =
-                                Some(ledger.expected(
-                                    crate::storage::Namespace::Conversation,
-                                    conversation,
-                                )?);
-                        }
+                        let turn = crate::conversation::Turn {
+                            id: winner_id,
+                            conversation,
+                            exchange: Uuid::new_v4(),
+                            sequence: 0,
+                            role: Role::User,
+                            mode: Mode::Reader,
+                            outcome: Outcome::Interpreted,
+                            text: Some("intervening winner".into()),
+                            sources: vec![],
+                            correction_of: None,
+                            created_ms: 1,
+                            updated_ms: 1,
+                            completion: None,
+                        };
+                        ledger.append(
+                            Uuid::new_v4(),
+                            ledger
+                                .expected(crate::storage::Namespace::Conversation, conversation)?,
+                            turn,
+                            vec![],
+                        )?;
+                        winner_root = Some(
+                            ledger
+                                .expected(crate::storage::Namespace::Conversation, conversation)?,
+                        );
                     }
                     Ok(source.clone())
                 },
@@ -890,10 +965,9 @@ mod tests {
                 result.is_err() && model.seen.is_empty(),
                 "lost owner reached model"
             );
-            ensure!(
-                dispatch.local_memory().unwrap().query_count() == 0,
-                "lost owner queried memory"
-            );
+            if let Some(memory) = dispatch.local_memory() {
+                assert_eq!(memory.query_count(), 0);
+            }
             let envelope = ledger
                 .store()
                 .value(

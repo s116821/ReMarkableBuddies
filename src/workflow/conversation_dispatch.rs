@@ -439,9 +439,16 @@ impl<'a> Dispatch<'a> {
         );
         let answer = match answer {
             Ok(answer) => answer,
-            Err(error) if self.memory.is_none() => return Err(error),
             Err(error) => {
-                let canceled = progress().is_err();
+                use crate::conversation::receiving::answer::AnswerRefusal;
+                let canceled = match error.downcast_ref::<AnswerRefusal>() {
+                    Some(AnswerRefusal::ProgressFailed) => true,
+                    Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput) => {
+                        progress().is_err()
+                    }
+                    _ if self.memory.is_none() => return Err(error),
+                    _ => progress().is_err(),
+                };
                 let mut failed = persisted_user.clone();
                 failed.outcome = if canceled {
                     Outcome::Canceled
