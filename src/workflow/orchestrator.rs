@@ -1328,7 +1328,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         attempt.refuse_after_restored_page(
                             &self.ledger,
                             crate::conversation::ExpectedHeads(
-                                [pending.applied_root_revision].into(),
+                                [pending.acknowledgment.applied_root_revision].into(),
                             ),
                         )
                     } else {

@@ -303,7 +303,7 @@ struct ReaderSave {
     expected: String,
     answer: String,
     binding_revision: crate::storage::Uuid,
-    pending: Option<crate::conversation::Acknowledgment>,
+    pending: Option<crate::conversation::PendingResidentReaderOutput>,
     input: Option<RequestInput>,
 }
 
@@ -747,11 +747,14 @@ impl ResidentSourceOwner {
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn defer_reader_save(
         &mut self,
-        pending: &crate::conversation::Acknowledgment,
+        pending: &crate::conversation::PendingResidentReaderOutput,
     ) -> bool {
         let Some(save) = self.reader_save.as_mut() else {
             return false;
         };
+        if !pending.has_readback_pins() {
+            return false;
+        }
         save.pending = Some(pending.clone());
         true
     }

@@ -90,6 +90,21 @@ pub struct Ledger {
     store: Arc<Store>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct PendingResidentReaderOutput {
+    pub(crate) acknowledgment: Acknowledgment,
+    #[cfg(feature = "installed-resident-output")]
+    revisions: Option<(Uuid, Uuid)>,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl PendingResidentReaderOutput {
+    pub(crate) fn has_readback_pins(&self) -> bool {
+        self.revisions.is_some()
+    }
+}
+
 enum AdvanceReason {
     Ordinary(AttemptReason),
     #[cfg(target_os = "linux")]
@@ -1489,14 +1504,66 @@ impl Ledger {
         )
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_resident_output_pending(
+        &self,
+        operation: Uuid,
+        root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        turn: Turn,
+    ) -> Result<PendingResidentReaderOutput> {
+        ensure!(
+            turn.role == Role::Assistant
+                && turn.mode == Mode::Reader
+                && turn.outcome == Outcome::ReconcileRequired,
+            "invalid pending resident Reader turn"
+        );
+        #[cfg(feature = "installed-resident-output")]
+        let turn_id = turn.id;
+        let mut published = Vec::new();
+        let (write, _) = self.advance_with_capture(
+            operation,
+            root,
+            expected_turn,
+            turn,
+            Some(AdvanceReason::Ordinary(AttemptReason::OutputPending)),
+            None,
+            None,
+            None,
+            None,
+            cfg!(feature = "installed-resident-output").then_some(&mut published),
+        )?;
+        #[cfg(feature = "installed-resident-output")]
+        let revisions = {
+            // The acknowledgment names record IDs. The original commit
+            // supplies their revisions independently of the outer operation.
+            let revision = |id| {
+                published
+                    .iter()
+                    .find(|head| head.namespace == Namespace::Conversation && head.record_id == id)
+                    .map(|head| head.revision_id)
+            };
+            revision(turn_id).zip(revision(Self::attempt_outcome_id(operation)))
+        };
+        Ok(PendingResidentReaderOutput {
+            acknowledgment: write.historical,
+            #[cfg(feature = "installed-resident-output")]
+            revisions,
+        })
+    }
+
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn complete_saved_reader_output(
         &self,
-        pending: &Acknowledgment,
+        original: &PendingResidentReaderOutput,
         binding_revision: Uuid,
         observation: SourceObservation,
         answer: &str,
     ) -> Result<()> {
+        let pending = &original.acknowledgment;
+        let (draft_revision, fact_revision) = original
+            .revisions
+            .context("Reader save original revisions absent")?;
         let captured = self
             .store
             .capture(pending.conversation, evidence::matches)?;
@@ -1537,7 +1604,7 @@ impl Ledger {
             bail!("Reader save pending fact type differs");
         };
         ensure!(
-            fact.operation_id == pending.operation
+            fact.revision_id == fact_revision
                 && fact.actor_id == self.store.actor_id
                 && fact_record.conversation == pending.conversation
                 && fact_record.reason == AttemptReason::OutputPending
@@ -1552,7 +1619,7 @@ impl Ledger {
             bail!("Reader save pending draft type differs");
         };
         ensure!(
-            draft.operation_id == pending.operation
+            draft.revision_id == draft_revision
                 && draft.actor_id == self.store.actor_id
                 && turn.conversation == pending.conversation
                 && turn.text.as_deref() == Some(answer),
@@ -1863,21 +1930,18 @@ impl Ledger {
                 "target interpretation is historical; no continuation admitted"
             );
             Ok((result, None))
-        } else if let Some(captured) = captured {
+        } else {
             self.publish_with_capture(
                 operation,
                 fingerprint,
                 root,
                 records,
                 binding,
-                Some(captured),
+                captured,
                 published,
                 None,
             )
             .map(|(result, _)| (result, None))
-        } else {
-            self.publish(operation, fingerprint, root, records, binding)
-                .map(|result| (result, None))
         }
     }
     /// Historical receipt semantics shared by writes and selected inspection.

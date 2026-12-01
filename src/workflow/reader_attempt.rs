@@ -1164,16 +1164,28 @@ impl Attempt {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn start_resident_output(&mut self, ledger: &Ledger) -> Result<Acknowledgment> {
-        let written = self
-            .record_outcome(
-                ledger,
-                true,
-                Outcome::ReconcileRequired,
-                AttemptReason::OutputPending,
-            )?
-            .context("Resident output did not record its pending state")?;
-        Ok(written.historical)
+    pub(super) fn start_resident_output(
+        &mut self,
+        ledger: &Ledger,
+    ) -> Result<PendingResidentReaderOutput> {
+        anyhow::ensure!(
+            self.selected.is_none() && !self.has_reader_preparation(),
+            "Resident output requires an ordinary Reader attempt"
+        );
+        let mut draft = self
+            .assistant
+            .clone()
+            .context("pending Reader draft absent")?;
+        draft.outcome = Outcome::ReconcileRequired;
+        draft.updated_ms = now()?;
+        let pending = ledger.record_resident_output_pending(
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, draft.conversation)?,
+            ledger.expected(Namespace::Conversation, draft.id)?,
+            draft.clone(),
+        )?;
+        self.assistant = Some(draft);
+        Ok(pending)
     }
 
     #[cfg(target_os = "linux")]
