@@ -221,7 +221,7 @@ fn capabilities_with_budget(
 pub(super) fn validate_ready_root_with_budget(
     root: &Path,
     mut budget: Option<&mut selection::SelectedReadBudget>,
-) -> Result<()> {
+) -> Result<(BaseKind, Uuid)> {
     let data = data(root)?;
     let cap: serde_json::Value = files::json_with_budget(
         &data.join("capabilities.json"),
@@ -231,7 +231,8 @@ pub(super) fn validate_ready_root_with_budget(
     let paths: StorePaths = serde_json::from_value(cap["paths"].clone())?;
     ensure!(paths.data == data, "target capabilities data root differs");
     let value = feature_with_budget(root, budget.as_deref_mut())?;
-    validate_ready_with_budget(&paths, value.actor, value.generation, budget)
+    validate_ready_with_budget(&paths, value.actor, value.generation, budget)?;
+    Ok((value.base_kind, value.actor))
 }
 pub(crate) fn validate_ready(paths: &StorePaths, actor: Uuid, generation: Uuid) -> Result<()> {
     validate_ready_with_budget(paths, actor, generation, None)
@@ -974,6 +975,7 @@ mod tests {
     #[test]
     fn notebook_startup_reopens_and_backs_up_previously_saved_feedback() {
         use crate::conversation::AttemptReason;
+        use crate::storage::ordinary_restore::Publication;
         use crate::unassociated_feedback::{Feedback, Observation};
 
         let fixture = Fixture::new();
@@ -1001,7 +1003,8 @@ mod tests {
             reopened
                 .value(Namespace::UnassociatedFeedback, saved.record)
                 .unwrap()
-                == Some(original)
+                .as_ref()
+                == Some(&original)
         );
         let archive = fixture.0.join("backup");
         let report = reopened.export_notebook_backup(&archive).unwrap();
@@ -1022,6 +1025,31 @@ mod tests {
         assert!(reopened
             .commit(vec![new_feedback], BTreeMap::new())
             .is_err());
+        let replacement = Fixture::new();
+        let paths = replacement.paths();
+        let destination = Store::open(paths.clone()).unwrap();
+        let new_actor = destination.actor_id;
+        assert_ne!(new_actor, original.actor_id);
+        let plan = destination
+            .prepare_replacement_restore(&archive, || Ok(()))
+            .unwrap();
+        assert!(matches!(
+            destination
+                .apply_replacement_restore(&archive, &plan.conditions, || Ok(()))
+                .unwrap(),
+            Publication::Verified(_)
+        ));
+        drop(destination);
+
+        let restored = Store::open(paths).unwrap();
+        assert_eq!(restored.actor_id, new_actor);
+        assert_eq!(restored.unavailable_commits().unwrap(), 0);
+        assert!(
+            restored
+                .value(Namespace::UnassociatedFeedback, saved.record)
+                .unwrap()
+                == Some(original)
+        );
     }
 
     #[test]

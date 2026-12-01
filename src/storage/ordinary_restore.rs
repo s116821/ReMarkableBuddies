@@ -163,6 +163,15 @@ impl History {
     pub(super) fn hash(&self) -> Result<String> {
         history_hash(&self.manifests)
     }
+    pub(super) fn retained_notebook_authors(&self, destination: Uuid) -> BTreeMap<String, Uuid> {
+        self.records
+            .values()
+            .filter(|(record, _)| {
+                record.actor_id != destination && super::notebook_backup::actor_bound(record)
+            })
+            .map(|(record, hash)| (hash.clone(), record.actor_id))
+            .collect()
+    }
     pub(super) fn summary(&self, config: bool) -> Summary {
         Summary {
             manifests: self.manifests.len(),

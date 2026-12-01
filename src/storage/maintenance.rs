@@ -74,6 +74,7 @@ fn owned_root(
 enum NotebookAdmission {
     Deny,
     Restore,
+    ReplacementRestore,
     Preferences,
     ReadyOrdinary,
     SyncMode,
@@ -262,6 +263,20 @@ impl Store {
             paths,
             false,
             NotebookAdmission::Restore,
+            |_, _| Ok(()),
+            |store, generation| store.recover(generation),
+        )
+    }
+    /// Replacement can start on format 1 before notebook preparation, or observe
+    /// the ready notebook generation after activation. Store restore owns the
+    /// clean-destination and archive provenance checks.
+    pub(crate) fn open_existing_for_replacement_restore(
+        paths: StorePaths,
+    ) -> Result<Self, Refusal> {
+        Self::open_existing_using(
+            paths,
+            false,
+            NotebookAdmission::ReplacementRestore,
             |_, _| Ok(()),
             |store, generation| store.recover(generation),
         )

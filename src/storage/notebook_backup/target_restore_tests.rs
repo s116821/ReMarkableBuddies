@@ -237,6 +237,67 @@ fn installed_ordinary_notebook_can_enable_isolated_backup_and_restore_after_a_ne
             files::read(&data.join("objects").join(&object.sha256), MAX_MEDIA).unwrap()
         );
     }
+
+    // A replacement starts with the identity created by ordinary initialization.
+    let replacement = ordinary_restore::tests::Fixture::new();
+    let destination = Store::open(replacement.paths()).unwrap();
+    let new_actor = destination.actor_id;
+    assert_ne!(new_actor, actor);
+    let plan = destination
+        .prepare_replacement_restore(&data, || Ok(()))
+        .unwrap();
+    assert!(matches!(
+        destination
+            .apply_replacement_restore(&data, &plan.conditions, || Ok(()))
+            .unwrap(),
+        ordinary_restore::Publication::Verified(_)
+    ));
+    drop(destination);
+
+    let destination = Arc::new(Store::open(replacement.paths()).unwrap());
+    assert_eq!(destination.actor_id, new_actor);
+    assert_eq!(destination.manifests().unwrap(), manifests);
+    let ledger = Ledger::new(destination.clone());
+    assert_eq!(ledger.inspect(reader, false).unwrap(), retained_reader);
+    assert_eq!(ledger.inspect(writer, false).unwrap(), original_writer);
+    let mut turn = user(reader);
+    turn.text = Some("Continue on the replacement tablet.".into());
+    ledger
+        .append(
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, reader).unwrap(),
+            turn,
+            vec![],
+        )
+        .unwrap();
+    let continued = ledger.inspect(reader, false).unwrap();
+    assert_ne!(continued, retained_reader);
+    drop(ledger);
+    drop(destination);
+
+    let destination = Arc::new(Store::open(replacement.paths()).unwrap());
+    assert_eq!(
+        Ledger::new(destination.clone())
+            .inspect(reader, false)
+            .unwrap(),
+        continued
+    );
+    assert!(destination
+        .prepare_replacement_restore(&data, || Ok(()))
+        .is_err());
+    let next_backup = replacement.root.join("next-backup");
+    let report = destination.export_notebook_backup(&next_backup).unwrap();
+    assert_eq!(
+        Store::inspect_notebook_backup(&next_backup).unwrap(),
+        report
+    );
+    let mut next = NotebookBackup::read(&next_backup).unwrap();
+    assert_eq!(next.origin_actor, new_actor);
+    assert!(!next.retained_authors.is_empty());
+    assert!(next.retained_authors.values().all(|a| *a == actor));
+    next.retained_authors
+        .insert(digest(b"unrelated revision"), actor);
+    assert!(next.inspect(&next_backup).is_err());
 }
 
 fn check_empty_restore(archive_targets: bool, base_targets: bool, conditional: bool) {
@@ -519,6 +580,125 @@ fn target_restore_original_recovers_frozen_closure_and_budget_across_activation_
             .apply_notebook_restore(&archive, &plan.conditions, || Ok(()))
             .is_err());
     }
+}
+
+#[test]
+fn replacement_restore_resumes_original_plan_from_an_empty_format_one_store() {
+    use crate::{conversation::Ledger, reader_runtime};
+    use std::sync::Arc;
+
+    let (fixture, ledger, conversation, _) = crate::conversation::target_source::tests::fixture();
+    let source_actor = ledger.store().actor_id;
+    let history = ledger.inspect(conversation, false).unwrap();
+    let archive = fixture.0.join("replacement-archive");
+    let report = ledger.store().export_notebook_backup(&archive).unwrap();
+    assert_eq!(report.format, 6);
+    assert!(!report.configuration_included);
+    drop(ledger);
+
+    for fault in [Fault::BeforeActivation, Fault::AfterCommit] {
+        let destination = ordinary_restore::tests::Fixture::new();
+        let paths = destination.paths();
+        let store = Store::open(paths.clone()).unwrap();
+        let actor = store.actor_id;
+        assert_ne!(actor, source_actor);
+        let plan = store
+            .prepare_replacement_restore(&archive, || Ok(()))
+            .unwrap();
+        let conditions = &plan.conditions;
+        assert_eq!(
+            feedback_generation::version(&store.generation(conditions.base_generation)).unwrap(),
+            FORMAT
+        );
+        store.set_fault(fault).unwrap();
+        let result = store
+            .apply_replacement_restore(&archive, conditions, || Ok(()))
+            .unwrap();
+        let current_path = paths.data.join("CURRENT");
+        if fault == Fault::BeforeActivation {
+            assert!(matches!(
+                result,
+                ordinary_restore::Publication::NotActivated
+            ));
+            assert_eq!(
+                files::json::<Uuid>(&current_path, 128).unwrap(),
+                conditions.base_generation
+            );
+        } else {
+            assert!(matches!(result, ordinary_restore::Publication::Unknown));
+            assert_eq!(
+                files::json::<Uuid>(&current_path, 128).unwrap(),
+                conditions.target_generation
+            );
+            fs::rename(&archive, fixture.0.join("retired-archive")).unwrap();
+        }
+        let receipt_path = store
+            .generation(conditions.target_generation)
+            .join(target_restore::ORIGINAL);
+        let before: serde_json::Value = files::json(&receipt_path, MAX_RECORD as u64).unwrap();
+        assert_eq!(
+            before["original"]["replacement_source"],
+            source_actor.to_string()
+        );
+        drop(store);
+
+        let config = crate::config::Config {
+            paths: paths.clone(),
+            ..Default::default()
+        };
+        let reader_runtime::StartupDecision::Ordinary(Some(restored)) =
+            reader_runtime::startup(&config)
+        else {
+            panic!("ordinary startup did not resume {fault:?}");
+        };
+        assert_eq!(restored.actor_id, actor);
+        target_generation::validate_ready(&paths, actor, conditions.target_generation).unwrap();
+        let after: serde_json::Value = files::json(&receipt_path, MAX_RECORD as u64).unwrap();
+        assert_eq!(after["original"], before["original"]);
+        assert_eq!(
+            Ledger::new(Arc::clone(&restored))
+                .inspect(conversation, false)
+                .unwrap(),
+            history
+        );
+        assert!(restored
+            .observe_replacement_restore(conditions, || Ok(()))
+            .unwrap()
+            .is_some());
+    }
+}
+
+#[test]
+fn completed_same_tablet_restore_rechecks_target_record_readiness() {
+    let (fixture, ledger, _, _) = crate::conversation::target_source::tests::fixture();
+    let source = ledger.store();
+    let archive = fixture.0.join("archive");
+    source.export_notebook_backup(&archive).unwrap();
+    let destination = empty_store(&fixture.0.join("restore"), source.actor_id, false);
+    let plan = destination
+        .prepare_notebook_restore(&archive, || Ok(()))
+        .unwrap();
+    assert!(matches!(
+        destination
+            .apply_notebook_restore(&archive, &plan.conditions, || Ok(()))
+            .unwrap(),
+        ordinary_restore::Publication::Verified(_)
+    ));
+    let generation = plan.conditions.target_generation;
+    let ready = destination.recover(generation).unwrap();
+    assert_eq!(ready.unavailable, 0);
+    assert!(ready.records.values().any(|(record, _)| {
+        record.domain_schema_version == crate::conversation::target::SCHEMA
+    }));
+
+    // Keep the original restore receipt intact while breaking the ready contract.
+    let capabilities = destination.paths.data.join("capabilities.json");
+    files::atomic_json(&capabilities, &serde_json::json!({})).unwrap();
+    let incomplete = destination.recover(generation).unwrap();
+    assert!(incomplete.unavailable > 0);
+    assert!(incomplete.records.values().all(|(record, _)| {
+        record.domain_schema_version != crate::conversation::target::SCHEMA
+    }));
 }
 
 #[test]
