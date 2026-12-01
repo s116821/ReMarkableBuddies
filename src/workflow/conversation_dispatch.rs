@@ -1111,16 +1111,12 @@ impl PendingOutput {
             self.followup.is_none(),
             "source-aware draft requires its own admission"
         );
-        let store = ledger.store();
-        let unavailable_commits = store.unavailable_commits()?;
-        if unavailable_commits != 0 {
-            return Err(crate::conversation::IncompleteStore {
-                unavailable_commits,
-            }
-            .into());
-        }
-        let [root, draft] =
-            store.bounded_head_pair(Namespace::Conversation, self.conversation, self.id)?;
+        ledger.complete_store()?;
+        let [root, draft] = ledger.store().bounded_head_pair(
+            Namespace::Conversation,
+            self.conversation,
+            self.id,
+        )?;
         let root = root.context("output conversation absent")?;
         let draft = draft.context("output draft absent")?;
         ensure!(
