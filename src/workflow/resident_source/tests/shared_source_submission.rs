@@ -2831,7 +2831,7 @@ fn check_ordinary_submissions(
                 && turn.text.as_deref() == request));
             if refuse_at == Some(0)
                 || disabled_reader
-                || readback_failed
+                || readback_fault.is_some()
                 || missing_outline
                 || unclear
             {
