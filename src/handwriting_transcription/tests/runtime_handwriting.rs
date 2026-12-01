@@ -6,7 +6,7 @@ use crate::{
     },
     handwriting::runtime::Runtime,
     workflow::conversation_dispatch::{
-        handwriting::{ConfirmIntent, ImageRef, WriterImageRequest},
+        handwriting::{ConfirmIntent, ImagePart, ImageRef, WriterImageRequest},
         Dispatch, RequestScope,
     },
 };
@@ -310,7 +310,7 @@ fn retained_source_fixture(
             .0
             .first()
             .unwrap(),
-        ordinal: 0,
+        part: ImagePart::ImageUse(0),
         page: 7,
     };
     let scope = RequestScope {

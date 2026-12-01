@@ -11,12 +11,16 @@ pub struct RecordRef {
     pub object: ObjectRef,
 }
 #[derive(Clone)]
+enum HeadSelection {
+    Conversation(Uuid, fn(&Envelope, Uuid) -> bool),
+    Values(BTreeSet<(Namespace, Uuid)>),
+}
+#[derive(Clone)]
 pub(crate) struct Captured {
     store: Weak<Store>,
     pub generation: Uuid,
     pub actor: Uuid,
-    conversation: Uuid,
-    matches: fn(&Envelope, Uuid) -> bool,
+    selection: HeadSelection,
     pub records: Vec<(Envelope, RecordRef)>,
 }
 impl Captured {
@@ -116,27 +120,13 @@ impl ReadBudget {
         Ok(())
     }
 }
-fn capture_records(
-    inner: &Inner,
-    conversation: Uuid,
-    matches: fn(&Envelope, Uuid) -> bool,
-) -> Result<Vec<(Envelope, RecordRef)>> {
+fn capture_records(inner: &Inner, selection: &HeadSelection) -> Result<Vec<(Envelope, RecordRef)>> {
     let mut records = Vec::new();
     let mut bytes = 0u64;
-    for heads in inner.index.heads.values() {
-        if !heads.iter().any(|id| {
-            inner
-                .index
-                .records
-                .get(id)
-                .is_some_and(|(e, _)| matches(e, conversation))
-        }) {
-            continue;
-        }
+    let mut append = |heads: &BTreeSet<Uuid>| -> Result<()> {
         for id in heads {
             ensure!(records.len() < MAX_ITEMS, "captured head bound");
-            let (e, _) = inner.index.records.get(id).context("head absent")?;
-            let hash = &inner.index.records.get(id).context("head absent")?.1;
+            let (e, hash) = inner.index.records.get(id).context("head absent")?;
             let object = inner
                 .index
                 .record_refs
@@ -155,6 +145,43 @@ fn capture_records(
                 .context("capture byte overflow")?;
             ensure!(bytes <= MAX_METADATA as u64, "captured metadata bound");
             records.push((e.clone(), reference));
+        }
+        Ok(())
+    };
+    match selection {
+        HeadSelection::Conversation(conversation, matches) => {
+            for heads in inner.index.heads.values() {
+                if heads.iter().any(|id| {
+                    inner
+                        .index
+                        .records
+                        .get(id)
+                        .is_some_and(|(e, _)| matches(e, *conversation))
+                }) {
+                    append(heads)?;
+                }
+            }
+        }
+        HeadSelection::Values(keys) => {
+            ensure!(
+                inner.index.unavailable == 0,
+                "unavailable committed history"
+            );
+            for key in keys {
+                let heads = inner.index.heads.get(key).ok_or(conditional::Refused)?;
+                if heads.len() != 1
+                    || !heads.iter().any(|revision| {
+                        inner
+                            .index
+                            .records
+                            .get(revision)
+                            .is_some_and(|(e, _)| e.kind == Kind::Value)
+                    })
+                {
+                    return Err(conditional::Refused.into());
+                }
+                append(heads)?;
+            }
         }
     }
     Ok(records)
@@ -276,6 +303,21 @@ impl Store {
         conversation: Uuid,
         matches: fn(&Envelope, Uuid) -> bool,
     ) -> Result<Captured> {
+        self.capture_selection(HeadSelection::Conversation(conversation, matches))
+    }
+
+    pub(crate) fn capture_values(
+        self: &Arc<Self>,
+        keys: BTreeSet<(Namespace, Uuid)>,
+    ) -> Result<Captured> {
+        ensure!(
+            !keys.is_empty() && keys.len() <= MAX_ITEMS,
+            "invalid captured value count"
+        );
+        self.capture_selection(HeadSelection::Values(keys))
+    }
+
+    fn capture_selection(self: &Arc<Self>, selection: HeadSelection) -> Result<Captured> {
         let inner = self
             .inner
             .lock()
@@ -284,9 +326,8 @@ impl Store {
             store: Arc::downgrade(self),
             generation: inner.generation,
             actor: self.actor_id,
-            conversation,
-            matches,
-            records: capture_records(&inner, conversation, matches)?,
+            records: capture_records(&inner, &selection)?,
+            selection,
         })
     }
     pub(crate) fn commit_captured(
@@ -305,19 +346,21 @@ impl Store {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
-        ensure!(
-            inner.generation == captured.generation
-                && (!require_complete || inner.index.unavailable == 0),
-            "stale captured generation"
-        );
-        let current = capture_records(&inner, captured.conversation, captured.matches)?;
-        ensure!(
-            current
-                .iter()
-                .map(|(_, r)| r)
-                .eq(captured.records.iter().map(|(_, r)| r)),
-            "stale captured heads"
-        );
+        if inner.generation != captured.generation
+            || (require_complete && inner.index.unavailable != 0)
+        {
+            return Err(
+                anyhow::Error::new(conditional::Refused).context("stale captured generation")
+            );
+        }
+        let current = capture_records(&inner, &captured.selection)?;
+        if !current
+            .iter()
+            .map(|(_, r)| r)
+            .eq(captured.records.iter().map(|(_, r)| r))
+        {
+            return Err(anyhow::Error::new(conditional::Refused).context("stale captured heads"));
+        }
         let mut budget = ReadBudget::default();
         for (_, reference) in &captured.records {
             self.resolve_locked(&inner, reference, &mut budget)?;
