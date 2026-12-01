@@ -1863,6 +1863,14 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             observe,
         )?;
 
+        let prior_exchange = "Q: 24 / 6\nA: 4\n";
+        let page_file = fixture.0.join("conversation-page.txt");
+        std::fs::write(&page_file, format!("Q: double that\n\n{prior_exchange}"))?;
+        let source = SourceObservation {
+            content_revision: Some(digest(&std::fs::read(&page_file)?)),
+            ..source
+        };
+        let observe = &mut || Ok(source.clone());
         let scope = scope(&ledger, conversation, &source)?;
         let user = Turn {
             id: writer::stage(scope.operation, "composer-user"),
@@ -1950,26 +1958,60 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             assert!(generated.completion.is_none());
             let displayed_text = generated.text.expect("submitted Reader answer");
             assert_eq!(displayed_text, "8");
-            // The same submitted exchange can receive the page owner's readback.
             let answer_scope = RequestScope {
                 root: answer.root().clone(),
                 ..scope
             };
+            // Read the displayed answer and revision back from the modeled page.
+            let rendered = format!("Q: double that\nA: {displayed_text}\n\n{prior_exchange}");
+            std::fs::write(&page_file, &rendered)?;
+            let mut read_page = || -> Result<SourceObservation> {
+                Ok(SourceObservation {
+                    content_revision: Some(digest(&std::fs::read(&page_file)?)),
+                    evidence_procedure: "combined-page-file-readback".into(),
+                    ..source.clone()
+                })
+            };
+            let saved = std::fs::read_to_string(&page_file)?;
+            let (latest, history) = saved.split_once("\n\n").expect("two exchanges");
+            assert_eq!(history, prior_exchange);
             let observed = crate::conversation::CompletionEvidence {
                 native_operation: answer_scope.operation,
-                exact_text: displayed_text,
-                observation: source.clone(),
+                exact_text: latest
+                    .strip_prefix("Q: double that\nA: ")
+                    .expect("latest typed answer")
+                    .into(),
+                observation: read_page()?,
                 procedure: "combined-simulator-readback".into(),
             };
+            let mut confirm = |evidence, current: &mut dyn FnMut() -> Result<SourceObservation>| {
+                dispatch.record_output(&ledger, &answer_scope, &answer, evidence, current)
+            };
+            for wrong in [
+                source.clone(),
+                SourceObservation {
+                    page: Uuid::new_v4(),
+                    ..observed.observation.clone()
+                },
+                SourceObservation {
+                    visit: "reopened-page".into(),
+                    ..observed.observation.clone()
+                },
+            ] {
+                let stale = crate::conversation::CompletionEvidence {
+                    observation: wrong.clone(),
+                    ..observed.clone()
+                };
+                assert!(confirm(stale, &mut || Ok(wrong.clone())).is_err());
+            }
             let mut edited = observed.clone();
             edited.exact_text.push('!');
-            assert!(dispatch
-                .record_output(&ledger, &answer_scope, &answer, edited, observe)
-                .is_err());
-            dispatch.record_output(&ledger, &answer_scope, &answer, observed.clone(), observe)?;
-            assert!(dispatch
-                .record_output(&ledger, &answer_scope, &answer, observed, observe)
-                .is_err());
+            assert!(confirm(edited, &mut read_page).is_err());
+            std::fs::write(&page_file, format!("{rendered}A later edit"))?;
+            assert!(confirm(observed.clone(), &mut read_page).is_err());
+            std::fs::write(&page_file, &rendered)?;
+            confirm(observed.clone(), &mut read_page)?;
+            assert!(confirm(observed, &mut read_page).is_err());
             assert!(answer.generated_turn(&ledger).is_err());
         } else if case == "writer" {
             let error = dispatch
@@ -2071,8 +2113,12 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             assert_eq!(answer.outcome, Outcome::Completed);
             let completion = answer.completion.as_ref().expect("verified readback");
             assert_eq!(completion.native_operation, user.exchange);
+            assert_eq!(
+                completion.observation.content_revision,
+                Some(digest(&std::fs::read(&page_file)?))
+            );
 
-            let next = self::scope(&reopened, conversation, &source)?;
+            let next = self::scope(&reopened, conversation, &completion.observation)?;
             let mut dispatch = Dispatch::local(&config, &reopened)?;
             model.replies.push_back("16".into());
             dispatch.reader(
@@ -2081,7 +2127,7 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
                 "double it again",
                 None,
                 &next,
-                observe,
+                &mut || Ok(completion.observation.clone()),
             )?;
             let request: Value = serde_json::from_str(&model.seen[2].0[1])?;
             let history = request["history"]

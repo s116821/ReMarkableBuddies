@@ -297,7 +297,7 @@ impl<'a> Dispatch<'a> {
                 mode: Mode::Writer,
                 conversation: admitted.conversation,
                 root: selection.root,
-                source: admitted.source.clone(),
+                page: OutputPage::Unchanged(admitted.source.clone()),
                 followup: None,
             });
         Ok((report, output))
@@ -357,14 +357,14 @@ impl<'a> Dispatch<'a> {
 
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
-        let before = match &input {
+        let (before, page) = match &input {
             ReaderInput::Text(request) => {
                 ensure!(
                     !request.trim().is_empty() && request.len() <= 4096 && !request.contains('\0'),
                     "invalid Reader request"
                 );
                 admitted.check(ledger, observe)?;
-                None
+                (None, OutputPage::Unchanged(admitted.source.clone()))
             }
             ReaderInput::Submitted(submission) => {
                 SubmittedUser::require_reader(submission.turn())?;
@@ -375,7 +375,10 @@ impl<'a> Dispatch<'a> {
                 )?;
                 admitted.check_source(observe)?;
                 submission.check_current(ledger)?;
-                Some(submission.turn().sequence)
+                (
+                    Some(submission.turn().sequence),
+                    OutputPage::AfterTypedReply(admitted.source.clone()),
+                )
             }
         };
         let prepared = (|| -> Result<_> {
@@ -548,7 +551,7 @@ impl<'a> Dispatch<'a> {
                     .map(|value| value.revision_id)
                     .collect(),
             ),
-            source: admitted.source.clone(),
+            page,
             followup: None,
         })
     }
@@ -788,7 +791,7 @@ impl<'a> Dispatch<'a> {
             mode: Mode::Reader,
             conversation: draft.conversation,
             root: evidence.root(),
-            source: admitted.source.clone(),
+            page: OutputPage::Unchanged(admitted.source.clone()),
             followup: Some(FollowupOutput {
                 evidence,
                 source_check,
@@ -949,7 +952,7 @@ impl<'a> Dispatch<'a> {
             root: ExpectedHeads(std::collections::BTreeSet::from([finalized
                 .root()
                 .revision_id])),
-            source: admitted.source.clone(),
+            page: OutputPage::Unchanged(admitted.source.clone()),
             followup: None,
         });
         Ok((result.report, output))
@@ -973,10 +976,17 @@ impl<'a> Dispatch<'a> {
         ensure!(
             draft.conversation == admitted.conversation
                 && draft.root == admitted.root
-                && draft.source == admitted.source,
+                && draft
+                    .page
+                    .accepts_readback(&admitted.source, &evidence.observation),
             "draft ownership changed"
         );
-        admitted.check(ledger, observe)?;
+        let saved_page = RequestScope {
+            root: admitted.root.clone(),
+            source: evidence.observation.clone(),
+            ..*admitted
+        };
+        saved_page.check(ledger, observe)?;
         if let Some(followup) = &draft.followup {
             ensure!(
                 followup.submitted.get() && followup.operation == admitted.operation,
@@ -1002,8 +1012,7 @@ impl<'a> Dispatch<'a> {
                 && turn.role == Role::Assistant
                 && turn.outcome == Outcome::Generated
                 && turn.text.as_deref() == Some(evidence.exact_text.as_str())
-                && evidence.native_operation == admitted.operation
-                && evidence.observation == admitted.source,
+                && evidence.native_operation == admitted.operation,
             "output evidence does not match the admitted draft"
         );
         let expected_turn = ledger.expected(Namespace::Conversation, draft.id)?;
@@ -1013,7 +1022,7 @@ impl<'a> Dispatch<'a> {
         );
         turn.outcome = Outcome::Completed;
         turn.completion = Some(evidence);
-        admitted.check(ledger, observe)?;
+        saved_page.check(ledger, observe)?;
         ensure!(
             ledger.expected(Namespace::Conversation, draft.id)? == expected_turn,
             "draft revision changed"
@@ -1051,8 +1060,33 @@ pub(crate) struct PendingOutput {
     mode: Mode,
     conversation: Uuid,
     root: ExpectedHeads,
-    source: SourceObservation,
+    page: OutputPage,
     followup: Option<FollowupOutput>,
+}
+
+enum OutputPage {
+    Unchanged(SourceObservation),
+    AfterTypedReply(SourceObservation),
+}
+
+impl OutputPage {
+    fn accepts_readback(&self, submitted: &SourceObservation, saved: &SourceObservation) -> bool {
+        match self {
+            Self::Unchanged(source) => source == submitted && source == saved,
+            // The typed reply changes the content of the submitting page.
+            // Input and saved-text observations may use different procedures.
+            Self::AfterTypedReply(before) => {
+                before == submitted
+                    && before.document == saved.document
+                    && before.page == saved.page
+                    && before.session == saved.session
+                    && before.visit == saved.visit
+                    && before.order_revision == saved.order_revision
+                    && before.capability_revision == saved.capability_revision
+                    && before.content_revision != saved.content_revision
+            }
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1157,7 +1191,7 @@ impl PendingOutput {
             admitted.conversation == self.conversation
                 && admitted.operation == followup.operation
                 && admitted.root == self.root
-                && admitted.source == self.source,
+                && matches!(&self.page, OutputPage::Unchanged(source) if source == &admitted.source),
             "Reader output ownership changed"
         );
         admitted.check_source(visit)?;
