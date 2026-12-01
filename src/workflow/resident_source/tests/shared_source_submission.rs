@@ -2095,7 +2095,8 @@ struct PageFirstModel {
     source_digest: Rc<RefCell<Option<String>>>,
     first: bool,
     refuse_at: Option<usize>,
-    fail_source_readback: Option<Arc<Store>>,
+    fail_source_readback: Option<(Arc<Store>, usize)>,
+    reader_image_digests: Option<Vec<String>>,
     marked_arithmetic_question: bool,
     fresh_page: bool,
     preference_file: Option<std::path::PathBuf>,
@@ -2139,11 +2140,21 @@ impl crate::LLMEngine for PageFirstModel {
         handoff: &mut crate::llm::ModelHandoff<'_>,
     ) -> Result<String> {
         progress()?;
+        let step = self.inner.steps.get();
         let mut result = None;
         handoff(&mut || {
             result = Some(self.execute());
             Ok(())
         })?;
+        // Fault the next read after the model handoff releases Store locks.
+        if self
+            .fail_source_readback
+            .as_ref()
+            .is_some_and(|(_, after_step)| *after_step == step)
+        {
+            let (store, _) = self.fail_source_readback.take().unwrap();
+            store.set_fault(crate::storage::Fault::ReadObject)?;
+        }
         result.context("fixture provider did not receive a request")?
     }
 
@@ -2164,9 +2175,21 @@ impl crate::LLMEngine for PageFirstModel {
                     self.source_digest.borrow().as_deref(),
                     Some(digest.as_str())
                 );
-                if let Some(store) = self.fail_source_readback.take() {
-                    store.set_fault(crate::storage::Fault::ReadObject)?;
-                }
+            }
+        }
+        let step = self.inner.steps.get();
+        if self.inner.submission == Submission::Reader && matches!(step, 1 | 2) {
+            let images: Vec<_> = self
+                .inner
+                .images
+                .iter()
+                .map(|image| crate::storage::digest(image.as_bytes()))
+                .collect();
+            assert_eq!(images.len(), 4, "each reading uses the full provider set");
+            if step == 1 {
+                self.reader_image_digests = Some(images);
+            } else {
+                assert_eq!(self.reader_image_digests.take(), Some(images));
             }
         }
         if self.preference_file.is_some() {
@@ -2257,7 +2280,7 @@ enum OversizedObservation {
 enum SubmissionFailure {
     Provider(usize),
     MarkedVerificationRefused,
-    SourceReadback,
+    SourceReadback(usize),
     CircledOperandAsRequest,
 }
 
@@ -2431,7 +2454,15 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 Submission::Reader,
                 false,
                 false,
-                Some(SourceReadback),
+                Some(SourceReadback(0)),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SourceReadback(1)),
                 None,
             ),
             (
@@ -2488,7 +2519,10 @@ fn check_ordinary_submissions(
             Some(MarkedVerificationRefused) => Some(2),
             _ => None,
         };
-        let readback_failed = matches!(failure, Some(SourceReadback));
+        let readback_fault = match failure {
+            Some(SourceReadback(step)) => Some(step),
+            _ => None,
+        };
         let marked_arithmetic_question = matches!(
             failure,
             Some(CircledOperandAsRequest | MarkedVerificationRefused)
@@ -2626,7 +2660,8 @@ fn check_ordinary_submissions(
             source_digest: source_digest.clone(),
             first: true,
             refuse_at,
-            fail_source_readback: readback_failed.then(|| store.clone()),
+            fail_source_readback: readback_fault.map(|step| (store.clone(), step)),
+            reader_image_digests: None,
             marked_arithmetic_question,
             fresh_page: !reuse,
             preference_file: edit_preference.then(|| config_path.clone()),
@@ -2659,11 +2694,21 @@ fn check_ordinary_submissions(
             assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
             std::fs::remove_file(path)?;
         }
+        let derivations = crate::device::screenshot::Screenshot::reader_image_derivations();
         let result = service.run_iteration_with_trigger(
             after_oversized.is_some(),
             Some(&dispatch),
             Some(&config),
         );
+        if saved_readback == Some(SavedReadback::Exact) {
+            let performed =
+                crate::device::screenshot::Screenshot::reader_image_derivations() - derivations;
+            eprintln!("Fresh installed Reader full image derivations: {performed}");
+            assert_eq!(
+                performed, 2,
+                "derive at capture and for the frozen answer audit"
+            );
+        }
         let opened = ConversationId::parse_str(&std::fs::read_to_string(observed_open_page)?)?;
         assert_ne!(opened, page);
         if reuse {
@@ -2705,7 +2750,7 @@ fn check_ordinary_submissions(
                         "The selected text could not be read reliably.",
                     )
                 }
-                (false, None) if readback_failed => {
+                (false, None) if readback_fault.is_some() => {
                     assert!(format!("{:#}", result.as_ref().unwrap_err())
                         .contains("injected storage interruption"));
                     assert_eq!(
@@ -2716,6 +2761,7 @@ fn check_ordinary_submissions(
                         1,
                         "lost readback duplicated the committed user turn"
                     );
+                    assert_eq!(Some(steps.get()), readback_fault.map(|step| step + 1));
                     (None, "This request could not be completed.")
                 }
                 (false, None) if disabled_reader => {
@@ -2787,7 +2833,7 @@ fn check_ordinary_submissions(
                 && turn.text.as_deref() == request));
             if refuse_at == Some(0)
                 || disabled_reader
-                || readback_failed
+                || readback_fault.is_some()
                 || missing_outline
                 || unclear
             {
