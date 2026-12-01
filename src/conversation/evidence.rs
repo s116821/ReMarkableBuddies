@@ -177,21 +177,14 @@ impl ReaderSubmission {
             Arc::ptr_eq(ledger.store(), &self.store),
             "Reader submission Store changed"
         );
-        let (generation, _) = self
-            .store
-            .conditional_snapshot(Namespace::Conversation, self.turn.conversation)?;
-        let [root, turn] = self.store.bounded_head_pair(
+        self.store.check_head_pair(
+            self.head.generation,
             Namespace::Conversation,
-            self.turn.conversation,
-            self.turn.id,
-        )?;
-        ensure!(
-            generation == self.head.generation
-                && root.is_some_and(|record| record.revision_id == self.head.root)
-                && turn.is_some_and(|record| record.revision_id == self.head.user),
-            "Reader submission root or turn changed"
-        );
-        Ok(())
+            [
+                (self.turn.conversation, self.head.root),
+                (self.turn.id, self.head.user),
+            ],
+        )
     }
 
     pub(crate) fn heads(&self) -> (ExpectedHeads, ExpectedHeads) {

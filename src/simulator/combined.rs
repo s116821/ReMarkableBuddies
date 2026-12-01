@@ -1633,7 +1633,12 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
 
 #[test]
 fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result<()> {
-    for case in ["current", "stale", "lost acknowledgment"] {
+    for case in [
+        "current",
+        "stale",
+        "lost acknowledgment",
+        "local preparation failed",
+    ] {
         let fixture = SimulatorLedger::new();
         let ledger = fixture.open()?;
         let conversation = Uuid::new_v4();
@@ -1678,6 +1683,32 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             updated_ms: 2,
             completion: None,
         };
+        let invalid = Config {
+            personalization: crate::config::Personalization {
+                schema_version: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if case == "local preparation failed" {
+            let mut invalid_dispatch = Dispatch::local(&invalid, &ledger)?;
+            let error = invalid_dispatch
+                .reader(&ledger, &mut model, "double that", None, &scope, observe)
+                .err()
+                .expect("invalid preference must stop before saving fresh text");
+            assert_eq!(error.to_string(), "unsupported personalization version");
+            assert_eq!(
+                ledger.expected(Namespace::Conversation, conversation)?,
+                scope.root
+            );
+            assert!(ledger
+                .expected(
+                    Namespace::Conversation,
+                    writer::stage(scope.operation, "reader-user")
+                )?
+                .0
+                .is_empty());
+        }
         if case == "lost acknowledgment" {
             ledger
                 .store()
@@ -1733,16 +1764,28 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             assert!(dispatch
                 .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
                 .is_err());
+        } else if case == "local preparation failed" {
+            let mut invalid_dispatch = Dispatch::local(&invalid, &ledger)?;
+            let error = invalid_dispatch
+                .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
+                .err()
+                .expect("invalid preference must fail the submitted turn");
+            assert_eq!(error.to_string(), "unsupported personalization version");
         } else {
             assert!(submission.is_err());
         }
         assert_eq!(model.seen.len(), if case == "current" { 2 } else { 1 });
         drop((dispatch, ledger));
         let reopened = fixture.open()?;
-        assert_eq!(
-            reopened.expected(Namespace::Conversation, user.id)?,
-            original_head
-        );
+        let persisted = reopened
+            .store()
+            .value(Namespace::Conversation, user.id)?
+            .expect("original Reader submission remains");
+        if case == "local preparation failed" {
+            assert_eq!(persisted.parents, original_head.0);
+        } else {
+            assert!(original_head.0.contains(&persisted.revision_id));
+        }
         assert!(reopened
             .append_reader_submission(
                 reopened.expected(Namespace::Conversation, conversation)?,
@@ -1764,6 +1807,20 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
         assert_eq!(users.len(), 1);
         assert_eq!(users[0].id, user.id);
         assert_eq!(users[0].text.as_deref(), Some("double that"));
+        if case == "local preparation failed" {
+            assert_eq!(users[0].outcome, Outcome::Failed);
+            let reasons: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::OutcomeFact(fact) if fact.turn == user.id => Some(&fact.reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                reasons,
+                [&crate::conversation::AttemptReason::RequestFailed]
+            );
+        }
         let answers: Vec<_> = records
             .iter()
             .filter_map(|record| match record {

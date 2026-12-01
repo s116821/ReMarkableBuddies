@@ -598,6 +598,7 @@ pub(super) fn check_typed_reader_on_bound_page(
     prior: (&str, Option<(&str, bool)>),
     original_images: Option<&[String]>,
 ) -> Result<()> {
+    use crate::conversation::{Mode, Outcome, Role, Turn};
     // Model the typed receiving boundary with a verified owner observation.
     // The native keyboard event path is covered separately.
     let crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
@@ -626,9 +627,50 @@ pub(super) fn check_typed_reader_on_bound_page(
         case: Case::Disabled,
     };
     let typed = "Clarify that in one line.";
-    typed_dispatch.reader(ledger, &mut typed_model, typed, None, &scope, &mut || {
-        Ok(visit.clone())
-    })?;
+    let user = crate::writer::stage(scope.operation, "composer-user");
+    let submission = ledger.append_reader_submission(
+        scope.root.clone(),
+        Turn {
+            id: user,
+            conversation,
+            exchange: scope.operation,
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Interpreted,
+            text: Some(typed.into()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: 1,
+            updated_ms: 1,
+            completion: None,
+        },
+    )?;
+    let revision = ledger.expected(Namespace::Conversation, user)?;
+    typed_dispatch.reader_submitted(
+        ledger,
+        &mut typed_model,
+        submission,
+        None,
+        &scope,
+        &mut || Ok(visit.clone()),
+    )?;
+    assert_eq!(ledger.expected(Namespace::Conversation, user)?, revision);
+    let turns: Vec<_> = ledger
+        .inspect(conversation, false)?
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) if turn.exchange == scope.operation => Some(turn),
+            _ => None,
+        })
+        .collect();
+    let [question, draft] = turns.as_slice() else {
+        anyhow::bail!("expected the same submitted User and one answer draft");
+    };
+    assert_eq!(question.id, user);
+    assert_eq!(question.text.as_deref(), Some(typed));
+    assert_eq!(draft.role, Role::Assistant);
+    assert_eq!(draft.text.as_deref(), Some("Typed continuation answer."));
     {
         let frames = calls.borrow();
         let [(parts, images)] = frames.as_slice() else {
@@ -639,6 +681,7 @@ pub(super) fn check_typed_reader_on_bound_page(
         let history = frame["history"]
             .as_array()
             .context("Expected prior Reader history")?;
+        assert!(history.iter().all(|turn| turn["id"] != json!(user)));
         assert!(history.iter().any(|turn| turn["text"] == prior.0));
         if let Some((answer, included)) = prior.1 {
             assert_eq!(
