@@ -878,5 +878,15 @@ fn assert_local_reader_failure(
         reasons,
         [&crate::conversation::AttemptReason::RequestFailed]
     );
+    // The public fact-only API cannot replay a local preparation failure.
+    assert!(ledger
+        .record_attempt_outcome(
+            writer::stage(admitted.operation, "reader-failure"),
+            ledger.expected(Namespace::Conversation, admitted.conversation)?,
+            ledger.expected(Namespace::Conversation, id)?,
+            turn.clone(),
+            crate::conversation::AttemptReason::RequestFailed,
+        )
+        .is_err());
     Ok(())
 }

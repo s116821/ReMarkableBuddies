@@ -343,17 +343,19 @@ impl<'a> Dispatch<'a> {
             Ok(answer) => answer,
             Err(error) => {
                 let refusal = error.downcast_ref::<AnswerRefusal>();
-                let (outcome, reason) =
-                    if refusal == Some(&AnswerRefusal::ProgressFailed) || progress().is_err() {
-                        (Outcome::Canceled, AttemptReason::Canceled)
-                    } else if matches!(
-                        refusal,
-                        Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
-                    ) {
-                        (Outcome::Failed, AttemptReason::ProviderFailure)
-                    } else {
-                        (Outcome::Failed, AttemptReason::RequestFailed)
-                    };
+                let (outcome, reason) = if refusal == Some(&AnswerRefusal::ProgressFailed)
+                    || progress().is_err()
+                {
+                    (Outcome::Canceled, AttemptReason::Canceled)
+                } else if matches!(
+                    refusal,
+                    Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
+                ) {
+                    (Outcome::Failed, AttemptReason::ProviderFailure)
+                } else {
+                    ledger.fail_reader_follow_up_preparation(root, user_heads, persisted_user)?;
+                    return Err(error);
+                };
                 let mut failed = persisted_user;
                 failed.outcome = outcome;
                 ledger.record_attempt_outcome(
