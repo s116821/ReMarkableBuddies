@@ -23,6 +23,8 @@ use std::{
 };
 
 mod drive_credential;
+#[cfg(target_os = "linux")]
+pub(crate) use drive_credential::RefreshWriter;
 
 pub const MAX_INPUT: usize = 16 * 1024;
 pub const MAX_OUTPUT: usize = 16 * 1024;
@@ -317,6 +319,7 @@ fn run_with_provision(
     provision: impl FnOnce(
         Arc<Store>,
         isolated_provision::Request,
+        &Path,
     ) -> std::result::Result<
         isolated_provision::Outcome,
         isolated_provision::Failure,
@@ -383,7 +386,7 @@ fn run_with_provision(
     let Some(path) = config_path else {
         return Report::new(operation, Status::Unavailable);
     };
-    let config = match Config::load(Some(path)) {
+    let config = match Config::load(Some(path.clone())) {
         Ok(config) => config,
         Err(_) => return Report::new(operation, Status::Unavailable),
     };
@@ -432,7 +435,7 @@ fn run_with_provision(
     }
     if let Some(request) = provision_request {
         use isolated_provision::{Failure, State};
-        match provision(store.clone(), request) {
+        match provision(store.clone(), request, &path) {
             Ok(outcome) => {
                 let status = match outcome.outcome {
                     State::RootVerified => Status::Ok,

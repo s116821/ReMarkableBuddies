@@ -430,11 +430,115 @@ fn decode(bytes: &[u8]) -> Checked<Credentials> {
     Ok(credentials)
 }
 
+/// Pins the installer's original file and mode before an isolated OAuth exchange.
+pub(crate) struct RefreshWriter {
+    store: Arc<Store>,
+    config: PathBuf,
+    original: Original,
+}
+
+impl RefreshWriter {
+    pub(crate) fn pin(
+        store: &Arc<Store>,
+        config: &Path,
+        expected: &SyncModeToken,
+        revision: &str,
+    ) -> Option<Self> {
+        let mode = store.sync_mode_snapshot().ok()?;
+        if mode.token != *expected || !matches!(mode.mode, Some(SyncMode::IsolatedBackup { .. })) {
+            return None;
+        }
+        let original = observe(config, store, mode).ok()?.original;
+        if !matches!(&original.slot, Slot::Present { sha256, .. } if sha256 == revision) {
+            return None;
+        }
+        Some(Self {
+            store: store.clone(),
+            config: config.to_owned(),
+            original,
+        })
+    }
+
+    pub(crate) fn rotate(&mut self, replacement: &str) -> Checked<String> {
+        if !ascii_secret(replacement, 16_384) {
+            return Err(Status::InvalidInput);
+        }
+        let (observed, revision) = self.store.with_credential_mode(|read_mode| {
+            let current = || {
+                let mode = read_mode().map_err(|_| Status::Unavailable)?;
+                observe(&self.config, &self.store, mode)
+            };
+            let before = current()?;
+            if before.original != self.original {
+                return Err(Status::Conflict);
+            }
+            let Slot::Present { sha256, .. } = &before.original.slot else {
+                return Err(Status::Conflict);
+            };
+            let raw = crate::config::read_secret_file(&before.target)
+                .map_err(|_| Status::Unavailable)?;
+            if digest(&raw) != *sha256 {
+                return Err(Status::Conflict);
+            }
+            let mut installed = decode(&raw)?;
+            if installed.scopes != [APP_SCOPE] {
+                return Err(Status::Unsupported);
+            }
+            installed.refresh_token = replacement.to_owned();
+            let bytes = serde_json::to_vec(&installed).map_err(|_| Status::InvalidInput)?;
+            if bytes.len() > MAX_CREDENTIAL {
+                return Err(Status::InvalidInput);
+            }
+            let revision = digest(&bytes);
+            let mode = before.mode.ok_or(Status::Conflict)?;
+            let mut attempted = false;
+            leaf::publish(
+                &before.target,
+                leaf::Mutation::Replace(&bytes, mode),
+                || {
+                    (current()?.original == self.original)
+                        .then_some(())
+                        .ok_or(Status::Conflict)
+                },
+                |_| Ok(()),
+                &mut attempted,
+            )?;
+            let after = current()?;
+            if after.mode != Some(mode)
+                || !after.original.same_custody(&self.original)
+                || !matches!(&after.original.slot, Slot::Present { sha256, .. } if *sha256 == revision)
+            {
+                return Err(Status::Unavailable);
+            }
+            Ok((after.original, revision))
+        }).map_err(|_| Status::Unavailable)??;
+        self.original = observed;
+        Ok(revision)
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.store
+            .with_credential_mode(|read_mode| {
+                read_mode()
+                    .ok()
+                    .and_then(|mode| observe(&self.config, &self.store, mode).ok())
+                    .is_some_and(|seen| seen.original == self.original)
+            })
+            .unwrap_or(false)
+    }
+}
+
 fn unix_seconds() -> Checked<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .map_err(|_| Status::Unavailable)
+}
+
+fn ascii_secret(text: &str, maximum: usize) -> bool {
+    !text.is_empty()
+        && text.len() <= maximum
+        && text.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
 }
 
 fn credential_bytes(encoded: &str, binding: &str, collection: Uuid) -> Checked<(Vec<u8>, u64)> {
@@ -451,11 +555,6 @@ fn credential_bytes(encoded: &str, binding: &str, collection: Uuid) -> Checked<(
     let value: Credentials = serde_json::from_value(raw).map_err(|_| Status::InvalidInput)?;
     value.validate().map_err(|_| Status::InvalidInput)?;
     let current_seconds = unix_seconds()?;
-    let ascii_secret = |text: &str, maximum: usize| {
-        !text.is_empty()
-            && text.len() <= maximum
-            && text.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
-    };
     if value.collection != collection
         || value.binding_digest() != binding
         || value.scopes != [APP_SCOPE]

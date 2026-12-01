@@ -35,6 +35,10 @@ struct Model {
     expire_once: bool,
     lose_marker_once: bool,
     about_status: Option<u16>,
+    transient_about_failures: usize,
+    drop_about_body: bool,
+    next_token_ttl: Option<u64>,
+    rotating_refresh: Option<&'static str>,
     lose_root_once: bool,
     observer: Option<RequestObserver>,
 }
@@ -97,10 +101,14 @@ impl Wire {
             },
         )
         .unwrap();
+        self.reopen_client(credential_path)
+    }
+    pub fn reopen_client(&self, credential_path: PathBuf) -> GoogleDrive {
         let mut client = GoogleDrive::open(credential_path).unwrap();
         client.api = format!("{}/drive/v3", self.base);
         client.upload_api = format!("{}/upload/drive/v3", self.base);
         client.token_url = format!("{}/token", self.base);
+        client.token_info_url = format!("{}/tokeninfo", self.base);
         client
     }
     pub fn install_grant(&self, credential_path: PathBuf, group: Uuid) -> String {
@@ -143,6 +151,22 @@ impl Wire {
     }
     pub fn about_status(&self, status: u16) {
         self.model.lock().unwrap().about_status = Some(status);
+    }
+    #[cfg(target_os = "linux")]
+    pub fn rotate_refresh_once(&self) {
+        self.model.lock().unwrap().rotating_refresh = Some("shared-wire-refresh");
+    }
+    #[cfg(target_os = "linux")]
+    pub fn fail_about_reads(&self, count: usize) {
+        self.model.lock().unwrap().transient_about_failures = count;
+    }
+    #[cfg(target_os = "linux")]
+    pub fn truncate_about_once(&self) {
+        self.model.lock().unwrap().drop_about_body = true;
+    }
+    #[cfg(target_os = "linux")]
+    pub fn expire_next_bearer(&self) {
+        self.model.lock().unwrap().next_token_ttl = Some(1);
     }
     pub fn slot(&self, binding: &slot::SlotBinding, id: &str, bytes: Vec<u8>) {
         self.object(id, binding.group, bytes.clone());
@@ -236,9 +260,33 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
     let mut model = model.lock().unwrap();
     model.requests.push(first.into());
     let mut extra = Vec::<(String, String)>::new();
-    let (status, response) = if method == "GET" && path == "/drive/v3/about" {
+    let (status, response) = if method == "POST" && path == "/tokeninfo" {
+        assert_eq!(
+            header("authorization").as_deref(),
+            Some("Bearer shared-wire-token")
+        );
         (
-            model.about_status.unwrap_or(200),
+            200,
+            serde_json::to_vec(
+                &json!({"aud":"shared-wire-app","expires_in":"3600","scope":APP_SCOPE}),
+            )
+            .unwrap(),
+        )
+    } else if method == "GET" && path == "/drive/v3/about" {
+        if std::mem::take(&mut model.drop_about_body) {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{")
+                .unwrap();
+            return;
+        }
+        let status = if model.transient_about_failures > 0 {
+            model.transient_about_failures -= 1;
+            503
+        } else {
+            model.about_status.unwrap_or(200)
+        };
+        (
+            status,
             serde_json::to_vec(&json!({"user":{"permissionId":"shared-wire-account"}})).unwrap(),
         )
     } else if method == "GET" && path == "/drive/v3/files/generateIds" {
@@ -445,13 +493,28 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
             (404, b"{}".to_vec())
         }
     } else if method == "POST" && path == "/token" {
-        (
-            200,
-            serde_json::to_vec(
-                &json!({"access_token":"shared-wire-token","expires_in":3600,"scope":APP_SCOPE}),
-            )
-            .unwrap(),
-        )
+        let mut reply =
+            json!({"access_token":"shared-wire-token","expires_in":3600,"scope":APP_SCOPE});
+        let mut status = 200;
+        if let Some(expected) = model.rotating_refresh {
+            let sent = std::str::from_utf8(body)
+                .unwrap()
+                .split('&')
+                .find_map(|field| field.strip_prefix("refresh_token="));
+            if sent != Some(expected) {
+                status = 400;
+                reply = json!({"error":"invalid_grant"});
+            } else if expected == "shared-wire-refresh" {
+                model.rotating_refresh = Some("wire-replacement");
+                reply["refresh_token"] = json!("wire-replacement");
+                reply["access_token"] = json!("wire-new-bearer");
+                reply["expires_in"] = json!(7200);
+            }
+        }
+        if let Some(ttl) = model.next_token_ttl.take() {
+            reply["expires_in"] = json!(ttl);
+        }
+        (status, serde_json::to_vec(&reply).unwrap())
     } else {
         panic!("unexpected shared wire request: {first}")
     };
