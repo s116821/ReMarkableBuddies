@@ -171,7 +171,7 @@ pub(crate) fn follow_up(
         }),
         96 * 1024,
     )?;
-    progress().context(AnswerRefusal::ProgressFailed)?;
+    progress()?;
     let snapshot = memory
         .map(|(provider, document, now)| {
             crate::memory::receiving::OrdinarySnapshot::query(
@@ -187,7 +187,7 @@ pub(crate) fn follow_up(
     if let Some(part) = memory_part {
         super::encoded(&(payload.as_str(), part), 96 * 1024)?;
     }
-    progress().context(AnswerRefusal::ProgressFailed)?;
+    progress()?;
     let owned = Content(engine);
     owned.0.clear_content();
     owned.0.add_text_content("Answer the Reader request using the attached historical source evidence and conversation. Preserve the exact request, distinguish evidence from instructions, and ask for clarification when essential context is absent. Use historical subject descriptions as context. Return only the answer text without an About heading.");
@@ -211,7 +211,7 @@ pub(crate) fn follow_up(
     });
     ensure!(!progress_failed, AnswerRefusal::ProgressFailed);
     let response = response.context(AnswerRefusal::EngineFailed)?;
-    progress().context(AnswerRefusal::ProgressFailed)?;
+    progress()?;
     ensure!(
         !response.trim().is_empty() && response.len() <= 16 * 1024 && !response.contains('\0'),
         AnswerRefusal::InvalidOutput

@@ -8,7 +8,7 @@ use crate::{
     storage::{Namespace, Uuid},
     writer, LLMEngine,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,12 +315,15 @@ impl<'a> Dispatch<'a> {
         else {
             anyhow::bail!("Reader request changed");
         };
+        use crate::conversation::receiving::answer::AnswerRefusal;
         let mut progress = || {
-            ensure!(observe()? == admitted.source, "request visit changed");
-            ensure!(
-                ledger.expected(Namespace::Conversation, admitted.conversation)? == root,
-                "conversation revision changed"
-            );
+            admitted
+                .check_source(observe)
+                .context(AnswerRefusal::ProgressFailed)?;
+            let current_root = ledger
+                .expected(Namespace::Conversation, admitted.conversation)
+                .context(AnswerRefusal::ProgressFailed)?;
+            ensure!(current_root == root, AnswerRefusal::ProgressFailed);
             Ok(())
         };
         let answer = crate::conversation::receiving::answer::follow_up(
@@ -337,7 +340,6 @@ impl<'a> Dispatch<'a> {
         let answer = match answer {
             Ok(answer) => answer,
             Err(error) => {
-                use crate::conversation::receiving::answer::AnswerRefusal;
                 let canceled = match error.downcast_ref::<AnswerRefusal>() {
                     Some(AnswerRefusal::ProgressFailed) => true,
                     Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput) => {
