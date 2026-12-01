@@ -1917,7 +1917,7 @@ impl ResidentSourceOwner {
                     && self.installed_output_selected()
                     && binding.receipt().acquisition.is_inserted() =>
             {
-                match backend.watch_reader_save(&runtime, &target) {
+                match backend.watch_reader_save(&runtime, &target, binding) {
                     Ok(watch) => watch.map(|watch| (watch, answer, binding.binding_revision())),
                     Err(_) => {
                         log::debug!("Resident Reader save witness could not be armed");
@@ -3645,6 +3645,7 @@ pub(crate) mod tests {
             &self,
             _: &RuntimeIdentity,
             facts: &ReaderFacts,
+            _: &HistoricalPageAssociation,
         ) -> Result<Option<Box<dyn crate::workflow::resident_output::ReaderSaveObservation>>>
         {
             let Some(scene) = &self.saved_reader_scene else {

@@ -125,6 +125,7 @@ pub trait ResidentOutputBackend {
         &self,
         _runtime: &RuntimeIdentity,
         _facts: &ReaderFacts,
+        _binding: &HistoricalPageAssociation,
     ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
         Ok(None)
     }

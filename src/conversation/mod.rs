@@ -1527,7 +1527,8 @@ impl Ledger {
                         && saved.receipt.observed_document == observation.document
                         && saved.receipt.observed_page == observation.page
                         && saved.receipt.source.session == observation.session
-                        && saved.receipt.source.capability_revision == observation.capability_revision),
+                        && saved.receipt.source.capability_revision == observation.capability_revision
+                        && observation.content_revision.as_ref().is_some_and(|revision| revision != &saved.receipt.persisted_revision)),
             "Reader save binding changed"
         );
         let fact_id = Self::attempt_outcome_id(pending.operation);
@@ -1558,6 +1559,11 @@ impl Ledger {
             "Reader save pending assistant changed"
         );
         turn.outcome = Outcome::Completed;
+        let now: u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        turn.updated_ms = turn.updated_ms.max(now);
         turn.completion = Some(CompletionEvidence {
             native_operation: pending.operation,
             exact_text: answer.into(),

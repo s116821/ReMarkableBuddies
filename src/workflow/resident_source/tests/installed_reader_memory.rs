@@ -572,8 +572,8 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
         conversation,
         document,
         buddy,
-        QUESTION,
-        &original_images,
+        (QUESTION, None),
+        Some(&original_images),
     )?;
     let records = ledger.inspect(conversation, false)?;
     assert_eq!(

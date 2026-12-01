@@ -656,13 +656,18 @@ impl ResidentOutputBackend for NativeOutputBackend {
         &self,
         runtime: &RuntimeIdentity,
         target: &ReaderFacts,
+        binding: &HistoricalPageAssociation,
     ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
         let OutputPin::Installed(pin) = self.pin.as_ref() else {
             return Ok(None);
         };
         pin.current()?;
         ensure!(pin.admits(runtime), "Reader save runtime differs");
-        Ok(Some(Box::new(saved_reader::Watch::new(runtime, target)?)))
+        Ok(Some(Box::new(saved_reader::Watch::new(
+            runtime,
+            target,
+            &binding.receipt().persisted_revision,
+        )?)))
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1392,6 +1397,7 @@ mod saved_reader {
         path: PathBuf,
         owner: crate::workflow::history::Owner,
         runtime: RuntimeIdentity,
+        baseline: String,
     }
 
     fn current_owner(runtime: &RuntimeIdentity) -> Result<crate::workflow::history::Owner> {
@@ -1410,7 +1416,11 @@ mod saved_reader {
     }
 
     impl Watch {
-        pub(super) fn new(runtime: &RuntimeIdentity, target: &ReaderFacts) -> Result<Self> {
+        pub(super) fn new(
+            runtime: &RuntimeIdentity,
+            target: &ReaderFacts,
+            binding_revision: &str,
+        ) -> Result<Self> {
             let owner = current_owner(runtime)?;
             ensure!(
                 owner.document == target.page().document.to_string()
@@ -1430,17 +1440,20 @@ mod saved_reader {
                     | Event::IN_DELETE_SELF
                     | Event::IN_MOVE_SELF,
             )?;
+            let before = NativeOutputBackend::page_file(target)?;
+            let baseline = crate::storage::digest(&before);
             ensure!(
-                std::fs::symlink_metadata(&path)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                baseline == binding_revision
+                    && crate::device::native_text::recognizes_ink_only(&before)?
                     && current_owner(runtime)? == owner,
-                "Reader save target has a scene or the visit changed before typing"
+                "Reader save baseline or visit changed before typing"
             );
             Ok(Self {
                 events,
                 path,
                 owner,
                 runtime: runtime.clone(),
+                baseline,
             })
         }
     }
@@ -1481,6 +1494,10 @@ mod saved_reader {
                 "Reader save visit changed"
             );
             let bytes = NativeOutputBackend::read_native_file(&self.path, 16 * 1024 * 1024)?;
+            let revision = crate::storage::digest(&bytes);
+            if revision == self.baseline {
+                return Ok(None);
+            }
             let text = crate::device::native_text::read(&bytes)?.text();
             ensure!(
                 current_owner(&self.runtime)? == self.owner,
@@ -1492,12 +1509,16 @@ mod saved_reader {
                 ensure!(expected.starts_with(&text), "Reader save text differs");
                 return Ok(None);
             }
+            ensure!(
+                matches!(self.events.read_events(), Err(Errno::EAGAIN)),
+                "Reader save changed during readback or event continuity was lost"
+            );
             Ok(Some(SourceObservation {
                 document: self.owner.document.parse()?,
                 page: self.owner.page.parse()?,
                 session: format!("{}:{}", self.runtime.boot, self.owner.session),
                 visit: self.owner.visit.clone(),
-                content_revision: Some(crate::storage::digest(&bytes)),
+                content_revision: Some(revision),
                 order_revision: None,
                 capability_revision: hex(&self.runtime.profile_sha256),
                 evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1".into(),
