@@ -2495,7 +2495,11 @@ fn check_ordinary_submissions(
         );
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
-        let mode = "reconnect-source-handoff-open-first";
+        let mode = if saved_readback.is_some() {
+            "reconnect-source-handoff-open-first-delayed-save"
+        } else {
+            "reconnect-source-handoff-open-first"
+        };
         let base =
             std::env::temp_dir().join(format!("open-before-model-{}", ConversationId::new_v4()));
         let raw = serde_json::json!({
