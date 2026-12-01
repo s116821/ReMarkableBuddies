@@ -244,9 +244,13 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
     let ledger = fixture.open()?;
     let conversation = Uuid::new_v4();
     ledger.create(conversation, Uuid::new_v4(), 1)?;
-    let source = fixture_source(scenario.document.document);
-    let mut observe = || Ok(source.clone());
+    let mut source = fixture_source(scenario.document.document);
     let (attachments, associations) = seed_shared_images(&ledger, conversation, &source)?;
+    // Separate the output visit from the independently retained image sources.
+    source.session = "synthetic-saved-reply-session".into();
+    source.visit = "synthetic-saved-reply-visit".into();
+    source.content_revision = Some("synthetic-saved-reply-readback".into());
+    let mut observe = || Ok(source.clone());
     let config: Config = serde_json::from_value(
         json!({"personalization":{"enabled":true,"text":scenario.preference}}),
     )?;
@@ -301,16 +305,17 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         &mut observe,
     )?;
     let output = scope(&ledger, conversation, &source)?;
+    let reader_evidence = crate::conversation::CompletionEvidence {
+        native_operation: output.operation,
+        exact_text: first_reply.clone(),
+        observation: source.clone(),
+        procedure: "combined-simulator-readback".into(),
+    };
     dispatch.record_output(
         &ledger,
         &output,
         &reader_draft,
-        crate::conversation::CompletionEvidence {
-            native_operation: output.operation,
-            exact_text: first_reply.clone(),
-            observation: source.clone(),
-            procedure: "combined-simulator-readback".into(),
-        },
+        reader_evidence.clone(),
         &mut observe,
     )?;
     ensure!(
@@ -417,13 +422,25 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             payload["request"] == *request && payload["historical_images"] == associations,
             "request or image associations changed"
         );
-        let history: Vec<Turn> = serde_json::from_value(payload["history"].clone())?;
+        let history = payload["history"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("provider history absent"))?;
+        ensure!(
+            !text[2].contains("synthetic-saved-reply-"),
+            "provider request {index} contained saved device readback"
+        );
         ensure!(
             history
                 .iter()
-                .filter_map(|turn| turn.text.clone())
+                .all(|turn| turn.get("completion").is_none_or(Value::is_null)),
+            "provider request {index} contained saved completion evidence"
+        );
+        ensure!(
+            history
+                .iter()
+                .filter_map(|turn| turn["text"].as_str())
                 .collect::<Vec<_>>()
-                == expected,
+                == expected.iter().map(String::as_str).collect::<Vec<_>>(),
             "history changed"
         );
         expected.push(request.clone());
@@ -437,8 +454,16 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         engine.seen[0].0[0] == engine.seen[2].0[0] && engine.seen[0].0[0] != engine.seen[1].0[0],
         "receiver presets changed"
     );
-    let users: Vec<_> = ledger
-        .inspect(conversation, false)?
+    let records = ledger.inspect(conversation, false)?;
+    ensure!(
+        records
+            .iter()
+            .any(|record| matches!(record, Record::Turn(turn)
+            if turn.outcome == Outcome::Completed
+                && turn.completion.as_ref() == Some(&reader_evidence))),
+        "saved Reader evidence changed"
+    );
+    let users: Vec<_> = records
         .into_iter()
         .filter_map(|record| match record {
             Record::Turn(turn) if turn.role == Role::User => turn.text,
