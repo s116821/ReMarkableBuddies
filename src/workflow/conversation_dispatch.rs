@@ -8,7 +8,7 @@ use crate::{
     storage::{Namespace, Uuid},
     writer, LLMEngine,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +242,9 @@ impl<'a> Dispatch<'a> {
         admitted: &RequestScope,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
+        use crate::conversation::receiving::answer::AnswerRefusal;
+        use anyhow::Context;
+
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         ensure!(
@@ -315,7 +318,6 @@ impl<'a> Dispatch<'a> {
         else {
             anyhow::bail!("Reader request changed");
         };
-        use crate::conversation::receiving::answer::AnswerRefusal;
         let mut progress = || {
             admitted
                 .check_source(observe)
