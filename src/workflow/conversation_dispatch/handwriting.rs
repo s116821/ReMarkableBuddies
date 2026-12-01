@@ -449,7 +449,9 @@ impl PreparedConfirmation {
         );
         if let Some(captured) = &self.captured {
             captured.with_current(ledger.store(), || Ok(()))?;
+            self.scope.check(ledger, observe)?;
         } else {
+            self.scope.check(ledger, observe)?;
             resolve(ledger, &self.scope, &self.image)?;
         }
         if let Some((id, revision)) = self.normalized_source {
@@ -458,7 +460,6 @@ impl PreparedConfirmation {
                 "normalized interpretation changed"
             );
         }
-        self.scope.check(ledger, observe)?;
         Ok(ConfirmationReport {
             report: self
                 .owner
