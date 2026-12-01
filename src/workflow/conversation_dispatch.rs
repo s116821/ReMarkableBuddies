@@ -466,18 +466,16 @@ impl<'a> Dispatch<'a> {
             let bound_page = installed_binding
                 .as_ref()
                 .map(|binding| {
-                    ledger
-                        .bound_resident_reader_capture(persisted_user, binding.receipt())
-                        .map(|source| source.map(crate::conversation::Record::ResidentCapture))
+                    ledger.bound_reader_followup_context(persisted_user, binding.receipt())
                 })
                 .transpose()?;
             #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
-            let bound_page: Option<Option<crate::conversation::Record>> = {
+            let bound_page: Option<crate::conversation::ContextView> = {
                 let _ = installed_binding;
                 None
             };
             let memory_document = match &bound_page {
-                Some(None) => None,
+                Some(page) if page.resident_captures.is_empty() => None,
                 _ => Some(admitted.source.document),
             };
             crate::conversation::receiving::answer::follow_up(
@@ -485,9 +483,7 @@ impl<'a> Dispatch<'a> {
                 engine,
                 &context,
                 request,
-                bound_page
-                    .as_ref()
-                    .map(|source| (persisted_user, source.as_ref())),
+                bound_page.as_ref(),
                 &preference,
                 self.memory
                     .as_deref()

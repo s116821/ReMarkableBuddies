@@ -1700,6 +1700,129 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
     Ok(model.seen.len())
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn typed_reader_uses_the_corrected_target_on_its_bound_source_page() -> Result<()> {
+    use crate::conversation::{
+        target::{geometry::Geometry, Candidate, Understanding},
+        target_source::tests::{fixture, user},
+        BindingAcquisition, BindingReceipt, ExpectedHeads, TargetChange,
+    };
+
+    let (_files, ledger, conversation, _) = fixture();
+    let source = fixture_source(Uuid::new_v4());
+    let page_image = |tone| -> Result<Vec<u8>> {
+        let mut png = Cursor::new(Vec::new());
+        image::GrayImage::from_pixel(12, 20, image::Luma([tone]))
+            .write_to(&mut png, image::ImageFormat::Png)?;
+        Ok(png.into_inner())
+    };
+    let (capture, _) = resident::seed(&ledger, conversation, &source, page_image(41)?)?;
+    let buddy = Uuid::new_v4();
+    let page_order = vec![source.page, buddy];
+    let operation = Uuid::new_v4();
+    let root = || ledger.expected(Namespace::Conversation, conversation);
+    ledger.bind(
+        operation,
+        root()?,
+        ExpectedHeads::default(),
+        BindingReceipt {
+            operation,
+            conversation,
+            request_fingerprint: "typed-follow-up".into(),
+            adapter_fingerprint: "11".repeat(32),
+            source: source.clone(),
+            intended_target: Some(buddy),
+            observed_document: source.document,
+            observed_page: buddy,
+            expected_order: page_order.clone(),
+            observed_order: page_order,
+            persisted_revision: "saved".into(),
+            observed_ms: 3,
+            evidence_origin: "installed-native-guarded-v1".into(),
+            acquisition: BindingAcquisition::ExistingAdjacent,
+        },
+    )?;
+    let visit = SourceObservation {
+        page: buddy,
+        ..source.clone()
+    };
+    let config = Config::default();
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
+    let mut ask = || -> Result<(Value, Vec<String>)> {
+        let scope = scope(&ledger, conversation, &visit)?;
+        let request = Turn {
+            id: writer::stage(scope.operation, "composer-user"),
+            exchange: scope.operation,
+            text: Some("What was the circled expression?".into()),
+            ..user(conversation)
+        };
+        let saved = ledger.append_reader_submission(scope.root.clone(), request)?;
+        let mut model = Model {
+            replies: ["24 / 6".to_owned()].into(),
+            ..Default::default()
+        };
+        dispatch.reader_submitted(&ledger, &mut model, saved, None, &scope, &mut || {
+            Ok(visit.clone())
+        })?;
+        let [(parts, images)] = model.seen.as_slice() else {
+            anyhow::bail!("expected one follow-up")
+        };
+        Ok((serde_json::from_str(&parts[1])?, images.clone()))
+    };
+    // The fixture's earlier target belongs to another page in this conversation.
+    let (before, attached) = ask()?;
+    assert!(before.get("targets").is_none());
+    assert!(!attached.is_empty());
+
+    let candidate = Candidate {
+        subject: "24 / 8".into(),
+        geometry: Some(Geometry {
+            components: vec![vec![[0, 0], [500000, 0], [500000, 500000], [0, 500000]]],
+        }),
+        understanding: Understanding::Interpreted,
+    };
+    ledger.change_target(
+        Uuid::new_v4(),
+        root()?,
+        user(conversation),
+        &TargetChange::Retarget {
+            source: capture.id,
+            candidate,
+        },
+    )?;
+    let initial = ledger
+        .current_resident_writer_target(conversation, source.document, source.page)?
+        .expect("original circled expression");
+    ledger.change_target(
+        Uuid::new_v4(),
+        root()?,
+        user(conversation),
+        &TargetChange::CorrectSubject {
+            target: initial.clone(),
+            subject: "24 / 6".into(),
+        },
+    )?;
+    let corrected = ledger
+        .current_resident_writer_target(conversation, source.document, source.page)?
+        .expect("corrected circled expression");
+    assert_ne!(initial.revision, corrected.revision);
+
+    // A later capture of this page does not change which frame the correction describes.
+    resident::seed(&ledger, conversation, &source, page_image(97)?)?;
+    let (followup, images) = ask()?;
+    let targets = followup["targets"]
+        .as_array()
+        .expect("saved target must reach the model");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["reference"], json!(corrected));
+    assert_eq!(targets[0]["target"]["candidate"]["subject"], "24 / 6");
+    assert_eq!(followup["target_uses"][0]["action"], "inherit");
+    assert!(followup["target_uses"][0]["about"].is_null());
+    assert_eq!(images, attached);
+    Ok(())
+}
+
 #[test]
 fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result<()> {
     for case in [
