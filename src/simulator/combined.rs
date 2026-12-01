@@ -1829,6 +1829,7 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
         "current",
         "stale",
         "writer",
+        "reopened store",
         "lost acknowledgment",
         "local preparation failed",
     ] {
@@ -1927,6 +1928,7 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
         assert!(ledger
             .append_reader_submission(scope.root.clone(), user.clone())
             .is_err());
+        let mut submitted_before_close = None;
         if case == "current" {
             let answer = dispatch.reader_submitted(
                 &ledger,
@@ -1975,6 +1977,8 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
                 .err()
                 .expect("a Writer turn must stay out of the Reader provider");
             assert_eq!(error.to_string(), "invalid Reader submission");
+        } else if case == "reopened store" {
+            submitted_before_close = Some(submission?);
         } else if case == "stale" {
             ledger.append(
                 Uuid::new_v4(),
@@ -2003,6 +2007,9 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
         assert_eq!(model.seen.len(), if case == "current" { 2 } else { 1 });
         drop((dispatch, ledger));
         let reopened = fixture.open()?;
+        if let Some(submitted) = submitted_before_close {
+            assert!(submitted.check_current(&reopened).is_err());
+        }
         let persisted = reopened
             .store()
             .value(Namespace::Conversation, user.id)?
