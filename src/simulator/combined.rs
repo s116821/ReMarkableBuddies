@@ -444,8 +444,10 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("provider history absent"))?;
         ensure!(
-            history.iter().all(|turn| turn.get("completion").is_none()),
-            "provider request {index} contained saved completion evidence"
+            history
+                .iter()
+                .all(|turn| turn.get("completion") == Some(&Value::Null)),
+            "provider request {index} did not use the null completion placeholder"
         );
         if index > 0 {
             // A custom scenario can also reuse the reply text in a later turn.

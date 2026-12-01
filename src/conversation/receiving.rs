@@ -38,6 +38,7 @@ pub(crate) struct ModelHistoryTurn<'a> {
     correction_of: Option<Uuid>,
     created_ms: u64,
     updated_ms: u64,
+    completion: (),
 }
 
 pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
@@ -56,6 +57,8 @@ pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
             correction_of: turn.correction_of,
             created_ms: turn.created_ms,
             updated_ms: turn.updated_ms,
+            // Preserve the provider field as JSON null without exposing the receipt.
+            completion: (),
         })
         .collect()
 }
