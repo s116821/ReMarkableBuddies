@@ -192,7 +192,7 @@ pub(crate) fn follow_up(
     };
     let mut payload = serde_json::json!({
         "request":request,
-        "history":context.turns,
+        "history":super::model_history(&context.turns),
         "normalized_text":source_view.normalized_text,
         "archived_sources":source_view.archived_sources,
         "historical_images":images.associations,
