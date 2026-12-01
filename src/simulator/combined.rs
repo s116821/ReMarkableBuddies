@@ -244,9 +244,13 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
     let ledger = fixture.open()?;
     let conversation = Uuid::new_v4();
     ledger.create(conversation, Uuid::new_v4(), 1)?;
-    let source = fixture_source(scenario.document.document);
-    let mut observe = || Ok(source.clone());
+    let mut source = fixture_source(scenario.document.document);
     let (attachments, associations) = seed_shared_images(&ledger, conversation, &source)?;
+    // Separate the output visit from the independently retained image sources.
+    source.session = "synthetic-saved-reply-session".into();
+    source.visit = "synthetic-saved-reply-visit".into();
+    source.content_revision = Some("synthetic-saved-reply-readback".into());
+    let mut observe = || Ok(source.clone());
     let config: Config = serde_json::from_value(
         json!({"personalization":{"enabled":true,"text":scenario.preference}}),
     )?;
@@ -301,16 +305,17 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         &mut observe,
     )?;
     let output = scope(&ledger, conversation, &source)?;
+    let reader_evidence = crate::conversation::CompletionEvidence {
+        native_operation: output.operation,
+        exact_text: first_reply.clone(),
+        observation: source.clone(),
+        procedure: "combined-simulator-readback".into(),
+    };
     dispatch.record_output(
         &ledger,
         &output,
         &reader_draft,
-        crate::conversation::CompletionEvidence {
-            native_operation: output.operation,
-            exact_text: first_reply.clone(),
-            observation: source.clone(),
-            procedure: "combined-simulator-readback".into(),
-        },
+        reader_evidence.clone(),
         &mut observe,
     )?;
     ensure!(
@@ -326,6 +331,23 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             .is_err(),
         "stale Reader request accepted"
     );
+    drop(dispatch);
+    drop(ledger);
+    let ledger = fixture.open()?;
+    let saved_reader = ledger
+        .inspect(conversation, false)?
+        .into_iter()
+        .find_map(|record| match record {
+            Record::Turn(turn)
+                if turn.outcome == Outcome::Completed
+                    && turn.completion.as_ref() == Some(&reader_evidence) =>
+            {
+                Some(turn)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("saved Reader evidence missing after reopen"))?;
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
     let current = scope(&ledger, conversation, &source)?;
     let generation = writer::Request::Generate {
         conversation,
@@ -404,6 +426,7 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         "unexpected operation count"
     );
     let mut expected = vec!["Earlier image question?".to_owned(); 2];
+    let saved_reader_id = json!(saved_reader.id);
     let preference_part =
         crate::config::personalization::receiving_prompt_part(&config.personalization.text);
     for (index, ((text, images), request)) in engine.seen.iter().zip(&scenario.requests).enumerate()
@@ -417,13 +440,56 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             payload["request"] == *request && payload["historical_images"] == associations,
             "request or image associations changed"
         );
-        let history: Vec<Turn> = serde_json::from_value(payload["history"].clone())?;
+        let history = payload["history"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("provider history absent"))?;
         ensure!(
             history
                 .iter()
-                .filter_map(|turn| turn.text.clone())
+                .all(|turn| turn.get("completion") == Some(&Value::Null)),
+            "provider request {index} did not use the null completion placeholder"
+        );
+        if index > 0 {
+            // A custom scenario can also reuse the reply text in a later turn.
+            let expected_copies = expected.iter().filter(|text| *text == &first_reply).count();
+            ensure!(
+                history
+                    .iter()
+                    .filter(|turn| turn["text"].as_str() == Some(first_reply.as_str()))
+                    .count()
+                    == expected_copies,
+                "provider request {index} repeated or omitted the saved Reader answer"
+            );
+            let prior = history
+                .iter()
+                .find(|turn| turn["id"] == saved_reader_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("provider request {index} omitted the prior turn")
+                })?;
+            ensure!(
+                prior["created_ms"] == saved_reader.created_ms
+                    && prior["updated_ms"] == saved_reader.updated_ms,
+                "provider request {index} changed the saved Reader timestamps"
+            );
+        }
+        ensure!(
+            history.iter().all(|turn| {
+                turn.get("sources").is_some()
+                    && turn.get("correction_of").is_some()
+                    && turn["conversation"] == json!(conversation)
+                    && turn["id"].is_string()
+                    && turn["exchange"].is_string()
+                    && turn["role"].is_string()
+                    && turn["mode"].is_string()
+            }),
+            "provider request {index} has the wrong history fields"
+        );
+        ensure!(
+            history
+                .iter()
+                .filter_map(|turn| turn["text"].as_str())
                 .collect::<Vec<_>>()
-                == expected,
+                == expected.iter().map(String::as_str).collect::<Vec<_>>(),
             "history changed"
         );
         expected.push(request.clone());
@@ -437,8 +503,8 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         engine.seen[0].0[0] == engine.seen[2].0[0] && engine.seen[0].0[0] != engine.seen[1].0[0],
         "receiver presets changed"
     );
-    let users: Vec<_> = ledger
-        .inspect(conversation, false)?
+    let records = ledger.inspect(conversation, false)?;
+    let users: Vec<_> = records
         .into_iter()
         .filter_map(|record| match record {
             Record::Turn(turn) if turn.role == Role::User => turn.text,
