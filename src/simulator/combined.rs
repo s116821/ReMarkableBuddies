@@ -1828,6 +1828,7 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
     for case in [
         "current",
         "stale",
+        "writer",
         "lost acknowledgment",
         "local preparation failed",
     ] {
@@ -1868,7 +1869,11 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             exchange: scope.operation,
             sequence: 0,
             role: Role::User,
-            mode: Mode::Reader,
+            mode: if case == "writer" {
+                Mode::Writer
+            } else {
+                Mode::Reader
+            },
             outcome: Outcome::Interpreted,
             text: Some("double that".into()),
             sources: vec![],
@@ -1908,7 +1913,7 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
                 .store()
                 .set_fault(crate::storage::Fault::AfterCommit)?;
         }
-        let submission = ledger.append_reader_submission(scope.root.clone(), user.clone());
+        let submission = ledger.append_submitted_user(scope.root.clone(), user.clone());
         let original_head = ledger.expected(Namespace::Conversation, user.id)?;
         assert_eq!(original_head.0.len(), 1);
         assert!(ledger
@@ -1956,6 +1961,12 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
                 .record_output(&ledger, &answer_scope, &answer, observed, observe)
                 .is_err());
             assert!(answer.generated_turn(&ledger).is_err());
+        } else if case == "writer" {
+            let error = dispatch
+                .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
+                .err()
+                .expect("a Writer turn must stay out of the Reader provider");
+            assert_eq!(error.to_string(), "invalid Reader submission");
         } else if case == "stale" {
             ledger.append(
                 Uuid::new_v4(),

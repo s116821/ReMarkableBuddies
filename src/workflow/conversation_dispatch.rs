@@ -5,11 +5,9 @@ pub(crate) mod handwriting;
 use crate::{
     config::Config,
     conversation::{
-        evidence::{FollowupEvidence, ReaderSubmission},
-        receiving::ReceivingBudget,
-        resolution::SourceDirective,
-        ContextBudget, ExpectedHeads, Ledger, Mode, Outcome, Record, Role, SourceObservation, Turn,
-        TurnRange,
+        evidence::FollowupEvidence, receiving::ReceivingBudget, resolution::SourceDirective,
+        ContextBudget, ExpectedHeads, Ledger, Mode, Outcome, Record, Role, SourceObservation,
+        SubmittedUser, Turn, TurnRange,
     },
     device::interaction::Interaction,
     retrieval::{
@@ -70,7 +68,7 @@ pub struct Dispatch<'a> {
 
 enum ReaderInput<'a> {
     Text(&'a str),
-    Submitted(Box<ReaderSubmission>),
+    Submitted(Box<SubmittedUser>),
 }
 
 impl<'a> Dispatch<'a> {
@@ -330,7 +328,7 @@ impl<'a> Dispatch<'a> {
         &mut self,
         ledger: &Ledger,
         engine: &mut dyn LLMEngine,
-        submission: ReaderSubmission,
+        submission: SubmittedUser,
         history_range: Option<TurnRange>,
         admitted: &RequestScope,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
@@ -369,6 +367,7 @@ impl<'a> Dispatch<'a> {
                 None
             }
             ReaderInput::Submitted(submission) => {
+                SubmittedUser::require_reader(submission.turn())?;
                 submission.check_scope(
                     admitted.conversation,
                     admitted.operation,
@@ -700,8 +699,9 @@ impl<'a> Dispatch<'a> {
             updated_ms: timestamp,
             completion: None,
         };
-        let head =
-            ledger.append_followup_user(admitted.operation, admitted.root.clone(), user.clone())?;
+        let head = ledger
+            .append_reader_submission(admitted.root.clone(), user.clone())?
+            .followup_head();
         let check_retrieval = || {
             check_visit()?;
             check_source()?;

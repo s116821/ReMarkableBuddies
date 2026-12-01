@@ -135,16 +135,8 @@ pub(crate) struct FollowupRequestHead {
     user: Uuid,
 }
 
-/// One freshly acknowledged Reader input. Stored history cannot recreate it.
-pub(crate) struct ReaderSubmission {
-    store: Arc<Store>,
-    prior_root: ExpectedHeads,
-    head: FollowupRequestHead,
-    turn: Turn,
-}
-
-impl ReaderSubmission {
-    pub(super) fn matches(turn: &Turn) -> bool {
+impl SubmittedUser {
+    pub(super) fn matches_reader(turn: &Turn) -> bool {
         turn.role == Role::User
             && turn.mode == Mode::Reader
             && turn.outcome == Outcome::Interpreted
@@ -153,45 +145,25 @@ impl ReaderSubmission {
                 .any(|stage| turn.id == crate::writer::stage(turn.exchange, stage))
     }
 
-    pub(crate) fn turn(&self) -> &Turn {
-        &self.turn
-    }
-
-    pub(crate) fn check_scope(
-        &self,
-        conversation: Uuid,
-        exchange: Uuid,
-        prior: &ExpectedHeads,
-    ) -> Result<()> {
+    pub(crate) fn require_reader(turn: &Turn) -> Result<()> {
         ensure!(
-            self.turn.conversation == conversation
-                && self.turn.exchange == exchange
-                && &self.prior_root == prior,
-            "Reader submission belongs to another request"
+            Self::matches_reader(turn)
+                && turn.sources.is_empty()
+                && turn.correction_of.is_none()
+                && turn.text.as_deref().is_some_and(|text| {
+                    !text.trim().is_empty() && text.len() <= 4096 && !text.contains('\0')
+                }),
+            "invalid Reader submission"
         );
         Ok(())
     }
 
-    pub(crate) fn check_current(&self, ledger: &Ledger) -> Result<()> {
-        ensure!(
-            Arc::ptr_eq(ledger.store(), &self.store),
-            "Reader submission Store changed"
-        );
-        self.store.check_head_pair(
-            self.head.generation,
-            Namespace::Conversation,
-            [
-                (self.turn.conversation, self.head.root),
-                (self.turn.id, self.head.user),
-            ],
-        )
-    }
-
-    pub(crate) fn heads(&self) -> (ExpectedHeads, ExpectedHeads) {
-        (
-            ExpectedHeads([self.head.root].into()),
-            ExpectedHeads([self.head.user].into()),
-        )
+    pub(crate) fn followup_head(&self) -> FollowupRequestHead {
+        FollowupRequestHead {
+            generation: self.generation,
+            root: self.root_revision,
+            user: self.turn_revision,
+        }
     }
 }
 
@@ -421,75 +393,13 @@ impl Ledger {
         Ok(capture)
     }
 
-    pub(crate) fn append_followup_user(
-        &self,
-        operation: Uuid,
-        expected: ExpectedHeads,
-        user: Turn,
-    ) -> Result<FollowupRequestHead> {
-        self.append_followup_user_pinned(operation, expected, user)
-            .map(|(head, _)| head)
-    }
-
     pub(crate) fn append_reader_submission(
         &self,
         expected: ExpectedHeads,
         user: Turn,
-    ) -> Result<ReaderSubmission> {
-        ensure!(
-            ReaderSubmission::matches(&user)
-                && user.sources.is_empty()
-                && user.correction_of.is_none()
-                && user.text.as_deref().is_some_and(|text| {
-                    !text.trim().is_empty() && text.len() <= 4096 && !text.contains('\0')
-                }),
-            "invalid Reader submission"
-        );
-        let (head, turn) =
-            self.append_followup_user_pinned(user.exchange, expected.clone(), user)?;
-        Ok(ReaderSubmission {
-            store: self.store.clone(),
-            prior_root: expected,
-            head,
-            turn,
-        })
-    }
-
-    fn append_followup_user_pinned(
-        &self,
-        operation: Uuid,
-        expected: ExpectedHeads,
-        user: Turn,
-    ) -> Result<(FollowupRequestHead, Turn)> {
-        let id = user.id;
-        let (generation, _) = self
-            .store
-            .conditional_snapshot(Namespace::Conversation, user.conversation)?;
-        let saved = self.append_followup(operation, expected, user, None, None)?;
-        let root = saved.historical.applied_root_revision;
-        let [observed_root, observed_user] = self.store.bounded_head_pair(
-            Namespace::Conversation,
-            saved.historical.conversation,
-            id,
-        )?;
-        let observed_user = observed_user.context("published Reader user absent")?;
-        ensure!(
-            observed_root.is_some_and(|e| e.revision_id == root)
-                && observed_user.parents.is_empty()
-                && saved.historical.records.contains(&id),
-            "published Reader user or root changed"
-        );
-        let Record::Turn(turn) = Self::decode(&observed_user)? else {
-            bail!("published Reader user changed");
-        };
-        Ok((
-            FollowupRequestHead {
-                generation,
-                root,
-                user: observed_user.revision_id,
-            },
-            turn,
-        ))
+    ) -> Result<SubmittedUser> {
+        SubmittedUser::require_reader(&user)?;
+        self.append_submitted_user(expected, user)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,0 +1,109 @@
+//! A locally acknowledged user turn that can be handed from input to a conversation.
+use super::{ExpectedHeads, ImageUse, Ledger, Role, Turn};
+use crate::storage::{Namespace, Store, Uuid};
+use anyhow::{ensure, Result};
+use std::sync::Arc;
+
+/// The original save of a submitted turn. Stored history cannot recreate this value.
+pub struct SubmittedUser {
+    store: Arc<Store>,
+    prior_root: ExpectedHeads,
+    pub(super) generation: Uuid,
+    pub(super) root_revision: Uuid,
+    pub(super) turn_revision: Uuid,
+    turn: Turn,
+}
+
+impl SubmittedUser {
+    pub fn turn(&self) -> &Turn {
+        &self.turn
+    }
+
+    pub fn turn_revision(&self) -> Uuid {
+        self.turn_revision
+    }
+
+    pub fn check_scope(
+        &self,
+        conversation: Uuid,
+        exchange: Uuid,
+        prior: &ExpectedHeads,
+    ) -> Result<()> {
+        ensure!(
+            self.turn.conversation == conversation
+                && self.turn.exchange == exchange
+                && &self.prior_root == prior,
+            "submission belongs to another request"
+        );
+        Ok(())
+    }
+
+    pub fn check_current(&self, ledger: &Ledger) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(ledger.store(), &self.store),
+            "submission Store changed"
+        );
+        self.store.check_head_pair(
+            self.generation,
+            Namespace::Conversation,
+            [
+                (self.turn.conversation, self.root_revision),
+                (self.turn.id, self.turn_revision),
+            ],
+        )
+    }
+
+    pub fn heads(&self) -> (ExpectedHeads, ExpectedHeads) {
+        (
+            ExpectedHeads([self.root_revision].into()),
+            ExpectedHeads([self.turn_revision].into()),
+        )
+    }
+}
+
+impl Ledger {
+    /// Save a new user message and return its original commit. Replayed or
+    /// unacknowledged writes never issue a second submission.
+    pub fn append_submitted_user(
+        &self,
+        expected: ExpectedHeads,
+        mut user: Turn,
+    ) -> Result<SubmittedUser> {
+        ensure!(user.role == Role::User, "submission requires a User turn");
+        Self::validate_append_input(&user, &[])?;
+        let operation = user.exchange;
+        ensure!(
+            self.expected(Namespace::Conversation, Self::receipt_id(operation))?
+                .0
+                .is_empty(),
+            "submission already saved"
+        );
+        let fingerprint = Self::fingerprint(&("append", &user, &[] as &[ImageUse]))?;
+        let (generation, _) = self
+            .store
+            .conditional_snapshot(Namespace::Conversation, user.conversation)?;
+        let (_, root) = self.live_root(user.conversation, Some(&expected))?;
+        let batch = self.prepare_append(expected.clone(), user.clone(), Vec::new(), root)?;
+        let root_revision = batch.root.revision_id;
+        let (write, fresh) = self.publish_observed(
+            operation,
+            fingerprint,
+            batch.root,
+            batch.records,
+            batch.binding,
+        )?;
+        ensure!(
+            fresh && write.historical.applied_root_revision == root_revision,
+            "submission was not freshly committed"
+        );
+        user.sequence = batch.sequence;
+        Ok(SubmittedUser {
+            store: self.store.clone(),
+            prior_root: expected,
+            generation,
+            root_revision,
+            turn_revision: batch.turn_revision,
+            turn: user,
+        })
+    }
+}
