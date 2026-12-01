@@ -1434,10 +1434,7 @@ impl Ledger {
         mut request: Turn,
     ) -> Result<WriteResult> {
         ensure!(
-            request.role == Role::User
-                && request.mode == Mode::Reader
-                && request.outcome == Outcome::Interpreted
-                && request.id == crate::writer::stage(request.exchange, "reader-user"),
+            evidence::ReaderSubmission::matches(&request),
             "unexpected Reader follow-up"
         );
         request.outcome = Outcome::Failed;
@@ -2460,24 +2457,37 @@ impl Ledger {
         .map(|(turns, _)| turns)
     }
 
-    /// Build only the chronological model history. A bound Reader obtains
-    /// its one eligible source separately.
-    pub(crate) fn model_turns(
+    /// Build history as it stood before the submitted turn. A bound Reader
+    /// obtains its eligible page source separately.
+    pub(crate) fn reader_prior_context(
         &self,
         conversation: Uuid,
         selection: Option<TurnRange>,
+        before: Option<u64>,
+        include_sources: bool,
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
-    ) -> Result<Vec<Turn>> {
-        let records = self.inspect(conversation, false)?;
-        Self::context_turns(
+    ) -> Result<ContextView> {
+        Self::context_token_limit(selection, budget)?;
+        let mut records = self.inspect(conversation, false)?;
+        if let Some(before) = before {
+            records
+                .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));
+        }
+        if include_sources {
+            return self.model_context_from_records(records, selection, budget, token_count);
+        }
+        let (turns, _) = Self::context_turns(
             &records,
             selection,
             budget,
             Some(&token_count),
             ContextPurpose::Model,
-        )
-        .map(|(turns, _)| turns)
+        )?;
+        Ok(ContextView {
+            turns,
+            ..Default::default()
+        })
     }
 
     fn model_context_from_records(

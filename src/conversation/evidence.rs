@@ -135,6 +135,73 @@ pub(crate) struct FollowupRequestHead {
     user: Uuid,
 }
 
+/// One freshly acknowledged Reader input. Stored history cannot recreate it.
+pub(crate) struct ReaderSubmission {
+    store: Arc<Store>,
+    prior_root: ExpectedHeads,
+    head: FollowupRequestHead,
+    turn: Turn,
+}
+
+impl ReaderSubmission {
+    pub(super) fn matches(turn: &Turn) -> bool {
+        turn.role == Role::User
+            && turn.mode == Mode::Reader
+            && turn.outcome == Outcome::Interpreted
+            && ["reader-user", "composer-user"]
+                .iter()
+                .any(|stage| turn.id == crate::writer::stage(turn.exchange, stage))
+    }
+
+    pub(crate) fn turn(&self) -> &Turn {
+        &self.turn
+    }
+
+    pub(crate) fn check_scope(
+        &self,
+        conversation: Uuid,
+        exchange: Uuid,
+        prior: &ExpectedHeads,
+    ) -> Result<()> {
+        ensure!(
+            self.turn.conversation == conversation
+                && self.turn.exchange == exchange
+                && &self.prior_root == prior,
+            "Reader submission belongs to another request"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn check_current(&self, ledger: &Ledger) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(ledger.store(), &self.store),
+            "Reader submission Store changed"
+        );
+        let (generation, _) = self
+            .store
+            .conditional_snapshot(Namespace::Conversation, self.turn.conversation)?;
+        let [root, turn] = self.store.bounded_head_pair(
+            Namespace::Conversation,
+            self.turn.conversation,
+            self.turn.id,
+        )?;
+        ensure!(
+            generation == self.head.generation
+                && root.is_some_and(|record| record.revision_id == self.head.root)
+                && turn.is_some_and(|record| record.revision_id == self.head.user),
+            "Reader submission root or turn changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn heads(&self) -> (ExpectedHeads, ExpectedHeads) {
+        (
+            ExpectedHeads([self.head.root].into()),
+            ExpectedHeads([self.head.user].into()),
+        )
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 impl FollowupRequestHead {
     pub(crate) fn from_pdf_interpretation(
@@ -367,6 +434,40 @@ impl Ledger {
         expected: ExpectedHeads,
         user: Turn,
     ) -> Result<FollowupRequestHead> {
+        self.append_followup_user_pinned(operation, expected, user)
+            .map(|(head, _)| head)
+    }
+
+    pub(crate) fn append_reader_submission(
+        &self,
+        expected: ExpectedHeads,
+        user: Turn,
+    ) -> Result<ReaderSubmission> {
+        ensure!(
+            ReaderSubmission::matches(&user)
+                && user.sources.is_empty()
+                && user.correction_of.is_none()
+                && user.text.as_deref().is_some_and(|text| {
+                    !text.trim().is_empty() && text.len() <= 4096 && !text.contains('\0')
+                }),
+            "invalid Reader submission"
+        );
+        let (head, turn) =
+            self.append_followup_user_pinned(user.exchange, expected.clone(), user)?;
+        Ok(ReaderSubmission {
+            store: self.store.clone(),
+            prior_root: expected,
+            head,
+            turn,
+        })
+    }
+
+    fn append_followup_user_pinned(
+        &self,
+        operation: Uuid,
+        expected: ExpectedHeads,
+        user: Turn,
+    ) -> Result<(FollowupRequestHead, Turn)> {
         let id = user.id;
         let (generation, _) = self
             .store
@@ -385,11 +486,17 @@ impl Ledger {
                 && saved.historical.records.contains(&id),
             "published Reader user or root changed"
         );
-        Ok(FollowupRequestHead {
-            generation,
-            root,
-            user: observed_user.revision_id,
-        })
+        let Record::Turn(turn) = Self::decode(&observed_user)? else {
+            bail!("published Reader user changed");
+        };
+        Ok((
+            FollowupRequestHead {
+                generation,
+                root,
+                user: observed_user.revision_id,
+            },
+            turn,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
