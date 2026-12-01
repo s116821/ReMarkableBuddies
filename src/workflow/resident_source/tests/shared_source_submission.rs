@@ -2309,7 +2309,7 @@ impl ResidentRenderer for SavedSceneOutput {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SavedReadback {
     Exact,
     Edited,
@@ -2553,7 +2553,7 @@ fn check_ordinary_submissions(
             native.declare_source_order(&[page, buddy]);
         }
         let case = format!(
-            "only mode={only_mode:?}, reuse={reuse}, switch={switch_page}, failure={failure:?}, after oversized={after_oversized:?}"
+            "only mode={only_mode:?}, reuse={reuse}, switch={switch_page}, failure={failure:?}, after oversized={after_oversized:?}, saved readback={saved_readback:?}"
         );
         let runtime = native
             .start_with_store(store.clone(), mode, Duration::from_secs(10))

@@ -1393,11 +1393,83 @@ mod saved_reader {
     };
 
     pub(super) struct Watch {
-        events: Inotify,
-        path: PathBuf,
+        scene: SceneEvents,
         owner: crate::workflow::history::Owner,
         runtime: RuntimeIdentity,
         baseline: String,
+    }
+
+    struct SceneEvents {
+        events: Inotify,
+        path: PathBuf,
+        retry: bool,
+    }
+
+    impl SceneEvents {
+        fn new(path: PathBuf) -> Result<Self> {
+            let events = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
+            events.add_watch(
+                path.parent().context("Reader save directory unavailable")?,
+                Event::IN_ONLYDIR
+                    | Event::IN_DONT_FOLLOW
+                    | Event::IN_CLOSE_WRITE
+                    | Event::IN_MOVED_TO
+                    | Event::IN_MOVED_FROM
+                    | Event::IN_DELETE
+                    | Event::IN_DELETE_SELF
+                    | Event::IN_MOVE_SELF,
+            )?;
+            Ok(Self {
+                events,
+                path,
+                retry: false,
+            })
+        }
+
+        fn drain(&self) -> Result<bool> {
+            let mut saved = false;
+            // Each read is nonblocking and bounded by nix's inotify buffer.
+            // Refuse a burst we cannot fully classify during an idle pulse.
+            for _ in 0..8 {
+                let events = match self.events.read_events() {
+                    Ok(events) => events,
+                    Err(Errno::EAGAIN) => return Ok(saved),
+                    Err(error) => return Err(error.into()),
+                };
+                for event in events {
+                    ensure!(
+                        !event.mask.intersects(
+                            Event::IN_Q_OVERFLOW
+                                | Event::IN_IGNORED
+                                | Event::IN_DELETE_SELF
+                                | Event::IN_MOVE_SELF
+                                | Event::IN_UNMOUNT
+                        ),
+                        "Reader save event continuity lost"
+                    );
+                    if event.name.as_deref() == self.path.file_name() {
+                        ensure!(
+                            event
+                                .mask
+                                .intersects(Event::IN_CLOSE_WRITE | Event::IN_MOVED_TO),
+                            "Reader save scene was removed"
+                        );
+                        saved = true;
+                    }
+                }
+            }
+            anyhow::bail!("Reader save event traffic exceeded readback bound")
+        }
+
+        fn ready(&mut self) -> Result<bool> {
+            let saved = self.drain()?;
+            Ok(std::mem::take(&mut self.retry) || saved)
+        }
+
+        fn stable(&mut self) -> Result<bool> {
+            self.retry = self.drain()?;
+            Ok(!self.retry)
+        }
     }
 
     fn current_owner(runtime: &RuntimeIdentity) -> Result<crate::workflow::history::Owner> {
@@ -1427,19 +1499,7 @@ mod saved_reader {
                     && owner.page == target.page().page.to_string(),
                 "Reader save target is not the open page"
             );
-            let path = NativeOutputBackend::page_path(target);
-            let events = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
-            events.add_watch(
-                path.parent().context("Reader save directory unavailable")?,
-                Event::IN_ONLYDIR
-                    | Event::IN_DONT_FOLLOW
-                    | Event::IN_CLOSE_WRITE
-                    | Event::IN_MOVED_TO
-                    | Event::IN_MOVED_FROM
-                    | Event::IN_DELETE
-                    | Event::IN_DELETE_SELF
-                    | Event::IN_MOVE_SELF,
-            )?;
+            let scene = SceneEvents::new(NativeOutputBackend::page_path(target))?;
             let before = NativeOutputBackend::page_file(target)?;
             let baseline = crate::storage::digest(&before);
             ensure!(
@@ -1449,51 +1509,19 @@ mod saved_reader {
                 "Reader save baseline or visit changed before typing"
             );
             Ok(Self {
-                events,
-                path,
+                scene,
                 owner,
                 runtime: runtime.clone(),
                 baseline,
             })
         }
-    }
 
-    impl ReaderSaveObservation for Watch {
-        fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
-            let events = match self.events.read_events() {
-                Ok(events) => events,
-                Err(Errno::EAGAIN) => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
-            let mut saved = false;
-            for event in events {
-                ensure!(
-                    !event.mask.intersects(
-                        Event::IN_Q_OVERFLOW
-                            | Event::IN_IGNORED
-                            | Event::IN_DELETE_SELF
-                            | Event::IN_MOVE_SELF
-                    ),
-                    "Reader save event continuity lost"
-                );
-                if event.name.as_deref() == self.path.file_name() {
-                    ensure!(
-                        event
-                            .mask
-                            .intersects(Event::IN_CLOSE_WRITE | Event::IN_MOVED_TO),
-                        "Reader save scene was removed"
-                    );
-                    saved = true;
-                }
-            }
-            if !saved {
-                return Ok(None);
-            }
+        fn read_scene(&self) -> Result<Option<(String, String)>> {
             ensure!(
                 current_owner(&self.runtime)? == self.owner,
                 "Reader save visit changed"
             );
-            let bytes = NativeOutputBackend::read_native_file(&self.path, 16 * 1024 * 1024)?;
+            let bytes = NativeOutputBackend::read_native_file(&self.scene.path, 16 * 1024 * 1024)?;
             let revision = crate::storage::digest(&bytes);
             if revision == self.baseline {
                 return Ok(None);
@@ -1503,16 +1531,28 @@ mod saved_reader {
                 current_owner(&self.runtime)? == self.owner,
                 "Reader save visit changed"
             );
+            Ok(Some((text, revision)))
+        }
+    }
+
+    impl ReaderSaveObservation for Watch {
+        fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
+            if !self.scene.ready()? {
+                return Ok(None);
+            }
+            let readback = self.read_scene();
+            if !self.scene.stable()? {
+                return Ok(None);
+            }
+            let Some((text, revision)) = readback? else {
+                return Ok(None);
+            };
             if text != expected {
                 // The guard is still quiet. A save during typing can precede
                 // the full scene. Only an exact match can become evidence.
                 ensure!(expected.starts_with(&text), "Reader save text differs");
                 return Ok(None);
             }
-            ensure!(
-                matches!(self.events.read_events(), Err(Errno::EAGAIN)),
-                "Reader save changed during readback or event continuity was lost"
-            );
             Ok(Some(SourceObservation {
                 document: self.owner.document.parse()?,
                 page: self.owner.page.parse()?,
@@ -1524,6 +1564,46 @@ mod saved_reader {
                 evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1".into(),
             }))
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reader_save_events_ignore_neighbors_and_retry_target_changes() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("reader-save-events-{}", Uuid::new_v4()));
+        let notebook = root.join("notebook");
+        std::fs::create_dir_all(&notebook)?;
+        let target = notebook.join("target.rm");
+        let neighbor = notebook.join("neighbor.rm");
+        let staged = notebook.join("atomic-save.tmp");
+        let result = (|| {
+            std::fs::write(&target, b"baseline")?;
+            let mut events = SceneEvents::new(target.clone())?;
+            std::fs::write(&neighbor, b"unrelated save")?;
+            assert!(!events.ready()?);
+            std::fs::write(&target, b"first save")?;
+            assert!(events.ready()?);
+            std::fs::write(&neighbor, b"unrelated save during the read")?;
+            assert!(events.stable()?);
+
+            std::fs::write(&target, b"another save")?;
+            assert!(events.ready()?);
+            std::fs::write(&staged, b"latest save")?;
+            std::fs::rename(&staged, &target)?;
+            assert!(!events.stable()?);
+            assert!(events.ready()?, "target event must survive the final drain");
+            assert!(events.stable()?);
+            assert!(!events.ready()?);
+
+            std::fs::rename(&notebook, root.join("other-notebook"))?;
+            assert!(events
+                .ready()
+                .unwrap_err()
+                .to_string()
+                .contains("continuity lost"));
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root)?;
+        result
     }
 }
 
