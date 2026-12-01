@@ -207,8 +207,40 @@ pub trait DriveTransport: Send {
 
 struct IsolatedGrant {
     revision: String,
+    historical: bool,
+    pending: Option<PendingRefresh>,
     #[cfg(target_os = "linux")]
     writer: Option<Box<crate::mode_maintenance::RefreshWriter>>,
+}
+
+struct PendingRefresh {
+    bearer: String,
+    refresh: String,
+    expires_at: u64,
+}
+
+impl IsolatedGrant {
+    fn install_pending(&mut self) -> Result<()> {
+        let pending = self
+            .pending
+            .as_ref()
+            .ok_or_else(isolated_authorization_required)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.revision = self
+                .writer
+                .as_mut()
+                .ok_or_else(isolated_authorization_required)?
+                .rotate(&pending.refresh)
+                .map_err(|_| isolated_authorization_required())?;
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &pending.refresh;
+            Err(isolated_authorization_required())
+        }
+    }
 }
 
 pub struct GoogleDrive {
@@ -218,6 +250,7 @@ pub struct GoogleDrive {
     api: String,
     upload_api: String,
     token_url: String,
+    token_info_url: String,
     request_deadline: Option<std::time::Instant>,
     request_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     isolated_grant: Option<IsolatedGrant>,
@@ -357,6 +390,7 @@ impl GoogleDrive {
             api: "https://www.googleapis.com/drive/v3".into(),
             upload_api: "https://www.googleapis.com/upload/drive/v3".into(),
             token_url: "https://oauth2.googleapis.com/token".into(),
+            token_info_url: "https://oauth2.googleapis.com/tokeninfo".into(),
             request_deadline: None,
             request_cancel: None,
             isolated_grant: None,
@@ -401,8 +435,12 @@ impl GoogleDrive {
             {
                 return Err(isolated_authorization_required());
             }
+            if grant.pending.is_some() {
+                return self.finish_pending_rotation();
+            }
         }
         if self.credentials.expires_at <= now() + 60 {
+            self.check_refresh_owner()?;
             ensure!(
                 !self.credentials.refresh_token.is_empty(),
                 "Drive authorization refresh required"
@@ -460,7 +498,16 @@ impl GoogleDrive {
                                 return Err(isolated_authorization_required());
                             }
                         }
-                        self.install_refresh_rotation(token, refresh)?;
+                        let grant = self
+                            .isolated_grant
+                            .as_mut()
+                            .ok_or_else(isolated_authorization_required)?;
+                        grant.pending = Some(PendingRefresh {
+                            bearer: token.to_owned(),
+                            refresh: refresh.to_owned(),
+                            expires_at,
+                        });
+                        return self.finish_pending_rotation();
                     }
                 } else if let Some(refresh) = refresh.as_str() {
                     self.credentials.refresh_token = refresh.into();
@@ -475,30 +522,103 @@ impl GoogleDrive {
         Ok(format!("Bearer {}", self.credentials.access_token))
     }
 
-    fn install_refresh_rotation(&mut self, bearer: &str, replacement: &str) -> Result<()> {
+    fn check_refresh_owner(&self) -> Result<()> {
+        let Some(grant) = &self.isolated_grant else {
+            return Ok(());
+        };
+        if grant.historical {
+            return Err(isolated_authorization_required());
+        }
         #[cfg(target_os = "linux")]
+        if !grant
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.is_current())
         {
-            if !self.account_matches_with(&format!("Bearer {bearer}"))? {
-                return Err(isolated_authorization_required());
-            }
-            let grant = self
-                .isolated_grant
-                .as_mut()
-                .ok_or_else(isolated_authorization_required)?;
-            grant.revision = grant
-                .writer
-                .as_mut()
-                .ok_or_else(isolated_authorization_required)?
-                .rotate(replacement)
-                .map_err(|_| isolated_authorization_required())?;
-            self.credentials.refresh_token = replacement.to_owned();
-            Ok(())
+            return Err(isolated_authorization_required());
         }
         #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (bearer, replacement);
-            Err(isolated_authorization_required())
+        if !(cfg!(test) && self.token_url.starts_with("http://127.0.0.1:")) {
+            return Err(isolated_authorization_required());
         }
+        Ok(())
+    }
+
+    fn finish_pending_rotation(&mut self) -> Result<String> {
+        self.check_refresh_owner()?;
+        let pending = self
+            .isolated_grant
+            .as_ref()
+            .and_then(|grant| grant.pending.as_ref())
+            .filter(|tokens| tokens.expires_at > now())
+            .ok_or_else(isolated_authorization_required)?;
+        let header = format!("Bearer {}", pending.bearer);
+        // A one-shot provisioner can repeat this read within the original deadline.
+        // A resident worker retains the response for its next step on transient failure.
+        let verified = match self.account_matches_with(&header) {
+            Err(error)
+                if error
+                    .downcast_ref::<TransportFailure>()
+                    .is_some_and(|e| e.retryable && e.retry_after_seconds.is_none()) =>
+            {
+                self.check_refresh_owner()?;
+                self.account_matches_with(&header)?
+            }
+            other => other?,
+        };
+        if !verified {
+            return Err(isolated_authorization_required());
+        }
+        let grant = self
+            .isolated_grant
+            .as_mut()
+            .ok_or_else(isolated_authorization_required)?;
+        grant.install_pending()?;
+        let pending = grant
+            .pending
+            .take()
+            .ok_or_else(isolated_authorization_required)?;
+        self.credentials.access_token = pending.bearer;
+        self.credentials.refresh_token = pending.refresh;
+        self.credentials.expires_at = pending.expires_at;
+        Ok(header)
+    }
+
+    pub(super) fn rotation_pending(&self) -> bool {
+        self.isolated_grant
+            .as_ref()
+            .is_some_and(|grant| grant.pending.is_some())
+    }
+
+    fn verify_historical_bearer(&self) -> Result<()> {
+        if self.credentials.expires_at <= now() + 60 {
+            return Err(isolated_authorization_required());
+        }
+        let response = self
+            .bounded(self.agent.post(&self.token_info_url))?
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.credentials.access_token),
+            )
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .send_empty()
+            .map_err(|_| anyhow::anyhow!("Drive token information unavailable"))?;
+        if matches!(response.status().as_u16(), 400 | 401) {
+            return Err(isolated_authorization_required());
+        }
+        let info = json_response(response)?;
+        let expires = info["expires_in"]
+            .as_u64()
+            .or_else(|| info["expires_in"].as_str()?.parse().ok());
+        if info["aud"].as_str() != Some(self.credentials.client_id.as_str())
+            || !info["scope"]
+                .as_str()
+                .is_some_and(|s| s.split_whitespace().eq([APP_SCOPE]))
+            || !expires.is_some_and(|v| (1..=86_400).contains(&v))
+        {
+            return Err(isolated_authorization_required());
+        }
+        Ok(())
     }
     fn metadata(&mut self, id_value: &str) -> Result<RemoteFile> {
         id(id_value)?;
@@ -590,22 +710,46 @@ impl GoogleDrive {
             credentials
                 .validate()
                 .map_err(|_| isolated_authorization_required())?;
-            if credentials.binding_digest() != binding || credentials.refresh_token.is_empty() {
+            if credentials.binding_digest() != binding
+                || credentials.refresh_token.is_empty()
+                || credentials.scopes != [APP_SCOPE]
+            {
                 return Err(isolated_authorization_required());
             }
             self.credentials = credentials;
             let revision = digest(&raw);
+            let historical = store.sync_mode_snapshot()?.token != *expected;
             #[cfg(not(target_os = "linux"))]
-            let _ = (config, expected);
+            let _ = config;
+            #[cfg(target_os = "linux")]
+            let writer = if historical {
+                None
+            } else {
+                Some(Box::new(
+                    crate::mode_maintenance::RefreshWriter::pin(store, config, expected, &revision)
+                        .ok_or_else(isolated_authorization_required)?,
+                ))
+            };
             self.isolated_grant = Some(IsolatedGrant {
                 #[cfg(target_os = "linux")]
-                writer: crate::mode_maintenance::RefreshWriter::pin(
-                    store, config, expected, &revision,
-                )
-                .map(Box::new),
+                writer,
                 revision,
+                historical,
+                pending: None,
             });
-            self.credentials.expires_at = 0;
+            if !historical {
+                self.credentials.expires_at = 0;
+            }
+        }
+        if self
+            .isolated_grant
+            .as_ref()
+            .is_some_and(|grant| grant.historical)
+        {
+            if !self.original_grant_present(binding) {
+                return Err(isolated_authorization_required());
+            }
+            self.verify_historical_bearer()?;
         }
         self.authorize_grant(binding)
     }

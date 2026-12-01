@@ -75,6 +75,14 @@ impl Setup {
             .filter(|line| line.contains("/generateIds?"))
             .count()
     }
+
+    fn refresh_requests(&self) -> usize {
+        self.wire
+            .requests()
+            .iter()
+            .filter(|line| line.starts_with("POST /token "))
+            .count()
+    }
 }
 
 #[test]
@@ -167,7 +175,9 @@ fn rotated_refresh_survives_restart_and_the_worker_publishes_without_reinstallin
     let permissions = fs::metadata(&path).unwrap().permissions().mode();
     let mut expected: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     test.wire.rotate_refresh_once();
+    test.wire.fail_about_reads(1);
     assert_eq!(test.execute(&request).outcome, State::RootVerified);
+    assert_eq!(test.refresh_requests(), 1);
     expected["refresh_token"] = json!("wire-replacement");
     let rotated = fs::read(&path).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&rotated).unwrap(), expected);
@@ -231,6 +241,65 @@ fn rotating_refresh_preserves_a_concurrent_disconnect_or_replacement() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn temporary_account_failure_resumes_the_returned_rotation_without_another_exchange() {
+    let test = Setup::new();
+    let request = test.isolated();
+    let token = request.token().unwrap();
+    let config = test.root.root.join("config.json");
+    let path = test.store.paths.credentials.join("drive.json");
+    let original = fs::read(&path).unwrap();
+    let mut client = test.client();
+    let _lease = test.store.sync_mode_lease(&token).unwrap();
+    test.wire.rotate_refresh_once();
+    test.wire.fail_about_reads(2);
+    assert!(client
+        .qualify_isolated_grant(&test.grant, &test.store, &config, &token)
+        .is_err());
+    assert!(client.rotation_pending());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    client
+        .qualify_isolated_grant(&test.grant, &test.store, &config, &token)
+        .unwrap();
+    assert!(!client.rotation_pending());
+    assert_eq!(test.refresh_requests(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["refresh_token"],
+        "wire-replacement"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn refused_custody_prevents_an_oauth_exchange() {
+    let test = Setup::new();
+    let token = test.isolated().token().unwrap();
+    let config = test.root.root.join("config.json");
+    let original_path = test.store.paths.credentials.join("drive.json");
+    let mut client = test.client();
+    assert!(client
+        .qualify_isolated_grant(
+            &test.grant,
+            &test.store,
+            &test.root.root.join("missing.json"),
+            &token
+        )
+        .is_err());
+    assert!(test.wire.requests().is_empty());
+    test.wire.expire_next_bearer();
+    client
+        .qualify_isolated_grant(&test.grant, &test.store, &config, &token)
+        .unwrap();
+    let prior_requests = test.wire.requests();
+    let same_bytes = fs::read(&original_path).unwrap();
+    files::atomic(&original_path, &same_bytes).unwrap();
+    assert!(client
+        .qualify_isolated_grant(&test.grant, &test.store, &config, &token)
+        .is_err());
+    assert_eq!(test.wire.requests(), prior_requests);
+}
+
 #[test]
 fn stale_original_can_observe_and_reentry_has_new_root_and_custody() {
     let test = Setup::new();
@@ -240,10 +309,17 @@ fn stale_original_can_observe_and_reentry_has_new_root_and_custody() {
     let candidate: Candidate = read_private(&test.checkpoint(&unknown)).unwrap();
     test.choose(mode::SyncModeChoice::LocalOnly);
     let next = test.isolated();
+    let exchanges = test.refresh_requests();
     let verified = test.execute(&original);
     assert_eq!(verified.outcome, State::RootVerified);
     let report = serde_json::to_value(verified).unwrap();
     assert_eq!(report["currency"], "historical");
+    assert_eq!(test.refresh_requests(), exchanges);
+    assert!(test
+        .wire
+        .requests()
+        .iter()
+        .any(|line| line.starts_with("POST /tokeninfo ")));
     assert_eq!(test.allocations(), 1);
     let new = test.execute(&next);
     assert_eq!(new.outcome, State::RootVerified);

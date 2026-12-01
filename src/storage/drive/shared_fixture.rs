@@ -35,6 +35,8 @@ struct Model {
     expire_once: bool,
     lose_marker_once: bool,
     about_status: Option<u16>,
+    transient_about_failures: usize,
+    next_token_ttl: Option<u64>,
     rotating_refresh: Option<&'static str>,
     lose_root_once: bool,
     observer: Option<RequestObserver>,
@@ -105,6 +107,7 @@ impl Wire {
         client.api = format!("{}/drive/v3", self.base);
         client.upload_api = format!("{}/upload/drive/v3", self.base);
         client.token_url = format!("{}/token", self.base);
+        client.token_info_url = format!("{}/tokeninfo", self.base);
         client
     }
     pub fn install_grant(&self, credential_path: PathBuf, group: Uuid) -> String {
@@ -151,6 +154,14 @@ impl Wire {
     #[cfg(target_os = "linux")]
     pub fn rotate_refresh_once(&self) {
         self.model.lock().unwrap().rotating_refresh = Some("shared-wire-refresh");
+    }
+    #[cfg(target_os = "linux")]
+    pub fn fail_about_reads(&self, count: usize) {
+        self.model.lock().unwrap().transient_about_failures = count;
+    }
+    #[cfg(target_os = "linux")]
+    pub fn expire_next_bearer(&self) {
+        self.model.lock().unwrap().next_token_ttl = Some(1);
     }
     pub fn slot(&self, binding: &slot::SlotBinding, id: &str, bytes: Vec<u8>) {
         self.object(id, binding.group, bytes.clone());
@@ -244,9 +255,27 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
     let mut model = model.lock().unwrap();
     model.requests.push(first.into());
     let mut extra = Vec::<(String, String)>::new();
-    let (status, response) = if method == "GET" && path == "/drive/v3/about" {
+    let (status, response) = if method == "POST" && path == "/tokeninfo" {
+        assert_eq!(
+            header("authorization").as_deref(),
+            Some("Bearer shared-wire-token")
+        );
         (
-            model.about_status.unwrap_or(200),
+            200,
+            serde_json::to_vec(
+                &json!({"aud":"shared-wire-app","expires_in":"3600","scope":APP_SCOPE}),
+            )
+            .unwrap(),
+        )
+    } else if method == "GET" && path == "/drive/v3/about" {
+        let status = if model.transient_about_failures > 0 {
+            model.transient_about_failures -= 1;
+            503
+        } else {
+            model.about_status.unwrap_or(200)
+        };
+        (
+            status,
             serde_json::to_vec(&json!({"user":{"permissionId":"shared-wire-account"}})).unwrap(),
         )
     } else if method == "GET" && path == "/drive/v3/files/generateIds" {
@@ -470,6 +499,9 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
                 reply["access_token"] = json!("wire-new-bearer");
                 reply["expires_in"] = json!(7200);
             }
+        }
+        if let Some(ttl) = model.next_token_ttl.take() {
+            reply["expires_in"] = json!(ttl);
         }
         (status, serde_json::to_vec(&reply).unwrap())
     } else {

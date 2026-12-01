@@ -413,7 +413,7 @@ fn advance(
         Some(std::time::Instant::now() + Duration::from_secs(30)),
         None,
     );
-    match custody {
+    let result = match custody {
         Custody::Candidate(candidate) => advance_candidate(
             store, request, original, config, &path, candidate, &mut drive,
         ),
@@ -426,7 +426,12 @@ fn advance(
             *checkpoint,
             &mut drive,
         ),
+    }?;
+    // This one-shot owner cannot carry an unverified replacement into its next run.
+    if result == State::RetryLater && drive.rotation_pending() {
+        return Ok(State::AuthorizationRequired);
     }
+    Ok(result)
 }
 
 fn ensure_current(original: &mode::IsolatedOriginal) -> std::result::Result<(), Failure> {

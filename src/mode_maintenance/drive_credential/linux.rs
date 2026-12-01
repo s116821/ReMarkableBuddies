@@ -515,6 +515,17 @@ impl RefreshWriter {
         self.original = observed;
         Ok(revision)
     }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.store
+            .with_credential_mode(|read_mode| {
+                read_mode()
+                    .ok()
+                    .and_then(|mode| observe(&self.config, &self.store, mode).ok())
+                    .is_some_and(|seen| seen.original == self.original)
+            })
+            .unwrap_or(false)
+    }
 }
 
 fn unix_seconds() -> Checked<u64> {
