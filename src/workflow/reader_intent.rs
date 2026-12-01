@@ -254,13 +254,13 @@ pub(crate) fn agree(
     verification: VerificationReading,
 ) -> Result<Agreement, Refusal> {
     let (analysis, verification) = (analysis.0, verification.0);
-    if analysis.intent == Intent::Unclear || verification.intent == Intent::Unclear {
-        return Err(Refusal::Unclear);
-    }
     let first = normalize(&analysis.question);
     let second = normalize(&verification.question);
     if first.is_empty() || second.is_empty() || second == "none" || first != second {
         return Err(Refusal::TranscriptionDisagreement);
+    }
+    if analysis.intent == Intent::Unclear || verification.intent == Intent::Unclear {
+        return Err(Refusal::Unclear);
     }
     if analysis.intent != verification.intent {
         return Err(Refusal::IntentDisagreement);
@@ -376,6 +376,13 @@ mod tests {
             assert!(matches!(
                 agree(analysis(q, a).unwrap(), verification(q, b).unwrap()),
                 Err(Refusal::Unclear)
+            ));
+            assert!(matches!(
+                agree(
+                    analysis(q, a).unwrap(),
+                    verification("Explain y", b).unwrap()
+                ),
+                Err(Refusal::TranscriptionDisagreement)
             ));
         }
     }

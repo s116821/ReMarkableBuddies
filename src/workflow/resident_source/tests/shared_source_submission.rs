@@ -2547,7 +2547,7 @@ fn check_ordinary_submissions(
                     "HANDWRITTEN_QUESTION_MARK: present",
                     "HANDWRITTEN_QUESTION_MARK: unclear",
                 ),
-                ARITHMETIC_DISAGREEMENT.to_owned(),
+                ARITHMETIC_DISAGREEMENT.replace("no-restriction", "unclear"),
             )),
             Some(SubmissionFailure::ConflictingWebIntent) => Some((
                 ARITHMETIC_PROPOSAL.replace(ARITHMETIC_QUESTION, LOCAL_ARITHMETIC_QUESTION),
