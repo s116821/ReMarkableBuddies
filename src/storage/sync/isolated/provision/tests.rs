@@ -175,7 +175,7 @@ fn rotated_refresh_survives_restart_and_the_worker_publishes_without_reinstallin
     let permissions = fs::metadata(&path).unwrap().permissions().mode();
     let mut expected: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     test.wire.rotate_refresh_once();
-    test.wire.fail_about_reads(1);
+    test.wire.truncate_about_once();
     assert_eq!(test.execute(&request).outcome, State::RootVerified);
     assert_eq!(test.refresh_requests(), 1);
     expected["refresh_token"] = json!("wire-replacement");
@@ -268,6 +268,21 @@ fn temporary_account_failure_resumes_the_returned_rotation_without_another_excha
         serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap()["refresh_token"],
         "wire-replacement"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rejected_rotation_during_one_shot_provisioning_requires_a_fresh_grant() {
+    let test = Setup::new();
+    let request = test.isolated();
+    let path = test.store.paths.credentials.join("drive.json");
+    let original = fs::read(&path).unwrap();
+    test.wire.rotate_refresh_once();
+    test.wire.about_status(403);
+    assert_eq!(test.execute(&request).outcome, State::AuthorizationRequired);
+    assert_eq!(test.refresh_requests(), 1);
+    assert_eq!(test.allocations(), 0);
+    assert_eq!(fs::read(path).unwrap(), original);
 }
 
 #[cfg(target_os = "linux")]

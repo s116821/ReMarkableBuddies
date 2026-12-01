@@ -428,7 +428,7 @@ fn advance(
         ),
     }?;
     // This one-shot owner cannot carry an unverified replacement into its next run.
-    if result == State::RetryLater && drive.rotation_pending() {
+    if drive.rotation_pending() {
         return Ok(State::AuthorizationRequired);
     }
     Ok(result)

@@ -36,6 +36,7 @@ struct Model {
     lose_marker_once: bool,
     about_status: Option<u16>,
     transient_about_failures: usize,
+    drop_about_body: bool,
     next_token_ttl: Option<u64>,
     rotating_refresh: Option<&'static str>,
     lose_root_once: bool,
@@ -160,6 +161,10 @@ impl Wire {
         self.model.lock().unwrap().transient_about_failures = count;
     }
     #[cfg(target_os = "linux")]
+    pub fn truncate_about_once(&self) {
+        self.model.lock().unwrap().drop_about_body = true;
+    }
+    #[cfg(target_os = "linux")]
     pub fn expire_next_bearer(&self) {
         self.model.lock().unwrap().next_token_ttl = Some(1);
     }
@@ -268,6 +273,12 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
             .unwrap(),
         )
     } else if method == "GET" && path == "/drive/v3/about" {
+        if std::mem::take(&mut model.drop_about_body) {
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 48\r\nConnection: close\r\n\r\n{")
+                .unwrap();
+            return;
+        }
         let status = if model.transient_about_failures > 0 {
             model.transient_about_failures -= 1;
             503

@@ -299,6 +299,17 @@ pub(super) fn validate_properties(properties: &BTreeMap<String, String>) -> Resu
     }
     Ok(())
 }
+fn response_read_error(error: ureq::Error) -> anyhow::Error {
+    match error {
+        ureq::Error::Io(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound => {
+            std::io::Error::other("Drive connection or response interrupted").into()
+        }
+        _ => anyhow::anyhow!("Drive response read failed"),
+    }
+}
 fn json_response(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     check(&mut response)?;
     let bytes = response
@@ -306,7 +317,7 @@ fn json_response(mut response: ureq::http::Response<ureq::Body>) -> Result<Value
         .with_config()
         .limit(MAX_METADATA as u64)
         .read_to_vec()
-        .map_err(|_| anyhow::anyhow!("Drive response read failed"))?;
+        .map_err(response_read_error)?;
     parse(&bytes)
 }
 fn check(response: &mut ureq::http::Response<ureq::Body>) -> Result<()> {
@@ -557,9 +568,10 @@ impl GoogleDrive {
         // A resident worker retains the response for its next step on transient failure.
         let verified = match self.account_matches_with(&header) {
             Err(error)
-                if error
-                    .downcast_ref::<TransportFailure>()
-                    .is_some_and(|e| e.retryable && e.retry_after_seconds.is_none()) =>
+                if error.is::<std::io::Error>()
+                    || error
+                        .downcast_ref::<TransportFailure>()
+                        .is_some_and(|e| e.retryable && e.retry_after_seconds.is_none()) =>
             {
                 self.check_refresh_owner()?;
                 self.account_matches_with(&header)?
@@ -675,7 +687,7 @@ impl GoogleDrive {
                 .query("fields", "user(permissionId)")
                 .header("Authorization", token)
                 .call()
-                .map_err(|_| anyhow::anyhow!("Drive binding check failed"))?,
+                .map_err(response_read_error)?,
         )?;
         Ok(value.pointer("/user/permissionId").and_then(Value::as_str)
             == Some(self.credentials.account_permission_id.as_str()))
