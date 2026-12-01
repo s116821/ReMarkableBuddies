@@ -89,7 +89,6 @@ struct AppendBatch {
 pub struct Ledger {
     store: Arc<Store>,
 }
-
 impl Ledger {
     fn complete_store(&self) -> Result<()> {
         let unavailable_commits = self.store.unavailable_commits()?;
