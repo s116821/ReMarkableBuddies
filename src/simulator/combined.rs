@@ -844,6 +844,39 @@ fn unavailable_or_over_budget_history_never_reaches_the_reader_model() -> Result
             )
             .is_err());
         assert!(model.seen.is_empty());
+        assert_local_reader_failure(&ledger, &admitted, "Use the images")?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn assert_local_reader_failure(
+    ledger: &Ledger,
+    admitted: &RequestScope,
+    request: &str,
+) -> Result<()> {
+    let id = writer::stage(admitted.operation, "reader-user");
+    let records = ledger.inspect(admitted.conversation, false)?;
+    let turn = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.id == id => Some(turn),
+            _ => None,
+        })
+        .expect("missing original Reader request");
+    assert_eq!(turn.text.as_deref(), Some(request));
+    assert_eq!(turn.outcome, Outcome::Failed);
+    assert!(turn.completion.is_none());
+    let reasons: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::OutcomeFact(fact) if fact.turn == id => Some(&fact.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [&crate::conversation::AttemptReason::RequestFailed]
+    );
     Ok(())
 }
