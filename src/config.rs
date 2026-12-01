@@ -1,6 +1,7 @@
 //! Nonsecret file settings. Credentials are selected through protected references.
 pub mod basic;
 pub mod credential_reference;
+mod initial;
 pub mod inspection;
 pub mod memory_settings;
 pub mod model_credential;
@@ -24,6 +25,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
+
+pub(crate) const DEFAULT_TRIGGER_CORNER: &str = "LR";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -348,7 +351,7 @@ pub fn resolve(config: &Config, cli: Overrides, env: Environment) -> Result<Effe
         cli.trigger_corner,
         None,
         config.trigger_corner.clone(),
-        Some("LL"),
+        Some(DEFAULT_TRIGGER_CORNER),
         &mut sources,
     )
     .unwrap();

@@ -234,7 +234,7 @@ impl Workflow {
                 .as_mut()
                 .context("resident health owner absent")?;
             let corner = self.device.configure_installed_resident_output(pin)?;
-            owner.activate_at_startup(corner, health)?;
+            owner.activate_at_ordinary_startup(corner, health)?;
         }
         Ok(())
     }
@@ -284,6 +284,17 @@ impl Workflow {
 
     pub fn delay(&mut self, duration: std::time::Duration) {
         self.device.delay(duration);
+    }
+
+    pub(super) fn uses_installed_reader_history(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        {
+            self.resident_source
+                .as_ref()
+                .is_some_and(|owner| owner.installed_output_selected())
+        }
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        false
     }
 
     /// Read-only request checks replace source-page progress drawing.
@@ -338,7 +349,7 @@ impl Workflow {
         &mut self,
         ledger: &crate::conversation::Ledger,
         conversation: crate::storage::Uuid,
-        text: &str,
+        text: resident_output::ResidentOutputText<'_>,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<resident_output::ResidentOutputOutcome> {

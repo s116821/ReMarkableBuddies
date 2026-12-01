@@ -238,15 +238,19 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
     );
     let notebook_model_calls = scenario
         .notebook
-        .then(|| run_notebook(&scenario))
+        .then(|| run_notebook(&scenario, true))
         .transpose()?;
     let fixture = SimulatorLedger::new();
     let ledger = fixture.open()?;
     let conversation = Uuid::new_v4();
     ledger.create(conversation, Uuid::new_v4(), 1)?;
-    let source = fixture_source(scenario.document.document);
-    let mut observe = || Ok(source.clone());
+    let mut source = fixture_source(scenario.document.document);
     let (attachments, associations) = seed_shared_images(&ledger, conversation, &source)?;
+    // Separate the output visit from the independently retained image sources.
+    source.session = "synthetic-saved-reply-session".into();
+    source.visit = "synthetic-saved-reply-visit".into();
+    source.content_revision = Some("synthetic-saved-reply-readback".into());
+    let mut observe = || Ok(source.clone());
     let config: Config = serde_json::from_value(
         json!({"personalization":{"enabled":true,"text":scenario.preference}}),
     )?;
@@ -301,16 +305,17 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         &mut observe,
     )?;
     let output = scope(&ledger, conversation, &source)?;
+    let reader_evidence = crate::conversation::CompletionEvidence {
+        native_operation: output.operation,
+        exact_text: first_reply.clone(),
+        observation: source.clone(),
+        procedure: "combined-simulator-readback".into(),
+    };
     dispatch.record_output(
         &ledger,
         &output,
         &reader_draft,
-        crate::conversation::CompletionEvidence {
-            native_operation: output.operation,
-            exact_text: first_reply.clone(),
-            observation: source.clone(),
-            procedure: "combined-simulator-readback".into(),
-        },
+        reader_evidence.clone(),
         &mut observe,
     )?;
     ensure!(
@@ -326,6 +331,23 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             .is_err(),
         "stale Reader request accepted"
     );
+    drop(dispatch);
+    drop(ledger);
+    let ledger = fixture.open()?;
+    let saved_reader = ledger
+        .inspect(conversation, false)?
+        .into_iter()
+        .find_map(|record| match record {
+            Record::Turn(turn)
+                if turn.outcome == Outcome::Completed
+                    && turn.completion.as_ref() == Some(&reader_evidence) =>
+            {
+                Some(turn)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("saved Reader evidence missing after reopen"))?;
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
     let current = scope(&ledger, conversation, &source)?;
     let generation = writer::Request::Generate {
         conversation,
@@ -404,12 +426,13 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         "unexpected operation count"
     );
     let mut expected = vec!["Earlier image question?".to_owned(); 2];
+    let saved_reader_id = json!(saved_reader.id);
+    let preference_part =
+        crate::config::personalization::receiving_prompt_part(&config.personalization.text);
     for (index, ((text, images), request)) in engine.seen.iter().zip(&scenario.requests).enumerate()
     {
         ensure!(
-            text.len() == 3
-                && text[1].ends_with(&config.personalization.text)
-                && images == &attachments,
+            text.len() == 3 && text[1] == preference_part && images == &attachments,
             "receiving parts changed"
         );
         let payload: Value = serde_json::from_str(&text[2])?;
@@ -417,13 +440,56 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
             payload["request"] == *request && payload["historical_images"] == associations,
             "request or image associations changed"
         );
-        let history: Vec<Turn> = serde_json::from_value(payload["history"].clone())?;
+        let history = payload["history"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("provider history absent"))?;
         ensure!(
             history
                 .iter()
-                .filter_map(|turn| turn.text.clone())
+                .all(|turn| turn.get("completion") == Some(&Value::Null)),
+            "provider request {index} did not use the null completion placeholder"
+        );
+        if index > 0 {
+            // A custom scenario can also reuse the reply text in a later turn.
+            let expected_copies = expected.iter().filter(|text| *text == &first_reply).count();
+            ensure!(
+                history
+                    .iter()
+                    .filter(|turn| turn["text"].as_str() == Some(first_reply.as_str()))
+                    .count()
+                    == expected_copies,
+                "provider request {index} repeated or omitted the saved Reader answer"
+            );
+            let prior = history
+                .iter()
+                .find(|turn| turn["id"] == saved_reader_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("provider request {index} omitted the prior turn")
+                })?;
+            ensure!(
+                prior["created_ms"] == saved_reader.created_ms
+                    && prior["updated_ms"] == saved_reader.updated_ms,
+                "provider request {index} changed the saved Reader timestamps"
+            );
+        }
+        ensure!(
+            history.iter().all(|turn| {
+                turn.get("sources").is_some()
+                    && turn.get("correction_of").is_some()
+                    && turn["conversation"] == json!(conversation)
+                    && turn["id"].is_string()
+                    && turn["exchange"].is_string()
+                    && turn["role"].is_string()
+                    && turn["mode"].is_string()
+            }),
+            "provider request {index} has the wrong history fields"
+        );
+        ensure!(
+            history
+                .iter()
+                .filter_map(|turn| turn["text"].as_str())
                 .collect::<Vec<_>>()
-                == expected,
+                == expected.iter().map(String::as_str).collect::<Vec<_>>(),
             "history changed"
         );
         expected.push(request.clone());
@@ -437,8 +503,8 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
         engine.seen[0].0[0] == engine.seen[2].0[0] && engine.seen[0].0[0] != engine.seen[1].0[0],
         "receiver presets changed"
     );
-    let users: Vec<_> = ledger
-        .inspect(conversation, false)?
+    let records = ledger.inspect(conversation, false)?;
+    let users: Vec<_> = records
         .into_iter()
         .filter_map(|record| match record {
             Record::Turn(turn) if turn.role == Role::User => turn.text,
@@ -578,10 +644,11 @@ fn maintained_combined_fixture_runs() {
         "../../docs/simulator/scenarios/combined-reader-writer-reader.json"
     ))
     .unwrap();
+    run_notebook(&scenario, false).unwrap();
     run(scenario).unwrap();
 }
 
-fn run_notebook(scenario: &Scenario) -> Result<usize> {
+fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> {
     use writer::notebook::{
         command::{Generate, Refine, Request},
         runner::Status,
@@ -599,12 +666,15 @@ fn run_notebook(scenario: &Scenario) -> Result<usize> {
     let source = fixture_source(scenario.document.document);
     let mut observe = || Ok(source.clone());
     let (attachments, associations) = seed_shared_images(&ledger, conversation, &source)?;
-    let config = Config::default();
+    let config: Config = serde_json::from_value(
+        json!({"personalization":{"enabled":preference_enabled,"text":scenario.preference}}),
+    )?;
     let mut dispatch = Dispatch::local(&config, &ledger)?;
     let admitted = scope(&ledger, conversation, &source)?;
     let raw = serde_json::to_vec(&scenario.document)?;
     let sha256 = digest(&raw);
     let frozen = ValidatedNotebook::from_bytes(&raw, &sha256)?;
+    let guidance = "Keep each equation exactly as written.";
     let request = Request::GenerateNotebook(Box::new(Generate {
         conversation,
         operation: admitted.operation,
@@ -612,7 +682,7 @@ fn run_notebook(scenario: &Scenario) -> Result<usize> {
         document_file: fixture.0.join("unused-owner-frozen-input.json"),
         document_sha256: sha256,
         selection: crate::conversation::TextScope::SuppliedNotebook,
-        guidance: None,
+        guidance: Some(guidance.into()),
         max_model_calls: 2,
         history_range: None,
     }));
@@ -638,6 +708,24 @@ fn run_notebook(scenario: &Scenario) -> Result<usize> {
         model.seen[0].1.is_empty() && model.seen[1].1 == attachments,
         "notebook stage attachments changed"
     );
+    let preference_part =
+        crate::config::personalization::receiving_prompt_part(&scenario.preference);
+    for (parts, _) in &model.seen {
+        if preference_enabled {
+            ensure!(
+                parts.len() == 3
+                    && parts[0]
+                        .contains("explicit_guidance take precedence over the saved preference")
+                    && parts[1] == preference_part,
+                "notebook stage lost the precedence of the current guidance"
+            );
+        } else {
+            ensure!(
+                parts.len() == 2 && !parts[0].contains("over the saved preference"),
+                "disabled notebook preference changed the stage instructions"
+            );
+        }
+    }
     let reduce: Value = serde_json::from_str(
         model.seen[1]
             .0
@@ -650,6 +738,12 @@ fn run_notebook(scenario: &Scenario) -> Result<usize> {
             .last()
             .ok_or_else(|| anyhow::anyhow!("map payload absent"))?,
     )?;
+    for frame in [&map, &reduce] {
+        ensure!(
+            frame["request"] == scenario.requests[1] && frame["explicit_guidance"] == guidance,
+            "notebook stage changed the current request or its guidance"
+        );
+    }
     ensure!(
         map.get("historical_images").is_none(),
         "map received image associations"
@@ -685,8 +779,7 @@ fn run_notebook(scenario: &Scenario) -> Result<usize> {
         "reducer digest did not bind attachment assignment"
     );
     ensure!(
-        reduce["request"] == scenario.requests[1]
-            && reduce["history"][0]["text"] == "Earlier image question?"
+        reduce["history"][0]["text"] == "Earlier image question?"
             && reduce["historical_images"] == associations
             && reduce["historical_png_base64_sha256"]
                 == json!(attachments
@@ -817,6 +910,49 @@ fn unavailable_or_over_budget_history_never_reaches_the_reader_model() -> Result
             )
             .is_err());
         assert!(model.seen.is_empty());
+        assert_local_reader_failure(&ledger, &admitted, "Use the images")?;
     }
+    Ok(())
+}
+
+#[cfg(test)]
+fn assert_local_reader_failure(
+    ledger: &Ledger,
+    admitted: &RequestScope,
+    request: &str,
+) -> Result<()> {
+    let id = writer::stage(admitted.operation, "reader-user");
+    let records = ledger.inspect(admitted.conversation, false)?;
+    let turn = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.id == id => Some(turn),
+            _ => None,
+        })
+        .expect("missing original Reader request");
+    assert_eq!(turn.text.as_deref(), Some(request));
+    assert_eq!(turn.outcome, Outcome::Failed);
+    assert!(turn.completion.is_none());
+    let reasons: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::OutcomeFact(fact) if fact.turn == id => Some(&fact.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [&crate::conversation::AttemptReason::RequestFailed]
+    );
+    // The public fact-only API cannot replay a local preparation failure.
+    assert!(ledger
+        .record_attempt_outcome(
+            writer::stage(admitted.operation, "reader-failure"),
+            ledger.expected(Namespace::Conversation, admitted.conversation)?,
+            ledger.expected(Namespace::Conversation, id)?,
+            turn.clone(),
+            crate::conversation::AttemptReason::RequestFailed,
+        )
+        .is_err());
     Ok(())
 }

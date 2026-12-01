@@ -1,5 +1,16 @@
 # ReMarkableBuddies
 
+ReMarkableBuddies (Buddy) is one reMarkable tablet app with two workflows.
+Reader answers handwritten questions about circled or highlighted content.
+Writer generates and refines note drafts from source text in a conversation.
+See [using Writer on the tablet](#using-writer-on-the-tablet) or the
+[Writer draft commands](docs/reference/writer-drafts.md).
+
+The Vellum package is named `remarkable-buddies`. The executable and systemd
+service keep their original names, `reader-buddy` and `reader-buddy.service`.
+ReMarkableBuddies Manager runs in a browser or as an Electron desktop app and
+has its own releases. [Manager repository](https://github.com/s116821/ReMarkableBuddiesManager)
+
 See [application documentation](docs/README.md) for development, technical, release
 and fixture guides.
 
@@ -8,16 +19,8 @@ all OpenSpec specs, active changes, archives, config and workflow skills.
 Start with its [contributor guide](https://github.com/s116821/RemarkableBuddiesDocs/blob/main/CONTRIBUTING.md)
 and [central specs](https://github.com/s116821/RemarkableBuddiesDocs/tree/main/openspec/specs).
 Legacy `openspec/...` references in component guides resolve there after migration.
-The [Angular browser/Electron companion](https://github.com/s116821/RemarkableBuddiesManager)
-has independent releases; this repository remains the unified Reader/Writer Rust app.
 
-
-This repository currently contains Reader Buddy. The Rust package, `reader-buddy`
-executable, service, and release archive names retain their existing names.
-
-An AI-powered reading assistant for the reMarkable tablet that watches for outlined or highlighted content and handwritten questions, then provides answers directly on your device using ChatGPT.
-
-## Features
+## Reader features
 
 - **Selected Content Detection**: Recognizes deliberate highlights or closed outlines (circles, rectangles, or other closed shapes)
 - **Question Extraction**: Uses vision AI to read your handwritten question near the selected content
@@ -25,20 +28,27 @@ An AI-powered reading assistant for the reMarkable tablet that watches for outli
 - **On-Device Rendering**: Displays question and answer directly on your reMarkable tablet
 - **Answer Page Detection**: Recognizes blank pages or existing answer pages for seamless Q&A flow
 
-## How It Works
+## Using Reader on the tablet
 
-1. **Prepare Answer Page**: With the manual workflow, create a blank page immediately to the **right** of your question page before triggering.
-2. **Select Content**: Highlight the passage or draw a closed shape (circle, rectangle, etc.) around the concept you want to ask about
-3. **Write Question**: Write your question near the selected content
-4. **Trigger**: Touch and **hold for at least 2 seconds** in the **lower-left corner**, then release
-5. **Capture**: The app takes a screenshot of your current page
-6. **Read and Verify**: A vision request identifies the selected concept, reads the question, and proposes an answer. An independent transcription pass over the page, without seeing the proposed question or answer, must agree before anything is written. Unreadable or conflicting readings produce an X instead.
-7. **Page Check**: The manual workflow checks the immediate successor. It accepts a blank page or a recognized Reader Buddy answer page and leaves unrelated content intact.
-8. **Render**: Displays the question and answer on the answer page (with "=== Reader Buddy Answers ===" header on first use)
+On a reMarkable 2 with the [matching resident package](#installation), enable
+automatic answer-page mode and start with a single notebook page.
 
-The standard installation uses manual page preparation. The separately staged
-RM2 resident integration on firmware 3.28.0.172 can create a native page
-immediately after the source, or reuse the page already bound to the conversation.
+1. Circle `24 / 6` and write “What is the answer to this?” beside it. You can also highlight a passage or draw another closed shape around your subject.
+2. Hold one finger in the **lower-right corner** for three seconds, then release once.
+3. Leave the notebook open. For this example, the adjacent Buddy page should show your question and the answer **4**. The circle and expression stay on your source page.
+
+The combined development preview captures your source, then opens its Buddy
+page before the first model call. It reuses the linked adjacent page or inserts
+one there. Stay on the Buddy page to see the answer or a short explanation if
+the request fails. [Preview change](https://github.com/s116821/ReMarkableBuddies/pull/227)
+
+With the complete resident installation running v0.78.6, Buddy verifies the
+handwritten question before opening the answer page. [v0.78.6 release notes](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.78.6)
+
+For the standalone workflow on supported firmware, prepare a blank page
+immediately after the source before the hold, or use an existing Reader answer
+page there.
+See [manual answer-page setup](#manual-workflow-cannot-find-an-answer-page).
 
 The circle selects the topic to explain. Answers may use surrounding page content
 and general knowledge; paper-specific values must match the visible paper. The
@@ -47,6 +57,19 @@ check adds an API request for recognized questions. It reduces confident misread
 but can reject valid handwriting when the readings differ; agreement is not a
 guarantee of correctness. See the [hardware evidence comments](https://github.com/s116821/ReMarkableBuddies/pull/10#issuecomment-5687876142)
 for results and limitations, and the [build and cost details](https://github.com/s116821/ReMarkableBuddies/pull/10#issuecomment-5687876514).
+
+## Using Writer on the tablet
+
+Handwritten Writer requests require the combined Reader/Writer development
+preview on reMarkable 2 with Writer enabled. The `v0.78.3` release predates
+this input. With automatic page insertion enabled, a one-page notebook is enough.
+
+1. Open the notebook page you want to use. Write “Make a note from this page” for a whole-page draft. To use one passage or drawing, circle it and write “Make a note about the circled part” beside it.
+2. Hold one finger in the **lower-right corner** for three seconds, then release once.
+3. On a successful run, the adjacent Buddy page shows the request Buddy read and the draft beneath it. For a circled note, check the **About** line against the content you selected.
+
+This gesture saves a draft in Buddy. Export to a connected notes service is
+a separate action.
 
 ## Undo and redo the latest answer
 
@@ -62,14 +85,20 @@ using other controls, starting another Reader iteration or restarting the proces
 forgets the record. Returning to the page does not revive it.
 
 The initial contract is RM2 firmware 3.28.0.172, ASCII Q&As of at most 2000 characters
-and 32 paragraphs. Other devices/firmware and larger answers keep ordinary Reader
-rendering without undo ownership. Missing current-document identity, unexpected
-text or a native operation failure also disables history; there is no automatic
-repair or retry. A native restart can leave identity unavailable until the
-document is reopened; only a new successful Reader iteration can create history.
+and 32 paragraphs. On a compatible Reader installation, larger answers can still
+render normally. Missing current-document identity, unexpected text or a native
+operation failure also disables history. Buddy does not repair or retry these
+failures automatically. A native restart can leave identity unavailable until the
+document is reopened. Only a new successful Reader iteration can create history.
 Synthetic native tests do not establish physical-finger or Paper Pro acceptance.
 
 ## Installation
+
+The signed resident package for Buddy's automatic one-page workflow targets
+reMarkable 2 firmware `3.28.0.172`. Manager can read tablet status on RM2 firmware
+`3.29.2.1`. On that firmware, capturing the source, automatically opening the
+adjacent Buddy page, and showing the answer await a matching signed resident
+package. [SDK firmware comparison](https://github.com/s116821/ReMarkableOpenSDK/blob/main/docs/native/resident-components.md#rm2-firmware-comparison)
 
 ### Prerequisites
 
@@ -137,9 +166,10 @@ rustup target add armv7-unknown-linux-gnueabihf aarch64-unknown-linux-gnu
 
 ### Deploying
 
-#### Option 1: Download Pre-built Binary (Recommended)
+#### Option 1: Download the Standalone Binary
 
-Download the latest release from the [Releases page](https://github.com/s116821/ReMarkableBuddies/releases):
+For manual answer-page setup on supported firmware, choose the standalone archive
+for your device from the [Releases page](https://github.com/s116821/ReMarkableBuddies/releases).
 
 ```bash
 # Extract the binary
@@ -200,7 +230,7 @@ Options:
   --base-url <URL>          Custom OpenAI endpoint
   --log-level <LEVEL>       off/error/warn/info/debug/trace; overrides RUST_LOG
   --debug-dump              Save local page-image diagnostics
-  --trigger-corner <CORNER> Trigger corner: UR, UL, LR, LL [default: LL]
+  --trigger-corner <CORNER> Trigger corner: UR, UL, LR, LL [default: LR]
   -h, --help                Print help
   -V, --version             Print version
 ```
@@ -219,24 +249,30 @@ Options:
 # Use different model
 ./reader-buddy --model gpt-4o-mini
 
-# Change trigger corner to upper-right (default is lower-left)
+# Change trigger corner to upper-right (default is lower-right)
 ./reader-buddy --trigger-corner UR
 ```
 
 ### Testing
 
-```bash
-# Run the production Reader workflow locally with scripted model replies
-cargo run -- --simulate docs/simulator/scenarios/blank-answer.json
+On an authorized development tablet, test the installed, running Buddy service.
+Use the [one-page Reader workflow](#using-reader-on-the-tablet) with a real finger
+hold and the configured provider. Check that the adjacent page visibly answers
+the question and that the original ink is intact. If a press produces no request,
+record that failure. A saved answer and the answer seen on the display are separate
+observations. [Shared tablet checklist](https://github.com/s116821/ReMarkableBuddiesDocs/blob/main/.agents/skills/reader-buddy-testing/SKILL.md)
 
-# Build explicit development examples for an authorized RM2 (not release assets)
-cross build --release --target armv7-unknown-linux-gnueabihf --example screenshot --example reader_once
-# Copy target/armv7-unknown-linux-gnueabihf/release/examples/{screenshot,reader_once}
-# to the authorized tablet, then run there:
-./screenshot /tmp/page.png
-# Stop the normal service first; this immediately runs a real, potentially paid Q&A:
-./reader_once
+For development while the tablet is occupied, the [local simulator](docs/simulator.md)
+can exercise a recorded scenario. Automated component and regression checks run in CI.
+
+```bash
+cargo run -- --simulate docs/simulator/scenarios/blank-answer.json
 ```
+
+### Diagnostic reference
+
+The development examples below document individual operations for diagnosing a
+specific failure. Tablet acceptance follows the installed-service workflow above.
 
 For capture profiling, `./screenshot /tmp/page.png --image-only` uses the fresh
 owned-pixel path used by status guards. Its diagnostic PNG save occurs after the
@@ -244,14 +280,10 @@ owned-pixel path used by status guards. Its diagnostic PNG save occurs after the
 duration when assessing this path. Normal screenshot mode retains encoded native
 detail and overview output.
 
-The old `--input-png` and `--save-screenshot` flags were unused and are removed.
-`--no-draw` did not provide a working simulator and is also removed. Use
-`--simulate` for the maintained [local simulator](docs/simulator.md), or bounded
-diagnostic probes for offline device actions.
-Production `--once`, `--no-trigger` and `--screenshot-only` are removed; use the
-explicit examples above. `reader_once` uses environment credentials/endpoint, the
-default model and LL corner, with image dumps disabled. Restore the normal service
-after the bounded diagnostic. Paper Pro examples use the aarch64 target.
+For older scripts, `--input-png`, `--save-screenshot`, `--no-draw`, `--once`,
+`--no-trigger` and `--screenshot-only` have been removed. The development
+example `reader_once` skips the gesture and uses its own default model with
+environment credentials. Its output covers only that invocation.
 
 For answer-page eligibility diagnosis without a model call or input-device
 initialization, build `--example page_eligibility` and run
@@ -340,7 +372,7 @@ ssh RM2 "chmod +x /opt/bin/reader-buddy"
 ssh RM2
 cat > /etc/systemd/system/reader-buddy.service << 'EOF'
 [Unit]
-Description=ReMarkable Reader Buddy
+Description=ReMarkableBuddies (Reader and Writer)
 After=home.mount xochitl.service
 Wants=xochitl.service
 
@@ -500,11 +532,17 @@ Set the environment variable: `export OPENAI_API_KEY=your-key`
 - Ensure the outline is complete (no gaps)
 
 ### Touch trigger not working
-- Verify the trigger corner setting (default is **lower-left**)
-- Make sure you're using your hand/finger, not the pen
-- **Hold for 3 full seconds** - a quick tap won't trigger
-- The trigger zone is 68x68 pixels in the specified corner
-- Keep your finger still in the zone for the full duration
+
+The default target is the lower-right corner of the display, roughly the last
+9% of its width and the bottom 7% of its height. If you chose a different
+corner, use that one. Keep one fingertip there for three seconds, then lift it
+to trigger the request. Starting with Buddy v0.78.4, your finger can shift
+within the corner during the hold.
+
+After a reboot, the notebook can appear before Buddy is listening. If a hold
+does nothing, check `systemctl status reader-buddy.service`. For a running
+service, look for `Initialization complete; starting main loop` from its latest
+start in [this boot’s Buddy log](#viewing-logs-with-journalctl).
 
 ### Manual workflow cannot find an answer page
 
@@ -514,14 +552,14 @@ Reader Buddy. If the next page already contains unrelated content, add the blank
 page between the source and that page. Reader Buddy first checks whether it has
 already returned to the source. If it still needs to return, it tries one swipe.
 
-If the resident integration reports an unresolved insertion, inspect the original
-document and its page order before taking another action. The outstanding request
-remains recorded for reconciliation.
+### Nothing appears after the hold
 
-### Answer not appearing on new page
-If the answer doesn't render and no X appears:
-- Reader Buddy debug logging is enabled by default; use `--log-level info` or `RUST_LOG=info` to reduce it.
-- Check the logged answer-page classification (Blank, ExistingQA, or Invalid).
+The source page can look unchanged even when Buddy recognized the gesture and
+saved a draft answer in its own history. Buddy records failures in its log and
+leaves status marks off the source page.
+
+- **Automatic page insertion.** If Buddy reports an unconfirmed insertion, stop there and keep the original notebook and Buddy history. The saved page order and original request let the operator check what happened. Repeating the hold cannot confirm the earlier insertion.
+- **Manual workflow.** Check how Buddy classified the next page in its log (`Blank`, `ExistingQA` or `Invalid`). Use the manual setup above if the next page contains unrelated content.
 
 ### Debug Mode
 Enable debug dumps to troubleshoot rendering issues:
@@ -704,12 +742,6 @@ Contributions welcome! Areas for enhancement:
 - Multi-question support per trigger
 - Device testing and refinement
 - Resident page creation and firmware coverage
-
-**Recent Improvements (v0.3)**:
-- ✅ Simplified workflow - user creates answer page, app detects blank/QA pages
-- ✅ Clear failure indication - X drawn in bottom-right when no valid answer page found
-- ✅ Debug dump mode for troubleshooting
-- ✅ Answer page reuse - multiple questions from same page share one answer page
 
 **Version bumps** follow semantic squash messages as described above; branch names
 do not determine the version. Public issue/PR discussions and repository specs carry

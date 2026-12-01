@@ -89,6 +89,12 @@ struct AppendBatch {
 pub struct Ledger {
     store: Arc<Store>,
 }
+
+enum AttemptFact {
+    Explicit(AttemptReason),
+    ReaderPreparationFailed,
+}
+
 impl Ledger {
     fn complete_store(&self) -> Result<()> {
         let unavailable_commits = self.store.unavailable_commits()?;
@@ -1125,7 +1131,26 @@ impl Ledger {
         expected_turn: ExpectedHeads,
         turn: Turn,
     ) -> Result<WriteResult> {
-        self.advance_fact(operation, expected_root, expected_turn, turn, None)
+        self.advance_fact(operation, expected_root, expected_turn, turn, None, None)
+    }
+
+    pub(crate) fn interpret_installed_reader(
+        &self,
+        operation: Uuid,
+        expected_root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        turn: Turn,
+        capture: Uuid,
+        target: &crate::analysis::ReaderSelection,
+    ) -> Result<WriteResult> {
+        self.advance_fact(
+            operation,
+            expected_root,
+            expected_turn,
+            turn,
+            None,
+            Some((capture, target)),
+        )
     }
     /// Fact-only outcome recording. Never renders, navigates or replays effects.
     pub fn record_attempt_outcome(
@@ -1143,18 +1168,74 @@ impl Ledger {
             ),
             "attempt outcome must remain unverified"
         );
-        self.advance_fact(operation, expected_root, expected_turn, turn, Some(reason))
+        self.advance_fact(
+            operation,
+            expected_root,
+            expected_turn,
+            turn,
+            Some(AttemptFact::Explicit(reason)),
+            None,
+        )
     }
+
+    pub(crate) fn fail_reader_follow_up_preparation(
+        &self,
+        expected_root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        mut request: Turn,
+    ) -> Result<WriteResult> {
+        ensure!(
+            request.role == Role::User
+                && request.mode == Mode::Reader
+                && request.outcome == Outcome::Interpreted
+                && request.id == crate::writer::stage(request.exchange, "reader-user"),
+            "unexpected Reader follow-up"
+        );
+        request.outcome = Outcome::Failed;
+        self.advance_fact(
+            crate::writer::stage(request.exchange, "reader-failure"),
+            expected_root,
+            expected_turn,
+            request,
+            Some(AttemptFact::ReaderPreparationFailed),
+            None,
+        )
+    }
+
     fn advance_fact(
         &self,
         operation: Uuid,
         expected_root: ExpectedHeads,
         expected_turn: ExpectedHeads,
         turn: Turn,
-        reason: Option<AttemptReason>,
+        attempt: Option<AttemptFact>,
+        resident_target: Option<(Uuid, &crate::analysis::ReaderSelection)>,
     ) -> Result<WriteResult> {
-        let fingerprint = if let Some(reason) = &reason {
-            Self::fingerprint(&("attempt-outcome", &turn, reason))?
+        let (reason, local_reader_failure) = match attempt {
+            Some(AttemptFact::Explicit(reason)) => (Some(reason), false),
+            Some(AttemptFact::ReaderPreparationFailed) => {
+                (Some(AttemptReason::RequestFailed), true)
+            }
+            None => (None, false),
+        };
+        let fingerprint = if let Some((capture, selection)) = resident_target {
+            let target = (capture, selection.center.normalized());
+            match selection.recognized_subject() {
+                Some(subject) => Self::fingerprint(&(
+                    "interpret-installed-reader-subject",
+                    &turn,
+                    target,
+                    subject,
+                ))?,
+                None => Self::fingerprint(&("interpret-installed-reader", &turn, target))?,
+            }
+        } else if let Some(reason) = &reason {
+            let operation_kind = if local_reader_failure {
+                "reader-follow-up-preparation-failure"
+            } else {
+                "attempt-outcome"
+            };
+            Self::fingerprint(&(operation_kind, &turn, reason))?
         } else {
             Self::fingerprint(&("advance", &turn))?
         };
@@ -1209,11 +1290,12 @@ impl Ledger {
             && original.text == turn.text
             && original.completion.is_none()
             && turn.completion.is_none()
-            && matches!(
-                (&turn.outcome, &reason),
-                (Outcome::Failed, Some(AttemptReason::ProviderFailure))
-                    | (Outcome::Canceled, Some(AttemptReason::Canceled))
-            );
+            && (local_reader_failure
+                || matches!(
+                    (&turn.outcome, &reason),
+                    (Outcome::Failed, Some(AttemptReason::ProviderFailure))
+                        | (Outcome::Canceled, Some(AttemptReason::Canceled))
+                ));
         let explicit_reconciliation = original.outcome == Outcome::ReconcileRequired
             && matches!(
                 (&turn.outcome, &reason),
@@ -1237,6 +1319,9 @@ impl Ledger {
         }
         let outcome = turn.outcome.clone();
         let turn_id = turn.id;
+        let capture = resident_target
+            .map(|(id, target)| self.interpreted_resident_capture(&turn, id, target))
+            .transpose()?;
         root.updated_ms = turn.updated_ms;
         let binding = root.binding;
         let updated = self.envelope(
@@ -1254,6 +1339,7 @@ impl Ledger {
             vec![],
         )?;
         let mut records = vec![updated];
+        records.extend(capture);
         if let Some(reason) = reason {
             let id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,

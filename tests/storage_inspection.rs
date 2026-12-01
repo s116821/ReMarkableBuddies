@@ -326,7 +326,7 @@ fn selected_pointer_and_history_deduplicate_refs_schema_two_is_supported_and_tom
     tombstone.kind = Kind::Tombstone;
     tombstone.payload = serde_json::Value::Null;
     tombstone.media_descriptors.clear();
-    let (selected, objects) = manifest(&[original, tombstone], &[(&image, bytes)], &[]);
+    let (selected, objects) = manifest(&[tombstone.clone(), original], &[(&image, bytes)], &[]);
     let scope = SelectionScope {
         group: Uuid::new_v4(),
         key_sha256: digest(b"key"),
@@ -344,6 +344,11 @@ fn selected_pointer_and_history_deduplicate_refs_schema_two_is_supported_and_tom
             objects,
         )
         .unwrap();
+    let heads = store
+        .heads(tombstone.namespace, tombstone.record_id)
+        .unwrap();
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].revision_id, tombstone.revision_id);
     store
         .activate_selected(
             &initial.token,
