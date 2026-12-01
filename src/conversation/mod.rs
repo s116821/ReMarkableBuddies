@@ -78,10 +78,6 @@ pub(crate) use writer_flow::{
 type TurnCounter<'a> = dyn Fn(&[Turn]) -> Result<usize> + 'a;
 const TEXT_SOURCE_SCHEMA: u32 = 2;
 
-pub struct Ledger {
-    store: Arc<Store>,
-}
-
 struct AppendBatch {
     root: Envelope,
     records: Vec<Envelope>,
@@ -89,6 +85,11 @@ struct AppendBatch {
     sequence: u64,
     turn_revision: Uuid,
 }
+
+pub struct Ledger {
+    store: Arc<Store>,
+}
+
 impl Ledger {
     fn complete_store(&self) -> Result<()> {
         let unavailable_commits = self.store.unavailable_commits()?;
