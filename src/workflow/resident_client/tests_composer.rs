@@ -334,11 +334,19 @@ fn clear_proof_requires_a_retained_exact_user_turn_and_range() {
         ..user
     };
     let next_user_id = next_user.id;
-    let retained = RetainedUser::append_user(&ledger, expected, next_user, draft).unwrap();
-    assert!(store
+    let (retained, submitted) =
+        RetainedUser::submit(&ledger, expected.clone(), next_user, draft).unwrap();
+    submitted
+        .check_scope(conversation, exchange, &expected)
+        .unwrap();
+    submitted.check_current(&ledger).unwrap();
+    assert_eq!(submitted.turn().text.as_deref(), Some(text));
+    assert_eq!(submitted.turn().id, next_user_id);
+    let saved = store
         .value(Namespace::Conversation, next_user_id)
         .unwrap()
-        .is_some());
+        .unwrap();
+    assert_eq!(submitted.turn_revision(), saved.revision_id);
     assert!(retained.check(&store, OperationId(id(51))).is_err());
     let operation = retained.operation();
     let clear_id = crate::writer::stage(next_user_id, "native-composer-clear");

@@ -40,7 +40,7 @@ fn identical_winner_between_receipt_and_root_reads_replays_without_a_second_comm
         let request = Turn {
             id: Uuid::new_v4(),
             conversation,
-            exchange: Uuid::new_v4(),
+            exchange: operation,
             sequence: 0,
             role: Role::User,
             mode: Mode::Reader,
@@ -67,7 +67,7 @@ fn identical_winner_between_receipt_and_root_reads_replays_without_a_second_comm
             .unwrap();
         assert_ne!(committed.0, expected.0);
         // Resume the exact production continuation with the original stale heads.
-        let (replay, fresh) = ledger
+        let replay = ledger
             .append_unreplayed(
                 operation,
                 expected.clone(),
@@ -76,11 +76,9 @@ fn identical_winner_between_receipt_and_root_reads_replays_without_a_second_comm
                 fingerprint,
             )
             .unwrap();
-        assert!(!fresh);
         assert_eq!(replay.historical, winner.historical);
-        #[cfg(buddy_development_native_composer)]
         assert!(ledger
-            .append_fresh(operation, expected.clone(), request.clone(), vec![])
+            .append_submitted_user(committed.clone(), request.clone())
             .is_err());
         assert_eq!(
             ledger

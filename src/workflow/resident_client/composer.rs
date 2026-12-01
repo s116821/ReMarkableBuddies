@@ -2,7 +2,7 @@
 //! owner must independently check its live visit and compare before any edit.
 use super::{attempts, HistoricalAttempt};
 use crate::{
-    conversation::{ExpectedHeads, Ledger, Record, Role, Turn},
+    conversation::{ExpectedHeads, Ledger, Record, Role, SubmittedUser, Turn},
     storage::{Namespace, Store, Uuid},
 };
 use anyhow::{ensure, Result};
@@ -143,6 +143,17 @@ impl RetainedUser {
         user: Turn,
         draft: Draft,
     ) -> Result<Self> {
+        Self::submit(ledger, expected_root, user, draft).map(|(retained, _)| retained)
+    }
+
+    /// Save the input once and return both the editor's clear proof and the turn
+    /// the conversation should dispatch. Clearing the editor is independent of dispatch.
+    pub fn submit(
+        ledger: &Ledger,
+        expected_root: ExpectedHeads,
+        user: Turn,
+        draft: Draft,
+    ) -> Result<(Self, SubmittedUser)> {
         let text = draft.text()?;
         ensure!(
             !text.trim().is_empty() && !text.contains('\0'),
@@ -164,52 +175,21 @@ impl RetainedUser {
             "composer submission already retained"
         );
         require_range(ledger.store(), user.conversation, &draft.state.identity)?;
-        let conversation = user.conversation;
-        let turn = user.id;
-        ledger.append_fresh(user.exchange, expected_root, user, vec![])?;
-        Self::from_new_turn(ledger, conversation, turn, draft)
-    }
-
-    fn from_new_turn(
-        ledger: &Ledger,
-        conversation: Uuid,
-        turn: Uuid,
-        draft: Draft,
-    ) -> Result<Self> {
-        let text = draft.text()?;
-        let user = ledger
-            .inspect(conversation, false)?
-            .into_iter()
-            .find_map(|record| match record {
-                Record::Turn(user) if user.id == turn => Some(user),
-                _ => None,
-            })
-            .ok_or_else(|| anyhow::anyhow!("submitted composer turn absent"))?;
-        ensure!(
-            user.role == Role::User && user.text.as_deref() == Some(text.as_str()),
-            "submitted composer text differs"
-        );
-        let envelope = ledger
-            .store()
-            .value(Namespace::Conversation, turn)?
-            .ok_or_else(|| anyhow::anyhow!("submitted composer turn absent"))?;
-        ensure!(
-            matches!(Ledger::decode(&envelope)?, Record::Turn(ref current) if *current == user),
-            "submitted composer turn changed"
-        );
-        let operation = crate::writer::stage(turn, "native-composer-clear");
+        let submitted = ledger.append_submitted_user(expected_root, user)?;
+        let turn = submitted.turn();
+        let operation = crate::writer::stage(turn.id, "native-composer-clear");
         let proof = Self {
             store: ledger.store().clone(),
-            conversation,
-            turn,
-            revision: envelope.revision_id,
+            conversation: turn.conversation,
+            turn: turn.id,
+            revision: submitted.turn_revision(),
             operation: OperationId(
                 remarkable_open_sdk::Uuid::parse(&operation.to_string()).expect("canonical UUID"),
             ),
             draft,
         };
         proof.check(ledger.store(), proof.operation)?;
-        Ok(proof)
+        Ok((proof, submitted))
     }
 
     pub fn operation(&self) -> OperationId {
