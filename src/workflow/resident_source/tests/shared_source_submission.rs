@@ -2097,7 +2097,7 @@ struct PageFirstModel {
     refuse_at: Option<usize>,
     fail_source_readback: Option<(Arc<Store>, usize)>,
     reader_image_digests: Option<Vec<String>>,
-    marked_arithmetic_question: bool,
+    arithmetic_readings: Option<(String, String)>,
     fresh_page: bool,
     preference_file: Option<std::path::PathBuf>,
 }
@@ -2106,6 +2106,7 @@ const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
 const IN_FLIGHT_WRITER_EDIT: &str = "Use a different style.";
 
 const ARITHMETIC_QUESTION: &str = "What is the answer to this?";
+const LOCAL_ARITHMETIC_QUESTION: &str = "What is the answer to this? Don't browse.";
 const ARITHMETIC_PROPOSAL: &str = "\
 QUESTION: What is the answer to this?\n\
 REQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n\
@@ -2246,11 +2247,11 @@ impl crate::LLMEngine for PageFirstModel {
                 assert!(!instructions.contains("The tablet has room for at most"));
             }
         }
-        if self.marked_arithmetic_question {
+        if let Some((proposal, verification)) = &self.arithmetic_readings {
             match self.inner.steps.get() {
                 1 => {
                     self.inner.steps.set(2);
-                    return Ok(ARITHMETIC_PROPOSAL.into());
+                    return Ok(proposal.clone());
                 }
                 2 => {
                     let prompt = self.inner.text.join("\n");
@@ -2261,7 +2262,7 @@ impl crate::LLMEngine for PageFirstModel {
                     assert!(!prompt.contains(ARITHMETIC_QUESTION));
                     assert!(!prompt.contains("24 / 6"));
                     self.inner.steps.set(3);
-                    return Ok(ARITHMETIC_DISAGREEMENT.into());
+                    return Ok(verification.clone());
                 }
                 _ => {}
             }
@@ -2282,6 +2283,8 @@ enum SubmissionFailure {
     MarkedVerificationRefused,
     SourceReadback(usize),
     CircledOperandAsRequest,
+    UnmarkedOperandAsRequest,
+    ConflictingWebIntent,
 }
 
 pub(super) struct SavedScene {
@@ -2488,6 +2491,17 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
 }
 
 #[test]
+fn disputed_reader_input_explains_the_failure_on_the_open_conversation_page() -> Result<()> {
+    use SubmissionFailure::{ConflictingWebIntent, UnmarkedOperandAsRequest};
+    check_ordinary_submissions(
+        [UnmarkedOperandAsRequest, ConflictingWebIntent]
+            .map(|failure| (None, Submission::Reader, false, false, Some(failure), None)),
+        false,
+        None,
+    )
+}
+
+#[test]
 fn installed_writer_keeps_its_preference_during_a_live_save() -> Result<()> {
     check_ordinary_submissions(
         [(None, Submission::CurrentPage, false, false, None, None)],
@@ -2523,10 +2537,28 @@ fn check_ordinary_submissions(
             Some(SourceReadback(step)) => Some(step),
             _ => None,
         };
-        let marked_arithmetic_question = matches!(
-            failure,
-            Some(CircledOperandAsRequest | MarkedVerificationRefused)
-        );
+        let arithmetic_readings = match failure {
+            Some(CircledOperandAsRequest | MarkedVerificationRefused) => Some((
+                ARITHMETIC_PROPOSAL.to_owned(),
+                ARITHMETIC_DISAGREEMENT.to_owned(),
+            )),
+            Some(SubmissionFailure::UnmarkedOperandAsRequest) => Some((
+                ARITHMETIC_PROPOSAL.replace(
+                    "HANDWRITTEN_QUESTION_MARK: present",
+                    "HANDWRITTEN_QUESTION_MARK: unclear",
+                ),
+                ARITHMETIC_DISAGREEMENT.to_owned(),
+            )),
+            Some(SubmissionFailure::ConflictingWebIntent) => Some((
+                ARITHMETIC_PROPOSAL.replace(ARITHMETIC_QUESTION, LOCAL_ARITHMETIC_QUESTION),
+                serde_json::json!({
+                    "version":1, "transcription":LOCAL_ARITHMETIC_QUESTION,
+                    "request_web":{"version":1, "intent":"no-internet", "quote":"Don't browse"}
+                })
+                .to_string(),
+            )),
+            _ => None,
+        };
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
         let mode = if saved_readback.is_some() {
@@ -2662,7 +2694,7 @@ fn check_ordinary_submissions(
             refuse_at,
             fail_source_readback: readback_fault.map(|step| (store.clone(), step)),
             reader_image_digests: None,
-            marked_arithmetic_question,
+            arithmetic_readings,
             fresh_page: !reuse,
             preference_file: edit_preference.then(|| config_path.clone()),
         };
@@ -2735,20 +2767,40 @@ fn check_ordinary_submissions(
                         (None, "I couldn't tell what you wanted. Clarify your request on the source page and try again.")
                     }
                 }
-                (false, None) if matches!(failure, Some(CircledOperandAsRequest)) => {
+                (false, None)
+                    if matches!(
+                        failure,
+                        Some(CircledOperandAsRequest | SubmissionFailure::UnmarkedOperandAsRequest)
+                    ) =>
+                {
                     assert_eq!(
                         steps.get(),
                         3,
                         "disagreement must stop before answer generation"
                     );
-                    assert_eq!(
-                        result.as_ref().unwrap_err().to_string(),
-                        "The selected text could not be read reliably."
-                    );
-                    (
-                        Some(ARITHMETIC_QUESTION),
-                        "The selected text could not be read reliably.",
-                    )
+                    let message = "The selected text could not be read reliably.";
+                    let request = if matches!(failure, Some(CircledOperandAsRequest)) {
+                        Some(ARITHMETIC_QUESTION)
+                    } else {
+                        assert_eq!(
+                            written.borrow().as_slice(),
+                            &[format!("A: {message}\n")],
+                            "the opened page should explain why Reader stopped"
+                        );
+                        assert!(records.iter().any(|record| matches!(
+                            record,
+                            Record::OutcomeFact(fact) if fact.outcome == Outcome::Failed
+                                && fact.reason == crate::conversation::AttemptReason::TranscriptionDisagreement
+                        )));
+                        None
+                    };
+                    (request, message)
+                }
+                (false, None)
+                    if matches!(failure, Some(SubmissionFailure::ConflictingWebIntent)) =>
+                {
+                    assert_eq!(steps.get(), 3, "stop before research or answer generation");
+                    (Some(LOCAL_ARITHMETIC_QUESTION), "I couldn't tell what you wanted. Clarify your request on the source page and try again.")
                 }
                 (false, None) if readback_fault.is_some() => {
                     assert!(format!("{:#}", result.as_ref().unwrap_err())
@@ -2776,7 +2828,9 @@ fn check_ordinary_submissions(
                     assert_eq!(steps.get(), step, "a declined request must not be retried");
                     let request = match (submission, step) {
                         (Submission::CurrentPage, 1) => Some(NOTE),
-                        (Submission::Reader, 2) if marked_arithmetic_question => {
+                        (Submission::Reader, 2)
+                            if matches!(failure, Some(MarkedVerificationRefused)) =>
+                        {
                             Some(ARITHMETIC_QUESTION)
                         }
                         (Submission::Reader, 3) => Some(QUESTION),

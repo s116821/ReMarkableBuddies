@@ -33,6 +33,18 @@ mod whole_notebook_writer;
 #[cfg(all(test, target_os = "linux", feature = "development-resident-bootstrap"))]
 pub(crate) use researched::fixture as researched_fixture;
 
+fn request_failure_reason(error: &anyhow::Error) -> AttemptReason {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    if let Some(refused) = error.downcast_ref::<source_submission::RefusedSubmission>() {
+        return refused.0.clone();
+    }
+    if error.is::<crate::llm::ProviderRefused>() {
+        AttemptReason::ProviderFailure
+    } else {
+        AttemptReason::RequestFailed
+    }
+}
+
 /// Shared by the live workflow and bounded vision-comparison helper.
 pub const ANALYSIS_PROMPT: &str = "Read the handwritten question on this tablet page and answer it \
              using the content selected by a hand-drawn closed outline or a deliberate highlight. \
@@ -550,10 +562,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             Err(error) if attempt.user.outcome == Outcome::Prepared => {
                 let (outcome, reason) = if self.workflow.input_failed() {
                     (Outcome::Canceled, AttemptReason::Canceled)
-                } else if error.is::<crate::llm::ProviderRefused>() {
-                    (Outcome::Failed, AttemptReason::ProviderFailure)
                 } else {
-                    (Outcome::Failed, AttemptReason::RequestFailed)
+                    (Outcome::Failed, request_failure_reason(error))
                 };
                 if let Err(recording) = attempt.outcome(&self.ledger, false, outcome, reason) {
                     return Err(anyhow::anyhow!(

@@ -29,7 +29,8 @@ pub(crate) enum Refusal {
     InvalidQuestion,
     InvalidEvidence,
     Unclear,
-    Disagreement,
+    TranscriptionDisagreement,
+    IntentDisagreement,
 }
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -41,7 +42,8 @@ impl fmt::Display for Refusal {
             Self::InvalidQuestion => "Reader intent question is invalid",
             Self::InvalidEvidence => "Reader intent evidence differs from its reading",
             Self::Unclear => "Reader request intent is unclear",
-            Self::Disagreement => "Independent Reader intent readings disagree",
+            Self::TranscriptionDisagreement => "Independent Reader transcriptions disagree",
+            Self::IntentDisagreement => "Independent Reader intent readings disagree",
         })
     }
 }
@@ -257,13 +259,11 @@ pub(crate) fn agree(
     }
     let first = normalize(&analysis.question);
     let second = normalize(&verification.question);
-    if first.is_empty()
-        || second.is_empty()
-        || second == "none"
-        || first != second
-        || analysis.intent != verification.intent
-    {
-        return Err(Refusal::Disagreement);
+    if first.is_empty() || second.is_empty() || second == "none" || first != second {
+        return Err(Refusal::TranscriptionDisagreement);
+    }
+    if analysis.intent != verification.intent {
+        return Err(Refusal::IntentDisagreement);
     }
     Ok(Agreement {
         question_sha256: crate::storage::digest(analysis.question.as_bytes()),
@@ -351,7 +351,7 @@ mod tests {
         ] {
             assert!(matches!(
                 agree(analysis(a, &meta).unwrap(), verification(b, &meta).unwrap()),
-                Err(Refusal::Disagreement)
+                Err(Refusal::TranscriptionDisagreement)
             ));
         }
     }
@@ -365,7 +365,7 @@ mod tests {
         for (a, b) in [(&none, &deny), (&deny, &none)] {
             assert!(matches!(
                 agree(analysis(q, a).unwrap(), verification(q, b).unwrap()),
-                Err(Refusal::Disagreement)
+                Err(Refusal::IntentDisagreement)
             ));
         }
         for (a, b) in [

@@ -395,19 +395,25 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             (Err(error), _) => return Err(error),
         };
-        let agreement = match (agreement, &marked) {
-            (Ok(value), _) => value,
-            (Err(error), Some(marked)) => {
+        let agreement = match agreement {
+            Ok(value) => value,
+            Err(error) => {
                 let reason = match error {
-                    reader_intent::Refusal::Disagreement => {
+                    reader_intent::Refusal::TranscriptionDisagreement => {
                         AttemptReason::TranscriptionDisagreement
                     }
-                    _ => AttemptReason::NoSelection,
+                    reader_intent::Refusal::Unclear
+                    | reader_intent::Refusal::IntentDisagreement => AttemptReason::UnclearRequest,
+                    _ if marked.is_some() => AttemptReason::NoSelection,
+                    _ => return Err(error.into()),
                 };
-                return self
-                    .preserve_ordinary_marked_question(attempt, prepared, source, marked, reason);
+                if let Some(marked) = &marked {
+                    return self.preserve_ordinary_marked_question(
+                        attempt, prepared, source, marked, reason,
+                    );
+                }
+                return Err(RefusedSubmission(reason).into());
             }
-            (Err(error), None) => return Err(error.into()),
         };
         ensure!(
             agreement.question() == result.question,
