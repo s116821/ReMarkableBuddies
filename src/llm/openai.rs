@@ -1,11 +1,25 @@
 use super::{LLMEngine, ProviderRefused};
 use anyhow::{Context, Result};
 use log::{debug, info};
+use serde::Serialize;
 use serde_json::json;
 use serde_json::Value as JsonValue;
 
 pub const DEFAULT_MODEL: &str = "gpt-5.6-terra";
 pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    max_completion_tokens: u32,
+    messages: [UserMessage<'a>; 1],
+    model: &'a str,
+}
+
+#[derive(Serialize)]
+struct UserMessage<'a> {
+    content: &'a [JsonValue],
+    role: &'static str,
+}
 
 pub struct OpenAI {
     timeout: std::time::Duration,
@@ -125,18 +139,22 @@ impl OpenAI {
         progress()?;
         let run = crate::measurement::context();
         let _timing = crate::measurement::Span::new("provider.wait_with_progress");
-        let body = json!({
-            "model": self.model,
-            "messages": [{"role": "user", "content": self.content}],
-            "max_completion_tokens": 4000
-        });
+        // The request worker borrows the page images until it is joined.
+        let body = ChatRequest {
+            max_completion_tokens: 4000,
+            messages: [UserMessage {
+                content: &self.content,
+                role: "user",
+            }],
+            model: &self.model,
+        };
         debug!(
             "Request: model={} content_parts={}",
             self.model,
             self.content.len()
         );
         let endpoint = format!("{}/v1/chat/completions", self.base_url);
-        let api_key = self.api_key.clone();
+        let api_key = &self.api_key;
         let timeout = self.timeout;
         // An admitted deadline owns one submission. Transport redirects or
         // retries must not create another POST outside that handoff.
@@ -222,58 +240,62 @@ impl OpenAI {
             })();
             let _ = sender.send(result);
         });
-        let mut owned = None;
-        let mut submit = || {
-            let task = task
-                .take()
-                .context("model request was already handed off")?;
-            let worker = std::thread::Builder::new()
-                .name("buddy-provider-request".into())
-                .spawn(task)
-                .context("Start provider request")?;
-            owned = Some(OwnedRequest {
-                cancel: cancel.clone(),
-                worker: Some(worker),
-            });
-            Ok(())
-        };
-        handoff(&mut submit)?;
-        let mut owned = owned.context("model request was not handed off")?;
-        let mut due = preflight
-            + crate::workflow::indicator::next_deadline(
-                std::time::Duration::ZERO,
-                preflight.elapsed(),
-            );
-        let result = loop {
-            match receiver.recv_timeout(due.saturating_duration_since(std::time::Instant::now())) {
-                Ok(result) => break result,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    break Err(anyhow::anyhow!("Model worker disconnected"))
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let started = std::time::Instant::now();
-                    if let Err(error) = progress() {
-                        break Err(error);
+        std::thread::scope(|scope| {
+            let mut owned = None;
+            let mut submit = || {
+                let task = task
+                    .take()
+                    .context("model request was already handed off")?;
+                let worker = std::thread::Builder::new()
+                    .name("buddy-provider-request".into())
+                    .spawn_scoped(scope, task)
+                    .context("Start provider request")?;
+                owned = Some(OwnedRequest {
+                    cancel: cancel.clone(),
+                    worker: Some(worker),
+                });
+                Ok(())
+            };
+            handoff(&mut submit)?;
+            let mut owned = owned.context("model request was not handed off")?;
+            let mut due = preflight
+                + crate::workflow::indicator::next_deadline(
+                    std::time::Duration::ZERO,
+                    preflight.elapsed(),
+                );
+            let result = loop {
+                match receiver
+                    .recv_timeout(due.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        break Err(anyhow::anyhow!("Model worker disconnected"))
                     }
-                    due = started
-                        + crate::workflow::indicator::next_deadline(
-                            std::time::Duration::ZERO,
-                            started.elapsed(),
-                        );
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        let started = std::time::Instant::now();
+                        if let Err(error) = progress() {
+                            break Err(error);
+                        }
+                        due = started
+                            + crate::workflow::indicator::next_deadline(
+                                std::time::Duration::ZERO,
+                                started.elapsed(),
+                            );
+                    }
                 }
-            }
-        };
-        owned.finish()?;
-        result
+            };
+            owned.finish()?;
+            result
+        })
     }
 }
 
 /// Always cancel and join owned request work, including callback unwinding.
-struct OwnedRequest {
+struct OwnedRequest<'scope> {
     cancel: tokio::sync::watch::Sender<bool>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    worker: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
 }
-impl OwnedRequest {
+impl OwnedRequest<'_> {
     fn finish(&mut self) -> Result<()> {
         let _ = self.cancel.send(true);
         if let Some(worker) = self.worker.take() {
@@ -284,7 +306,7 @@ impl OwnedRequest {
         Ok(())
     }
 }
-impl Drop for OwnedRequest {
+impl Drop for OwnedRequest<'_> {
     fn drop(&mut self) {
         let _ = self.finish();
     }
