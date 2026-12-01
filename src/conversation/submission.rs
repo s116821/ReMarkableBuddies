@@ -2,11 +2,11 @@
 use super::{ExpectedHeads, ImageUse, Ledger, Role, Turn};
 use crate::storage::{Namespace, Store, Uuid};
 use anyhow::{ensure, Result};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 /// The original save of a submitted turn. Stored history cannot recreate this value.
 pub struct SubmittedUser {
-    store: Arc<Store>,
+    store: Weak<Store>,
     prior_root: ExpectedHeads,
     pub(super) generation: Uuid,
     pub(super) root_revision: Uuid,
@@ -40,10 +40,10 @@ impl SubmittedUser {
 
     pub fn check_current(&self, ledger: &Ledger) -> Result<()> {
         ensure!(
-            Arc::ptr_eq(ledger.store(), &self.store),
+            Weak::ptr_eq(&self.store, &Arc::downgrade(ledger.store())),
             "submission Store changed"
         );
-        self.store.check_head_pair(
+        ledger.store().check_head_pair(
             self.generation,
             Namespace::Conversation,
             [
@@ -127,7 +127,7 @@ impl Ledger {
         );
         user.sequence = batch.sequence;
         Ok(SubmittedUser {
-            store: self.store.clone(),
+            store: Arc::downgrade(self.store()),
             prior_root: expected,
             generation,
             root_revision,
