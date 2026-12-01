@@ -242,6 +242,9 @@ impl<'a> Dispatch<'a> {
         admitted: &RequestScope,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
+        use crate::conversation::receiving::answer::AnswerRefusal;
+        use anyhow::Context;
+
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         ensure!(
@@ -316,11 +319,13 @@ impl<'a> Dispatch<'a> {
             anyhow::bail!("Reader request changed");
         };
         let mut progress = || {
-            ensure!(observe()? == admitted.source, "request visit changed");
-            ensure!(
-                ledger.expected(Namespace::Conversation, admitted.conversation)? == root,
-                "conversation revision changed"
-            );
+            admitted
+                .check_source(observe)
+                .context(AnswerRefusal::ProgressFailed)?;
+            let current_root = ledger
+                .expected(Namespace::Conversation, admitted.conversation)
+                .context(AnswerRefusal::ProgressFailed)?;
+            ensure!(current_root == root, AnswerRefusal::ProgressFailed);
             Ok(())
         };
         let answer = crate::conversation::receiving::answer::follow_up(
@@ -336,9 +341,15 @@ impl<'a> Dispatch<'a> {
         );
         let answer = match answer {
             Ok(answer) => answer,
-            Err(error) if self.memory.is_none() => return Err(error),
             Err(error) => {
-                let canceled = progress().is_err();
+                let canceled = match error.downcast_ref::<AnswerRefusal>() {
+                    Some(AnswerRefusal::ProgressFailed) => true,
+                    Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput) => {
+                        progress().is_err()
+                    }
+                    _ if self.memory.is_none() => return Err(error),
+                    _ => progress().is_err(),
+                };
                 let mut failed = persisted_user.clone();
                 failed.outcome = if canceled {
                     Outcome::Canceled
