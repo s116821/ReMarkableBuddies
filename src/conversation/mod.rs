@@ -1986,7 +1986,7 @@ impl Ledger {
     }
     /// Historical receipt semantics shared by writes and selected inspection.
     /// Successful validation never reconstructs native qualification.
-    fn validate_binding_receipt(receipt: &BindingReceipt) -> Result<()> {
+    pub(crate) fn validate_binding_receipt(receipt: &BindingReceipt) -> Result<()> {
         ensure!(
             !receipt.operation.is_nil() && !receipt.conversation.is_nil(),
             "nil binding identity"

@@ -296,7 +296,12 @@ impl LocalCorrections {
         report.facts.push(fact);
         Ok(())
     }
-    fn mutate(&self, input: &ValidatedInput, report: &mut Report) -> Result<()> {
+    fn mutate(
+        &self,
+        input: &ValidatedInput,
+        report: &mut Report,
+        captured: Option<&storage::captured::Captured>,
+    ) -> Result<()> {
         let (action, operation, expected) = input.mutation()?;
         let record = report.record.ok_or(Failure::InvalidIdentity)?;
         let (_, mut envelope) = mutation_envelope(
@@ -345,16 +350,21 @@ impl LocalCorrections {
                 return Err(Failure::ImmutableChange);
             }
         }
-        let media = input
-            .correction
-            .as_ref()
-            .zip(input.sample.as_ref())
-            .map(|(v, b)| BTreeMap::from([(v.sample.sha256.clone(), b.clone())]))
-            .unwrap_or_default();
-        match self
-            .store
-            .commit_with_disposition(vec![envelope.clone()], media)
-        {
+        let records = vec![envelope.clone()];
+        let publication = if let Some(captured) = captured {
+            // The original PNG is already committed in this Store. The new record
+            // references it by hash while the source and binding are still current.
+            self.store.commit_captured(captured, records, true)
+        } else {
+            let media = input
+                .correction
+                .as_ref()
+                .zip(input.sample.as_ref())
+                .map(|(v, b)| BTreeMap::from([(v.sample.sha256.clone(), b.clone())]))
+                .unwrap_or_default();
+            self.store.commit_with_disposition(records, media)
+        };
+        match publication {
             Ok((transaction, fresh)) => {
                 report.historical = !fresh;
                 report.transaction = if fresh { Some(transaction) } else { None };
@@ -374,7 +384,12 @@ impl LocalCorrections {
                 report.status = Status::Complete;
                 Ok(())
             }
-            Err(error) if error.downcast_ref::<storage::Conflict>().is_some() => {
+            Err(error)
+                if error.downcast_ref::<storage::Conflict>().is_some()
+                    || error
+                        .downcast_ref::<storage::conditional::Refused>()
+                        .is_some() =>
+            {
                 Err(Failure::HeadsConflict)
             }
             Err(_) => {
@@ -639,12 +654,16 @@ impl LocalCorrections {
         Ok(())
     }
 }
-impl Provider for LocalCorrections {
-    fn execute(self, input: ValidatedInput) -> Report {
+impl LocalCorrections {
+    pub(crate) fn execute_with_capture(
+        self,
+        input: ValidatedInput,
+        captured: Option<&storage::captured::Captured>,
+    ) -> Report {
         let mut report = Report::new(Some(&input.request));
         let outcome = self.available().and_then(|()| match &input.request {
             Request::Confirm(_) | Request::Update(_) | Request::Forget(_) => {
-                self.mutate(&input, &mut report)
+                self.mutate(&input, &mut report, captured)
             }
             Request::Status(v) => self.status(v, &mut report),
             Request::Inspect(_) => {
@@ -660,5 +679,11 @@ impl Provider for LocalCorrections {
         }
         report._guard = Some(Box::new(self));
         report
+    }
+}
+
+impl Provider for LocalCorrections {
+    fn execute(self, input: ValidatedInput) -> Report {
+        self.execute_with_capture(input, None)
     }
 }

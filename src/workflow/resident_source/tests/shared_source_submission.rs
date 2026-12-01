@@ -3163,13 +3163,24 @@ fn check_explicit_question_correction(
         .snapshot_revisions_matching(&[Namespace::Handwriting], 8, |_| true)?
         .is_empty());
 
-    let prepared = dispatch.prepare_handwriting_confirmation(
-        ledger,
-        &intent(image.clone()),
-        &scope,
-        &mut || Ok(visit.clone()),
-    )?;
-    let result = prepared.execute(ledger, &mut || Ok(visit.clone()))?;
+    let data = &ledger.store().paths.data;
+    let generation: ConversationId = crate::storage::files::json(&data.join("CURRENT"), 128)?;
+    let overview = &capture.images[0].media.sha256;
+    assert_ne!(overview, &capture.original_png.sha256);
+    let object = data
+        .join("generations")
+        .join(generation.to_string())
+        .join("objects")
+        .join(overview);
+    let held = object.with_extension("held-for-test");
+    std::fs::rename(&object, &held)?;
+    let result = dispatch
+        .prepare_handwriting_confirmation(ledger, &intent(image.clone()), &scope, &mut || {
+            Ok(visit.clone())
+        })
+        .and_then(|prepared| prepared.execute(ledger, &mut || Ok(visit.clone())));
+    std::fs::rename(held, object)?;
+    let result = result?;
     assert_eq!(result.report.status, crate::handwriting::Status::Complete);
     let [fact] = result.report.facts.as_slice() else {
         anyhow::bail!("expected one explicitly confirmed sample");
@@ -3187,5 +3198,39 @@ fn check_explicit_question_correction(
         image.turn_revision
     );
     assert_eq!(revision(Namespace::Source, image.source)?, image.revision);
+    drop(result);
+
+    let next = RequestScope {
+        operation: ConversationId::new_v4(),
+        ..scope
+    };
+    let pending =
+        dispatch.prepare_handwriting_confirmation(ledger, &intent(image), &next, &mut || {
+            Ok(visit.clone())
+        })?;
+    // Another ordinary writer republishes the binding after admission while
+    // the final live page observation still matches. The correction cannot land.
+    let raced = pending.execute(ledger, &mut || {
+        let mut binding = ledger
+            .store()
+            .value(
+                Namespace::Conversation,
+                Ledger::binding_id(visit.document, buddy),
+            )?
+            .context("binding missing before concurrent update")?;
+        binding.parents = [binding.revision_id].into_iter().collect();
+        binding.revision_id = ConversationId::new_v4();
+        binding.operation_id = ConversationId::new_v4();
+        ledger.store().commit(vec![binding], Default::default())?;
+        Ok(visit.clone())
+    })?;
+    assert_eq!(raced.report.status, crate::handwriting::Status::Conflict);
+    assert_eq!(
+        ledger
+            .store()
+            .snapshot_revisions_matching(&[Namespace::Handwriting], 8, |_| true)?
+            .len(),
+        1
+    );
     Ok(())
 }
