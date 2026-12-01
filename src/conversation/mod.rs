@@ -1208,8 +1208,10 @@ impl Ledger {
             && turn.completion.is_none()
             && matches!(
                 (&turn.outcome, &reason),
-                (Outcome::Failed, Some(AttemptReason::ProviderFailure))
-                    | (Outcome::Canceled, Some(AttemptReason::Canceled))
+                (
+                    Outcome::Failed,
+                    Some(AttemptReason::RequestFailed | AttemptReason::ProviderFailure)
+                ) | (Outcome::Canceled, Some(AttemptReason::Canceled))
             );
         let explicit_reconciliation = original.outcome == Outcome::ReconcileRequired
             && matches!(
