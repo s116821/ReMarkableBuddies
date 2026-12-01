@@ -174,6 +174,7 @@ impl Store {
             second.first().map(|e| clone_head(e)),
         ])
     }
+
     /// Compare a live submission's exact heads without reading their payloads.
     pub(crate) fn check_head_pair(
         &self,

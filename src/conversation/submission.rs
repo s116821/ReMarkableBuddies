@@ -62,9 +62,38 @@ impl SubmittedUser {
 }
 
 impl Ledger {
+    /// Retain the exact text handed over by the editor. The input owner still
+    /// decides when its field may be cleared.
+    pub fn submit_composer_draft(
+        &self,
+        expected: ExpectedHeads,
+        user: Turn,
+        draft: &str,
+    ) -> Result<SubmittedUser> {
+        ensure!(
+            !draft.trim().is_empty() && !draft.contains('\0'),
+            "invalid submitted composer text"
+        );
+        ensure!(
+            user.role == Role::User && user.text.as_deref() == Some(draft),
+            "submitted composer text differs"
+        );
+        ensure!(
+            user.id == crate::writer::stage(user.exchange, "composer-user"),
+            "composer submission identity differs"
+        );
+        ensure!(
+            self.expected(Namespace::Conversation, user.id)?
+                .0
+                .is_empty(),
+            "composer submission already retained"
+        );
+        self.append_submitted_user(expected, user)
+    }
+
     /// Save a new user message and return its original commit. Replayed or
     /// unacknowledged writes never issue a second submission.
-    pub fn append_submitted_user(
+    pub(crate) fn append_submitted_user(
         &self,
         expected: ExpectedHeads,
         mut user: Turn,

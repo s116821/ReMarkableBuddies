@@ -155,27 +155,8 @@ impl RetainedUser {
         draft: Draft,
     ) -> Result<(Self, SubmittedUser)> {
         let text = draft.text()?;
-        ensure!(
-            !text.trim().is_empty() && !text.contains('\0'),
-            "invalid submitted composer text"
-        );
-        ensure!(
-            user.role == Role::User && user.text.as_deref() == Some(text.as_str()),
-            "submitted composer text differs"
-        );
-        ensure!(
-            user.id == crate::writer::stage(user.exchange, "composer-user"),
-            "composer submission identity differs"
-        );
-        ensure!(
-            ledger
-                .expected(Namespace::Conversation, user.id)?
-                .0
-                .is_empty(),
-            "composer submission already retained"
-        );
         require_range(ledger.store(), user.conversation, &draft.state.identity)?;
-        let submitted = ledger.append_submitted_user(expected_root, user)?;
+        let submitted = ledger.submit_composer_draft(expected_root, user, &text)?;
         let turn = submitted.turn();
         let operation = crate::writer::stage(turn.id, "native-composer-clear");
         let proof = Self {
