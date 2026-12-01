@@ -2140,11 +2140,21 @@ impl crate::LLMEngine for PageFirstModel {
         handoff: &mut crate::llm::ModelHandoff<'_>,
     ) -> Result<String> {
         progress()?;
+        let step = self.inner.steps.get();
         let mut result = None;
         handoff(&mut || {
             result = Some(self.execute());
             Ok(())
         })?;
+        // Fault the next read after the model handoff releases Store locks.
+        if self
+            .fail_source_readback
+            .as_ref()
+            .is_some_and(|(_, after_step)| *after_step == step)
+        {
+            let (store, _) = self.fail_source_readback.take().unwrap();
+            store.set_fault(crate::storage::Fault::ReadObject)?;
+        }
         result.context("fixture provider did not receive a request")?
     }
 
@@ -2168,14 +2178,6 @@ impl crate::LLMEngine for PageFirstModel {
             }
         }
         let step = self.inner.steps.get();
-        if self
-            .fail_source_readback
-            .as_ref()
-            .is_some_and(|(_, after_step)| *after_step == step)
-        {
-            let (store, _) = self.fail_source_readback.take().unwrap();
-            store.set_fault(crate::storage::Fault::ReadObject)?;
-        }
         if self.inner.submission == Submission::Reader && matches!(step, 1 | 2) {
             let images: Vec<_> = self
                 .inner
