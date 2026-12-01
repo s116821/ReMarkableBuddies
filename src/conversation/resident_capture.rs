@@ -336,6 +336,11 @@ pub struct PreparedResidentCapture {
     pub original_png: Vec<u8>,
     pub images: Vec<Vec<u8>>,
 }
+
+/// The original and derivatives have already passed the frozen recipe for
+/// this request. Retain descriptors only, never the model image buffers.
+pub(crate) struct ResidentImageProof(ResidentCaptureHistory);
+
 impl ResidentCaptureHistory {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
@@ -601,6 +606,31 @@ impl Ledger {
         self.prepare_resident_exchange(operation, expected_root, turn, evidence_id, capture, None)
     }
 
+    pub(crate) fn prepare_resident_reader_images(
+        &self,
+        operation: Uuid,
+        expected_root: ExpectedHeads,
+        turn: Turn,
+        evidence_id: Uuid,
+        capture: &ResidentSourceCapture,
+    ) -> Result<(ResidentImageProof, WriteResult)> {
+        let (prepared, receipt) = self.prepare_resident_historical_with_receipt(
+            operation,
+            expected_root,
+            turn,
+            evidence_id,
+            capture,
+        )?;
+        Ok((ResidentImageProof(prepared.evidence), receipt))
+    }
+
+    pub(crate) fn reread_resident_reader_images(
+        &self,
+        proof: &ResidentImageProof,
+    ) -> Result<Vec<Vec<u8>>> {
+        Ok(self.read_verified_resident_recipe(&proof.0)?.images)
+    }
+
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn prepare_resident_writer_clarification(
         &self,
@@ -692,6 +722,8 @@ impl Ledger {
         for (image, bytes) in evidence.images.iter().zip(&provider_images) {
             self.stage_image(&image.media, bytes.as_slice())?;
         }
+        drop(original_png);
+        drop(provider_images);
         turn.sequence = root.next_sequence;
         root.next_sequence = root
             .next_sequence
@@ -745,10 +777,21 @@ impl Ledger {
             vec![],
         )?;
         let receipt = self.publish(operation, fingerprint, root, records, None)?;
-        Ok((self.stored_resident_images(evidence_id)?, receipt))
+        Ok((self.read_verified_resident_recipe(&evidence)?, receipt))
     }
+
     /// Historical byte retrieval only. Parser consistency cannot prove current ownership.
     pub fn stored_resident_images(&self, id: Uuid) -> Result<PreparedResidentCapture> {
+        let evidence = self.linked_resident_capture(id)?;
+        Self::resident_images_from_evidence(*evidence, |media| {
+            self.store.read_object(&ObjectRef {
+                sha256: media.sha256.clone(),
+                bytes: media.bytes,
+            })
+        })
+    }
+
+    fn linked_resident_capture(&self, id: Uuid) -> Result<Box<ResidentCaptureHistory>> {
         self.complete_store()?;
         let envelope = self
             .store
@@ -769,11 +812,40 @@ impl Ledger {
             turn.conversation == evidence.conversation && turn.sources.contains(&id),
             "resident evidence link mismatch"
         );
-        Self::resident_images_from_evidence(*evidence, |media| {
-            self.store.read_object(&ObjectRef {
+        Ok(evidence)
+    }
+
+    fn read_verified_resident_recipe(
+        &self,
+        verified: &ResidentCaptureHistory,
+    ) -> Result<PreparedResidentCapture> {
+        let evidence = self.linked_resident_capture(verified.id)?;
+        ensure!(
+            *evidence == *verified,
+            "resident evidence changed after recipe verification"
+        );
+        let read = |media: &Media| {
+            let bytes = self.store.read_object(&ObjectRef {
                 sha256: media.sha256.clone(),
                 bytes: media.bytes,
-            })
+            })?;
+            // Check the returned buffer, even if the file changed after open.
+            ensure!(
+                bytes.len() as u64 == media.bytes && digest(&bytes) == media.sha256,
+                "resident image content identity mismatch"
+            );
+            Ok(bytes)
+        };
+        let original_png = read(&evidence.original_png)?;
+        let images = evidence
+            .images
+            .iter()
+            .map(|image| read(&image.media))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PreparedResidentCapture {
+            evidence: *evidence,
+            original_png,
+            images,
         })
     }
     pub(super) fn resident_images_from_evidence(

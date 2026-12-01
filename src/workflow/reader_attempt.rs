@@ -1,7 +1,7 @@
 //! Durable preparation and fact recording; never owns native side effects.
 use super::AcquiredEvidence;
 use crate::{
-    conversation::*,
+    conversation::{resident_capture::ResidentImageProof, *},
     storage::{digest, Media, Namespace, Uuid},
 };
 use anyhow::{Context, Result};
@@ -29,6 +29,7 @@ pub(super) struct Attempt {
     pub assistant: Option<Turn>,
     evidence: Uuid,
     kind: EvidenceKind,
+    resident_images: Option<Box<ResidentImageProof>>,
     pub(super) resident_answer: Option<HistoricalPageAssociation>,
     #[cfg(test)]
     reader_preparation: Option<ReaderPreparation>,
@@ -154,6 +155,7 @@ pub(crate) fn assert_attachment_behavior(
         assistant: Some(assistant),
         evidence,
         kind: EvidenceKind::SdkFixture,
+        resident_images: None,
         resident_answer: None,
         reader_preparation: None,
         selected: None,
@@ -214,6 +216,7 @@ impl Attempt {
                 EvidenceKind::SdkFixture
             },
             resident_answer: None,
+            resident_images: None,
             #[cfg(test)]
             reader_preparation: None,
             selected: Some(selected),
@@ -499,6 +502,7 @@ impl Attempt {
             ledger.expected(Namespace::Conversation, conversation)?
         };
         let mut marked_source = None;
+        let mut resident_images = None;
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let mut prepared_pdf_root = None;
         let (evidence, kind) = match acquired {
@@ -556,19 +560,21 @@ impl Attempt {
                 (prepared.evidence.id, EvidenceKind::Development)
             }
             AcquiredEvidence::ResidentHistorical(capture) => {
-                let (prepared, _receipt) = ledger.prepare_resident_historical_with_receipt(
+                let evidence_id = Uuid::new_v4();
+                let (proof, _receipt) = ledger.prepare_resident_reader_images(
                     Uuid::new_v4(),
                     expected,
                     user.clone(),
-                    Uuid::new_v4(),
+                    evidence_id,
                     &capture,
                 )?;
+                resident_images = Some(Box::new(proof));
                 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                 {
                     prepared_pdf_root = Some(_receipt.historical.applied_root_revision);
                 }
                 (
-                    prepared.evidence.id,
+                    evidence_id,
                     EvidenceKind::ResidentHistorical {
                         document: capture.document(),
                         page: capture.page(),
@@ -591,6 +597,7 @@ impl Attempt {
             assistant: None,
             evidence,
             kind,
+            resident_images,
             resident_answer,
             #[cfg(test)]
             reader_preparation: None,
@@ -693,9 +700,11 @@ impl Attempt {
             EvidenceKind::Development => {
                 Ok(ledger.stored_development_images(self.evidence)?.images)
             }
-            EvidenceKind::ResidentHistorical { .. } => {
-                Ok(ledger.stored_resident_images(self.evidence)?.images)
-            }
+            EvidenceKind::ResidentHistorical { .. } => ledger.reread_resident_reader_images(
+                self.resident_images
+                    .as_deref()
+                    .context("resident image proof absent")?,
+            ),
             EvidenceKind::Legacy => Ok(ledger.stored_legacy_images(self.evidence)?.images),
             EvidenceKind::SdkFixture => Ok(ledger
                 .stored_sdk_images(self.evidence)?
