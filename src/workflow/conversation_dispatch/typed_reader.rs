@@ -132,24 +132,21 @@ impl Dispatch<'_> {
             })?;
         scope.source = current;
 
-        let pending = match self.reader_submitted(
-            ledger,
-            engine,
-            submitted,
-            None,
-            &scope,
-            &mut || page.observe_source(),
-        ) {
+        let received = self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
+            page.observe_source()
+        });
+        let pending = match received {
             Ok(answer) => answer,
             Err(error) => {
-                if let Some(feedback) = error.downcast_ref::<SavedProviderFeedback>() {
-                    if let Err(display) =
-                        feedback.present(ledger, &scope, generation, binding_head, shown, page)
-                    {
-                        return Err(error.context(format!(
-                            "saved failure reply could not be confirmed on the page: {display:#}"
-                        )));
-                    }
+                let Some(feedback) = error.downcast_ref::<SavedProviderFeedback>() else {
+                    return Err(error);
+                };
+                if let Err(display) =
+                    feedback.present(ledger, &scope, generation, binding_head, shown, page)
+                {
+                    return Err(error.context(format!(
+                        "saved failure reply could not be confirmed on the page: {display:#}"
+                    )));
                 }
                 return Err(error);
             }
