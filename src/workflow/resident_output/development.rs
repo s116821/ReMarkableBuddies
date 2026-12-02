@@ -433,6 +433,11 @@ impl NativeOutputBackend {
         let Some(page) = source_page::entry(&content, facts, self.plan.is_none())? else {
             return Ok(false);
         };
+        if content["fileType"] == "notebook"
+            && (page["template"]["value"] != "Blank" || page.get("redir").is_some())
+        {
+            return Ok(false);
+        }
         let image = image::load_from_memory(pixels)?.into_rgba8();
         if image.dimensions() != (1404, 1872) {
             return Ok(false);
@@ -453,9 +458,6 @@ impl NativeOutputBackend {
                     .as_ref()
                     .is_none_or(|plan| plan.recognize_plain_notebook) =>
             {
-                if page["template"]["value"] != "Blank" || page.get("redir").is_some() {
-                    return Ok(false);
-                }
                 let allow_missing_ink = blank_start_source && clear(110, 1720);
                 clear(110, 330) && Self::stable_ink_only(facts, allow_missing_ink)?
             }
