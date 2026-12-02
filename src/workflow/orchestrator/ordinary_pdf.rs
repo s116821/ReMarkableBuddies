@@ -257,7 +257,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             dispatch,
             search,
-            encode_model_images(images),
+            images,
         )?;
         self.ordinary_book_cache = cache;
         Ok(())
@@ -286,7 +286,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             dispatch,
             Some(OrdinarySearch::for_installed_page()),
-            encode_model_images(images),
+            images,
         )
     }
 
@@ -297,7 +297,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         source: &OrdinarySource<'_>,
         dispatch: &Dispatch<'_>,
         search: Option<OrdinarySearch<'_>>,
-        images: Vec<String>,
+        images: Vec<Vec<u8>>,
     ) -> Result<()> {
         let policy = dispatch.config.research_policy_snapshot()?.policy();
         let prompt = format!(
@@ -372,7 +372,7 @@ impl<M: LLMEngine> Orchestrator<M> {
 
         // The independent reader receives the acknowledged images again and
         // none of the first reply, geometry or web-intent claims.
-        let verification = encode_model_images(attempt.images(&self.ledger)?);
+        let verification = attempt.images(&self.ledger)?;
         let verification = self.read_ordinary_source(
             attempt,
             prepared,
@@ -536,34 +536,29 @@ impl<M: LLMEngine> Orchestrator<M> {
         prepared: &Captured,
         source: &OrdinarySource<'_>,
         prompt: &str,
-        images: Vec<String>,
+        images: Vec<Vec<u8>>,
         verification: bool,
     ) -> Result<String> {
         let context = self
             .handwriting_operation
             .as_ref()
             .and_then(|capture| capture.context.as_deref());
-        let payload = context
-            .map(|context| {
-                crate::handwriting::runtime::researched_reader_payload(
-                    prompt,
-                    verification,
-                    &images,
-                    context,
-                )
-            })
-            .transpose()?;
         let model = ModelContent(&mut self.llm);
         model.0.clear_content();
-        if let Some(parts) = payload {
+        if let Some(context) = context {
+            let parts = crate::handwriting::runtime::researched_reader_payload(
+                prompt,
+                verification,
+                &encode_model_images(images),
+                context,
+            )?;
             crate::handwriting::runtime::send_parts(model.0, &parts);
         } else {
             model.0.add_text_content(prompt);
-            for image in &images {
-                model.0.add_image_content(image);
+            for png in images {
+                model.0.add_png_content(&png);
             }
         }
-        drop(images);
         if !verification && attempt.source_target_enabled() {
             model
                 .0
