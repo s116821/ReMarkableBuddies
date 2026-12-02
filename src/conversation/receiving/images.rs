@@ -331,13 +331,18 @@ pub(crate) fn resolve_with(
         .into_iter()
         .map(|(media, [width, height])| {
             let bytes = match verified_resident.remove(&media.sha256) {
+                // Shared digests have identical descriptors. These exact bytes
+                // already passed PNG validation and the resident capture recipe.
                 Some(bytes) => bytes,
-                None => read(&ObjectRef {
-                    sha256: media.sha256.clone(),
-                    bytes: media.bytes,
-                })?,
+                None => {
+                    let bytes = read(&ObjectRef {
+                        sha256: media.sha256.clone(),
+                        bytes: media.bytes,
+                    })?;
+                    Ledger::validate_image_bytes(&media, &bytes, width, height)?;
+                    bytes
+                }
             };
-            Ledger::validate_image_bytes(&media, &bytes, width, height)?;
             Ok(STANDARD.encode(bytes))
         })
         .collect::<Result<_>>()?;
