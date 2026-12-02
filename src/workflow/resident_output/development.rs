@@ -1,4 +1,6 @@
 //! Guarded native Reader output for installed and fixture requests.
+mod source_page;
+
 use super::*;
 use crate::workflow::resident_supervisor::recovery::activation::InstalledOutput;
 use crate::workflow::resident_supervisor::writer_request::{self, LegacyAdoption};
@@ -14,6 +16,7 @@ use crate::{
 };
 use anyhow::{ensure, Context};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
@@ -423,19 +426,14 @@ impl NativeOutputBackend {
         let root = Path::new("/home/root/.local/share/remarkable/xochitl");
         let content_path = root.join(format!("{}.content", facts.page().document));
         let raw = Self::read_native_file(&content_path, 1024 * 1024)?;
-        let content: serde_json::Value = serde_json::from_slice(&raw)?;
+        let content: Value = serde_json::from_slice(&raw)?;
         if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
             return Ok(false);
         }
         let pages = content["cPages"]["pages"]
             .as_array()
             .context("native page array absent")?;
-        if pages.len() != facts.order().len()
-            || !pages
-                .iter()
-                .zip(facts.order())
-                .all(|(page, id)| page["id"] == id.to_string())
-        {
+        if !source_page::order_matches(&content, pages, facts, self.plan.is_none())? {
             return Ok(false);
         }
         let page_id = facts.page().page.to_string();
@@ -443,7 +441,7 @@ impl NativeOutputBackend {
             .iter()
             .find(|p| p["id"] == page_id)
             .context("native page absent")?;
-        if page.get("deleted").is_some() {
+        if !source_page::eligible(&content, page, self.plan.is_none()) {
             return Ok(false);
         }
         let image = image::load_from_memory(pixels)?.into_rgba8();
@@ -466,9 +464,6 @@ impl NativeOutputBackend {
                     .as_ref()
                     .is_none_or(|plan| plan.recognize_plain_notebook) =>
             {
-                if page["template"]["value"] != "Blank" || page.get("redir").is_some() {
-                    return Ok(false);
-                }
                 let allow_missing_ink = blank_start_source && clear(110, 1720);
                 clear(110, 330) && Self::stable_ink_only(facts, allow_missing_ink)?
             }
