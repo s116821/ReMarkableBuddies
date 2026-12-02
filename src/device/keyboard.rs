@@ -288,7 +288,7 @@ impl Keyboard {
         if self.device.is_some() {
             self.start_keypresses()?;
             for c in input.chars() {
-                self.character_to_keypresses(c)?;
+                self.character_to_keypresses(c, false)?;
             }
         }
         Ok(())
@@ -302,7 +302,7 @@ impl Keyboard {
         Ok(())
     }
 
-    pub(crate) fn character_to_keypresses(&mut self, c: char) -> Result<()> {
+    pub(crate) fn character_to_keypresses(&mut self, c: char, installed_text: bool) -> Result<()> {
         let (Some(device), Some(&(key, shift))) = (&mut self.device, self.key_map.get(&c)) else {
             return Ok(());
         };
@@ -329,15 +329,13 @@ impl Keyboard {
             )])?;
         }
 
-        thread::sleep(time::Duration::from_millis(10));
-        // Press key
-        device.emit(&[InputEvent::new(EvdevEventType::KEY.0, key.code(), 1)])?;
-
-        thread::sleep(time::Duration::from_millis(10));
-        // Release key
-        device.emit(&[InputEvent::new(EvdevEventType::KEY.0, key.code(), 0)])?;
-
-        thread::sleep(time::Duration::from_millis(10));
+        Self::press_and_release(
+            c,
+            shift,
+            installed_text,
+            |value| device.emit(&[InputEvent::new(EvdevEventType::KEY.0, key.code(), value)]),
+            || thread::sleep(time::Duration::from_millis(10)),
+        )?;
         if shift {
             // Release Shift
             device.emit(&[InputEvent::new(
@@ -375,6 +373,29 @@ impl Keyboard {
         // Sync event
         device.emit(&[InputEvent::new(EvdevEventType::SYNCHRONIZATION.0, 0, 0)])?;
         thread::sleep(time::Duration::from_millis(10));
+        Ok(())
+    }
+
+    fn press_and_release(
+        c: char,
+        shifted: bool,
+        installed_text: bool,
+        mut emit: impl FnMut(i32) -> std::io::Result<()>,
+        mut wait: impl FnMut(),
+    ) -> std::io::Result<()> {
+        // Plain answer text uses the original pause between characters. Keep the
+        // transition timing for shortcuts, punctuation and modifier combinations.
+        let plain = installed_text && !shifted && matches!(c, 'a'..='z' | '0'..='9' | ' ');
+        let mut wait_for_transition = || {
+            if !plain {
+                wait();
+            }
+        };
+        wait_for_transition();
+        emit(1)?;
+        wait_for_transition();
+        emit(0)?;
+        wait_for_transition();
         Ok(())
     }
 
@@ -558,5 +579,43 @@ impl Keyboard {
         }
         self.progress_count = 0;
         Ok(())
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::Keyboard;
+    use std::cell::Cell;
+
+    #[test]
+    fn installed_plain_text_preserves_key_events_and_skips_transition_waits() {
+        let map = Keyboard::create_key_map(true);
+        let record = |c, shifted, installed| {
+            let waits = Cell::new(0);
+            let mut events = Vec::new();
+            Keyboard::press_and_release(
+                c,
+                shifted,
+                installed,
+                |value| {
+                    events.push((value, waits.get()));
+                    Ok(())
+                },
+                || waits.set(waits.get() + 1),
+            )
+            .unwrap();
+            (events, waits.get())
+        };
+
+        let paced = (vec![(1, 1), (0, 2)], 3);
+        let immediate = (vec![(1, 0), (0, 0)], 0);
+        for c in ['a', 'z', '0', '9', ' '] {
+            assert_eq!(record(c, map[&c].1, true), immediate);
+            assert_eq!(record(c, map[&c].1, false), paced);
+        }
+        for c in ['A', '=', '^', '+', '?', '.', '\n', '\t'] {
+            assert_eq!(record(c, map[&c].1, true), paced);
+        }
+        assert_eq!(record('a', true, true), paced);
     }
 }
