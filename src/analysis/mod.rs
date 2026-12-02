@@ -99,6 +99,56 @@ impl std::fmt::Display for SelectionCenter {
     }
 }
 
+/// Compare independent readings without changing the question saved for the user.
+pub(crate) fn transcriptions_agree(question: &str, independent: &str) -> bool {
+    fn between_numbers(chars: &[char], i: usize) -> bool {
+        let before = chars[..i].iter().rev().find(|c| !c.is_whitespace());
+        let after = chars[i + 1..].iter().find(|c| !c.is_whitespace());
+        before.is_some_and(|c| c.is_numeric()) && after.is_some_and(|c| c.is_numeric())
+    }
+
+    fn reference_label(before: &[char]) -> bool {
+        let start = before
+            .iter()
+            .rposition(|c| !c.is_alphanumeric() && *c != '_')
+            .map_or(0, |i| i + 1);
+        matches!(
+            &before[start..],
+            ['f', 'i', 'g'] | ['e', 'q'] | ['r', 'e', 'f']
+        )
+    }
+
+    fn normalize(text: &str) -> String {
+        let chars: Vec<_> = text.to_lowercase().chars().collect();
+        let mut normalized = String::with_capacity(text.len());
+        for (i, &c) in chars.iter().enumerate() {
+            let next = chars.get(i + 1).copied();
+            // A decimal can start a number, as in ".5" or "-,5".
+            let numeric_separator = matches!(c, '.' | ',')
+                && next.is_some_and(char::is_numeric)
+                && !(c == '.' && reference_label(&chars[..i]));
+            if c.is_alphanumeric() || numeric_separator {
+                normalized.push(c);
+            } else if c.is_whitespace()
+                || c == '?'
+                || (".,;:".contains(c) && !between_numbers(&chars, i))
+            {
+                normalized.push(' ');
+            } else {
+                let in_word =
+                    i > 0 && chars[i - 1].is_alphabetic() && next.is_some_and(char::is_alphabetic);
+                normalized.push(' ');
+                normalized.push(if c == '’' && in_word { '\'' } else { c });
+                normalized.push(' ');
+            }
+        }
+        normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    let independent = normalize(independent);
+    !independent.is_empty() && independent != "none" && normalize(question) == independent
+}
+
 #[cfg(test)]
 mod tests {
     use super::SelectionCenter;

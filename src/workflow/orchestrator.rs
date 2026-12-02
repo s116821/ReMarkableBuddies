@@ -978,30 +978,7 @@ impl<M: LLMEngine> Orchestrator<M> {
 
     fn transcriptions_agree(question: &str, reading: &str) -> bool {
         let independent = Self::extract_field(reading, "TRANSCRIPTION:");
-        let normalize = |text: &str| -> String {
-            let chars: Vec<char> = text.to_lowercase().chars().collect();
-            let mut normalized = String::new();
-            for (i, &c) in chars.iter().enumerate() {
-                let numeric_separator = matches!(c, '.' | ',')
-                    && i > 0
-                    && chars[i - 1].is_ascii_digit()
-                    && chars.get(i + 1).is_some_and(char::is_ascii_digit);
-                if c.is_alphanumeric() || numeric_separator {
-                    normalized.push(c);
-                } else if c.is_whitespace() || ".?,;:".contains(c) {
-                    normalized.push(' ');
-                } else {
-                    // Keep operators/grouping distinct, regardless of spacing.
-                    normalized.push(' ');
-                    normalized.push(c);
-                    normalized.push(' ');
-                }
-            }
-            normalized.split_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        let a = normalize(question);
-        let b = normalize(&independent);
-        !a.is_empty() && !b.is_empty() && b != "none" && a == b
+        crate::analysis::transcriptions_agree(question, &independent)
     }
 
     /// Extract a field value from the response
@@ -1312,9 +1289,30 @@ mod tests {
             "Is G=5?",
             "TRANSCRIPTION: is G = 5?"
         ));
+        assert!(Orchestrator::<OpenAI>::transcriptions_agree(
+            "What's the answer to this? Don't browse.",
+            "TRANSCRIPTION: What’s the answer to this? Don’t browse."
+        ));
+        assert!(Orchestrator::<OpenAI>::transcriptions_agree(
+            "See Fig.2, Eq.3 and Ref.4?",
+            "TRANSCRIPTION: see Fig 2 Eq 3 and Ref 4"
+        ));
+        assert!(Orchestrator::<OpenAI>::transcriptions_agree(
+            "Is the ratio 2:3?",
+            "TRANSCRIPTION: Is the ratio 2 : 3?"
+        ));
         for (first, second) in [
             ("2+2?", "2-2?"),
             ("Is G=1.0?", "Is G=10?"),
+            ("Divide .5 by two?", "Divide 5 by two?"),
+            ("Is G=-,5?", "Is G=-5?"),
+            ("Evaluate x.5", "Evaluate x 5"),
+            ("Evaluate config.5", "Evaluate config 5"),
+            ("Is G=−.５?", "Is G=−５?"),
+            ("Is the ratio 2:3?", "Is the ratio 2 3?"),
+            ("Transpose [1; 2]", "Transpose [1 2]"),
+            ("Don't browse.", "Dont browse."),
+            ("Is 5’ the same?", "Is 5' the same?"),
             ("why not able?", "why notable?"),
             ("(2+3)*4?", "2+3*4?"),
         ] {
