@@ -28,6 +28,10 @@ pub trait LLMEngine {
     }
     fn add_text_content(&mut self, text: &str);
     fn add_image_content(&mut self, base64_image: &str);
+    fn add_png_content(&mut self, png: &[u8]) {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        self.add_image_content(&STANDARD.encode(png));
+    }
     fn clear_content(&mut self);
     fn execute(&mut self) -> Result<String>;
     fn execute_with_progress(

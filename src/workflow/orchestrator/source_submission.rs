@@ -8,7 +8,6 @@ use crate::{
     writer,
 };
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 #[derive(Debug)]
 pub(super) struct RefusedSubmission(pub(super) AttemptReason);
@@ -78,7 +77,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             !png.is_empty() && png.len() <= 8 * 1024 * 1024,
             "Invalid source submission image"
         );
-        let image = STANDARD.encode(png);
         let deadline = self
             .workflow
             .resident_source
@@ -102,11 +100,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             if let Some((_, _, Some(context))) = &history {
                 model.0.add_text_content(context);
             }
-            model.0.add_image_content(&image);
+            model.0.add_png_content(png);
             if let Some(request) = opened {
                 request.routing_source = Some(capture.clone());
             }
-            drop(image);
             let mut guarded = writer::ModelStage::new(&mut *model.0, deadline);
             guarded.execute_with_progress(&mut || {
                 self.workflow.check_request_progress()?;

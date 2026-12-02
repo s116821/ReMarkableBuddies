@@ -1,5 +1,6 @@
 use super::{LLMEngine, ProviderRefused};
 use anyhow::{Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use log::{debug, info};
 use serde::Serialize;
 use serde_json::json;
@@ -7,6 +8,7 @@ use serde_json::Value as JsonValue;
 
 pub const DEFAULT_MODEL: &str = "gpt-5.6-terra";
 pub(crate) const DEFAULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const PNG_DATA_PREFIX: &str = "data:image/png;base64,";
 
 #[derive(Serialize)]
 struct ChatRequest<'a> {
@@ -86,6 +88,14 @@ impl LLMEngine for OpenAI {
         self.add_content(image_part(base64_image));
     }
 
+    fn add_png_content(&mut self, png: &[u8]) {
+        let encoded_len = base64::encoded_len(png.len(), true).expect("PNG base64 length overflow");
+        let mut url = String::with_capacity(PNG_DATA_PREFIX.len() + encoded_len);
+        url.push_str(PNG_DATA_PREFIX);
+        STANDARD.encode_string(png, &mut url);
+        self.add_content(image_url_part(url));
+    }
+
     fn clear_content(&mut self) {
         self.content.clear();
     }
@@ -118,13 +128,17 @@ impl LLMEngine for OpenAI {
 }
 
 pub(crate) fn image_part(base64_image: &str) -> JsonValue {
-    json!({
+    image_url_part(format!("{PNG_DATA_PREFIX}{base64_image}"))
+}
+
+fn image_url_part(url: String) -> JsonValue {
+    let mut part = json!({
         "type": "image_url",
-        "image_url": {
-            "url": format!("data:image/png;base64,{}", base64_image),
-            "detail": "high"
-        }
-    })
+        "image_url": { "detail": "high" }
+    });
+    // Move the full page into the request. Passing the URL through json! copies it.
+    part["image_url"]["url"] = JsonValue::String(url);
+    part
 }
 
 impl OpenAI {
@@ -384,6 +398,20 @@ fn parse_response(body_text: &str) -> Result<String> {
 mod tests {
     use super::{is_definite_rejection, parse_response, ProviderRefused};
     use reqwest::StatusCode;
+
+    #[test]
+    fn raw_and_encoded_page_images_produce_the_same_model_input() {
+        use super::{LLMEngine, OpenAI};
+
+        let mut model = OpenAI::new("test".into(), String::new(), None);
+        model.add_png_content(b"\x89PNG\r\n\x1a\n");
+        model.add_image_content("iVBORw0KGgo=");
+        let expected = serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": "data:image/png;base64,iVBORw0KGgo=", "detail": "high" }
+        });
+        assert_eq!(model.content, [expected.clone(), expected]);
+    }
 
     #[test]
     fn definite_refusal_is_typed_and_hides_provider_text() {
