@@ -103,8 +103,8 @@ fn last_opened_identity(content: &Value) -> Result<(&str, &str)> {
     Ok((page, visit))
 }
 
-fn page_identity(content: &Value, expected_index: usize) -> Result<(String, String)> {
-    let (page, visit) = last_opened_identity(content)?;
+/// Visible (ordering key, page ID) pairs from the saved notebook.
+pub(crate) fn saved_page_order(content: &Value) -> Result<Vec<(&str, &str)>> {
     let pages = content["cPages"]["pages"]
         .as_array()
         .context("Missing native page order")?;
@@ -132,6 +132,12 @@ fn page_identity(content: &Value, expected_index: usize) -> Result<(String, Stri
         !order.windows(2).any(|p| p[0].0 == p[1].0),
         "Ambiguous page ordering keys"
     );
+    Ok(order)
+}
+
+fn page_identity(content: &Value, expected_index: usize) -> Result<(String, String)> {
+    let (page, visit) = last_opened_identity(content)?;
+    let order = saved_page_order(content)?;
     ensure!(
         order.iter().filter(|(_, id)| *id == page).count() == 1
             && order.get(expected_index).is_some_and(|(_, id)| *id == page),

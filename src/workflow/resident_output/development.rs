@@ -1,4 +1,6 @@
 //! Guarded native Reader output for installed and fixture requests.
+mod source_page;
+
 use super::*;
 use crate::workflow::resident_supervisor::recovery::activation::InstalledOutput;
 use crate::workflow::resident_supervisor::writer_request::{self, LegacyAdoption};
@@ -14,6 +16,7 @@ use crate::{
 };
 use anyhow::{ensure, Context};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
@@ -423,29 +426,13 @@ impl NativeOutputBackend {
         let root = Path::new("/home/root/.local/share/remarkable/xochitl");
         let content_path = root.join(format!("{}.content", facts.page().document));
         let raw = Self::read_native_file(&content_path, 1024 * 1024)?;
-        let content: serde_json::Value = serde_json::from_slice(&raw)?;
+        let content: Value = serde_json::from_slice(&raw)?;
         if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
             return Ok(false);
         }
-        let pages = content["cPages"]["pages"]
-            .as_array()
-            .context("native page array absent")?;
-        if pages.len() != facts.order().len()
-            || !pages
-                .iter()
-                .zip(facts.order())
-                .all(|(page, id)| page["id"] == id.to_string())
-        {
+        let Some(page) = source_page::entry(&content, facts, self.plan.is_none())? else {
             return Ok(false);
-        }
-        let page_id = facts.page().page.to_string();
-        let page = pages
-            .iter()
-            .find(|p| p["id"] == page_id)
-            .context("native page absent")?;
-        if page.get("deleted").is_some() {
-            return Ok(false);
-        }
+        };
         let image = image::load_from_memory(pixels)?.into_rgba8();
         if image.dimensions() != (1404, 1872) {
             return Ok(false);
@@ -481,6 +468,9 @@ impl NativeOutputBackend {
                 let original_count = content["cPages"]["original"]["value"]
                     .as_u64()
                     .context("original PDF page count absent")?;
+                let pages = content["cPages"]["pages"]
+                    .as_array()
+                    .context("native page array absent")?;
                 let mut redirects = std::collections::HashSet::new();
                 for candidate in pages
                     .iter()
