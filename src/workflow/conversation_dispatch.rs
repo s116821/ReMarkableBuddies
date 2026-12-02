@@ -373,7 +373,7 @@ impl<'a> Dispatch<'a> {
                     admitted.operation,
                     &admitted.root,
                 )?;
-                admitted.check_source(observe)?;
+                admitted.check_submitted_source(ledger, submission, observe)?;
                 submission.check_current(ledger)?;
                 (
                     Some(submission.turn().sequence),
@@ -1317,19 +1317,22 @@ impl RequestScope {
         ensure!(
             !self.conversation.is_nil()
                 && !self.operation.is_nil()
-                && !self.source.document.is_nil()
-                && !self.source.page.is_nil()
-                && !self.source.session.is_empty()
-                && !self.source.visit.is_empty()
-                && !self.source.capability_revision.is_empty()
-                && !self.source.evidence_procedure.is_empty()
-                && self
-                    .source
-                    .content_revision
-                    .as_ref()
-                    .is_some_and(|value| !value.is_empty()),
+                && identifies_page_revision(&self.source),
             "request source authority unavailable"
         );
         Ok(())
     }
+}
+
+fn identifies_page_revision(source: &SourceObservation) -> bool {
+    !source.document.is_nil()
+        && !source.page.is_nil()
+        && !source.session.is_empty()
+        && !source.visit.is_empty()
+        && !source.capability_revision.is_empty()
+        && !source.evidence_procedure.is_empty()
+        && source
+            .content_revision
+            .as_deref()
+            .is_some_and(|revision| !revision.is_empty())
 }

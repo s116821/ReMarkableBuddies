@@ -1,4 +1,4 @@
-use super::{same_page_visit, Dispatch, RequestScope};
+use super::{identifies_page_revision, same_page_visit, Dispatch, RequestScope};
 use crate::{
     conversation::{
         AttemptReason, ExpectedHeads, HistoricalPageAssociationInspection, Ledger, Mode, Outcome,
@@ -39,12 +39,21 @@ impl Dispatch<'_> {
             root: submitted.prior_root().clone(),
             source,
         };
-        scope.validate_source()?;
+        scope.check_submitted_source(ledger, &submitted, &mut || page.observe_source())?;
+        let before = page.observe()?;
+        if !before.matches_source(&scope.source) {
+            if (before.owner.document, before.owner.page)
+                != (scope.source.document, scope.source.page)
+            {
+                scope.check_submitted_source(ledger, &submitted, &mut || page.observe_source())?;
+            }
+            bail!("composer page changed");
+        }
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = ledger
             .inspect_page_association(
                 user.conversation,
-                scope.source.document,
-                scope.source.page,
+                before.owner.document,
+                before.owner.page,
             )?
         else {
             bail!("composer page does not belong to this conversation")
@@ -54,33 +63,6 @@ impl Dispatch<'_> {
             saved_root.0.contains(&binding.root_revision()),
             "submitted conversation changed"
         );
-        let before = page.observe_source().and_then(|current| {
-            ensure!(current == scope.source, "request visit changed");
-            let before = page.observe()?;
-            ensure!(
-                before.matches_source(&scope.source),
-                "composer page changed"
-            );
-            Ok(before)
-        });
-        let before = match before {
-            Ok(before) => before,
-            Err(error) => {
-                // No page edit or model call has started here. Keep the saved
-                // question out of later model history after this cancellation.
-                submitted.check_current(ledger)?;
-                let mut canceled = user.clone();
-                canceled.outcome = Outcome::Canceled;
-                ledger.record_attempt_outcome(
-                    writer::stage(user.exchange, "reader-failure"),
-                    saved_root,
-                    saved_user,
-                    canceled,
-                    AttemptReason::Canceled,
-                )?;
-                return Err(error);
-            }
-        };
         let binding_head = (
             Ledger::binding_id(before.owner.document, before.owner.page),
             binding.binding_revision(),
@@ -140,18 +122,18 @@ impl Dispatch<'_> {
                 .map_err(|failure| failure.record(ledger, &saved_root, &saved_user, user))?;
             *shown
         };
-        let current = page
-            .observe_source()
-            .and_then(|current| {
-                ensure!(
-                    same_page_visit(&scope.source, &current) && shown.matches_source(&current),
-                    "submitted question left its page"
-                );
-                Ok(current)
-            })
-            .map_err(|error| {
-                PageFailure::Unconfirmed(error).record(ledger, &saved_root, &saved_user, user)
-            })?;
+        let current = page.observe_source().map_err(|error| {
+            PageFailure::Unconfirmed(error).record(ledger, &saved_root, &saved_user, user)
+        })?;
+        if !same_page_visit(&scope.source, &current) || !shown.matches_source(&current) {
+            if scope.cancel_departed_submission(ledger, &submitted, &current)? {
+                bail!("submitted question left its page");
+            }
+            return Err(PageFailure::Unconfirmed(anyhow::anyhow!(
+                "submitted question left its page"
+            ))
+            .record(ledger, &saved_root, &saved_user, user));
+        }
         scope.source = current;
 
         let received = self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
@@ -253,6 +235,67 @@ impl Dispatch<'_> {
             log::warn!("Typed reply completed without current presentation revision metadata");
         }
         Ok(())
+    }
+}
+
+impl RequestScope {
+    pub(super) fn check_submitted_source(
+        &self,
+        ledger: &Ledger,
+        submitted: &SubmittedUser,
+        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+    ) -> Result<()> {
+        self.validate_source()?;
+        let current = observe()?;
+        if current != self.source {
+            self.cancel_departed_submission(ledger, submitted, &current)?;
+            bail!("request visit changed");
+        }
+        Ok(())
+    }
+
+    // Settle only a saved composer question whose bound page the same observer
+    // has positively seen the user leave. A stale draft or a lost read is inconclusive.
+    fn cancel_departed_submission(
+        &self,
+        ledger: &Ledger,
+        submitted: &SubmittedUser,
+        current: &SourceObservation,
+    ) -> Result<bool> {
+        let original = &self.source;
+        if (current.document, current.page) == (original.document, original.page)
+            || !identifies_page_revision(current)
+            || current.session != original.session
+            || current.capability_revision != original.capability_revision
+            || current.evidence_procedure != original.evidence_procedure
+        {
+            return Ok(false);
+        }
+        let user = submitted.turn();
+        if user.id != writer::stage(user.exchange, "composer-user") {
+            return Ok(false);
+        }
+        submitted.check_current(ledger)?;
+        let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+            ledger.inspect_page_association(user.conversation, original.document, original.page)?
+        else {
+            return Ok(false);
+        };
+        let (root, head) = submitted.heads();
+        ensure!(
+            root.0.contains(&binding.root_revision()),
+            "submitted conversation changed"
+        );
+        let mut canceled = user.clone();
+        canceled.outcome = Outcome::Canceled;
+        ledger.record_attempt_outcome(
+            writer::stage(user.exchange, "reader-failure"),
+            root,
+            head,
+            canceled,
+            AttemptReason::Canceled,
+        )?;
+        Ok(true)
     }
 }
 
