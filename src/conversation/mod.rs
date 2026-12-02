@@ -1927,6 +1927,12 @@ impl Ledger {
             .transpose()?;
         let outcome = turn.outcome.clone();
         let turn_id = turn.id;
+        let feedback = crate::conversation_feedback::composer_provider_reply(
+            operation,
+            &original.outcome,
+            &turn,
+            reason.as_ref(),
+        );
         root.updated_ms = turn.updated_ms;
         let binding = root.binding;
         let updated = self.envelope(
@@ -1937,14 +1943,20 @@ impl Ledger {
             vec![],
         )?;
         let marked_question = marked.map(|mark| mark.bind(&updated)).transpose()?;
-        let root = self.envelope(
-            Namespace::Conversation,
-            root.id,
-            expected_root,
-            Record::Root(root),
-            vec![],
-        )?;
-        let mut records = vec![updated];
+        let (root, mut records) = if let Some(reply) = feedback {
+            let appended = self.prepare_append(expected_root, reply, vec![], root)?;
+            (appended.root, appended.records)
+        } else {
+            let root = self.envelope(
+                Namespace::Conversation,
+                root.id,
+                expected_root,
+                Record::Root(root),
+                vec![],
+            )?;
+            (root, Vec::new())
+        };
+        records.push(updated);
         if let Some(target_records) = target_records {
             records.extend(target_records);
         }

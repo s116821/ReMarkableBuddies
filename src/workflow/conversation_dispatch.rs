@@ -515,13 +515,20 @@ impl<'a> Dispatch<'a> {
                     };
                 let mut failed = persisted_user.clone();
                 failed.outcome = outcome;
-                ledger.record_attempt_outcome(
+                let saved = ledger.record_attempt_outcome(
                     writer::stage(admitted.operation, "reader-failure"),
                     root.clone(),
                     user_heads,
                     failed,
                     reason,
                 )?;
+                if saved.historical.records.contains(
+                    &crate::conversation_feedback::opened_reply_id(admitted.operation),
+                ) {
+                    return Err(error.context(typed_reader::SavedProviderFeedback(
+                        saved.historical.applied_root_revision,
+                    )));
+                }
                 return Err(error);
             }
         };

@@ -82,6 +82,7 @@ pub enum EditAction {
     Redo,
     PresentUser,
     PresentAnswer,
+    PresentFeedback,
 }
 
 pub struct Edit {
