@@ -1825,19 +1825,43 @@ fn typed_reader_uses_the_corrected_target_on_its_bound_source_page() -> Result<(
 
 #[test]
 fn typed_followup_presents_the_question_and_answer_on_the_original_conversation() -> Result<()> {
+    use super::exchange_history::Case;
+    exercise_typed_page(
+        false,
+        &[
+            (false, None),
+            (true, None),
+            (false, Some(Case::Refused)),
+            (true, Some(Case::Refused)),
+            (false, Some(Case::ChangedReadback)),
+            (true, Some(Case::ChangedReadback)),
+        ],
+    )
+}
+
+#[test]
+fn typed_provider_failure_remains_a_chat_reply_after_reopening() -> Result<()> {
+    use super::exchange_history::Case;
+    exercise_typed_page(
+        true,
+        &[
+            (false, None),
+            (true, Some(Case::Refused)),
+            (true, Some(Case::ChangedReadback)),
+        ],
+    )
+}
+
+fn exercise_typed_page(
+    provider_fails: bool,
+    cases: &[(bool, Option<super::exchange_history::Case>)],
+) -> Result<()> {
     use super::exchange_history::{seed, Case, ModeledPage};
     use crate::workflow::exchange_history::{
         project, Content, PageState, PresentedExchange, PresentedTurn, SubmittedReaderPage,
     };
 
-    for (question_visible, fault) in [
-        (false, None),
-        (true, None),
-        (false, Some(Case::Refused)),
-        (true, Some(Case::Refused)),
-        (false, Some(Case::ChangedReadback)),
-        (true, Some(Case::ChangedReadback)),
-    ] {
+    for &(question_visible, fault) in cases {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
         let (conversation, owner, ..) = seed(&ledger, 0)?;
@@ -1927,6 +1951,9 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
         }
         let (witness, at_model_call) = std::sync::mpsc::channel();
         page.observations = Some(witness);
+        if provider_fails {
+            model.replies.clear();
+        }
         model.after_execute = Some(Box::new(move || {
             let visible = at_model_call
                 .try_iter()
@@ -1945,6 +1972,65 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
         drop((dispatch, ledger));
         let reopened = files.open()?;
         let answer = reopened.store().value(Namespace::Conversation, answer_id)?;
+        if provider_fails {
+            let error = result.expect_err("provider failed");
+            assert!(answer.is_none());
+            assert_eq!(model.seen.len(), 2);
+            assert_eq!(page.calls, if question_visible { 1 } else { 2 });
+            let stored = project(
+                &reopened,
+                conversation,
+                &page.state.owner,
+                &original.composer,
+            )?;
+            let [failed, earlier] = stored.exchanges.as_slice() else {
+                panic!("expected the failed follow-up and original exchange")
+            };
+            let [question, feedback] = failed.turns.as_slice() else {
+                panic!("expected one question and one failure reply")
+            };
+            assert_eq!(failed.id, user.exchange);
+            assert_eq!(question.text, "double that");
+            assert_eq!(
+                feedback.id,
+                crate::conversation_feedback::opened_reply_id(user.exchange)
+            );
+            assert_eq!(
+                feedback.text,
+                "The response service could not complete this request."
+            );
+            assert_eq!(earlier, &original.exchanges[0]);
+            if fault.is_none() {
+                let mut expected = original.clone();
+                expected.exchanges = stored.exchanges;
+                assert_eq!(page.state.content, expected);
+            } else {
+                assert!(error
+                    .to_string()
+                    .contains("could not be confirmed on the page"));
+            }
+            let context = reopened.reader_prior_context(
+                conversation,
+                None,
+                None,
+                false,
+                &crate::conversation::ContextBudget {
+                    max_text_bytes: 8192,
+                    max_turns: 16,
+                    provider_token_limit: Some(2048),
+                },
+                |turns| Ok(turns.len()),
+            )?;
+            assert!(context
+                .turns
+                .iter()
+                .all(|turn| turn.exchange != user.exchange));
+            assert!(context
+                .turns
+                .iter()
+                .any(|turn| turn.text.as_deref() == Some("4")));
+            continue;
+        }
         if let Some(fault) = fault {
             use crate::conversation::AttemptReason;
             assert!(result.is_err());

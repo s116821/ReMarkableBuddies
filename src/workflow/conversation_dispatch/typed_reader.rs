@@ -6,7 +6,7 @@ use crate::{
     },
     storage::{Namespace, Uuid},
     workflow::exchange_history::{
-        verify_edit_result, Edit, EditAction, PresentedExchange, PresentedTurn,
+        verify_edit_result, Edit, EditAction, PageState, PresentedExchange, PresentedTurn,
         SubmittedReaderPage, VerifiedEdit,
     },
     writer, LLMEngine,
@@ -132,10 +132,28 @@ impl Dispatch<'_> {
             })?;
         scope.source = current;
 
-        let pending =
-            self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
-                page.observe_source()
-            })?;
+        let pending = match self.reader_submitted(
+            ledger,
+            engine,
+            submitted,
+            None,
+            &scope,
+            &mut || page.observe_source(),
+        ) {
+            Ok(answer) => answer,
+            Err(error) => {
+                if let Some(feedback) = error.downcast_ref::<SavedProviderFeedback>() {
+                    if let Err(display) =
+                        feedback.present(ledger, &scope, generation, binding_head, shown, page)
+                    {
+                        return Err(error.context(format!(
+                            "saved failure reply could not be confirmed on the page: {display:#}"
+                        )));
+                    }
+                }
+                return Err(error);
+            }
+        };
         let draft = pending.generated_turn(ledger)?;
         let draft_revision = *pending
             .revision
@@ -216,6 +234,87 @@ impl Dispatch<'_> {
             log::warn!("Typed reply completed without current presentation revision metadata");
         }
         Ok(())
+    }
+}
+
+/// The same transaction saved the failed question, its outcome and its chat reply.
+#[derive(Debug)]
+pub(super) struct SavedProviderFeedback(pub(super) Uuid);
+
+impl std::fmt::Display for SavedProviderFeedback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reader provider failure saved")
+    }
+}
+
+impl SavedProviderFeedback {
+    fn present(
+        &self,
+        ledger: &Ledger,
+        scope: &RequestScope,
+        generation: Uuid,
+        binding: (Uuid, Uuid),
+        shown: PageState,
+        page: &mut impl SubmittedReaderPage,
+    ) -> Result<()> {
+        scope.check_source(&mut || page.observe_source())?;
+        let mut expected = shown.content.clone();
+        let exchange = &mut expected.exchanges[0];
+        let question = &mut exchange.turns[0];
+        let reply_id = crate::conversation_feedback::opened_reply_id(scope.operation);
+        let read = |id| {
+            ledger
+                .store()
+                .value(Namespace::Conversation, id)?
+                .context("saved feedback turn missing")
+        };
+        let user = read(question.id)?;
+        let response = read(reply_id)?;
+        ensure!(
+            matches!(Ledger::decode(&user)?, Record::Turn(turn) if turn.outcome == Outcome::Failed
+                && turn.exchange == scope.operation && turn.conversation == scope.conversation
+                && turn.text.as_deref() == Some(question.text.as_str())),
+            "saved question differs from the displayed question"
+        );
+        let Record::Turn(reply) = Ledger::decode(&response)? else {
+            bail!("feedback turn missing")
+        };
+        ensure!(
+            reply.conversation == scope.conversation
+                && reply.exchange == scope.operation
+                && crate::conversation_feedback::is_opened_reply(&reply),
+            "saved reply is not feedback for this question"
+        );
+        question.revision = user.revision_id;
+        exchange.turns.push(PresentedTurn {
+            id: reply_id,
+            revision: response.revision_id,
+            text: reply.text.context("feedback text missing")?,
+            about: None,
+        });
+        let edit = Edit {
+            operation: reply_id,
+            action: EditAction::PresentFeedback,
+            before: shown,
+            expected,
+        };
+        let result = apply_edit(
+            ledger,
+            generation,
+            [
+                (scope.conversation, self.0),
+                binding,
+                (user.record_id, user.revision_id),
+                (reply_id, response.revision_id),
+            ],
+            page,
+            &edit,
+        )?;
+        match result {
+            Ok(_) => Ok(()),
+            Err(PageFailure::Refused) => bail!("feedback page edit refused"),
+            Err(PageFailure::Unconfirmed(error)) => Err(error),
+        }
     }
 }
 

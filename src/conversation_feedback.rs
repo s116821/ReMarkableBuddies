@@ -9,8 +9,41 @@ pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
     crate::writer::stage(exchange, "installed-submission-feedback")
 }
 
-/// A sanitized reply from an installed source submission belongs to
-/// displayable history, outside model context.
+/// Keep the typed question and its friendly failure reply in the same commit.
+pub(crate) fn composer_provider_reply(
+    operation: Uuid,
+    previous: &Outcome,
+    turn: &Turn,
+    reason: Option<&AttemptReason>,
+) -> Option<Turn> {
+    if reason != Some(&AttemptReason::ProviderFailure)
+        || previous != &Outcome::Interpreted
+        || turn.outcome != Outcome::Failed
+        || turn.role != Role::User
+        || turn.mode != crate::conversation::Mode::Reader
+        || turn.id != crate::writer::stage(turn.exchange, "composer-user")
+        || operation != crate::writer::stage(turn.exchange, "reader-failure")
+    {
+        return None;
+    }
+    Some(Turn {
+        id: opened_reply_id(turn.exchange),
+        sequence: 0,
+        role: Role::Assistant,
+        text: Some(
+            describe_reason(&AttemptReason::ProviderFailure, false)
+                .2
+                .to_owned(),
+        ),
+        created_ms: turn.updated_ms,
+        sources: vec![],
+        correction_of: None,
+        completion: None,
+        ..turn.clone()
+    })
+}
+
+/// A canned reply belongs to displayable history, outside model context.
 pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
     if turn.role != Role::Assistant
         || turn.id != opened_reply_id(turn.exchange)
