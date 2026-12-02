@@ -978,30 +978,7 @@ impl<M: LLMEngine> Orchestrator<M> {
 
     fn transcriptions_agree(question: &str, reading: &str) -> bool {
         let independent = Self::extract_field(reading, "TRANSCRIPTION:");
-        let normalize = |text: &str| -> String {
-            let chars: Vec<char> = text.to_lowercase().chars().collect();
-            let mut normalized = String::new();
-            for (i, &c) in chars.iter().enumerate() {
-                let numeric_separator = matches!(c, '.' | ',')
-                    && i > 0
-                    && chars[i - 1].is_ascii_digit()
-                    && chars.get(i + 1).is_some_and(char::is_ascii_digit);
-                if c.is_alphanumeric() || numeric_separator {
-                    normalized.push(c);
-                } else if c.is_whitespace() || ".?,;:".contains(c) {
-                    normalized.push(' ');
-                } else {
-                    // Keep operators/grouping distinct, regardless of spacing.
-                    normalized.push(' ');
-                    normalized.push(c);
-                    normalized.push(' ');
-                }
-            }
-            normalized.split_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        let a = normalize(question);
-        let b = normalize(&independent);
-        !a.is_empty() && !b.is_empty() && b != "none" && a == b
+        crate::analysis::transcriptions_agree(question, &independent)
     }
 
     /// Extract a field value from the response
@@ -1315,6 +1292,10 @@ mod tests {
         assert!(Orchestrator::<OpenAI>::transcriptions_agree(
             "What's the answer to this? Don't browse.",
             "TRANSCRIPTION: What’s the answer to this? Don’t browse."
+        ));
+        assert!(Orchestrator::<OpenAI>::transcriptions_agree(
+            "See Fig.2?",
+            "TRANSCRIPTION: see Fig 2"
         ));
         for (first, second) in [
             ("2+2?", "2-2?"),

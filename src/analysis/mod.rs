@@ -99,6 +99,36 @@ impl std::fmt::Display for SelectionCenter {
     }
 }
 
+/// Compare independent readings without changing the question saved for the user.
+pub(crate) fn transcriptions_agree(question: &str, independent: &str) -> bool {
+    fn normalize(text: &str) -> String {
+        let chars: Vec<_> = text.to_lowercase().chars().collect();
+        let mut normalized = String::with_capacity(text.len());
+        for (i, &c) in chars.iter().enumerate() {
+            let next = chars.get(i + 1).copied();
+            let follows_letter = i > 0 && chars[i - 1].is_alphabetic();
+            // A decimal can start a number, as in ".5" or "-,5".
+            let numeric_separator = matches!(c, '.' | ',')
+                && !follows_letter
+                && next.is_some_and(|n| n.is_ascii_digit());
+            if c.is_alphanumeric() || numeric_separator {
+                normalized.push(c);
+            } else if c.is_whitespace() || ".?,;:".contains(c) {
+                normalized.push(' ');
+            } else {
+                let in_word = follows_letter && next.is_some_and(char::is_alphabetic);
+                normalized.push(' ');
+                normalized.push(if c == '’' && in_word { '\'' } else { c });
+                normalized.push(' ');
+            }
+        }
+        normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    let independent = normalize(independent);
+    !independent.is_empty() && independent != "none" && normalize(question) == independent
+}
+
 #[cfg(test)]
 mod tests {
     use super::SelectionCenter;
