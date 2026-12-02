@@ -49,6 +49,9 @@ pub(super) struct Scenario {
     cases: Vec<Case>,
 }
 
+#[cfg(test)]
+type SourceRead = Box<dyn FnMut(&mut PageState) -> Result<()> + Send>;
+
 pub(super) struct ModeledPage {
     pub(super) state: PageState,
     pub(super) receipt: Option<PresentationReceipt>,
@@ -56,7 +59,7 @@ pub(super) struct ModeledPage {
     pub(super) calls: usize,
     pub(super) pair_operation: Option<Uuid>,
     #[cfg(test)]
-    pub(super) observations: Option<std::sync::mpsc::Sender<PageState>>,
+    pub(super) on_source_read: Option<SourceRead>,
 }
 
 fn source_observation(page: &PageState) -> SourceObservation {
@@ -75,8 +78,8 @@ fn source_observation(page: &PageState) -> SourceObservation {
 impl SubmittedReaderPage for ModeledPage {
     fn observe_source(&mut self) -> Result<SourceObservation> {
         #[cfg(test)]
-        if let Some(observations) = &self.observations {
-            let _ = observations.send(self.state.clone());
+        if let Some(on_source_read) = &mut self.on_source_read {
+            on_source_read(&mut self.state)?;
         }
         Ok(source_observation(&self.state))
     }
@@ -336,7 +339,7 @@ fn run_case(case: Case, composer: &str, exchanges: usize) -> Result<()> {
     let mut page = ModeledPage {
         state: before.clone(),
         #[cfg(test)]
-        observations: None,
+        on_source_read: None,
         calls: 0,
         pair_operation: None,
         fault: None,

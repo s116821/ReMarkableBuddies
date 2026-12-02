@@ -1853,6 +1853,211 @@ fn typed_provider_failure_remains_a_chat_reply_after_reopening() -> Result<()> {
 }
 
 #[cfg(test)]
+fn submit_typed_question(
+    ledger: &Ledger,
+    request: RequestScope,
+    text: &str,
+) -> Result<crate::conversation::SubmittedUser> {
+    let user = typed_question(&request, text);
+    let origin = &request.source;
+    ledger.submit_composer_draft_at(
+        request.root,
+        user,
+        text,
+        origin.document,
+        origin.page,
+        &origin.visit,
+    )
+}
+
+#[cfg(test)]
+fn typed_question(request: &RequestScope, text: &str) -> Turn {
+    Turn {
+        id: writer::stage(request.operation, "composer-user"),
+        conversation: request.conversation,
+        exchange: request.operation,
+        sequence: 0,
+        role: Role::User,
+        mode: Mode::Reader,
+        outcome: Outcome::Interpreted,
+        text: Some(text.into()),
+        sources: vec![],
+        correction_of: None,
+        created_ms: 2,
+        updated_ms: 2,
+        completion: None,
+    }
+}
+
+#[test]
+fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Result<()> {
+    use super::exchange_history::{seed, ModeledPage};
+    use crate::conversation::AttemptReason;
+    use crate::workflow::exchange_history::{project, Content, PageState, SubmittedReaderPage};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        DepartOnRead(usize),
+        ForeignSource,
+        StaleVisit,
+        StaleVisitAfterDeparture,
+        UnpinnedAfterDeparture,
+        StaleContent,
+        ObservationUnavailable,
+        DifferentSession,
+        IncompleteObservation,
+    }
+
+    for case in [
+        Case::DepartOnRead(1), // before presenting the question
+        Case::DepartOnRead(2), // after confirming its presentation
+        Case::DepartOnRead(3), // at the Reader handoff
+        Case::ForeignSource,
+        Case::StaleVisit,
+        Case::StaleVisitAfterDeparture,
+        Case::UnpinnedAfterDeparture,
+        Case::StaleContent,
+        Case::ObservationUnavailable,
+        Case::DifferentSession,
+        Case::IncompleteObservation,
+    ] {
+        let files = SimulatorLedger::new();
+        let ledger = files.open()?;
+        let (conversation, owner, ..) = seed(&ledger, 1)?;
+        let mut page = ModeledPage {
+            state: PageState {
+                content: Content {
+                    header: "Buddy".into(),
+                    composer: String::new(),
+                    status: String::new(),
+                    unrelated: "margin note".into(),
+                    exchanges: project(&ledger, conversation, &owner, "")?.exchanges,
+                },
+                owner,
+                seal: "original".into(),
+            },
+            on_source_read: None,
+            receipt: None,
+            fault: None,
+            calls: 0,
+            pair_operation: None,
+        };
+        let original = page.observe_source()?;
+        let request = scope(&ledger, conversation, &original)?;
+        if matches!(case, Case::ForeignSource) {
+            let result = ledger.submit_composer_draft_at(
+                request.root.clone(),
+                typed_question(&request, "double that"),
+                "double that",
+                original.document,
+                Uuid::new_v4(),
+                &original.visit,
+            );
+            assert!(result.is_err(), "an unrelated editor page saved the draft");
+        }
+        let saved = if matches!(case, Case::UnpinnedAfterDeparture) {
+            let user = typed_question(&request, "double that");
+            ledger.submit_composer_draft(request.root, user, "double that")?
+        } else {
+            submit_typed_question(&ledger, request, "double that")?
+        };
+        let user = saved.turn().clone();
+        let mut supplied = original.clone();
+        let mut other_page = page.state.clone();
+        other_page.owner.page = Uuid::new_v4();
+        other_page.owner.visit = "another visit".into();
+        other_page.seal = "another page".into();
+        other_page.content.composer = "another draft".into();
+        other_page.content.exchanges.clear();
+        match case {
+            Case::ForeignSource => supplied.page = Uuid::new_v4(),
+            Case::StaleVisit | Case::StaleVisitAfterDeparture => {
+                supplied.visit = "older visit".into()
+            }
+            Case::StaleContent => supplied.content_revision = Some("older draft".into()),
+            Case::DifferentSession => other_page.owner.session = "different session".into(),
+            Case::IncompleteObservation => other_page.owner.visit.clear(),
+            _ => {}
+        }
+        let switch_on = match case {
+            Case::DepartOnRead(n) => Some(n),
+            Case::DifferentSession | Case::IncompleteObservation => Some(1),
+            _ => None,
+        };
+        if matches!(
+            case,
+            Case::StaleVisitAfterDeparture | Case::UnpinnedAfterDeparture
+        ) {
+            page.state = other_page.clone();
+        }
+        let expected_page = if switch_on.is_some() {
+            other_page.clone()
+        } else {
+            page.state.clone()
+        };
+        let mut reads = 0;
+        page.on_source_read = Some(Box::new(move |state| {
+            reads += 1;
+            if matches!(case, Case::ObservationUnavailable) {
+                anyhow::bail!("page observation unavailable");
+            }
+            if switch_on == Some(reads) {
+                *state = other_page.clone();
+            }
+            Ok(())
+        }));
+        let config = Config::default();
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let mut model = Model::default();
+        assert!(dispatch
+            .answer_typed_followup(&ledger, &mut model, saved, supplied, &mut page)
+            .is_err());
+        assert_eq!(page.state, expected_page, "{case:?}");
+        assert_eq!(
+            page.calls,
+            usize::from(switch_on.is_some_and(|n| n > 1)),
+            "{case:?}"
+        );
+        assert!(model.seen.is_empty(), "{case:?}");
+        drop((dispatch, ledger));
+
+        let reopened = files.open()?;
+        let records = reopened.inspect(conversation, false)?;
+        let stored = records
+            .iter()
+            .find_map(|record| match record {
+                Record::Turn(turn) if turn.id == user.id => Some(turn),
+                _ => None,
+            })
+            .expect("saved typed question");
+        assert_eq!(stored.text.as_deref(), Some("double that"));
+        let canceled = records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+            if fact.turn == user.id && fact.outcome == Outcome::Canceled && fact.reason == AttemptReason::Canceled));
+        assert_eq!(canceled, matches!(case, Case::DepartOnRead(_)), "{case:?}");
+        if !canceled {
+            assert_eq!(stored.outcome, Outcome::Interpreted, "{case:?}");
+            continue;
+        }
+        assert_eq!(stored.outcome, Outcome::Canceled);
+        let mut dispatch = Dispatch::local(&config, &reopened)?;
+        let next = scope(&reopened, conversation, &original)?;
+        model.replies.push_back("Your first question.".into());
+        dispatch.reader(
+            &reopened,
+            &mut model,
+            "What did I ask first?",
+            None,
+            &next,
+            &mut || Ok(original.clone()),
+        )?;
+        let prompt = model.seen[0].0.join("\n");
+        assert!(prompt.contains("Question 0?"));
+        assert!(!prompt.contains("double that"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn exercise_typed_page(
     provider_fails: bool,
     cases: &[(bool, Option<super::exchange_history::Case>)],
@@ -1867,7 +2072,7 @@ fn exercise_typed_page(
         let ledger = files.open()?;
         let (conversation, owner, ..) = seed(&ledger, 0)?;
         let mut page = ModeledPage {
-            observations: None,
+            on_source_read: None,
             state: PageState {
                 owner,
                 content: Content {
@@ -1920,22 +2125,8 @@ fn exercise_typed_page(
         .exchanges;
         let original = page.state.content.clone();
         let request = scope(&ledger, conversation, &source)?;
-        let user = Turn {
-            id: writer::stage(request.operation, "composer-user"),
-            conversation,
-            exchange: request.operation,
-            sequence: 0,
-            role: Role::User,
-            mode: Mode::Reader,
-            outcome: Outcome::Interpreted,
-            text: Some("double that".into()),
-            sources: vec![],
-            correction_of: None,
-            created_ms: 2,
-            updated_ms: 2,
-            completion: None,
-        };
-        let saved = ledger.submit_composer_draft(request.root, user.clone(), "double that")?;
+        let saved = submit_typed_question(&ledger, request, "double that")?;
+        let user = saved.turn().clone();
         if question_visible {
             page.state.content.exchanges.insert(
                 0,
@@ -1951,7 +2142,10 @@ fn exercise_typed_page(
             );
         }
         let (witness, at_model_call) = std::sync::mpsc::channel();
-        page.observations = Some(witness);
+        page.on_source_read = Some(Box::new(move |state| {
+            let _ = witness.send(state.clone());
+            Ok(())
+        }));
         if provider_fails {
             model.replies.clear();
         }
