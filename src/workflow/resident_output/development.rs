@@ -430,12 +430,18 @@ impl NativeOutputBackend {
         if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
             return Ok(false);
         }
-        let Some(page) = source_page::entry(&content, facts, self.plan.is_none())? else {
+        let pages = content["cPages"]["pages"]
+            .as_array()
+            .context("native page array absent")?;
+        if !source_page::order_matches(&content, pages, facts, self.plan.is_none())? {
             return Ok(false);
-        };
-        if content["fileType"] == "notebook"
-            && (page["template"]["value"] != "Blank" || page.get("redir").is_some())
-        {
+        }
+        let page_id = facts.page().page.to_string();
+        let page = pages
+            .iter()
+            .find(|p| p["id"] == page_id)
+            .context("native page absent")?;
+        if !source_page::eligible(&content, page, self.plan.is_none()) {
             return Ok(false);
         }
         let image = image::load_from_memory(pixels)?.into_rgba8();
@@ -470,9 +476,6 @@ impl NativeOutputBackend {
                 let original_count = content["cPages"]["original"]["value"]
                     .as_u64()
                     .context("original PDF page count absent")?;
-                let pages = content["cPages"]["pages"]
-                    .as_array()
-                    .context("native page array absent")?;
                 let mut redirects = std::collections::HashSet::new();
                 for candidate in pages
                     .iter()

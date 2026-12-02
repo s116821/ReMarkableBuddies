@@ -1,16 +1,13 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use remarkable_open_sdk::native_adapter::ReaderFacts;
 use serde_json::Value;
 
-pub(super) fn entry<'a>(
-    content: &'a Value,
+pub(super) fn order_matches(
+    content: &Value,
+    pages: &[Value],
     facts: &ReaderFacts,
     installed: bool,
-) -> Result<Option<&'a Value>> {
-    let pages = content["cPages"]["pages"]
-        .as_array()
-        .context("native page array absent")?;
-    let page_id = facts.page().page.to_string();
+) -> Result<bool> {
     // A plain list with no ordering or deletion fields retains its exact SDK-order check.
     if installed
         && content["fileType"] == "notebook"
@@ -18,7 +15,8 @@ pub(super) fn entry<'a>(
             .iter()
             .any(|page| page.get("idx").is_some() || page.get("deleted").is_some())
     {
-        let mut selected = None;
+        let page_id = facts.page().page.to_string();
+        let mut seen_source = false;
         for entry in pages {
             if let Some(deleted) = entry.get("deleted") {
                 ensure!(
@@ -30,35 +28,30 @@ pub(super) fn entry<'a>(
                 .as_str()
                 .is_some_and(|id| id.eq_ignore_ascii_case(&page_id))
             {
-                ensure!(selected.is_none(), "duplicate selected notebook page");
-                selected = Some(entry);
+                ensure!(!seen_source, "duplicate selected notebook page");
+                seen_source = true;
             }
         }
         let visible = crate::device::native_page::saved_page_order(content)?;
-        if visible.len() != facts.order().len()
-            || !visible
+        return Ok(visible.len() == facts.order().len()
+            && visible
                 .iter()
                 .zip(facts.order())
-                .all(|((_, saved_id), id)| *saved_id == id.to_string())
-        {
-            return Ok(None);
-        }
-        return Ok(selected);
+                .all(|((_, saved_id), id)| *saved_id == id.to_string()));
     }
 
-    if pages.len() != facts.order().len()
-        || !pages
+    Ok(pages.len() == facts.order().len()
+        && pages
             .iter()
             .zip(facts.order())
-            .all(|(page, id)| page["id"] == id.to_string())
-    {
-        return Ok(None);
-    }
-    let page = pages
-        .iter()
-        .find(|p| p["id"] == page_id)
-        .context("native page absent")?;
-    Ok(page.get("deleted").is_none().then_some(page))
+            .all(|(page, id)| page["id"] == id.to_string()))
+}
+
+pub(super) fn eligible(content: &Value, page: &Value, installed: bool) -> bool {
+    let notebook = content["fileType"] == "notebook";
+    let live = page.get("deleted").is_none()
+        || (installed && notebook && page["deleted"]["value"] == false);
+    live && (!notebook || (page["template"]["value"] == "Blank" && page.get("redir").is_none()))
 }
 
 #[cfg(test)]
@@ -93,46 +86,59 @@ mod tests {
         let mut content = json!({
             "fileType": "notebook", "cPages": {"pages": [deleted_row, source_row]}
         });
-        let select = entry;
+        let matches_order = |content: &Value, facts: &ReaderFacts, installed| {
+            let pages = content["cPages"]["pages"].as_array().unwrap();
+            order_matches(content, pages, facts, installed)
+        };
         let single = observed(vec![source]);
-        assert_eq!(select(&content, &single, true).unwrap(), Some(&source_row));
+        assert!(matches_order(&content, &single, true).unwrap());
+        assert!(eligible(&content, &source_row, true));
+        assert!(!eligible(&content, &source_row, false));
+        assert!(!eligible(&content, &deleted_row, true));
 
         let plain_source = json!({"id": source.to_string(), "template": {"value": "Blank"}});
         let plain = json!({"fileType": "notebook", "cPages": {"pages": [plain_source]}});
-        assert_eq!(select(&plain, &single, true).unwrap(), Some(&plain_source));
+        assert!(matches_order(&plain, &single, true).unwrap());
+        assert!(eligible(&plain, &plain_source, true));
+        for unsuitable in [
+            json!({"template": {"value": "Lined"}}),
+            json!({"template": {"value": "Blank"}, "redir": {"value": 0}}),
+        ] {
+            assert!(!eligible(&plain, &unsuitable, true));
+        }
 
         content["cPages"]["pages"] = json!([neighbor_row, deleted_row, source_row]);
         let both = observed(vec![source, neighbor]);
-        assert_eq!(select(&content, &both, true).unwrap(), Some(&source_row));
-        assert!(select(&content, &single, true).unwrap().is_none());
-        assert!(select(&content, &observed(vec![neighbor, source]), true)
-            .unwrap()
-            .is_none());
-        assert!(select(&content, &both, false).unwrap().is_none());
+        assert!(matches_order(&content, &both, true).unwrap());
+        assert!(!matches_order(&content, &single, true).unwrap());
+        assert!(!matches_order(&content, &observed(vec![neighbor, source]), true).unwrap());
+        assert!(!matches_order(&content, &both, false).unwrap());
         content["fileType"] = json!("pdf");
-        assert!(select(&content, &both, true).unwrap().is_none());
+        assert!(!matches_order(&content, &both, true).unwrap());
+        assert!(!eligible(&content, &source_row, true));
+        assert!(eligible(&content, &neighbor_row, true));
         content["fileType"] = json!("notebook");
 
         for unknown in [Value::Null, json!({}), json!({"value": "unknown"})] {
             content["cPages"]["pages"][1]["deleted"] = unknown;
-            assert!(select(&content, &both, true).is_err());
+            assert!(matches_order(&content, &both, true).is_err());
         }
         content["cPages"]["pages"][1] = deleted_row;
         content["cPages"]["pages"][2]["deleted"] = Value::Null;
-        assert!(select(&content, &both, true).is_err());
+        assert!(matches_order(&content, &both, true).is_err());
         content["cPages"]["pages"][2] = source_row.clone();
         content["cPages"]["pages"][0]["idx"]["value"] = json!("a");
-        assert!(select(&content, &both, true).is_err());
+        assert!(matches_order(&content, &both, true).is_err());
         content["cPages"]["pages"] = json!([neighbor_row, source_row]);
-        assert_eq!(select(&content, &both, true).unwrap(), Some(&source_row));
+        assert!(matches_order(&content, &both, true).unwrap());
         content["cPages"]["pages"] = json!([source_row, source_row]);
-        assert!(select(&content, &single, true).is_err());
+        assert!(matches_order(&content, &single, true).is_err());
         content["cPages"]["pages"][0]["deleted"]["value"] = json!(true);
-        assert!(select(&content, &single, true).is_err());
+        assert!(matches_order(&content, &single, true).is_err());
         content["cPages"]["pages"][0]["id"] = json!(source.to_string().to_ascii_uppercase());
-        assert!(select(&content, &single, true).is_err());
+        assert!(matches_order(&content, &single, true).is_err());
         content["cPages"]["pages"] = json!([source_row]);
         content["cPages"]["pages"][0]["deleted"]["value"] = json!(true);
-        assert!(select(&content, &single, true).unwrap().is_none());
+        assert!(!matches_order(&content, &single, true).unwrap());
     }
 }
