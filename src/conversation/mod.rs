@@ -1859,7 +1859,19 @@ impl Ledger {
             && original.text == turn.text
             && original.completion.is_none()
             && turn.completion.is_none()
-            && (local_reader_failure && turn.outcome == Outcome::Failed
+            && (original.id == crate::writer::stage(original.exchange, "composer-user")
+                && operation == crate::writer::stage(original.id, "composer-page-outcome")
+                && matches!(
+                    (&turn.outcome, &reason),
+                    (
+                        Outcome::Failed,
+                        Some(AttemptReason::NativeOutputUnavailable)
+                    ) | (
+                        Outcome::ReconcileRequired,
+                        Some(AttemptReason::DeviceUncertain)
+                    )
+                )
+                || local_reader_failure && turn.outcome == Outcome::Failed
                 || matches!(
                     (&turn.outcome, &reason),
                     (Outcome::Failed, Some(AttemptReason::ProviderFailure))

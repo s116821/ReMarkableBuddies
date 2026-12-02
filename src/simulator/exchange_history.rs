@@ -8,7 +8,7 @@ use crate::{
     storage::{digest, Media, Namespace, Uuid},
     workflow::exchange_history::{
         self as history, Content, Edit, EditAction, Effect, History, OutcomeStatus, PageBackend,
-        PageOwner, PageState, PresentationReceipt,
+        PageOwner, PageState, PresentationReceipt, SubmittedReaderPage,
     },
 };
 use anyhow::{ensure, Result};
@@ -55,6 +55,31 @@ pub(super) struct ModeledPage {
     pub(super) fault: Option<Case>,
     pub(super) calls: usize,
     pub(super) pair_operation: Option<Uuid>,
+    #[cfg(test)]
+    pub(super) observations: Option<std::sync::mpsc::Sender<PageState>>,
+}
+
+fn source_observation(page: &PageState) -> SourceObservation {
+    SourceObservation {
+        document: page.owner.document,
+        page: page.owner.page,
+        visit: page.owner.visit.clone(),
+        session: page.owner.session.clone(),
+        content_revision: Some(page.seal.clone()),
+        order_revision: None,
+        capability_revision: "modeled-conditional-page-edit".into(),
+        evidence_procedure: "modeled-page-owner-observation".into(),
+    }
+}
+
+impl SubmittedReaderPage for ModeledPage {
+    fn observe_source(&mut self) -> Result<SourceObservation> {
+        #[cfg(test)]
+        if let Some(observations) = &self.observations {
+            let _ = observations.send(self.state.clone());
+        }
+        Ok(source_observation(&self.state))
+    }
 }
 
 impl PageBackend for ModeledPage {
@@ -97,16 +122,7 @@ impl PageBackend for ModeledPage {
                 evidence: Box::new(CompletionEvidence {
                     native_operation: result,
                     exact_text: answer.text.clone(),
-                    observation: SourceObservation {
-                        document: page.owner.document,
-                        page: page.owner.page,
-                        visit: page.owner.visit.clone(),
-                        session: page.owner.session.clone(),
-                        content_revision: Some(page.seal.clone()),
-                        order_revision: None,
-                        capability_revision: "modeled-conditional-page-edit".into(),
-                        evidence_procedure: "modeled-page-owner-observation".into(),
-                    },
+                    observation: source_observation(&page),
                     procedure: history::MODELED_PAIR_PROCEDURE.into(),
                 }),
                 page: Box::new(page),
@@ -164,7 +180,10 @@ fn turn(conversation: Uuid, exchange: Uuid, role: Role, outcome: Outcome, text: 
     }
 }
 
-fn seed(ledger: &Ledger, exchanges: usize) -> Result<(Uuid, PageOwner, Uuid, Uuid, Vec<u8>)> {
+pub(super) fn seed(
+    ledger: &Ledger,
+    exchanges: usize,
+) -> Result<(Uuid, PageOwner, Uuid, Uuid, Vec<u8>)> {
     let conversation = Uuid::new_v4();
     let owner = PageOwner {
         document: Uuid::new_v4(),
@@ -316,6 +335,8 @@ fn run_case(case: Case, composer: &str, exchanges: usize) -> Result<()> {
     };
     let mut page = ModeledPage {
         state: before.clone(),
+        #[cfg(test)]
+        observations: None,
         calls: 0,
         pair_operation: None,
         fault: None,
