@@ -270,13 +270,15 @@ impl Store {
         ])
     }
 
-    /// Compare a live submission's exact heads without reading their payloads.
-    pub(crate) fn check_head_pair(
+    /// Hold exact heads through synchronous acceptance, without cloning their payloads.
+    /// The callback cannot re-enter the Store or wait for device readback.
+    pub(crate) fn with_current_heads<T, const N: usize>(
         &self,
         generation: Uuid,
         namespace: Namespace,
-        expected: [(Uuid, Uuid); 2],
-    ) -> Result<()> {
+        expected: [(Uuid, Uuid); N],
+        accept: impl FnOnce() -> T,
+    ) -> Result<T> {
         let inner = self
             .inner
             .lock()
@@ -295,7 +297,7 @@ impl Store {
             }),
             "submission record heads changed"
         );
-        Ok(())
+        Ok(accept())
     }
 
     pub(crate) fn capture(

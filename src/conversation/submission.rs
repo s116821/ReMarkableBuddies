@@ -23,6 +23,14 @@ impl SubmittedUser {
         self.turn_revision
     }
 
+    pub(crate) fn prior_root(&self) -> &ExpectedHeads {
+        &self.prior_root
+    }
+
+    pub(crate) fn generation(&self) -> Uuid {
+        self.generation
+    }
+
     pub fn check_scope(
         &self,
         conversation: Uuid,
@@ -43,13 +51,14 @@ impl SubmittedUser {
             Weak::ptr_eq(&self.store, &Arc::downgrade(ledger.store())),
             "submission Store changed"
         );
-        ledger.store().check_head_pair(
+        ledger.store().with_current_heads(
             self.generation,
             Namespace::Conversation,
             [
                 (self.turn.conversation, self.root_revision),
                 (self.turn.id, self.turn_revision),
             ],
+            || (),
         )
     }
 

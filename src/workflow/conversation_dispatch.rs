@@ -2,6 +2,7 @@
 pub(super) mod followup_research;
 #[allow(dead_code)]
 pub(crate) mod handwriting;
+mod typed_reader;
 use crate::{
     config::Config,
     conversation::{
@@ -323,7 +324,6 @@ impl<'a> Dispatch<'a> {
     }
 
     /// The application input owner hands over one freshly committed turn.
-    #[allow(dead_code)] // The installed composer still needs a genuine Submit producer.
     pub(crate) fn reader_submitted(
         &mut self,
         ledger: &Ledger,
@@ -1077,16 +1077,20 @@ impl OutputPage {
             // Input and saved-text observations may use different procedures.
             Self::AfterTypedReply(before) => {
                 before == submitted
-                    && before.document == saved.document
-                    && before.page == saved.page
-                    && before.session == saved.session
-                    && before.visit == saved.visit
-                    && before.order_revision == saved.order_revision
-                    && before.capability_revision == saved.capability_revision
+                    && same_page_visit(before, saved)
                     && before.content_revision != saved.content_revision
             }
         }
     }
+}
+
+fn same_page_visit(before: &SourceObservation, after: &SourceObservation) -> bool {
+    before.document == after.document
+        && before.page == after.page
+        && before.session == after.session
+        && before.visit == after.visit
+        && before.order_revision == after.order_revision
+        && before.capability_revision == after.capability_revision
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

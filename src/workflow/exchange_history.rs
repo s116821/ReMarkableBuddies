@@ -5,7 +5,7 @@ use crate::{
     conversation::{
         marked_question::{MarkedAnswerOutput, PairRevisions},
         CompletionEvidence, ContextBudget, HistoricalPageAssociationInspection, Ledger, Outcome,
-        Role, Turn,
+        Role, SourceObservation, Turn,
     },
     conversation_layout::{self, Geometry, PresentationIdentity},
     storage::{Namespace, Uuid},
@@ -49,6 +49,17 @@ pub struct PageState {
     pub owner: PageOwner,
     pub content: Content,
     pub seal: String,
+}
+
+impl PageState {
+    pub(super) fn matches_source(&self, source: &SourceObservation) -> bool {
+        self.owner.document == source.document
+            && self.owner.page == source.page
+            && self.owner.session == source.session
+            && self.owner.visit == source.visit
+            && !self.seal.is_empty()
+            && source.content_revision.as_deref() == Some(self.seal.as_str())
+    }
 }
 
 pub struct PresentationReceipt {
@@ -114,6 +125,11 @@ pub trait PageBackend {
     ) -> bool {
         false
     }
+}
+
+/// The input owner supplies fresh observations of the active conversation page.
+pub trait SubmittedReaderPage: PageBackend {
+    fn observe_source(&mut self) -> Result<SourceObservation>;
 }
 
 pub(crate) struct VerifiedPairReceipt {
@@ -317,9 +333,9 @@ fn verify_edit(
     verify_edit_result(backend, edit, effect).map(|result| result.map(|(page, _)| *page))
 }
 
-type VerifiedEdit = (Box<PageState>, Option<Box<CompletionEvidence>>);
+pub(super) type VerifiedEdit = (Box<PageState>, Option<Box<CompletionEvidence>>);
 
-fn verify_edit_result(
+pub(super) fn verify_edit_result(
     backend: &mut dyn PageBackend,
     edit: &Edit,
     effect: Effect,

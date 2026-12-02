@@ -1824,6 +1824,150 @@ fn typed_reader_uses_the_corrected_target_on_its_bound_source_page() -> Result<(
 }
 
 #[test]
+fn typed_followup_presents_the_question_and_answer_on_the_original_conversation() -> Result<()> {
+    use super::exchange_history::{seed, Case, ModeledPage};
+    use crate::workflow::exchange_history::{
+        project, Content, PageState, PresentedExchange, PresentedTurn, SubmittedReaderPage,
+    };
+
+    for (question_visible, fault) in [
+        (false, None),
+        (true, None),
+        (false, Some(Case::Refused)),
+        (true, Some(Case::ChangedReadback)),
+    ] {
+        let files = SimulatorLedger::new();
+        let ledger = files.open()?;
+        let (conversation, owner, ..) = seed(&ledger, 0)?;
+        let mut page = ModeledPage {
+            state: PageState {
+                owner,
+                content: Content {
+                    header: "Buddy".into(),
+                    composer: "an unsent draft".into(),
+                    status: "status".into(),
+                    unrelated: "my handwritten margin note".into(),
+                    exchanges: vec![],
+                },
+                seal: "original".into(),
+            },
+            receipt: None,
+            fault,
+            calls: 0,
+            pair_operation: None,
+        };
+        let source = page.observe_source()?;
+        let config = Config::default();
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let mut model = Model {
+            replies: ["4".to_owned(), "8".to_owned()].into(),
+            ..Default::default()
+        };
+        let first = scope(&ledger, conversation, &source)?;
+        let draft = dispatch.reader(&ledger, &mut model, "24 / 6", None, &first, &mut || {
+            page.observe_source()
+        })?;
+        let output = RequestScope {
+            root: draft.root().clone(),
+            ..first
+        };
+        dispatch.record_output(
+            &ledger,
+            &output,
+            &draft,
+            crate::conversation::CompletionEvidence {
+                native_operation: output.operation,
+                exact_text: "4".into(),
+                observation: source.clone(),
+                procedure: "modeled-readback".into(),
+            },
+            &mut || page.observe_source(),
+        )?;
+        page.state.content.exchanges = project(
+            &ledger,
+            conversation,
+            &page.state.owner,
+            &page.state.content.composer,
+        )?
+        .exchanges;
+        let original = page.state.content.clone();
+        let request = scope(&ledger, conversation, &source)?;
+        let user = Turn {
+            id: writer::stage(request.operation, "composer-user"),
+            conversation,
+            exchange: request.operation,
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Interpreted,
+            text: Some("double that".into()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: 2,
+            updated_ms: 2,
+            completion: None,
+        };
+        let saved = ledger.submit_composer_draft(request.root, user.clone(), "double that")?;
+        if question_visible {
+            page.state.content.exchanges.insert(
+                0,
+                PresentedExchange {
+                    id: user.exchange,
+                    turns: vec![PresentedTurn {
+                        id: user.id,
+                        revision: saved.turn_revision(),
+                        text: "double that".into(),
+                        about: None,
+                    }],
+                },
+            );
+        }
+        let result = dispatch.answer_typed_followup(&ledger, &mut model, saved, source, &mut page);
+        let answer_id = writer::stage(user.exchange, "reader-draft");
+        let answer = ledger.store().value(Namespace::Conversation, answer_id)?;
+        if matches!(fault, Some(Case::Refused)) {
+            assert!(result.is_err());
+            assert_eq!(model.seen.len(), 1);
+            assert_eq!(page.state.content, original);
+            assert!(answer.is_none());
+            continue;
+        }
+        let answer = answer.expect("saved model response");
+        let Record::Turn(turn) = Ledger::decode(&answer)? else {
+            panic!("expected answer")
+        };
+        assert_eq!(model.seen.len(), 2);
+        if matches!(fault, Some(Case::ChangedReadback)) {
+            assert!(result.is_err());
+            assert_eq!(turn.outcome, Outcome::Generated);
+            assert!(turn.completion.is_none());
+            continue;
+        }
+        result?;
+        assert_eq!(page.calls, if question_visible { 1 } else { 2 });
+        assert_eq!(turn.outcome, Outcome::Completed);
+        assert_eq!(turn.completion.unwrap().observation, page.observe_source()?);
+        let mut actual = page.state.content.clone();
+        let displayed = actual.exchanges.remove(0);
+        assert_eq!(actual, original);
+        assert_eq!(displayed.id, user.exchange);
+        let [question, reply] = displayed.turns.as_slice() else {
+            panic!("expected one question and one answer")
+        };
+        assert_eq!(
+            (question.id, question.text.as_str()),
+            (user.id, "double that")
+        );
+        assert_eq!(
+            (reply.id, reply.revision, reply.text.as_str()),
+            (turn.id, answer.revision_id, "8")
+        );
+        assert_eq!(actual.exchanges[0].turns[1].text, "4");
+    }
+    Ok(())
+}
+
+#[test]
 fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result<()> {
     for case in [
         "current",
