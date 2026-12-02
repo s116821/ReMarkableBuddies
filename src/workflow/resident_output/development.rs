@@ -1393,7 +1393,7 @@ impl ResidentRenderer for Renderer {
                         if start {
                             keyboard.start_keypresses()?;
                         }
-                        keyboard.character_to_keypresses(ch)?;
+                        keyboard.character_to_keypresses(ch, installed)?;
                     }
                     pulse()?;
                 }
