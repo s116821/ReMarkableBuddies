@@ -1,4 +1,6 @@
 //! Guarded native Reader output for installed and fixture requests.
+mod source_page;
+
 use super::*;
 use crate::workflow::resident_supervisor::recovery::activation::InstalledOutput;
 use crate::workflow::resident_supervisor::writer_request::{self, LegacyAdoption};
@@ -426,7 +428,7 @@ impl NativeOutputBackend {
         if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
             return Ok(false);
         }
-        let Some(page) = Self::source_page_entry(&content, facts, self.plan.is_none())? else {
+        let Some(page) = source_page::entry(&content, facts, self.plan.is_none())? else {
             return Ok(false);
         };
         let image = image::load_from_memory(pixels.png())?.into_rgba8();
@@ -502,55 +504,6 @@ impl NativeOutputBackend {
             _ => false,
         };
         Ok(ordinary && raw == Self::read_native_file(&content_path, 1024 * 1024)?)
-    }
-
-    fn source_page_entry<'a>(
-        content: &'a Value,
-        facts: &ReaderFacts,
-        installed: bool,
-    ) -> Result<Option<&'a Value>> {
-        let pages = content["cPages"]["pages"]
-            .as_array()
-            .context("native page array absent")?;
-        let page_id = facts.page().page.to_string();
-        // A plain list with no ordering or deletion fields retains its exact SDK-order check.
-        if installed
-            && content["fileType"] == "notebook"
-            && pages
-                .iter()
-                .any(|page| page.get("idx").is_some() || page.get("deleted").is_some())
-        {
-            let visible = crate::device::native_page::ordered_pages(content)?;
-            if visible.len() != facts.order().len()
-                || !visible
-                    .iter()
-                    .zip(facts.order())
-                    .all(|(page, id)| page.id == id.to_string())
-            {
-                return Ok(None);
-            }
-            let mut selected = pages.iter().filter(|entry| entry["id"] == page_id);
-            let page = selected.next().context("native notebook page absent")?;
-            ensure!(
-                selected.next().is_none(),
-                "duplicate selected notebook page"
-            );
-            return Ok(Some(page));
-        }
-
-        if pages.len() != facts.order().len()
-            || !pages
-                .iter()
-                .zip(facts.order())
-                .all(|(page, id)| page["id"] == id.to_string())
-        {
-            return Ok(None);
-        }
-        let page = pages
-            .iter()
-            .find(|p| p["id"] == page_id)
-            .context("native page absent")?;
-        Ok(page.get("deleted").is_none().then_some(page))
     }
 
     fn stable_ink_only(facts: &ReaderFacts, allow_missing: bool) -> Result<bool> {
@@ -1314,65 +1267,6 @@ impl ResidentRenderer for Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn installed_notebook_source_uses_the_visible_page_order() {
-        use remarkable_open_sdk::{PageKey, Uuid};
-        use serde_json::json;
-
-        let document = Uuid::parse("00000000-0000-0000-0000-000000000001").unwrap();
-        let source = Uuid::parse("00000000-0000-0000-0000-000000000002").unwrap();
-        let neighbor = Uuid::parse("00000000-0000-0000-0000-000000000003").unwrap();
-        let removed = "00000000-0000-0000-0000-000000000004";
-        let observed = |order| {
-            ReaderFacts::new(
-                PageKey {
-                    document,
-                    page: source,
-                },
-                order,
-            )
-            .unwrap()
-        };
-        let source_row = json!({
-            "id": source.to_string(), "idx": {"value": "a"},
-            "deleted": {"value": false}, "template": {"value": "Blank"}
-        });
-        let deleted_row = json!({"id": removed, "idx": {"value": "b"}, "deleted": {"value": true}});
-        let neighbor_row = json!({"id": neighbor.to_string(), "idx": {"value": "c"}});
-        let mut content = json!({
-            "fileType": "notebook", "cPages": {"pages": [deleted_row, source_row]}
-        });
-        let select = NativeOutputBackend::source_page_entry;
-        let single = observed(vec![source]);
-        assert_eq!(select(&content, &single, true).unwrap(), Some(&source_row));
-
-        let plain_source = json!({"id": source.to_string(), "template": {"value": "Blank"}});
-        let plain = json!({"fileType": "notebook", "cPages": {"pages": [plain_source]}});
-        assert_eq!(select(&plain, &single, true).unwrap(), Some(&plain_source));
-
-        content["cPages"]["pages"] = json!([neighbor_row, deleted_row, source_row]);
-        let both = observed(vec![source, neighbor]);
-        assert_eq!(select(&content, &both, true).unwrap(), Some(&source_row));
-        assert!(select(&content, &single, true).unwrap().is_none());
-        assert!(select(&content, &observed(vec![neighbor, source]), true)
-            .unwrap()
-            .is_none());
-        assert!(select(&content, &both, false).unwrap().is_none());
-        content["fileType"] = json!("pdf");
-        assert!(select(&content, &both, true).unwrap().is_none());
-        content["fileType"] = json!("notebook");
-
-        content["cPages"]["pages"][1]["deleted"]["value"] = json!("unknown");
-        assert!(select(&content, &both, true).is_err());
-        content["cPages"]["pages"][1] = deleted_row;
-        content["cPages"]["pages"][0]["idx"]["value"] = json!("a");
-        assert!(select(&content, &both, true).is_err());
-        content["cPages"]["pages"] = json!([source_row, source_row]);
-        assert!(select(&content, &single, true).is_err());
-        content["cPages"]["pages"][0]["deleted"]["value"] = json!(true);
-        assert!(select(&content, &single, true).is_err());
-    }
 
     #[test]
     fn installed_display_uses_the_shared_title_and_exact_role_text() {
