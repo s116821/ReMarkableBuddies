@@ -13,7 +13,7 @@ use remarkable_open_sdk::{
     },
     OperationId,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub(super) fn validate_reply(command: &Command, reply: &Reply) -> Result<()> {
     let valid = match (command, reply) {
@@ -126,7 +126,7 @@ pub(super) fn require_range(
 /// Proof that the exact draft is already a User turn in this Store. It grants no
 /// native authority. Clear uses one deterministic operation per submitted turn.
 pub struct RetainedUser {
-    store: Arc<Store>,
+    store: Weak<Store>,
     conversation: Uuid,
     turn: Uuid,
     revision: Uuid,
@@ -170,7 +170,7 @@ impl RetainedUser {
         let turn = submitted.turn();
         let operation = crate::writer::stage(turn.id, "native-composer-clear");
         let proof = Self {
-            store: ledger.store().clone(),
+            store: Arc::downgrade(ledger.store()),
             conversation: turn.conversation,
             turn: turn.id,
             revision: submitted.turn_revision(),
@@ -195,7 +195,7 @@ impl RetainedUser {
 
     pub(super) fn check(&self, store: &Arc<Store>, operation: OperationId) -> Result<()> {
         ensure!(
-            Arc::ptr_eq(store, &self.store) && operation == self.operation,
+            Weak::ptr_eq(&self.store, &Arc::downgrade(store)) && operation == self.operation,
             "composer submission owner changed"
         );
         let ledger = Ledger::new(store.clone());
