@@ -1852,6 +1852,7 @@ fn typed_provider_failure_remains_a_chat_reply_after_reopening() -> Result<()> {
     )
 }
 
+#[cfg(test)]
 fn exercise_typed_page(
     provider_fails: bool,
     cases: &[(bool, Option<super::exchange_history::Case>)],
