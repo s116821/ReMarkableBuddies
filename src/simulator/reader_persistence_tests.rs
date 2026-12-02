@@ -502,7 +502,12 @@ fn no_output_disagreement_cancellation_and_device_uncertainty_remain_explicit() 
                 AttemptReason::DeviceUncertain
             }
             3 => {
-                model.replies[1] = "TRANSCRIPTION: Different".into();
+                model.replies[0] = concat!(
+                    "QUESTION: Divide .5 by two?\nQUESTION_BOX: 20,20,30,30\n",
+                    "SELECTION_CENTER: 300,400\n---\nANSWER: 0.25"
+                )
+                .into();
+                model.replies[1] = "TRANSCRIPTION: Divide 5 by two?".into();
                 AttemptReason::TranscriptionDisagreement
             }
             _ => {

@@ -224,29 +224,6 @@ pub(crate) fn parse_verification_response(response: &str) -> Result<Verification
     }))
 }
 
-/// Preserve Orchestrator::transcriptions_agree's comparison semantics. The
-/// original question is retained separately; this string never becomes input.
-fn normalize(text: &str) -> String {
-    let chars: Vec<char> = text.to_lowercase().chars().collect();
-    let mut normalized = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        let numeric_separator = matches!(c, '.' | ',')
-            && i > 0
-            && chars[i - 1].is_ascii_digit()
-            && chars.get(i + 1).is_some_and(char::is_ascii_digit);
-        if c.is_alphanumeric() || numeric_separator {
-            normalized.push(c);
-        } else if c.is_whitespace() || ".?,;:".contains(c) {
-            normalized.push(' ');
-        } else {
-            normalized.push(' ');
-            normalized.push(c);
-            normalized.push(' ');
-        }
-    }
-    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Consume two role-specific parsed readings. No policy, provider, Store,
 /// credential or directive is accepted here; Root's Attempt owns admission.
 pub(crate) fn agree(
@@ -254,9 +231,7 @@ pub(crate) fn agree(
     verification: VerificationReading,
 ) -> Result<Agreement, Refusal> {
     let (analysis, verification) = (analysis.0, verification.0);
-    let first = normalize(&analysis.question);
-    let second = normalize(&verification.question);
-    if first.is_empty() || second.is_empty() || second == "none" || first != second {
+    if !crate::analysis::transcriptions_agree(&analysis.question, &verification.question) {
         return Err(Refusal::TranscriptionDisagreement);
     }
     if analysis.intent == Intent::Unclear || verification.intent == Intent::Unclear {
@@ -318,10 +293,10 @@ mod tests {
         .unwrap();
         assert_eq!(changed.question_sha256(), agreed.question_sha256());
         assert_ne!(changed.readings_sha256()[0], agreed.readings_sha256()[0]);
-        let independent = "explain g unc? don't use the internet";
+        let independent = "explain g unc? don’t use the internet";
         let confirmed = agree(
             analysis(question, &meta).unwrap(),
-            verification(independent, &denial("don't use the internet")).unwrap(),
+            verification(independent, &denial("don’t use the internet")).unwrap(),
         )
         .unwrap();
         assert_eq!(confirmed.question(), question);
@@ -344,6 +319,7 @@ mod tests {
             ("why not atom?", "why rot. attr.?"),
             ("2+2?", "2-2?"),
             ("Is G=1.0?", "Is G=10?"),
+            ("Divide .5 by two?", "Divide 5 by two?"),
             ("why not able?", "why notable?"),
             ("(2+3)*4?", "2+3*4?"),
             ("don't browse", "dont browse"),

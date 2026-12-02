@@ -301,7 +301,7 @@ impl PageVisual {
     }
 }
 
-const QUESTION: &str = "What is this?";
+const QUESTION: &str = "What's this?";
 const PAGE_TEXT: &str = "24 / 6 = 4. This is the rest of the page.";
 const DRAFT: &str = "# Page note\n\nThe page records an equation and its result.";
 const UNPUBLISHED: &str = "A short generated draft with no completed placement.";
@@ -838,7 +838,7 @@ impl SubmissionModel {
             }
             (2, false) => Ok(serde_json::json!({
                 "version": 1,
-                "transcription": QUESTION,
+                "transcription": "What’s this?",
                 "request_web": {"version":1,"intent":"no-restriction"}
             })
             .to_string()),
@@ -2584,8 +2584,8 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::ConflictingWebIntent) => Some((
                 ARITHMETIC_PROPOSAL.replace(ARITHMETIC_QUESTION, LOCAL_ARITHMETIC_QUESTION),
                 serde_json::json!({
-                    "version":1, "transcription":LOCAL_ARITHMETIC_QUESTION,
-                    "request_web":{"version":1, "intent":"no-internet", "quote":"Don't browse"}
+                    "version":1, "transcription":"What is the answer to this? Don’t browse.",
+                    "request_web":{"version":1, "intent":"no-internet", "quote":"Don’t browse"}
                 })
                 .to_string(),
             )),
