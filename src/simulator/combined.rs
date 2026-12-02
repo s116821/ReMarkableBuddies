@@ -1834,12 +1834,15 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
         (false, None),
         (true, None),
         (false, Some(Case::Refused)),
+        (true, Some(Case::Refused)),
+        (false, Some(Case::ChangedReadback)),
         (true, Some(Case::ChangedReadback)),
     ] {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
         let (conversation, owner, ..) = seed(&ledger, 0)?;
         let mut page = ModeledPage {
+            observations: None,
             state: PageState {
                 owner,
                 content: Content {
@@ -1922,14 +1925,58 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
                 },
             );
         }
+        let (witness, at_model_call) = std::sync::mpsc::channel();
+        page.observations = Some(witness);
+        model.after_execute = Some(Box::new(move || {
+            let visible = at_model_call
+                .try_iter()
+                .last()
+                .expect("page at provider invocation");
+            let [submitted, earlier] = visible.content.exchanges.as_slice() else {
+                panic!("expected typed request plus the first exchange before the model replied")
+            };
+            assert_eq!(submitted.turns.len(), 1);
+            assert_eq!(submitted.turns[0].text, "double that");
+            assert_eq!(earlier.turns[1].text, "4");
+            Ok(())
+        }));
         let result = dispatch.answer_typed_followup(&ledger, &mut model, saved, source, &mut page);
         let answer_id = writer::stage(user.exchange, "reader-draft");
-        let answer = ledger.store().value(Namespace::Conversation, answer_id)?;
-        if matches!(fault, Some(Case::Refused)) {
+        drop((dispatch, ledger));
+        let reopened = files.open()?;
+        let answer = reopened.store().value(Namespace::Conversation, answer_id)?;
+        if let Some(fault) = fault {
+            use crate::conversation::AttemptReason;
             assert!(result.is_err());
-            assert_eq!(model.seen.len(), 1);
-            assert_eq!(page.state.content, original);
-            assert!(answer.is_none());
+            let (failed_id, head) = if question_visible {
+                assert_eq!(model.seen.len(), 2);
+                (answer_id, answer.expect("saved model response"))
+            } else {
+                assert_eq!(model.seen.len(), 1);
+                assert!(answer.is_none());
+                if matches!(fault, Case::Refused) {
+                    assert_eq!(page.state.content, original);
+                }
+                (
+                    user.id,
+                    reopened
+                        .store()
+                        .value(Namespace::Conversation, user.id)?
+                        .expect("saved question"),
+                )
+            };
+            let Record::Turn(turn) = Ledger::decode(&head)? else {
+                panic!("expected saved turn")
+            };
+            let (outcome, reason) = if matches!(fault, Case::Refused) {
+                (Outcome::Failed, AttemptReason::NativeOutputUnavailable)
+            } else {
+                (Outcome::ReconcileRequired, AttemptReason::DeviceUncertain)
+            };
+            assert_eq!(turn.outcome, outcome);
+            assert!(turn.completion.is_none());
+            assert!(reopened.inspect(conversation,false)?.into_iter().any(|record|
+                matches!(record, Record::OutcomeFact(fact) if fact.turn == failed_id && fact.reason == reason)));
             continue;
         }
         let answer = answer.expect("saved model response");
@@ -1937,12 +1984,6 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
             panic!("expected answer")
         };
         assert_eq!(model.seen.len(), 2);
-        if matches!(fault, Some(Case::ChangedReadback)) {
-            assert!(result.is_err());
-            assert_eq!(turn.outcome, Outcome::Generated);
-            assert!(turn.completion.is_none());
-            continue;
-        }
         result?;
         assert_eq!(page.calls, if question_visible { 1 } else { 2 });
         assert_eq!(turn.outcome, Outcome::Completed);

@@ -1,8 +1,8 @@
 use super::{same_page_visit, Dispatch, RequestScope};
 use crate::{
     conversation::{
-        HistoricalPageAssociationInspection, Ledger, Mode, Outcome, Record, SourceObservation,
-        SubmittedUser,
+        AttemptReason, ExpectedHeads, HistoricalPageAssociationInspection, Ledger, Mode, Outcome,
+        Record, SourceObservation, SubmittedUser, Turn,
     },
     storage::{Namespace, Uuid},
     workflow::exchange_history::{
@@ -54,7 +54,7 @@ impl Dispatch<'_> {
         else {
             bail!("composer page does not belong to this conversation")
         };
-        let (saved_root, _) = submitted.heads();
+        let (saved_root, saved_user) = submitted.heads();
         ensure!(
             saved_root.0.contains(&binding.root_revision()),
             "submitted conversation changed"
@@ -103,7 +103,7 @@ impl Dispatch<'_> {
                 before,
                 expected,
             };
-            let (shown, _) = apply_edit(
+            let displayed = apply_edit(
                 ledger,
                 generation,
                 [
@@ -114,13 +114,22 @@ impl Dispatch<'_> {
                 page,
                 &edit,
             )?;
+            let (shown, _) = displayed
+                .map_err(|failure| failure.record(ledger, &saved_root, &saved_user, user))?;
             *shown
         };
-        let current = page.observe_source()?;
-        ensure!(
-            same_page_visit(&scope.source, &current) && shown.matches_source(&current),
-            "submitted question left its page"
-        );
+        let current = page
+            .observe_source()
+            .and_then(|current| {
+                ensure!(
+                    same_page_visit(&scope.source, &current) && shown.matches_source(&current),
+                    "submitted question left its page"
+                );
+                Ok(current)
+            })
+            .map_err(|error| {
+                PageFailure::Unconfirmed(error).record(ledger, &saved_root, &saved_user, user)
+            })?;
         scope.source = current;
 
         let pending =
@@ -141,7 +150,11 @@ impl Dispatch<'_> {
         let reply = PresentedTurn {
             id: draft.id,
             revision: draft_revision,
-            text: draft.text.context("generated answer missing")?,
+            text: draft
+                .text
+                .as_deref()
+                .context("generated answer missing")?
+                .to_owned(),
             about: None,
         };
         let mut expected = shown.content.clone();
@@ -152,7 +165,7 @@ impl Dispatch<'_> {
             before: shown,
             expected,
         };
-        let (saved, evidence) = apply_edit(
+        let displayed = apply_edit(
             ledger,
             generation,
             [
@@ -164,14 +177,21 @@ impl Dispatch<'_> {
             page,
             &edit,
         )?;
-        let evidence = evidence.context("typed reply readback missing")?;
-        ensure!(
-            saved.matches_source(&evidence.observation) && !evidence.procedure.is_empty(),
-            "typed reply readback differs from the saved page"
-        );
+        let (saved, evidence) = displayed
+            .map_err(|failure| failure.record(ledger, &pending.root, &pending.revision, &draft))?;
         scope.root = pending.root.clone();
-        self.record_output(ledger, &scope, &pending, *evidence, &mut || {
-            page.observe_source()
+        let confirmed = || -> Result<()> {
+            let evidence = evidence.context("typed reply readback missing")?;
+            ensure!(
+                saved.matches_source(&evidence.observation) && !evidence.procedure.is_empty(),
+                "typed reply readback differs from the saved page"
+            );
+            self.record_output(ledger, &scope, &pending, *evidence, &mut || {
+                page.observe_source()
+            })
+        };
+        confirmed().map_err(|error| {
+            PageFailure::Unconfirmed(error).record(ledger, &pending.root, &pending.revision, &draft)
         })?;
 
         // Completing the turn changes its ledger revision, without changing visible text.
@@ -199,20 +219,66 @@ impl Dispatch<'_> {
     }
 }
 
+enum PageFailure {
+    Refused,
+    Unconfirmed(anyhow::Error),
+}
+
+impl PageFailure {
+    fn record(
+        self,
+        ledger: &Ledger,
+        root: &ExpectedHeads,
+        head: &ExpectedHeads,
+        saved: &Turn,
+    ) -> anyhow::Error {
+        let (outcome, reason, error) = match self {
+            Self::Refused => (
+                Outcome::Failed,
+                AttemptReason::NativeOutputUnavailable,
+                anyhow::anyhow!("typed exchange page edit was refused"),
+            ),
+            Self::Unconfirmed(error) => (
+                Outcome::ReconcileRequired,
+                AttemptReason::DeviceUncertain,
+                error,
+            ),
+        };
+        let mut turn = saved.clone();
+        turn.outcome = outcome;
+        match ledger.record_attempt_outcome(
+            writer::stage(turn.id, "composer-page-outcome"),
+            root.clone(),
+            head.clone(),
+            turn,
+            reason,
+        ) {
+            Ok(_) => error,
+            Err(save_error) => error.context(format!(
+                "page outcome could not be recorded against the original turn: {save_error:#}"
+            )),
+        }
+    }
+}
+
 fn apply_edit<const N: usize>(
     ledger: &Ledger,
     generation: Uuid,
     heads: [(Uuid, Uuid); N],
     page: &mut impl SubmittedReaderPage,
     edit: &Edit,
-) -> Result<VerifiedEdit> {
+) -> Result<Result<VerifiedEdit, PageFailure>> {
     let effect =
         ledger
             .store()
             .with_current_heads(generation, Namespace::Conversation, heads, || {
                 page.apply(edit)
             })?;
-    verify_edit_result(page, edit, effect)
-        .map_err(|_| anyhow::anyhow!("typed exchange page edit could not be confirmed"))?
-        .context("typed exchange page edit was refused")
+    Ok(match verify_edit_result(page, edit, effect) {
+        Ok(Some(saved)) => Ok(saved),
+        Ok(None) => Err(PageFailure::Refused),
+        Err(_) => Err(PageFailure::Unconfirmed(anyhow::anyhow!(
+            "typed exchange page edit could not be confirmed"
+        ))),
+    })
 }
