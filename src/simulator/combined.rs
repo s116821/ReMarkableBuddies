@@ -1853,6 +1853,116 @@ fn typed_provider_failure_remains_a_chat_reply_after_reopening() -> Result<()> {
 }
 
 #[cfg(test)]
+fn submit_typed_question(
+    ledger: &Ledger,
+    request: RequestScope,
+    text: &str,
+) -> Result<crate::conversation::SubmittedUser> {
+    let user = Turn {
+        id: writer::stage(request.operation, "composer-user"),
+        conversation: request.conversation,
+        exchange: request.operation,
+        sequence: 0,
+        role: Role::User,
+        mode: Mode::Reader,
+        outcome: Outcome::Interpreted,
+        text: Some(text.into()),
+        sources: vec![],
+        correction_of: None,
+        created_ms: 2,
+        updated_ms: 2,
+        completion: None,
+    };
+    ledger.submit_composer_draft(request.root, user, text)
+}
+
+#[test]
+fn leaving_before_typed_presentation_cancels_only_the_bound_question() -> Result<()> {
+    use super::exchange_history::{seed, ModeledPage};
+    use crate::conversation::AttemptReason;
+    use crate::workflow::exchange_history::{project, PageState, SubmittedReaderPage};
+
+    for bound_origin in [true, false] {
+        let files = SimulatorLedger::new();
+        let ledger = files.open()?;
+        let (conversation, owner, ..) = seed(&ledger, 1)?;
+        let mut page = ModeledPage {
+            state: PageState {
+                content: project(&ledger, conversation, &owner, "")?,
+                owner,
+                seal: "original".into(),
+            },
+            observations: None,
+            receipt: None,
+            fault: None,
+            calls: 0,
+            pair_operation: None,
+        };
+        let original = page.observe_source()?;
+        let saved = submit_typed_question(
+            &ledger,
+            scope(&ledger, conversation, &original)?,
+            "double that",
+        )?;
+        let user = saved.turn().clone();
+        let mut supplied = original.clone();
+        if !bound_origin {
+            supplied.page = Uuid::new_v4();
+        }
+        page.state.owner.page = Uuid::new_v4();
+        page.state.owner.visit = "another visit".into();
+        page.state.seal = "another page".into();
+        page.state.content.composer = "another draft".into();
+        page.state.content.exchanges.clear();
+        let other_page = page.state.clone();
+        let config = Config::default();
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let mut model = Model::default();
+        assert!(dispatch
+            .answer_typed_followup(&ledger, &mut model, saved, supplied, &mut page)
+            .is_err());
+        assert_eq!(page.state, other_page);
+        assert_eq!(page.calls, 0);
+        assert!(model.seen.is_empty());
+        drop((dispatch, ledger));
+
+        let reopened = files.open()?;
+        let records = reopened.inspect(conversation, false)?;
+        let stored = records
+            .iter()
+            .find_map(|record| match record {
+                Record::Turn(turn) if turn.id == user.id => Some(turn),
+                _ => None,
+            })
+            .expect("saved typed question");
+        assert_eq!(stored.text.as_deref(), Some("double that"));
+        let canceled = records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+            if fact.turn == user.id && fact.outcome == Outcome::Canceled && fact.reason == AttemptReason::Canceled));
+        assert_eq!(canceled, bound_origin);
+        if !bound_origin {
+            assert_eq!(stored.outcome, Outcome::Interpreted);
+            continue;
+        }
+        assert_eq!(stored.outcome, Outcome::Canceled);
+        let mut dispatch = Dispatch::local(&config, &reopened)?;
+        let next = scope(&reopened, conversation, &original)?;
+        model.replies.push_back("Your first question.".into());
+        dispatch.reader(
+            &reopened,
+            &mut model,
+            "What did I ask first?",
+            None,
+            &next,
+            &mut || Ok(original.clone()),
+        )?;
+        let prompt = model.seen[0].0.join("\n");
+        assert!(prompt.contains("Question 0?"));
+        assert!(!prompt.contains("double that"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn exercise_typed_page(
     provider_fails: bool,
     cases: &[(bool, Option<super::exchange_history::Case>)],
@@ -1920,22 +2030,8 @@ fn exercise_typed_page(
         .exchanges;
         let original = page.state.content.clone();
         let request = scope(&ledger, conversation, &source)?;
-        let user = Turn {
-            id: writer::stage(request.operation, "composer-user"),
-            conversation,
-            exchange: request.operation,
-            sequence: 0,
-            role: Role::User,
-            mode: Mode::Reader,
-            outcome: Outcome::Interpreted,
-            text: Some("double that".into()),
-            sources: vec![],
-            correction_of: None,
-            created_ms: 2,
-            updated_ms: 2,
-            completion: None,
-        };
-        let saved = ledger.submit_composer_draft(request.root, user.clone(), "double that")?;
+        let saved = submit_typed_question(&ledger, request, "double that")?;
+        let user = saved.turn().clone();
         if question_visible {
             page.state.content.exchanges.insert(
                 0,

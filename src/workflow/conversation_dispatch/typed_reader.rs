@@ -39,17 +39,12 @@ impl Dispatch<'_> {
             root: submitted.prior_root().clone(),
             source,
         };
-        scope.check_source(&mut || page.observe_source())?;
-        let before = page.observe()?;
-        ensure!(
-            before.matches_source(&scope.source),
-            "composer page changed"
-        );
+        scope.validate_source()?;
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = ledger
             .inspect_page_association(
                 user.conversation,
-                before.owner.document,
-                before.owner.page,
+                scope.source.document,
+                scope.source.page,
             )?
         else {
             bail!("composer page does not belong to this conversation")
@@ -59,6 +54,33 @@ impl Dispatch<'_> {
             saved_root.0.contains(&binding.root_revision()),
             "submitted conversation changed"
         );
+        let before = page.observe_source().and_then(|current| {
+            ensure!(current == scope.source, "request visit changed");
+            let before = page.observe()?;
+            ensure!(
+                before.matches_source(&scope.source),
+                "composer page changed"
+            );
+            Ok(before)
+        });
+        let before = match before {
+            Ok(before) => before,
+            Err(error) => {
+                // No page edit or model call has started here. Keep the saved
+                // question out of later model history after this cancellation.
+                submitted.check_current(ledger)?;
+                let mut canceled = user.clone();
+                canceled.outcome = Outcome::Canceled;
+                ledger.record_attempt_outcome(
+                    writer::stage(user.exchange, "reader-failure"),
+                    saved_root,
+                    saved_user,
+                    canceled,
+                    AttemptReason::Canceled,
+                )?;
+                return Err(error);
+            }
+        };
         let binding_head = (
             Ledger::binding_id(before.owner.document, before.owner.page),
             binding.binding_revision(),

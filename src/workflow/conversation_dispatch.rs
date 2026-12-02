@@ -1308,6 +1308,12 @@ impl RequestScope {
     }
 
     fn check_source(&self, observe: &mut dyn FnMut() -> Result<SourceObservation>) -> Result<()> {
+        self.validate_source()?;
+        ensure!(observe()? == self.source, "request visit changed");
+        Ok(())
+    }
+
+    fn validate_source(&self) -> Result<()> {
         ensure!(
             !self.conversation.is_nil()
                 && !self.operation.is_nil()
@@ -1324,7 +1330,6 @@ impl RequestScope {
                     .is_some_and(|value| !value.is_empty()),
             "request source authority unavailable"
         );
-        ensure!(observe()? == self.source, "request visit changed");
         Ok(())
     }
 }
