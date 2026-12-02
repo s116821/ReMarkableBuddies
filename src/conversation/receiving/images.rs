@@ -330,14 +330,19 @@ pub(crate) fn resolve_with(
     let attachments = admitted
         .into_iter()
         .map(|(media, [width, height])| {
-            let bytes = match verified_resident.remove(&media.sha256) {
+            // The resident capture recipe verified the exact bytes and dimensions.
+            let verified = verified_resident.remove(&media.sha256);
+            let needs_validation = verified.is_none();
+            let bytes = match verified {
                 Some(bytes) => bytes,
                 None => read(&ObjectRef {
                     sha256: media.sha256.clone(),
                     bytes: media.bytes,
                 })?,
             };
-            Ledger::validate_image_bytes(&media, &bytes, width, height)?;
+            if needs_validation {
+                Ledger::validate_image_bytes(&media, &bytes, width, height)?;
+            }
             Ok(STANDARD.encode(bytes))
         })
         .collect::<Result<_>>()?;
