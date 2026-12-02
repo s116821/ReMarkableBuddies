@@ -223,13 +223,18 @@ pub(crate) fn resolve(ledger: &Ledger, context: &ContextView) -> Result<Images> 
         .into_iter()
         .map(|(media, [width, height])| {
             let bytes = match verified_resident.remove(&media.sha256) {
+                // Shared digests have identical descriptors. These exact bytes
+                // already passed PNG validation and the resident capture recipe.
                 Some(bytes) => bytes,
-                None => ledger.store().read_object(&ObjectRef {
-                    sha256: media.sha256.clone(),
-                    bytes: media.bytes,
-                })?,
+                None => {
+                    let bytes = ledger.store().read_object(&ObjectRef {
+                        sha256: media.sha256.clone(),
+                        bytes: media.bytes,
+                    })?;
+                    Ledger::validate_image_bytes(&media, &bytes, width, height)?;
+                    bytes
+                }
             };
-            Ledger::validate_image_bytes(&media, &bytes, width, height)?;
             Ok(STANDARD.encode(bytes))
         })
         .collect::<Result<_>>()?;
