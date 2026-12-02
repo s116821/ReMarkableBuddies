@@ -230,13 +230,7 @@ pub(crate) struct NavigationMetadata {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn navigation_metadata(
-    document: String,
-    session: String,
-    metadata: &Value,
-    content: &Value,
-) -> Result<NavigationMetadata> {
-    ensure!(uuid(&document), "Invalid navigation document ID");
+pub(crate) fn ordered_pages(content: &Value) -> Result<Vec<OrderedPage>> {
     let entries = content["cPages"]["pages"]
         .as_array()
         .context("Missing navigation page order")?;
@@ -289,6 +283,18 @@ fn navigation_metadata(
         !order.is_empty() && !order.windows(2).any(|p| p[0].key == p[1].key),
         "Ambiguous navigation page order"
     );
+    Ok(order)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn navigation_metadata(
+    document: String,
+    session: String,
+    metadata: &Value,
+    content: &Value,
+) -> Result<NavigationMetadata> {
+    ensure!(uuid(&document), "Invalid navigation document ID");
+    let order = ordered_pages(content)?;
     let (page, visit) = last_opened_identity(content)?;
     let current_index = order
         .iter()

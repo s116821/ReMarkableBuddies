@@ -409,30 +409,6 @@ impl NativeOutputBackend {
         Ok(text.lines().next() == Some(LEGACY_TITLE))
     }
 
-    fn source_page_entry<'a>(
-        content: &'a Value,
-        facts: &ReaderFacts,
-        _installed: bool,
-    ) -> Result<Option<&'a Value>> {
-        let pages = content["cPages"]["pages"]
-            .as_array()
-            .context("native page array absent")?;
-        if pages.len() != facts.order().len()
-            || !pages
-                .iter()
-                .zip(facts.order())
-                .all(|(page, id)| page["id"] == id.to_string())
-        {
-            return Ok(None);
-        }
-        let page_id = facts.page().page.to_string();
-        let page = pages
-            .iter()
-            .find(|p| p["id"] == page_id)
-            .context("native page absent")?;
-        Ok(page.get("deleted").is_none().then_some(page))
-    }
-
     fn recognizes_ordinary_page(
         &self,
         facts: &ReaderFacts,
@@ -526,6 +502,55 @@ impl NativeOutputBackend {
             _ => false,
         };
         Ok(ordinary && raw == Self::read_native_file(&content_path, 1024 * 1024)?)
+    }
+
+    fn source_page_entry<'a>(
+        content: &'a Value,
+        facts: &ReaderFacts,
+        installed: bool,
+    ) -> Result<Option<&'a Value>> {
+        let pages = content["cPages"]["pages"]
+            .as_array()
+            .context("native page array absent")?;
+        let page_id = facts.page().page.to_string();
+        // A plain list with no ordering or deletion fields retains its exact SDK-order check.
+        if installed
+            && content["fileType"] == "notebook"
+            && pages
+                .iter()
+                .any(|page| page.get("idx").is_some() || page.get("deleted").is_some())
+        {
+            let visible = crate::device::native_page::ordered_pages(content)?;
+            if visible.len() != facts.order().len()
+                || !visible
+                    .iter()
+                    .zip(facts.order())
+                    .all(|(page, id)| page.id == id.to_string())
+            {
+                return Ok(None);
+            }
+            let mut selected = pages.iter().filter(|entry| entry["id"] == page_id);
+            let page = selected.next().context("native notebook page absent")?;
+            ensure!(
+                selected.next().is_none(),
+                "duplicate selected notebook page"
+            );
+            return Ok(Some(page));
+        }
+
+        if pages.len() != facts.order().len()
+            || !pages
+                .iter()
+                .zip(facts.order())
+                .all(|(page, id)| page["id"] == id.to_string())
+        {
+            return Ok(None);
+        }
+        let page = pages
+            .iter()
+            .find(|p| p["id"] == page_id)
+            .context("native page absent")?;
+        Ok(page.get("deleted").is_none().then_some(page))
     }
 
     fn stable_ink_only(facts: &ReaderFacts, allow_missing: bool) -> Result<bool> {
@@ -1322,6 +1347,10 @@ mod tests {
         let single = observed(vec![source]);
         assert_eq!(select(&content, &single, true).unwrap(), Some(&source_row));
 
+        let plain_source = json!({"id": source.to_string(), "template": {"value": "Blank"}});
+        let plain = json!({"fileType": "notebook", "cPages": {"pages": [plain_source]}});
+        assert_eq!(select(&plain, &single, true).unwrap(), Some(&plain_source));
+
         content["cPages"]["pages"] = json!([neighbor_row, deleted_row, source_row]);
         let both = observed(vec![source, neighbor]);
         assert_eq!(select(&content, &both, true).unwrap(), Some(&source_row));
@@ -1339,6 +1368,10 @@ mod tests {
         content["cPages"]["pages"][1] = deleted_row;
         content["cPages"]["pages"][0]["idx"]["value"] = json!("a");
         assert!(select(&content, &both, true).is_err());
+        content["cPages"]["pages"] = json!([source_row, source_row]);
+        assert!(select(&content, &single, true).is_err());
+        content["cPages"]["pages"][0]["deleted"]["value"] = json!(true);
+        assert!(select(&content, &single, true).is_err());
     }
 
     #[test]
