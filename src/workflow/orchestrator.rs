@@ -1294,14 +1294,22 @@ mod tests {
             "TRANSCRIPTION: What’s the answer to this? Don’t browse."
         ));
         assert!(Orchestrator::<OpenAI>::transcriptions_agree(
-            "See Fig.2?",
+            "See Fig. 2?",
             "TRANSCRIPTION: see Fig 2"
+        ));
+        assert!(Orchestrator::<OpenAI>::transcriptions_agree(
+            "Is the ratio 2:3?",
+            "TRANSCRIPTION: Is the ratio 2 : 3?"
         ));
         for (first, second) in [
             ("2+2?", "2-2?"),
             ("Is G=1.0?", "Is G=10?"),
             ("Divide .5 by two?", "Divide 5 by two?"),
             ("Is G=-,5?", "Is G=-5?"),
+            ("Evaluate x.5", "Evaluate x 5"),
+            ("Is G=−.５?", "Is G=−５?"),
+            ("Is the ratio 2:3?", "Is the ratio 2 3?"),
+            ("Transpose [1; 2]", "Transpose [1 2]"),
             ("Don't browse.", "Dont browse."),
             ("Is 5’ the same?", "Is 5' the same?"),
             ("why not able?", "why notable?"),
