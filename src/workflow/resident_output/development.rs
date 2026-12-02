@@ -1320,8 +1320,9 @@ impl DisplayFormat {
 }
 
 #[cfg(feature = "installed-resident-output")]
-pub(in crate::workflow) fn new_unified_ascii_answer_space(
+pub(in crate::workflow) fn unified_ascii_answer_space(
     binding: &BindingReceipt,
+    new_page: bool,
     empty_answer: ResidentOutputText<'_>,
 ) -> Option<usize> {
     let display =
@@ -1329,7 +1330,8 @@ pub(in crate::workflow) fn new_unified_ascii_answer_space(
     if display != DisplayFormat::Unified {
         return None;
     }
-    let body = display.text_for_keyboard(true, empty_answer, |text| {
+    // The keyboard limit applies to this write. A returning page already has its title.
+    let body = display.text_for_keyboard(new_page, empty_answer, |text| {
         text.bytes()
             .all(|byte| byte.is_ascii_graphic() || matches!(byte, b' ' | b'\t' | b'\n'))
     })?;

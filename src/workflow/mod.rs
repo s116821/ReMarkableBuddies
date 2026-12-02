@@ -409,9 +409,6 @@ impl Workflow {
         center: crate::analysis::SelectionCenter,
     ) -> Option<usize> {
         let owner = self.resident_source.as_ref()?;
-        if !owner.opened_page_is_new() {
-            return None;
-        }
         // The renderer can omit an optional About label to fit the complete answer.
         let empty_answer = resident_output::ResidentOutputText::Reader {
             question,
@@ -419,8 +416,9 @@ impl Workflow {
             center,
             about: None,
         };
-        resident_output::development::new_unified_ascii_answer_space(
+        resident_output::development::unified_ascii_answer_space(
             owner.opened_association()?.receipt(),
+            owner.opened_page_is_new(),
             empty_answer,
         )
     }
