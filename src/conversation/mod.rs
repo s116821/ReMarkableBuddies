@@ -1715,14 +1715,23 @@ impl Ledger {
         snapshot: &[Envelope],
     ) -> Result<Vec<Record>> {
         let identity = conversation.to_string();
-        let roots: Vec<_> = snapshot
-            .iter()
-            .filter(|e| e.namespace == Namespace::Conversation && e.record_id == conversation)
-            .collect();
-        ensure!(roots.len() == 1, "absent or conflicted conversation root");
+        // Index all heads, including tombstones and heads that no longer name
+        // this conversation. Either can conflict with a visible record.
+        let mut unique_heads = BTreeMap::new();
+        for envelope in snapshot {
+            unique_heads
+                .entry((envelope.namespace, envelope.record_id))
+                .and_modify(|head| *head = None)
+                .or_insert(Some(envelope));
+        }
+        let root = unique_heads
+            .get(&(Namespace::Conversation, conversation))
+            .copied()
+            .flatten()
+            .context("absent or conflicted conversation root")?;
         if !retained {
             ensure!(
-                matches!(Self::decode(roots[0])?,Record::Root(r) if r.id==conversation),
+                matches!(Self::decode(root)?,Record::Root(r) if r.id==conversation),
                 "invalid root"
             );
         }
@@ -1738,7 +1747,10 @@ impl Ledger {
             if !belongs {
                 continue;
             }
-            ensure!(snapshot.iter().filter(|other|other.namespace==e.namespace && other.record_id==e.record_id).count()==1,"conflicted conversation descendant");
+            ensure!(
+                unique_heads[&(e.namespace, e.record_id)].is_some(),
+                "conflicted conversation descendant"
+            );
             records.push(Self::decode(e)?);
         }
         let next_sequence = records.iter().find_map(|record| match record {
