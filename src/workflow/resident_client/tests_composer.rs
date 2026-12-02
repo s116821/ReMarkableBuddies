@@ -220,6 +220,72 @@ fn mismatched_and_generic_replies_preserve_the_original_reservation() {
     assert!(claim(&store, conversation, &provision(52)).is_err());
 }
 
+fn composer_user(conversation: Uuid, mode: Mode, text: &str) -> Turn {
+    let exchange = Uuid::new_v4();
+    Turn {
+        id: crate::writer::stage(exchange, "composer-user"),
+        conversation,
+        exchange,
+        sequence: 0,
+        role: Role::User,
+        mode,
+        outcome: TurnOutcome::Interpreted,
+        text: Some(text.into()),
+        sources: vec![],
+        correction_of: None,
+        created_ms: 3,
+        updated_ms: 3,
+        completion: None,
+    }
+}
+
+#[test]
+fn pending_editor_clear_allows_reopening_the_saved_reader_question() {
+    use crate::workflow::resident_client::composer::RetainedUser;
+
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let ledger = Ledger::new(store.clone());
+    let conversation = Uuid::new_v4();
+    ledger.create(conversation, Uuid::new_v4(), 1).unwrap();
+    bind_current_page(&ledger, conversation, &facts());
+    let provision = provision(50);
+    let state = range_state();
+    claim(&store, conversation, &provision).unwrap();
+    record_reply(&store, &provision, provisioned(state.clone())).unwrap();
+
+    let text = "double that";
+    let user = composer_user(conversation, Mode::Reader, text);
+    let draft = wire::Draft {
+        state,
+        units: text.encode_utf16().collect(),
+    };
+    let root = ledger
+        .expected(Namespace::Conversation, conversation)
+        .unwrap();
+    let (clear, submitted) = RetainedUser::submit(&ledger, root, user, draft).unwrap();
+    clear.check(&store, clear.operation()).unwrap();
+    submitted.check_current(&ledger).unwrap();
+
+    drop(ledger);
+    drop(store);
+    let reopened = fixture.open();
+    let saved = reopened
+        .value(Namespace::Conversation, submitted.turn().id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.revision_id, submitted.turn_revision());
+    assert!(matches!(
+        Ledger::decode(&saved).unwrap(),
+        crate::conversation::Record::Turn(turn) if &turn == submitted.turn() && turn.text.as_deref() == Some(text)
+    ));
+    assert!(clear.check(&reopened, clear.operation()).is_err());
+    assert!(submitted
+        .check_current(&Ledger::new(reopened.clone()))
+        .is_err());
+    assert_eq!(attempts(&reopened).unwrap().len(), 1);
+}
+
 #[test]
 fn clear_proof_requires_a_retained_exact_user_turn_and_range() {
     use crate::workflow::resident_client::composer::{require_page, RetainedUser};
@@ -247,22 +313,7 @@ fn clear_proof_requires_a_retained_exact_user_turn_and_range() {
         state: state.clone(),
         units: text.encode_utf16().collect(),
     };
-    let exchange = Uuid::new_v4();
-    let user = Turn {
-        id: crate::writer::stage(exchange, "composer-user"),
-        conversation,
-        exchange,
-        sequence: 0,
-        role: Role::User,
-        mode: Mode::Writer,
-        outcome: TurnOutcome::Interpreted,
-        text: Some(text.into()),
-        sources: vec![],
-        correction_of: None,
-        created_ms: 3,
-        updated_ms: 3,
-        completion: None,
-    };
+    let user = composer_user(conversation, Mode::Writer, text);
     let user_id = user.id;
     let expected = ledger
         .expected(Namespace::Conversation, conversation)
