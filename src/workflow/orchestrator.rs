@@ -1312,9 +1312,17 @@ mod tests {
             "Is G=5?",
             "TRANSCRIPTION: is G = 5?"
         ));
+        assert!(Orchestrator::<OpenAI>::transcriptions_agree(
+            "What's the answer to this? Don't browse.",
+            "TRANSCRIPTION: What’s the answer to this? Don’t browse."
+        ));
         for (first, second) in [
             ("2+2?", "2-2?"),
             ("Is G=1.0?", "Is G=10?"),
+            ("Divide .5 by two?", "Divide 5 by two?"),
+            ("Is G=-,5?", "Is G=-5?"),
+            ("Don't browse.", "Dont browse."),
+            ("Is 5’ the same?", "Is 5' the same?"),
             ("why not able?", "why notable?"),
             ("(2+3)*4?", "2+3*4?"),
         ] {
