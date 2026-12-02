@@ -1858,7 +1858,21 @@ fn submit_typed_question(
     request: RequestScope,
     text: &str,
 ) -> Result<crate::conversation::SubmittedUser> {
-    let user = Turn {
+    let user = typed_question(&request, text);
+    let origin = &request.source;
+    ledger.submit_composer_draft_at(
+        request.root,
+        user,
+        text,
+        origin.document,
+        origin.page,
+        &origin.visit,
+    )
+}
+
+#[cfg(test)]
+fn typed_question(request: &RequestScope, text: &str) -> Turn {
+    Turn {
         id: writer::stage(request.operation, "composer-user"),
         conversation: request.conversation,
         exchange: request.operation,
@@ -1872,8 +1886,7 @@ fn submit_typed_question(
         created_ms: 2,
         updated_ms: 2,
         completion: None,
-    };
-    ledger.submit_composer_draft(request.root, user, text)
+    }
 }
 
 #[test]
@@ -1887,6 +1900,8 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
         DepartOnRead(usize),
         ForeignSource,
         StaleVisit,
+        StaleVisitAfterDeparture,
+        UnpinnedAfterDeparture,
         StaleContent,
         ObservationUnavailable,
         DifferentSession,
@@ -1899,6 +1914,8 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
         Case::DepartOnRead(3), // at the Reader handoff
         Case::ForeignSource,
         Case::StaleVisit,
+        Case::StaleVisitAfterDeparture,
+        Case::UnpinnedAfterDeparture,
         Case::StaleContent,
         Case::ObservationUnavailable,
         Case::DifferentSession,
@@ -1926,11 +1943,24 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
             pair_operation: None,
         };
         let original = page.observe_source()?;
-        let saved = submit_typed_question(
-            &ledger,
-            scope(&ledger, conversation, &original)?,
-            "double that",
-        )?;
+        let request = scope(&ledger, conversation, &original)?;
+        if matches!(case, Case::ForeignSource) {
+            let result = ledger.submit_composer_draft_at(
+                request.root.clone(),
+                typed_question(&request, "double that"),
+                "double that",
+                original.document,
+                Uuid::new_v4(),
+                &original.visit,
+            );
+            assert!(result.is_err(), "an unrelated editor page saved the draft");
+        }
+        let saved = if matches!(case, Case::UnpinnedAfterDeparture) {
+            let user = typed_question(&request, "double that");
+            ledger.submit_composer_draft(request.root, user, "double that")?
+        } else {
+            submit_typed_question(&ledger, request, "double that")?
+        };
         let user = saved.turn().clone();
         let mut supplied = original.clone();
         let mut other_page = page.state.clone();
@@ -1941,7 +1971,9 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
         other_page.content.exchanges.clear();
         match case {
             Case::ForeignSource => supplied.page = Uuid::new_v4(),
-            Case::StaleVisit => supplied.visit = "older visit".into(),
+            Case::StaleVisit | Case::StaleVisitAfterDeparture => {
+                supplied.visit = "older visit".into()
+            }
             Case::StaleContent => supplied.content_revision = Some("older draft".into()),
             Case::DifferentSession => other_page.owner.session = "different session".into(),
             Case::IncompleteObservation => other_page.owner.visit.clear(),
@@ -1952,6 +1984,12 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
             Case::DifferentSession | Case::IncompleteObservation => Some(1),
             _ => None,
         };
+        if matches!(
+            case,
+            Case::StaleVisitAfterDeparture | Case::UnpinnedAfterDeparture
+        ) {
+            page.state = other_page.clone();
+        }
         let expected_page = if switch_on.is_some() {
             other_page.clone()
         } else {

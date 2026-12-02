@@ -246,6 +246,17 @@ impl RequestScope {
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<()> {
         self.validate_source()?;
+        if let Some(origin) = submitted.composer_visit() {
+            ensure!(
+                origin
+                    == (
+                        self.source.document,
+                        self.source.page,
+                        self.source.visit.as_str()
+                    ),
+                "request differs from the submitted editor visit"
+            );
+        }
         let current = observe()?;
         if current != self.source {
             self.cancel_departed_submission(ledger, submitted, &current)?;
@@ -263,7 +274,9 @@ impl RequestScope {
         current: &SourceObservation,
     ) -> Result<bool> {
         let original = &self.source;
-        if (current.document, current.page) == (original.document, original.page)
+        if submitted.composer_visit()
+            != Some((original.document, original.page, original.visit.as_str()))
+            || (current.document, current.page) == (original.document, original.page)
             || !identifies_page_revision(current)
             || current.session != original.session
             || current.capability_revision != original.capability_revision
@@ -271,21 +284,9 @@ impl RequestScope {
         {
             return Ok(false);
         }
-        let user = submitted.turn();
-        if user.id != writer::stage(user.exchange, "composer-user") {
-            return Ok(false);
-        }
         submitted.check_current(ledger)?;
-        let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
-            ledger.inspect_page_association(user.conversation, original.document, original.page)?
-        else {
-            return Ok(false);
-        };
         let (root, head) = submitted.heads();
-        ensure!(
-            root.0.contains(&binding.root_revision()),
-            "submitted conversation changed"
-        );
+        let user = submitted.turn();
         let mut canceled = user.clone();
         canceled.outcome = Outcome::Canceled;
         ledger.record_attempt_outcome(

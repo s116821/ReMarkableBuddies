@@ -4,6 +4,12 @@ use crate::storage::{Namespace, Store, Uuid};
 use anyhow::{ensure, Result};
 use std::sync::{Arc, Weak};
 
+struct ComposerVisit {
+    document: Uuid,
+    page: Uuid,
+    visit: String,
+}
+
 /// The original save of a submitted turn. Stored history cannot recreate this value.
 pub struct SubmittedUser {
     store: Weak<Store>,
@@ -12,9 +18,17 @@ pub struct SubmittedUser {
     pub(super) root_revision: Uuid,
     pub(super) turn_revision: Uuid,
     turn: Turn,
+    composer_visit: Option<ComposerVisit>,
 }
 
 impl SubmittedUser {
+    /// Page visit supplied by the editor when it retained this draft.
+    pub fn composer_visit(&self) -> Option<(Uuid, Uuid, &str)> {
+        self.composer_visit
+            .as_ref()
+            .map(|origin| (origin.document, origin.page, origin.visit.as_str()))
+    }
+
     pub fn turn(&self) -> &Turn {
         &self.turn
     }
@@ -79,6 +93,38 @@ impl Ledger {
         user: Turn,
         draft: &str,
     ) -> Result<SubmittedUser> {
+        self.save_composer_draft(expected, user, draft, None)
+    }
+
+    /// Bind a fresh editor submission to the visit where the draft was read.
+    pub fn submit_composer_draft_at(
+        &self,
+        expected: ExpectedHeads,
+        user: Turn,
+        draft: &str,
+        document: Uuid,
+        page: Uuid,
+        visit: &str,
+    ) -> Result<SubmittedUser> {
+        ensure!(
+            !document.is_nil() && !page.is_nil() && !visit.trim().is_empty(),
+            "composer page visit missing"
+        );
+        let origin = ComposerVisit {
+            document,
+            page,
+            visit: visit.to_owned(),
+        };
+        self.save_composer_draft(expected, user, draft, Some(origin))
+    }
+
+    fn save_composer_draft(
+        &self,
+        expected: ExpectedHeads,
+        user: Turn,
+        draft: &str,
+        origin: Option<ComposerVisit>,
+    ) -> Result<SubmittedUser> {
         ensure!(
             !draft.trim().is_empty() && !draft.contains('\0'),
             "invalid submitted composer text"
@@ -97,7 +143,7 @@ impl Ledger {
                 .is_empty(),
             "composer submission already retained"
         );
-        self.append_submitted_user(expected, user)
+        self.append_with_origin(expected, user, origin)
     }
 
     /// Save a new user message and return its original commit. Replayed or
@@ -105,7 +151,16 @@ impl Ledger {
     pub(crate) fn append_submitted_user(
         &self,
         expected: ExpectedHeads,
+        user: Turn,
+    ) -> Result<SubmittedUser> {
+        self.append_with_origin(expected, user, None)
+    }
+
+    fn append_with_origin(
+        &self,
+        expected: ExpectedHeads,
         mut user: Turn,
+        composer_visit: Option<ComposerVisit>,
     ) -> Result<SubmittedUser> {
         ensure!(user.role == Role::User, "submission requires a User turn");
         Self::validate_append_input(&user, &[])?;
@@ -121,6 +176,12 @@ impl Ledger {
             .store
             .conditional_snapshot(Namespace::Conversation, user.conversation)?;
         let (_, root) = self.live_root(user.conversation, Some(&expected))?;
+        if let Some(origin) = &composer_visit {
+            ensure!(
+                root.binding == Some(Self::binding_id(origin.document, origin.page)),
+                "composer page differs from the bound conversation"
+            );
+        }
         let batch = self.prepare_append(expected.clone(), user.clone(), Vec::new(), root)?;
         let root_revision = batch.root.revision_id;
         let (write, fresh) = self.publish_observed(
@@ -142,6 +203,7 @@ impl Ledger {
             root_revision,
             turn_revision: batch.turn_revision,
             turn: user,
+            composer_visit,
         })
     }
 }
