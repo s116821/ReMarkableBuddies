@@ -84,6 +84,36 @@ fn seeded(ledger: &Ledger, text: String) -> Turn {
         .unwrap();
     turn
 }
+
+#[test]
+fn snapshot_checks_all_heads_of_a_visible_record_in_its_own_namespace() {
+    let fixture = Fixture::new();
+    let ledger = fixture.ledger();
+    let turn = seeded(&ledger, "double that".into());
+    let mut snapshot = ledger
+        .store()
+        .snapshot_heads_matching(&[Namespace::Conversation], MAX_ITEMS, |_| true)
+        .unwrap();
+    let original = snapshot.iter().find(|e| e.record_id == turn.id).unwrap();
+    let mut moved = original.clone();
+    moved.revision_id = Uuid::new_v4();
+    moved.payload["record"]["conversation"] = serde_json::json!(Uuid::new_v4());
+    let mut deleted = original.clone();
+    deleted.revision_id = Uuid::new_v4();
+    deleted.kind = Kind::Tombstone;
+    deleted.payload = serde_json::Value::Null;
+
+    for sibling in [moved, deleted.clone()] {
+        snapshot.push(sibling);
+        let error = Ledger::inspect_snapshot(turn.conversation, false, &snapshot).unwrap_err();
+        assert_eq!(error.to_string(), "conflicted conversation descendant");
+        snapshot.pop();
+    }
+    deleted.namespace = Namespace::Source;
+    snapshot.push(deleted);
+    assert!(Ledger::inspect_snapshot(turn.conversation, false, &snapshot).is_ok());
+}
+
 fn prepare(ledger: &Ledger, turn: &Turn) -> PreparedRequestEvidence {
     ledger
         .prepare_request_evidence(
