@@ -340,6 +340,17 @@ fn clear_proof_requires_a_retained_exact_user_turn_and_range() {
         .check_scope(conversation, exchange, &expected)
         .unwrap();
     submitted.check_current(&ledger).unwrap();
+    let origin = &retained.draft().state.identity;
+    let page = origin.facts.page();
+    let visit = Uuid::from_bytes(*origin.visit.as_bytes()).to_string();
+    assert_eq!(
+        submitted.composer_visit(),
+        Some((
+            Uuid::from_bytes(*page.document.as_bytes()),
+            Uuid::from_bytes(*page.page.as_bytes()),
+            visit.as_str(),
+        ))
+    );
     assert_eq!(submitted.turn().text.as_deref(), Some(text));
     assert_eq!(submitted.turn().id, next_user_id);
     let saved = store

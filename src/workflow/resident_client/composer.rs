@@ -155,8 +155,18 @@ impl RetainedUser {
         draft: Draft,
     ) -> Result<(Self, SubmittedUser)> {
         let text = draft.text()?;
-        require_range(ledger.store(), user.conversation, &draft.state.identity)?;
-        let submitted = ledger.submit_composer_draft(expected_root, user, &text)?;
+        let origin = &draft.state.identity;
+        require_range(ledger.store(), user.conversation, origin)?;
+        let page = origin.facts.page();
+        let visit = Uuid::from_bytes(*origin.visit.as_bytes());
+        let submitted = ledger.submit_composer_draft_at(
+            expected_root,
+            user,
+            &text,
+            Uuid::from_bytes(*page.document.as_bytes()),
+            Uuid::from_bytes(*page.page.as_bytes()),
+            &visit.to_string(),
+        )?;
         let turn = submitted.turn();
         let operation = crate::writer::stage(turn.id, "native-composer-clear");
         let proof = Self {
