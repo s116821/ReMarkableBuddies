@@ -415,6 +415,7 @@ impl NativeOutputBackend {
         &self,
         facts: &ReaderFacts,
         pixels: &HistoricalCapture,
+        capture: image::DynamicImage,
         blank_start_source: bool,
     ) -> Result<bool> {
         ensure!(
@@ -442,10 +443,10 @@ impl NativeOutputBackend {
         if !source_page::eligible(&content, page, self.plan.is_none()) {
             return Ok(false);
         }
-        let image = image::load_from_memory(pixels.png())?.into_rgba8();
-        if image.dimensions() != (1404, 1872) {
+        if (capture.width(), capture.height()) != (1404, 1872) {
             return Ok(false);
         }
+        let image = capture.into_rgba8();
         // Cover both observed heading positions independently of the toolbar/footer.
         let clear = |top, bottom| {
             (top..bottom).all(|y| {
@@ -891,17 +892,15 @@ impl ResidentOutputBackend for NativeOutputBackend {
             ) => return Ok(PageUse::Unresolved),
             _ => {}
         }
-        let image = image::load_from_memory(pixels.png())?.resize_exact(
-            768,
-            1024,
-            image::imageops::FilterType::Nearest,
-        );
+        let capture = image::load_from_memory(pixels.png())?;
         let header = std::fs::read("/var/cache/reader-buddy/header-pattern.png")
             .ok()
             .and_then(|v| image::load_from_memory(&v).ok());
-        let cached_header_matches =
-            crate::workflow::Workflow::classify_answer_page(&image, header.as_ref())
-                == crate::workflow::AnswerPageType::ExistingQA;
+        let cached_header_matches = header.is_some_and(|header| {
+            let scaled = capture.resize_exact(768, 1024, image::imageops::FilterType::Nearest);
+            crate::workflow::Workflow::classify_answer_page(&scaled, Some(&header))
+                == crate::workflow::AnswerPageType::ExistingQA
+        });
         // An explicit positive disposable-fixture proof is checked against the
         // real native capture, after the Ledger conflict/ownership checks above.
         // The historical framebuffer header cache can differ from native pixels.
@@ -956,7 +955,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 association,
                 HistoricalPageAssociationInspection::Unresolved(BindingMissing)
             ) && self
-                .recognizes_ordinary_page(facts, pixels, blank_start_source)
+                .recognizes_ordinary_page(facts, pixels, capture, blank_start_source)
                 .unwrap_or_else(|error| {
                     log::info!("Native page recognition refused: {error:#}");
                     false
