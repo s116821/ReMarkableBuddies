@@ -132,7 +132,7 @@ impl Report {
             Phase::PendingExchange => "pending-exchange",
             Phase::Staged => "staged",
             Phase::Active => "active",
-            Phase::PendingRotation => "pending-rotation",
+            Phase::PendingRotation | Phase::VerifyingRotation => "pending-rotation",
             Phase::LocalDisabled => "local-disabled",
             Phase::RevocationPending => "revocation-pending",
             Phase::Revoked => "revoked",
@@ -254,12 +254,16 @@ async fn refresh(
     snapshot: Status,
     approval: Option<&Registration>,
 ) -> Report {
-    let Some(approval) = approval.filter(|_| snapshot.phase == Phase::Active) else {
+    let Some(approval) =
+        approval.filter(|_| matches!(snapshot.phase, Phase::Active | Phase::VerifyingRotation))
+    else {
         report.observe(snapshot, Outcome::Refused);
         report._owner = Some(owner);
         return report;
     };
-    if snapshot.operation_id == Some(request.binding.operation_id) {
+    let verify_only = snapshot.phase == Phase::VerifyingRotation;
+    // Verification belongs to the original operation. A new exchange needs a fresh ID.
+    if (snapshot.operation_id == Some(request.binding.operation_id)) != verify_only {
         report.observe(snapshot, Outcome::Conflict);
         report._owner = Some(owner);
         return report;
@@ -268,10 +272,11 @@ async fn refresh(
         report._owner = Some(owner);
         return report;
     };
-    if oauth
-        .verify_metadata_for(budget, Some(GrantOperation::Refresh))
-        .await
-        .is_err()
+    if (!verify_only
+        && oauth
+            .verify_metadata_for(budget, Some(GrantOperation::Refresh))
+            .await
+            .is_err())
         || current_config(doc, budget).is_err()
     {
         report.observe(snapshot, Outcome::Refused);
@@ -289,7 +294,7 @@ async fn refresh(
             return report;
         }
     };
-    if let Ok(grant) = oauth
+    if oauth
         .refresh(
             &mut permit,
             request.binding.grant_id,
@@ -298,17 +303,14 @@ async fn refresh(
             || current_config(doc, budget),
         )
         .await
+        .is_ok()
     {
-        if let Ok(bytes) = serde_json::to_vec(&grant) {
-            if current_config(doc, budget).is_ok() && permit.install_in_place(&bytes).is_ok() {
-                if let Ok(snapshot) = permit.owner().status() {
-                    if snapshot.phase == Phase::Active
-                        && snapshot.operation_id == Some(request.binding.operation_id)
-                        && current_config(doc, budget).is_ok()
-                    {
-                        report.observe(snapshot, Outcome::Refreshed);
-                    }
-                }
+        if let Ok(snapshot) = permit.owner().status() {
+            if snapshot.phase == Phase::Active
+                && snapshot.operation_id == Some(request.binding.operation_id)
+                && current_config(doc, budget).is_ok()
+            {
+                report.observe(snapshot, Outcome::Refreshed);
             }
         }
     }
@@ -327,7 +329,7 @@ async fn disconnect(
 ) -> Report {
     if !matches!(
         snapshot.phase,
-        Phase::Active | Phase::PendingRotation | Phase::LocalDisabled
+        Phase::Active | Phase::PendingRotation | Phase::VerifyingRotation | Phase::LocalDisabled
     ) {
         report.observe(snapshot, Outcome::Refused);
         report._owner = Some(owner);
