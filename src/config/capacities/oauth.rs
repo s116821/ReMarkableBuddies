@@ -148,6 +148,28 @@ struct Tokens {
     token_type: String,
 }
 
+impl Tokens {
+    fn checked_expiry(&self, scopes: &[String], expected: &[&str]) -> Result<u64> {
+        let actual: BTreeSet<_> = scopes.iter().map(String::as_str).collect();
+        if self.token_type != "Bearer"
+            || actual != expected.iter().copied().collect::<BTreeSet<_>>()
+            || actual.len() != scopes.len()
+            || !(1..=3600).contains(&self.expires_in)
+            || !private_text(&self.access_token, 4096)
+            || self.access_token.starts_with("cap-api-")
+            || !private_text(&self.refresh_token, 4096)
+        {
+            return Err(Failure::Authentication);
+        }
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Failure::Authentication)?
+            .as_secs()
+            .checked_add(self.expires_in)
+            .ok_or(Failure::Authentication)
+    }
+}
+
 fn optional_scope<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
@@ -282,8 +304,9 @@ impl<'a> OAuth<'a> {
             .split(' ')
             .map(str::to_owned)
             .collect::<Vec<_>>();
-        self.verified_grant(tokens, scopes, &SCOPES, id, budget)
-            .await
+        let expires_at = tokens.checked_expiry(&scopes, &SCOPES)?;
+        let space = self.verified_space(&tokens.access_token, budget).await?;
+        self.grant(tokens, scopes, id, space, expires_at)
     }
 
     pub(super) async fn refresh(
@@ -292,11 +315,31 @@ impl<'a> OAuth<'a> {
         id: Uuid,
         space: Uuid,
         budget: &Budget,
-        current_config: impl FnOnce() -> Result<()>,
-    ) -> Result<Grant> {
+        current_config: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         if permit.client_id() != self.registration.client_id {
             return Err(Failure::Authentication);
         }
+        if !permit.awaiting_space() {
+            self.receive_replacement(permit, id, space, budget, &current_config)
+                .await?;
+        }
+        current_config()?;
+        let actual = self
+            .verified_space(permit.verification_token()?, budget)
+            .await?;
+        current_config()?;
+        permit.confirm_space(actual)
+    }
+
+    async fn receive_replacement(
+        &self,
+        permit: &mut Rotation,
+        id: Uuid,
+        space: Uuid,
+        budget: &Budget,
+        current_config: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let endpoint = self.registration.endpoint("/oauth/token")?;
         let tokens: Tokens = budget
             .request(async {
@@ -327,13 +370,11 @@ impl<'a> OAuth<'a> {
             || retained.to_vec(),
             |scope| scope.split(' ').map(str::to_owned).collect(),
         );
-        let grant = self
-            .verified_grant(tokens, scopes, &expected, id, budget)
-            .await?;
-        if grant.space_id != space {
-            return Err(Failure::Conflict);
-        }
-        Ok(grant)
+        let expires_at = tokens.checked_expiry(&scopes, &expected)?;
+        let grant = self.grant(tokens, scopes, id, space, expires_at)?;
+        // Capacities has consumed the previous refresh token. Save its successor
+        // under the original owner before the independent space request can fail.
+        permit.stage_replacement(grant)
     }
 
     pub(super) async fn revoke(
@@ -379,32 +420,8 @@ impl<'a> OAuth<'a> {
             .await
     }
 
-    async fn verified_grant(
-        &self,
-        tokens: Tokens,
-        scopes: Vec<String>,
-        expected: &[&str],
-        id: Uuid,
-        budget: &Budget,
-    ) -> Result<Grant> {
-        let actual: BTreeSet<_> = scopes.iter().map(String::as_str).collect();
-        if tokens.token_type != "Bearer"
-            || actual != expected.iter().copied().collect::<BTreeSet<_>>()
-            || actual.len() != scopes.len()
-            || !(1..=3600).contains(&tokens.expires_in)
-            || !private_text(&tokens.access_token, 4096)
-            || tokens.access_token.starts_with("cap-api-")
-            || !private_text(&tokens.refresh_token, 4096)
-        {
-            return Err(Failure::Authentication);
-        }
-        let expires_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| Failure::Authentication)?
-            .as_secs()
-            .checked_add(tokens.expires_in)
-            .ok_or(Failure::Authentication)?;
-        let mut auth = header::HeaderValue::from_str(&format!("Bearer {}", tokens.access_token))
+    async fn verified_space(&self, access_token: &str, budget: &Budget) -> Result<Uuid> {
+        let mut auth = header::HeaderValue::from_str(&format!("Bearer {access_token}"))
             .map_err(|_| Failure::Authentication)?;
         auth.set_sensitive(true);
         let url = self.registration.endpoint("/space")?;
@@ -422,10 +439,21 @@ impl<'a> OAuth<'a> {
                 .await
             })
             .await?;
+        Ok(space.id)
+    }
+
+    fn grant(
+        &self,
+        tokens: Tokens,
+        scopes: Vec<String>,
+        id: Uuid,
+        space_id: Uuid,
+        expires_at: u64,
+    ) -> Result<Grant> {
         let grant = Grant {
             schema_version: 1,
             grant_id: id,
-            space_id: space.id,
+            space_id,
             client_id: self.registration.client_id.clone(),
             resource: RESOURCE.to_owned(),
             scopes,
