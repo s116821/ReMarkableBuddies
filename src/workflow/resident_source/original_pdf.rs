@@ -174,6 +174,42 @@ impl Directory {
             .last()
             .expect("validated original document directory")
     }
+
+    fn confirms_pdf_page(
+        &self,
+        facts: &ReaderFacts,
+        check_ink: impl FnOnce() -> Result<bool>,
+        work: &mut usize,
+    ) -> Result<bool> {
+        let pdf = Asset::open(
+            self,
+            format!("{}.pdf", facts.page().document),
+            u64::MAX,
+            work,
+        )?;
+        let mut header = [0; 5];
+        if pdf.stamp.size < header.len() as u64 {
+            return Ok(false);
+        }
+        pdf.file.read_exact_at(&mut header, 0)?;
+        if &header != b"%PDF-" || !check_ink()? {
+            return Ok(false);
+        }
+        let current = self.current(work)?;
+        pdf.current(&current, work)?;
+        Ok(true)
+    }
+}
+
+/// Placement needs the saved PDF's signature and stable identity around the page
+/// check. The captured screen supplies the page content for an ordinary question.
+pub(in crate::workflow) fn confirms_installed_pdf_page(
+    facts: &ReaderFacts,
+    check_ink: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let mut work = METADATA_SAMPLE_WORK;
+    let directory = Directory::open(Path::new(INSTALLED_ROOT), (0, Some(0)), false, &mut work)?;
+    directory.confirms_pdf_page(facts, check_ink, &mut work)
 }
 
 struct Asset {
@@ -183,7 +219,7 @@ struct Asset {
 }
 
 impl Asset {
-    fn open(directory: &Directory, name: String, max: usize, work: &mut usize) -> Result<Self> {
+    fn open(directory: &Directory, name: String, max: u64, work: &mut usize) -> Result<Self> {
         charge(work, 4)?;
         let entry = open_at(directory.leaf(), OsStr::new(&name), libc::O_PATH)?;
         let metadata = entry.metadata()?;
@@ -193,7 +229,7 @@ impl Asset {
                 && directory.gid.is_none_or(|gid| metadata.gid() == gid)
                 && metadata.nlink() == 1
                 && metadata.mode() & 0o022 == 0
-                && (1..=max as u64).contains(&metadata.len()),
+                && (1..=max).contains(&metadata.len()),
             "Original document input is outside trusted file bounds"
         );
         // Reopen the already validated regular inode, rather than opening
@@ -399,14 +435,14 @@ impl OrdinaryBookSource {
         let table = Asset::open(
             &directory,
             format!("{document}.content"),
-            TABLE_BYTES,
+            TABLE_BYTES as u64,
             &mut work,
         )?;
         let mut asset = |extension| {
             Asset::open(
                 &directory,
                 format!("{document}.{extension}"),
-                PDF_BYTES,
+                PDF_BYTES as u64,
                 &mut work,
             )
         };
@@ -426,7 +462,7 @@ impl OrdinaryBookSource {
         self.table = Asset::open(
             &directory,
             format!("{}.content", facts.page().document),
-            TABLE_BYTES,
+            TABLE_BYTES as u64,
             &mut work,
         )?;
         Ok(())
@@ -578,7 +614,7 @@ impl ObservedOriginalBook {
         let table = Asset::open(
             &directory,
             format!("{admitted_document}.content"),
-            TABLE_BYTES,
+            TABLE_BYTES as u64,
             &mut work,
         )?;
         Self::read_mapped(
@@ -588,7 +624,7 @@ impl ObservedOriginalBook {
                 Asset::open(
                     directory,
                     format!("{admitted_document}.pdf"),
-                    PDF_BYTES,
+                    PDF_BYTES as u64,
                     work,
                 )
             },

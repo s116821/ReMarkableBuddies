@@ -51,6 +51,13 @@ impl Fixture {
         self.root.join(format!("{}.content", self.document))
     }
 
+    fn confirms_pdf_page(&self, check_ink: impl FnOnce() -> Result<bool>) -> Result<bool> {
+        let mut work = METADATA_SAMPLE_WORK;
+        let uid = fs::metadata(&self.root)?.uid();
+        let directory = Directory::open(&self.root, (uid, None), true, &mut work)?;
+        directory.confirms_pdf_page(&self.facts, check_ink, &mut work)
+    }
+
     fn table(&self, first: u32, second: u32) {
         let table = json!({
             "fileType": "pdf",
@@ -77,6 +84,44 @@ impl Fixture {
             &mut || Ok(()),
         )
     }
+}
+
+#[test]
+fn visible_pdf_page_checks_the_header_and_rejects_a_changed_original() -> Result<()> {
+    let fixture = Fixture::new();
+    let path = fixture.pdf_path();
+    // A sparse file crosses the old placement limit without storing a large fixture.
+    let pdf = OpenOptions::new().write(true).open(&path)?;
+    let size = 16 * 1024 * 1024 + 1;
+    pdf.set_len(size)?;
+    assert!(fixture.confirms_pdf_page(|| Ok(true))?);
+    assert!(!fixture.confirms_pdf_page(|| Ok(false))?);
+    assert!(fixture
+        .confirms_pdf_page(|| {
+            pdf.set_len(size + 1)?;
+            Ok(true)
+        })
+        .is_err());
+
+    // The new name points at another inode even when its content and size match.
+    let replacement = fixture.root.join("replacement.pdf");
+    fs::write(&replacement, b"%PDF-1.5\noriginal source bytes\n")?;
+    OpenOptions::new()
+        .write(true)
+        .open(&replacement)?
+        .set_len(size + 1)?;
+    assert!(fixture
+        .confirms_pdf_page(|| {
+            fs::rename(&replacement, &path)?;
+            Ok(true)
+        })
+        .is_err());
+
+    for invalid in [b"%PDF".as_slice(), b"wrong signature"] {
+        fs::write(&path, invalid)?;
+        assert!(!fixture.confirms_pdf_page(|| panic!("invalid signature reached ink recognition"))?);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "installed-resident-output")]

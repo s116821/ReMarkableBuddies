@@ -502,11 +502,18 @@ impl NativeOutputBackend {
                     }
                     None => return Ok(false),
                 };
-                let path = root.join(format!("{}.pdf", facts.page().document));
-                let pdf = Self::read_native_file(&path, 16 * 1024 * 1024)?;
-                pdf.starts_with(b"%PDF-")
-                    && Self::stable_ink_only(facts, allow_missing_ink)?
-                    && pdf == Self::read_native_file(&path, 16 * 1024 * 1024)?
+                let check_ink = || Self::stable_ink_only(facts, allow_missing_ink);
+                if self.plan.is_none() {
+                    crate::workflow::resident_source::original_pdf::confirms_installed_pdf_page(
+                        facts, check_ink,
+                    )?
+                } else {
+                    let path = root.join(format!("{}.pdf", facts.page().document));
+                    let pdf = Self::read_native_file(&path, 16 * 1024 * 1024)?;
+                    pdf.starts_with(b"%PDF-")
+                        && check_ink()?
+                        && pdf == Self::read_native_file(&path, 16 * 1024 * 1024)?
+                }
             }
             _ => false,
         };

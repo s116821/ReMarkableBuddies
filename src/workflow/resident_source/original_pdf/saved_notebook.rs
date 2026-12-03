@@ -218,7 +218,7 @@ impl Inputs<'_, '_> {
         raw: Option<&mut Vec<u8>>,
     ) -> Result<String> {
         self.progress.poll()?;
-        let asset = Asset::open(&dirs[dir], name, max, &mut self.work)?;
+        let asset = Asset::open(&dirs[dir], name, max as u64, &mut self.work)?;
         let digest = asset.read(raw, &mut self.reads, &mut self.bytes, self.progress)?;
         self.assets.push((dir, asset));
         Ok(digest)
