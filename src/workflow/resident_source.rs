@@ -292,11 +292,20 @@ struct PlacedOutput {
 }
 
 // A request-local binding to the page already opened, never a live write lease.
-#[derive(Clone)]
+#[cfg(feature = "installed-resident-output")]
 struct OpenedOutput {
     placement: PlacedOutput,
     association: crate::conversation::HistoricalPageAssociation,
     render_started: bool,
+    question: Option<DisplayedReaderQuestion>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+struct DisplayedReaderQuestion {
+    question: String,
+    typed: String,
+    // The final save must verify both writes against the page as it was before either.
+    watch: Box<dyn super::resident_output::ReaderSaveObservation>,
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -1524,6 +1533,7 @@ impl ResidentSourceOwner {
             placement,
             association: *binding,
             render_started: false,
+            question: None,
         });
         self.session
             .as_mut()
@@ -1554,6 +1564,11 @@ impl ResidentSourceOwner {
         self.opened_output
             .as_ref()
             .is_some_and(|output| output.render_started)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn displayed_reader_question(&self) -> Option<&str> {
+        Some(&self.opened_output.as_ref()?.question.as_ref()?.question)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1645,7 +1660,7 @@ impl ResidentSourceOwner {
             || matches!(
                 purpose,
                 OutputPurpose::Render(
-                    ResidentOutputText::Reader { .. } | ResidentOutputText::ReaderQuestion(_)
+                    ResidentOutputText::Reader { .. } | ResidentOutputText::ReaderQuestion { .. }
                 )
             ))
         .then_some(runtime.boot);
@@ -1855,37 +1870,70 @@ impl ResidentSourceOwner {
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::resident_output::ResidentOutputOutcome> {
-        use super::resident_output::{exact, ResidentOutputOutcome as Outcome};
+        use super::resident_output::{exact, ResidentOutputOutcome as Outcome, ResidentOutputText};
         let placement_started = Instant::now();
         let end = placement_started + Duration::from_secs(90);
         #[cfg(feature = "installed-resident-output")]
-        let opened = self.opened_output.clone();
+        let opened = self
+            .opened_output
+            .as_ref()
+            .map(|opened| (opened.placement.clone(), opened.association.clone()));
         #[cfg(not(feature = "installed-resident-output"))]
-        let opened: Option<OpenedOutput> = None;
+        let opened: Option<(PlacedOutput, crate::conversation::HistoricalPageAssociation)> = None;
         let already_open = opened.is_some();
+        #[cfg(feature = "installed-resident-output")]
+        let question_on_page = self.displayed_reader_question();
+        #[cfg(not(feature = "installed-resident-output"))]
+        let question_on_page: Option<&str> = None;
+        let append = question_on_page.is_some();
+        let reply;
+        let output = match (question_on_page, text) {
+            (
+                Some(shown),
+                ResidentOutputText::Reader {
+                    question, answer, ..
+                },
+            ) => {
+                ensure!(
+                    question == shown,
+                    "Reader reply belongs to another question"
+                );
+                reply = format!("\nA: {answer}\n");
+                ResidentOutputText::Plain(&reply)
+            }
+            (Some(_), ResidentOutputText::Plain(_)) | (None, _) => text,
+            (Some(_), _) => anyhow::bail!("Buddy already displayed a question for this request"),
+        };
         let PlacedOutput {
             target,
             runtime,
             newly_created,
-        } = if let Some(opened) = opened {
+        } = if let Some((placement, binding)) = opened {
             ensure!(
-                opened.association.receipt().conversation == conversation
+                binding.receipt().conversation == conversation
                     && association.is_some_and(|association| {
-                        association.binding_revision() == opened.association.binding_revision()
+                        association.binding_revision() == binding.binding_revision()
                     }),
                 "opened Buddy page belongs to another request"
             );
-            self.check_opened_binding(ledger, &opened.association)?;
+            self.check_opened_binding(ledger, &binding)?;
+            #[cfg(feature = "installed-resident-output")]
+            if matches!(text, ResidentOutputText::ReaderQuestion { .. })
+                && binding.receipt().source.evidence_procedure
+                    != super::resident_output::development::UNIFIED_BINDING_PROCEDURE
+            {
+                return Ok(Outcome::Unavailable);
+            }
             self.selection.current(end)?;
             self.reconnect_for_observation(health, end)?;
             ensure!(
-                self.session.as_ref().unwrap().identity() == opened.placement.runtime,
+                self.session.as_ref().unwrap().identity() == placement.runtime,
                 "opened Buddy runtime changed"
             );
-            if !backend.supports_page_text(text, opened.placement.newly_created)? {
+            if !backend.supports_page_text(output, placement.newly_created && !append)? {
                 return Ok(Outcome::Unavailable);
             }
-            opened.placement
+            placement
         } else {
             match self.place_output(
                 health,
@@ -1920,14 +1968,32 @@ impl ResidentSourceOwner {
             self.canceled = true;
         }
         exact(&observed, &target)?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(shown) = self
+            .opened_output
+            .as_mut()
+            .and_then(|opened| opened.question.as_mut())
+        {
+            // A save may arrive while the answer is in flight. A partial save of
+            // our own question is fine. Stop if the page changed in another way.
+            if let Err(error) = shown.watch.observe(&shown.typed) {
+                self.canceled = true;
+                return Err(
+                    error.context("Buddy conversation changed after the question was shown")
+                );
+            }
+        }
         before_effect()?;
         admitted_progress(end, || self.progress(health))?;
         #[cfg(feature = "installed-resident-output")]
-        let watch = match (text, association) {
-            (super::resident_output::ResidentOutputText::Reader { answer, .. }, Some(binding))
-                if already_open
-                    && self.installed_output_selected()
-                    && binding.receipt().acquisition.is_inserted() =>
+        let mut watch = match (text, association) {
+            (
+                ResidentOutputText::Reader { .. } | ResidentOutputText::ReaderQuestion { .. },
+                Some(binding),
+            ) if already_open
+                && !append
+                && self.installed_output_selected()
+                && binding.receipt().acquisition.is_inserted() =>
             {
                 let watch = if newly_created {
                     backend.watch_reader_save(&runtime, &target, binding)
@@ -1935,7 +2001,7 @@ impl ResidentSourceOwner {
                     backend.watch_reused_reader_save(&runtime, &target, binding)
                 };
                 match watch {
-                    Ok(watch) => watch.map(|watch| (watch, answer, binding.binding_revision())),
+                    Ok(watch) => watch,
                     Err(_) => {
                         log::debug!("Resident Reader save witness could not be armed");
                         None
@@ -1944,12 +2010,20 @@ impl ResidentSourceOwner {
             }
             _ => None,
         };
+        #[cfg(feature = "installed-resident-output")]
+        if already_open
+            && matches!(text, ResidentOutputText::ReaderQuestion { .. })
+            && watch.is_none()
+        {
+            // Without an original baseline, keep the existing single-write exchange.
+            return Ok(Outcome::Unavailable);
+        }
         let mut renderer = backend.renderer(
             ledger,
             conversation,
             &runtime,
             &target,
-            newly_created,
+            newly_created && !append,
             end,
             &mut || admitted_progress(end, || self.progress(health)),
         )?;
@@ -1990,7 +2064,7 @@ impl ResidentSourceOwner {
             steps: 0,
         };
         let render_started = Instant::now();
-        let _typed = renderer.render_output(text, &mut lease)?;
+        let _typed = renderer.render_output(output, &mut lease)?;
         let render_finished = Instant::now();
         log::info!(
             "Resident page text input finished: placement_ms={} render_setup_ms={} text_input_ms={}",
@@ -2003,15 +2077,39 @@ impl ResidentSourceOwner {
         let rendered_runtime = lease.runtime.clone();
         drop(lease);
         drop(renderer);
+        #[cfg(feature = "installed-resident-output")]
+        if let (ResidentOutputText::ReaderQuestion { question, .. }, Some(opened)) =
+            (text, self.opened_output.as_mut())
+        {
+            opened.question = Some(DisplayedReaderQuestion {
+                question: question.to_owned(),
+                typed: _typed.context("Reader question write was not acknowledged")?,
+                watch: watch
+                    .take()
+                    .context("Reader question save baseline absent")?,
+            });
+            opened.render_started = false;
+            return Ok(Outcome::SubmittedUnverified);
+        }
         let rendered = self.output_capture(health, &rendered_target, end)?;
         backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
         #[cfg(feature = "installed-resident-output")]
-        if let (Some((watch, answer, binding_revision)), Some(expected)) = (watch, _typed) {
-            self.reader_save = Some(ReaderSave {
+        if let (ResidentOutputText::Reader { answer, .. }, Some(binding), Some(mut expected)) =
+            (text, association, _typed)
+        {
+            if let Some(shown) = self
+                .opened_output
+                .as_mut()
+                .and_then(|opened| opened.question.take())
+            {
+                expected.insert_str(0, &shown.typed);
+                watch = Some(shown.watch);
+            }
+            self.reader_save = watch.map(|watch| ReaderSave {
                 watch,
                 expected,
                 answer: answer.to_owned(),
-                binding_revision,
+                binding_revision: binding.binding_revision(),
                 render_session: runtime_session(&rendered_runtime),
                 pending: None,
                 input: None,
@@ -3685,6 +3783,10 @@ pub(crate) mod tests {
             };
             Ok(Some(Box::new(shared_source_submission::SavedScene {
                 scene: scene.clone(),
+                immediate_writes: self
+                    .rendered_text
+                    .as_ref()
+                    .is_some_and(|writes| Rc::ptr_eq(writes, scene)),
                 previous,
                 session,
                 document: ConversationId::from_bytes(*target.document.as_bytes()),
@@ -3782,7 +3884,8 @@ pub(crate) mod tests {
                 new_page
                     && matches!(
                         text,
-                        ResidentOutputText::Reader { .. } | ResidentOutputText::ReaderQuestion(_)
+                        ResidentOutputText::Reader { .. }
+                            | ResidentOutputText::ReaderQuestion { .. }
                     )
             );
             Ok(!self.refuse_new_reader_text)

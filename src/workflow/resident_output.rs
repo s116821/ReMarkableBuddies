@@ -101,7 +101,10 @@ pub enum ReaderAbout<'a> {
 pub enum ResidentOutputText<'a> {
     Plain(&'a str),
     WriterSourceDraft(&'a str),
-    ReaderQuestion(&'a str),
+    ReaderQuestion {
+        question: &'a str,
+        about: Option<ReaderAbout<'a>>,
+    },
     Reader {
         question: &'a str,
         answer: &'a str,
@@ -267,7 +270,7 @@ pub trait ResidentRenderer {
             ResidentOutputText::Plain(text) | ResidentOutputText::WriterSourceDraft(text) => {
                 self.render(text, lease)
             }
-            ResidentOutputText::ReaderQuestion(question) => {
+            ResidentOutputText::ReaderQuestion { question, .. } => {
                 self.render(&format_question(question), lease)
             }
             ResidentOutputText::Reader {

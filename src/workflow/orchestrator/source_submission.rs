@@ -335,8 +335,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                 format_exchange, ResidentOutputOutcome, ResidentOutputText,
             };
 
-            let reply = format!("A: {message}\n");
-            let output = request.map(|request| format_exchange(request, message));
+            let shown = self
+                .workflow
+                .resident_source
+                .as_ref()
+                .and_then(|owner| owner.displayed_reader_question());
+            if shown.is_some() && shown != request {
+                return Ok(());
+            }
+            let reply = if shown.is_some() {
+                format!("\nA: {message}\n")
+            } else {
+                format!("A: {message}\n")
+            };
+            let output = request
+                .filter(|_| shown.is_none())
+                .map(|request| format_exchange(request, message));
             let mut render = |body: &str| {
                 self.workflow.render_resident_answer(
                     &self.ledger,

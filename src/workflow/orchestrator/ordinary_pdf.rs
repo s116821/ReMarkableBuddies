@@ -493,7 +493,10 @@ impl<M: LLMEngine> Orchestrator<M> {
         self.present_ordinary_outcome(
             attempt,
             source,
-            ResidentOutputText::ReaderQuestion(&marked.text),
+            ResidentOutputText::ReaderQuestion {
+                question: &marked.text,
+                about: None,
+            },
             &mut |ledger| current.with_current(ledger.store(), || Ok(())),
         )
     }
@@ -693,6 +696,21 @@ impl<M: LLMEngine> Orchestrator<M> {
             prepared,
         )?;
         attempt.advance_pdf_evidence(ledger, &expected, evidence.root())?;
+        if source.book.is_none() && self.workflow.opened_submission().is_some() {
+            self.workflow.render_resident_answer(
+                ledger,
+                conversation,
+                ResidentOutputText::ReaderQuestion {
+                    question: &result.question,
+                    about: result.resident_about(true),
+                },
+                attempt.resident_answer.as_ref(),
+                &mut || {
+                    source.check_file()?;
+                    evidence.with_current(ledger, || Ok(()))
+                },
+            )?;
+        }
         let answer = {
             let workflow = RefCell::new(&mut self.workflow);
             let progress = || {
@@ -756,7 +774,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                     self.present_ordinary_outcome(
                         attempt,
                         source,
-                        ResidentOutputText::ReaderQuestion(&result.question),
+                        ResidentOutputText::ReaderQuestion {
+                            question: &result.question,
+                            about: None,
+                        },
                         current,
                     )
                     .with_context(|| format!("Reader provider refused: {error:#}"))?;
