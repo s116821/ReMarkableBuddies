@@ -409,6 +409,18 @@ impl Workflow {
         center: crate::analysis::SelectionCenter,
     ) -> Option<usize> {
         let owner = self.resident_source.as_ref()?;
+        let binding = owner.opened_association()?.receipt();
+        if let Some(shown) = owner.displayed_reader_question() {
+            if shown != question {
+                return None;
+            }
+            let empty_reply = resident_output::format_answer_after_question("");
+            return resident_output::development::unified_ascii_answer_space(
+                binding,
+                false,
+                resident_output::ResidentOutputText::Plain(&empty_reply),
+            );
+        }
         // The renderer can omit an optional About label to fit the complete answer.
         let empty_answer = resident_output::ResidentOutputText::Reader {
             question,
@@ -417,7 +429,7 @@ impl Workflow {
             about: None,
         };
         resident_output::development::unified_ascii_answer_space(
-            owner.opened_association()?.receipt(),
+            binding,
             owner.opened_page_is_new(),
             empty_answer,
         )

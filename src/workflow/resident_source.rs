@@ -1939,7 +1939,7 @@ impl ResidentSourceOwner {
                     question == shown,
                     "Reader reply belongs to another question"
                 );
-                reply = format!("\nA: {answer}\n");
+                reply = super::resident_output::format_answer_after_question(answer);
                 ResidentOutputText::Plain(&reply)
             }
             (Some(_), ResidentOutputText::Plain(_)) | (None, _) => text,

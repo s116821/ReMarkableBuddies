@@ -332,7 +332,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                 .is_some_and(|owner| owner.opened_render_started())
         {
             use crate::workflow::resident_output::{
-                format_exchange, ResidentOutputOutcome, ResidentOutputText,
+                format_answer_after_question, format_exchange, ResidentOutputOutcome,
+                ResidentOutputText,
             };
 
             let shown = self
@@ -344,7 +345,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 return Ok(());
             }
             let reply = if shown.is_some() {
-                format!("\nA: {message}\n")
+                format_answer_after_question(message)
             } else {
                 format!("A: {message}\n")
             };

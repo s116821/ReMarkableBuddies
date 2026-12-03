@@ -2262,22 +2262,39 @@ impl crate::LLMEngine for PageFirstModel {
             } else {
                 ""
             };
-            let body = format!("{heading}Q: {QUESTION}\n\nA: \n");
+            let question_was_written = self.question_display.is_some();
+            let body = if question_was_written {
+                "\nA: \n".to_owned()
+            } else {
+                format!("{heading}Q: {QUESTION}\n\nA: \n")
+            };
             let available = 512 - body.len();
             assert!(instructions.contains(&format!("at most {available} ASCII characters")));
             let center = crate::analysis::SelectionCenter::from_pixels(385.0, 230.0, 768, 1024)
                 .expect("fixture center");
-            let output = |answer| ResidentOutputText::Reader {
-                question: QUESTION,
-                answer,
-                center,
-                about: None,
-            };
             let fits = super::super::super::resident_output::development::fits_test_keyboard;
+            let fits_answer = |answer: &str| {
+                if question_was_written {
+                    fits(
+                        ResidentOutputText::Plain(&format!("\nA: {answer}\n")),
+                        false,
+                    )
+                } else {
+                    fits(
+                        ResidentOutputText::Reader {
+                            question: QUESTION,
+                            answer,
+                            center,
+                            about: None,
+                        },
+                        self.fresh_page,
+                    )
+                }
+            };
             let exact_fit = "x".repeat(available);
             let oversized = format!("{exact_fit}x");
-            assert!(fits(output(&exact_fit), self.fresh_page));
-            assert!(!fits(output(&oversized), self.fresh_page));
+            assert!(fits_answer(&exact_fit));
+            assert!(!fits_answer(&oversized));
         }
         if let Some((proposal, verification)) = &self.arithmetic_readings {
             match self.inner.steps.get() {

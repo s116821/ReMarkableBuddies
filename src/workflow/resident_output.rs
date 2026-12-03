@@ -125,6 +125,10 @@ pub(super) fn format_question(question: &str) -> String {
     format!("Q: {question}\n")
 }
 
+pub(super) fn format_answer_after_question(answer: &str) -> String {
+    format!("\nA: {answer}\n")
+}
+
 pub(super) fn format_exchange(request: &str, response: impl std::fmt::Display) -> String {
     format!("Q: {request}\n\nA: {response}\n")
 }

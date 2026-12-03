@@ -450,12 +450,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             search,
             deadline: source.deadline,
             original_image_only: source.book.is_none(),
-            display_answer_space: if source.book.is_none() {
-                self.workflow
-                    .opened_reader_ascii_answer_space(&result.question, result.selection.center)
-            } else {
-                None
-            },
+            display_answer_space: None,
         };
         self.answer_ordinary_source(
             attempt,
@@ -600,7 +595,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         source: &OrdinarySource<'_>,
         dispatch: &Dispatch<'_>,
         policy: crate::conversation::receiving::memory::research::ResearchPolicy,
-        research: followup_research::ResearchRequest<'_>,
+        mut research: followup_research::ResearchRequest<'_>,
         result: &mut AnalysisResult,
         head: FollowupRequestHead,
         marked: bool,
@@ -712,6 +707,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                     evidence.with_current(ledger, || Ok(()))
                 },
             )?;
+            research.display_answer_space = self
+                .workflow
+                .opened_reader_ascii_answer_space(&result.question, result.selection.center);
         }
         let answer = {
             let workflow = RefCell::new(&mut self.workflow);
