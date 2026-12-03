@@ -174,6 +174,35 @@ impl Store {
             second.first().map(|e| clone_head(e)),
         ])
     }
+
+    /// Compare a live submission's exact heads without reading their payloads.
+    pub(crate) fn check_head_pair(
+        &self,
+        generation: Uuid,
+        namespace: Namespace,
+        expected: [(Uuid, Uuid); 2],
+    ) -> Result<()> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
+        ensure!(
+            inner.generation == generation && inner.index.unavailable == 0,
+            "submission generation or Store availability changed"
+        );
+        ensure!(
+            expected.into_iter().all(|(record, revision)| {
+                inner
+                    .index
+                    .heads
+                    .get(&(namespace, record))
+                    .is_some_and(|heads| heads.len() == 1 && heads.contains(&revision))
+            }),
+            "submission record heads changed"
+        );
+        Ok(())
+    }
+
     pub(crate) fn capture(
         self: &Arc<Self>,
         conversation: Uuid,
