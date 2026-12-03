@@ -1160,10 +1160,18 @@ impl Store {
             .collect())
     }
     pub fn read_object(&self, reference: &ObjectRef) -> Result<Vec<u8>> {
-        let mut source = self.open_object(reference)?;
-        source.chunk(0, source.len())
+        let path = self.committed_object_path(reference)?;
+        let bytes = files::read(&path, reference.bytes)?;
+        ensure!(
+            bytes.len() as u64 == reference.bytes && digest(&bytes) == reference.sha256,
+            "object integrity failure"
+        );
+        Ok(bytes)
     }
     pub fn open_object(&self, reference: &ObjectRef) -> Result<files::Source> {
+        files::Source::open(&self.committed_object_path(reference)?, reference)
+    }
+    fn committed_object_path(&self, reference: &ObjectRef) -> Result<PathBuf> {
         ensure!(
             valid_digest(&reference.sha256) && reference.bytes <= MAX_MEDIA,
             "invalid object reference"
@@ -1180,12 +1188,10 @@ impl Store {
                 .any(|r| r == reference)),
             "object is not reachable from a committed manifest"
         );
-        let path = self
+        Ok(self
             .generation(inner.generation)
             .join("objects")
-            .join(&reference.sha256);
-        drop(inner);
-        files::Source::open(&path, reference)
+            .join(&reference.sha256))
     }
     /// Stage streaming media; it is invisible until a subsequent commit references it.
     pub fn stage_blob(&self, reference: &ObjectRef, reader: impl std::io::Read) -> Result<()> {
