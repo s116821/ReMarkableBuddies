@@ -109,6 +109,23 @@ struct AnalysisResult {
     about: Option<String>,
 }
 
+#[cfg(target_os = "linux")]
+impl AnalysisResult {
+    fn resident_about(&self, installed: bool) -> Option<super::resident_output::ReaderAbout<'_>> {
+        use super::resident_output::ReaderAbout;
+        self.about
+            .as_deref()
+            .map(ReaderAbout::PreparedLine)
+            .or_else(|| {
+                self.selection
+                    .subject
+                    .as_ref()
+                    .filter(|_| installed)
+                    .map(ReaderAbout::Subject)
+            })
+    }
+}
+
 struct MarkedFragment {
     text: String,
     region: [i32; 4],
@@ -1295,24 +1312,12 @@ impl<M: LLMEngine> Orchestrator<M> {
         }
         #[cfg(target_os = "linux")]
         if attempt.resident_output() {
-            use super::resident_output::ReaderAbout;
             let installed = self.workflow.uses_installed_reader_history();
             let text = super::resident_output::ResidentOutputText::Reader {
                 question: &result.question,
                 answer: &result.answer,
                 center: result.selection.center,
-                about: result
-                    .about
-                    .as_deref()
-                    .map(ReaderAbout::PreparedLine)
-                    .or_else(|| {
-                        result
-                            .selection
-                            .subject
-                            .as_ref()
-                            .filter(|_| installed)
-                            .map(ReaderAbout::Subject)
-                    }),
+                about: result.resident_about(installed),
             };
             let conversation = attempt.user.conversation;
             let association = attempt.resident_answer.clone();

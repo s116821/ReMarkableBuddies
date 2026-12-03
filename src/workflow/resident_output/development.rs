@@ -1255,8 +1255,8 @@ impl DisplayFormat {
             ResidentOutputText::Plain(text) | ResidentOutputText::WriterSourceDraft(text) => {
                 (text.to_owned(), None)
             }
-            ResidentOutputText::ReaderQuestion(question) => {
-                (super::format_question(question), None)
+            ResidentOutputText::ReaderQuestion { question, about } => {
+                (super::format_question(question), about)
             }
             ResidentOutputText::Reader {
                 question,
@@ -1499,6 +1499,37 @@ mod saved_reader {
             self.retry = self.drain()?;
             Ok(!self.retry)
         }
+
+        fn wait_for_save(
+            &mut self,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+            use std::os::fd::AsFd;
+
+            // The save wakes poll immediately. The usual input cadence is only
+            // for cancellation and service health while the file is quiet.
+            loop {
+                progress()?;
+                let remaining = deadline
+                    .checked_duration_since(Instant::now())
+                    .context("Reader question save deadline expired")?;
+                if self.ready()? {
+                    return Ok(());
+                }
+                let tick = remaining.min(crate::device::request_input::INPUT_POLL_INTERVAL);
+                let mut fd = [PollFd::new(self.events.as_fd(), PollFlags::POLLIN)];
+                match poll(&mut fd, PollTimeout::try_from(tick)?) {
+                    Ok(0) | Err(Errno::EINTR) => (),
+                    Ok(_) => ensure!(
+                        fd[0].revents() == Some(PollFlags::POLLIN),
+                        "Reader question save watch lost"
+                    ),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
     }
 
     fn current_owner(runtime: &RuntimeIdentity) -> Result<crate::workflow::history::Owner> {
@@ -1636,6 +1667,30 @@ mod saved_reader {
     }
 
     impl ReaderSaveObservation for Watch {
+        fn confirm_question(
+            &mut self,
+            expected: &str,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            loop {
+                progress()?;
+                crate::workflow::resident_request::before(
+                    deadline,
+                    "Reader question save deadline expired",
+                )?;
+                self.scene.drain()?;
+                let snapshot = self.read_scene(expected);
+                if !self.scene.stable()? {
+                    continue;
+                }
+                if snapshot?.is_some() {
+                    return progress();
+                }
+                self.scene.wait_for_save(deadline, progress)?;
+            }
+        }
+
         fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
             if !self.scene.ready()? {
                 return Ok(None);
@@ -1727,6 +1782,25 @@ mod saved_reader {
             assert!(events.ready()?, "target event must survive the final drain");
             assert!(events.stable()?);
             assert!(!events.ready()?);
+
+            let end = Instant::now() + std::time::Duration::from_secs(2);
+            let mut checks = 0;
+            events.wait_for_save(end, &mut || {
+                checks += 1;
+                match checks {
+                    1 => std::fs::write(&neighbor, b"still waiting for the question")?,
+                    2 => std::fs::write(&target, b"saved question")?,
+                    _ => (),
+                }
+                Ok(())
+            })?;
+            assert_eq!(checks, 2);
+            assert!(events
+                .wait_for_save(end, &mut || anyhow::bail!("user left the page"))
+                .is_err());
+            assert!(events
+                .wait_for_save(Instant::now(), &mut || Ok(()))
+                .is_err());
 
             std::fs::rename(&notebook, root.join("other-notebook"))?;
             assert!(events

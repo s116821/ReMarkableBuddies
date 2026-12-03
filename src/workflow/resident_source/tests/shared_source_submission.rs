@@ -2088,8 +2088,16 @@ fn check_shared_lower_right_submissions(
     Ok(())
 }
 
+struct QuestionDisplay {
+    writes: Rc<RefCell<Vec<String>>>,
+    scene: Rc<RefCell<Vec<String>>>,
+    previous: String,
+    edited: bool,
+}
+
 struct PageFirstModel {
     inner: SubmissionModel,
+    question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
     switch_to_source: Option<std::path::PathBuf>,
     source_digest: Rc<RefCell<Option<String>>>,
@@ -2193,6 +2201,29 @@ impl crate::LLMEngine for PageFirstModel {
                 assert_eq!(self.reader_image_digests.take(), Some(images));
             }
         }
+        if let Some(display) = &self.question_display {
+            let writes = display.writes.borrow();
+            if step < 3 {
+                assert!(writes.is_empty(), "do not present an unverified reading");
+            } else if step == 3 {
+                assert_eq!(
+                    writes.len(),
+                    1,
+                    "show the verified question before the answer request"
+                );
+                assert!(writes[0]
+                    .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
+                assert!(!writes[0].contains("\nA:"));
+                if !Rc::ptr_eq(&display.scene, &display.writes) {
+                    let saved = if display.edited {
+                        "My new page text".to_owned()
+                    } else {
+                        format!("{}{}", display.previous, writes[0])
+                    };
+                    display.scene.borrow_mut().push(saved);
+                }
+            }
+        }
         if self.preference_file.is_some() {
             let snapshot =
                 crate::config::personalization::receiving_prompt_part(NEXT_WRITER_PREFERENCE);
@@ -2290,6 +2321,7 @@ enum SubmissionFailure {
 
 pub(super) struct SavedScene {
     pub(super) scene: Rc<RefCell<Vec<String>>>,
+    pub(super) immediate_writes: bool,
     pub(super) previous: String,
     pub(super) session: String,
     pub(super) document: ConversationId,
@@ -2297,18 +2329,40 @@ pub(super) struct SavedScene {
 }
 
 impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
+    fn confirm_question(
+        &mut self,
+        expected: &str,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        progress()?;
+        ensure!(
+            Instant::now() < deadline && self.observe(expected)?.is_some(),
+            "fixture question save is not exact"
+        );
+        progress()
+    }
+
     fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
         let scene = self.scene.borrow();
-        let Some(saved) = scene.last() else {
-            return Ok(None);
+        let saved = if self.immediate_writes {
+            scene.concat()
+        } else {
+            scene.last().cloned().unwrap_or_default()
         };
-        if saved == &self.previous {
+        if saved == self.previous {
             return Ok(None);
         }
+        let added = saved
+            .strip_prefix(&self.previous)
+            .context("fixture history changed")?;
         ensure!(
-            saved.strip_prefix(&self.previous) == Some(expected),
+            expected.starts_with(added),
             "fixture scene differs from the submitted Reader output"
         );
+        if added != expected {
+            return Ok(None);
+        }
         Ok(Some(SourceObservation {
             document: self.document,
             page: self.page,
@@ -2344,9 +2398,11 @@ impl ResidentRenderer for SavedSceneOutput {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SavedReadback {
     DuringRender,
+    EditedWhileAnswering,
     Exact,
     Edited,
     Missing,
+    ReplyOnly,
     StalePending,
     PriorSession,
 }
@@ -2361,11 +2417,36 @@ fn installed_reader_includes_an_immediately_saved_answer_without_an_idle_pulse()
 }
 
 #[test]
+fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -> Result<()> {
+    check_ordinary_submissions(
+        [
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::Provider(3)),
+                None,
+            ),
+            (None, Submission::Reader, true, true, None, None),
+        ],
+        false,
+        Some(SavedReadback::Missing),
+    )?;
+    check_ordinary_submissions(
+        [(None, Submission::Reader, false, true, None, None)],
+        false,
+        Some(SavedReadback::EditedWhileAnswering),
+    )
+}
+
+#[test]
 fn installed_reader_includes_only_the_exact_delayed_save_in_the_next_prompt() -> Result<()> {
     for readback in [
         SavedReadback::Exact,
         SavedReadback::Edited,
         SavedReadback::Missing,
+        SavedReadback::ReplyOnly,
         SavedReadback::StalePending,
     ] {
         check_ordinary_submissions(
@@ -2722,6 +2803,12 @@ fn check_ordinary_submissions(
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
         let model = PageFirstModel {
+            question_display: scene.clone().map(|scene| QuestionDisplay {
+                writes: written.clone(),
+                scene,
+                previous: previous.to_owned(),
+                edited: saved_readback == Some(SavedReadback::EditedWhileAnswering),
+            }),
             inner: SubmissionModel {
                 guidance: None,
                 submission,
@@ -2732,7 +2819,9 @@ fn check_ordinary_submissions(
                 text: vec![],
             },
             observed_open_page: observed_open_page.clone(),
-            switch_to_source: switch_page.then_some(switch),
+            switch_to_source: (switch_page
+                && saved_readback != Some(SavedReadback::EditedWhileAnswering))
+            .then_some(switch),
             source_digest: source_digest.clone(),
             first: true,
             refuse_at,
@@ -2796,6 +2885,9 @@ fn check_ordinary_submissions(
             .context("source classification absent")?;
         let records = ledger.inspect(conversation, false)?;
         let write_count = written.borrow().len();
+        let staged_question = saved_readback.is_some()
+            && submission == Submission::Reader
+            && (failure.is_none() || matches!(failure, Some(SubmissionFailure::Provider(3))));
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
@@ -2991,13 +3083,24 @@ fn check_ordinary_submissions(
                 .iter()
                 .any(|turn| turn.text == request.unwrap_or_default()));
             if switch_page {
+                if saved_readback == Some(SavedReadback::EditedWhileAnswering) {
+                    assert_eq!(
+                        scene.as_ref().unwrap().borrow().last().unwrap(),
+                        "My new page text"
+                    );
+                }
                 assert!(records
                     .iter()
                     .any(|record| matches!(record, Record::Turn(turn)
                     if turn.role == Role::Assistant && turn.text.as_deref() == Some("Four."))));
             }
-            assert_eq!(write_count, usize::from(refuse));
-            if refuse {
+            assert_eq!(
+                write_count,
+                usize::from(staged_question) + usize::from(refuse)
+            );
+            if refuse && staged_question {
+                assert_eq!(written.borrow()[1], format!("\nA: {message}\n"));
+            } else if refuse {
                 let expected = request.map_or_else(
                     || format!("A: {message}\n"),
                     |request| crate::workflow::resident_output::format_exchange(request, message),
@@ -3006,17 +3109,26 @@ fn check_ordinary_submissions(
             }
         } else {
             result.with_context(|| case.clone())?;
-            assert_eq!(write_count, 1);
+            assert_eq!(write_count, 1 + usize::from(staged_question));
             if submission == Submission::Reader {
                 assert_eq!(steps.get(), 4);
             }
-            assert!(
-                written.borrow()[0].contains(if submission == Submission::Reader {
+            assert!(written.borrow().last().unwrap().contains(
+                if submission == Submission::Reader {
                     "Four."
                 } else {
                     "Page note"
-                })
-            );
+                }
+            ));
+            if staged_question {
+                assert_eq!(written.borrow()[1], "\nA: Four.\n");
+                let display = written.borrow().concat();
+                assert_eq!(display.matches(&format!("Q: {QUESTION}")).count(), 1);
+                assert_eq!(
+                    display.matches("ReMarkableBuddies\n\n").count(),
+                    usize::from(!reuse)
+                );
+            }
             assert!(records
                 .iter()
                 .any(|record| matches!(record, Record::ResidentCapture(capture)
@@ -3041,7 +3153,9 @@ fn check_ordinary_submissions(
             );
         }
         let mut workflow = service.into_workflow();
-        if let (Some(scene), Some(readback)) = (scene, saved_readback) {
+        if let (Some(scene), Some(readback)) =
+            (scene, saved_readback.filter(|_| !switch_page && !refuse))
+        {
             let mut answer = records
                 .iter()
                 .find_map(|record| match record {
@@ -3081,22 +3195,29 @@ fn check_ordinary_submissions(
                     | SavedReadback::PriorSession => {
                         scene
                             .borrow_mut()
-                            .push(format!("{previous}{}", written.borrow()[0]));
+                            .push(format!("{previous}{}", written.borrow().concat()));
                     }
                     SavedReadback::Edited => {
                         let saved = if reuse {
                             format!(
                                 "{}{}",
                                 previous.replace("Earlier answer", "Changed"),
-                                written.borrow()[0]
+                                written.borrow().concat()
                             )
                         } else {
-                            written.borrow()[0].replace("Four.", "Five.")
+                            written.borrow().concat().replace("Four.", "Five.")
                         };
                         scene.borrow_mut().push(saved);
                     }
-                    SavedReadback::Missing => {}
-                    SavedReadback::DuringRender => unreachable!(),
+                    SavedReadback::Missing => {} // Only the earlier question was saved.
+                    SavedReadback::ReplyOnly => {
+                        scene
+                            .borrow_mut()
+                            .push(format!("{previous}{}", written.borrow().last().unwrap()));
+                    }
+                    SavedReadback::DuringRender | SavedReadback::EditedWhileAnswering => {
+                        unreachable!()
+                    }
                 }
                 if readback == SavedReadback::StalePending {
                     let turn = ledger.expected(Namespace::Conversation, answer.id)?;
