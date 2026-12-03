@@ -70,7 +70,7 @@ impl Access {
         registration: Option<Registration>,
     ) -> Result<Self> {
         let owner = GrantOwner::open(&paths.credentials, grant)?;
-        let _ = owner.active_grant(space, may_write)?;
+        owner.export_grant(space, may_write)?;
         Ok(Self {
             data: LinuxAccess {
                 owner: Some(owner),
@@ -89,17 +89,19 @@ impl Access {
         {
             let lease = &self.data;
             let owner = lease.owner.as_ref().ok_or(Failure::Authentication)?;
-            let (grant, enrollment) = owner.active_grant(lease.space, lease.may_write)?;
+            let selected = owner.export_grant(lease.space, lease.may_write)?;
             if let Some(actor) = actor {
-                check_actor(enrollment.as_ref(), actor)?;
+                check_actor(selected.enrollment.as_ref(), actor)?;
             }
-            if grant.expires_at > now()? {
+            if selected.pending_verification.is_none() && selected.grant.expires_at > now()? {
                 return Ok(());
             }
             if allow_rotation
                 && lease.saved.is_some()
                 && lease.registration.as_ref().is_some_and(|approval| {
-                    enrollment.is_some_and(|binding| binding.client_id == approval.client_id)
+                    selected
+                        .enrollment
+                        .is_some_and(|binding| binding.client_id == approval.client_id)
                 })
             {
                 return Ok(());
@@ -157,20 +159,27 @@ impl Access {
                 return Err(Failure::Conflict);
             }
             let owner = lease.owner.as_ref().ok_or(Failure::Authentication)?;
-            let (grant, enrollment) = owner.active_grant(lease.space, lease.may_write)?;
-            check_actor(enrollment.as_ref(), actor)?;
-            if grant.expires_at > now()? {
+            let candidate = owner.export_grant(lease.space, lease.may_write)?;
+            check_actor(candidate.enrollment.as_ref(), actor)?;
+            if candidate.pending_verification.is_none() && candidate.grant.expires_at > now()? {
                 if lease.saved.as_ref().is_some_and(|saved| !saved.current()) {
                     return Err(Failure::Conflict);
                 }
                 budget.current()?;
-                return Ok(Secret(grant.access_token));
+                return Ok(Secret(candidate.grant.access_token));
             }
             let saved = lease.saved.as_ref().ok_or(Failure::Authentication)?;
             let approval = lease.registration.as_ref().ok_or(Failure::Authentication)?;
             let snapshot = owner.status()?;
+            let same_operation = match candidate.pending_verification {
+                Some(operation) => {
+                    snapshot.phase == Phase::VerifyingRotation
+                        && snapshot.operation_id == Some(operation)
+                }
+                None => snapshot.phase == Phase::Active,
+            };
             if lease.attempted_rotation
-                || snapshot.phase != Phase::Active
+                || !same_operation
                 || !snapshot.enrollment.as_ref().is_some_and(|binding| {
                     binding.tablet_id == actor.to_string()
                         && binding.client_id == approval.client_id
@@ -186,15 +195,17 @@ impl Access {
                 budget.current().map(|_| ())
             };
             let oauth = OAuth::new(approval)?;
-            oauth
-                .verify_metadata_for(&budget, Some(GrantOperation::Refresh))
-                .await?;
+            if candidate.pending_verification.is_none() {
+                oauth
+                    .verify_metadata_for(&budget, Some(GrantOperation::Refresh))
+                    .await?;
+            }
             unchanged()?;
             let owner = lease.owner.take().ok_or(Failure::Authentication)?;
             lease.attempted_rotation = true;
             let mut permit = match owner.begin_rotation_retained(
                 lease.space,
-                Uuid::new_v4(),
+                candidate.pending_verification.unwrap_or_else(Uuid::new_v4),
                 snapshot.revision.as_deref(),
             ) {
                 Ok(permit) => permit,
@@ -204,12 +215,9 @@ impl Access {
                 }
             };
             let result = async {
-                let grant = oauth
+                oauth
                     .refresh(&mut permit, lease.grant, lease.space, &budget, unchanged)
                     .await?;
-                let bytes = serde_json::to_vec(&grant).map_err(|_| Failure::Storage)?;
-                unchanged()?;
-                permit.install_in_place(&bytes)?;
                 unchanged()?;
                 let (stored, enrollment) =
                     permit.owner().active_grant(lease.space, lease.may_write)?;

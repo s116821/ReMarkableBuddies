@@ -2,11 +2,12 @@
 #[cfg(test)]
 use super::AccessTokenLease;
 use super::{private_text, Grant, MAX_GRANT};
+#[cfg(test)]
+use crate::config::Secret;
 use crate::{
     config::{
         inspection::strict_json,
         model_credential::linux::{metadata_hash, owner, parent, read_private},
-        Secret,
     },
     note_export::Failure,
     storage::{digest, files, valid_digest, Uuid},
@@ -51,6 +52,7 @@ pub enum Phase {
     Staged,
     Active,
     PendingRotation,
+    VerifyingRotation,
     LocalDisabled,
     RevocationPending,
     Revoked,
@@ -95,6 +97,10 @@ enum State {
         space_id: Uuid,
         operation_id: Uuid,
     },
+    VerifyingRotation {
+        operation_id: Uuid,
+        grant: Grant,
+    },
     LocalDisabled {
         space_id: Uuid,
         revocation: Option<RevocationMaterial>,
@@ -130,6 +136,12 @@ impl RevocationMaterial {
 struct Snapshot {
     record: Record,
     sha256: String,
+}
+
+pub(super) struct ExportGrant {
+    pub(super) grant: Grant,
+    pub(super) enrollment: Option<Enrollment>,
+    pub(super) pending_verification: Option<Uuid>,
 }
 
 /// Holds one nonblocking OS lock on a fixed inode for this grant. The lock
@@ -368,18 +380,35 @@ impl GrantOwner {
         space_id: Uuid,
         may_write: bool,
     ) -> Result<(Grant, Option<Enrollment>)> {
+        let selected = self.export_grant(space_id, may_write)?;
+        if selected.pending_verification.is_some() {
+            return Err(Failure::Authentication);
+        }
+        Ok((selected.grant, selected.enrollment))
+    }
+
+    pub(super) fn export_grant(&self, space_id: Uuid, may_write: bool) -> Result<ExportGrant> {
         let snapshot = self
             .durable_snapshot(files::sync_dir)?
             .ok_or(Failure::MissingCapacitiesCredentials)?;
-        let State::Active { grant } = snapshot.record.state else {
-            return Err(Failure::Authentication);
+        let (grant, pending_verification) = match snapshot.record.state {
+            State::Active { grant } => (grant, None),
+            State::VerifyingRotation {
+                operation_id,
+                grant,
+            } => (grant, Some(operation_id)),
+            _ => return Err(Failure::Authentication),
         };
         if grant.space_id != space_id
             || (may_write && !grant.scopes.iter().any(|scope| scope == "api:write"))
         {
             return Err(Failure::Authentication);
         }
-        Ok((grant, snapshot.record.enrollment))
+        Ok(ExportGrant {
+            grant,
+            enrollment: snapshot.record.enrollment,
+            pending_verification,
+        })
     }
 
     /// A caller may exchange once only after this fresh durable fence returns.
@@ -483,6 +512,16 @@ impl GrantOwner {
             if expected.is_some_and(|revision| revision != snapshot.sha256) {
                 return Err(Failure::Conflict);
             }
+            if let State::VerifyingRotation {
+                operation_id: pending,
+                ref grant,
+            } = snapshot.record.state
+            {
+                if operation_id != pending || grant.space_id != space_id {
+                    return Err(Failure::Conflict);
+                }
+                return Ok((snapshot.record, snapshot.sha256, None));
+            }
             let State::Active { grant } = snapshot.record.state else {
                 return Err(Failure::Conflict);
             };
@@ -497,9 +536,9 @@ impl GrantOwner {
                 operation_id,
             };
             let sha256 = self.publish(Some(&snapshot.sha256), &snapshot.record)?;
-            Ok((snapshot.record, sha256, grant))
+            Ok((snapshot.record, sha256, Some(grant)))
         };
-        let (record, sha256, grant) = match prepare() {
+        let (record, sha256, previous) = match prepare() {
             Ok(prepared) => prepared,
             Err(failure) => return Err((Box::new(self), failure)),
         };
@@ -507,11 +546,7 @@ impl GrantOwner {
             owner: self,
             record,
             sha256,
-            space_id,
-            client_id: grant.client_id,
-            scopes: grant.scopes,
-            old_refresh_sha256: digest(grant.refresh_token.as_bytes()),
-            refresh: Secret(grant.refresh_token),
+            previous,
             released: false,
         })
     }
@@ -530,10 +565,14 @@ impl GrantOwner {
             return Err(Failure::Conflict);
         }
         let revocation = match snapshot.record.state {
-            State::Active { grant } if grant.space_id == space_id => Some(RevocationMaterial {
-                client_id: grant.client_id,
-                refresh_token: grant.refresh_token,
-            }),
+            State::Active { grant } | State::VerifyingRotation { grant, .. }
+                if grant.space_id == space_id =>
+            {
+                Some(RevocationMaterial {
+                    client_id: grant.client_id,
+                    refresh_token: grant.refresh_token,
+                })
+            }
             State::PendingRotation {
                 space_id: current, ..
             } if current == space_id => None,
@@ -682,17 +721,23 @@ pub struct Rotation {
     owner: GrantOwner,
     record: Record,
     sha256: String,
-    space_id: Uuid,
-    client_id: String,
-    scopes: Vec<String>,
-    old_refresh_sha256: String,
-    refresh: Secret,
+    previous: Option<Grant>,
     released: bool,
 }
 
 impl Rotation {
+    fn grant(&self) -> &Grant {
+        match &self.record.state {
+            State::VerifyingRotation { grant, .. } | State::Active { grant } => grant,
+            _ => self
+                .previous
+                .as_ref()
+                .expect("a new rotation owns its original grant"),
+        }
+    }
+
     pub fn client_id(&self) -> &str {
-        &self.client_id
+        &self.grant().client_id
     }
 
     /// The borrowed token is available only while this live owner is retained.
@@ -700,13 +745,18 @@ impl Rotation {
         if self.released {
             return Err(Failure::Conflict);
         }
+        let previous = self.previous.as_ref().ok_or(Failure::Conflict)?;
         self.owner.verify_fence(&self.sha256)?;
         self.released = true;
-        Ok(self.refresh.expose())
+        Ok(&previous.refresh_token)
     }
 
     pub fn install(mut self, grant_bytes: &[u8]) -> Result<()> {
-        self.install_in_place(grant_bytes)
+        if !self.released {
+            return Err(Failure::Conflict);
+        }
+        let grant = replacement(grant_bytes, self.owner.id, self.grant().space_id)?;
+        self.store_replacement(grant, true)
     }
 
     pub(super) fn owner(&self) -> &GrantOwner {
@@ -718,28 +768,78 @@ impl Rotation {
     }
 
     pub(super) fn scopes(&self) -> &[String] {
-        &self.scopes
+        &self.grant().scopes
     }
 
-    pub(super) fn install_in_place(&mut self, grant_bytes: &[u8]) -> Result<()> {
+    pub(super) fn stage_replacement(&mut self, grant: Grant) -> Result<()> {
+        self.store_replacement(grant, false)
+    }
+
+    fn store_replacement(&mut self, grant: Grant, verified: bool) -> Result<()> {
         if !self.released {
             return Err(Failure::Conflict);
         }
-        let grant = replacement(grant_bytes, self.owner.id, self.space_id)?;
-        let old_scopes: BTreeSet<_> = self.scopes.iter().collect();
+        let previous = self.previous.as_ref().ok_or(Failure::Conflict)?;
+        grant.validate(self.owner.id)?;
+        let old_scopes: BTreeSet<_> = previous.scopes.iter().collect();
         let new_scopes: BTreeSet<_> = grant.scopes.iter().collect();
         if old_scopes != new_scopes
-            || grant.client_id != self.client_id
-            || digest(grant.refresh_token.as_bytes()) == self.old_refresh_sha256
+            || grant.client_id != previous.client_id
+            || grant.space_id != previous.space_id
+            || grant.refresh_token == previous.refresh_token
+            || grant.expires_at <= now()?
         {
             return Err(Failure::Conflict);
         }
         let State::PendingRotation { operation_id, .. } = self.record.state else {
             return Err(Failure::Conflict);
         };
-        self.record.last_rotation = Some(operation_id);
-        self.record.state = State::Active { grant };
-        self.owner.publish(Some(&self.sha256), &self.record)?;
+        self.record.state = if verified {
+            self.record.last_rotation = Some(operation_id);
+            State::Active { grant }
+        } else {
+            State::VerifyingRotation {
+                operation_id,
+                grant,
+            }
+        };
+        self.sha256 = self.owner.publish(Some(&self.sha256), &self.record)?;
+        self.previous = None;
+        Ok(())
+    }
+
+    pub(super) fn awaiting_space(&self) -> bool {
+        matches!(self.record.state, State::VerifyingRotation { .. })
+    }
+
+    pub(super) fn verification_token(&self) -> Result<&str> {
+        let State::VerifyingRotation { grant, .. } = &self.record.state else {
+            return Err(Failure::Conflict);
+        };
+        self.owner.verify_fence(&self.sha256)?;
+        if grant.expires_at <= now()? {
+            return Err(Failure::Authentication);
+        }
+        Ok(&grant.access_token)
+    }
+
+    pub(super) fn confirm_space(&mut self, actual: Uuid) -> Result<()> {
+        let mut snapshot = self.owner.required()?;
+        let State::VerifyingRotation {
+            operation_id,
+            grant,
+        } = snapshot.record.state
+        else {
+            return Err(Failure::Conflict);
+        };
+        if snapshot.sha256 != self.sha256 || grant.space_id != actual || grant.expires_at <= now()?
+        {
+            return Err(Failure::Conflict);
+        }
+        snapshot.record.last_rotation = Some(operation_id);
+        snapshot.record.state = State::Active { grant };
+        self.sha256 = self.owner.publish(Some(&self.sha256), &snapshot.record)?;
+        self.record = snapshot.record;
         Ok(())
     }
 }
@@ -825,7 +925,9 @@ impl Record {
             return Err(Failure::Conflict);
         }
         match &self.state {
-            State::Staged { grant } | State::Active { grant } => {
+            State::Staged { grant }
+            | State::Active { grant }
+            | State::VerifyingRotation { grant, .. } => {
                 grant.validate(id)?;
                 if self
                     .enrollment
@@ -858,6 +960,14 @@ impl State {
                 space_id,
                 operation_id,
             } => (Phase::PendingRotation, Some(*space_id), Some(*operation_id)),
+            Self::VerifyingRotation {
+                operation_id,
+                grant,
+            } => (
+                Phase::VerifyingRotation,
+                Some(grant.space_id),
+                Some(*operation_id),
+            ),
             Self::LocalDisabled { space_id, .. } => (Phase::LocalDisabled, Some(*space_id), None),
             Self::RevocationPending {
                 space_id,
