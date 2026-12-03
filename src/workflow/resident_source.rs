@@ -296,6 +296,7 @@ struct PlacedOutput {
 struct OpenedOutput {
     placement: PlacedOutput,
     association: crate::conversation::HistoricalPageAssociation,
+    request_deadline: Instant,
     render_started: bool,
     question: Option<DisplayedReaderQuestion>,
 }
@@ -1532,6 +1533,8 @@ impl ResidentSourceOwner {
         self.opened_output = Some(OpenedOutput {
             placement,
             association: *binding,
+            // Source delivery consumes the acquisition deadline before the model runs.
+            request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
             question: None,
         });
@@ -1914,7 +1917,12 @@ impl ResidentSourceOwner {
             already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
         #[cfg(feature = "installed-resident-output")]
         let end = if showing_question || append {
-            end.min(self.ordinary_book_deadline()?)
+            end.min(
+                self.opened_output
+                    .as_ref()
+                    .context("Reader page is no longer open")?
+                    .request_deadline,
+            )
         } else {
             end
         };
