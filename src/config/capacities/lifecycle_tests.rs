@@ -113,6 +113,32 @@ fn interrupted_rotation_hides_old_tokens_and_never_reopens_for_retry() {
 }
 
 #[test]
+fn disconnect_while_verifying_retires_the_received_token() {
+    let temp = Temp::new();
+    let id = Uuid::new_v4();
+    let space = Uuid::new_v4();
+    let mut next = legacy(temp.path(), space, id);
+    let mut rotation = GrantOwner::open(temp.path(), id)
+        .unwrap()
+        .begin_rotation(space, Uuid::new_v4())
+        .unwrap();
+    rotation.release_refresh_token().unwrap();
+    next["access_token"] = json!("new-access");
+    next["refresh_token"] = json!("new-refresh");
+    rotation
+        .stage_replacement(serde_json::from_value(next).unwrap())
+        .unwrap();
+    drop(rotation);
+
+    let owner = GrantOwner::open(temp.path(), id).unwrap();
+    owner.disable_local(space).unwrap();
+    let mut revoke = owner.begin_revocation(space, Uuid::new_v4()).unwrap();
+    assert_eq!(revoke.release_refresh_token().unwrap(), "new-refresh");
+    let stored = fs::read_to_string(grant_path(temp.path(), id)).unwrap();
+    assert!(!stored.contains("new-access") && !stored.contains("synthetic-refresh-token"));
+}
+
+#[test]
 fn stale_fence_refuses_dispatch_and_visible_replacement_requires_directory_sync() {
     let temp = Temp::new();
     let id = Uuid::new_v4();
