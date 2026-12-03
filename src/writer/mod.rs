@@ -492,7 +492,8 @@ fn run_owned_with_memory<E: LLMEngine>(
         } else {
             crate::conversation::receiving::images::Images::default()
         };
-        let mut payload = serde_json::json!({"history":history.turns,"request":text,"explicit_guidance":source.guidance,"source_provenance":{"document":source.document.document,"source_sha256":source.document.source_sha256,"extractor_revision":source.document.extractor_revision,"normalized_sha256":digest(&serde_json::to_vec(&source.document.units)?),"selection":source.selection,"coverage":"all selected supplied units; original notebook completeness unverified"},"source_units":source.selected(),"selected_draft":prior.as_ref().and_then(|t|t.text.as_deref())});
+        let model_history = crate::conversation::receiving::model_history(&history.turns);
+        let mut payload = serde_json::json!({"history":model_history,"request":text,"explicit_guidance":source.guidance,"source_provenance":{"document":source.document.document,"source_sha256":source.document.source_sha256,"extractor_revision":source.document.extractor_revision,"normalized_sha256":digest(&serde_json::to_vec(&source.document.units)?),"selection":source.selection,"coverage":"all selected supplied units; original notebook completeness unverified"},"source_units":source.selected(),"selected_draft":prior.as_ref().and_then(|t|t.text.as_deref())});
         if control.historical_images {
             payload["historical_images"] = serde_json::to_value(&images.associations)?;
         }
