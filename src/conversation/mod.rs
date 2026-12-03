@@ -1,5 +1,7 @@
 //! Local-first conversation ledger. Stored facts are not native effect permissions.
 mod admission;
+mod submission;
+pub use submission::SubmittedUser;
 mod binding_projection;
 pub mod capture_facts;
 pub(crate) mod cleanup;
@@ -75,6 +77,14 @@ pub(crate) use writer_flow::{
 
 type TurnCounter<'a> = dyn Fn(&[Turn]) -> Result<usize> + 'a;
 const TEXT_SOURCE_SCHEMA: u32 = 2;
+
+struct AppendBatch {
+    root: Envelope,
+    records: Vec<Envelope>,
+    binding: Option<Uuid>,
+    sequence: u64,
+    turn_revision: Uuid,
+}
 
 pub struct Ledger {
     store: Arc<Store>,
@@ -533,18 +543,12 @@ impl Ledger {
         &self,
         operation: Uuid,
         expected: ExpectedHeads,
-        mut turn: Turn,
+        turn: Turn,
         sources: Vec<ImageUse>,
         fingerprint: String,
     ) -> Result<WriteResult> {
-        ensure!(
-            !turn.id.is_nil() && !turn.exchange.is_nil(),
-            "nil turn identity"
-        );
-        ensure!(sources.len() <= MAX_ITEMS, "too many source uses");
-        ensure!(turn.sequence == 0, "caller must not allocate chronology");
-        Self::validate_turn(&turn)?;
-        let (_, mut root) = match self.live_root(turn.conversation, Some(&expected)) {
+        Self::validate_append_input(&turn, &sources)?;
+        let (_, root) = match self.live_root(turn.conversation, Some(&expected)) {
             Ok(root) => root,
             Err(error) => {
                 // An identical winner can commit after the initial receipt read
@@ -556,6 +560,34 @@ impl Ledger {
                 return Err(error);
             }
         };
+        let batch = self.prepare_append(expected, turn, sources, root)?;
+        self.publish(
+            operation,
+            fingerprint,
+            batch.root,
+            batch.records,
+            batch.binding,
+        )
+    }
+
+    fn validate_append_input(turn: &Turn, sources: &[ImageUse]) -> Result<()> {
+        ensure!(
+            !turn.id.is_nil() && !turn.exchange.is_nil(),
+            "nil turn identity"
+        );
+        ensure!(sources.len() <= MAX_ITEMS, "too many source uses");
+        ensure!(turn.sequence == 0, "caller must not allocate chronology");
+        Self::validate_turn(turn)
+    }
+
+    /// Prepare the records once so a submitter can retain the revisions from its own commit.
+    fn prepare_append(
+        &self,
+        expected: ExpectedHeads,
+        mut turn: Turn,
+        sources: Vec<ImageUse>,
+        mut root: Root,
+    ) -> Result<AppendBatch> {
         turn.sequence = root.next_sequence;
         root.next_sequence = root
             .next_sequence
@@ -619,13 +651,16 @@ impl Ledger {
                 media,
             )?);
         }
-        records.push(self.envelope(
+        let sequence = turn.sequence;
+        let turn = self.envelope(
             Namespace::Conversation,
             turn.id,
             ExpectedHeads::default(),
             Record::Turn(turn),
             vec![],
-        )?);
+        )?;
+        let turn_revision = turn.revision_id;
+        records.push(turn);
         let binding = root.binding;
         let envelope = self.envelope(
             Namespace::Conversation,
@@ -634,7 +669,13 @@ impl Ledger {
             Record::Root(root),
             vec![],
         )?;
-        self.publish(operation, fingerprint, envelope, records, binding)
+        Ok(AppendBatch {
+            root: envelope,
+            records,
+            binding,
+            sequence,
+            turn_revision,
+        })
     }
     /// Prepare explicitly synthetic SDK fixture evidence; never grants native authority.
     pub fn prepare_sdk_fixture(

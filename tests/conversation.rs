@@ -290,6 +290,64 @@ fn receipt(
 }
 
 #[test]
+fn typed_followup_is_saved_once_on_the_bound_page_and_survives_reopening() {
+    let fixture = Fixture::new();
+    let ledger = Ledger::new(fixture.open());
+    let conversation = create(&ledger);
+    let source = observation();
+    let document = source.document;
+    let source_page = source.page;
+    let conversation_page = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    ledger
+        .bind(
+            operation,
+            expected(&ledger, conversation),
+            ExpectedHeads::default(),
+            receipt(conversation, operation, source, conversation_page),
+        )
+        .unwrap();
+
+    let draft = "double that";
+    let mut user = turn(conversation, Mode::Reader, draft);
+    user.id = remarkable_reader_buddy::writer::stage(user.exchange, "composer-user");
+    let submit = |page| {
+        ledger.submit_composer_draft_at(
+            expected(&ledger, conversation),
+            user.clone(),
+            draft,
+            document,
+            page,
+            "current visit",
+        )
+    };
+    assert!(submit(source_page).is_err());
+    let saved = submit(conversation_page).unwrap();
+    assert_eq!(
+        saved.composer_visit(),
+        Some((document, conversation_page, "current visit"))
+    );
+    saved.check_current(&ledger).unwrap();
+    assert!(submit(conversation_page).is_err());
+
+    drop(ledger);
+    let reopened = Ledger::new(fixture.open());
+    assert!(saved.check_current(&reopened).is_err());
+    let turns: Vec<_> = reopened
+        .inspect(conversation, false)
+        .unwrap()
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0].id, user.id);
+    assert_eq!(turns[0].text.as_deref(), Some(draft));
+}
+
+#[test]
 fn atomic_page_claim_and_deleted_retry_never_resurrect() {
     let fixture = Fixture::new();
     let ledger = Ledger::new(fixture.open());
