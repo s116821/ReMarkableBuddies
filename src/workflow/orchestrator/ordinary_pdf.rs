@@ -697,6 +697,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         )?;
         attempt.advance_pdf_evidence(ledger, &expected, evidence.root())?;
         if source.book.is_none() && self.workflow.opened_submission().is_some() {
+            source.check_deadline()?;
             self.workflow.render_resident_answer(
                 ledger,
                 conversation,
@@ -706,6 +707,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 },
                 attempt.resident_answer.as_ref(),
                 &mut || {
+                    source.check_deadline()?;
                     source.check_file()?;
                     evidence.with_current(ledger, || Ok(()))
                 },

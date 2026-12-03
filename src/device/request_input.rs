@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputProgress {
     Quiet,
@@ -67,7 +69,7 @@ impl RequestInput {
             timestamp_release,
             progress,
             |clock| InputObserver::open(corner.clone(), None, clock),
-            || std::thread::sleep(Duration::from_millis(10)),
+            || std::thread::sleep(INPUT_POLL_INTERVAL),
         )
     }
 

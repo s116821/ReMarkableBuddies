@@ -1572,6 +1572,30 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn confirm_displayed_question(
+        &mut self,
+        health: &mut ServiceHealth,
+        end: Instant,
+    ) -> Result<()> {
+        let opened = self
+            .opened_output
+            .as_mut()
+            .context("Reader page is no longer open")?;
+        let mut shown = opened
+            .question
+            .take()
+            .context("Reader question was not submitted")?;
+        let confirmed = shown.watch.confirm_question(&shown.typed, end, &mut || {
+            admitted_progress(end, || self.progress(health))
+        });
+        self.opened_output.as_mut().unwrap().question = Some(shown);
+        if confirmed.is_err() {
+            self.canceled = true;
+        }
+        confirmed.context("Buddy could not confirm the question on the open page")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn opened_page_is_new(&self) -> bool {
         self.opened_output
             .as_ref()
@@ -1886,6 +1910,15 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let question_on_page: Option<&str> = None;
         let append = question_on_page.is_some();
+        let showing_question =
+            already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
+        #[cfg(feature = "installed-resident-output")]
+        let end = if showing_question || append {
+            end.min(self.ordinary_book_deadline()?)
+        } else {
+            end
+        };
+        before(end)?;
         let reply;
         let output = match (question_on_page, text) {
             (
@@ -1968,22 +2001,9 @@ impl ResidentSourceOwner {
             self.canceled = true;
         }
         exact(&observed, &target)?;
-        #[cfg(feature = "installed-resident-output")]
-        if let Some(shown) = self
-            .opened_output
-            .as_mut()
-            .and_then(|opened| opened.question.as_mut())
-        {
-            // A save may arrive while the answer is in flight. A partial save of
-            // our own question is fine. Stop if the page changed in another way.
-            if let Err(error) = shown.watch.observe(&shown.typed) {
-                self.canceled = true;
-                return Err(
-                    error.context("Buddy conversation changed after the question was shown")
-                );
-            }
+        if !append {
+            before_effect()?;
         }
-        before_effect()?;
         admitted_progress(end, || self.progress(health))?;
         #[cfg(feature = "installed-resident-output")]
         let mut watch = match (text, association) {
@@ -2011,10 +2031,7 @@ impl ResidentSourceOwner {
             _ => None,
         };
         #[cfg(feature = "installed-resident-output")]
-        if already_open
-            && matches!(text, ResidentOutputText::ReaderQuestion { .. })
-            && watch.is_none()
-        {
+        if showing_question && watch.is_none() {
             // Without an original baseline, keep the existing single-write exchange.
             return Ok(Outcome::Unavailable);
         }
@@ -2050,11 +2067,21 @@ impl ResidentSourceOwner {
                 association.context("opened output binding absent")?,
             )?;
         }
+        #[cfg(feature = "installed-resident-output")]
+        if append {
+            self.confirm_displayed_question(health, end)?;
+            self.check_opened_binding(
+                ledger,
+                association.context("opened output binding absent")?,
+            )?;
+            before_effect()?;
+        }
         admitted_progress(end, || self.progress(health))?;
         #[cfg(feature = "installed-resident-output")]
         if let Some(opened) = &mut self.opened_output {
             opened.render_started = true;
         }
+        let mut check_question = || admitted_progress(end, &mut *before_effect);
         let mut lease = DevelopmentTargetLease {
             owner: self,
             health,
@@ -2062,6 +2089,7 @@ impl ResidentSourceOwner {
             runtime,
             end,
             steps: 0,
+            before_input: showing_question.then_some(&mut check_question),
         };
         let render_started = Instant::now();
         let _typed = renderer.render_output(output, &mut lease)?;
@@ -2133,6 +2161,7 @@ pub struct DevelopmentTargetLease<'a> {
     runtime: RuntimeIdentity,
     end: Instant,
     steps: usize,
+    before_input: Option<&'a mut dyn FnMut() -> Result<()>>,
 }
 impl DevelopmentTargetLease<'_> {
     pub fn current(&mut self) -> Result<()> {
@@ -2166,6 +2195,10 @@ impl DevelopmentTargetLease<'_> {
         let observed = self.owner.output_observe(self.health, self.end)?;
         super::resident_output::exact(&observed, &self.target)?;
         self.current()?;
+        if let Some(check) = self.before_input.as_mut() {
+            check()?;
+            self.current()?;
+        }
         self.steps += 1;
         let result = action(&mut || self.current());
         let closing = self.current();

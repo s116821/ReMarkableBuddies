@@ -54,6 +54,14 @@ pub(super) fn runtime_session(runtime: &RuntimeIdentity) -> String {
 pub trait ReaderSaveObservation {
     fn observe(&mut self, expected: &str)
         -> Result<Option<crate::conversation::SourceObservation>>;
+
+    /// Confirm the exact question on this visit before appending to it.
+    fn confirm_question(
+        &mut self,
+        expected: &str,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
 }
 
 pub enum SelectedConversationRequest {

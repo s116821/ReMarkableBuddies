@@ -2088,10 +2088,16 @@ fn check_shared_lower_right_submissions(
     Ok(())
 }
 
+struct QuestionDisplay {
+    writes: Rc<RefCell<Vec<String>>>,
+    scene: Rc<RefCell<Vec<String>>>,
+    previous: String,
+    edited: bool,
+}
+
 struct PageFirstModel {
     inner: SubmissionModel,
-    question_writes: Option<Rc<RefCell<Vec<String>>>>,
-    edit_while_answering: Option<Rc<RefCell<Vec<String>>>>,
+    question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
     switch_to_source: Option<std::path::PathBuf>,
     source_digest: Rc<RefCell<Option<String>>>,
@@ -2195,8 +2201,8 @@ impl crate::LLMEngine for PageFirstModel {
                 assert_eq!(self.reader_image_digests.take(), Some(images));
             }
         }
-        if let Some(writes) = &self.question_writes {
-            let writes = writes.borrow();
+        if let Some(display) = &self.question_display {
+            let writes = display.writes.borrow();
             if step < 3 {
                 assert!(writes.is_empty(), "do not present an unverified reading");
             } else if step == 3 {
@@ -2208,6 +2214,14 @@ impl crate::LLMEngine for PageFirstModel {
                 assert!(writes[0]
                     .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
                 assert!(!writes[0].contains("\nA:"));
+                if !Rc::ptr_eq(&display.scene, &display.writes) {
+                    let saved = if display.edited {
+                        "My new page text".to_owned()
+                    } else {
+                        format!("{}{}", display.previous, writes[0])
+                    };
+                    display.scene.borrow_mut().push(saved);
+                }
             }
         }
         if self.preference_file.is_some() {
@@ -2228,9 +2242,6 @@ impl crate::LLMEngine for PageFirstModel {
                 .all(|part| !part.contains(IN_FLIGHT_WRITER_EDIT)));
         }
         if self.inner.steps.get() == 3 {
-            if let Some(scene) = &self.edit_while_answering {
-                scene.borrow_mut().push("My new page text".into());
-            }
             if let Some(switch) = &self.switch_to_source {
                 std::fs::write(switch, [])?;
             }
@@ -2318,6 +2329,20 @@ pub(super) struct SavedScene {
 }
 
 impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
+    fn confirm_question(
+        &mut self,
+        expected: &str,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        progress()?;
+        ensure!(
+            Instant::now() < deadline && self.observe(expected)?.is_some(),
+            "fixture question save is not exact"
+        );
+        progress()
+    }
+
     fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
         let scene = self.scene.borrow();
         let saved = if self.immediate_writes {
@@ -2377,6 +2402,7 @@ enum SavedReadback {
     Exact,
     Edited,
     Missing,
+    ReplyOnly,
     StalePending,
     PriorSession,
 }
@@ -2420,6 +2446,7 @@ fn installed_reader_includes_only_the_exact_delayed_save_in_the_next_prompt() ->
         SavedReadback::Exact,
         SavedReadback::Edited,
         SavedReadback::Missing,
+        SavedReadback::ReplyOnly,
         SavedReadback::StalePending,
     ] {
         check_ordinary_submissions(
@@ -2776,10 +2803,12 @@ fn check_ordinary_submissions(
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
         let model = PageFirstModel {
-            question_writes: saved_readback.map(|_| written.clone()),
-            edit_while_answering: scene
-                .clone()
-                .filter(|_| saved_readback == Some(SavedReadback::EditedWhileAnswering)),
+            question_display: scene.clone().map(|scene| QuestionDisplay {
+                writes: written.clone(),
+                scene,
+                previous: previous.to_owned(),
+                edited: saved_readback == Some(SavedReadback::EditedWhileAnswering),
+            }),
             inner: SubmissionModel {
                 guidance: None,
                 submission,
@@ -3180,7 +3209,12 @@ fn check_ordinary_submissions(
                         };
                         scene.borrow_mut().push(saved);
                     }
-                    SavedReadback::Missing => {}
+                    SavedReadback::Missing => {} // Only the earlier question was saved.
+                    SavedReadback::ReplyOnly => {
+                        scene
+                            .borrow_mut()
+                            .push(format!("{previous}{}", written.borrow().last().unwrap()));
+                    }
                     SavedReadback::DuringRender | SavedReadback::EditedWhileAnswering => {
                         unreachable!()
                     }
