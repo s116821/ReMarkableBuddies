@@ -289,6 +289,89 @@ fn receipt(
     }
 }
 
+fn assert_single_saved_turn(ledger: &Ledger, expected: &Turn) {
+    let records = ledger.inspect(expected.conversation, false).unwrap();
+    let mut turns = records.iter().filter_map(|record| match record {
+        Record::Turn(turn) => Some(turn),
+        _ => None,
+    });
+    let saved = turns.next().unwrap();
+    assert_eq!(saved.id, expected.id);
+    assert_eq!(saved.text, expected.text);
+    assert!(turns.next().is_none());
+}
+
+#[test]
+fn typed_followup_is_saved_once_on_the_bound_page_and_survives_reopening() {
+    let fixture = Fixture::new();
+    let ledger = Ledger::new(fixture.open());
+    let conversation = create(&ledger);
+    let source = observation();
+    let document = source.document;
+    let source_page = source.page;
+    let conversation_page = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    ledger
+        .bind(
+            operation,
+            expected(&ledger, conversation),
+            ExpectedHeads::default(),
+            receipt(conversation, operation, source, conversation_page),
+        )
+        .unwrap();
+
+    let draft = "double that";
+    let mut user = turn(conversation, Mode::Reader, draft);
+    user.id = remarkable_reader_buddy::writer::stage(user.exchange, "composer-user");
+    let submit = |page| {
+        ledger.submit_composer_draft_at(
+            expected(&ledger, conversation),
+            user.clone(),
+            draft,
+            document,
+            page,
+            "current visit",
+        )
+    };
+    assert!(submit(source_page).is_err());
+    let saved = submit(conversation_page).unwrap();
+    assert_eq!(
+        saved.composer_visit(),
+        Some((document, conversation_page, "current visit"))
+    );
+    saved.check_current(&ledger).unwrap();
+    assert!(submit(conversation_page).is_err());
+
+    drop(ledger);
+    let reopened = Ledger::new(fixture.open());
+    assert!(saved.check_current(&reopened).is_err());
+    assert_single_saved_turn(&reopened, &user);
+}
+
+#[test]
+fn composer_losing_its_original_ack_keeps_exact_text_without_a_second_submission() {
+    let fixture = Fixture::new();
+    let ledger = Ledger::new(fixture.open());
+    let conversation = create(&ledger);
+    let draft = "  double that\nplease  ";
+    let mut user = turn(conversation, Mode::Reader, draft);
+    user.id = remarkable_reader_buddy::writer::stage(user.exchange, "composer-user");
+    let before = expected(&ledger, conversation);
+    ledger.store().set_fault(Fault::AfterCommit).unwrap();
+    assert!(ledger
+        .submit_composer_draft(before, user.clone(), draft)
+        .is_err());
+
+    drop(ledger);
+    let reopened = Ledger::new(fixture.open());
+    let committed = expected(&reopened, conversation);
+    assert!(reopened
+        .submit_composer_draft(committed.clone(), user.clone(), draft)
+        .is_err());
+    assert_eq!(expected(&reopened, conversation), committed);
+    assert_single_saved_turn(&reopened, &user);
+}
+
 #[test]
 fn atomic_page_claim_and_deleted_retry_never_resurrect() {
     let fixture = Fixture::new();
