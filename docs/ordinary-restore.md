@@ -1,10 +1,9 @@
 # Conditional ordinary archive restore
 
 The version 1 commands below add an [ordinary format-1 backup](ordinary-export.md)
-to an initialized Buddy store in unconfigured or local-only mode. For a notebook
-backup, use the [same-actor commands](#same-actor-notebook-archives) or the
-[replacement-tablet commands](#replacement-tablet-preview), depending on which
-tablet owns the backup.
+to an initialized Buddy store in unconfigured or local-only mode. Notebook
+backups have separate commands for the [original Buddy store](#same-actor-notebook-archives)
+and an [empty replacement store](#replacement-tablet-preview).
 
 Set `REMARKABLE_BUDDIES_CONFIG` to the explicit absolute configuration file. There
 is no `--config` flag, default selection or file-input fallback. Each operation
@@ -100,10 +99,12 @@ or single cumulative I/O budget for the entire invocation is claimed.
 ## Replacement tablet (preview)
 
 In Manager, download and verify an isolated backup made after using Buddy with
-a notebook. Connect the replacement tablet over USB and initialize its empty
-Buddy storage with its own identity. Manager uses version 3 when the backup
-belongs to a different Buddy device identity. The replacement keeps its identity
-and credentials, and imported records retain their original authors.
+a notebook and connect the destination tablet over USB. For format 6, Manager
+compares the archive's original actor ID with the actor ID of the destination
+Buddy store. A match uses version 2. A different ID uses version 3 and requires
+an initialized, empty store in unconfigured or local-only mode. A newly initialized
+store can have a different ID even on the same tablet. The destination keeps
+its identity and credentials, and imported records retain their original authors.
 
 Version 3 takes the complete, data-only format-6 notebook archive from the
 isolated backup. Its source path on the destination tablet is the staged
@@ -122,5 +123,6 @@ Prepare reads `{"restore_version":3,"operation":"<new UUID>","source":"<absolute
 from stdin. Review its preview before applying. Pass the same `source` and
 the complete returned `data.intent` as `intent` to Apply. If the reply is lost,
 pass those same two fields to Status. `desired-generation-observed` confirms
-the saved state on disk. Reopen Buddy to check the restored history and media.
+the saved state on disk. Reopen Buddy to check its imported history and archived
+media. The tablet's native reMarkable notebooks are restored separately.
 [Replacement restore contract](https://github.com/s116821/ReMarkableBuddiesDocs/blob/d63f0a86ba5f867254221159e563caca70573456/openspec/changes/document-scoped-buddy-sync/design.md#L13-L17)
