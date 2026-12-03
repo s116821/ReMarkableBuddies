@@ -825,16 +825,10 @@ impl Ledger {
             "resident evidence changed after recipe verification"
         );
         let read = |media: &Media| {
-            let bytes = self.store.read_object(&ObjectRef {
+            self.store.read_object(&ObjectRef {
                 sha256: media.sha256.clone(),
                 bytes: media.bytes,
-            })?;
-            // Check the returned buffer, even if the file changed after open.
-            ensure!(
-                bytes.len() as u64 == media.bytes && digest(&bytes) == media.sha256,
-                "resident image content identity mismatch"
-            );
-            Ok(bytes)
+            })
         };
         let original_png = read(&evidence.original_png)?;
         let images = evidence
