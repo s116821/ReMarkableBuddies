@@ -639,14 +639,16 @@ impl InputObserver {
     }
 
     #[cfg(test)]
-    pub(super) fn replay_corner_release(other_device: Vec<super::owned_pen_window::Event>) -> Self {
+    pub(super) fn replay_corner_release(
+        held: Duration,
+        other_device: Vec<super::owned_pen_window::Event>,
+    ) -> Self {
         let down = vec![(3, 57, 7), (3, 53, 1390), (3, 54, 15), (0, 0, 0)];
         let lift = vec![(3, 57, -1), (0, 0, 0)];
         let mut observer = Self::replay_request(vec![(true, down)]);
         observer.reducer = ContactReducer::new(TriggerCorner::LowerRight);
         assert!(observer.poll().unwrap().is_empty());
-        // The contact was observed at the beginning of a three-second hold.
-        observer.clock -= Duration::from_secs(3);
+        observer.clock -= held;
         observer.replay.as_mut().unwrap().batches = vec![(false, other_device), (true, lift)];
         observer
     }
