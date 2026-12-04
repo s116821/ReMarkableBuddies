@@ -2424,10 +2424,10 @@ impl ResidentRenderer for SavedSceneOutput {
                 .context("verified Reader question missing")?;
             assert_eq!(request.outcome, Outcome::Interpreted);
             assert_eq!(request.text.as_deref(), Some(question));
-            assert!(
-                !records.iter().any(|record| matches!(record,
-                    Record::RequestEvidence(evidence) if evidence.request_turn == request.id)),
-                "show the saved question before publishing the answer context"
+            assert_ne!(
+                crate::conversation::evidence::LAST_CONTEXT_REQUEST.get(),
+                Some(request.id),
+                "show the saved question before preparing the answer context"
             );
         }
         let typed = crate::workflow::resident_output::development::test_keyboard_text(
@@ -3166,6 +3166,12 @@ fn check_ordinary_submissions(
                 }
             ));
             if staged_question {
+                let prepared = crate::conversation::evidence::LAST_CONTEXT_REQUEST.get();
+                assert!(
+                    records.iter().any(|record| matches!(record,
+                    Record::RequestEvidence(evidence) if Some(evidence.request_turn) == prepared)),
+                    "the displayed request must then complete context preparation"
+                );
                 assert_eq!(written.borrow()[1], "\nA: Four.\n");
                 let display = written.borrow().concat();
                 assert_eq!(display.matches(&format!("Q: {QUESTION}")).count(), 1);
