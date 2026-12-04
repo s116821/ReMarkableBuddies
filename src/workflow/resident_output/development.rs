@@ -16,7 +16,6 @@ use crate::{
 };
 use anyhow::{ensure, Context};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{
     cell::RefCell,
     fs::{File, OpenOptions},
@@ -424,24 +423,10 @@ impl NativeOutputBackend {
         let root = Path::new("/home/root/.local/share/remarkable/xochitl");
         let content_path = root.join(format!("{}.content", facts.page().document));
         let raw = Self::read_native_file(&content_path, 1024 * 1024)?;
-        let content: Value = serde_json::from_slice(&raw)?;
-        if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
+        let content = crate::config::inspection::strict_json(&raw)?;
+        let Some(page) = source_page::ordinary_page(&content, facts, self.plan.is_none())? else {
             return Ok(false);
-        }
-        let pages = content["cPages"]["pages"]
-            .as_array()
-            .context("native page array absent")?;
-        if !source_page::order_matches(&content, pages, facts, self.plan.is_none())? {
-            return Ok(false);
-        }
-        let page_id = facts.page().page.to_string();
-        let page = pages
-            .iter()
-            .find(|p| p["id"] == page_id)
-            .context("native page absent")?;
-        if !source_page::eligible(&content, page, self.plan.is_none()) {
-            return Ok(false);
-        }
+        };
         let image = image::load_from_memory(pixels.png())?.into_rgba8();
         if image.dimensions() != (1404, 1872) {
             return Ok(false);
@@ -455,8 +440,9 @@ impl NativeOutputBackend {
                 })
             })
         };
-        let ordinary = match content["fileType"].as_str() {
-            Some("notebook")
+        use source_page::OrdinaryPage;
+        let ordinary = match page {
+            OrdinaryPage::Notebook
                 if self
                     .plan
                     .as_ref()
@@ -465,41 +451,17 @@ impl NativeOutputBackend {
                 let allow_missing_ink = blank_start_source && clear(110, 1720);
                 clear(110, 330) && Self::stable_ink_only(facts, allow_missing_ink)?
             }
-            Some("pdf")
+            OrdinaryPage::OriginalPdf | OrdinaryPage::InsertedPdfNote
                 if self
                     .plan
                     .as_ref()
                     .is_none_or(|plan| plan.recognize_original_pdf) =>
             {
-                let original_count = content["cPages"]["original"]["value"]
-                    .as_u64()
-                    .context("original PDF page count absent")?;
-                let mut redirects = std::collections::HashSet::new();
-                for candidate in pages
-                    .iter()
-                    .filter(|candidate| candidate.get("redir").is_some())
-                {
-                    let index = candidate["redir"]["value"]
-                        .as_u64()
-                        .context("invalid PDF redirect")?;
-                    if index >= original_count || !redirects.insert(index) {
-                        return Ok(false);
-                    }
+                let allow_missing_ink = page == OrdinaryPage::OriginalPdf;
+                // A stock inserted note also needs a clear header, visible body marks and saved ink.
+                if !allow_missing_ink && (!clear(110, 330) || clear(330, 1720)) {
+                    return Ok(false);
                 }
-                let allow_missing_ink = match page.get("redir") {
-                    Some(_) => true,
-                    // Stock Add note page produces an unredirected, untemplated
-                    // record. Require both saved ink and visible body marks.
-                    None if self.plan.is_none()
-                        && page.get("template").is_none()
-                        && !redirects.is_empty()
-                        && clear(110, 330)
-                        && !clear(330, 1720) =>
-                    {
-                        false
-                    }
-                    None => return Ok(false),
-                };
                 let path = root.join(format!("{}.pdf", facts.page().document));
                 let pdf = Self::read_native_file(&path, 16 * 1024 * 1024)?;
                 pdf.starts_with(b"%PDF-")
