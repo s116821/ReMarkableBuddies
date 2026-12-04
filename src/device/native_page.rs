@@ -235,6 +235,70 @@ pub(crate) struct NavigationMetadata {
     pub orientation: remarkable_open_sdk::navigation::gesture::Orientation,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(crate) fn is_format_one_pdf(content: &Value) -> bool {
+    content["fileType"] == "pdf"
+        && content.get("cPages").is_none()
+        && content["formatVersion"].as_u64() == Some(1)
+}
+
+/// A format-1 PDF stores page IDs and their original PDF indices in parallel arrays.
+/// The SDK supplies the current page and its order independently.
+#[cfg(all(
+    target_os = "linux",
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(crate) fn legacy_pdf_mapping(
+    content: &Value,
+    observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
+) -> Result<Option<(u64, u64)>> {
+    let count = content["originalPageCount"]
+        .as_u64()
+        .filter(|&count| count > 0)
+        .context("Invalid original PDF page count")?;
+    let pages = content["pages"]
+        .as_array()
+        .context("Missing format-1 PDF pages")?;
+    let redirects = content["redirectionPageMap"]
+        .as_array()
+        .context("Missing format-1 PDF redirects")?;
+    ensure!(
+        (1..=10000).contains(&pages.len())
+            && content["pageCount"].as_u64() == Some(pages.len() as u64)
+            && pages.len() == redirects.len()
+            && pages.len() == observed.order().len(),
+        "Invalid format-1 PDF page table"
+    );
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut current = None;
+    for ((page, redirect), live) in pages.iter().zip(redirects).zip(observed.order()) {
+        let id = page.as_str().context("Invalid format-1 PDF page ID")?;
+        ensure!(
+            id == live.to_string(),
+            "Original document page order changed"
+        );
+        let index = redirect.as_i64().context("Invalid format-1 PDF redirect")?;
+        if index == -1 {
+            continue; // Inserted note page without an underlying PDF page.
+        }
+        let index = u64::try_from(index).context("Invalid format-1 PDF redirect")?;
+        ensure!(
+            index < count && seen.insert(index),
+            "Invalid or repeated format-1 PDF redirect"
+        );
+        if *live == observed.page().page {
+            current = Some((count, index));
+        }
+    }
+    Ok(current)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn navigation_metadata(
     document: String,

@@ -232,29 +232,36 @@ fn retry_identity_conflicts_tombstones_and_stale_resolution_survive_restore() {
 fn corrupt_required_media_is_unavailable_not_empty_or_deleted() {
     let fixture = Fixture::new();
     let store = fixture.open();
-    let bytes = b"synthetic source media".to_vec();
-    let hash = digest(&bytes);
+    let bytes = b"synthetic source media";
+    let reference = ObjectRef {
+        sha256: digest(bytes),
+        bytes: bytes.len() as u64,
+    };
     let mut e = record(&store, Namespace::Source);
     e.media_descriptors.push(Media {
-        sha256: hash.clone(),
-        bytes: bytes.len() as u64,
+        sha256: reference.sha256.clone(),
+        bytes: reference.bytes,
         media_type: "application/octet-stream".into(),
     });
     store
-        .commit(vec![e.clone()], BTreeMap::from([(hash.clone(), bytes)]))
+        .commit(
+            vec![e.clone()],
+            BTreeMap::from([(reference.sha256.clone(), bytes.to_vec())]),
+        )
         .unwrap();
+    assert_eq!(store.read_object(&reference).unwrap().as_slice(), bytes);
     let generation: Uuid = files::json(&fixture.paths().data.join("CURRENT"), 128).unwrap();
-    fs::write(
-        fixture
-            .paths()
-            .data
-            .join("generations")
-            .join(generation.to_string())
-            .join("objects")
-            .join(hash),
-        b"corrupt",
-    )
-    .unwrap();
+    let path = fixture
+        .paths()
+        .data
+        .join("generations")
+        .join(generation.to_string())
+        .join("objects")
+        .join(&reference.sha256);
+    for size in [bytes.len(), bytes.len() + 1, bytes.len() - 1] {
+        fs::write(&path, vec![0; size]).unwrap();
+        assert!(store.read_object(&reference).is_err());
+    }
     drop(store);
     let reopened = fixture.open();
     assert_eq!(reopened.unavailable_commits().unwrap(), 1);
