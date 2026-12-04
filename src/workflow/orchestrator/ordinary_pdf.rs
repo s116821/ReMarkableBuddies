@@ -44,6 +44,7 @@ pub(super) fn acquire(
     workflow: &mut Workflow,
     local: Option<&Dispatch<'_>>,
 ) -> Result<Acquisition> {
+    let _timing = crate::measurement::Span::new("reader.source_capture");
     #[cfg(test)]
     if workflow
         .resident_source
