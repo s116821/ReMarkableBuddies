@@ -44,13 +44,25 @@ pub(super) fn ordinary_page(
                 .as_u64()
                 .context("original PDF page count absent")?;
             let mut redirects = std::collections::HashSet::new();
-            for redirect in pages.iter().filter_map(|candidate| candidate.get("redir")) {
+            for candidate in pages {
+                let Some(redirect) = candidate.get("redir") else {
+                    continue;
+                };
+                if installed && redirect.is_null() {
+                    continue;
+                }
                 let index = redirect["value"].as_u64().context("invalid PDF redirect")?;
-                if index >= count || !redirects.insert(index) {
+                if index >= count {
+                    return Ok(None);
+                }
+                if installed && candidate["deleted"]["value"] == true {
+                    continue;
+                }
+                if !redirects.insert(index) {
                     return Ok(None);
                 }
             }
-            if page.get("redir").is_some() {
+            if !page["redir"].is_null() {
                 Ok(Some(OrdinaryPage::OriginalPdf))
             } else if installed && page.get("template").is_none() && !redirects.is_empty() {
                 Ok(Some(OrdinaryPage::InsertedPdfNote))
@@ -68,9 +80,9 @@ fn order_matches(
     facts: &ReaderFacts,
     installed: bool,
 ) -> Result<bool> {
-    // A plain list with no ordering or deletion fields retains its exact SDK-order check.
+    let notebook = content["fileType"] == "notebook";
     if installed
-        && content["fileType"] == "notebook"
+        && (notebook || content["fileType"] == "pdf")
         && pages
             .iter()
             .any(|page| page.get("idx").is_some() || page.get("deleted").is_some())
@@ -79,18 +91,24 @@ fn order_matches(
         let mut seen_source = false;
         for entry in pages {
             if let Some(deleted) = entry.get("deleted") {
-                ensure!(
-                    deleted["value"].is_boolean(),
-                    "unknown notebook page deletion state"
-                );
+                ensure!(deleted["value"].is_boolean(), "unknown page deletion state");
             }
             if entry["id"]
                 .as_str()
                 .is_some_and(|id| id.eq_ignore_ascii_case(&page_id))
             {
-                ensure!(!seen_source, "duplicate selected notebook page");
+                ensure!(!seen_source, "duplicate selected page");
                 seen_source = true;
             }
+        }
+        // Unindexed PDF tables keep their saved array order.
+        if !notebook && pages.iter().all(|entry| entry.get("idx").is_none()) {
+            let visible = pages
+                .iter()
+                .filter(|entry| entry["deleted"]["value"] != true);
+            return Ok(visible
+                .map(|entry| entry["id"].as_str().unwrap_or_default())
+                .eq(facts.order().iter().map(ToString::to_string)));
         }
         let visible = crate::device::native_page::saved_page_order(content)?;
         return Ok(visible.len() == facts.order().len()
@@ -109,8 +127,7 @@ fn order_matches(
 
 fn eligible(content: &Value, page: &Value, installed: bool) -> bool {
     let notebook = content["fileType"] == "notebook";
-    let live = page.get("deleted").is_none()
-        || (installed && notebook && page["deleted"]["value"] == false);
+    let live = page.get("deleted").is_none() || (installed && page["deleted"]["value"] == false);
     live && (!notebook || (page["template"]["value"] == "Blank" && page.get("redir").is_none()))
 }
 
@@ -177,6 +194,18 @@ mod tests {
         assert_eq!(ordinary_page(&modern, &facts, false).unwrap(), None);
         modern["cPages"]["pages"][1]["template"] = json!({"value":"Blank"});
         assert_eq!(ordinary_page(&modern, &facts, true).unwrap(), None);
+
+        // This unindexed table retains array order even with explicit deletion flags.
+        modern["cPages"]["pages"][1] =
+            json!({"id": right.to_string(), "deleted": {"value": false}, "redir": {"value": 1}});
+        modern["cPages"]["pages"].as_array_mut().unwrap().insert(
+            1,
+            json!({"id": "00000000-0000-0000-0000-000000000004", "deleted": {"value": true}, "redir": {"value": 1}}),
+        );
+        assert_eq!(
+            ordinary_page(&modern, &facts, true).unwrap(),
+            Some(OrdinaryPage::OriginalPdf)
+        );
     }
 
     #[test]
@@ -279,12 +308,6 @@ mod tests {
         assert!(!matches_order(&content, &single, true).unwrap());
         assert!(!matches_order(&content, &observed(vec![neighbor, source]), true).unwrap());
         assert!(!matches_order(&content, &both, false).unwrap());
-        content["fileType"] = json!("pdf");
-        assert!(!matches_order(&content, &both, true).unwrap());
-        assert!(!eligible(&content, &source_row, true));
-        assert!(eligible(&content, &neighbor_row, true));
-        content["fileType"] = json!("notebook");
-
         for unknown in [Value::Null, json!({}), json!({"value": "unknown"})] {
             content["cPages"]["pages"][1]["deleted"] = unknown;
             assert!(matches_order(&content, &both, true).is_err());
