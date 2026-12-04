@@ -37,6 +37,14 @@ impl SubmittedUser {
         self.turn_revision
     }
 
+    pub(crate) fn prior_root(&self) -> &ExpectedHeads {
+        &self.prior_root
+    }
+
+    pub(crate) fn generation(&self) -> Uuid {
+        self.generation
+    }
+
     pub fn check_scope(
         &self,
         conversation: Uuid,
@@ -57,13 +65,14 @@ impl SubmittedUser {
             Weak::ptr_eq(&self.store, &Arc::downgrade(ledger.store())),
             "submission Store changed"
         );
-        ledger.store().check_head_pair(
+        ledger.store().with_current_heads(
             self.generation,
             Namespace::Conversation,
             [
                 (self.turn.conversation, self.root_revision),
                 (self.turn.id, self.turn_revision),
             ],
+            || (),
         )
     }
 
@@ -84,8 +93,7 @@ impl Ledger {
         user: Turn,
         draft: &str,
     ) -> Result<SubmittedUser> {
-        self.validate_composer_draft(&user, draft)?;
-        self.append_submitted_user(expected, user)
+        self.save_composer_draft(expected, user, draft, None)
     }
 
     /// Bind a fresh editor submission to the visit where the draft was read.
@@ -102,16 +110,21 @@ impl Ledger {
             !document.is_nil() && !page.is_nil() && !visit.trim().is_empty(),
             "composer page visit missing"
         );
-        self.validate_composer_draft(&user, draft)?;
         let origin = ComposerVisit {
             document,
             page,
             visit: visit.to_owned(),
         };
-        self.append_with_origin(expected, user, Some(origin))
+        self.save_composer_draft(expected, user, draft, Some(origin))
     }
 
-    fn validate_composer_draft(&self, user: &Turn, draft: &str) -> Result<()> {
+    fn save_composer_draft(
+        &self,
+        expected: ExpectedHeads,
+        user: Turn,
+        draft: &str,
+        origin: Option<ComposerVisit>,
+    ) -> Result<SubmittedUser> {
         ensure!(
             !draft.trim().is_empty() && !draft.contains('\0'),
             "invalid submitted composer text"
@@ -130,7 +143,7 @@ impl Ledger {
                 .is_empty(),
             "composer submission already retained"
         );
-        Ok(())
+        self.append_with_origin(expected, user, origin)
     }
 
     /// Save a new user message and return its original commit. Replayed or

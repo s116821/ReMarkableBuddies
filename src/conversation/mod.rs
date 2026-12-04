@@ -18,17 +18,22 @@ pub mod evidence;
 mod export;
 pub mod feedback;
 mod historical_association;
+pub(crate) mod marked_question;
 mod pending;
 #[cfg(test)]
-mod reader_dispatch;
-mod reader_plan;
+pub(crate) use pending::tests::{fixture_defer_pending_for_worker, fixture_pending_for_worker};
 #[cfg(test)]
-mod reader_uncertainty;
+mod reader_dispatch;
+pub(crate) mod reader_plan;
+pub(crate) mod reader_uncertainty;
 pub mod receiving;
 pub mod resolution;
 mod selected;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod selected_reader_prepare;
 mod selected_reader_write;
 mod selected_writer;
+pub(crate) mod shared;
 pub use selected_reader_write::{
     SelectedReaderAcknowledgment, SelectedReaderPublication, SelectedReaderText,
     SelectedReaderWrite,
@@ -37,6 +42,10 @@ pub use selected_writer::*;
 #[cfg(test)]
 mod selected_context_tests;
 mod settlement;
+pub mod target;
+pub mod target_command;
+pub(crate) mod target_source;
+pub use target_source::TargetChange;
 mod types;
 mod writer;
 mod writer_flow;
@@ -54,6 +63,7 @@ pub use historical_association::{
     HistoricalPageAssociationUnresolved,
 };
 pub use intent::*;
+pub use marked_question::MarkedQuestion;
 pub use notebook::ArchivedNormalizedSource;
 pub use pending::{
     PendingIntentPublication, PendingIntentRequest, PendingRequestConflict, SourceAdmission,
@@ -90,13 +100,31 @@ pub struct Ledger {
     store: Arc<Store>,
 }
 
-enum AttemptFact {
-    Explicit(AttemptReason),
-    ReaderPreparationFailed,
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
+pub(crate) struct PendingResidentReaderOutput {
+    pub(crate) acknowledgment: Acknowledgment,
+    #[cfg(feature = "installed-resident-output")]
+    revisions: Option<(Uuid, Uuid)>,
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl PendingResidentReaderOutput {
+    pub(crate) fn has_readback_pins(&self) -> bool {
+        self.revisions.is_some()
+    }
+}
+
+enum AdvanceReason {
+    Ordinary(AttemptReason),
+    ReaderFollowupPreparationFailed,
+    #[cfg(target_os = "linux")]
+    RestoredPageOutputUnavailable,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    SavedResidentReaderOutput,
+}
 impl Ledger {
-    fn complete_store(&self) -> Result<()> {
+    pub(crate) fn complete_store(&self) -> Result<()> {
         let unavailable_commits = self.store.unavailable_commits()?;
         if unavailable_commits != 0 {
             return Err(IncompleteStore {
@@ -145,9 +173,20 @@ impl Ledger {
             envelope_version: FORMAT,
             namespace,
             domain_schema_version: match &record {
+                Record::SourceTarget(_)
+                | Record::RegionSource(_)
+                | Record::TargetUse(_)
+                | Record::TargetState(_) => target::SCHEMA,
+                Record::Receipt(receipt) if receipt.marked_question.is_some() => {
+                    marked_question::SCHEMA
+                }
                 Record::Receipt(receipt) if receipt.admitted_intent.is_some() => INTENT_SCHEMA,
                 Record::OutcomeFact(fact) if fact.settlement.is_some() => INTENT_SCHEMA,
-                Record::Export(export) if export.attempt.is_some() => EXPORT_SCHEMA,
+                Record::Export(export)
+                    if export.attempt.is_some() || export.capacities.is_some() =>
+                {
+                    EXPORT_SCHEMA
+                }
                 Record::Binding(binding) if !binding.receipt.acquisition.is_inserted() => {
                     EXISTING_BINDING_SCHEMA
                 }
@@ -176,12 +215,27 @@ impl Ledger {
         ensure!(
             matches!(
                 envelope.domain_schema_version,
-                SCHEMA | INTENT_SCHEMA | notebook::NOTEBOOK_SOURCE_SCHEMA
+                SCHEMA
+                    | INTENT_SCHEMA
+                    | notebook::NOTEBOOK_SOURCE_SCHEMA
+                    | target::SCHEMA
+                    | marked_question::SCHEMA
             ),
             "unsupported conversation schema"
         );
         ensure!(envelope.kind == Kind::Value, "deleted conversation record");
         let record: Record = serde_json::from_value(envelope.payload.clone())?;
+        let target_record = matches!(
+            &record,
+            Record::SourceTarget(_)
+                | Record::RegionSource(_)
+                | Record::TargetUse(_)
+                | Record::TargetState(_)
+        );
+        ensure!(
+            (envelope.domain_schema_version == target::SCHEMA) == target_record,
+            "target schema/shape mismatch"
+        );
         if envelope.domain_schema_version == notebook::NOTEBOOK_SOURCE_SCHEMA {
             ensure!(
                 matches!(
@@ -229,10 +283,14 @@ impl Ledger {
                     && envelope.domain_schema_version == TEXT_SOURCE_SCHEMA,
                 "text source schema/shape mismatch"
             );
-        } else if matches!(&record, Record::Export(_)) {
+        } else if let Record::Export(export) = &record {
+            let schema = if export.attempt.is_some() || export.capacities.is_some() {
+                EXPORT_SCHEMA
+            } else {
+                SCHEMA
+            };
             ensure!(
-                (envelope.domain_schema_version == EXPORT_SCHEMA)
-                    == matches!(&record, Record::Export(e) if e.attempt.is_some()),
+                envelope.domain_schema_version == schema,
                 "export schema/shape mismatch"
             );
         } else if envelope.domain_schema_version == INTENT_SCHEMA {
@@ -244,6 +302,22 @@ impl Ledger {
         }
         let (id, namespace, conversation) = match &record {
             Record::Root(root) => (root.id, Namespace::Conversation, root.id),
+            Record::SourceTarget(value) => {
+                value.validate()?;
+                (value.id, Namespace::Source, value.conversation)
+            }
+            Record::RegionSource(value) => {
+                value.validate()?;
+                (value.id, Namespace::Source, value.conversation)
+            }
+            Record::TargetUse(value) => {
+                value.validate()?;
+                (value.id, Namespace::Conversation, value.conversation)
+            }
+            Record::TargetState(value) => {
+                value.validate()?;
+                (value.id, Namespace::Conversation, value.conversation)
+            }
             Record::RequestEvidence(fact) => {
                 fact.validate_shape()?;
                 (fact.id, Namespace::Conversation, fact.conversation)
@@ -327,7 +401,7 @@ impl Ledger {
                 (export.id, Namespace::ExportAssociation, export.conversation)
             }
             Record::Receipt(receipt) => {
-                intent::validate_receipt_schema(envelope.domain_schema_version, receipt)?;
+                marked_question::validate_receipt_shape(envelope, receipt)?;
                 ensure!(
                     crate::storage::valid_digest(&receipt.fingerprint)
                         && !receipt.acknowledgment.applied_root_revision.is_nil()
@@ -346,6 +420,8 @@ impl Ledger {
             "domain envelope identity mismatch"
         );
         let mut media = match &record {
+            Record::SourceTarget(value) => value.media(),
+            Record::RegionSource(value) => value.media(),
             Record::ArchivedNormalizedSource(source) => vec![source.media.clone()],
             Record::Source(source) => vec![source.image.clone()],
             Record::Capture(capture) => capture.facts.media()?,
@@ -454,15 +530,76 @@ impl Ledger {
         operation: Uuid,
         fingerprint: String,
         root: Envelope,
-        mut records: Vec<Envelope>,
+        records: Vec<Envelope>,
         binding: Option<Uuid>,
     ) -> Result<(WriteResult, bool)> {
+        self.publish_with_capture(
+            operation,
+            fingerprint,
+            root,
+            records,
+            binding,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_with_capture(
+        &self,
+        operation: Uuid,
+        fingerprint: String,
+        root: Envelope,
+        mut records: Vec<Envelope>,
+        binding: Option<Uuid>,
+        captured: Option<&crate::storage::captured::Captured>,
+        published: Option<&mut Vec<Envelope>>,
+        marked_question: Option<marked_question::MarkedQuestion>,
+    ) -> Result<(WriteResult, bool)> {
+        if self.store.source_target_generation()?.is_some() {
+            let users = records
+                .iter()
+                .filter_map(|e| match Self::decode(e) {
+                    Ok(Record::Turn(user))
+                        if e.parents.is_empty()
+                            && user.role == Role::User
+                            && matches!(user.outcome, Outcome::Prepared | Outcome::Interpreted) =>
+                    {
+                        Some(user)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            for user in users {
+                if records
+                    .iter()
+                    .any(|e| e.record_id == target::TargetUse::id(user.id))
+                {
+                    continue;
+                }
+                if user.mode == Mode::Reader
+                    && user.outcome == Outcome::Prepared
+                    && !user.sources.is_empty()
+                {
+                    records.extend(self.target_pending_records(&user)?);
+                } else {
+                    records.extend(self.target_inherited_records(&user)?);
+                }
+            }
+        }
         let ack = Acknowledgment {
             operation,
             conversation: root.record_id,
             records: records.iter().map(|e| e.record_id).collect(),
             applied_root_revision: root.revision_id,
             binding,
+        };
+        let root_revision = root.revision_id;
+        let fingerprint = if let Some(marked) = &marked_question {
+            marked.fingerprint(&ack)?
+        } else {
+            fingerprint
         };
         let receipt = self.envelope(
             Namespace::Conversation,
@@ -472,19 +609,43 @@ impl Ledger {
                 fingerprint: fingerprint.clone(),
                 acknowledgment: ack,
                 admitted_intent: None,
+                marked_question: marked_question.map(Box::new),
             }),
             vec![],
         )?;
         records.push(root);
         records.push(receipt);
-        let result = self.store.commit(records, BTreeMap::new());
+        if let Some(captured) = captured {
+            let (_, fresh) = self
+                .store
+                .commit_captured(captured, records.clone(), true)?;
+            ensure!(fresh, "Reader follow-up publication is historical");
+            let result = self
+                .replay(operation, &fingerprint)?
+                .context("publication receipt unavailable")?;
+            ensure!(
+                result.historical.applied_root_revision == root_revision,
+                "Reader follow-up publication receipt changed"
+            );
+            if let Some(published) = published {
+                *published = records;
+            }
+            return Ok((result, true));
+        }
+        let observed = published.map(|output| (output, records.clone()));
+        let result = self.store.commit_with_disposition(records, BTreeMap::new());
         // A committed-but-lost acknowledgment, or a concurrent identical winner,
         // is recognized before propagating stale-head/injected-error outcomes.
         if let Some(prior) = self.replay(operation, &fingerprint)? {
             // Ledger envelopes have fresh random revision/operation IDs above.
             // Only this call's successful commit is Fresh; an error after a
             // durable commit or a concurrent winner remains historical.
-            return Ok((prior, result.is_ok()));
+            let fresh = result.is_ok_and(|(_, changed)| changed)
+                && prior.historical.applied_root_revision == root_revision;
+            if let Some((output, records)) = observed.filter(|_| fresh) {
+                *output = records;
+            }
+            return Ok((prior, fresh));
         }
         result?;
         bail!("committed operation receipt unavailable")
@@ -547,7 +708,75 @@ impl Ledger {
         sources: Vec<ImageUse>,
         fingerprint: String,
     ) -> Result<WriteResult> {
+        self.append_unreplayed_target(operation, expected, turn, sources, fingerprint, None)
+    }
+    fn append_unreplayed_target(
+        &self,
+        operation: Uuid,
+        expected: ExpectedHeads,
+        turn: Turn,
+        sources: Vec<ImageUse>,
+        fingerprint: String,
+        about_user: Option<Uuid>,
+    ) -> Result<WriteResult> {
+        self.append_with_capture(
+            operation,
+            expected,
+            turn,
+            sources,
+            fingerprint,
+            about_user,
+            None,
+            false,
+        )
+    }
+
+    pub(super) fn append_followup(
+        &self,
+        operation: Uuid,
+        expected: ExpectedHeads,
+        turn: Turn,
+        captured: Option<&mut crate::storage::captured::Captured>,
+        about_user: Option<Uuid>,
+    ) -> Result<WriteResult> {
+        ensure!(
+            self.expected(Namespace::Conversation, Self::receipt_id(operation))?
+                .0
+                .is_empty(),
+            "Reader follow-up append is historical"
+        );
+        let sources: Vec<ImageUse> = vec![];
+        let fingerprint = if let Some(user) = about_user {
+            Self::fingerprint(&("append-target-answer-v1", &turn, user))?
+        } else {
+            Self::fingerprint(&("append", &turn, &sources))?
+        };
+        self.append_with_capture(
+            operation,
+            expected,
+            turn,
+            sources,
+            fingerprint,
+            about_user,
+            captured,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_with_capture(
+        &self,
+        operation: Uuid,
+        expected: ExpectedHeads,
+        turn: Turn,
+        sources: Vec<ImageUse>,
+        fingerprint: String,
+        about_user: Option<Uuid>,
+        captured: Option<&mut crate::storage::captured::Captured>,
+        fresh_only: bool,
+    ) -> Result<WriteResult> {
         Self::validate_append_input(&turn, &sources)?;
+        let turn_text = turn.text.clone();
         let (_, root) = match self.live_root(turn.conversation, Some(&expected)) {
             Ok(root) => root,
             Err(error) => {
@@ -555,19 +784,39 @@ impl Ledger {
                 // but before this root read. Recover only its exact receipt;
                 // changed operations and unrelated stale heads still refuse.
                 if let Some(prior) = self.replay(operation, &fingerprint)? {
+                    ensure!(!fresh_only, "Reader follow-up append is historical");
                     return Ok(prior);
                 }
                 return Err(error);
             }
         };
         let batch = self.prepare_append(expected, turn, sources, root)?;
-        self.publish(
+        let mut records = batch.records;
+        if let Some(user) = about_user {
+            records.extend(self.target_presentation_records(
+                user,
+                turn_text.as_deref().context("target answer text absent")?,
+            )?);
+        }
+        let mut published = Vec::new();
+        let (result, fresh) = self.publish_with_capture(
             operation,
             fingerprint,
             batch.root,
-            batch.records,
+            records,
             batch.binding,
-        )
+            captured.as_deref(),
+            Some(&mut published),
+            None,
+        )?;
+        ensure!(
+            !fresh_only || fresh,
+            "Reader follow-up append is historical or uncertain"
+        );
+        if let Some(capture) = captured {
+            capture.advance(published)?;
+        }
+        Ok(result)
     }
 
     fn validate_append_input(turn: &Turn, sources: &[ImageUse]) -> Result<()> {
@@ -622,6 +871,7 @@ impl Ledger {
                 Record::Source(source) => source.conversation,
                 Record::Capture(capture) => capture.conversation,
                 Record::NormalizedText(source) => source.conversation,
+                Record::RegionSource(source) => source.conversation,
                 Record::ArchivedNormalizedSource(source) => source.conversation,
                 Record::LegacyCapture(capture) => capture.conversation,
                 Record::DevelopmentCapture(capture) => capture.conversation,
@@ -1017,6 +1267,14 @@ impl Ledger {
                 turn.role == Role::Assistant && turn.text.is_some(),
                 "invalid generated draft"
             ),
+            Outcome::Clarification => ensure!(
+                turn.role == Role::Assistant
+                    && turn.mode == Mode::Writer
+                    && turn.text.is_some()
+                    && turn.sources.is_empty()
+                    && turn.correction_of.is_none(),
+                "invalid Writer clarification"
+            ),
             Outcome::Completed => {
                 let evidence = turn
                     .completion
@@ -1152,6 +1410,33 @@ impl Ledger {
             Some((capture, target)),
         )
     }
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn interpret_captured_pdf(
+        &self,
+        root: ExpectedHeads,
+        user: ExpectedHeads,
+        turn: Turn,
+        capture: Uuid,
+        selection: Option<&crate::analysis::ReaderSelection>,
+        prepared: &crate::storage::captured::Captured,
+        marked: Option<marked_question::PreparedMark>,
+    ) -> Result<(WriteResult, Vec<Envelope>)> {
+        let mut published = Vec::new();
+        let (result, _) = self.advance_with_capture(
+            Uuid::new_v4(),
+            root,
+            user,
+            turn,
+            None,
+            None,
+            selection.map(|selection| (capture, selection)),
+            Some(prepared),
+            marked,
+            Some(&mut published),
+        )?;
+        Ok((result, published))
+    }
     /// Fact-only outcome recording. Never renders, navigates or replays effects.
     pub fn record_attempt_outcome(
         &self,
@@ -1173,7 +1458,7 @@ impl Ledger {
             expected_root,
             expected_turn,
             turn,
-            Some(AttemptFact::Explicit(reason)),
+            Some(reason),
             None,
         )
     }
@@ -1185,40 +1470,313 @@ impl Ledger {
         mut request: Turn,
     ) -> Result<WriteResult> {
         ensure!(
-            request.role == Role::User
-                && request.mode == Mode::Reader
-                && request.outcome == Outcome::Interpreted
-                && request.id == crate::writer::stage(request.exchange, "reader-user"),
+            SubmittedUser::matches_reader(&request),
             "unexpected Reader follow-up"
         );
         request.outcome = Outcome::Failed;
-        self.advance_fact(
+        self.advance_with_capture(
             crate::writer::stage(request.exchange, "reader-failure"),
             expected_root,
             expected_turn,
             request,
-            Some(AttemptFact::ReaderPreparationFailed),
+            Some(AdvanceReason::ReaderFollowupPreparationFailed),
+            None,
+            None,
+            None,
+            None,
             None,
         )
+        .map(|(result, _)| result)
     }
 
+    #[cfg(target_os = "linux")]
+    /// Settle only the pending root from this live request after a confirmed
+    /// return to the source and a text refusal before insertion or typing.
+    pub(crate) fn record_restored_page_output_unavailable(
+        &self,
+        operation: Uuid,
+        pending_root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        turn: Turn,
+    ) -> Result<()> {
+        self.advance_with_capture(
+            operation,
+            pending_root,
+            expected_turn,
+            turn,
+            Some(AdvanceReason::RestoredPageOutputUnavailable),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
     fn advance_fact(
         &self,
         operation: Uuid,
         expected_root: ExpectedHeads,
         expected_turn: ExpectedHeads,
         turn: Turn,
-        attempt: Option<AttemptFact>,
+        reason: Option<AttemptReason>,
         resident_target: Option<(Uuid, &crate::analysis::ReaderSelection)>,
     ) -> Result<WriteResult> {
-        let (reason, local_reader_failure) = match attempt {
-            Some(AttemptFact::Explicit(reason)) => (Some(reason), false),
-            Some(AttemptFact::ReaderPreparationFailed) => {
-                (Some(AttemptReason::RequestFailed), true)
-            }
-            None => (None, false),
+        self.advance_with_capture(
+            operation,
+            expected_root,
+            expected_turn,
+            turn,
+            reason.map(AdvanceReason::Ordinary),
+            None,
+            resident_target,
+            None,
+            None,
+            None,
+        )
+        .map(|(result, _)| result)
+    }
+
+    pub(super) fn complete_followup(
+        &self,
+        operation: Uuid,
+        root: ExpectedHeads,
+        draft: ExpectedHeads,
+        turn: Turn,
+        captured: &crate::storage::captured::Captured,
+    ) -> Result<WriteResult> {
+        self.advance_with_capture(
+            operation,
+            root,
+            draft,
+            turn,
+            None,
+            None,
+            None,
+            Some(captured),
+            None,
+            None,
+        )
+        .map(|(result, _)| result)
+    }
+
+    fn attempt_outcome_id(operation: Uuid) -> Uuid {
+        Uuid::new_v5(
+            &Uuid::NAMESPACE_URL,
+            format!("urn:remarkable-buddies:outcome:v1:{operation}").as_bytes(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn record_resident_output_pending(
+        &self,
+        operation: Uuid,
+        root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        turn: Turn,
+    ) -> Result<PendingResidentReaderOutput> {
+        ensure!(
+            turn.role == Role::Assistant
+                && turn.mode == Mode::Reader
+                && turn.outcome == Outcome::ReconcileRequired,
+            "invalid pending resident Reader turn"
+        );
+        #[cfg(feature = "installed-resident-output")]
+        let turn_id = turn.id;
+        let mut published = Vec::new();
+        let (write, _) = self.advance_with_capture(
+            operation,
+            root,
+            expected_turn,
+            turn,
+            Some(AdvanceReason::Ordinary(AttemptReason::OutputPending)),
+            None,
+            None,
+            None,
+            None,
+            cfg!(feature = "installed-resident-output").then_some(&mut published),
+        )?;
+        #[cfg(feature = "installed-resident-output")]
+        let revisions = {
+            // The acknowledgment names record IDs. The original commit
+            // supplies their revisions independently of the outer operation.
+            let revision = |id| {
+                published
+                    .iter()
+                    .find(|head| head.namespace == Namespace::Conversation && head.record_id == id)
+                    .map(|head| head.revision_id)
+            };
+            revision(turn_id).zip(revision(Self::attempt_outcome_id(operation)))
         };
-        let fingerprint = if let Some((capture, selection)) = resident_target {
+        Ok(PendingResidentReaderOutput {
+            acknowledgment: write.historical,
+            #[cfg(feature = "installed-resident-output")]
+            revisions,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn complete_saved_reader_output(
+        &self,
+        original: &PendingResidentReaderOutput,
+        binding_revision: Uuid,
+        render_session: &str,
+        observation: SourceObservation,
+        answer: &str,
+    ) -> Result<()> {
+        // The page binding survives a restart. Each new answer belongs to the
+        // session that rendered it and must be observed in that same session.
+        ensure!(
+            observation.session == render_session,
+            "Reader save came from a different render session"
+        );
+        let pending = &original.acknowledgment;
+        let (draft_revision, fact_revision) = original
+            .revisions
+            .context("Reader save original revisions absent")?;
+        let captured = self
+            .store
+            .capture(pending.conversation, evidence::matches)?;
+        let head = |id| {
+            captured
+                .records
+                .iter()
+                .map(|(head, _)| head)
+                .find(|head| head.namespace == Namespace::Conversation && head.record_id == id)
+        };
+        let receipt =
+            head(Self::receipt_id(pending.operation)).context("Reader save receipt absent")?;
+        ensure!(
+            matches!(Self::decode(receipt)?, Record::Receipt(receipt)
+                if &receipt.acknowledgment == pending && receipt.admitted_intent.is_none())
+                && receipt.actor_id == self.store.actor_id,
+            "Reader save did not originate from this Store actor"
+        );
+        let binding = Self::binding_id(observation.document, observation.page);
+        let binding_head = head(binding).context("Reader save binding absent")?;
+        ensure!(
+            pending.binding == Some(binding)
+                && binding_head.revision_id == binding_revision
+                && matches!(Self::decode(binding_head)?, Record::Binding(saved)
+                    if saved.conversation == pending.conversation
+                        && saved.receipt.acquisition.is_inserted()
+                        && saved.receipt.evidence_origin == "installed-native-guarded-v1"
+                        && saved.receipt.observed_document == observation.document
+                        && saved.receipt.observed_page == observation.page
+                        && saved.receipt.source.capability_revision == observation.capability_revision
+                        && observation.content_revision.as_ref().is_some_and(|revision| revision != &saved.receipt.persisted_revision)),
+            "Reader save binding changed"
+        );
+        let fact_id = Self::attempt_outcome_id(pending.operation);
+        let fact = head(fact_id).context("Reader save pending fact absent")?;
+        let Record::OutcomeFact(fact_record) = Self::decode(fact)? else {
+            bail!("Reader save pending fact type differs");
+        };
+        ensure!(
+            fact.revision_id == fact_revision
+                && fact.actor_id == self.store.actor_id
+                && fact_record.conversation == pending.conversation
+                && fact_record.reason == AttemptReason::OutputPending
+                && fact_record.outcome == Outcome::ReconcileRequired
+                && fact_record.settlement.is_none()
+                && pending.records.contains(&fact_id)
+                && pending.records.contains(&fact_record.turn),
+            "Reader save pending fact differs"
+        );
+        let draft = head(fact_record.turn).context("Reader save pending draft absent")?;
+        let Record::Turn(mut turn) = Self::decode(draft)? else {
+            bail!("Reader save pending draft type differs");
+        };
+        ensure!(
+            draft.revision_id == draft_revision
+                && draft.actor_id == self.store.actor_id
+                && turn.conversation == pending.conversation
+                && turn.text.as_deref() == Some(answer),
+            "Reader save pending assistant changed"
+        );
+        turn.outcome = Outcome::Completed;
+        let now: u64 = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        turn.updated_ms = turn.updated_ms.max(now);
+        turn.completion = Some(CompletionEvidence {
+            native_operation: pending.operation,
+            exact_text: answer.into(),
+            procedure: observation.evidence_procedure.clone(),
+            observation,
+        });
+        self.advance_with_capture(
+            Uuid::new_v4(),
+            ExpectedHeads([pending.applied_root_revision].into()),
+            ExpectedHeads([draft.revision_id].into()),
+            turn,
+            Some(AdvanceReason::SavedResidentReaderOutput),
+            None,
+            None,
+            Some(&captured),
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_with_capture(
+        &self,
+        operation: Uuid,
+        expected_root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        turn: Turn,
+        reason: Option<AdvanceReason>,
+        target: Option<(&target_source::SourceFrame, &target::Candidate)>,
+        resident_target: Option<(Uuid, &crate::analysis::ReaderSelection)>,
+        captured: Option<&crate::storage::captured::Captured>,
+        marked: Option<marked_question::PreparedMark>,
+        published: Option<&mut Vec<Envelope>>,
+    ) -> Result<(WriteResult, Option<marked_question::FreshMarkedQuestion>)> {
+        #[cfg(target_os = "linux")]
+        let restored = matches!(&reason, Some(AdvanceReason::RestoredPageOutputUnavailable));
+        #[cfg(not(target_os = "linux"))]
+        let restored = false;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let saved = matches!(&reason, Some(AdvanceReason::SavedResidentReaderOutput));
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let saved = false;
+        let local_reader_failure = matches!(
+            &reason,
+            Some(AdvanceReason::ReaderFollowupPreparationFailed)
+        );
+        let reason = reason.and_then(|reason| match reason {
+            AdvanceReason::Ordinary(reason) => Some(reason),
+            AdvanceReason::ReaderFollowupPreparationFailed => Some(AttemptReason::RequestFailed),
+            #[cfg(target_os = "linux")]
+            AdvanceReason::RestoredPageOutputUnavailable => {
+                Some(AttemptReason::NativeOutputUnavailable)
+            }
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            AdvanceReason::SavedResidentReaderOutput => None,
+        });
+        let fingerprint = if let Some((frame, candidate)) = target {
+            frame.check(self)?;
+            if let Some((capture, selection)) = resident_target {
+                let resident = (capture, selection.center.normalized());
+                Self::fingerprint(&(
+                    "interpret-installed-source-target-v1",
+                    &turn,
+                    frame.source(),
+                    candidate,
+                    resident,
+                ))?
+            } else {
+                Self::fingerprint(&(
+                    "interpret-source-target-v1",
+                    &turn,
+                    frame.source(),
+                    candidate,
+                ))?
+            }
+        } else if let Some((capture, selection)) = resident_target {
             let target = (capture, selection.center.normalized());
             match selection.recognized_subject() {
                 Some(subject) => Self::fingerprint(&(
@@ -1239,8 +1797,19 @@ impl Ledger {
         } else {
             Self::fingerprint(&("advance", &turn))?
         };
-        if let Some(prior) = self.replay(operation, &fingerprint)? {
-            return Ok(prior);
+        if marked.is_some() {
+            ensure!(
+                self.store
+                    .value(Namespace::Conversation, Self::receipt_id(operation))?
+                    .is_none(),
+                "marked question interpretation is historical"
+            );
+        } else if let Some(prior) = self.replay(operation, &fingerprint)? {
+            ensure!(
+                captured.is_none(),
+                "Reader follow-up completion is historical"
+            );
+            return Ok((prior, None));
         }
         Self::validate_turn(&turn)?;
         let (_, mut root) = self.live_root(turn.conversation, Some(&expected_root))?;
@@ -1290,7 +1859,19 @@ impl Ledger {
             && original.text == turn.text
             && original.completion.is_none()
             && turn.completion.is_none()
-            && (local_reader_failure
+            && (original.id == crate::writer::stage(original.exchange, "composer-user")
+                && operation == crate::writer::stage(original.id, "composer-page-outcome")
+                && matches!(
+                    (&turn.outcome, &reason),
+                    (
+                        Outcome::Failed,
+                        Some(AttemptReason::NativeOutputUnavailable)
+                    ) | (
+                        Outcome::ReconcileRequired,
+                        Some(AttemptReason::DeviceUncertain)
+                    )
+                )
+                || local_reader_failure && turn.outcome == Outcome::Failed
                 || matches!(
                     (&turn.outcome, &reason),
                     (Outcome::Failed, Some(AttemptReason::ProviderFailure))
@@ -1307,8 +1888,27 @@ impl Ledger {
                     Some(AttemptReason::SubmittedUnverified | AttemptReason::DeviceUncertain),
                 )
             );
+        let restored_page_refusal = restored
+            && original.role == Role::Assistant
+            && original.mode == Mode::Reader
+            && original.outcome == Outcome::ReconcileRequired
+            && turn.outcome == Outcome::Failed;
+        let saved_reader_completion = saved
+            && captured.is_some()
+            && original.role == Role::Assistant
+            && original.mode == Mode::Reader
+            && original.outcome == Outcome::ReconcileRequired
+            && turn.outcome == Outcome::Completed;
         ensure!(
-            permitted || explicit_reconciliation || interpreted_reader_terminal,
+            if restored {
+                restored_page_refusal
+            } else if saved {
+                saved_reader_completion
+            } else if local_reader_failure {
+                interpreted_reader_terminal
+            } else {
+                permitted || explicit_reconciliation || interpreted_reader_terminal
+            },
             "invalid outcome transition; reconciliation is explicit"
         );
         if matches!(
@@ -1317,11 +1917,22 @@ impl Ledger {
         ) {
             ensure!(original.text == turn.text, "generated draft text changed");
         }
-        let outcome = turn.outcome.clone();
-        let turn_id = turn.id;
         let capture = resident_target
             .map(|(id, target)| self.interpreted_resident_capture(&turn, id, target))
             .transpose()?;
+        let target_records = target
+            .map(|(frame, candidate)| {
+                self.target_interpretation_records(&turn, frame, candidate, capture.as_ref())
+            })
+            .transpose()?;
+        let outcome = turn.outcome.clone();
+        let turn_id = turn.id;
+        let feedback = crate::conversation_feedback::composer_provider_reply(
+            operation,
+            &original.outcome,
+            &turn,
+            reason.as_ref(),
+        );
         root.updated_ms = turn.updated_ms;
         let binding = root.binding;
         let updated = self.envelope(
@@ -1331,20 +1942,27 @@ impl Ledger {
             Record::Turn(turn),
             vec![],
         )?;
-        let root = self.envelope(
-            Namespace::Conversation,
-            root.id,
-            expected_root,
-            Record::Root(root),
-            vec![],
-        )?;
-        let mut records = vec![updated];
+        let marked_question = marked.map(|mark| mark.bind(&updated)).transpose()?;
+        let (root, mut records) = if let Some(reply) = feedback {
+            let appended = self.prepare_append(expected_root, reply, vec![], root)?;
+            (appended.root, appended.records)
+        } else {
+            let root = self.envelope(
+                Namespace::Conversation,
+                root.id,
+                expected_root,
+                Record::Root(root),
+                vec![],
+            )?;
+            (root, Vec::new())
+        };
+        records.push(updated);
+        if let Some(target_records) = target_records {
+            records.extend(target_records);
+        }
         records.extend(capture);
         if let Some(reason) = reason {
-            let id = Uuid::new_v5(
-                &Uuid::NAMESPACE_URL,
-                format!("urn:remarkable-buddies:outcome:v1:{operation}").as_bytes(),
-            );
+            let id = Self::attempt_outcome_id(operation);
             records.push(self.envelope(
                 Namespace::Conversation,
                 id,
@@ -1360,11 +1978,81 @@ impl Ledger {
                 vec![],
             )?);
         }
-        self.publish(operation, fingerprint, root, records, binding)
+        if let Some((marked_question, ordinary)) = marked_question {
+            let mut marked_records = Vec::new();
+            let (result, fresh) = self.publish_with_capture(
+                operation,
+                fingerprint,
+                root,
+                records,
+                binding,
+                captured,
+                Some(&mut marked_records),
+                Some(marked_question),
+            )?;
+            ensure!(fresh, "marked question interpretation is historical");
+            let mut current = captured
+                .context("marked question lost captured ownership")?
+                .clone();
+            if let Some(published) = published {
+                published.extend(marked_records.iter().cloned());
+            }
+            current.advance(marked_records)?;
+            let receipt = current
+                .records
+                .iter()
+                .find(|(envelope, _)| {
+                    envelope.namespace == Namespace::Conversation
+                        && envelope.record_id == Self::receipt_id(operation)
+                })
+                .context("marked question receipt absent")?;
+            let mark = self.validate_marked_question(
+                &receipt.0,
+                result.historical.conversation,
+                &mut crate::storage::captured::ReadBudget::default(),
+            )?;
+            current.with_current(&self.store, || Ok(()))?;
+            let fresh = marked_question::FreshMarkedQuestion {
+                current,
+                operation,
+                root_revision: result.historical.applied_root_revision,
+                mark,
+                ordinary,
+            };
+            Ok((result, Some(fresh)))
+        } else if target.is_some() {
+            let (result, fresh) = self.publish_with_capture(
+                operation,
+                fingerprint,
+                root,
+                records,
+                binding,
+                captured,
+                published,
+                None,
+            )?;
+            ensure!(
+                fresh,
+                "target interpretation is historical; no continuation admitted"
+            );
+            Ok((result, None))
+        } else {
+            self.publish_with_capture(
+                operation,
+                fingerprint,
+                root,
+                records,
+                binding,
+                captured,
+                published,
+                None,
+            )
+            .map(|(result, _)| (result, None))
+        }
     }
     /// Historical receipt semantics shared by writes and selected inspection.
     /// Successful validation never reconstructs native qualification.
-    fn validate_binding_receipt(receipt: &BindingReceipt) -> Result<()> {
+    pub(crate) fn validate_binding_receipt(receipt: &BindingReceipt) -> Result<()> {
         ensure!(
             !receipt.operation.is_nil() && !receipt.conversation.is_nil(),
             "nil binding identity"
@@ -1630,14 +2318,18 @@ impl Ledger {
                 bail!("invalid export record");
             };
             association.validate_successor(&old)?;
-        } else if association.attempt.is_some() {
+        } else if association.attempt.is_some() || association.capacities.is_some() {
             ensure!(
                 association.outcome == Outcome::Prepared
                     && association.native_note.is_none()
-                    && association
-                        .attempt
+                    && (association.capacities.as_ref().is_some_and(|a| a
+                        .managed
                         .as_ref()
-                        .is_some_and(|a| a.action == ExportAction::Create),
+                        .is_none_or(|m| m.action == ExportAction::Create))
+                        || association
+                            .attempt
+                            .as_ref()
+                            .is_some_and(|a| a.action == ExportAction::Create)),
                 "new export requires fresh prepared create"
             );
         }
@@ -1678,12 +2370,27 @@ impl Ledger {
         let Record::Source(source) = Self::decode(&e)? else {
             bail!("invalid source record");
         };
-        self.live_root(source.conversation, None)?;
+        self.read_retained_image(
+            source.conversation,
+            &source.image,
+            source.width,
+            source.height,
+        )
+    }
+
+    pub(crate) fn read_retained_image(
+        &self,
+        conversation: Uuid,
+        media: &Media,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>> {
+        self.live_root(conversation, None)?;
         let bytes = self.store.read_object(&ObjectRef {
-            sha256: source.image.sha256.clone(),
-            bytes: source.image.bytes,
+            sha256: media.sha256.clone(),
+            bytes: media.bytes,
         })?;
-        Self::validate_image_bytes(&source.image, &bytes, source.width, source.height)?;
+        Self::validate_image_bytes(media, &bytes, width, height)?;
         Ok(bytes)
     }
     /// Exact chronological facts. Drafts and machine instructions are not visible turns.
@@ -1798,16 +2505,146 @@ impl Ledger {
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<ContextView> {
         Self::context_token_limit(selection, budget)?;
+        self.model_context_from_records(
+            self.inspect(conversation, false)?,
+            selection,
+            budget,
+            token_count,
+        )
+    }
+
+    /// Admit the most recent eligible turns as one explicit chronological range.
+    /// If that range exceeds the byte or provider budget, refuse the range intact.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn recent_model_turns(
+        &self,
+        conversation: Uuid,
+        budget: &ContextBudget,
+        token_count: impl Fn(&[Turn]) -> Result<usize>,
+    ) -> Result<Vec<Turn>> {
+        ensure!(budget.max_turns > 0, "empty recent context budget");
         let records = self.inspect(conversation, false)?;
-        Self::context_from_records(records, selection, budget, token_count, |media| {
-            self.store
-                .open_object(&ObjectRef {
-                    sha256: media.sha256.clone(),
-                    bytes: media.bytes,
+        let selection = {
+            let mut recent = records.iter().rev().filter_map(|record| match record {
+                Record::Turn(turn) if ContextPurpose::Model.admits(turn) => Some(turn.sequence),
+                _ => None,
+            });
+            if let Some(newest) = recent.next() {
+                Some(TurnRange {
+                    start: recent.take(budget.max_turns - 1).last().unwrap_or(newest),
+                    end_exclusive: newest
+                        .checked_add(1)
+                        .context("recent turn range overflow")?,
                 })
-                .is_ok()
+            } else {
+                None
+            }
+        };
+        Self::context_turns(
+            &records,
+            selection,
+            budget,
+            Some(&token_count),
+            ContextPurpose::Model,
+        )
+        .map(|(turns, _)| turns)
+    }
+
+    /// Build history as it stood before the submitted turn. A bound Reader
+    /// obtains its eligible page source separately.
+    pub(crate) fn reader_prior_context(
+        &self,
+        conversation: Uuid,
+        selection: Option<TurnRange>,
+        before: Option<u64>,
+        include_sources: bool,
+        budget: &ContextBudget,
+        token_count: impl Fn(&[Turn]) -> Result<usize>,
+    ) -> Result<ContextView> {
+        Self::context_token_limit(selection, budget)?;
+        let mut records = self.inspect(conversation, false)?;
+        if let Some(before) = before {
+            records
+                .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));
+        }
+        if include_sources {
+            return self.model_context_from_records(records, selection, budget, token_count);
+        }
+        let (turns, _) = Self::context_turns(
+            &records,
+            selection,
+            budget,
+            Some(&token_count),
+            ContextPurpose::Model,
+        )?;
+        Ok(ContextView {
+            turns,
+            ..Default::default()
         })
     }
+
+    fn model_context_from_records(
+        &self,
+        records: Vec<Record>,
+        selection: Option<TurnRange>,
+        budget: &ContextBudget,
+        token_count: impl Fn(&[Turn]) -> Result<usize>,
+    ) -> Result<ContextView> {
+        let mut context =
+            Self::context_from_records(records, selection, budget, token_count, |media| {
+                self.store
+                    .open_object(&ObjectRef {
+                        sha256: media.sha256.clone(),
+                        bytes: media.bytes,
+                    })
+                    .is_ok()
+            })?;
+        self.complete_target_view(&mut context)?;
+        Ok(context)
+    }
+    /// Read-only history includes Generated Writer bodies; model context keeps
+    /// its existing Completed/Interpreted filter and cannot select this recipe.
+    pub(crate) fn presentation_context(
+        &self,
+        conversation: Uuid,
+        budget: &ContextBudget,
+        token_count: impl Fn(&[Turn]) -> Result<usize>,
+    ) -> Result<ContextView> {
+        self.presentation_context_for(
+            conversation,
+            budget,
+            token_count,
+            ContextPurpose::Presentation,
+        )
+    }
+
+    fn presentation_context_for(
+        &self,
+        conversation: Uuid,
+        budget: &ContextBudget,
+        token_count: impl Fn(&[Turn]) -> Result<usize>,
+        purpose: ContextPurpose<'_>,
+    ) -> Result<ContextView> {
+        let records = self.inspect(conversation, false)?;
+        let mut context = Self::context_records_for(
+            records,
+            None,
+            budget,
+            Some(&token_count),
+            |media| {
+                self.store
+                    .open_object(&ObjectRef {
+                        sha256: media.sha256.clone(),
+                        bytes: media.bytes,
+                    })
+                    .is_ok()
+            },
+            purpose,
+        )?;
+        self.complete_target_view(&mut context)?;
+        Ok(context)
+    }
+
     pub(super) fn context_token_limit(
         selection: Option<TurnRange>,
         budget: &ContextBudget,
@@ -1845,12 +2682,46 @@ impl Ledger {
         token_count: Option<&TurnCounter<'_>>,
         media_available: impl Fn(&Media) -> bool,
     ) -> Result<ContextView> {
+        Self::context_records_for(
+            records,
+            selection,
+            budget,
+            token_count,
+            media_available,
+            ContextPurpose::Model,
+        )
+    }
+
+    fn context_turns(
+        records: &[Record],
+        selection: Option<TurnRange>,
+        budget: &ContextBudget,
+        token_count: Option<&TurnCounter<'_>>,
+        purpose: ContextPurpose<'_>,
+    ) -> Result<(Vec<Turn>, usize)> {
         let token_limit = Self::context_token_limit(selection, budget)?;
+        let opened_feedback: BTreeSet<_> = if matches!(purpose, ContextPurpose::Presentation) {
+            records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) if crate::conversation_feedback::is_opened_reply(turn) => {
+                        Some(turn.exchange)
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+
         let turns: Vec<Turn> = records
             .iter()
             .filter_map(|r| match r {
                 Record::Turn(t)
-                    if (t.outcome == Outcome::Completed || t.outcome == Outcome::Interpreted)
+                    if (purpose.admits(t)
+                        || (opened_feedback.contains(&t.exchange)
+                            && (t.role == Role::User
+                                || crate::conversation_feedback::is_opened_reply(t))))
                         && selection.is_none_or(|range| {
                             t.sequence >= range.start && t.sequence < range.end_exclusive
                         }) =>
@@ -1883,6 +2754,35 @@ impl Ledger {
                 .into());
             }
         }
+        Ok((turns, bytes))
+    }
+
+    fn context_records_for(
+        records: Vec<Record>,
+        selection: Option<TurnRange>,
+        budget: &ContextBudget,
+        token_count: Option<&TurnCounter<'_>>,
+        media_available: impl Fn(&Media) -> bool,
+        purpose: ContextPurpose<'_>,
+    ) -> Result<ContextView> {
+        let (turns, bytes) =
+            Self::context_turns(&records, selection, budget, token_count, purpose)?;
+        let turn_ids = turns.iter().map(|turn| turn.id).collect::<BTreeSet<_>>();
+        let target_uses = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::TargetUse(used) if turn_ids.contains(&used.turn) => Some((**used).clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let about_bytes = target_uses.iter().try_fold(bytes, |sum, used| {
+            sum.checked_add(used.about.as_ref().map_or(0, String::len))
+                .context("target context text overflow")
+        })?;
+        ensure!(
+            target_uses.len() <= budget.max_turns && about_bytes <= budget.max_text_bytes,
+            "target context budget exhausted"
+        );
         let source_ids = turns
             .iter()
             .flat_map(|t| t.sources.iter())
@@ -1890,6 +2790,7 @@ impl Ledger {
         let mut sources = Vec::new();
         let mut captures = Vec::new();
         let mut normalized_text = Vec::new();
+        let mut region_sources = Vec::new();
         let mut archived_sources = Vec::new();
         let mut legacy_captures = Vec::new();
         let mut development_captures = Vec::new();
@@ -1902,6 +2803,9 @@ impl Ledger {
                 }
                 Record::NormalizedText(source) if source_ids.contains(&source.id) => {
                     normalized_text.push(*source)
+                }
+                Record::RegionSource(source) if source_ids.contains(&source.id) => {
+                    region_sources.push(*source);
                 }
                 Record::ArchivedNormalizedSource(source) if source_ids.contains(&source.id) => {
                     archived_sources.push(*source)
@@ -1925,6 +2829,7 @@ impl Ledger {
                 + development_captures.len()
                 + resident_captures.len()
                 + normalized_text.len()
+                + region_sources.len()
                 + archived_sources.len()
                 == source_ids.len(),
             "source reference absent"
@@ -1942,6 +2847,9 @@ impl Ledger {
         }
         for capture in &legacy_captures {
             capture_media.extend(capture.media()?);
+        }
+        for region in &region_sources {
+            capture_media.extend(region.media());
         }
         for media in &capture_media {
             if !media_available(media) && !missing_media.contains(media) {
@@ -1961,6 +2869,9 @@ impl Ledger {
             }
         }
         Ok(ContextView {
+            targets: vec![],
+            target_uses,
+            region_sources,
             turns,
             sources,
             captures,
@@ -2034,6 +2945,10 @@ impl Ledger {
         let Record::Export(association) = Self::decode(&e)? else {
             bail!("invalid export association");
         };
+        ensure!(
+            association.capacities.is_none(),
+            "Capacities reconciliation requires an exact candidate ID"
+        );
         self.live_root(association.conversation, None)?;
         let mut notes = BTreeSet::new();
         for found in matches {
@@ -2059,3 +2974,23 @@ impl Ledger {
 
 #[cfg(test)]
 mod append_replay_tests;
+
+#[derive(Clone, Copy)]
+enum ContextPurpose<'a> {
+    Model,
+    Presentation,
+    Pair(&'a Turn),
+}
+
+impl ContextPurpose<'_> {
+    fn admits(self, turn: &Turn) -> bool {
+        matches!(
+            turn.outcome,
+            Outcome::Completed | Outcome::Interpreted | Outcome::Clarification
+        ) || (matches!(self, Self::Presentation | Self::Pair(_))
+            && turn.mode == Mode::Writer
+            && turn.role == Role::Assistant
+            && turn.outcome == Outcome::Generated)
+            || matches!(self, Self::Pair(draft) if turn == draft)
+    }
+}

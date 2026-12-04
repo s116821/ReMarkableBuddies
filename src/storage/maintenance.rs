@@ -57,12 +57,28 @@ fn read_record<T: DeserializeOwned>(
     }
 }
 
+fn owned_root(
+    root: &Path,
+    actor: Uuid,
+    budget: Option<&mut super::selection::SelectedReadBudget>,
+) -> Result<(), Refusal> {
+    directory(root)?;
+    let owner: Identity = read_record(&root.join("owner.json"), MAX_RECORD as u64, budget)?;
+    if owner.actor != actor || owner.format != FORMAT {
+        return Err(Refusal::Unsupported);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NotebookAdmission {
     Deny,
     Restore,
+    ReplacementRestore,
     Preferences,
     ReadyOrdinary,
+    SyncMode,
+    Handwriting,
 }
 
 // A definite empty regular directory or definite absence; never follow links.
@@ -92,7 +108,7 @@ pub(crate) struct ExistingCustody {
     pub(super) paths: StorePaths,
     pub(super) actor: Uuid,
     pub(super) generation: Uuid,
-    lease: Lease,
+    pub(super) lease: Lease,
 }
 
 impl ExistingCustody {
@@ -130,15 +146,7 @@ impl ExistingCustody {
             return Err(Refusal::Unsupported);
         }
         for root in [&paths.cache, &paths.credentials] {
-            directory(root)?;
-            let owner: Identity = read_record(
-                &root.join("owner.json"),
-                MAX_RECORD as u64,
-                budget.as_deref_mut(),
-            )?;
-            if owner.actor != identity.actor || owner.format != FORMAT {
-                return Err(Refusal::Unsupported);
-            }
+            owned_root(root, identity.actor, budget.as_deref_mut())?;
         }
         for child in ["generations", "quarantine", "sync"] {
             directory(&paths.data.join(child))?;
@@ -157,14 +165,63 @@ impl ExistingCustody {
 }
 
 impl Store {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn verify_drive_credential_root(&self) -> Result<(), Refusal> {
+        owned_root(&self.paths.credentials, self.actor_id, None)
+    }
+
     /// Retains one lease through caller maintenance. Does not create directories,
     /// repair markers, clean staging, publish capabilities or initialize a store.
     pub fn open_existing(paths: StorePaths) -> Result<Self, Refusal> {
         Self::open_existing_inner(paths, false)
     }
+    /// Read-only handwriting context custody. Validate existing formats so the
+    /// ordinary/local-domain leases can refuse selected state, never initialize,
+    /// repair, clean staging, publish capabilities or acquire mutation authority.
+    pub(crate) fn open_existing_for_handwriting(paths: StorePaths) -> Result<Self, Refusal> {
+        Self::open_existing_using(
+            paths,
+            true,
+            NotebookAdmission::Handwriting,
+            |_, _| Ok(()),
+            |store, generation| store.recover(generation),
+        )
+    }
+    /// Existing-only export reconciliation supports legacy and ready ordinary
+    /// notebook storage without importing or initializing another mode.
+    pub(crate) fn open_existing_for_export_reconciliation(
+        paths: StorePaths,
+    ) -> Result<Self, Refusal> {
+        Self::open_existing_using(
+            paths,
+            false,
+            NotebookAdmission::Preferences,
+            |_, _| Ok(()),
+            |store, generation| store.recover(generation),
+        )
+    }
+    /// Identity-only capture under the existing lease and generation admission.
+    /// The empty index has no export or payload authority. Exchange and status
+    /// must still open and recover the actual Store before any grant action.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn open_existing_for_capacities_capture(paths: StorePaths) -> Result<Self, Refusal> {
+        Self::open_existing_using(
+            paths,
+            false,
+            NotebookAdmission::Preferences,
+            |_, _| Ok(()),
+            |_, _| Ok(super::Index::default()),
+        )
+    }
     /// Opt-in mode maintenance only. Preserve legacy callers' format refusal.
     pub(crate) fn open_existing_for_mode(paths: StorePaths) -> Result<Self, Refusal> {
-        Self::open_existing_inner(paths, true)
+        Self::open_existing_using(
+            paths,
+            true,
+            NotebookAdmission::SyncMode,
+            |_, _| Ok(()),
+            |store, generation| store.recover(generation),
+        )
     }
     /// Selected archive custody only; no initialization or restore admission.
     pub(crate) fn open_existing_for_archive(paths: StorePaths) -> Result<Self, Refusal> {
@@ -206,6 +263,20 @@ impl Store {
             paths,
             false,
             NotebookAdmission::Restore,
+            |_, _| Ok(()),
+            |store, generation| store.recover(generation),
+        )
+    }
+    /// Replacement can start on format 1 before notebook preparation, or observe
+    /// the ready notebook generation after activation. Store restore owns the
+    /// clean-destination and archive provenance checks.
+    pub(crate) fn open_existing_for_replacement_restore(
+        paths: StorePaths,
+    ) -> Result<Self, Refusal> {
+        Self::open_existing_using(
+            paths,
+            false,
+            NotebookAdmission::ReplacementRestore,
             |_, _| Ok(()),
             |store, generation| store.recover(generation),
         )
@@ -281,51 +352,12 @@ impl Store {
             generation,
             lease,
         } = ExistingCustody::open(paths, admit, None)?;
-        let generation_root = paths.data.join("generations").join(generation.to_string());
-        files::safe_path(&generation_root.join(super::notebook_generation::MARKER))
-            .map_err(|_| Refusal::Unsupported)?;
-        let notebook = admission == NotebookAdmission::Restore
-            || record::<u32>(&generation_root.join("format.json"), 64)?
-                == super::notebook_generation::VERSION
-            || generation_root
-                .join(super::notebook_generation::MARKER)
-                .exists();
-        if admission == NotebookAdmission::ReadyOrdinary && !notebook {
-            return Err(Refusal::Unsupported);
-        }
-        if admission == NotebookAdmission::Deny && notebook {
-            // These are legacy maintenance admissions. Explicit notebook
-            // preparation/history/backup use their separately validated APIs.
-            return Err(Refusal::Unsupported);
-        }
-        for path in [
-            &generation_root,
-            &generation_root.join("objects"),
-            &generation_root.join("commits"),
-        ] {
-            directory(path)?;
-        }
-        if notebook {
-            super::notebook_generation::validate_ready(&paths, actor, generation)
-                .map_err(|_| Refusal::Unsupported)?;
-        } else if selected_aware {
-            super::selection::validate_generation(&generation_root, actor, generation)
-                .map_err(|_| Refusal::Unsupported)?;
-        } else if record::<u32>(&generation_root.join("format.json"), 64)? != FORMAT {
-            return Err(Refusal::Unsupported);
-        }
-        let notebook_preferences = notebook
-            && matches!(
-                admission,
-                NotebookAdmission::Preferences | NotebookAdmission::ReadyOrdinary
-            );
-        if notebook_preferences {
-            empty_if_present(&generation_root.join("selections"))?;
-            empty_if_present(&generation_root.join("selection-history"))?;
-        }
+        let notebook_preferences =
+            admit_generation(&paths, actor, generation, selected_aware, admission)?;
         let store = Self {
             paths,
             actor_id: actor,
+            runtime_policy: None,
             _lease: lease,
             inner: Mutex::new(Inner {
                 generation,
@@ -337,6 +369,7 @@ impl Store {
                 local_domain_handles: 0,
             }),
             wake: Mutex::new(None),
+            selected_checkpoint: std::sync::RwLock::new(()),
             export_active: std::sync::atomic::AtomicBool::new(false),
             writer_active: std::sync::atomic::AtomicBool::new(false),
         };
@@ -357,5 +390,122 @@ impl Store {
             return Err(Refusal::Unsupported);
         }
         Ok(store)
+    }
+}
+
+fn admit_generation(
+    paths: &StorePaths,
+    actor: Uuid,
+    generation: Uuid,
+    selected_aware: bool,
+    admission: NotebookAdmission,
+) -> Result<bool, Refusal> {
+    let generation_root = paths.data.join("generations").join(generation.to_string());
+    files::safe_path(&generation_root.join(super::notebook_generation::MARKER))
+        .map_err(|_| Refusal::Unsupported)?;
+    let format = record::<u32>(&generation_root.join("format.json"), 64)?;
+    let notebook = admission == NotebookAdmission::Restore
+        || format == super::notebook_generation::VERSION
+        || generation_root
+            .join(super::notebook_generation::MARKER)
+            .exists();
+    if admission == NotebookAdmission::ReadyOrdinary && !notebook {
+        return Err(Refusal::Unsupported);
+    }
+    if admission == NotebookAdmission::Deny && notebook {
+        // These are legacy maintenance admissions. Explicit notebook
+        // preparation/history/backup use their separately validated APIs.
+        return Err(Refusal::Unsupported);
+    }
+    let base = super::target_generation::base_version(&generation_root)
+        .map_err(|_| Refusal::Unsupported)?;
+    if admission == NotebookAdmission::SyncMode
+        && notebook
+        && base != super::compound_generation::VERSION
+        && !(format == super::target_generation::VERSION
+            && base == super::notebook_generation::VERSION)
+    {
+        return Err(Refusal::Unsupported);
+    }
+    for path in [
+        &generation_root,
+        &generation_root.join("objects"),
+        &generation_root.join("commits"),
+    ] {
+        directory(path)?;
+    }
+    if base == super::compound_generation::VERSION {
+        if admission != NotebookAdmission::SyncMode {
+            return Err(Refusal::Unsupported);
+        }
+        super::compound_generation::validate_ready(paths, actor, generation)
+            .map_err(|_| Refusal::Unsupported)?;
+    } else if notebook {
+        super::notebook_generation::validate_ready(paths, actor, generation)
+            .map_err(|_| Refusal::Unsupported)?;
+    } else if selected_aware {
+        super::selection::validate_generation(&generation_root, actor, generation)
+            .map_err(|_| Refusal::Unsupported)?;
+    } else if format != FORMAT {
+        return Err(Refusal::Unsupported);
+    }
+    let notebook_preferences = notebook
+        && matches!(
+            admission,
+            NotebookAdmission::Preferences
+                | NotebookAdmission::ReadyOrdinary
+                | NotebookAdmission::Handwriting
+        );
+    if notebook_preferences {
+        empty_if_present(&generation_root.join("selections"))?;
+        empty_if_present(&generation_root.join("selection-history"))?;
+    }
+    Ok(notebook_preferences)
+}
+
+#[cfg(target_os = "linux")]
+impl Store {
+    pub(super) fn admit_live_personalization(&self, inner: &Inner) -> Result<(), Refusal> {
+        use std::os::unix::fs::MetadataExt;
+
+        let lock = self.paths.data.join("store.lock");
+        files::safe_path(&lock).map_err(|_| Refusal::Unsupported)?;
+        let active = fs::symlink_metadata(lock).map_err(|_| Refusal::Unavailable)?;
+        let held = self._lease.0.metadata().map_err(|_| Refusal::Unavailable)?;
+        if !active.is_file() || (active.dev(), active.ino()) != (held.dev(), held.ino()) {
+            return Err(Refusal::Unsupported);
+        }
+        let identity: Identity = record(&self.paths.data.join("identity.json"), MAX_RECORD as u64)?;
+        if identity.actor != self.actor_id || identity.format != FORMAT {
+            return Err(Refusal::Unsupported);
+        }
+        owned_root(&self.paths.cache, self.actor_id, None)?;
+        owned_root(&self.paths.credentials, self.actor_id, None)?;
+        for child in ["generations", "quarantine", "sync"] {
+            directory(&self.paths.data.join(child))?;
+        }
+        if record::<Uuid>(&self.paths.data.join("CURRENT"), 128)? != inner.generation {
+            return Err(Refusal::Unsupported);
+        }
+        let notebook = admit_generation(
+            &self.paths,
+            self.actor_id,
+            inner.generation,
+            false,
+            NotebookAdmission::Preferences,
+        )?;
+        if inner.index.unavailable != 0
+            || (notebook
+                && (inner
+                    .index
+                    .manifests
+                    .values()
+                    .any(|m| m.scope != super::Scope::LocalTransaction)
+                    || !super::sync::mode::ordinary_local(self)
+                        .map_err(|_| Refusal::Unsupported)?))
+        {
+            return Err(Refusal::Unsupported);
+        }
+        Ok(())
     }
 }

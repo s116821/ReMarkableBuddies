@@ -282,7 +282,17 @@ pub struct Screenshot {
     identity: Option<CaptureIdentity>,
 }
 
+#[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+thread_local! {
+    static READER_IMAGE_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Screenshot {
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn reader_image_derivations() -> usize {
+        READER_IMAGE_DERIVATIONS.get()
+    }
+
     /// Pure conversion only. The parent must first preserve producer exit zero
     /// and the complete frame hash, and enforce its nonce/deadline/native gates.
     /// No process lookup, device detection, native pointer parsing or memory read.
@@ -1079,6 +1089,8 @@ impl Screenshot {
     /// Pure local preparation from a validated owned PNG; no framebuffer/device query.
     /// Uses the same overview normalization and native detail-strip recipe as Reader.
     pub(crate) fn reader_images_from_owned_png(png: &[u8]) -> Result<Vec<Vec<u8>>> {
+        #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+        READER_IMAGE_DERIVATIONS.set(READER_IMAGE_DERIVATIONS.get() + 1);
         let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png)?;
         let native = match decoded {
             image::DynamicImage::ImageLuma8(_) | image::DynamicImage::ImageRgba8(_) => decoded,

@@ -8,6 +8,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+mod live;
+#[cfg(target_os = "linux")]
+pub use live::{start_live, LivePersonalization};
+
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_IO_BYTES: usize = 128 * 1024;
 
@@ -50,12 +55,12 @@ impl Personalization {
     }
     pub fn snapshot(&self) -> Result<PersonalizationSnapshot> {
         self.validate()?;
-        Ok(PersonalizationSnapshot(self.clone()))
+        Ok(PersonalizationSnapshot(std::sync::Arc::new(self.clone())))
     }
 }
 /// Immutable validated preference; callers must keep it separate from authority.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PersonalizationSnapshot(Personalization);
+pub struct PersonalizationSnapshot(std::sync::Arc<Personalization>);
 impl PersonalizationSnapshot {
     pub fn schema_version(&self) -> u32 {
         self.0.schema_version
@@ -71,7 +76,7 @@ pub(crate) fn receiving_prompt_part(text: &str) -> String {
     )
 }
 
-#[derive(Clone, Copy, Debug, Serialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Operation {
     Inspect,
@@ -79,7 +84,7 @@ pub enum Operation {
     Disable,
     Clear,
 }
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
     Ok,
@@ -137,7 +142,7 @@ struct Set {
     enabled: bool,
     text: String,
 }
-fn load(path: &Path) -> Result<(Config, serde_json::Value, String)> {
+pub(super) fn load(path: &Path) -> Result<(Config, serde_json::Value, String)> {
     let bytes = files::read(path, MAX_RECORD as u64)?;
     let (config, raw) = inspection::document(&bytes)
         .map_err(|_| anyhow::anyhow!("invalid configuration document"))?;
@@ -154,6 +159,125 @@ fn run_with(
     path: Option<PathBuf>,
     input: &mut impl Read,
     publish: impl FnOnce(&Store, &Path, &str, &[u8]) -> ConfigPublication,
+) -> Report {
+    run_offline(operation, path, input, false, publish)
+}
+
+pub fn run_command(operation: Operation, path: Option<PathBuf>, input: &mut impl Read) -> Report {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os(live::OPT_IN).as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return run_negotiated(operation, path, input);
+    }
+    run(operation, path, input)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_negotiated(
+    operation: Operation,
+    path: Option<PathBuf>,
+    input: &mut impl Read,
+) -> Report {
+    run_offline(operation, path, input, true, Store::replace_config_document)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fixture_save_live(path: &Path, text: &str) -> Result<()> {
+    fixture_edit_live(path, Operation::Set, Some(text))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn fixture_edit_live(
+    path: &Path,
+    operation: Operation,
+    text: Option<&str>,
+) -> Result<()> {
+    let bytes = files::read(path, MAX_RECORD as u64)?;
+    let mut input = serde_json::json!({
+        "contract_version": 1,
+        "expected_config_sha256": digest(&bytes),
+    });
+    if let Some(text) = text {
+        input["enabled"] = true.into();
+        input["text"] = text.into();
+    }
+    let report = run_negotiated(
+        operation,
+        Some(path.to_owned()),
+        &mut serde_json::to_vec(&input)?.as_slice(),
+    );
+    ensure!(
+        report.status == Status::Ok
+            && report.disk_reload_verified
+            && report.runtime_activation == "next-request",
+        "fixture live personalization save failed: {:?}",
+        report.status
+    );
+    Ok(())
+}
+
+fn run_offline(
+    operation: Operation,
+    path: Option<PathBuf>,
+    input: &mut impl Read,
+    forward: bool,
+    publish: impl FnOnce(&Store, &Path, &str, &[u8]) -> ConfigPublication,
+) -> Report {
+    run_edit(
+        operation,
+        path,
+        input,
+        |config, path, expected, target, raw| {
+            use crate::storage::maintenance::Refusal;
+            let store = match Store::open_existing_for_personalization(config.paths.clone()) {
+                Ok(store) => store,
+                Err(refusal) => {
+                    #[cfg(target_os = "linux")]
+                    if refusal == Refusal::Busy && forward {
+                        return Err(live::forward(operation, path, raw));
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = (forward, raw);
+                    return Err(Report::new(
+                        operation,
+                        match refusal {
+                            Refusal::Busy => Status::Busy,
+                            Refusal::Unsupported => Status::Unsupported,
+                            Refusal::Unavailable => Status::Unavailable,
+                        },
+                    ));
+                }
+            };
+            let revision = verified(operation, publish(&store, path, expected, target))?;
+            Ok(Published {
+                revision,
+                activation: "restart-required",
+                _offline_owner: Some(store),
+            })
+        },
+    )
+}
+
+fn verified(operation: Operation, publication: ConfigPublication) -> Result<String, Report> {
+    match publication {
+        ConfigPublication::Verified(hash) => Ok(hash),
+        // Keep the existing generic failure for possible publication without a receipt.
+        ConfigPublication::Conflict | ConfigPublication::Refused | ConfigPublication::Unknown => {
+            Err(Report::new(operation, Status::Failed))
+        }
+    }
+}
+
+struct Published {
+    revision: String,
+    activation: &'static str,
+    _offline_owner: Option<Store>,
+}
+
+fn run_edit(
+    operation: Operation,
+    path: Option<PathBuf>,
+    input: &mut impl Read,
+    submit: impl FnOnce(&Config, &Path, &str, &[u8], &[u8]) -> Result<Published, Report>,
 ) -> Report {
     let Some(path) = path else {
         return Report::new(operation, Status::Unavailable);
@@ -211,21 +335,6 @@ fn run_with(
         if expected != revision {
             return Report::new(operation, Status::Conflict);
         }
-        // Shared storage owns admission and keeps the same lease through readback.
-        let store = match Store::open_existing_for_personalization(config.paths.clone()) {
-            Ok(store) => store,
-            Err(refusal) => {
-                use crate::storage::maintenance::Refusal;
-                return Report::new(
-                    operation,
-                    match refusal {
-                        Refusal::Busy => Status::Busy,
-                        Refusal::Unsupported => Status::Unsupported,
-                        Refusal::Unavailable => Status::Unavailable,
-                    },
-                );
-            }
-        };
         // Preserve every unrelated raw declaration instead of materializing
         // the defaults of a whole typed Config. Only this selected parent changes.
         document["personalization"] = match serde_json::to_value(&config.personalization) {
@@ -236,20 +345,15 @@ fn run_with(
             Ok(bytes) => bytes,
             Err(_) => return Report::new(operation, Status::Failed),
         };
-        let published = match publish(&store, &path, &expected, &target) {
-            ConfigPublication::Verified(hash) => hash,
-            // Preserve v1's existing generic failure after entering the writer.
-            // Even a lower-level conflict/refusal does not change that public
-            // mapping or turn a possible publication into rollback evidence.
-            ConfigPublication::Conflict
-            | ConfigPublication::Refused
-            | ConfigPublication::Unknown => return Report::new(operation, Status::Failed),
+        let published = match submit(&config, &path, &expected, &target, &raw) {
+            Ok(published) => published,
+            Err(report) => return report,
         };
         let (reloaded, _, observed) = match load(&path) {
             Ok(value) => value,
             Err(_) => return Report::new(operation, Status::Failed),
         };
-        if observed != published || reloaded.personalization != config.personalization {
+        if observed != published.revision || reloaded.personalization != config.personalization {
             return Report::new(operation, Status::Failed);
         }
         config = reloaded;
@@ -258,7 +362,7 @@ fn run_with(
             operation,
             status: Status::Ok,
             disk_reload_verified: true,
-            runtime_activation: "restart-required",
+            runtime_activation: published.activation,
             config_sha256: Some(observed),
             personalization: Some(config.personalization),
         };

@@ -1,14 +1,27 @@
+// Typed native image/intent ingress remains an explicit integration gap.
+pub(super) mod followup_research;
+#[allow(dead_code)]
+pub(crate) mod handwriting;
+mod typed_reader;
 use crate::{
     config::Config,
     conversation::{
-        ContextBudget, ExpectedHeads, Ledger, Mode, Outcome, Role, SourceObservation, Turn,
-        TurnRange,
+        evidence::FollowupEvidence, receiving::ReceivingBudget, resolution::SourceDirective,
+        ContextBudget, ExpectedHeads, Ledger, Mode, Outcome, Record, Role, SourceObservation,
+        SubmittedUser, Turn, TurnRange,
     },
     device::interaction::Interaction,
+    retrieval::{
+        notebook::{
+            NotebookSourceReceipt, NotebookText, OrderedNotebookImages, PageImage, SuppliedNotebook,
+        },
+        IndexKey, Provider,
+    },
     storage::{Namespace, Uuid},
     writer, LLMEngine,
 };
 use anyhow::{ensure, Result};
+pub(crate) use followup_research::FollowupResearch;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,14 +42,34 @@ impl RuntimeRoute {
     pub fn admits_startup(self, config: &Config) -> bool {
         config.reader_enabled() || (self == Self::OrdinaryLocal && config.admits_writer(false))
     }
+
+    pub(super) fn reader_trigger(self, config: &Config, events: &[Interaction]) -> bool {
+        config.reader_enabled()
+            && match self {
+                Self::OrdinaryLocal => matches!(
+                    events,
+                    [Interaction::Reader] | [Interaction::Invalidated, Interaction::Reader]
+                ),
+                Self::ExistingReader => events.contains(&Interaction::Reader),
+            }
+    }
 }
 
 pub struct Dispatch<'a> {
-    config: &'a Config,
+    pub(super) config: &'a Config,
     store: Arc<crate::storage::Store>,
     _local: Arc<crate::mode_maintenance::LocalDispatchLifetime>,
     memory: Option<Arc<crate::memory::LocalMemory>>,
-    blank_events: std::collections::BTreeSet<Uuid>,
+    #[cfg(target_os = "linux")]
+    regional_writer_model: Option<String>,
+    input_events: std::collections::BTreeSet<Uuid>,
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
+}
+
+enum ReaderInput<'a> {
+    Text(&'a str),
+    Submitted(Box<SubmittedUser>),
 }
 
 impl<'a> Dispatch<'a> {
@@ -47,9 +80,13 @@ impl<'a> Dispatch<'a> {
             "unified dispatch requires ordinary local configuration"
         );
         config.memory.validate()?;
-        let local = Arc::new(crate::mode_maintenance::admit_local_dispatch(
-            ledger.store(),
-        )?);
+        let store = ledger.store();
+        let local = Arc::new(match store.sync_mode_snapshot()?.mode {
+            Some(crate::storage::sync::mode::SyncMode::IsolatedBackup { .. }) => {
+                crate::mode_maintenance::admit_isolated_local_dispatch(store, config)?
+            }
+            _ => crate::mode_maintenance::admit_local_dispatch(store)?,
+        });
         let memory = if config.memory.enabled {
             Some(Arc::new(crate::memory::LocalMemory::admitted_local(
                 ledger.store().clone(),
@@ -67,8 +104,45 @@ impl<'a> Dispatch<'a> {
             store: ledger.store().clone(),
             _local: local,
             memory,
-            blank_events: Default::default(),
+            #[cfg(target_os = "linux")]
+            regional_writer_model: None,
+            input_events: Default::default(),
+            #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+            test_note_destination: None,
         })
+    }
+
+    pub(crate) fn handwriting_runtime(
+        &self,
+        ledger: &Ledger,
+    ) -> Result<Option<crate::handwriting::runtime::Runtime>> {
+        self.require_ledger(ledger)?;
+        crate::handwriting::runtime::Runtime::new(
+            self.config,
+            self.store.clone(),
+            self._local.clone(),
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn with_regional_writer_model(mut self, resolved_model: String) -> Self {
+        self.regional_writer_model = Some(resolved_model);
+        self
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn shared_source_writer_enabled(&self) -> bool {
+        self.admits(Mode::Writer, false) && self.regional_writer_model.is_some()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn regional_writer_settings(&self) -> Result<(&Config, &str)> {
+        ensure!(self.admits(Mode::Writer, false), "Writer disabled");
+        let model = self
+            .regional_writer_model
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("regional Writer model profile unavailable"))?;
+        Ok((self.config, model))
     }
 
     pub fn local_memory(&self) -> Option<Arc<crate::memory::LocalMemory>> {
@@ -86,11 +160,7 @@ impl<'a> Dispatch<'a> {
     /// This admits the existing capture trigger only. It does not supply page
     /// facts to typed follow-up or Writer operations.
     pub(crate) fn reader_trigger(&self, events: &[Interaction]) -> bool {
-        self.admits(Mode::Reader, false)
-            && matches!(
-                events,
-                [Interaction::Reader] | [Interaction::Invalidated, Interaction::Reader]
-            )
+        RuntimeRoute::OrdinaryLocal.reader_trigger(self.config, events)
     }
 
     pub(crate) fn admits(&self, receiver: Mode, external_export: bool) -> bool {
@@ -120,7 +190,7 @@ impl<'a> Dispatch<'a> {
             "conversation revision changed"
         );
         ensure!(
-            self.blank_events.len() < 4096 && self.blank_events.insert(admitted.operation),
+            self.input_events.len() < 4096 && self.input_events.insert(admitted.operation),
             "blank start event unavailable or already consumed"
         );
         open()
@@ -196,7 +266,7 @@ impl<'a> Dispatch<'a> {
             );
         }
         admitted.check(ledger, observe)?;
-        let preference = self.config.personalization_snapshot()?;
+        let preference = self.config.request_personalization()?;
         let mut canceled = || !observe().is_ok_and(|current| current == admitted.source);
         let (report, selection) = if let Some(provider) = self.memory.as_deref() {
             writer::run_receiving_with_memory(
@@ -228,7 +298,8 @@ impl<'a> Dispatch<'a> {
                 mode: Mode::Writer,
                 conversation: admitted.conversation,
                 root: selection.root,
-                source: admitted.source.clone(),
+                page: OutputPage::Unchanged(admitted.source.clone()),
+                followup: None,
             });
         Ok((report, output))
     }
@@ -242,138 +313,232 @@ impl<'a> Dispatch<'a> {
         admitted: &RequestScope,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PendingOutput> {
+        self.receive_reader(
+            ledger,
+            engine,
+            ReaderInput::Text(request),
+            history_range,
+            admitted,
+            observe,
+        )
+    }
+
+    /// The application input owner hands over one freshly committed turn.
+    pub(crate) fn reader_submitted(
+        &mut self,
+        ledger: &Ledger,
+        engine: &mut dyn LLMEngine,
+        submission: SubmittedUser,
+        history_range: Option<TurnRange>,
+        admitted: &RequestScope,
+        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+    ) -> Result<PendingOutput> {
+        self.receive_reader(
+            ledger,
+            engine,
+            ReaderInput::Submitted(Box::new(submission)),
+            history_range,
+            admitted,
+            observe,
+        )
+    }
+
+    fn receive_reader(
+        &mut self,
+        ledger: &Ledger,
+        engine: &mut dyn LLMEngine,
+        input: ReaderInput<'_>,
+        history_range: Option<TurnRange>,
+        admitted: &RequestScope,
+        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+    ) -> Result<PendingOutput> {
         use crate::conversation::{receiving::answer::AnswerRefusal, AttemptReason};
         use anyhow::Context;
 
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
-        ensure!(
-            !request.trim().is_empty() && request.len() <= 4096 && !request.contains('\0'),
-            "invalid Reader request"
-        );
-        admitted.check(ledger, observe)?;
-        let context = ledger.context_range(
-            admitted.conversation,
-            history_range,
-            &ContextBudget {
+        let (before, page) = match &input {
+            ReaderInput::Text(request) => {
+                ensure!(
+                    !request.trim().is_empty() && request.len() <= 4096 && !request.contains('\0'),
+                    "invalid Reader request"
+                );
+                admitted.check(ledger, observe)?;
+                (None, OutputPage::Unchanged(admitted.source.clone()))
+            }
+            ReaderInput::Submitted(submission) => {
+                SubmittedUser::require_reader(submission.turn())?;
+                submission.check_scope(
+                    admitted.conversation,
+                    admitted.operation,
+                    &admitted.root,
+                )?;
+                admitted.check_submitted_source(ledger, submission, observe)?;
+                submission.check_current(ledger)?;
+                (
+                    Some(submission.turn().sequence),
+                    OutputPage::AfterTypedReply(admitted.source.clone()),
+                )
+            }
+        };
+        let prepared = (|| -> Result<_> {
+            let preference = self.config.request_personalization()?;
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            let installed_binding = match ledger.inspect_page_association(
+                admitted.conversation,
+                admitted.source.document,
+                admitted.source.page,
+            )? {
+                crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(
+                    binding,
+                ) if binding.receipt().evidence_origin == "installed-native-guarded-v1" => {
+                    Some(binding)
+                }
+                _ => None,
+            };
+            #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+            let installed_binding: Option<
+                Box<crate::conversation::HistoricalPageAssociation>,
+            > = None;
+            let budget = ContextBudget {
                 max_text_bytes: 16 * 1024,
                 max_turns: 64,
                 provider_token_limit: Some(16 * 1024),
-            },
-            |turns| {
+            };
+            let count = |turns: &[Turn]| {
                 Ok(turns
                     .iter()
-                    .map(|t| t.text.as_ref().map_or(0, String::len))
+                    .map(|turn| turn.text.as_ref().map_or(0, String::len))
                     .sum())
-            },
-        )?;
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis()
-            .try_into()?;
-        let user = Turn {
-            id: writer::stage(admitted.operation, "reader-user"),
-            conversation: admitted.conversation,
-            exchange: admitted.operation,
-            sequence: 0,
-            role: Role::User,
-            mode: Mode::Reader,
-            outcome: Outcome::Interpreted,
-            text: Some(request.to_owned()),
-            sources: vec![],
-            correction_of: None,
-            created_ms: timestamp,
-            updated_ms: timestamp,
-            completion: None,
+            };
+            let context = ledger.reader_prior_context(
+                admitted.conversation,
+                history_range,
+                before,
+                installed_binding.is_none(),
+                &budget,
+                count,
+            )?;
+            Ok((preference, installed_binding, context))
+        })();
+        let (submission, prepared) = match input {
+            ReaderInput::Text(request) => {
+                let prepared = prepared?;
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?;
+                let user = Turn {
+                    id: writer::stage(admitted.operation, "reader-user"),
+                    conversation: admitted.conversation,
+                    exchange: admitted.operation,
+                    sequence: 0,
+                    role: Role::User,
+                    mode: Mode::Reader,
+                    outcome: Outcome::Interpreted,
+                    text: Some(request.to_owned()),
+                    sources: vec![],
+                    correction_of: None,
+                    created_ms: timestamp,
+                    updated_ms: timestamp,
+                    completion: None,
+                };
+                let submission = ledger.append_reader_submission(admitted.root.clone(), user)?;
+                (submission, Ok(prepared))
+            }
+            ReaderInput::Submitted(submission) => (*submission, prepared),
         };
-        ensure!(
-            ledger
-                .expected(Namespace::Conversation, user.id)?
-                .0
-                .is_empty(),
-            "duplicate Reader request"
-        );
-        let saved = ledger.append(
-            admitted.operation,
-            admitted.root.clone(),
-            user.clone(),
-            vec![],
-        )?;
-        let root = ExpectedHeads(
-            saved
-                .current_root
-                .iter()
-                .map(|value| value.revision_id)
-                .collect(),
-        );
-        let user_envelope = ledger
-            .store()
-            .value(Namespace::Conversation, user.id)?
-            .ok_or_else(|| anyhow::anyhow!("Reader request absent"))?;
-        let user_heads =
-            ExpectedHeads(std::collections::BTreeSet::from(
-                [user_envelope.revision_id],
-            ));
-        let crate::conversation::Record::Turn(persisted_user) = Ledger::decode(&user_envelope)?
-        else {
-            anyhow::bail!("Reader request changed");
-        };
+        let (root, user_heads) = submission.heads();
+        let persisted_user = submission.turn();
+        let request = persisted_user
+            .text
+            .as_deref()
+            .context("Reader submission text absent")?;
         let mut progress = || {
             admitted
                 .check_source(observe)
                 .context(AnswerRefusal::ProgressFailed)?;
-            let current_root = ledger
-                .expected(Namespace::Conversation, admitted.conversation)
-                .context(AnswerRefusal::ProgressFailed)?;
-            ensure!(current_root == root, AnswerRefusal::ProgressFailed);
-            Ok(())
+            submission
+                .check_current(ledger)
+                .context(AnswerRefusal::ProgressFailed)
         };
-        let answer = crate::conversation::receiving::answer::follow_up(
-            ledger,
-            engine,
-            &context,
-            request,
-            &self.config.personalization_snapshot()?,
-            self.memory
-                .as_deref()
-                .map(|provider| (provider, Some(admitted.source.document), timestamp)),
-            &mut progress,
-        );
+        let answer = (|| {
+            let (preference, installed_binding, context) = prepared?;
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            let bound_page = installed_binding
+                .as_ref()
+                .map(|binding| {
+                    ledger.bound_reader_followup_context(persisted_user, binding.receipt())
+                })
+                .transpose()?;
+            #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+            let bound_page: Option<crate::conversation::ContextView> = {
+                let _ = installed_binding;
+                None
+            };
+            let memory_document = match &bound_page {
+                Some(page) if page.resident_captures.is_empty() => None,
+                _ => Some(admitted.source.document),
+            };
+            crate::conversation::receiving::answer::follow_up(
+                ledger,
+                engine,
+                &context,
+                request,
+                bound_page.as_ref(),
+                &preference,
+                self.memory
+                    .as_deref()
+                    .map(|provider| (provider, memory_document, persisted_user.created_ms)),
+                &mut progress,
+            )
+        })();
         let answer = match answer {
             Ok(answer) => answer,
             Err(error) => {
                 let refusal = error.downcast_ref::<AnswerRefusal>();
-                let (outcome, reason) = if refusal == Some(&AnswerRefusal::ProgressFailed)
-                    || progress().is_err()
-                {
-                    (Outcome::Canceled, AttemptReason::Canceled)
-                } else if matches!(
-                    refusal,
-                    Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
-                ) {
-                    (Outcome::Failed, AttemptReason::ProviderFailure)
-                } else {
-                    ledger.fail_reader_follow_up_preparation(root, user_heads, persisted_user)?;
-                    return Err(error);
-                };
-                let mut failed = persisted_user;
+                let (outcome, reason) =
+                    if refusal == Some(&AnswerRefusal::ProgressFailed) || progress().is_err() {
+                        (Outcome::Canceled, AttemptReason::Canceled)
+                    } else if matches!(
+                        refusal,
+                        Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
+                    ) {
+                        (Outcome::Failed, AttemptReason::ProviderFailure)
+                    } else {
+                        ledger.fail_reader_follow_up_preparation(
+                            root,
+                            user_heads,
+                            persisted_user.clone(),
+                        )?;
+                        return Err(error);
+                    };
+                let mut failed = persisted_user.clone();
                 failed.outcome = outcome;
-                ledger.record_attempt_outcome(
+                let saved = ledger.record_attempt_outcome(
                     writer::stage(admitted.operation, "reader-failure"),
                     root.clone(),
                     user_heads,
                     failed,
                     reason,
                 )?;
+                if saved.historical.records.contains(
+                    &crate::conversation_feedback::opened_reply_id(admitted.operation),
+                ) {
+                    return Err(error.context(typed_reader::SavedProviderFeedback(
+                        saved.historical.applied_root_revision,
+                    )));
+                }
                 return Err(error);
             }
         };
         let draft = Turn {
             id: writer::stage(admitted.operation, "reader-draft"),
+            sequence: 0,
             role: Role::Assistant,
             outcome: Outcome::Generated,
             text: Some(answer),
-            ..user
+            ..persisted_user.clone()
         };
         let saved = ledger.append(
             writer::stage(admitted.operation, "reader-answer"),
@@ -393,18 +558,371 @@ impl<'a> Dispatch<'a> {
                     .map(|value| value.revision_id)
                     .collect(),
             ),
-            source: admitted.source.clone(),
+            page,
+            followup: None,
         })
     }
 
-    pub(crate) fn notebook<E: LLMEngine>(
+    /// The trusted owner supplies the independently observed PDF or EPUB
+    /// separately from the input visit and a deadline-aware, single-request
+    /// answering engine. The observer must refuse revoked input or configuration.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn reader_with_source(
         &mut self,
+        ledger: &Ledger,
+        engine: &mut dyn LLMEngine,
+        request: &str,
+        history_range: Option<TurnRange>,
+        admitted: &RequestScope,
+        source: SourceDirective,
+        original: Option<FollowupSource<'_>>,
+        research: FollowupResearch<'_>,
+        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+    ) -> Result<PendingOutput> {
+        let preference = self.config.request_personalization()?;
+        self.reader_with_original(
+            ledger,
+            engine,
+            request,
+            history_range,
+            admitted,
+            source,
+            original,
+            None,
+            &preference,
+            research,
+            observe,
+        )
+    }
+
+    /// Admit a bounded, independently supplied historical OCR page set.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn reader_with_notebook(
+        &mut self,
+        ledger: &Ledger,
+        engine: &mut dyn LLMEngine,
+        request: &str,
+        history_range: Option<TurnRange>,
+        admitted: &RequestScope,
+        source: SourceDirective,
+        notebook: NotebookFollowupSource<'_>,
+        research: FollowupResearch<'_>,
+        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+    ) -> Result<PendingOutput> {
+        self.require_ledger(ledger)?;
+        ensure!(self.admits(Mode::Reader, false), "Reader disabled");
+        admitted.check(ledger, observe)?;
+        let preference = self.config.request_personalization()?;
+        let mut check = |_| {
+            research.check(admitted, request)?;
+            (notebook.check)()
+        };
+        check(crate::retrieval::notebook::Progress::BeforeReturn)?;
+        let original = notebook
+            .ocr
+            .admit_supplied(notebook.input, notebook.pages, &mut check)?;
+        let retrieval = FollowupSource {
+            key: original.index().key().clone(),
+            provider: original.index(),
+            check: notebook.check,
+        };
+        self.reader_with_original(
+            ledger,
+            engine,
+            request,
+            history_range,
+            admitted,
+            source,
+            Some(retrieval),
+            Some(&original),
+            &preference,
+            research,
+            observe,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reader_with_original(
+        &mut self,
+        ledger: &Ledger,
+        engine: &mut dyn LLMEngine,
+        request: &str,
+        history_range: Option<TurnRange>,
+        admitted: &RequestScope,
+        source: SourceDirective,
+        original: Option<FollowupSource<'_>>,
+        notebook: Option<&SuppliedNotebook<'_>>,
+        preference: &crate::config::PersonalizationSnapshot,
+        research: FollowupResearch<'_>,
+        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+    ) -> Result<PendingOutput> {
+        self.require_ledger(ledger)?;
+        ensure!(self.admits(Mode::Reader, false), "Reader disabled");
+        ensure!(
+            !request.trim().is_empty() && request.len() <= 4096 && !request.contains('\0'),
+            "invalid Reader request"
+        );
+        research.check(admitted, request)?;
+        let policy = self.config.research_policy_snapshot()?.policy();
+        let expected = match &source {
+            SourceDirective::Explicit(
+                crate::conversation::receiving::RequestSource::Original { expected, .. },
+            ) => Some(expected),
+            SourceDirective::Explicit(
+                crate::conversation::receiving::RequestSource::NoDocument
+                | crate::conversation::receiving::RequestSource::CapturedPage { .. },
+            ) => None,
+            SourceDirective::Inherit { expected, .. } => expected.as_ref(),
+        };
+        ensure!(
+            original.as_ref().map(|original| &original.key) == expected,
+            "Reader source admission changed"
+        );
+        ensure!(
+            expected.is_some_and(|key| key.format == crate::retrieval::SourceFormat::Notebook)
+                == notebook.is_some(),
+            "Reader notebook requires independent supplied OCR admission"
+        );
+        let source_check = original.as_ref().map(|original| original.check.clone());
+        let check_source = || verify_followup_source(&source_check);
+        let visit = std::cell::RefCell::new(observe);
+        let check_visit = || admitted.check_source(&mut **visit.borrow_mut());
+        check_visit()?;
+        check_source()?;
+        research.check(admitted, request)?;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        let user = Turn {
+            id: writer::stage(admitted.operation, "reader-user"),
+            conversation: admitted.conversation,
+            exchange: admitted.operation,
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Interpreted,
+            text: Some(request.to_owned()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: timestamp,
+            updated_ms: timestamp,
+            completion: None,
+        };
+        let head = ledger
+            .append_reader_submission(admitted.root.clone(), user.clone())?
+            .followup_head();
+        let check_retrieval = || {
+            check_visit()?;
+            check_source()?;
+            research.check(admitted, request)
+        };
+        let retrieval = original.as_ref().map(|original| CheckedFollowupProvider {
+            provider: original.provider,
+            check: &check_retrieval,
+        });
+        let prepared = ledger.prepare_declared_evidence(
+            admitted.conversation,
+            user.id,
+            history_range,
+            source,
+            ReceivingBudget {
+                context: ContextBudget {
+                    max_text_bytes: 16 * 1024,
+                    max_turns: 64,
+                    provider_token_limit: Some(96 * 1024),
+                },
+                max_encoded_bytes: 96 * 1024,
+                max_passages: 8,
+                max_passage_bytes: 16 * 1024,
+                neighbors: true,
+            },
+            retrieval.as_ref().map(|provider| provider as &dyn Provider),
+            |text| Ok(text.len()),
+            Some(head),
+            notebook,
+            crate::conversation::receiving::FollowupMedia::All,
+        )?;
+        check_visit()?;
+        check_source()?;
+        research.check(admitted, request)?;
+        let (context, mut evidence) = ledger.persist_followup_evidence(
+            writer::stage(admitted.operation, "reader-source-evidence"),
+            timestamp,
+            prepared,
+        )?;
+        let check = || {
+            check_visit()?;
+            check_source()?;
+            research.check(admitted, request)?;
+            evidence.with_current(ledger, || Ok(()))
+        };
+        let submit = |submit: &mut dyn FnMut() -> Result<()>| {
+            check_visit()?;
+            check_source()?;
+            research.check(admitted, request)?;
+            evidence.with_current(ledger, || {
+                research.check(admitted, request)?;
+                submit()
+            })
+        };
+        let answer = followup_research::answer(
+            ledger,
+            engine,
+            context,
+            self.config,
+            preference,
+            self.memory.as_deref(),
+            timestamp,
+            policy,
+            &research.answer,
+            &check,
+            submit,
+        )?;
+        check()?;
+        let draft = Turn {
+            id: writer::stage(admitted.operation, "reader-draft"),
+            role: Role::Assistant,
+            outcome: Outcome::Generated,
+            text: Some(answer),
+            ..user
+        };
+        let revision = evidence.generated(
+            ledger,
+            writer::stage(admitted.operation, "reader-answer"),
+            draft.clone(),
+        )?;
+        Ok(PendingOutput {
+            id: draft.id,
+            revision,
+            mode: Mode::Reader,
+            conversation: draft.conversation,
+            root: evidence.root(),
+            page: OutputPage::Unchanged(admitted.source.clone()),
+            followup: Some(FollowupOutput {
+                evidence,
+                source_check,
+                operation: admitted.operation,
+                attempted: std::cell::Cell::new(false),
+                submitted: std::cell::Cell::new(false),
+            }),
+        })
+    }
+
+    /// Consume a sealed acquisition. Both the admitted content revision and
+    /// every subsequent observation must cover the entire saved source.
+    #[allow(
+        dead_code,
+        reason = "the installed notebook acquisition runs only in the Linux output profile"
+    )]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn whole_notebook<E: LLMEngine>(
+        &self,
+        ledger: &Ledger,
+        engine: &mut E,
+        text: &str,
+        guidance: Option<&str>,
+        images: &OrderedNotebookImages<'_>,
+        receipt: &NotebookSourceReceipt,
+        model_profile: &str,
+        preference: &crate::config::PersonalizationSnapshot,
+        admitted: &RequestScope,
+        visit: &mut dyn NotebookVisit,
+    ) -> Result<(writer::notebook::runner::Report, Option<PendingOutput>)> {
+        use writer::notebook::{command::Request, ValidatedNotebook};
+
+        self.require_ledger(ledger)?;
+        ensure!(self.admits(Mode::Writer, false), "Writer disabled");
+        let order_revision = images.order_revision()?;
+        ensure!(
+            images.document == admitted.source.document
+                && admitted.source.order_revision.as_deref() == Some(order_revision.as_str()),
+            "notebook document or page order changed"
+        );
+        ensure!(
+            crate::storage::valid_digest(&receipt.saved_source_revision)
+                && admitted.source.content_revision.as_deref()
+                    == Some(receipt.saved_source_revision.as_str()),
+            "notebook saved source differs from acquisition receipt"
+        );
+        let request = Request::GenerateAcquiredNotebook {
+            conversation: admitted.conversation,
+            operation: admitted.operation,
+            request: text.into(),
+            guidance: guidance.map(str::to_owned),
+        };
+        request.preflight()?;
+        admitted.check(ledger, &mut || visit.observe())?;
+        ensure!(
+            ledger
+                .store()
+                .value(
+                    Namespace::Conversation,
+                    crate::conversation::notebook::NotebookPlan::identity(admitted.operation),
+                )?
+                .is_none(),
+            "routed notebook operation consumed"
+        );
+        let originals =
+            images.admit_originals(admitted.source.page, &receipt.ordered_image_sha256)?;
+        let handwriting = self.handwriting_runtime(ledger)?.map(|runtime| {
+            runtime.capture(ledger.store(), &originals.target_hashes, &mut || {
+                visit
+                    .progress(&admitted.source)
+                    .and_then(|()| admitted.check_root(ledger))
+                    .map_err(|_| crate::handwriting::ContextFailure::Canceled)
+            })
+        });
+        ensure!(
+            handwriting
+                .as_ref()
+                .is_none_or(|capture| capture.failure.is_none()),
+            "Writer handwriting context unavailable"
+        );
+        let normalized = originals.normalize(
+            model_profile,
+            guidance,
+            handwriting
+                .as_ref()
+                .and_then(|capture| capture.context.as_deref()),
+            engine,
+            &mut |progress| {
+                use crate::retrieval::notebook::Progress;
+                match progress {
+                    Progress::BeforeDispatch | Progress::AfterResponse => {
+                        admitted.check(ledger, &mut || visit.observe())
+                    }
+                    _ => {
+                        visit.progress(&admitted.source)?;
+                        admitted.check_root(ledger)
+                    }
+                }
+            },
+        )?;
+        drop(handwriting);
+        let bytes = serde_json::to_vec(&normalized)?;
+        let frozen = ValidatedNotebook::from_bytes(&bytes, &crate::storage::digest(&bytes))?;
+        self.notebook(
+            ledger,
+            engine,
+            &request,
+            Some(frozen),
+            preference,
+            admitted,
+            visit,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn notebook<E: LLMEngine>(
+        &self,
         ledger: &Ledger,
         engine: &mut E,
         request: &writer::notebook::command::Request,
         frozen: Option<writer::notebook::ValidatedNotebook>,
+        preference: &crate::config::PersonalizationSnapshot,
         admitted: &RequestScope,
-        observe: &mut dyn FnMut() -> Result<SourceObservation>,
+        visit: &mut dyn NotebookVisit,
     ) -> Result<(writer::notebook::runner::Report, Option<PendingOutput>)> {
         use writer::notebook::{command, runner};
         self.require_ledger(ledger)?;
@@ -414,19 +932,22 @@ impl<'a> Dispatch<'a> {
                 && request.operation() == admitted.operation,
             "notebook request identity changed"
         );
-        admitted.check(ledger, observe)?;
+        admitted.check(ledger, &mut || visit.observe())?;
         let input = command::prepare_receiving(
             ledger,
             request,
-            &self.config.personalization_snapshot()?,
+            preference,
             frozen,
             &admitted.root,
             admitted.source.document,
             self.memory.as_deref(),
         )?;
-        admitted.check(ledger, observe)?;
-        let result = runner::run(ledger, engine, input, &mut || {
-            !observe().is_ok_and(|current| current == admitted.source)
+        admitted.check(ledger, &mut || visit.observe())?;
+        let result = runner::run_checked(ledger, engine, input, &mut |check| match check {
+            runner::Check::Boundary => !visit
+                .observe()
+                .is_ok_and(|current| current == admitted.source),
+            runner::Check::Progress => visit.progress(&admitted.source).is_err(),
         });
         let output = result.finalized.map(|finalized| PendingOutput {
             id: finalized.draft().record_id,
@@ -438,7 +959,8 @@ impl<'a> Dispatch<'a> {
             root: ExpectedHeads(std::collections::BTreeSet::from([finalized
                 .root()
                 .revision_id])),
-            source: admitted.source.clone(),
+            page: OutputPage::Unchanged(admitted.source.clone()),
+            followup: None,
         });
         Ok((result.report, output))
     }
@@ -461,25 +983,43 @@ impl<'a> Dispatch<'a> {
         ensure!(
             draft.conversation == admitted.conversation
                 && draft.root == admitted.root
-                && draft.source == admitted.source,
+                && draft
+                    .page
+                    .accepts_readback(&admitted.source, &evidence.observation),
             "draft ownership changed"
         );
-        admitted.check(ledger, observe)?;
-        let mut turn = ledger
-            .inspect(admitted.conversation, false)?
-            .into_iter()
-            .find_map(|record| match record {
-                crate::conversation::Record::Turn(turn) if turn.id == draft.id => Some(turn),
-                _ => None,
-            })
-            .ok_or_else(|| anyhow::anyhow!("draft unavailable"))?;
+        let saved_page = RequestScope {
+            root: admitted.root.clone(),
+            source: evidence.observation.clone(),
+            ..*admitted
+        };
+        saved_page.check(ledger, observe)?;
+        if let Some(followup) = &draft.followup {
+            ensure!(
+                followup.submitted.get() && followup.operation == admitted.operation,
+                "Reader output submission is unverified"
+            );
+            verify_followup_source(&followup.source_check)?;
+            followup.evidence.with_current(ledger, || Ok(()))?;
+        }
+        let mut turn = if let Some(followup) = &draft.followup {
+            followup.evidence.draft(draft.id)?
+        } else {
+            ledger
+                .inspect(admitted.conversation, false)?
+                .into_iter()
+                .find_map(|record| match record {
+                    crate::conversation::Record::Turn(turn) if turn.id == draft.id => Some(turn),
+                    _ => None,
+                })
+                .ok_or_else(|| anyhow::anyhow!("draft unavailable"))?
+        };
         ensure!(
             turn.mode == draft.mode
                 && turn.role == Role::Assistant
                 && turn.outcome == Outcome::Generated
                 && turn.text.as_deref() == Some(evidence.exact_text.as_str())
-                && evidence.native_operation == admitted.operation
-                && evidence.observation == admitted.source,
+                && evidence.native_operation == admitted.operation,
             "output evidence does not match the admitted draft"
         );
         let expected_turn = ledger.expected(Namespace::Conversation, draft.id)?;
@@ -489,24 +1029,33 @@ impl<'a> Dispatch<'a> {
         );
         turn.outcome = Outcome::Completed;
         turn.completion = Some(evidence);
-        admitted.check(ledger, observe)?;
+        saved_page.check(ledger, observe)?;
         ensure!(
             ledger.expected(Namespace::Conversation, draft.id)? == expected_turn,
             "draft revision changed"
         );
-        if draft.mode == Mode::Writer {
+        if let Some(followup) = &draft.followup {
+            verify_followup_source(&followup.source_check)?;
+            followup.evidence.complete(
+                ledger,
+                writer::stage(admitted.operation, "reader-output"),
+                expected_turn,
+                turn,
+            )?;
+        } else if draft.mode == Mode::Writer {
             // Draft selection for refine/export continues to refer to Generated.
             // Record the verified visible response separately in its exchange.
             turn.id = writer::stage(draft.id, "visible-output");
             turn.sequence = 0;
             ledger.append(admitted.operation, admitted.root.clone(), turn, vec![])?;
         } else {
-            ledger.advance(
-                admitted.operation,
-                admitted.root.clone(),
-                expected_turn,
-                turn,
-            )?;
+            // The question and its verified answer are separate ledger writes.
+            let operation = if admitted.operation == turn.exchange {
+                writer::stage(turn.exchange, "reader-output")
+            } else {
+                admitted.operation
+            };
+            ledger.advance(operation, admitted.root.clone(), expected_turn, turn)?;
         }
         Ok(())
     }
@@ -518,12 +1067,216 @@ pub(crate) struct PendingOutput {
     mode: Mode,
     conversation: Uuid,
     root: ExpectedHeads,
-    source: SourceObservation,
+    page: OutputPage,
+    followup: Option<FollowupOutput>,
+}
+
+enum OutputPage {
+    Unchanged(SourceObservation),
+    AfterTypedReply(SourceObservation),
+}
+
+impl OutputPage {
+    fn accepts_readback(&self, submitted: &SourceObservation, saved: &SourceObservation) -> bool {
+        match self {
+            Self::Unchanged(source) => source == submitted && source == saved,
+            // The typed reply changes the content of the submitting page.
+            // Input and saved-text observations may use different procedures.
+            Self::AfterTypedReply(before) => {
+                before == submitted
+                    && same_page_visit(before, saved)
+                    && before.content_revision != saved.content_revision
+            }
+        }
+    }
+}
+
+fn same_page_visit(before: &SourceObservation, after: &SourceObservation) -> bool {
+    before.document == after.document
+        && before.page == after.page
+        && before.session == after.session
+        && before.visit == after.visit
+        && before.order_revision == after.order_revision
+        && before.capability_revision == after.capability_revision
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl PendingOutput {
+    pub(crate) fn notebook_selection(
+        &self,
+        ledger: &Ledger,
+    ) -> Result<crate::conversation::WriterSelection> {
+        self.notebook_draft(ledger)?;
+        ledger.select_writer_for_flow(self.conversation, self.id, self.root.clone())
+    }
+
+    pub(crate) fn notebook_draft(&self, ledger: &Ledger) -> Result<Turn> {
+        ensure!(self.mode == Mode::Writer, "notebook Writer draft required");
+        self.generated_turn(ledger)
+    }
+}
+
+type SourceCurrent = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
+/// Host-only material from independent source observation. `check` must
+/// revalidate that original observation, not just assert a cache key.
+pub(crate) struct FollowupSource<'a> {
+    pub(crate) key: IndexKey,
+    pub(crate) provider: &'a dyn Provider,
+    pub(crate) check: SourceCurrent,
+}
+
+/// Fresh observation of the supplied notebook for this Reader operation.
+/// `check` samples that observation only and must not reopen the Store.
+pub(crate) struct NotebookFollowupSource<'a> {
+    pub(crate) input: &'a writer::notebook::ValidatedNotebook,
+    pub(crate) ocr: &'a NotebookText,
+    pub(crate) pages: &'a [PageImage<'a>],
+    pub(crate) check: SourceCurrent,
+}
+
+struct FollowupOutput {
+    evidence: FollowupEvidence,
+    source_check: Option<SourceCurrent>,
+    operation: Uuid,
+    attempted: std::cell::Cell<bool>,
+    submitted: std::cell::Cell<bool>,
+}
+
+impl PendingOutput {
+    /// Read the exact committed draft for presentation. The page owner still
+    /// has to authorize the write and verify its result separately.
+    pub(crate) fn generated_turn(&self, ledger: &Ledger) -> Result<Turn> {
+        use anyhow::Context;
+
+        ensure!(
+            self.followup.is_none(),
+            "source-aware draft requires its own admission"
+        );
+        ledger.complete_store()?;
+        let [root, draft] = ledger.store().bounded_head_pair(
+            Namespace::Conversation,
+            self.conversation,
+            self.id,
+        )?;
+        let root = root.context("output conversation absent")?;
+        let draft = draft.context("output draft absent")?;
+        ensure!(
+            self.root.0.len() == 1
+                && self.root.0.contains(&root.revision_id)
+                && self.revision.0.len() == 1
+                && self.revision.0.contains(&draft.revision_id),
+            "output draft or conversation changed"
+        );
+        ensure!(
+            matches!(Ledger::decode(&root)?, Record::Root(root) if root.id == self.conversation),
+            "invalid output conversation"
+        );
+        let Record::Turn(draft) = Ledger::decode(&draft)? else {
+            anyhow::bail!("output record is not a turn");
+        };
+        ensure!(
+            draft.id == self.id
+                && draft.conversation == self.conversation
+                && draft.mode == self.mode
+                && draft.role == Role::Assistant
+                && draft.outcome == Outcome::Generated,
+            "output draft is no longer the generated assistant turn"
+        );
+        Ok(draft)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn admit_followup_output(
+        &self,
+        ledger: &Ledger,
+        admitted: &RequestScope,
+        visit: &mut dyn FnMut() -> Result<SourceObservation>,
+        submit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let followup = self
+            .followup
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("source-aware Reader draft required"))?;
+        ensure!(
+            admitted.conversation == self.conversation
+                && admitted.operation == followup.operation
+                && admitted.root == self.root
+                && matches!(&self.page, OutputPage::Unchanged(source) if source == &admitted.source),
+            "Reader output ownership changed"
+        );
+        admitted.check_source(visit)?;
+        verify_followup_source(&followup.source_check)?;
+        // This callback only submits the original effect. It cannot reenter
+        // this Store or wait for native completion while the guard is held.
+        followup.evidence.with_current(ledger, || {
+            ensure!(
+                !followup.attempted.replace(true),
+                "Reader output already attempted"
+            );
+            submit()?;
+            followup.submitted.set(true);
+            Ok(())
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn root(&self) -> &ExpectedHeads {
+        &self.root
+    }
+}
+
+fn verify_followup_source(check: &Option<SourceCurrent>) -> Result<()> {
+    if let Some(check) = check {
+        check()?;
+    }
+    Ok(())
+}
+
+struct CheckedFollowupProvider<'a> {
+    provider: &'a dyn Provider,
+    check: &'a dyn Fn() -> Result<()>,
+}
+
+impl Provider for CheckedFollowupProvider<'_> {
+    fn query(
+        &self,
+        key: &IndexKey,
+        question: &str,
+        max_passages: usize,
+        max_bytes: usize,
+        neighbors: bool,
+    ) -> Result<crate::retrieval::Retrieved> {
+        (self.check)()?;
+        let result = self
+            .provider
+            .query(key, question, max_passages, max_bytes, neighbors)?;
+        (self.check)()?;
+        Ok(result)
+    }
 }
 
 pub(crate) enum ExportDecision {
     Clarify(&'static str),
     Attempt(Box<crate::writer_flow::Report>),
+}
+
+/// A notebook owner observes the visit and saved source at operation boundaries.
+/// The cheap progress pulse services the same input and cancellation guard.
+pub(crate) trait NotebookVisit {
+    fn observe(&mut self) -> Result<SourceObservation>;
+    fn progress(&mut self, expected: &SourceObservation) -> Result<()>;
+}
+
+impl<F: FnMut() -> Result<SourceObservation>> NotebookVisit for F {
+    fn observe(&mut self) -> Result<SourceObservation> {
+        self()
+    }
+
+    fn progress(&mut self, expected: &SourceObservation) -> Result<()> {
+        ensure!(&self()? == expected, "request visit changed");
+        Ok(())
+    }
 }
 
 /// The input owner supplies an observation and stable event identity. A raw
@@ -542,6 +1295,10 @@ impl RequestScope {
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<()> {
         self.check_source(observe)?;
+        self.check_root(ledger)
+    }
+
+    fn check_root(&self, ledger: &Ledger) -> Result<()> {
         ensure!(
             self.root.0.len() == 1
                 && ledger.expected(Namespace::Conversation, self.conversation)? == self.root,
@@ -551,23 +1308,31 @@ impl RequestScope {
     }
 
     fn check_source(&self, observe: &mut dyn FnMut() -> Result<SourceObservation>) -> Result<()> {
-        ensure!(
-            !self.conversation.is_nil()
-                && !self.operation.is_nil()
-                && !self.source.document.is_nil()
-                && !self.source.page.is_nil()
-                && !self.source.session.is_empty()
-                && !self.source.visit.is_empty()
-                && !self.source.capability_revision.is_empty()
-                && !self.source.evidence_procedure.is_empty()
-                && self
-                    .source
-                    .content_revision
-                    .as_ref()
-                    .is_some_and(|value| !value.is_empty()),
-            "request source authority unavailable"
-        );
+        self.validate_source()?;
         ensure!(observe()? == self.source, "request visit changed");
         Ok(())
     }
+
+    fn validate_source(&self) -> Result<()> {
+        ensure!(
+            !self.conversation.is_nil()
+                && !self.operation.is_nil()
+                && identifies_page_revision(&self.source),
+            "request source authority unavailable"
+        );
+        Ok(())
+    }
+}
+
+fn identifies_page_revision(source: &SourceObservation) -> bool {
+    !source.document.is_nil()
+        && !source.page.is_nil()
+        && !source.session.is_empty()
+        && !source.visit.is_empty()
+        && !source.capability_revision.is_empty()
+        && !source.evidence_procedure.is_empty()
+        && source
+            .content_revision
+            .as_deref()
+            .is_some_and(|revision| !revision.is_empty())
 }

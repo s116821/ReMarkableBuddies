@@ -1,0 +1,377 @@
+//! Classify the current handwritten submission from the ordinary resident input.
+use super::source_recognition::{parse_source_submission, routing_prompt, SourceIntent};
+use super::{Dispatch, ModelContent, Orchestrator};
+use crate::{
+    conversation::{target, AttemptReason, ContextBudget, Outcome, ResidentSourceCapture},
+    llm::LLMEngine,
+    storage::Namespace,
+    writer,
+};
+use anyhow::{ensure, Context, Result};
+
+#[derive(Debug)]
+pub(super) struct RefusedSubmission(pub(super) AttemptReason);
+
+impl std::fmt::Display for RefusedSubmission {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(crate::conversation_feedback::describe_reason(&self.0, false).2)
+    }
+}
+
+impl std::error::Error for RefusedSubmission {}
+
+pub(super) struct OpenedRequest {
+    pub(super) exchange: crate::storage::Uuid,
+    pub(super) mode: crate::conversation::Mode,
+    pub(super) request: Option<String>,
+    pub(super) routing_source: Option<ResidentSourceCapture>,
+}
+
+impl<M: LLMEngine> Orchestrator<M> {
+    pub(super) fn classify_source_submission(
+        &mut self,
+        capture: &ResidentSourceCapture,
+        dispatch: &Dispatch<'_>,
+        opened: Option<&mut OpenedRequest>,
+    ) -> Result<(SourceIntent, Option<String>)> {
+        dispatch.require_ledger(&self.ledger)?;
+        let association = self
+            .workflow
+            .installed_source_association(&self.ledger, capture)?;
+        let history = association
+            .as_ref()
+            .map(|binding| -> Result<_> {
+                let conversation = binding.receipt().conversation;
+                let root = self
+                    .ledger
+                    .expected(Namespace::Conversation, conversation)?;
+                const HISTORY_BYTES: usize = 24 * 1024;
+                let turns = self.ledger.recent_model_turns(
+                    conversation,
+                    &ContextBudget {
+                        max_text_bytes: HISTORY_BYTES,
+                        max_turns: 6,
+                        provider_token_limit: Some(HISTORY_BYTES),
+                    },
+                    |turns| {
+                        Ok(turns
+                            .iter()
+                            .filter_map(|turn| turn.text.as_deref())
+                            .map(str::len)
+                            .sum())
+                    },
+                )?;
+                let turns: Vec<_> = turns
+                    .into_iter()
+                    .map(|turn| (turn.sequence, turn.role, turn.mode, turn.text))
+                    .collect();
+                let history = (!turns.is_empty())
+                    .then(|| serde_json::to_string(&turns))
+                    .transpose()?;
+                Ok((conversation, root, history))
+            })
+            .transpose()?;
+
+        let png = capture.original_source_png();
+        ensure!(
+            !png.is_empty() && png.len() <= 8 * 1024 * 1024,
+            "Invalid source submission image"
+        );
+        let deadline = self
+            .workflow
+            .resident_source
+            .as_mut()
+            .context("Installed source owner unavailable")?
+            .check_source_delivery(
+                self.workflow
+                    .service_health
+                    .as_mut()
+                    .context("Installed source health unavailable")?,
+            )?;
+        if self.workflow.opened_submission().is_none() {
+            self.require_same_resident_source(deadline)?;
+        }
+
+        let reply = {
+            let model = ModelContent(&mut self.llm);
+            model.0.clear_content();
+            let destination = dispatch.config.export_destination();
+            model.0.add_text_content(&routing_prompt(destination));
+            if let Some((_, _, Some(context))) = &history {
+                model.0.add_text_content(context);
+            }
+            model.0.add_png_content(png);
+            if let Some(request) = opened {
+                request.routing_source = Some(capture.clone());
+            }
+            let mut guarded = writer::ModelStage::new(&mut *model.0, deadline);
+            guarded.execute_with_progress(&mut || {
+                self.workflow.check_request_progress()?;
+                if let Some((conversation, root, _)) = &history {
+                    ensure!(
+                        self.ledger
+                            .expected(Namespace::Conversation, *conversation)?
+                            == *root,
+                        "Conversation changed during source submission"
+                    );
+                }
+                Ok(())
+            })?
+        };
+        self.require_same_resident_source(deadline)?;
+        if let Some((conversation, root, _)) = &history {
+            ensure!(
+                self.ledger
+                    .expected(Namespace::Conversation, *conversation)?
+                    == *root,
+                "Conversation changed during source submission"
+            );
+        }
+        ensure!(reply.len() <= 8192, "Source intent result exceeds bound");
+        let (mut intent, guidance) = parse_source_submission(&reply)?;
+        match &mut intent {
+            SourceIntent::WriterCurrentPage { request }
+            | SourceIntent::WriterWholeNotebook { request }
+            | SourceIntent::WriterExportCurrentPage { request, .. }
+            | SourceIntent::WriterExportWholeNotebook { request, .. }
+            | SourceIntent::ClarifyExport { request } => writer::validate_request(request)?,
+            SourceIntent::WriterCircled {
+                request, target, ..
+            }
+            | SourceIntent::WriterExportCircled {
+                request, target, ..
+            } => {
+                writer::validate_request(request)?;
+                let missing_target = || SourceIntent::MissingCircledTarget {
+                    request: request.clone(),
+                };
+                let Ok(candidate) = target.clone().canonicalize() else {
+                    return Ok((missing_target(), None));
+                };
+                if !matches!(candidate.understanding, target::Understanding::Interpreted)
+                    || !candidate.geometry.as_ref().is_some_and(|geometry| {
+                        geometry.components.len() == 1
+                            && geometry.components[0].iter().all(|point| {
+                                point
+                                    .iter()
+                                    .all(|edge| (1..target::geometry::SCALE).contains(edge))
+                            })
+                    })
+                {
+                    return Ok((missing_target(), None));
+                }
+                *target = candidate;
+            }
+            SourceIntent::Reader
+            | SourceIntent::Unresolved
+            | SourceIntent::MissingCircledTarget { .. } => {}
+        }
+        Ok((intent, guidance))
+    }
+    pub(super) fn present_opened_failure(
+        &mut self,
+        binding: &crate::conversation::HistoricalPageAssociation,
+        opened: OpenedRequest,
+        error: &anyhow::Error,
+    ) -> Result<()> {
+        use crate::{
+            conversation::{OutcomeFact, Record, Role, Turn},
+            conversation_feedback::{describe, opened_reply_id},
+            storage::{Namespace, Uuid},
+        };
+
+        let canceled = self.workflow.input_failed() && !self.workflow.runtime_failed();
+        let outcome = if canceled {
+            Outcome::Canceled
+        } else {
+            Outcome::Failed
+        };
+        let conversation = binding.receipt().conversation;
+        let exchange = opened.exchange;
+        let id = opened_reply_id(exchange);
+        let mut expected = self
+            .ledger
+            .expected(Namespace::Conversation, conversation)?;
+        let records = self.ledger.inspect(conversation, false)?;
+        let turns: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.exchange == exchange => Some(turn),
+                _ => None,
+            })
+            .collect();
+        if turns.iter().any(|turn| turn.id == id) {
+            return Ok(());
+        }
+        let fallback = OutcomeFact {
+            id,
+            conversation,
+            turn: id,
+            outcome: outcome.clone(),
+            reason: if canceled {
+                AttemptReason::Canceled
+            } else {
+                super::request_failure_reason(error)
+            },
+            settlement: None,
+        };
+        let existing = records.iter().find_map(|record| match record {
+            Record::OutcomeFact(fact)
+                if fact.outcome == outcome && turns.iter().any(|turn| turn.id == fact.turn) =>
+            {
+                Some(fact)
+            }
+            _ => None,
+        });
+        let message = describe(existing.unwrap_or(&fallback))?
+            .context("terminal Buddy feedback unavailable")?
+            .text;
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            .try_into()?;
+        let user = turns
+            .iter()
+            .rev()
+            .find(|turn| turn.role == Role::User && turn.text.is_some())
+            .or_else(|| turns.iter().find(|turn| turn.role == Role::User))
+            .copied();
+        let request = user
+            .and_then(|turn| turn.text.as_deref())
+            .or(opened.request.as_deref());
+        let original = Turn {
+            id: Uuid::new_v4(),
+            conversation,
+            exchange,
+            sequence: 0,
+            role: Role::User,
+            mode: opened.mode,
+            outcome: Outcome::Prepared,
+            text: None,
+            sources: vec![],
+            correction_of: None,
+            created_ms: timestamp,
+            updated_ms: timestamp,
+            completion: None,
+        };
+        // A refusal during routing happens before Reader or Writer saves its own user turn.
+        let routed_user = if let (None, Some(source)) = (user, opened.routing_source.as_ref()) {
+            if let Err(error) = self.ledger.prepare_resident_historical(
+                Uuid::new_v4(),
+                expected.clone(),
+                original.clone(),
+                Uuid::new_v4(),
+                source,
+            ) {
+                log::warn!("Could not retain the routed source for this request: {error:#}");
+            }
+            // Preparation can publish before readback fails. Honor the turn actually stored.
+            expected = self
+                .ledger
+                .expected(Namespace::Conversation, conversation)?;
+            self.ledger
+                .store()
+                .value(Namespace::Conversation, original.id)?
+                .map(|value| match crate::conversation::Ledger::decode(&value)? {
+                    Record::Turn(turn) => Ok(turn),
+                    _ => anyhow::bail!("Expected the routed user turn"),
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        if let Some(user) = user.or(routed_user.as_ref()) {
+            if user.outcome == Outcome::Prepared {
+                if let Some(request) = request {
+                    let interpreted = Turn {
+                        outcome: Outcome::Interpreted,
+                        text: Some(request.to_owned()),
+                        updated_ms: timestamp,
+                        ..user.clone()
+                    };
+                    self.ledger.advance(
+                        Uuid::new_v4(),
+                        expected,
+                        self.ledger.expected(Namespace::Conversation, user.id)?,
+                        interpreted,
+                    )?;
+                    expected = self
+                        .ledger
+                        .expected(Namespace::Conversation, conversation)?;
+                }
+            }
+        } else {
+            let mut user = original.clone();
+            if let Some(request) = request {
+                user.outcome = Outcome::Interpreted;
+                user.text = Some(request.to_owned());
+            }
+            self.ledger.append(Uuid::new_v4(), expected, user, vec![])?;
+            expected = self
+                .ledger
+                .expected(Namespace::Conversation, conversation)?;
+        }
+        self.ledger.append(
+            Uuid::new_v4(),
+            expected,
+            Turn {
+                id,
+                role: Role::Assistant,
+                outcome,
+                text: Some(message.to_owned()),
+                ..original
+            },
+            vec![],
+        )?;
+        if !canceled
+            && !self.workflow.runtime_failed()
+            && !self
+                .workflow
+                .resident_source
+                .as_ref()
+                .is_some_and(|owner| owner.opened_render_started())
+        {
+            use crate::workflow::resident_output::{
+                format_answer_after_question, format_exchange, ResidentOutputOutcome,
+                ResidentOutputText,
+            };
+
+            let shown = self
+                .workflow
+                .resident_source
+                .as_ref()
+                .and_then(|owner| owner.displayed_reader_question());
+            if shown.is_some() && shown != request {
+                return Ok(());
+            }
+            let reply = if shown.is_some() {
+                format_answer_after_question(message)
+            } else {
+                format!("A: {message}\n")
+            };
+            let output = request
+                .filter(|_| shown.is_none())
+                .map(|request| format_exchange(request, message));
+            let mut render = |body: &str| {
+                self.workflow.render_resident_answer(
+                    &self.ledger,
+                    conversation,
+                    ResidentOutputText::Plain(body),
+                    Some(binding),
+                    &mut || Ok(()),
+                )
+            };
+            let result = match output.as_deref() {
+                Some(full) => match render(full) {
+                    Ok(ResidentOutputOutcome::Unavailable) => render(&reply),
+                    result => result,
+                },
+                None => render(&reply),
+            };
+            if !matches!(result, Ok(ResidentOutputOutcome::SubmittedUnverified)) {
+                log::warn!("Buddy failure reply remains in conversation history: {result:?}");
+            }
+        }
+        Ok(())
+    }
+}
