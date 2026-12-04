@@ -63,7 +63,7 @@ impl RequestInput {
     ) -> Result<ReleasedReaderInput> {
         loop {
             progress()?;
-            let events = prior.poll()?;
+            let events = prior.poll_request()?;
             progress()?;
             if let Some(event) = events
                 .iter()
@@ -77,11 +77,11 @@ impl RequestInput {
                 );
                 let mut next = fresh()?;
                 ensure!(
-                    prior.poll()?.is_empty() && prior.quiescent(),
+                    prior.poll_request()?.is_empty() && prior.quiescent(),
                     "Input changed during resident release handoff"
                 );
                 ensure!(
-                    next.poll()?.is_empty() && next.quiescent(),
+                    next.poll_request()?.is_empty() && next.quiescent(),
                     "New resident input observer not quiet"
                 );
                 progress()?;
@@ -126,7 +126,7 @@ impl RequestInput {
         let mut next = InputObserver::new(self.corner.clone(), Some(path))?;
         self.require_quiet()?;
         ensure!(
-            next.poll()?.is_empty() && next.quiescent(),
+            next.poll_request()?.is_empty() && next.quiescent(),
             "input changed during owned keyboard handoff"
         );
         self.observer = next;
@@ -148,7 +148,7 @@ impl RequestInput {
     // authority. Sampling never clears sticky cancellation or input loss.
     pub(crate) fn sample_quiet(&mut self) -> Result<bool> {
         ensure!(!self.lost, "Resident request input integrity lost");
-        let events = match self.observer.poll() {
+        let events = match self.observer.poll_request() {
             Ok(events) => events,
             Err(error) => {
                 self.lost = true;
@@ -186,7 +186,7 @@ impl RequestInput {
             }
             let mut fresh = create()?;
             let prior = self.poll()?;
-            let events = fresh.poll()?;
+            let events = fresh.poll_request()?;
             self.canceled |=
                 prior == InputProgress::Canceled || !events.is_empty() || !fresh.quiescent();
             self.observer = fresh;
@@ -219,6 +219,67 @@ mod tests {
 
     fn quiet() -> Result<Vec<Interaction>> {
         Ok(vec![])
+    }
+
+    #[test]
+    fn resident_corner_release_distinguishes_feedback_from_input_and_loss() {
+        use evdev::{EventType, MiscCode};
+        use std::cell::Cell;
+
+        let key_down = (EventType::KEY.0, 28, 1);
+        let key_repeat = (EventType::KEY.0, 28, 2);
+        let dropped = (EventType::SYNCHRONIZATION.0, 3, 0);
+        let passive = vec![
+            (EventType::LED.0, 0, 1),
+            (EventType::SOUND.0, 0, 1),
+            (EventType::REPEAT.0, 0, 250),
+            (EventType::MISC.0, MiscCode::MSC_TIMESTAMP.0, 17),
+        ];
+        for (seconds, interruption) in [
+            (1, None),
+            (3, None),
+            (3, Some(key_down)),
+            (3, Some(key_repeat)),
+            (3, Some(dropped)),
+        ] {
+            let mut reports = passive.clone();
+            reports.extend(interruption);
+            reports.push((0, 0, 0));
+            let mut prior =
+                InputObserver::replay_corner_release(Duration::from_secs(seconds), reports.clone());
+            let end_of_gesture = Cell::new(false);
+            let result = RequestInput::wait_released_with(
+                &mut prior,
+                TriggerCorner::LowerRight,
+                &mut || {
+                    ensure!(!end_of_gesture.get(), "gesture ended without a request");
+                    Ok(())
+                },
+                || {
+                    Ok(InputObserver::replay_request(vec![(
+                        false,
+                        passive.clone(),
+                    )]))
+                },
+                || end_of_gesture.set(true),
+            );
+            if seconds == 1 || interruption.is_some() {
+                assert!(result.is_err(), "unexpected release after {interruption:?}");
+            } else {
+                let mut released = result.expect("device feedback should allow the Reader hold");
+                assert_eq!(released.gesture, ResidentGesture::Reader);
+                assert_eq!(released.input.poll().unwrap(), InputProgress::Quiet);
+            }
+
+            // Exercise the same raw reports after a request has already started.
+            let mut active = RequestInput::scripted(vec![]);
+            active.observer = InputObserver::replay_request(vec![(false, reports)]);
+            match interruption {
+                None => assert_eq!(active.poll().unwrap(), InputProgress::Quiet),
+                Some(event) if event == dropped => assert!(active.poll().is_err()),
+                Some(_) => assert_eq!(active.poll().unwrap(), InputProgress::Canceled),
+            }
+        }
     }
 
     #[test]
