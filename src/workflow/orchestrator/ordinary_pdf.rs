@@ -220,7 +220,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         // A refused or interrupted book request consumes the retained slot.
         let retained = self.ordinary_book_cache.take();
         dispatch.require_ledger(&self.ledger)?;
-        let prepared = attempt.capture_pdf_reading(&self.ledger)?;
+        let mut prepared = attempt.capture_pdf_reading(&self.ledger)?;
         let config = dispatch.config;
         let declaration = match observed.publication() {
             Publication::Pdf { .. } => config.reader.researched_pdf.as_ref(),
@@ -250,7 +250,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let book = OriginalBook::new(captured, deadline);
         self.run_ordinary_source(
             attempt,
-            &prepared,
+            &mut prepared,
             &OrdinarySource {
                 book: Some(&book),
                 deadline,
@@ -269,7 +269,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         dispatch: &Dispatch<'_>,
     ) -> Result<()> {
         dispatch.require_ledger(&self.ledger)?;
-        let prepared = attempt.capture_pdf_reading(&self.ledger)?;
+        let mut prepared = attempt.capture_pdf_reading(&self.ledger)?;
         let deadline = self
             .workflow
             .resident_source
@@ -279,7 +279,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let images = self.prepare_model_images(attempt)?;
         self.run_ordinary_source(
             attempt,
-            &prepared,
+            &mut prepared,
             &OrdinarySource {
                 book: None,
                 deadline,
@@ -293,7 +293,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     fn run_ordinary_source(
         &mut self,
         attempt: &mut Attempt,
-        prepared: &Captured,
+        prepared: &mut Captured,
         source: &OrdinarySource<'_>,
         dispatch: &Dispatch<'_>,
         search: Option<OrdinarySearch<'_>>,
@@ -429,7 +429,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             Intent::Unclear => anyhow::bail!("Reader question web intent is unclear"),
         };
         source.require_current(&mut self.workflow)?;
-        let head = attempt.interpret_ordinary_pdf(
+        let (head, interpreted) = attempt.interpret_ordinary_pdf(
             &self.ledger,
             &result.question,
             result.target.as_ref(),
@@ -445,12 +445,35 @@ impl<M: LLMEngine> Orchestrator<M> {
                 None => "About: Uncertain - Selected source could not be localized".into(),
             });
         }
+        let display_answer_space =
+            if source.book.is_none() && self.workflow.opened_submission().is_some() {
+                source.check_deadline()?;
+                prepared.advance(interpreted)?;
+                let ledger = &self.ledger;
+                self.workflow.render_resident_answer(
+                    ledger,
+                    attempt.user.conversation,
+                    ResidentOutputText::ReaderQuestion {
+                        question: &result.question,
+                        about: result.resident_about(true),
+                    },
+                    attempt.resident_answer.as_ref(),
+                    &mut || {
+                        source.check_deadline()?;
+                        prepared.with_current(ledger.store(), || Ok(()))
+                    },
+                )?;
+                self.workflow
+                    .opened_reader_ascii_answer_space(&result.question, result.selection.center)
+            } else {
+                None
+            };
         let research = followup_research::ResearchRequest {
             directive,
             search,
             deadline: source.deadline,
             original_image_only: source.book.is_none(),
-            display_answer_space: None,
+            display_answer_space,
         };
         self.answer_ordinary_source(
             attempt,
@@ -473,7 +496,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         reason: AttemptReason,
     ) -> Result<()> {
         source.require_current(&mut self.workflow)?;
-        let head = attempt.interpret_ordinary_pdf(
+        let (head, _) = attempt.interpret_ordinary_pdf(
             &self.ledger,
             &marked.text,
             marked.target.as_ref(),
@@ -595,7 +618,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         source: &OrdinarySource<'_>,
         dispatch: &Dispatch<'_>,
         policy: crate::conversation::receiving::memory::research::ResearchPolicy,
-        mut research: followup_research::ResearchRequest<'_>,
+        research: followup_research::ResearchRequest<'_>,
         result: &mut AnalysisResult,
         head: FollowupRequestHead,
         marked: bool,
@@ -691,26 +714,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             prepared,
         )?;
         attempt.advance_pdf_evidence(ledger, &expected, evidence.root())?;
-        if source.book.is_none() && self.workflow.opened_submission().is_some() {
-            source.check_deadline()?;
-            self.workflow.render_resident_answer(
-                ledger,
-                conversation,
-                ResidentOutputText::ReaderQuestion {
-                    question: &result.question,
-                    about: result.resident_about(true),
-                },
-                attempt.resident_answer.as_ref(),
-                &mut || {
-                    source.check_deadline()?;
-                    source.check_file()?;
-                    evidence.with_current(ledger, || Ok(()))
-                },
-            )?;
-            research.display_answer_space = self
-                .workflow
-                .opened_reader_ascii_answer_space(&result.question, result.selection.center);
-        }
         let answer = {
             let workflow = RefCell::new(&mut self.workflow);
             let progress = || {
