@@ -1,8 +1,68 @@
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use remarkable_open_sdk::native_adapter::ReaderFacts;
 use serde_json::Value;
 
-pub(super) fn order_matches(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OrdinaryPage {
+    Notebook,
+    OriginalPdf,
+    InsertedPdfNote,
+}
+
+pub(super) fn ordinary_page(
+    content: &Value,
+    facts: &ReaderFacts,
+    installed: bool,
+) -> Result<Option<OrdinaryPage>> {
+    use crate::device::native_page::{is_format_one_pdf, legacy_pdf_mapping};
+
+    if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
+        return Ok(None);
+    }
+    if installed && is_format_one_pdf(content) {
+        // A -1 redirect identifies an inserted page but has no per-page template evidence.
+        return Ok(legacy_pdf_mapping(content, facts)?.map(|_| OrdinaryPage::OriginalPdf));
+    }
+    let pages = content["cPages"]["pages"]
+        .as_array()
+        .context("native page array absent")?;
+    if !order_matches(content, pages, facts, installed)? {
+        return Ok(None);
+    }
+    let page_id = facts.page().page.to_string();
+    let page = pages
+        .iter()
+        .find(|p| p["id"] == page_id)
+        .context("native page absent")?;
+    if !eligible(content, page, installed) {
+        return Ok(None);
+    }
+    match content["fileType"].as_str() {
+        Some("notebook") => Ok(Some(OrdinaryPage::Notebook)),
+        Some("pdf") => {
+            let count = content["cPages"]["original"]["value"]
+                .as_u64()
+                .context("original PDF page count absent")?;
+            let mut redirects = std::collections::HashSet::new();
+            for redirect in pages.iter().filter_map(|candidate| candidate.get("redir")) {
+                let index = redirect["value"].as_u64().context("invalid PDF redirect")?;
+                if index >= count || !redirects.insert(index) {
+                    return Ok(None);
+                }
+            }
+            if page.get("redir").is_some() {
+                Ok(Some(OrdinaryPage::OriginalPdf))
+            } else if installed && page.get("template").is_none() && !redirects.is_empty() {
+                Ok(Some(OrdinaryPage::InsertedPdfNote))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn order_matches(
     content: &Value,
     pages: &[Value],
     facts: &ReaderFacts,
@@ -47,7 +107,7 @@ pub(super) fn order_matches(
             .all(|(page, id)| page["id"] == id.to_string()))
 }
 
-pub(super) fn eligible(content: &Value, page: &Value, installed: bool) -> bool {
+fn eligible(content: &Value, page: &Value, installed: bool) -> bool {
     let notebook = content["fileType"] == "notebook";
     let live = page.get("deleted").is_none()
         || (installed && notebook && page["deleted"]["value"] == false);
@@ -57,6 +117,67 @@ pub(super) fn eligible(content: &Value, page: &Value, installed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinary_placement_recognizes_original_pages_in_both_pdf_formats() {
+        use remarkable_open_sdk::{PageKey, Uuid};
+        use serde_json::json;
+
+        let document = Uuid::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let left = Uuid::parse("00000000-0000-0000-0000-000000000002").unwrap();
+        let right = Uuid::parse("00000000-0000-0000-0000-000000000003").unwrap();
+        let facts = ReaderFacts::new(
+            PageKey {
+                document,
+                page: right,
+            },
+            vec![left, right],
+        )
+        .unwrap();
+        let mut legacy = json!({
+            "fileType":"pdf", "formatVersion":1, "orientation":"portrait", "zoomMode":"bestFit",
+            "pageCount":2, "originalPageCount":2, "pages":[left.to_string(),right.to_string()],
+            "redirectionPageMap":[0,1]
+        });
+        assert_eq!(
+            ordinary_page(&legacy, &facts, true).unwrap(),
+            Some(OrdinaryPage::OriginalPdf)
+        );
+        assert!(ordinary_page(&legacy, &facts, false).is_err());
+        legacy["orientation"] = json!("landscape");
+        assert_eq!(ordinary_page(&legacy, &facts, true).unwrap(), None);
+        legacy["orientation"] = json!("portrait");
+        legacy["redirectionPageMap"] = json!([0, -1]);
+        assert_eq!(ordinary_page(&legacy, &facts, true).unwrap(), None);
+        legacy["redirectionPageMap"] = json!([0, 1]);
+        legacy["pages"].as_array_mut().unwrap().reverse();
+        assert!(ordinary_page(&legacy, &facts, true).is_err());
+        legacy["cPages"] = Value::Null;
+        assert!(ordinary_page(&legacy, &facts, true).is_err());
+
+        let mut modern = json!({"fileType":"pdf","orientation":"portrait","zoomMode":"bestFit","cPages":{
+            "original":{"value":2},
+            "pages":[{"id":left.to_string(),"redir":{"value":0}},
+                     {"id":right.to_string(),"redir":{"value":1}}]
+        }});
+        assert_eq!(
+            ordinary_page(&modern, &facts, true).unwrap(),
+            Some(OrdinaryPage::OriginalPdf)
+        );
+        modern["cPages"]["pages"][1]["redir"] = json!({"value":0});
+        assert_eq!(ordinary_page(&modern, &facts, true).unwrap(), None);
+        modern["cPages"]["pages"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("redir");
+        assert_eq!(
+            ordinary_page(&modern, &facts, true).unwrap(),
+            Some(OrdinaryPage::InsertedPdfNote)
+        );
+        assert_eq!(ordinary_page(&modern, &facts, false).unwrap(), None);
+        modern["cPages"]["pages"][1]["template"] = json!({"value":"Blank"});
+        assert_eq!(ordinary_page(&modern, &facts, true).unwrap(), None);
+    }
 
     #[test]
     fn installed_notebook_source_uses_the_visible_page_order() {
