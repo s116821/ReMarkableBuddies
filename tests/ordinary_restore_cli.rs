@@ -276,6 +276,22 @@ fn replacement_restore_cli_keeps_original_history_under_a_new_local_actor() {
     assert!(exported.complete_media && !exported.configuration_included);
     drop(source_store);
 
+    // Exercise a backup from a build that embedded the other Git line ending.
+    let contract = include_str!("../src/storage/contract-v5.json");
+    let other_checkout = if contract.contains("\r\n") {
+        contract.replace("\r\n", "\n")
+    } else {
+        contract.replace('\n', "\r\n")
+    };
+    assert_ne!(other_checkout, contract);
+    let marker = archive.join("backup.json");
+    let mut backup: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    let fingerprint = &mut backup["target_feature"]["feature"]["contract_sha256"];
+    assert_eq!(*fingerprint, json!(digest(contract.as_bytes())));
+    *fingerprint = json!(digest(other_checkout.as_bytes()));
+    let marker_bytes = serde_json::to_vec(&backup).unwrap();
+    fs::write(&marker, &marker_bytes).unwrap();
+
     let request = json!({"restore_version":3,"operation":Uuid::new_v4(),"source":archive});
     let target = Fixture::new();
     let target_store = Store::open(target.paths()).unwrap();
@@ -317,6 +333,7 @@ fn replacement_restore_cli_keeps_original_history_under_a_new_local_actor() {
     assert_eq!(applied["report_version"], 3);
     assert_eq!(applied["disk_readback_verified"], true);
     assert_eq!(applied["data"]["configuration_applied"], false);
+    assert_eq!(fs::read(&marker).unwrap(), marker_bytes);
     let held = source.root.join("held-notebook-data");
     fs::rename(&archive, &held).unwrap();
     let applied_inventory = target.inventory();

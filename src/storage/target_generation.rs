@@ -1,6 +1,6 @@
 //! One closed source-target family. Preparation stays under the original Store lease.
 use super::*;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, LazyLock};
 pub(crate) const VERSION: u32 = 6;
 pub(crate) const MARKER: &str = "source-target-feature.json";
 const PREPARATION: &str = "source-target-preparation.json";
@@ -44,6 +44,15 @@ struct Feature {
 }
 impl Feature {
     fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        ensure!(
+            self.contract_sha256 == digest(CONTRACT.as_bytes()),
+            "invalid source-target preparation"
+        );
+        Ok(())
+    }
+
+    fn validate_fields(&self) -> Result<()> {
         ensure!(
             self.format == 1
                 && !self.operation.is_nil()
@@ -55,8 +64,7 @@ impl Feature {
                 }
                 && [&self.source_sha256, &self.config_sha256, &self.mode_sha256]
                     .iter()
-                    .all(|s| valid_digest(s))
-                && self.contract_sha256 == digest(CONTRACT.as_bytes()),
+                    .all(|s| valid_digest(s)),
             "invalid source-target preparation"
         );
         Ok(())
@@ -301,12 +309,20 @@ impl ArchiveOrigin {
         self.validate(actor, self.feature.generation)
     }
     pub(super) fn validate(&self, actor: Uuid, generation: Uuid) -> Result<()> {
-        self.feature.validate()?;
+        // Older producers hashed the exact line endings in their checkout. Keep
+        // the sender's original digest and recognize both encodings in archives.
+        static CONTRACT_DIGESTS: LazyLock<[String; 2]> = LazyLock::new(|| {
+            let lf = CONTRACT.replace("\r\n", "\n");
+            let crlf = lf.replace('\n', "\r\n");
+            [digest(lf.as_bytes()), digest(crlf.as_bytes())]
+        });
+        self.feature.validate_fields()?;
         ensure!(
             self.format == 1
                 && self.feature.actor == actor
                 && self.feature.generation == generation
-                && self.feature.base_kind == BaseKind::OrdinaryNotebook,
+                && self.feature.base_kind == BaseKind::OrdinaryNotebook
+                && CONTRACT_DIGESTS.contains(&self.feature.contract_sha256),
             "ordinary target archive origin differs"
         );
         Ok(())
