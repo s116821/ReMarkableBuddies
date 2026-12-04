@@ -288,7 +288,7 @@ impl State {
         Ok(history)
     }
 }
-fn load(path: &Path, actor: Uuid) -> Result<State> {
+fn load_validated(path: &Path, actor: Uuid) -> Result<(State, Vec<HistoricalAttempt>)> {
     files::safe_path(path)?;
     let state = match std::fs::symlink_metadata(path) {
         Ok(_) => files::json(path, MAX_JOURNAL as u64)?,
@@ -299,8 +299,8 @@ fn load(path: &Path, actor: Uuid) -> Result<State> {
         },
         Err(error) => return Err(error.into()),
     };
-    state.validate(actor)?;
-    Ok(state)
+    let history = state.validate(actor)?;
+    Ok((state, history))
 }
 #[cfg(any(target_os = "linux", test))]
 fn persist(path: &Path, state: &State) -> Result<()> {
@@ -319,7 +319,10 @@ fn persist(path: &Path, state: &State) -> Result<()> {
 
 /// Read-only historical inspection. Missing evidence grants no effect authority.
 pub fn attempts(store: &Store) -> Result<Vec<HistoricalAttempt>> {
-    store.with_owned_local_io(|root, actor| load(&root.join(JOURNAL_FILE), actor)?.validate(actor))
+    store.with_owned_local_io(|root, actor| {
+        let (_, history) = load_validated(&root.join(JOURNAL_FILE), actor)?;
+        Ok(history)
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -337,9 +340,9 @@ fn reserve(store: &Store, conversation: Uuid, request: &Frame, expected: [u8; 32
     attempt.historical()?;
     store.with_owned_local_io(|root, actor| {
         let path = root.join(JOURNAL_FILE);
-        let mut state = load(&path, actor)?;
+        let (mut state, history) = load_validated(&path, actor)?;
         ensure!(state.attempts.len() < MAX_ATTEMPTS, "native journal full");
-        for prior in state.validate(actor)? {
+        for prior in history {
             ensure!(
                 prior.request.frame().operation != request.operation,
                 "native operation already consumed"
@@ -360,7 +363,7 @@ fn reserve(store: &Store, conversation: Uuid, request: &Frame, expected: [u8; 32
 fn finish(store: &Store, request: &Frame, outcome: Outcome) -> Result<()> {
     store.with_owned_local_io(|root, actor| {
         let path = root.join(JOURNAL_FILE);
-        let mut state = load(&path, actor)?;
+        let (mut state, _) = load_validated(&path, actor)?;
         let original = encode(request)?;
         let attempt = state
             .attempts
