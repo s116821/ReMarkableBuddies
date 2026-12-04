@@ -594,6 +594,14 @@ impl InputObserver {
         output: &mut Vec<Interaction>,
     ) -> Result<()> {
         for ((kind, code, value), second) in events {
+            if touch && self.gesture_clock == GestureClock::FirstEvent {
+                // Even a passive timestamp ends the first-event boundary.
+                self.gesture_clock = if (kind, code) == (0, 3) {
+                    GestureClock::LostAtSetup
+                } else {
+                    GestureClock::Ready
+                };
+            }
             if resident_request {
                 let kind = EventType(kind);
                 // These packets carry device output, repeat settings or timing.
@@ -615,15 +623,6 @@ impl InputObserver {
                     output.push(self.reducer.cancel());
                 }
                 continue;
-            }
-            if self.gesture_clock == GestureClock::FirstEvent {
-                // Switching clocks can discard queued input on this new client.
-                // Only its very first event can identify this setup boundary.
-                self.gesture_clock = if (kind, code) == (0, 3) {
-                    GestureClock::LostAtSetup
-                } else {
-                    GestureClock::Ready
-                };
             }
             // Finger-count hints are checked against the complete slots.
             // Other buttons are unrelated actions and invalidate history.
@@ -716,6 +715,21 @@ impl InputObserver {
             point: (702, 1),
             decoder: observer.frames.clone(),
         });
+        observer
+    }
+
+    #[cfg(test)]
+    pub(super) fn replay_corner_release(
+        held: Duration,
+        other_device: Vec<super::owned_pen_window::Event>,
+    ) -> Self {
+        let down = vec![(3, 57, 7), (3, 53, 1390), (3, 54, 15), (0, 0, 0)];
+        let lift = vec![(3, 57, -1), (0, 0, 0)];
+        let mut observer = Self::replay_request(vec![(true, down)]);
+        observer.reducer = ContactReducer::new(TriggerCorner::LowerRight);
+        assert!(observer.poll().unwrap().is_empty());
+        observer.clock -= held;
+        observer.replay.as_mut().unwrap().batches = vec![(false, other_device), (true, lift)];
         observer
     }
 
@@ -913,6 +927,13 @@ mod gesture_clock_tests {
             InputObserver::replay_request(vec![(true, vec![(0, 0, 0), (0, 3, 0)])]);
         established.gesture_clock = GestureClock::FirstEvent;
         assert!(established.poll().is_err());
+        assert!(!established.lost_initial_clock_frame());
+
+        let timestamp = (EventType::MISC.0, MiscCode::MSC_TIMESTAMP.0, 17);
+        let mut established =
+            InputObserver::replay_request(vec![(true, vec![timestamp, (0, 3, 0)])]);
+        established.gesture_clock = GestureClock::FirstEvent;
+        assert!(established.poll_request().is_err());
         assert!(!established.lost_initial_clock_frame());
     }
 
