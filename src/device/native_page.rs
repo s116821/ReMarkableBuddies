@@ -352,10 +352,7 @@ fn pdf_mapping(
     observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
     ordinary: bool,
 ) -> Result<Option<(u32, u32)>> {
-    let mapping = if ordinary
-        && content.get("cPages").is_none()
-        && content["formatVersion"].as_u64() == Some(1)
-    {
+    let mapping = if ordinary && is_format_one_pdf(content) {
         legacy_pdf_mapping(content, observed)?
     } else {
         rendered_mapping(content, observed, ordinary)?
@@ -367,10 +364,17 @@ fn pdf_mapping(
     Ok(Some((count as u32, redirect as u32)))
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn is_format_one_pdf(content: &Value) -> bool {
+    content["fileType"] == "pdf"
+        && content.get("cPages").is_none()
+        && content["formatVersion"].as_u64() == Some(1)
+}
+
 /// A format-1 PDF stores page IDs and their original PDF indices in parallel arrays.
 /// The SDK supplies the current page and its order independently.
 #[cfg(target_os = "linux")]
-fn legacy_pdf_mapping(
+pub(crate) fn legacy_pdf_mapping(
     content: &Value,
     observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
 ) -> Result<Option<(u64, u64)>> {
