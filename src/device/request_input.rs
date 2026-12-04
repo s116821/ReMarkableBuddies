@@ -63,7 +63,7 @@ impl RequestInput {
     ) -> Result<ReleasedReaderInput> {
         loop {
             progress()?;
-            let events = prior.poll()?;
+            let events = prior.poll_request()?;
             progress()?;
             if let Some(event) = events
                 .iter()
@@ -77,11 +77,11 @@ impl RequestInput {
                 );
                 let mut next = fresh()?;
                 ensure!(
-                    prior.poll()?.is_empty() && prior.quiescent(),
+                    prior.poll_request()?.is_empty() && prior.quiescent(),
                     "Input changed during resident release handoff"
                 );
                 ensure!(
-                    next.poll()?.is_empty() && next.quiescent(),
+                    next.poll_request()?.is_empty() && next.quiescent(),
                     "New resident input observer not quiet"
                 );
                 progress()?;
@@ -126,7 +126,7 @@ impl RequestInput {
         let mut next = InputObserver::new(self.corner.clone(), Some(path))?;
         self.require_quiet()?;
         ensure!(
-            next.poll()?.is_empty() && next.quiescent(),
+            next.poll_request()?.is_empty() && next.quiescent(),
             "input changed during owned keyboard handoff"
         );
         self.observer = next;
@@ -148,7 +148,7 @@ impl RequestInput {
     // authority. Sampling never clears sticky cancellation or input loss.
     pub(crate) fn sample_quiet(&mut self) -> Result<bool> {
         ensure!(!self.lost, "Resident request input integrity lost");
-        let events = match self.observer.poll() {
+        let events = match self.observer.poll_request() {
             Ok(events) => events,
             Err(error) => {
                 self.lost = true;
@@ -186,7 +186,7 @@ impl RequestInput {
             }
             let mut fresh = create()?;
             let prior = self.poll()?;
-            let events = fresh.poll()?;
+            let events = fresh.poll_request()?;
             self.canceled |=
                 prior == InputProgress::Canceled || !events.is_empty() || !fresh.quiescent();
             self.observer = fresh;
