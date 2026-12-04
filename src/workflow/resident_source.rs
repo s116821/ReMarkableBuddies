@@ -1817,14 +1817,17 @@ impl ResidentSourceOwner {
                 // Existing resident_client persists canonical intent and uncertainty
                 // before dispatch; a refusal/error never dispatches a replacement.
                 before_effect()?;
-                let result = self.session.as_mut().unwrap().insert(
-                    health,
-                    self.input.as_mut().unwrap(),
-                    conversation,
-                    operation(),
-                    insertion,
-                    end.min(Instant::now() + Duration::from_secs(30)),
-                );
+                let result = {
+                    let _timing = crate::measurement::Span::new("resident.insert_after");
+                    self.session.as_mut().unwrap().insert(
+                        health,
+                        self.input.as_mut().unwrap(),
+                        conversation,
+                        operation(),
+                        insertion,
+                        end.min(Instant::now() + Duration::from_secs(30)),
+                    )
+                };
                 match result {
                     Ok(Reply::InsertionObserved {
                         target: actual,

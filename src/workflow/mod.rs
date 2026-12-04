@@ -359,6 +359,7 @@ impl Workflow {
         if !backend.opens_submission_page() {
             return Ok(());
         }
+        let _timing = crate::measurement::Span::new("reader.open_conversation");
         let owner = self
             .resident_source
             .as_mut()
