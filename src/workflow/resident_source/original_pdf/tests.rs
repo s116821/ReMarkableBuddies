@@ -51,6 +51,14 @@ impl Fixture {
         self.root.join(format!("{}.content", self.document))
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    fn format_one_pdf_table() -> serde_json::Value {
+        json!({
+            "fileType": "pdf", "formatVersion": 1, "originalPageCount": 2, "pageCount": 2,
+            "pages": [Uuid::from_u128(2), Uuid::from_u128(3)], "redirectionPageMap": [0, 1]
+        })
+    }
+
     fn confirms_pdf_page(&self, check_ink: impl FnOnce() -> Result<bool>) -> Result<bool> {
         let mut work = METADATA_SAMPLE_WORK;
         let uid = fs::metadata(&self.root)?.uid();
@@ -181,6 +189,10 @@ pub(crate) fn assert_ordinary_pdf_reuse(
 
     let other = Fixture::for_document(Uuid::new_v4());
     fs::write(other.pdf_path(), revised)?;
+    fs::write(
+        other.table_path(),
+        serde_json::to_vec(&Fixture::format_one_pdf_table())?,
+    )?;
     let ((_, reused), other_key, cache) = query(&other, cache, "beta velocity", 2)?;
     assert!(!reused);
     assert_ne!(other_key.document, changed.document);
@@ -206,6 +218,54 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.root).unwrap();
     }
+}
+
+#[cfg(feature = "installed-resident-output")]
+#[test]
+fn ordinary_reader_maps_format_one_pdf_against_the_observed_page_order() -> Result<()> {
+    let fixture = Fixture::new();
+    let read = |table: &serde_json::Value| -> Result<Option<(u32, u32)>> {
+        fs::write(fixture.table_path(), serde_json::to_vec(table)?)?;
+        let source = OrdinaryBookSource::pin_fixture(&fixture.root, &fixture.facts, true, false)?;
+        source
+            .read(
+                &fixture.facts,
+                Instant::now() + Duration::from_secs(15),
+                &mut || Ok(()),
+            )?
+            .map(|book| book.pdf_page())
+            .transpose()
+    };
+    let mut table = Fixture::format_one_pdf_table();
+    assert_eq!(read(&table)?, Some((2, 2)));
+    assert!(fixture.observe().is_err());
+    table["redirectionPageMap"] = json!([1, 0]);
+    assert_eq!(read(&table)?, Some((2, 1)));
+    table["redirectionPageMap"] = json!([0, -1]);
+    assert_eq!(read(&table)?, None);
+    table["originalPageCount"] = json!(257);
+    assert_eq!(read(&table)?, None);
+    table["redirectionPageMap"] = json!([0, 1]);
+    assert!(read(&table).is_err());
+    table["originalPageCount"] = json!(2);
+
+    for invalid in [
+        json!([0]),
+        json!([0, 0]),
+        json!([2, 1]),
+        json!([-2, 1]),
+        serde_json::Value::Null,
+    ] {
+        table["redirectionPageMap"] = invalid;
+        assert!(read(&table).is_err());
+    }
+    table["redirectionPageMap"] = json!([0, 1]);
+    table["pages"].as_array_mut().unwrap().reverse();
+    assert!(read(&table).is_err());
+    table["pages"].as_array_mut().unwrap().reverse();
+    table["cPages"] = serde_json::Value::Null;
+    assert!(read(&table).is_err());
+    Ok(())
 }
 
 #[test]
