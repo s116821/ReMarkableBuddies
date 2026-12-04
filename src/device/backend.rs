@@ -584,6 +584,14 @@ impl super::trigger_dismiss::DismissIo for NativeTriggerDismiss<'_> {
     }
 }
 
+fn require_reader_profile(machine: &[u8]) -> Result<()> {
+    anyhow::ensure!(
+        !matches!(machine, b"reMarkable 1.0" | b"reMarkable 1.0\n"),
+        "The reMarkable 1 Reader capture and navigation profile is unqualified"
+    );
+    Ok(())
+}
+
 impl RealDevice {
     fn observe_status_once(&mut self) -> Result<super::status_style::Observation> {
         let _timing = crate::measurement::Span::new("status.observe");
@@ -743,6 +751,9 @@ impl RealDevice {
     }
 
     pub fn new(no_draw: bool, corner: TriggerCorner, debug_dump: bool) -> Result<Self> {
+        let machine = std::fs::read("/sys/devices/soc0/machine").unwrap_or_default();
+        require_reader_profile(&machine)?;
+
         anyhow::ensure!(
             !std::path::Path::new("/var/cache/reader-buddy/status-style-recovery.json")
                 .try_exists()?,
@@ -1281,5 +1292,26 @@ impl super::status_style::StyleIo for RealDevice {
     }
     fn press(&mut self, _: (u32, u32)) -> Result<()> {
         anyhow::bail!("Native status leases forbid menu input")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::require_reader_profile;
+
+    #[test]
+    fn rm1_requires_its_own_reader_profile() {
+        for machine in [b"reMarkable 1.0".as_slice(), b"reMarkable 1.0\n"] {
+            let error = require_reader_profile(machine).unwrap_err();
+            assert!(error.to_string().contains("reMarkable 1 Reader"));
+        }
+        for machine in [
+            b"reMarkable2 1.0\n".as_slice(),
+            b"ferrari 1.0\n",
+            b"reMarkable 1.01\n",
+            b"",
+        ] {
+            require_reader_profile(machine).unwrap();
+        }
     }
 }
