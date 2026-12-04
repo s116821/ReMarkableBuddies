@@ -996,7 +996,10 @@ impl Attempt {
         selection: Option<&crate::analysis::ReaderSelection>,
         prepared: &crate::storage::captured::Captured,
         marked_region: Option<[i32; 4]>,
-    ) -> Result<crate::conversation::evidence::FollowupRequestHead> {
+    ) -> Result<(
+        crate::conversation::evidence::FollowupRequestHead,
+        Vec<crate::storage::Envelope>,
+    )> {
         let mut user = self.user.clone();
         user.text = Some(text.into());
         user.outcome = Outcome::Interpreted;
@@ -1054,7 +1057,7 @@ impl Attempt {
             prepared.generation,
         )?;
         self.user = user;
-        Ok(head)
+        Ok((head, published))
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

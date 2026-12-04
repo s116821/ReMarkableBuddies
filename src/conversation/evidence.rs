@@ -11,6 +11,11 @@ use crate::storage::{
 };
 use serde::{Deserialize, Serialize};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAST_CONTEXT_REQUEST: std::cell::Cell<Option<Uuid>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotIdentity {
@@ -469,6 +474,8 @@ impl Ledger {
         notebook: Option<&crate::retrieval::notebook::SuppliedNotebook<'_>>,
         media: FollowupMedia,
     ) -> Result<PreparedRequestEvidence> {
+        #[cfg(test)]
+        LAST_CONTEXT_REQUEST.set(Some(request_turn));
         validate_budget(&budget)?;
         let allow_notebook = notebook.is_some();
         ensure!(

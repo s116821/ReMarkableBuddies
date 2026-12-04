@@ -4032,8 +4032,8 @@ pub(crate) mod tests {
 
         fn renderer(
             &mut self,
-            _: &Ledger,
-            _: ConversationId,
+            _ledger: &Ledger,
+            _conversation: ConversationId,
             _: &RuntimeIdentity,
             _target: &ReaderFacts,
             _newly_created: bool,
@@ -4048,10 +4048,12 @@ pub(crate) mod tests {
                 }
                 let output = RecordedOutput(preview.clone());
                 if self.saved_reader_scene.is_some() {
-                    return Ok(Box::new(shared_source_submission::SavedSceneOutput(
+                    return Ok(Box::new(shared_source_submission::SavedSceneOutput {
                         output,
-                        _newly_created,
-                    )));
+                        newly_created: _newly_created,
+                        ledger: Ledger::new(_ledger.store().clone()),
+                        conversation: _conversation,
+                    }));
                 }
                 return Ok(Box::new(output));
             }

@@ -2393,11 +2393,16 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
     }
 }
 
-pub(super) struct SavedSceneOutput(pub(super) RecordedOutput, pub(super) bool);
+pub(super) struct SavedSceneOutput {
+    pub(super) output: RecordedOutput,
+    pub(super) newly_created: bool,
+    pub(super) ledger: Ledger,
+    pub(super) conversation: ConversationId,
+}
 
 impl ResidentRenderer for SavedSceneOutput {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
-        self.0.render(text, lease)
+        self.output.render(text, lease)
     }
 
     fn render_output(
@@ -2405,8 +2410,31 @@ impl ResidentRenderer for SavedSceneOutput {
         text: ResidentOutputText<'_>,
         lease: &mut DevelopmentTargetLease<'_>,
     ) -> Result<Option<String>> {
-        let typed = crate::workflow::resident_output::development::test_keyboard_text(text, self.1)
-            .context("expected qualified keyboard text")?;
+        if let ResidentOutputText::ReaderQuestion { question, .. } = text {
+            let records = self.ledger.inspect(self.conversation, false)?;
+            let request = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) if turn.role == Role::User && turn.mode == Mode::Reader => {
+                        Some(turn)
+                    }
+                    _ => None,
+                })
+                .max_by_key(|turn| turn.sequence)
+                .context("verified Reader question missing")?;
+            assert_eq!(request.outcome, Outcome::Interpreted);
+            assert_eq!(request.text.as_deref(), Some(question));
+            assert_ne!(
+                crate::conversation::evidence::LAST_CONTEXT_REQUEST.get(),
+                Some(request.id),
+                "show the saved question before preparing the answer context"
+            );
+        }
+        let typed = crate::workflow::resident_output::development::test_keyboard_text(
+            text,
+            self.newly_created,
+        )
+        .context("expected qualified keyboard text")?;
         self.render(&typed, lease)?;
         Ok(Some(typed))
     }
@@ -3138,6 +3166,12 @@ fn check_ordinary_submissions(
                 }
             ));
             if staged_question {
+                let prepared = crate::conversation::evidence::LAST_CONTEXT_REQUEST.get();
+                assert!(
+                    records.iter().any(|record| matches!(record,
+                    Record::RequestEvidence(evidence) if Some(evidence.request_turn) == prepared)),
+                    "the displayed request must then complete context preparation"
+                );
                 assert_eq!(written.borrow()[1], "\nA: Four.\n");
                 let display = written.borrow().concat();
                 assert_eq!(display.matches(&format!("Q: {QUESTION}")).count(), 1);
