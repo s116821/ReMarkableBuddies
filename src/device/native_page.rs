@@ -88,7 +88,7 @@ fn documents(root: &Path) -> Result<Vec<(String, Value)>> {
     Ok(entries)
 }
 
-fn page_identity(content: &Value, expected_index: usize) -> Result<(String, String)> {
+fn last_opened_identity(content: &Value) -> Result<(&str, &str)> {
     let last = &content["cPages"]["lastOpened"];
     let page = last["value"].as_str().context("Missing native page ID")?;
     ensure!(uuid(page), "Invalid native page ID");
@@ -100,6 +100,11 @@ fn page_identity(content: &Value, expected_index: usize) -> Result<(String, Stri
         .context("Invalid native visit revision")?;
     author.parse::<u64>()?;
     revision.parse::<u64>()?;
+    Ok((page, visit))
+}
+
+/// Visible (ordering key, page ID) pairs from the saved notebook.
+pub(crate) fn saved_page_order(content: &Value) -> Result<Vec<(&str, &str)>> {
     let pages = content["cPages"]["pages"]
         .as_array()
         .context("Missing native page order")?;
@@ -127,6 +132,12 @@ fn page_identity(content: &Value, expected_index: usize) -> Result<(String, Stri
         !order.windows(2).any(|p| p[0].0 == p[1].0),
         "Ambiguous page ordering keys"
     );
+    Ok(order)
+}
+
+fn page_identity(content: &Value, expected_index: usize) -> Result<(String, String)> {
+    let (page, visit) = last_opened_identity(content)?;
+    let order = saved_page_order(content)?;
     ensure!(
         order.iter().filter(|(_, id)| *id == page).count() == 1
             && order.get(expected_index).is_some_and(|(_, id)| *id == page),
@@ -224,6 +235,70 @@ pub(crate) struct NavigationMetadata {
     pub orientation: remarkable_open_sdk::navigation::gesture::Orientation,
 }
 
+#[cfg(all(
+    target_os = "linux",
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(crate) fn is_format_one_pdf(content: &Value) -> bool {
+    content["fileType"] == "pdf"
+        && content.get("cPages").is_none()
+        && content["formatVersion"].as_u64() == Some(1)
+}
+
+/// A format-1 PDF stores page IDs and their original PDF indices in parallel arrays.
+/// The SDK supplies the current page and its order independently.
+#[cfg(all(
+    target_os = "linux",
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(crate) fn legacy_pdf_mapping(
+    content: &Value,
+    observed: &remarkable_open_sdk::native_adapter::ReaderFacts,
+) -> Result<Option<(u64, u64)>> {
+    let count = content["originalPageCount"]
+        .as_u64()
+        .filter(|&count| count > 0)
+        .context("Invalid original PDF page count")?;
+    let pages = content["pages"]
+        .as_array()
+        .context("Missing format-1 PDF pages")?;
+    let redirects = content["redirectionPageMap"]
+        .as_array()
+        .context("Missing format-1 PDF redirects")?;
+    ensure!(
+        (1..=10000).contains(&pages.len())
+            && content["pageCount"].as_u64() == Some(pages.len() as u64)
+            && pages.len() == redirects.len()
+            && pages.len() == observed.order().len(),
+        "Invalid format-1 PDF page table"
+    );
+
+    let mut seen = std::collections::BTreeSet::new();
+    let mut current = None;
+    for ((page, redirect), live) in pages.iter().zip(redirects).zip(observed.order()) {
+        let id = page.as_str().context("Invalid format-1 PDF page ID")?;
+        ensure!(
+            id == live.to_string(),
+            "Original document page order changed"
+        );
+        let index = redirect.as_i64().context("Invalid format-1 PDF redirect")?;
+        if index == -1 {
+            continue; // Inserted note page without an underlying PDF page.
+        }
+        let index = u64::try_from(index).context("Invalid format-1 PDF redirect")?;
+        ensure!(
+            index < count && seen.insert(index),
+            "Invalid or repeated format-1 PDF redirect"
+        );
+        if *live == observed.page().page {
+            current = Some((count, index));
+        }
+    }
+    Ok(current)
+}
+
 #[cfg(any(target_os = "linux", test))]
 fn navigation_metadata(
     document: String,
@@ -284,16 +359,11 @@ fn navigation_metadata(
         !order.is_empty() && !order.windows(2).any(|p| p[0].key == p[1].key),
         "Ambiguous navigation page order"
     );
-    let page = content["cPages"]["lastOpened"]["value"]
-        .as_str()
-        .context("Missing navigation current page")?;
+    let (page, visit) = last_opened_identity(content)?;
     let current_index = order
         .iter()
         .position(|entry| entry.id == page)
         .context("Navigation current page absent from order")?;
-    // Reuse the validated visit parser; use the actual order position so an
-    // independently lagging metadata index remains explicitly pending.
-    let (page, visit) = page_identity(content, current_index)?;
     let index = usize::try_from(
         metadata["lastOpenedPage"]
             .as_u64()
@@ -306,8 +376,8 @@ fn navigation_metadata(
     Ok(NavigationMetadata {
         owner: Owner {
             document,
-            page,
-            visit,
+            page: page.into(),
+            visit: visit.into(),
             session,
         },
         order,
@@ -526,6 +596,8 @@ mod tests {
             );
         }
         assert_eq!(parsed.order[1].redirect, None);
+        assert_eq!(parsed.owner.page, note);
+        assert_eq!(parsed.owner.visit, "1:5");
         assert!(parsed.index_matches);
         assert!(
             !navigation_metadata(
@@ -537,13 +609,15 @@ mod tests {
             .unwrap()
             .index_matches
         );
-        for fault in 0..5 {
+        for fault in 0..7 {
             let mut bad = content.clone();
             match fault {
                 0 => bad["cPages"]["pages"][0]["id"] = json!(PAGE),
                 1 => bad["cPages"]["pages"][0]["idx"]["value"] = json!("a"),
                 2 => bad["cPages"]["pages"][0]["redir"]["value"] = json!(-1),
                 3 => bad["cPages"]["pages"][0]["redir"]["value"] = json!(2),
+                4 => bad["cPages"]["lastOpened"]["value"] = json!(DOC),
+                5 => bad["cPages"]["lastOpened"]["timestamp"] = json!("1:5:0"),
                 _ => bad["cPages"]["pages"][0]["deleted"] = json!({"value":"unknown"}),
             }
             assert!(navigation_metadata(DOC.into(), "5:6".into(), &meta, &bad).is_err());

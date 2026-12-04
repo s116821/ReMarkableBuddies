@@ -109,6 +109,23 @@ struct Index {
     record_transactions: BTreeMap<String, BTreeSet<Uuid>>,
     unavailable: usize,
 }
+
+/// One ordinary commit or one selected publication with its retained manifests.
+struct IndexBatch {
+    manifests: Vec<Manifest>,
+    records: Vec<(Envelope, String)>,
+}
+impl IndexBatch {
+    fn manifest_ids_match(&self, index: &Index) -> bool {
+        self.manifests.iter().all(|manifest| {
+            index
+                .manifests
+                .get(&manifest.transaction_id)
+                .is_none_or(|prior| prior == manifest)
+        })
+    }
+}
+
 struct Inner {
     generation: Uuid,
     index: Index,
@@ -490,34 +507,45 @@ impl Store {
                 Ok::<_, anyhow::Error>((manifest, records))
             })();
             match result {
-                Ok(item) => pending.push(item),
+                Ok((manifest, records)) => pending.push(IndexBatch {
+                    manifests: vec![manifest],
+                    records,
+                }),
                 Err(_) => index.unavailable += 1,
             }
         }
         pending.extend(selection::recover_selected(&root, generation)?);
         while !pending.is_empty() {
             let before = pending.len();
-            pending.retain(|(manifest, records)| {
-                if feedback_generation::admit(
-                    &root,
-                    self.actor_id,
-                    generation,
-                    &index,
-                    records,
-                    &manifest.scope,
-                )
-                .is_ok()
-                    && Self::can_apply(&index, records).is_ok()
-                    && notebook_generation::validate_records(&root, &index, records).is_ok()
+            pending.retain_mut(|batch| {
+                if batch.manifest_ids_match(&index)
+                    && feedback_generation::admit(
+                        &root,
+                        self.actor_id,
+                        generation,
+                        &index,
+                        &batch.records,
+                        &batch.manifests[0].scope,
+                    )
+                    .is_ok()
+                    && Self::can_apply(&index, &batch.records).is_ok()
+                    && notebook_generation::validate_records(&root, &index, &batch.records).is_ok()
                 {
-                    Self::apply_index(&mut index, manifest.clone(), records.clone());
+                    Self::apply_index(
+                        &mut index,
+                        std::mem::take(&mut batch.manifests),
+                        std::mem::take(&mut batch.records),
+                    );
                     false
                 } else {
                     true
                 }
             });
             if pending.len() == before {
-                index.unavailable += pending.len();
+                index.unavailable += pending
+                    .iter()
+                    .map(|batch| batch.manifests.len())
+                    .sum::<usize>();
                 break;
             }
         }
@@ -693,37 +721,44 @@ impl Store {
         }
         Ok(())
     }
-    fn apply_index(index: &mut Index, manifest: Manifest, records: Vec<(Envelope, String)>) {
-        for reference in &manifest.records {
-            index
-                .record_refs
-                .insert(reference.sha256.clone(), reference.clone());
-            index
-                .record_transactions
-                .entry(reference.sha256.clone())
-                .or_default()
-                .insert(manifest.transaction_id);
+    fn apply_index(
+        index: &mut Index,
+        manifests: impl IntoIterator<Item = Manifest>,
+        records: Vec<(Envelope, String)>,
+    ) {
+        for manifest in manifests {
+            for reference in &manifest.records {
+                index
+                    .record_refs
+                    .insert(reference.sha256.clone(), reference.clone());
+                index
+                    .record_transactions
+                    .entry(reference.sha256.clone())
+                    .or_default()
+                    .insert(manifest.transaction_id);
+            }
+            index.manifests.insert(manifest.transaction_id, manifest);
         }
-        for (e, hash) in records {
-            index.operations.insert(e.operation_id, hash.clone());
-            index.records.insert(e.revision_id, (e, hash));
+        // A previously imported revision may already have been superseded.
+        for (record, _) in &records {
+            if !index.records.contains_key(&record.revision_id) {
+                index
+                    .heads
+                    .entry((record.namespace, record.record_id))
+                    .or_default()
+                    .insert(record.revision_id);
+            }
         }
-        index.heads.clear();
-        for (e, _) in index.records.values() {
-            index
-                .heads
-                .entry((e.namespace, e.record_id))
-                .or_default()
-                .insert(e.revision_id);
-        }
-        for (e, _) in index.records.values() {
-            if let Some(heads) = index.heads.get_mut(&(e.namespace, e.record_id)) {
-                for parent in &e.parents {
+        // Remove parents after adding all candidates, including parents listed last.
+        for (record, hash) in records {
+            if let Some(heads) = index.heads.get_mut(&(record.namespace, record.record_id)) {
+                for parent in &record.parents {
                     heads.remove(parent);
                 }
             }
+            index.operations.insert(record.operation_id, hash.clone());
+            index.records.insert(record.revision_id, (record, hash));
         }
-        index.manifests.insert(manifest.transaction_id, manifest);
     }
     pub fn heads(&self, namespace: Namespace, record: Uuid) -> Result<Vec<Envelope>> {
         let inner = self
@@ -1094,11 +1129,12 @@ impl Store {
             &manifest,
         )?;
         let after_commit = inner.fault == Fault::AfterCommit;
-        Self::apply_index(&mut inner.index, manifest.clone(), records);
+        let transaction_id = manifest.transaction_id;
+        Self::apply_index(&mut inner.index, [manifest], records);
         if after_commit {
             Self::trip(inner, Fault::AfterCommit)?;
         }
-        Ok((manifest.transaction_id, true))
+        Ok((transaction_id, true))
     }
     fn notify_commit(&self) {
         if let Ok(wake) = self.wake.lock() {
@@ -1124,10 +1160,18 @@ impl Store {
             .collect())
     }
     pub fn read_object(&self, reference: &ObjectRef) -> Result<Vec<u8>> {
-        let mut source = self.open_object(reference)?;
-        source.chunk(0, source.len())
+        let path = self.committed_object_path(reference)?;
+        let bytes = files::read(&path, reference.bytes)?;
+        ensure!(
+            bytes.len() as u64 == reference.bytes && digest(&bytes) == reference.sha256,
+            "object integrity failure"
+        );
+        Ok(bytes)
     }
     pub fn open_object(&self, reference: &ObjectRef) -> Result<files::Source> {
+        files::Source::open(&self.committed_object_path(reference)?, reference)
+    }
+    fn committed_object_path(&self, reference: &ObjectRef) -> Result<PathBuf> {
         ensure!(
             valid_digest(&reference.sha256) && reference.bytes <= MAX_MEDIA,
             "invalid object reference"
@@ -1144,12 +1188,10 @@ impl Store {
                 .any(|r| r == reference)),
             "object is not reachable from a committed manifest"
         );
-        let path = self
+        Ok(self
             .generation(inner.generation)
             .join("objects")
-            .join(&reference.sha256);
-        drop(inner);
-        files::Source::open(&path, reference)
+            .join(&reference.sha256))
     }
     /// Stage streaming media; it is invisible until a subsequent commit references it.
     pub fn stage_blob(&self, reference: &ObjectRef, reader: impl std::io::Read) -> Result<()> {

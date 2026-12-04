@@ -1,0 +1,265 @@
+use anyhow::{ensure, Context, Result};
+use remarkable_open_sdk::native_adapter::ReaderFacts;
+use serde_json::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OrdinaryPage {
+    Notebook,
+    OriginalPdf,
+    InsertedPdfNote,
+}
+
+pub(super) fn ordinary_page(
+    content: &Value,
+    facts: &ReaderFacts,
+    installed: bool,
+) -> Result<Option<OrdinaryPage>> {
+    use crate::device::native_page::{is_format_one_pdf, legacy_pdf_mapping};
+
+    if content["orientation"] != "portrait" || content["zoomMode"] != "bestFit" {
+        return Ok(None);
+    }
+    if installed && is_format_one_pdf(content) {
+        // A -1 redirect identifies an inserted page but has no per-page template evidence.
+        return Ok(legacy_pdf_mapping(content, facts)?.map(|_| OrdinaryPage::OriginalPdf));
+    }
+    let pages = content["cPages"]["pages"]
+        .as_array()
+        .context("native page array absent")?;
+    if !order_matches(content, pages, facts, installed)? {
+        return Ok(None);
+    }
+    let page_id = facts.page().page.to_string();
+    let page = pages
+        .iter()
+        .find(|p| p["id"] == page_id)
+        .context("native page absent")?;
+    if !eligible(content, page, installed) {
+        return Ok(None);
+    }
+    match content["fileType"].as_str() {
+        Some("notebook") => Ok(Some(OrdinaryPage::Notebook)),
+        Some("pdf") => {
+            let count = content["cPages"]["original"]["value"]
+                .as_u64()
+                .context("original PDF page count absent")?;
+            let mut redirects = std::collections::HashSet::new();
+            for redirect in pages.iter().filter_map(|candidate| candidate.get("redir")) {
+                let index = redirect["value"].as_u64().context("invalid PDF redirect")?;
+                if index >= count || !redirects.insert(index) {
+                    return Ok(None);
+                }
+            }
+            if page.get("redir").is_some() {
+                Ok(Some(OrdinaryPage::OriginalPdf))
+            } else if installed && page.get("template").is_none() && !redirects.is_empty() {
+                Ok(Some(OrdinaryPage::InsertedPdfNote))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn order_matches(
+    content: &Value,
+    pages: &[Value],
+    facts: &ReaderFacts,
+    installed: bool,
+) -> Result<bool> {
+    // A plain list with no ordering or deletion fields retains its exact SDK-order check.
+    if installed
+        && content["fileType"] == "notebook"
+        && pages
+            .iter()
+            .any(|page| page.get("idx").is_some() || page.get("deleted").is_some())
+    {
+        let page_id = facts.page().page.to_string();
+        let mut seen_source = false;
+        for entry in pages {
+            if let Some(deleted) = entry.get("deleted") {
+                ensure!(
+                    deleted["value"].is_boolean(),
+                    "unknown notebook page deletion state"
+                );
+            }
+            if entry["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&page_id))
+            {
+                ensure!(!seen_source, "duplicate selected notebook page");
+                seen_source = true;
+            }
+        }
+        let visible = crate::device::native_page::saved_page_order(content)?;
+        return Ok(visible.len() == facts.order().len()
+            && visible
+                .iter()
+                .zip(facts.order())
+                .all(|((_, saved_id), id)| *saved_id == id.to_string()));
+    }
+
+    Ok(pages.len() == facts.order().len()
+        && pages
+            .iter()
+            .zip(facts.order())
+            .all(|(page, id)| page["id"] == id.to_string()))
+}
+
+fn eligible(content: &Value, page: &Value, installed: bool) -> bool {
+    let notebook = content["fileType"] == "notebook";
+    let live = page.get("deleted").is_none()
+        || (installed && notebook && page["deleted"]["value"] == false);
+    live && (!notebook || (page["template"]["value"] == "Blank" && page.get("redir").is_none()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_placement_recognizes_original_pages_in_both_pdf_formats() {
+        use remarkable_open_sdk::{PageKey, Uuid};
+        use serde_json::json;
+
+        let document = Uuid::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let left = Uuid::parse("00000000-0000-0000-0000-000000000002").unwrap();
+        let right = Uuid::parse("00000000-0000-0000-0000-000000000003").unwrap();
+        let facts = ReaderFacts::new(
+            PageKey {
+                document,
+                page: right,
+            },
+            vec![left, right],
+        )
+        .unwrap();
+        let mut legacy = json!({
+            "fileType":"pdf", "formatVersion":1, "orientation":"portrait", "zoomMode":"bestFit",
+            "pageCount":2, "originalPageCount":2, "pages":[left.to_string(),right.to_string()],
+            "redirectionPageMap":[0,1]
+        });
+        assert_eq!(
+            ordinary_page(&legacy, &facts, true).unwrap(),
+            Some(OrdinaryPage::OriginalPdf)
+        );
+        assert!(ordinary_page(&legacy, &facts, false).is_err());
+        legacy["orientation"] = json!("landscape");
+        assert_eq!(ordinary_page(&legacy, &facts, true).unwrap(), None);
+        legacy["orientation"] = json!("portrait");
+        legacy["redirectionPageMap"] = json!([0, -1]);
+        assert_eq!(ordinary_page(&legacy, &facts, true).unwrap(), None);
+        legacy["redirectionPageMap"] = json!([0, 1]);
+        legacy["pages"].as_array_mut().unwrap().reverse();
+        assert!(ordinary_page(&legacy, &facts, true).is_err());
+        legacy["cPages"] = Value::Null;
+        assert!(ordinary_page(&legacy, &facts, true).is_err());
+
+        let mut modern = json!({"fileType":"pdf","orientation":"portrait","zoomMode":"bestFit","cPages":{
+            "original":{"value":2},
+            "pages":[{"id":left.to_string(),"redir":{"value":0}},
+                     {"id":right.to_string(),"redir":{"value":1}}]
+        }});
+        assert_eq!(
+            ordinary_page(&modern, &facts, true).unwrap(),
+            Some(OrdinaryPage::OriginalPdf)
+        );
+        modern["cPages"]["pages"][1]["redir"] = json!({"value":0});
+        assert_eq!(ordinary_page(&modern, &facts, true).unwrap(), None);
+        modern["cPages"]["pages"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("redir");
+        assert_eq!(
+            ordinary_page(&modern, &facts, true).unwrap(),
+            Some(OrdinaryPage::InsertedPdfNote)
+        );
+        assert_eq!(ordinary_page(&modern, &facts, false).unwrap(), None);
+        modern["cPages"]["pages"][1]["template"] = json!({"value":"Blank"});
+        assert_eq!(ordinary_page(&modern, &facts, true).unwrap(), None);
+    }
+
+    #[test]
+    fn installed_notebook_source_uses_the_visible_page_order() {
+        use remarkable_open_sdk::{PageKey, Uuid};
+        use serde_json::json;
+
+        let document = Uuid::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let source = Uuid::parse("00000000-0000-0000-0000-0000000000a2").unwrap();
+        let neighbor = Uuid::parse("00000000-0000-0000-0000-000000000003").unwrap();
+        let removed = "00000000-0000-0000-0000-000000000004";
+        let observed = |order| {
+            ReaderFacts::new(
+                PageKey {
+                    document,
+                    page: source,
+                },
+                order,
+            )
+            .unwrap()
+        };
+        let source_row = json!({
+            "id": source.to_string(), "idx": {"value": "a"},
+            "deleted": {"value": false}, "template": {"value": "Blank"}
+        });
+        let deleted_row = json!({"id": removed, "idx": {"value": "b"}, "deleted": {"value": true}});
+        let neighbor_row = json!({"id": neighbor.to_string(), "idx": {"value": "c"}});
+        let mut content = json!({
+            "fileType": "notebook", "cPages": {"pages": [deleted_row, source_row]}
+        });
+        let matches_order = |content: &Value, facts: &ReaderFacts, installed| {
+            let pages = content["cPages"]["pages"].as_array().unwrap();
+            order_matches(content, pages, facts, installed)
+        };
+        let single = observed(vec![source]);
+        assert!(matches_order(&content, &single, true).unwrap());
+        assert!(eligible(&content, &source_row, true));
+        assert!(!eligible(&content, &source_row, false));
+        assert!(!eligible(&content, &deleted_row, true));
+
+        let plain_source = json!({"id": source.to_string(), "template": {"value": "Blank"}});
+        let plain = json!({"fileType": "notebook", "cPages": {"pages": [plain_source]}});
+        assert!(matches_order(&plain, &single, true).unwrap());
+        assert!(eligible(&plain, &plain_source, true));
+        for unsuitable in [
+            json!({"template": {"value": "Lined"}}),
+            json!({"template": {"value": "Blank"}, "redir": {"value": 0}}),
+        ] {
+            assert!(!eligible(&plain, &unsuitable, true));
+        }
+
+        content["cPages"]["pages"] = json!([neighbor_row, deleted_row, source_row]);
+        let both = observed(vec![source, neighbor]);
+        assert!(matches_order(&content, &both, true).unwrap());
+        assert!(!matches_order(&content, &single, true).unwrap());
+        assert!(!matches_order(&content, &observed(vec![neighbor, source]), true).unwrap());
+        assert!(!matches_order(&content, &both, false).unwrap());
+        content["fileType"] = json!("pdf");
+        assert!(!matches_order(&content, &both, true).unwrap());
+        assert!(!eligible(&content, &source_row, true));
+        assert!(eligible(&content, &neighbor_row, true));
+        content["fileType"] = json!("notebook");
+
+        for unknown in [Value::Null, json!({}), json!({"value": "unknown"})] {
+            content["cPages"]["pages"][1]["deleted"] = unknown;
+            assert!(matches_order(&content, &both, true).is_err());
+        }
+        content["cPages"]["pages"][1] = deleted_row;
+        content["cPages"]["pages"][2]["deleted"] = Value::Null;
+        assert!(matches_order(&content, &both, true).is_err());
+        content["cPages"]["pages"][2] = source_row.clone();
+        content["cPages"]["pages"][0]["idx"]["value"] = json!("a");
+        assert!(matches_order(&content, &both, true).is_err());
+        content["cPages"]["pages"] = json!([neighbor_row, source_row]);
+        assert!(matches_order(&content, &both, true).unwrap());
+        content["cPages"]["pages"] = json!([source_row, source_row]);
+        assert!(matches_order(&content, &single, true).is_err());
+        content["cPages"]["pages"][0]["deleted"]["value"] = json!(true);
+        assert!(matches_order(&content, &single, true).is_err());
+        content["cPages"]["pages"][0]["id"] = json!(source.to_string().to_ascii_uppercase());
+        assert!(matches_order(&content, &single, true).is_err());
+        content["cPages"]["pages"] = json!([source_row]);
+        content["cPages"]["pages"][0]["deleted"]["value"] = json!(true);
+        assert!(!matches_order(&content, &single, true).unwrap());
+    }
+}

@@ -38,10 +38,18 @@ def build(repo, release, directory):
         git(repo, "config", "--file", str(home / "git/config"), "safe.directory", repo.as_posix())
         env["XDG_CONFIG_HOME"] = str(home)
         for target in TARGETS:
-            features = ["--features", "installed-resident-output"] if target == TARGETS[0] else []
+            # Later ARMv7 builds reuse target/. Other images have a different host libc
+            # and cannot share Cargo's compiled build scripts with the ARMv7 image.
+            if target == TARGETS[0]:
+                target_dir = Path("target")
+                features = ["--features", "installed-resident-output"]
+            else:
+                target_dir = Path("target", "cross", target)
+                features = []
             subprocess.run(["cross", "build", "--locked", "--release", "--target", target,
-                            "--bin", "reader-buddy", *features], cwd=repo, env=env, check=True)
-            binary = repo / "target" / target / "release/reader-buddy"
+                            "--target-dir", target_dir.as_posix(), "--bin", "reader-buddy", *features],
+                           cwd=repo, env=env, check=True)
+            binary = repo / target_dir / target / "release/reader-buddy"
             artifacts[target] = qualify(binary, target)
             artifacts[target]["build_image"] = images[target]["image"]
             archive = directory / f"reader-buddy-{target}.tar.gz"
