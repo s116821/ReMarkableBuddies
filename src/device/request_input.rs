@@ -222,6 +222,45 @@ mod tests {
     }
 
     #[test]
+    fn resident_corner_release_distinguishes_feedback_from_input_and_loss() {
+        use evdev::{EventType, MiscCode};
+        use std::cell::Cell;
+
+        let key_down = (EventType::KEY.0, 28, 1);
+        let key_repeat = (EventType::KEY.0, 28, 2);
+        let dropped = (EventType::SYNCHRONIZATION.0, 3, 0);
+        for interruption in [None, Some(key_down), Some(key_repeat), Some(dropped)] {
+            let mut reports = vec![
+                (EventType::LED.0, 0, 1),
+                (EventType::SOUND.0, 0, 1),
+                (EventType::REPEAT.0, 0, 250),
+                (EventType::MISC.0, MiscCode::MSC_TIMESTAMP.0, 17),
+            ];
+            reports.extend(interruption);
+            reports.push((0, 0, 0));
+            let mut prior = InputObserver::replay_corner_release(reports);
+            let end_of_gesture = Cell::new(false);
+            let result = RequestInput::wait_released_with(
+                &mut prior,
+                TriggerCorner::LowerRight,
+                &mut || {
+                    ensure!(!end_of_gesture.get(), "gesture ended without a request");
+                    Ok(())
+                },
+                || Ok(InputObserver::scripted(vec![quiet(), quiet()])),
+                || end_of_gesture.set(true),
+            );
+            if interruption.is_some() {
+                assert!(result.is_err(), "unexpected release after {interruption:?}");
+            } else {
+                let mut released = result.expect("device feedback should allow the Reader hold");
+                assert_eq!(released.gesture, ResidentGesture::Reader);
+                assert_eq!(released.input.poll().unwrap(), InputProgress::Quiet);
+            }
+        }
+    }
+
+    #[test]
     fn cancellation_is_sticky_but_does_not_mask_later_observer_loss() {
         for interaction in [
             Interaction::Reader,
