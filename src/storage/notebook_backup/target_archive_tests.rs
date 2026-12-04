@@ -53,6 +53,7 @@ fn target_archive_requires_closed_format_and_exact_ordinary_origin() {
         "generation",
         "selected",
         "contract",
+        "mixed-contract-line-endings",
     ] {
         let mut changed = value.clone();
         match change {
@@ -76,6 +77,12 @@ fn target_archive_requires_closed_format_and_exact_ordinary_origin() {
             "contract" => {
                 changed["target_feature"]["feature"]["contract_sha256"] =
                     serde_json::json!(digest(b"foreign contract"))
+            }
+            "mixed-contract-line-endings" => {
+                let lf = include_str!("../contract-v5.json").replace("\r\n", "\n");
+                let mixed = lf.replacen('\n', "\r\n", 1);
+                changed["target_feature"]["feature"]["contract_sha256"] =
+                    serde_json::json!(digest(mixed.as_bytes()));
             }
             _ => unreachable!(),
         }
