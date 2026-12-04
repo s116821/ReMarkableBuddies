@@ -180,6 +180,51 @@ mod tests {
     }
 
     #[test]
+    fn installed_pdf_uses_the_visible_order_after_a_note_is_inserted() {
+        use remarkable_open_sdk::{PageKey, Uuid};
+        use serde_json::json;
+
+        let document = Uuid::parse("00000000-0000-0000-0000-000000000001").unwrap();
+        let original = Uuid::parse("00000000-0000-0000-0000-000000000002").unwrap();
+        let note = Uuid::parse("00000000-0000-0000-0000-000000000003").unwrap();
+        let facts = |page, order| ReaderFacts::new(PageKey { document, page }, order).unwrap();
+        let original_facts = facts(original, vec![original, note]);
+        let note_facts = facts(note, vec![original, note]);
+        let mut content = json!({
+            "fileType": "pdf", "orientation": "portrait", "zoomMode": "bestFit",
+            "cPages": {"original": {"value": 2}, "pages": [
+                {"id": note.to_string(), "idx": {"value": "b"}, "redir": null},
+                {"id": "00000000-0000-0000-0000-000000000004",
+                 "idx": {"value": "c"}, "deleted": {"value": true}, "redir": {"value": 1}},
+                {"id": original.to_string(), "idx": {"value": "a"},
+                 "deleted": {"value": false}, "redir": {"value": 0}}
+            ]}
+        });
+        assert_eq!(
+            ordinary_page(&content, &original_facts, true).unwrap(),
+            Some(OrdinaryPage::OriginalPdf)
+        );
+        assert_eq!(
+            ordinary_page(&content, &note_facts, true).unwrap(),
+            Some(OrdinaryPage::InsertedPdfNote)
+        );
+        let stale = facts(note, vec![note, original]);
+        assert_eq!(ordinary_page(&content, &stale, true).unwrap(), None);
+        assert_eq!(
+            ordinary_page(&content, &original_facts, false).unwrap(),
+            None
+        );
+
+        content["cPages"]["pages"][0]["redir"] = json!({"value": 0});
+        assert_eq!(ordinary_page(&content, &note_facts, true).unwrap(), None);
+        content["cPages"]["pages"][0]["redir"] = json!({"value": null});
+        assert!(ordinary_page(&content, &note_facts, true).is_err());
+        content["cPages"]["pages"][0]["redir"] = Value::Null;
+        content["cPages"]["pages"][2]["redir"] = Value::Null;
+        assert_eq!(ordinary_page(&content, &note_facts, true).unwrap(), None);
+    }
+
+    #[test]
     fn installed_notebook_source_uses_the_visible_page_order() {
         use remarkable_open_sdk::{PageKey, Uuid};
         use serde_json::json;
