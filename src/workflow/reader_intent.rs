@@ -80,6 +80,11 @@ impl AnalysisReading {
     pub(crate) fn question(&self) -> &str {
         &self.0.question
     }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn intent(&self) -> Intent {
+        self.0.intent
+    }
 }
 
 /// Agreement is still model data. It contains no Store/input/policy authority.

@@ -129,6 +129,9 @@ impl crate::LLMEngine for ReaderModel {
                     self.question, self.intent
                 )
             }
+            2 if self.parts[0].starts_with("You are the receiving Reader buddy.") => {
+                json!({"status":"answered", "text":NOTEBOOK, "citations":[]}).to_string()
+            }
             2 => json!({"version":1, "transcription":self.question, "request_web":self.intent}).to_string(),
             3 if self.case == Case::ProviderRefused => {
                 return Err(crate::llm::ProviderRefused.into());
@@ -798,7 +801,7 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
     );
     let config = crate::config::Config {
         paths: store.paths.clone(),
-        research_policy: Some(Some(ResearchPolicy::Disabled)),
+        research_policy: Some(Some(ResearchPolicy::Required)),
         ..Default::default()
     };
     let dispatch = crate::workflow::conversation_dispatch::Dispatch::local(&config, &ledger)?;
@@ -807,9 +810,9 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
         parts: vec![],
         images: vec![],
         calls: calls.clone(),
-        question: "What does the first page say?",
-        intent: json!({"version":1,"intent":"no-restriction"}),
-        case: Case::Disabled,
+        question: "What does the first page say? Skip the internet",
+        intent: json!({"version":1,"intent":"no-internet","quote":"Skip the internet"}),
+        case: Case::NoInternet,
     };
     // Watch both the native mapping and the committed archive body. The
     // asset is already linked to a chronological turn in this conversation.
@@ -845,11 +848,19 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
     );
     assert!(rendered.borrow().iter().any(|text| text.contains(NOTEBOOK)));
     let calls = calls.borrow();
-    let [_, verification, answer] = calls.as_slice() else {
-        anyhow::bail!("Expected only two readings and the captured-page answer");
+    let [interpretation, answer] = calls.as_slice() else {
+        anyhow::bail!("Expected one interpretation and one captured-page answer");
     };
     let frame: Value = serde_json::from_str(&answer.0[1])?;
+    assert_eq!(
+        frame["context"]["research"]["disabled_reason"],
+        "request-no-internet"
+    );
     let request = &frame["context"]["request_context"];
+    assert_eq!(
+        request["request"]["text"],
+        "What does the first page say? Skip the internet"
+    );
     assert_eq!(request["source"]["kind"], "captured-page");
     assert_eq!(
         request["source"]["source_record"]["record"]["before"]["page"],
@@ -857,7 +868,10 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
     );
     assert!(request["retrieval"].is_null());
     assert!(!answer.1.is_empty());
-    assert!(answer.1.iter().all(|image| verification.1.contains(image)));
+    assert!(answer
+        .1
+        .iter()
+        .all(|image| interpretation.1.contains(image)));
     assert!(answer.0.iter().all(|part| !part.contains("First page.")));
     let prior = request["history"]
         .as_array()

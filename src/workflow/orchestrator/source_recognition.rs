@@ -27,7 +27,9 @@ impl MarkedGuidance {
 #[derive(Deserialize)]
 #[serde(tag = "intent", rename_all = "kebab-case", deny_unknown_fields)]
 pub(super) enum SourceIntent {
-    Reader,
+    Reader {
+        reading: Option<String>,
+    },
     WriterCurrentPage {
         request: String,
     },
@@ -85,7 +87,7 @@ impl SourceIntent {
             Self::WriterWholeNotebook { request, .. }
             | Self::WriterExportWholeNotebook { request, .. } => Some((request, "whole-notebook")),
             Self::ClarifyExport { request } => Some((request, "clarify-export")),
-            Self::Reader | Self::Unresolved => None,
+            Self::Reader { .. } | Self::Unresolved => None,
         }
     }
 }
@@ -139,6 +141,28 @@ fn optional_guidance_never_selects_a_route_and_requires_clear_ink() {
 
 pub(super) fn routing_prompt(destination: ExportDestination) -> String {
     format!("{ROUTING_PROMPT}\n{GUIDANCE_PROMPT}\nConfigured destination: {destination:?}.\nFor writer-circled and writer-export-circled, the target field uses this geometry contract: {}", target::candidate_geometry_contract())
+}
+
+pub(super) fn routing_with_reader_prompt(
+    destination: ExportDestination,
+    reading_prompt: &str,
+) -> String {
+    let routing = routing_prompt(destination).replace(
+        r#"For a reading or research question, return {"intent":"reader"}."#,
+        r#"For a reading or research question, return {"intent":"reader","reading":"<Reader interpretation>"}."#,
+    );
+    let instructions = reading_prompt
+        .replace(
+            "The first image is the full-page overview; the following three images are overlapping full-width detail strips in top-to-bottom order. They show the SAME page.",
+            "The sole source image shows the full page.",
+        )
+        .replace(
+            "Cross-check the question in the overview and full-width detail before answering.",
+            "Check the question against its location on the full page.",
+        );
+    format!(
+        "{routing}\nFor the Reader route only, follow the Reader instructions below and put the entire result in the JSON string reading, escaping line breaks as \\n. No text may follow the JSON object. Use the entire source image as the overview and express all pixel coordinates in the 768 by 1024 overview space.\n{instructions}"
+    )
 }
 
 #[cfg(test)]

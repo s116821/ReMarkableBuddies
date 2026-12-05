@@ -2104,8 +2104,9 @@ struct PageFirstModel {
     first: bool,
     refuse_at: Option<usize>,
     fail_source_readback: Option<(Arc<Store>, usize)>,
-    reader_image_digests: Option<Vec<String>>,
-    arithmetic_readings: Option<(String, String)>,
+    reader_enabled: bool,
+    writer_enabled: bool,
+    reader_proposal: Option<&'static str>,
     fresh_page: bool,
     preference_file: Option<std::path::PathBuf>,
 }
@@ -2113,18 +2114,14 @@ struct PageFirstModel {
 const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
 const IN_FLIGHT_WRITER_EDIT: &str = "Use a different style.";
 
-const ARITHMETIC_QUESTION: &str = "What is the answer to this?";
-const LOCAL_ARITHMETIC_QUESTION: &str = "What is the answer to this? Don't browse.";
-const ARITHMETIC_PROPOSAL: &str = "\
+const UNCLEAR_WEB_READING: &str = "\
 QUESTION: What is the answer to this?\n\
-REQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n\
+REQUEST_WEB_JSON: {\"version\":1,\"intent\":\"unclear\"}\n\
 QUESTION_BOX: 130,496,438,33\n\
-HANDWRITTEN_QUESTION_MARK: present\n\
 SELECTION_CENTER: 356,266\n\
 SELECTION_SUBJECT: division expression 24 / 6\n\
 ---\n\
 ANSWER: Deferred";
-const ARITHMETIC_DISAGREEMENT: &str = r#"{"version":1,"transcription":"24 / 6","request_web":{"version":1,"intent":"no-restriction"}}"#;
 
 impl crate::LLMEngine for PageFirstModel {
     fn guarded_timeout(&self) -> Option<Duration> {
@@ -2187,29 +2184,22 @@ impl crate::LLMEngine for PageFirstModel {
             }
         }
         let step = self.inner.steps.get();
-        if self.inner.submission == Submission::Reader && matches!(step, 1 | 2) {
-            let images: Vec<_> = self
-                .inner
-                .images
-                .iter()
-                .map(|image| crate::storage::digest(image.as_bytes()))
-                .collect();
-            assert_eq!(images.len(), 4, "each reading uses the full provider set");
-            if step == 1 {
-                self.reader_image_digests = Some(images);
-            } else {
-                assert_eq!(self.reader_image_digests.take(), Some(images));
-            }
-        }
+        let reader = self.inner.submission == Submission::Reader && self.reader_enabled;
+        let reader_first = usize::from(!self.writer_enabled);
+        let interpreting = reader && step == reader_first;
+        let answering = reader && step == reader_first + 1;
         if let Some(display) = &self.question_display {
             let writes = display.writes.borrow();
-            if step < 3 {
-                assert!(writes.is_empty(), "do not present an unverified reading");
-            } else if step == 3 {
+            if interpreting {
+                assert!(
+                    writes.is_empty(),
+                    "do not present a question before interpreting it"
+                );
+            } else if answering {
                 assert_eq!(
                     writes.len(),
                     1,
-                    "show the verified question before the answer request"
+                    "show the interpreted question before answering"
                 );
                 assert!(writes[0]
                     .ends_with(&crate::workflow::resident_output::format_question(QUESTION)));
@@ -2241,7 +2231,7 @@ impl crate::LLMEngine for PageFirstModel {
                 .iter()
                 .all(|part| !part.contains(IN_FLIGHT_WRITER_EDIT)));
         }
-        if self.inner.steps.get() == 3 {
+        if answering {
             if let Some(switch) = &self.switch_to_source {
                 std::fs::write(switch, [])?;
             }
@@ -2250,7 +2240,7 @@ impl crate::LLMEngine for PageFirstModel {
             self.refuse_at = None;
             return Err(crate::llm::ProviderRefused.into());
         }
-        if self.inner.submission == Submission::Reader && self.inner.steps.get() == 3 {
+        if answering {
             let instructions = &self.inner.text[0];
             let request: serde_json::Value = serde_json::from_str(&self.inner.text[1])?;
             assert_eq!(
@@ -2296,25 +2286,37 @@ impl crate::LLMEngine for PageFirstModel {
             assert!(fits_answer(&exact_fit));
             assert!(!fits_answer(&oversized));
         }
-        if let Some((proposal, verification)) = &self.arithmetic_readings {
-            match self.inner.steps.get() {
-                1 => {
-                    self.inner.steps.set(2);
-                    return Ok(proposal.clone());
-                }
-                2 => {
-                    let prompt = self.inner.text.join("\n");
-                    assert!(prompt.contains("When a separate question is written nearby"));
-                    assert!(
-                        prompt.contains("A marked equation, label, or passage is source material")
-                    );
-                    assert!(!prompt.contains(ARITHMETIC_QUESTION));
-                    assert!(!prompt.contains("24 / 6"));
-                    self.inner.steps.set(3);
-                    return Ok(verification.clone());
-                }
-                _ => {}
+        if interpreting {
+            let prompt = self.inner.text.join("\n");
+            assert!(prompt.contains("When a separate question is written nearby"));
+            assert!(prompt.contains("A marked equation, label, or passage is source material"));
+            assert!(prompt.contains("Describe the selected subject"));
+            assert!(!prompt.contains(QUESTION));
+            let reply = self.inner.execute()?;
+            if self.writer_enabled {
+                let reading = self.reader_proposal.map(str::to_owned).unwrap_or_else(|| {
+                    let intent = serde_json::json!({"version":1,"intent":"no-restriction"});
+                    format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\nSELECTION_SUBJECT: 24 / 6\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred")
+                });
+                assert_eq!(
+                    self.inner.images.len(),
+                    1,
+                    "interpret the retained original"
+                );
+                return Ok(serde_json::json!({"intent":"reader","reading":reading}).to_string());
             }
+            assert_eq!(
+                self.inner.images.len(),
+                4,
+                "Reader-only input keeps the detail views"
+            );
+            return Ok(self.reader_proposal.map_or(reply, str::to_owned));
+        }
+        if answering {
+            self.inner.steps.set(step + 1);
+            return Ok(
+                serde_json::json!({"status":"answered","text":"Four.","citations":[]}).to_string(),
+            );
         }
         self.inner.execute()
     }
@@ -2329,11 +2331,9 @@ enum OversizedObservation {
 #[derive(Clone, Copy, Debug)]
 enum SubmissionFailure {
     Provider(usize),
-    MarkedVerificationRefused,
     SourceReadback(usize),
-    CircledOperandAsRequest,
-    UnmarkedOperandAsRequest,
-    ConflictingWebIntent,
+    UnclearSelection,
+    UnclearWebIntent,
 }
 
 pub(super) struct SavedScene {
@@ -2470,7 +2470,7 @@ fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -
                 Submission::Reader,
                 false,
                 false,
-                Some(SubmissionFailure::Provider(3)),
+                Some(SubmissionFailure::Provider(1)),
                 None,
             ),
             (None, Submission::Reader, true, true, None, None),
@@ -2521,9 +2521,7 @@ fn revisited_buddy_page_carries_only_the_answer_saved_in_the_current_session() -
 
 #[test]
 fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_page() -> Result<()> {
-    use SubmissionFailure::{
-        CircledOperandAsRequest, MarkedVerificationRefused, Provider, SourceReadback,
-    };
+    use SubmissionFailure::{Provider, SourceReadback};
     check_ordinary_submissions(
         [
             (
@@ -2573,38 +2571,6 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             ),
             (
                 None,
-                Submission::Reader,
-                false,
-                false,
-                Some(Provider(2)),
-                None,
-            ),
-            (
-                None,
-                Submission::Reader,
-                false,
-                false,
-                Some(MarkedVerificationRefused),
-                None,
-            ),
-            (
-                None,
-                Submission::Reader,
-                false,
-                false,
-                Some(Provider(3)),
-                None,
-            ),
-            (
-                None,
-                Submission::Reader,
-                false,
-                false,
-                Some(CircledOperandAsRequest),
-                None,
-            ),
-            (
-                None,
                 Submission::CurrentPage,
                 false,
                 false,
@@ -2617,14 +2583,6 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 false,
                 false,
                 Some(SourceReadback(0)),
-                None,
-            ),
-            (
-                None,
-                Submission::Reader,
-                false,
-                false,
-                Some(SourceReadback(1)),
                 None,
             ),
             (
@@ -2650,10 +2608,10 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
 }
 
 #[test]
-fn disputed_reader_input_explains_the_failure_on_the_open_conversation_page() -> Result<()> {
-    use SubmissionFailure::{ConflictingWebIntent, UnmarkedOperandAsRequest};
+fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> Result<()> {
+    use SubmissionFailure::{UnclearSelection, UnclearWebIntent};
     check_ordinary_submissions(
-        [UnmarkedOperandAsRequest, ConflictingWebIntent]
+        [UnclearSelection, UnclearWebIntent]
             .map(|failure| (None, Submission::Reader, false, false, Some(failure), None)),
         false,
         None,
@@ -2683,39 +2641,19 @@ fn check_ordinary_submissions(
     edit_preference: bool,
     saved_readback: Option<SavedReadback>,
 ) -> Result<()> {
-    use SubmissionFailure::{
-        CircledOperandAsRequest, MarkedVerificationRefused, Provider, SourceReadback,
-    };
+    use SubmissionFailure::{Provider, SourceReadback};
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
         let refuse_at = match failure {
             Some(Provider(step)) => Some(step),
-            Some(MarkedVerificationRefused) => Some(2),
             _ => None,
         };
         let readback_fault = match failure {
             Some(SourceReadback(step)) => Some(step),
             _ => None,
         };
-        let arithmetic_readings = match failure {
-            Some(CircledOperandAsRequest | MarkedVerificationRefused) => Some((
-                ARITHMETIC_PROPOSAL.to_owned(),
-                ARITHMETIC_DISAGREEMENT.to_owned(),
-            )),
-            Some(SubmissionFailure::UnmarkedOperandAsRequest) => Some((
-                ARITHMETIC_PROPOSAL.replace(
-                    "HANDWRITTEN_QUESTION_MARK: present",
-                    "HANDWRITTEN_QUESTION_MARK: unclear",
-                ),
-                ARITHMETIC_DISAGREEMENT.replace("no-restriction", "unclear"),
-            )),
-            Some(SubmissionFailure::ConflictingWebIntent) => Some((
-                ARITHMETIC_PROPOSAL.replace(ARITHMETIC_QUESTION, LOCAL_ARITHMETIC_QUESTION),
-                serde_json::json!({
-                    "version":1, "transcription":"What is the answer to this? Don’t browse.",
-                    "request_web":{"version":1, "intent":"no-internet", "quote":"Don’t browse"}
-                })
-                .to_string(),
-            )),
+        let reader_proposal = match failure {
+            Some(SubmissionFailure::UnclearSelection) => Some("NONE"),
+            Some(SubmissionFailure::UnclearWebIntent) => Some(UNCLEAR_WEB_READING),
             _ => None,
         };
         let reader_enabled = only_mode != Some(Mode::Writer);
@@ -2871,8 +2809,9 @@ fn check_ordinary_submissions(
             first: true,
             refuse_at,
             fail_source_readback: readback_fault.map(|step| (store.clone(), step)),
-            reader_image_digests: None,
-            arithmetic_readings,
+            reader_enabled,
+            writer_enabled,
+            reader_proposal,
             fresh_page: !reuse,
             preference_file: edit_preference.then(|| config_path.clone()),
         };
@@ -2932,7 +2871,7 @@ fn check_ordinary_submissions(
         let write_count = written.borrow().len();
         let staged_question = saved_readback.is_some()
             && submission == Submission::Reader
-            && (failure.is_none() || matches!(failure, Some(SubmissionFailure::Provider(3))));
+            && (failure.is_none() || matches!(failure, Some(SubmissionFailure::Provider(1))));
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
@@ -2948,40 +2887,14 @@ fn check_ordinary_submissions(
                         (None, "I couldn't tell what you wanted. Clarify your request on the source page and try again.")
                     }
                 }
-                (false, None)
-                    if matches!(
-                        failure,
-                        Some(CircledOperandAsRequest | SubmissionFailure::UnmarkedOperandAsRequest)
-                    ) =>
-                {
-                    assert_eq!(
-                        steps.get(),
-                        3,
-                        "disagreement must stop before answer generation"
-                    );
-                    let message = "The selected text could not be read reliably.";
-                    let request = if matches!(failure, Some(CircledOperandAsRequest)) {
-                        Some(ARITHMETIC_QUESTION)
+                (false, None) if reader_proposal.is_some() => {
+                    assert_eq!(steps.get(), 1, "stop after one interpretation");
+                    let message = if matches!(failure, Some(SubmissionFailure::UnclearSelection)) {
+                        "No usable source selection was found."
                     } else {
-                        assert_eq!(
-                            written.borrow().as_slice(),
-                            &[format!("A: {message}\n")],
-                            "the opened page should explain why Reader stopped"
-                        );
-                        assert!(records.iter().any(|record| matches!(
-                            record,
-                            Record::OutcomeFact(fact) if fact.outcome == Outcome::Failed
-                                && fact.reason == crate::conversation::AttemptReason::TranscriptionDisagreement
-                        )));
-                        None
+                        "I couldn't tell what you wanted. Clarify your request on the source page and try again."
                     };
-                    (request, message)
-                }
-                (false, None)
-                    if matches!(failure, Some(SubmissionFailure::ConflictingWebIntent)) =>
-                {
-                    assert_eq!(steps.get(), 3, "stop before research or answer generation");
-                    (Some(LOCAL_ARITHMETIC_QUESTION), "I couldn't tell what you wanted. Clarify your request on the source page and try again.")
+                    (None, message)
                 }
                 (false, None) if readback_fault.is_some() => {
                     assert!(format!("{:#}", result.as_ref().unwrap_err())
@@ -3009,13 +2922,8 @@ fn check_ordinary_submissions(
                     assert_eq!(steps.get(), step, "a declined request must not be retried");
                     let request = match (submission, step) {
                         (Submission::CurrentPage, 1) => Some(NOTE),
-                        (Submission::Reader, 2)
-                            if matches!(failure, Some(MarkedVerificationRefused)) =>
-                        {
-                            Some(ARITHMETIC_QUESTION)
-                        }
-                        (Submission::Reader, 3) => Some(QUESTION),
-                        (Submission::Reader, 0..=2) => None,
+                        (Submission::Reader, 1) => Some(QUESTION),
+                        (Submission::Reader, 0) => None,
                         _ => unreachable!(),
                     };
                     (
@@ -3156,7 +3064,7 @@ fn check_ordinary_submissions(
             result.with_context(|| case.clone())?;
             assert_eq!(write_count, 1 + usize::from(staged_question));
             if submission == Submission::Reader {
-                assert_eq!(steps.get(), 4);
+                assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
             }
             assert!(written.borrow().last().unwrap().contains(
                 if submission == Submission::Reader {
