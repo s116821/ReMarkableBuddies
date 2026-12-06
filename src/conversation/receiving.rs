@@ -33,6 +33,7 @@ pub(crate) struct ModelHistoryTurn<'a> {
     sequence: u64,
     role: &'a Role,
     mode: &'a Mode,
+    #[serde(serialize_with = "serialize_model_outcome")]
     outcome: &'a Outcome,
     text: Option<&'a str>,
     sources: &'a [Uuid],
@@ -40,6 +41,16 @@ pub(crate) struct ModelHistoryTurn<'a> {
     created_ms: u64,
     updated_ms: u64,
     completion: (),
+}
+
+fn serialize_model_outcome<S: serde::Serializer>(
+    outcome: &Outcome,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match outcome {
+        Outcome::AwaitingPage { .. } => serializer.serialize_str("awaiting-page"),
+        _ => outcome.serialize(serializer),
+    }
 }
 
 pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {

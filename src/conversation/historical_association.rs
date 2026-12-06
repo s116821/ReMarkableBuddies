@@ -35,6 +35,13 @@ impl HistoricalPageAssociation {
     pub fn receipt(&self) -> &BindingReceipt {
         &self.receipt
     }
+
+    pub(crate) fn uses_installed_reader_source(&self) -> bool {
+        cfg!(all(
+            target_os = "linux",
+            feature = "installed-resident-output"
+        )) && self.receipt.evidence_origin == "installed-native-guarded-v1"
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

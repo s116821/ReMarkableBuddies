@@ -386,23 +386,16 @@ impl<'a> Dispatch<'a> {
         };
         let prepared = (|| -> Result<_> {
             let preference = self.config.request_personalization()?;
-            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            let installed_binding = match ledger.inspect_page_association(
+            let page_binding = match ledger.inspect_page_association(
                 admitted.conversation,
                 admitted.source.document,
                 admitted.source.page,
             )? {
                 crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(
                     binding,
-                ) if binding.receipt().evidence_origin == "installed-native-guarded-v1" => {
-                    Some(binding)
-                }
+                ) => Some(binding),
                 _ => None,
             };
-            #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
-            let installed_binding: Option<
-                Box<crate::conversation::HistoricalPageAssociation>,
-            > = None;
             let budget = ContextBudget {
                 max_text_bytes: 16 * 1024,
                 max_turns: 64,
@@ -418,10 +411,11 @@ impl<'a> Dispatch<'a> {
                 admitted.conversation,
                 history_range,
                 before,
-                installed_binding.is_none(),
+                page_binding.as_deref(),
                 &budget,
                 count,
             )?;
+            let installed_binding = page_binding.filter(|page| page.uses_installed_reader_source());
             Ok((preference, installed_binding, context))
         })();
         let (submission, prepared) = match input {

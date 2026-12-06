@@ -2515,11 +2515,12 @@ impl Ledger {
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<ContextView> {
         Self::context_token_limit(selection, budget)?;
-        self.model_context_from_records(
+        self.context_with_sources(
             self.inspect(conversation, false)?,
             selection,
             budget,
             token_count,
+            ContextPurpose::Model,
         )
     }
 
@@ -2528,15 +2529,16 @@ impl Ledger {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn recent_model_turns(
         &self,
-        conversation: Uuid,
+        binding: &HistoricalPageAssociation,
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<Vec<Turn>> {
         ensure!(budget.max_turns > 0, "empty recent context budget");
-        let records = self.inspect(conversation, false)?;
+        let purpose = ContextPurpose::BoundReader(binding.receipt());
+        let records = self.inspect(binding.receipt().conversation, false)?;
         let selection = {
             let mut recent = records.iter().rev().filter_map(|record| match record {
-                Record::Turn(turn) if ContextPurpose::Model.admits(turn) => Some(turn.sequence),
+                Record::Turn(turn) if purpose.admits(turn) => Some(turn.sequence),
                 _ => None,
             });
             if let Some(newest) = recent.next() {
@@ -2550,14 +2552,8 @@ impl Ledger {
                 None
             }
         };
-        Self::context_turns(
-            &records,
-            selection,
-            budget,
-            Some(&token_count),
-            ContextPurpose::Model,
-        )
-        .map(|(turns, _)| turns)
+        Self::context_turns(&records, selection, budget, Some(&token_count), purpose)
+            .map(|(turns, _)| turns)
     }
 
     /// Build history as it stood before the submitted turn. A bound Reader
@@ -2567,7 +2563,7 @@ impl Ledger {
         conversation: Uuid,
         selection: Option<TurnRange>,
         before: Option<u64>,
-        include_sources: bool,
+        binding: Option<&HistoricalPageAssociation>,
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<ContextView> {
@@ -2577,38 +2573,43 @@ impl Ledger {
             records
                 .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));
         }
-        if include_sources {
-            return self.model_context_from_records(records, selection, budget, token_count);
+        let purpose = binding.map_or(ContextPurpose::Model, |page| {
+            ContextPurpose::BoundReader(page.receipt())
+        });
+        if !binding.is_some_and(HistoricalPageAssociation::uses_installed_reader_source) {
+            return self.context_with_sources(records, selection, budget, token_count, purpose);
         }
-        let (turns, _) = Self::context_turns(
-            &records,
-            selection,
-            budget,
-            Some(&token_count),
-            ContextPurpose::Model,
-        )?;
+        let (turns, _) =
+            Self::context_turns(&records, selection, budget, Some(&token_count), purpose)?;
         Ok(ContextView {
             turns,
             ..Default::default()
         })
     }
 
-    fn model_context_from_records(
+    fn context_with_sources(
         &self,
         records: Vec<Record>,
         selection: Option<TurnRange>,
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
+        purpose: ContextPurpose<'_>,
     ) -> Result<ContextView> {
-        let mut context =
-            Self::context_from_records(records, selection, budget, token_count, |media| {
+        let mut context = Self::context_records_for(
+            records,
+            selection,
+            budget,
+            Some(&token_count),
+            |media| {
                 self.store
                     .open_object(&ObjectRef {
                         sha256: media.sha256.clone(),
                         bytes: media.bytes,
                     })
                     .is_ok()
-            })?;
+            },
+            purpose,
+        )?;
         self.complete_target_view(&mut context)?;
         Ok(context)
     }
@@ -2635,24 +2636,13 @@ impl Ledger {
         token_count: impl Fn(&[Turn]) -> Result<usize>,
         purpose: ContextPurpose<'_>,
     ) -> Result<ContextView> {
-        let records = self.inspect(conversation, false)?;
-        let mut context = Self::context_records_for(
-            records,
+        self.context_with_sources(
+            self.inspect(conversation, false)?,
             None,
             budget,
-            Some(&token_count),
-            |media| {
-                self.store
-                    .open_object(&ObjectRef {
-                        sha256: media.sha256.clone(),
-                        bytes: media.bytes,
-                    })
-                    .is_ok()
-            },
+            token_count,
             purpose,
-        )?;
-        self.complete_target_view(&mut context)?;
-        Ok(context)
+        )
     }
 
     pub(super) fn context_token_limit(
@@ -2988,21 +2978,28 @@ mod append_replay_tests;
 #[derive(Clone, Copy)]
 enum ContextPurpose<'a> {
     Model,
+    BoundReader(&'a BindingReceipt),
     Presentation,
     Pair(&'a Turn),
 }
 
 impl ContextPurpose<'_> {
     fn admits(self, turn: &Turn) -> bool {
-        matches!(
-            turn.outcome,
-            Outcome::Completed | Outcome::Interpreted | Outcome::Clarification
-        ) || (matches!(self, Self::Presentation)
-            && matches!(turn.outcome, Outcome::AwaitingPage { .. }))
-            || (matches!(self, Self::Presentation | Self::Pair(_))
-                && turn.mode == Mode::Writer
-                && turn.role == Role::Assistant
-                && turn.outcome == Outcome::Generated)
-            || matches!(self, Self::Pair(draft) if turn == draft)
+        match (&turn.outcome, self) {
+            (Outcome::Completed | Outcome::Interpreted | Outcome::Clarification, _) => true,
+            (_, Self::Pair(draft)) if turn == draft => true,
+            (Outcome::AwaitingPage { .. }, Self::Presentation) => true,
+            (Outcome::AwaitingPage { document, page }, Self::BoundReader(binding)) => {
+                turn.mode == Mode::Reader
+                    && turn.role == Role::Assistant
+                    && turn.conversation == binding.conversation
+                    && *document == binding.observed_document
+                    && *page == binding.observed_page
+            }
+            (Outcome::Generated, Self::Presentation | Self::Pair(_)) => {
+                turn.mode == Mode::Writer && turn.role == Role::Assistant
+            }
+            _ => false,
+        }
     }
 }
