@@ -622,6 +622,19 @@ impl Workflow {
         Ok(())
     }
 
+    fn check_captured_reader_progress(&mut self) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if self.opened_submission().is_some() {
+            anyhow::ensure!(!self.runtime_failed(), "Reader service stopped");
+            return self
+                .resident_source
+                .as_mut()
+                .expect("opened source owner")
+                .captured_progress(self.service_health.as_mut().expect("selected health owner"));
+        }
+        self.check_request_progress()
+    }
+
     pub fn finish_request(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.resident_source {
@@ -645,6 +658,20 @@ impl Workflow {
             return true;
         }
         self.input_failed
+    }
+
+    fn request_canceled(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if let Some(owner) = self
+            .resident_source
+            .as_ref()
+            .filter(|owner| owner.opened_association().is_some())
+        {
+            return !self.runtime_failed()
+                && owner.canceled()
+                && !owner.opened_foreground_interrupted();
+        }
+        self.input_failed()
     }
 
     pub(super) fn invalidate_captured_viewport(&mut self) {

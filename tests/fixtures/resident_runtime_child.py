@@ -108,14 +108,11 @@ elif mode == "reconnect-source-handoff-research-pages":
     source_order.append(uuid.UUID((root.parent / "research-successor").read_text()).bytes)
 source_facts = source_document + source_page + struct.pack(">H", len(source_order)) + b"".join(source_order)
 inserted_target = None
+other_document, other_page = uuid.uuid4().bytes, uuid.uuid4().bytes
 
 def current_source_facts():
     if mode == "reconnect-source-handoff-open-first" and (root.parent / "source-switch").is_file():
-        if inserted_target is not None:
-            successor_index = source_order.index(source_page) + 1
-            order = source_order[:successor_index] + [inserted_target] + source_order[successor_index:]
-            return source_document + source_page + struct.pack(">H", len(order)) + b"".join(order)
-        return source_facts
+        return other_document + other_page + struct.pack(">H", 1) + other_page
     if inserted_target is not None:
         successor_index = source_order.index(source_page) + 1
         order = source_order[:successor_index] + [inserted_target] + source_order[successor_index:]

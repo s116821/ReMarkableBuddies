@@ -2099,7 +2099,7 @@ struct PageFirstModel {
     inner: SubmissionModel,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
-    switch_to_source: Option<std::path::PathBuf>,
+    switch_notebook: Option<(std::path::PathBuf, usize)>,
     source_digest: Rc<RefCell<Option<String>>>,
     first: bool,
     refuse_at: Option<usize>,
@@ -2239,8 +2239,8 @@ impl crate::LLMEngine for PageFirstModel {
                 .iter()
                 .all(|part| !part.contains(IN_FLIGHT_WRITER_EDIT)));
         }
-        if answering {
-            if let Some(switch) = &self.switch_to_source {
+        if let Some((switch, step_to_leave)) = &self.switch_notebook {
+            if step == *step_to_leave {
                 std::fs::write(switch, [])?;
             }
         }
@@ -2819,9 +2819,12 @@ fn check_ordinary_submissions(
                 text: vec![],
             },
             observed_open_page: observed_open_page.clone(),
-            switch_to_source: (switch_page
+            switch_notebook: (switch_page
                 && saved_readback != Some(SavedReadback::EditedWhileAnswering))
-            .then_some(switch),
+            .then_some((
+                switch,
+                usize::from(!writer_enabled) + usize::from(saved_readback.is_some()),
+            )),
             source_digest: source_digest.clone(),
             first: true,
             refuse_at,
@@ -2894,7 +2897,11 @@ fn check_ordinary_submissions(
         let unclear = submission == Submission::Unclear;
         let refuse = failure.is_some() || disabled_reader || missing_outline || unclear;
         if switch_page || refuse {
-            assert!(result.is_err(), "{result:?}");
+            if refuse {
+                assert!(result.is_err(), "{result:?}");
+            } else {
+                assert!(result.is_ok(), "{case}: {result:?}");
+            }
             let (request, message) = match (switch_page, refuse_at) {
                 (false, None) if unclear || missing_outline => {
                     assert_eq!(steps.get(), 1, "stop after shared routing");
@@ -2969,7 +2976,7 @@ fn check_ordinary_submissions(
                         "Reader is turned off. Enable it in Manager to ask a reading question.",
                     )
                 }
-                (true, None) => (Some(QUESTION), "This request was canceled."),
+                (true, None) => (Some(QUESTION), "Four."),
                 (_, Some(step)) => {
                     assert_eq!(steps.get(), step, "a declined request must not be retried");
                     let request = match (submission, step) {
@@ -3013,7 +3020,10 @@ fn check_ordinary_submissions(
                 })
                 .collect();
             let [reply] = matching.as_slice() else {
-                anyhow::bail!("expected one failure reply, got {:?}", view.turns);
+                anyhow::bail!(
+                    "expected one reply to the original question, got {:?}",
+                    view.turns
+                );
             };
             assert_eq!(
                 reply.mode,
@@ -3088,16 +3098,40 @@ fn check_ordinary_submissions(
                 .iter()
                 .any(|turn| turn.text == request.unwrap_or_default()));
             if switch_page {
+                assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
+                assert_eq!(
+                    reply.outcome,
+                    Outcome::AwaitingPage {
+                        document,
+                        page: opened
+                    }
+                );
+                assert!(records
+                    .iter()
+                    .all(|record| !matches!(record, Record::Turn(turn)
+                    if turn.role == Role::Assistant && turn.exchange == reply.exchange
+                    && (turn.id != reply.id || turn.completion.is_some()))));
+                let other = plan(
+                    PresentationIdentity::Persisted {
+                        conversation,
+                        document: ConversationId::new_v4(),
+                        page: ConversationId::new_v4(),
+                    },
+                    &view,
+                    "",
+                    Geometry::default(),
+                )?;
+                assert!(other
+                    .exchanges
+                    .iter()
+                    .flat_map(|exchange| &exchange.turns)
+                    .all(|turn| turn.id != reply.id));
                 if saved_readback == Some(SavedReadback::EditedWhileAnswering) {
                     assert_eq!(
                         scene.as_ref().unwrap().borrow().last().unwrap(),
                         "My new page text"
                     );
                 }
-                assert!(records
-                    .iter()
-                    .any(|record| matches!(record, Record::Turn(turn)
-                    if turn.role == Role::Assistant && turn.text.as_deref() == Some("Four."))));
             }
             assert_eq!(
                 write_count,

@@ -595,7 +595,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let result = self.run_prepared(&mut attempt);
         match &result {
             Err(error) if attempt.user.outcome == Outcome::Prepared => {
-                let (outcome, reason) = if self.workflow.input_failed() {
+                let (outcome, reason) = if self.workflow.request_canceled() {
                     (Outcome::Canceled, AttemptReason::Canceled)
                 } else {
                     (Outcome::Failed, request_failure_reason(error))
@@ -1021,7 +1021,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             runtime.capture(self.ledger.store(), &targets, &mut || {
                 attempt
                     .check_selected()
-                    .and_then(|_| self.workflow.check_request_progress())
+                    .and_then(|_| self.workflow.check_captured_reader_progress())
                     .map_err(|_| crate::handwriting::ContextFailure::Canceled)
             })
         });
@@ -1037,7 +1037,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             "handwriting context unavailable"
         );
 
-        self.workflow.check_request_progress()?;
+        self.workflow.check_captured_reader_progress()?;
         Ok(images)
     }
 
@@ -1414,6 +1414,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                         && self.workflow.input_failed()
                         && !self.workflow.runtime_failed() =>
                 {
+                    #[cfg(feature = "installed-resident-output")]
+                    if let Some(owner) = self
+                        .workflow
+                        .resident_source
+                        .as_mut()
+                        .filter(|owner| owner.opened_foreground_interrupted())
+                    {
+                        return owner.retain_opened_answer(attempt, &self.ledger);
+                    }
                     attempt.outcome(
                         &self.ledger,
                         true,

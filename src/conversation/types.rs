@@ -106,6 +106,11 @@ pub enum Outcome {
     Prepared,
     Interpreted,
     Generated,
+    /// Reader saved the reply for this page before an answer write was submitted.
+    AwaitingPage {
+        document: Uuid,
+        page: Uuid,
+    },
     Clarification,
     Completed,
     Failed,

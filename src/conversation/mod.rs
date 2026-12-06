@@ -1268,6 +1268,14 @@ impl Ledger {
                 turn.role == Role::Assistant && turn.text.is_some(),
                 "invalid generated draft"
             ),
+            Outcome::AwaitingPage { document, page } => ensure!(
+                turn.role == Role::Assistant
+                    && turn.mode == Mode::Reader
+                    && turn.text.is_some()
+                    && !document.is_nil()
+                    && !page.is_nil(),
+                "invalid undelivered Reader answer"
+            ),
             Outcome::Clarification => ensure!(
                 turn.role == Role::Assistant
                     && turn.mode == Mode::Writer
@@ -1847,7 +1855,8 @@ impl Ledger {
                     | Outcome::ReconcileRequired,
             ) | (
                 Outcome::Generated,
-                Outcome::Completed
+                Outcome::AwaitingPage { .. }
+                    | Outcome::Completed
                     | Outcome::Failed
                     | Outcome::Canceled
                     | Outcome::ReconcileRequired,
@@ -2988,10 +2997,12 @@ impl ContextPurpose<'_> {
         matches!(
             turn.outcome,
             Outcome::Completed | Outcome::Interpreted | Outcome::Clarification
-        ) || (matches!(self, Self::Presentation | Self::Pair(_))
-            && turn.mode == Mode::Writer
-            && turn.role == Role::Assistant
-            && turn.outcome == Outcome::Generated)
+        ) || (matches!(self, Self::Presentation)
+            && matches!(turn.outcome, Outcome::AwaitingPage { .. }))
+            || (matches!(self, Self::Presentation | Self::Pair(_))
+                && turn.mode == Mode::Writer
+                && turn.role == Role::Assistant
+                && turn.outcome == Outcome::Generated)
             || matches!(self, Self::Pair(draft) if turn == draft)
     }
 }
