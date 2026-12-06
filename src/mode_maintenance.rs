@@ -25,6 +25,8 @@ use std::{
 mod drive_credential;
 #[cfg(target_os = "linux")]
 pub(crate) use drive_credential::RefreshWriter;
+#[cfg(target_os = "linux")]
+pub(crate) use drive_credential::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
 
 pub const MAX_INPUT: usize = 16 * 1024;
 pub const MAX_OUTPUT: usize = 16 * 1024;

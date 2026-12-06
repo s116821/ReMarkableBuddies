@@ -5,7 +5,10 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::time::{Duration, Instant};
+use std::{
+    os::unix::fs::OpenOptionsExt,
+    time::{Duration, Instant},
+};
 
 const CALLBACK_PATH: &str = "/oauth/callback";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -35,7 +38,7 @@ pub(super) enum Request {
     },
     CheckConnection {
         control_version: u32,
-        expected_mode: ModeToken,
+        expected_mode: Option<ModeToken>,
     },
 }
 
@@ -75,7 +78,10 @@ impl Request {
             Self::CheckConnection {
                 control_version,
                 expected_mode,
-            } => (*control_version, expected_mode.valid()),
+            } => (
+                *control_version,
+                expected_mode.as_ref().is_none_or(ModeToken::valid),
+            ),
         };
         if version != 1 {
             return Err(Status::Unsupported);
@@ -504,6 +510,87 @@ impl Provider for Google {
 
 type Identity = (Option<&'static str>, Option<Uuid>);
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveDriveRequest {
+    expected_mode: Option<ModeToken>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveDriveObservation {
+    original: Original,
+    health: Option<HealthSample>,
+}
+
+impl LiveDriveObservation {
+    fn new(store: &Store, original: Original) -> Self {
+        let health = backup_health(store, &original);
+        Self { original, health }
+    }
+
+    fn report(self, identity: Identity) -> Checked<Report> {
+        if matches!(self.original.slot, Slot::Absent {}) {
+            return evidence(identity, "not-connected", &self.original);
+        }
+        let mut report = evidence(identity, "observed", &self.original)?;
+        report.connection = Some(connection(&self.original, self.health, false, None));
+        Ok(report)
+    }
+}
+
+pub(crate) fn observe_live_drive(
+    config: &Path,
+    store: &Store,
+    request: LiveDriveRequest,
+) -> Checked<LiveDriveObservation> {
+    if request
+        .expected_mode
+        .as_ref()
+        .is_some_and(|token| !token.valid())
+    {
+        return Err(Status::InvalidInput);
+    }
+    if !store
+        .ordinary_isolated_family()
+        .map_err(|_| Status::Unavailable)?
+    {
+        return Err(Status::Unsupported);
+    }
+    store
+        .with_credential_mode(|read_mode| {
+            let current = observe(config, store, read_mode().map_err(|_| Status::Unavailable)?)?;
+            if request
+                .expected_mode
+                .as_ref()
+                .is_some_and(|token| *token != current.original.mode_token)
+            {
+                return Err(Status::Conflict);
+            }
+            Ok(LiveDriveObservation::new(store, current.original))
+        })
+        .map_err(|_| Status::Unavailable)?
+}
+
+fn check_running(
+    config: &Path,
+    expected_mode: Option<ModeToken>,
+    identity: Identity,
+) -> Checked<Report> {
+    let request = LiveDriveRequest { expected_mode };
+    let live = crate::config::personalization::forward_drive_status(config, &request)
+        .map_err(|_| Status::Busy)??;
+    if !live.original.valid()
+        || request
+            .expected_mode
+            .as_ref()
+            .is_some_and(|token| *token != live.original.mode_token)
+    {
+        return Err(Status::Conflict);
+    }
+    live.report(identity)
+}
+
 pub(super) fn run(
     request: Request,
     config: &Path,
@@ -512,7 +599,16 @@ pub(super) fn run(
     hook: impl FnMut(Phase) -> Checked<()>,
 ) -> Checked<Report> {
     let identity = request.identity();
-    let custody = Custody::open(config)?;
+    let custody = match Custody::open(config) {
+        Ok(custody) => custody,
+        Err(Status::Busy) => {
+            if let Request::CheckConnection { expected_mode, .. } = request {
+                return check_running(config, expected_mode, identity);
+            }
+            return Err(Status::Busy);
+        }
+        Err(status) => return Err(status),
+    };
     let report = match request {
         Request::BeginConsent {
             expected_mode,
@@ -561,7 +657,7 @@ pub(super) fn run(
                 existing.as_ref().map(|(_, file)| file),
                 Some(&record),
             )?;
-            let mut report = evidence(identity, "consent-required", &current)?;
+            let mut report = evidence(identity, "consent-required", &current.original)?;
             report.consent = Some(json!({
                 "authorization_url": authorization_url(&client.client_id, &record, &verifier),
                 "expires_at_unix_seconds": record.expires_at,
@@ -579,7 +675,7 @@ pub(super) fn run(
                     return Err(Status::Conflict);
                 }
                 update_pending(config, &current, observe_current, Some(&file), None)?;
-                evidence(identity, "cancelled", &current)
+                evidence(identity, "cancelled", &current.original)
             })??
         }
         Request::FinishConsent {
@@ -597,7 +693,10 @@ pub(super) fn run(
                 hook,
             );
         }
-        Request::CheckConnection { expected_mode, .. } => {
+        Request::CheckConnection {
+            expected_mode: Some(expected_mode),
+            ..
+        } => {
             return check(
                 config,
                 custody,
@@ -608,6 +707,12 @@ pub(super) fn run(
                 hook,
             );
         }
+        Request::CheckConnection {
+            expected_mode: None,
+            ..
+        } => custody.with_observation(config, |observe_current| {
+            LiveDriveObservation::new(&custody.store, observe_current()?.original).report(identity)
+        })??,
     };
     custody.retain(output);
     Ok(report)
@@ -707,7 +812,11 @@ fn finish(
         };
         let mut report = publish_grant(identity, record.original, &grant, observe_current, hook)?;
         if report.outcome == "verified" {
-            report.connection = Some(connection(&custody.store, &current, account_label));
+            report.connection = Some(verified_connection(
+                &custody.store,
+                &current.original,
+                account_label,
+            ));
         }
         Ok(report)
     })??;
@@ -776,7 +885,7 @@ fn check(
             if current.original != original {
                 return Err(Status::Conflict);
             }
-            evidence(identity, "not-connected", &current)
+            evidence(identity, "not-connected", &current.original)
         })??;
         custody.retain(output);
         return Ok(report);
@@ -796,10 +905,14 @@ fn check(
         let mut report = if renewed {
             publish_grant(identity, original, &grant, observe_current, hook)?
         } else {
-            evidence(identity, "verified", &current)?
+            evidence(identity, "verified", &current.original)?
         };
         if report.outcome == "verified" {
-            report.connection = Some(connection(&custody.store, &current, account_label));
+            report.connection = Some(verified_connection(
+                &custody.store,
+                &current.original,
+                account_label,
+            ));
         }
         Ok(report)
     })??;
@@ -807,7 +920,7 @@ fn check(
     Ok(report)
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Health {
     version: u32,
     mode: String,
@@ -818,14 +931,46 @@ struct Health {
 }
 
 #[derive(Serialize, Deserialize)]
+struct HealthSample {
+    health: Health,
+    reported_at_unix_seconds: u64,
+}
+
+#[derive(Serialize, Deserialize)]
 struct VerifiedBackup {
     marker_sha256: String,
     complete_media: bool,
     verified_at_unix_seconds: u64,
 }
 
-fn latest_health(store: &Store, original: &Original, backup: Uuid) -> Option<Health> {
-    let report: Health = files::json(&store.paths.data.join("sync/health.json"), 8192).ok()?;
+fn latest_health(store: &Store, original: &Original, backup: Uuid) -> Option<HealthSample> {
+    let path = store.paths.data.join("sync/health.json");
+    files::safe_path(&path).ok()?;
+    // The publisher replaces the health file atomically. Read the status and
+    // its timestamp from the same open file even if a new report arrives.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let before = file.metadata().ok()?;
+    if !before.is_file() || before.len() > MAX_CONTROL_FILE as u64 {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    (&file)
+        .take(MAX_CONTROL_FILE as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let after = file.metadata().ok()?;
+    let modified = before.modified().ok()?;
+    if bytes.len() as u64 != before.len()
+        || after.len() != before.len()
+        || after.modified().ok()? != modified
+    {
+        return None;
+    }
+    let report: Health = serde_json::from_value(strict_json(&bytes).ok()?).ok()?;
     (report.version == 1
         && report.mode == "isolated-backup"
         && report.device == original.device
@@ -833,24 +978,54 @@ fn latest_health(store: &Store, original: &Original, backup: Uuid) -> Option<Hea
         && report.latest_verified.as_ref().is_none_or(|last| {
             valid_digest(&last.marker_sha256) && last.verified_at_unix_seconds != 0
         }))
-    .then_some(report)
+    .then_some(HealthSample {
+        health: report,
+        reported_at_unix_seconds: modified.duration_since(UNIX_EPOCH).ok()?.as_secs(),
+    })
 }
 
-fn connection(store: &Store, current: &Observed, account_label: Option<String>) -> Value {
-    let backup = match current.original.mode {
-        SyncMode::IsolatedBackup { backup, .. } => {
-            match latest_health(store, &current.original, backup) {
-                Some(health) => json!({
-                    "mode": "isolated-backup",
-                    "last_reported_status": health.status,
-                    "latest_verified": health.latest_verified,
-                }),
-                None => {
-                    json!({"mode": "isolated-backup", "last_reported_status": null, "latest_verified": null})
-                }
-            }
-        }
-        _ => json!({"mode": "local-only", "last_reported_status": null, "latest_verified": null}),
+fn backup_health(store: &Store, original: &Original) -> Option<HealthSample> {
+    match original.mode {
+        SyncMode::IsolatedBackup { backup, .. } => latest_health(store, original, backup),
+        _ => None,
+    }
+}
+
+fn verified_connection(store: &Store, original: &Original, account_label: Option<String>) -> Value {
+    connection(
+        original,
+        backup_health(store, original),
+        true,
+        account_label,
+    )
+}
+
+fn connection(
+    original: &Original,
+    health: Option<HealthSample>,
+    account_verified: bool,
+    account_label: Option<String>,
+) -> Value {
+    let mode = match original.mode {
+        SyncMode::IsolatedBackup { .. } => "isolated-backup",
+        _ => "local-only",
     };
-    json!({"account_verified": true, "account_label": account_label, "backup": backup})
+    let reported_at = health
+        .as_ref()
+        .map(|sample| sample.reported_at_unix_seconds);
+    let age = unix_seconds()
+        .ok()
+        .zip(reported_at)
+        .and_then(|(now, last)| now.checked_sub(last));
+    json!({
+        "account_verified": account_verified,
+        "account_label": account_label,
+        "backup": {
+            "mode": mode,
+            "last_reported_status": health.as_ref().map(|sample| sample.health.status),
+            "last_reported_at_unix_seconds": reported_at,
+            "last_reported_age_seconds": age,
+            "latest_verified": health.and_then(|sample| sample.health.latest_verified),
+        },
+    })
 }

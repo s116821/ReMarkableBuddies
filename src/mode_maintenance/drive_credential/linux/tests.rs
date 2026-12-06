@@ -407,6 +407,96 @@ mod connected {
             .join("drive-consent.json")
             .exists());
     }
+
+    #[test]
+    fn connected_status_reads_from_the_running_owner_without_provider_or_writes() {
+        let mut fixture = Fixture::new();
+        let grant = fixture.credential("never-emit-running-access");
+        let create = fixture.apply("create", &fixture.inspect(), &grant);
+        assert_eq!(fixture.run(&create)["outcome"], "verified");
+        let request = json!({"control_version":1,"action":"check-connection"});
+        let provider = Provider::new(|_: &str, _: &str, _: &str| panic!("unexpected exchange"));
+        assert_eq!(run(&fixture, &request, &provider)["outcome"], "observed");
+        assert_eq!(provider.refreshes.get(), 0);
+
+        let previous_token = fixture.token.clone();
+        let owner = Arc::new(Store::open_existing_for_mode(fixture.paths.clone()).unwrap());
+        fixture.token = Fixture::choose(
+            &owner,
+            SyncModeChoice::IsolatedBackup {
+                binding_sha256: decode(&grant).unwrap().binding_digest(),
+            },
+        );
+        let snapshot = owner.sync_mode_snapshot().unwrap();
+        let Some(SyncMode::IsolatedBackup { backup, .. }) = snapshot.mode else {
+            panic!("isolated mode");
+        };
+        let health_path = fixture.paths.data.join("sync/health.json");
+        let mut health = json!({
+            "version":1,"mode":"isolated-backup","device":snapshot.device,"backup":Uuid::new_v4(),
+            "status":SyncStatus::Current,"latest_verified":{
+                "marker_sha256":"c".repeat(64),"complete_media":true,"verified_at_unix_seconds":1,
+            },
+        });
+        files::atomic_json(&health_path, &health).unwrap();
+        assert_eq!(fixture.run(&request)["outcome"], "busy");
+
+        let config = Config::load(Some(fixture.config.clone())).unwrap();
+        let live = crate::config::personalization::start_live(&config, owner.clone()).unwrap();
+        let stale_health = run(&fixture, &request, &provider);
+        assert_eq!(stale_health["outcome"], "observed", "{stale_health}");
+        assert_eq!(
+            stale_health["connection"]["backup"]["last_reported_status"],
+            Value::Null
+        );
+
+        health["backup"] = json!(backup);
+        files::atomic_json(&health_path, &health).unwrap();
+        let reported_at = unix_seconds().unwrap() - 120;
+        let written = UNIX_EPOCH + std::time::Duration::from_secs(reported_at);
+        fs::File::options()
+            .write(true)
+            .open(&health_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(written))
+            .unwrap();
+        let observed = run(&fixture, &request, &provider);
+        assert_eq!(observed["outcome"], "observed", "{observed}");
+        assert_eq!(observed["current"]["slot"]["kind"], "present");
+        assert_eq!(observed["current"]["mode_token"], fixture.token);
+        assert_eq!(observed["disk_readback_verified"], true);
+        assert_eq!(observed["connection"]["account_verified"], false);
+        assert_eq!(observed["connection"]["account_label"], Value::Null);
+        assert_eq!(
+            observed["connection"]["backup"]["last_reported_status"],
+            "current"
+        );
+        assert_eq!(
+            observed["connection"]["backup"]["last_reported_at_unix_seconds"],
+            reported_at
+        );
+        assert!(
+            observed["connection"]["backup"]["last_reported_age_seconds"]
+                .as_u64()
+                .unwrap()
+                >= 120
+        );
+        assert_eq!(
+            observed["connection"]["backup"]["latest_verified"]["complete_media"],
+            true
+        );
+        assert_eq!(provider.calls.get(), 0);
+        assert_eq!(provider.refreshes.get(), 0);
+        assert_eq!(fs::read(fixture.target()).unwrap(), grant);
+        assert_eq!(files::json::<Value>(&health_path, 8192).unwrap(), health);
+
+        let mut stale_request = request.clone();
+        stale_request["expected_mode"] = previous_token;
+        assert_eq!(fixture.run(&stale_request)["outcome"], "conflict");
+        assert_eq!(begin(&fixture, Uuid::new_v4())["outcome"], "busy");
+        drop(live);
+        assert_eq!(fixture.run(&request)["outcome"], "busy");
+    }
 }
 
 #[test]

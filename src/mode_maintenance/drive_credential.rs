@@ -72,3 +72,5 @@ pub(super) fn run(
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::RefreshWriter;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};

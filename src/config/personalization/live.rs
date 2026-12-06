@@ -1,5 +1,6 @@
 //! Linux-only transport to the ordinary service that already owns the Store.
 use super::*;
+use crate::mode_maintenance::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
 use anyhow::Context;
 use serde_json::value::RawValue;
 use std::{
@@ -22,6 +23,7 @@ use tokio::{
 pub(super) const OPT_IN: &str = "REMARKABLE_BUDDIES_PERSONALIZATION_NEXT_REQUEST";
 const MAX_CLIENTS: usize = 8;
 const MAX_EDIT: usize = MAX_IO_BYTES + 128;
+const MAX_DRIVE_MESSAGE: usize = crate::mode_maintenance::MAX_OUTPUT;
 
 pub(super) fn address(path: &Path) -> Result<SocketAddr> {
     files::safe_path(path)?;
@@ -74,6 +76,12 @@ struct Edit<'a> {
     operation: Operation,
     #[serde(borrow)]
     input: &'a RawValue,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DriveStatus {
+    drive_status: LiveDriveRequest,
 }
 
 #[derive(Deserialize)]
@@ -148,6 +156,25 @@ pub(super) fn forward(operation: Operation, path: &Path, input: &[u8]) -> Report
     })
 }
 
+pub(crate) fn forward_drive_status(
+    path: &Path,
+    request: &LiveDriveRequest,
+) -> Result<Result<LiveDriveObservation, crate::config::basic::Status>> {
+    let socket = address(path)?;
+    let bytes = serde_json::to_vec(&DriveStatus {
+        drive_status: request.clone(),
+    })?;
+    runtime()?.block_on(async {
+        let mut stream = UnixStream::connect_addr(&socket.into()).await?;
+        same_executable(&stream)?;
+        stream.write_all(&bytes).await?;
+        stream.shutdown().await?;
+        Ok(serde_json::from_slice(
+            &read_bounded(stream, MAX_DRIVE_MESSAGE).await?,
+        )?)
+    })
+}
+
 struct Owner {
     path: PathBuf,
     source: crate::config::SourceSnapshot,
@@ -194,7 +221,30 @@ impl Owner {
 
 async fn serve(mut stream: UnixStream, owner: Arc<Owner>) -> Result<()> {
     let bytes = read_bounded(&mut stream, MAX_EDIT).await?;
-    let edit: Edit<'_> = serde_json::from_slice(&bytes)?;
+    let reply = match serde_json::from_slice::<DriveStatus>(&bytes) {
+        Ok(status) => {
+            ensure!(
+                bytes.len() <= MAX_DRIVE_MESSAGE,
+                "Drive status request exceeds bound"
+            );
+            let observation = tokio::task::spawn_blocking(move || {
+                observe_live_drive(&owner.path, &owner.store, status.drive_status)
+            })
+            .await?;
+            let reply = serde_json::to_vec(&observation)?;
+            ensure!(
+                reply.len() <= MAX_DRIVE_MESSAGE,
+                "Drive status report exceeds bound"
+            );
+            reply
+        }
+        Err(_) => serve_edit(serde_json::from_slice(&bytes)?, owner).await?,
+    };
+    stream.write_all(&reply).await?;
+    Ok(())
+}
+
+async fn serve_edit(edit: Edit<'_>, owner: Arc<Owner>) -> Result<Vec<u8>> {
     ensure!(
         edit.operation != Operation::Inspect,
         "inspection never uses live publication"
@@ -214,8 +264,7 @@ async fn serve(mut stream: UnixStream, owner: Arc<Owner>) -> Result<()> {
         reply.len() <= MAX_IO_BYTES,
         "personalization report exceeds bound"
     );
-    stream.write_all(&reply).await?;
-    Ok(())
+    Ok(reply)
 }
 
 async fn accept(listener: UnixListener, owner: Arc<Owner>, mut stop: oneshot::Receiver<()>) {

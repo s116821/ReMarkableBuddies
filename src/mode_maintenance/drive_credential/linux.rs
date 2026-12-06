@@ -32,6 +32,7 @@ const MAX_CREDENTIAL: usize = 48 * 1024;
 type Checked<T> = Result<T, Status>;
 
 mod consent;
+pub(crate) use consent::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -647,11 +648,10 @@ fn refusal(identity: (Option<&'static str>, Option<Uuid>), status: Status) -> Re
 fn evidence(
     identity: (Option<&'static str>, Option<Uuid>),
     outcome: &'static str,
-    observed: &Observed,
+    original: &Original,
 ) -> Checked<Report> {
     let mut report = Report::new(identity.0, identity.1, outcome);
-    report.current =
-        Some(serde_json::to_value(&observed.original).map_err(|_| Status::Unavailable)?);
+    report.current = Some(serde_json::to_value(original).map_err(|_| Status::Unavailable)?);
     report.disk_readback_verified = true;
     Ok(report)
 }
@@ -676,7 +676,7 @@ fn handle(
                 if current.original.mode_token != expected_mode {
                     return Err(Status::Conflict);
                 }
-                evidence(identity, "observed", &current)
+                evidence(identity, "observed", &current.original)
             }
             Request::Apply {
                 original, change, ..
@@ -719,7 +719,7 @@ fn handle(
                 {
                     return Err(Status::Unavailable);
                 }
-                evidence(identity, "verified", &observed)
+                evidence(identity, "verified", &observed.original)
             }
             Request::Readback {
                 original, desired, ..
@@ -728,9 +728,9 @@ fn handle(
                     return Ok(Report::new(identity.0, identity.1, "unresolved"));
                 }
                 if desired.matches(&current.original.slot) {
-                    evidence(identity, "desired-state-observed", &current)
+                    evidence(identity, "desired-state-observed", &current.original)
                 } else if current.original.slot == original.slot {
-                    evidence(identity, "original-state-observed", &current)
+                    evidence(identity, "original-state-observed", &current.original)
                 } else {
                     Ok(Report::new(identity.0, identity.1, "unresolved"))
                 }
