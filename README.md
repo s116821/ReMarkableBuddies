@@ -729,12 +729,10 @@ killall reader-buddy
 ## Pull request titles
 
 Use a Conventional Commit title with a scope: `type(scope): description`.
-Include related Linear ticket IDs in the scope when applicable, for example
-`fix(REM-17,REM-18): restore RM2 capture and verify handwritten questions`.
-For work without a related ticket, use a descriptive scope such as `ci` or `docs`.
+Use a scope that names the area changed, such as
+`fix(reader): preserve the handwritten question` or `docs(simulator): explain page turns`.
 The title check runs when a pull request is opened, edited, updated, or reopened.
-Link related tickets in the description and distinguish partial work from completed
-acceptance criteria.
+Link a related public issue or pull request when it helps reviewers understand the change.
 
 ## Automated Releases
 
@@ -745,8 +743,8 @@ bytes. Python Semantic Release supplies candidate/tag semantics; vergen-gitcl
 embeds the frozen identity. No project version is maintained in Cargo.toml.
 
 Scoped feat increments minor; fix and supported maintenance types increment patch;
-explicit breaking syntax/footer increments major even at 0.x. REM-35 still holds
-premature 1.0. Documentation-only changes do not compile or release the application.
+explicit breaking syntax/footer increments major even at 0.x. Reserve 1.0 for the
+integrated release. Documentation-only changes do not compile or release the application.
 Unknown, mixed, executable fixture and build/dependency paths remain relevant.
 
 Main pushes must have one first-parent commit and final exact merged-PR identity,
@@ -771,7 +769,7 @@ Contributions welcome! Areas for enhancement:
 
 **Version bumps** follow semantic squash messages as described above; branch names
 do not determine the version. Public issue/PR discussions and repository specs carry
-acceptance criteria. Private Linear access, Codex and a tablet are not prerequisites.
+acceptance criteria. See the [contributor guide](AGENTS.md) for testing and PR conventions.
 
 See [docs/TECHNICAL.md](docs/TECHNICAL.md) for implementation details and TODOs.
 
