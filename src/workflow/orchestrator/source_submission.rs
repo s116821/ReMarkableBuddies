@@ -110,14 +110,30 @@ impl<M: LLMEngine> Orchestrator<M> {
         } else {
             None
         };
-        ensure!(
-            handwriting
-                .as_ref()
-                .is_none_or(|capture| capture.failure.is_none()),
-            "Handwriting context unavailable"
-        );
+        if let Some(failure) = handwriting
+            .as_ref()
+            .and_then(|capture| capture.failure.as_ref())
+        {
+            use crate::handwriting::ContextFailure;
+            match failure {
+                ContextFailure::Canceled => {
+                    self.workflow.check_request_progress()?;
+                    anyhow::bail!("Handwriting context capture canceled");
+                }
+                ContextFailure::Storage => anyhow::bail!("Handwriting context storage unavailable"),
+                ContextFailure::Invalid
+                | ContextFailure::Stale
+                | ContextFailure::Conflict
+                | ContextFailure::Unavailable => {
+                    log::debug!(
+                        "Optional Reader handwriting examples unavailable for shared submission"
+                    );
+                }
+            }
+        }
         let handwriting_context = handwriting
             .as_ref()
+            .filter(|capture| capture.failure.is_none())
             .and_then(|capture| capture.context.as_deref());
         let destination = dispatch.config.export_destination();
         let prompt = if interpret_reader {

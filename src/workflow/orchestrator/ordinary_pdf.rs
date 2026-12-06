@@ -48,13 +48,14 @@ pub(super) fn analysis_prompt(source_page: bool, targets: bool, single_pass: boo
             "QUESTION: [question]\nREQUEST_WEB_JSON: [one intent metadata JSON object]\n",
         )
     );
-    if single_pass {
-        prompt.push_str(&format!("\n{QUESTION_VERIFICATION_SCOPE}\nPreserve usable handwritten wording without guessing at missing words. Return NONE if the request or its association with the selected subject is unclear."));
-    } else if source_page {
+    if source_page {
         prompt.push_str(&format!("\n{MARKED_QUESTION_PROMPT}\nIf a readable marked fragment has no usable selection, retain it with ANSWER: NONE. Otherwise use ANSWER: Deferred."));
     }
     if !targets {
         prompt.push_str(&format!("\n{SOURCE_SUBJECT_PROMPT}"));
+    }
+    if single_pass {
+        prompt.push_str(&format!("\n{QUESTION_VERIFICATION_SCOPE}\nDo not guess missing words. If a clearly readable handwritten question with its own question mark has a missing or ambiguous selection, return its QUESTION, QUESTION_BOX, HANDWRITTEN_QUESTION_MARK: present and REQUEST_WEB_JSON, followed by the separator and ANSWER: NONE. Omit selection fields in that case. Use standalone NONE when there is no usable question to retain."));
     }
     prompt
 }
@@ -366,7 +367,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 Ok(())
             };
         }
-        let marked = (source_page && !single_pass)
+        let marked = source_page
             .then(|| Self::parse_marked_fragment(&proposed))
             .flatten();
         let proposed_answer = (|| -> Result<_> {
@@ -385,7 +386,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                     prepared,
                     source,
                     marked,
-                    AttemptReason::NoSelection,
+                    if single_pass {
+                        AttemptReason::UnclearRequest
+                    } else {
+                        AttemptReason::NoSelection
+                    },
+                    !single_pass,
                 );
             }
             (Err(_), None) if single_pass => {
@@ -433,6 +439,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         source,
                         marked,
                         AttemptReason::ProviderFailure,
+                        true,
                     );
                 }
                 (Err(error), _) => return Err(error),
@@ -453,7 +460,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     };
                     if let Some(marked) = &marked {
                         return self.preserve_ordinary_marked_question(
-                            attempt, prepared, source, marked, reason,
+                            attempt, prepared, source, marked, reason, true,
                         );
                     }
                     return Err(RefusedSubmission(reason).into());
@@ -481,7 +488,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             result.target.as_ref(),
             Some(&result.selection),
             prepared,
-            marked.as_ref().map(|marked| marked.region),
+            marked
+                .as_ref()
+                .filter(|_| !single_pass)
+                .map(|marked| marked.region),
         )?;
         #[cfg(test)]
         super::researched_fixture::after_ordinary_pdf_interpret(&self.ledger, &attempt.user)?;
@@ -540,15 +550,16 @@ impl<M: LLMEngine> Orchestrator<M> {
         source: &OrdinarySource<'_>,
         marked: &MarkedFragment,
         reason: AttemptReason,
+        retain_mark: bool,
     ) -> Result<()> {
         source.require_current(&mut self.workflow)?;
         let (head, _) = attempt.interpret_ordinary_pdf(
             &self.ledger,
             &marked.text,
-            marked.target.as_ref(),
+            marked.target.as_ref().filter(|_| retain_mark),
             None,
             prepared,
-            Some(marked.region),
+            retain_mark.then_some(marked.region),
         )?;
         let current = head.capture_interpreted(&self.ledger, &attempt.user)?;
         if self.workflow.opened_submission().is_some() {

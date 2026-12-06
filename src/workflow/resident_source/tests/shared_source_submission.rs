@@ -2123,6 +2123,14 @@ SELECTION_SUBJECT: division expression 24 / 6\n\
 ---\n\
 ANSWER: Deferred";
 
+const READABLE_QUESTION_WITHOUT_SELECTION: &str = "\
+QUESTION: Explain this?\n\
+QUESTION_BOX: 130,496,438,33\n\
+HANDWRITTEN_QUESTION_MARK: present\n\
+REQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n\
+---\n\
+ANSWER: NONE";
+
 impl crate::LLMEngine for PageFirstModel {
     fn guarded_timeout(&self) -> Option<Duration> {
         self.inner.guarded_timeout()
@@ -2334,6 +2342,7 @@ enum SubmissionFailure {
     SourceReadback(usize),
     UnclearSelection,
     UnclearWebIntent,
+    ReadableQuestionWithoutSelection,
 }
 
 pub(super) struct SavedScene {
@@ -2609,10 +2618,15 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
 
 #[test]
 fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> Result<()> {
-    use SubmissionFailure::{UnclearSelection, UnclearWebIntent};
+    use SubmissionFailure::{ReadableQuestionWithoutSelection, UnclearSelection, UnclearWebIntent};
     check_ordinary_submissions(
-        [UnclearSelection, UnclearWebIntent]
-            .map(|failure| (None, Submission::Reader, false, false, Some(failure), None)),
+        [
+            (None, UnclearSelection),
+            (None, UnclearWebIntent),
+            (None, ReadableQuestionWithoutSelection),
+            (Some(Mode::Reader), ReadableQuestionWithoutSelection),
+        ]
+        .map(|(mode, failure)| (mode, Submission::Reader, false, false, Some(failure), None)),
         false,
         None,
     )
@@ -2654,6 +2668,9 @@ fn check_ordinary_submissions(
         let reader_proposal = match failure {
             Some(SubmissionFailure::UnclearSelection) => Some("NONE"),
             Some(SubmissionFailure::UnclearWebIntent) => Some(UNCLEAR_WEB_READING),
+            Some(SubmissionFailure::ReadableQuestionWithoutSelection) => {
+                Some(READABLE_QUESTION_WITHOUT_SELECTION)
+            }
             _ => None,
         };
         let reader_enabled = only_mode != Some(Mode::Writer);
@@ -2888,13 +2905,48 @@ fn check_ordinary_submissions(
                     }
                 }
                 (false, None) if reader_proposal.is_some() => {
-                    assert_eq!(steps.get(), 1, "stop after one interpretation");
+                    assert_eq!(
+                        steps.get() - usize::from(!writer_enabled),
+                        1,
+                        "stop after one interpretation"
+                    );
                     let message = if matches!(failure, Some(SubmissionFailure::UnclearSelection)) {
                         "No usable source selection was found."
                     } else {
                         "I couldn't tell what you wanted. Clarify your request on the source page and try again."
                     };
-                    (None, message)
+                    let request = if matches!(
+                        failure,
+                        Some(SubmissionFailure::ReadableQuestionWithoutSelection)
+                    ) {
+                        let user = records
+                            .iter()
+                            .find_map(|record| match record {
+                                Record::Turn(turn)
+                                    if turn.role == Role::User
+                                        && turn.text.as_deref() == Some("Explain this?") =>
+                                {
+                                    Some(turn)
+                                }
+                                _ => None,
+                            })
+                            .context("Readable question was discarded")?;
+                        let [source] = user.sources.as_slice() else {
+                            anyhow::bail!("Expected the retained source of the readable question");
+                        };
+                        let source = ledger.stored_resident_images(*source)?;
+                        assert_eq!(
+                            source_digest.borrow().as_deref(),
+                            Some(crate::storage::digest(&source.original_png).as_str())
+                        );
+                        assert!(!records.iter().any(|record| matches!(
+                            record, Record::Receipt(receipt) if receipt.marked_question.is_some()
+                        )));
+                        Some("Explain this?")
+                    } else {
+                        None
+                    };
+                    (request, message)
                 }
                 (false, None) if readback_fault.is_some() => {
                     assert!(format!("{:#}", result.as_ref().unwrap_err())
