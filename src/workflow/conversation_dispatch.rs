@@ -248,7 +248,9 @@ impl<'a> Dispatch<'a> {
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         ensure!(
-            !request.trim().is_empty() && request.len() <= 4096 && !request.contains('\0'),
+            !request.trim().is_empty()
+                && request.len() <= crate::conversation::MAX_REQUEST_BYTES
+                && !request.contains('\0'),
             "invalid Reader request"
         );
         admitted.check(ledger, observe)?;
