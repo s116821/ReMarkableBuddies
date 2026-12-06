@@ -2484,6 +2484,7 @@ impl ResidentRenderer for SavedSceneOutput {
 enum SavedReadback {
     DuringRender,
     EditedWhileAnswering,
+    DestinationDeleted,
     Exact,
     Edited,
     Missing,
@@ -2522,6 +2523,15 @@ fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -
         [(None, Submission::Reader, false, true, None, None)],
         false,
         Some(SavedReadback::EditedWhileAnswering),
+    )
+}
+
+#[test]
+fn deleting_the_conversation_page_keeps_the_answer_off_the_handwritten_source() -> Result<()> {
+    check_ordinary_submissions(
+        [(None, Submission::Reader, false, true, None, None)],
+        false,
+        Some(SavedReadback::DestinationDeleted),
     )
 }
 
@@ -2763,8 +2773,14 @@ fn check_ordinary_submissions(
         )
         .unwrap();
         let (observed_open_page, switch) = native.opened_page_probe();
-        let other_document = ConversationId::new_v4();
-        let other_page = ConversationId::new_v4();
+        let removed = saved_readback == Some(SavedReadback::DestinationDeleted);
+        let observed_removal = switch.with_file_name("observed-source-after-removal");
+        let (other_document, other_page) = if removed {
+            // Removing Buddy's newly added page leaves only the original handwriting.
+            (document, page)
+        } else {
+            (ConversationId::new_v4(), ConversationId::new_v4())
+        };
         let position = native.successor_position();
         if reuse {
             native.declare_source_order(&[page, buddy]);
@@ -3133,6 +3149,20 @@ fn check_ordinary_submissions(
                 .any(|turn| turn.text == request.unwrap_or_default()));
             if switch_page {
                 assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
+                if removed {
+                    assert!(
+                        observed_removal.is_file(),
+                        "Buddy did not observe the deletion"
+                    );
+                    assert_eq!(
+                        events
+                            .borrow()
+                            .iter()
+                            .filter(|&&event| event == "insert")
+                            .count(),
+                        1
+                    );
+                }
                 assert_eq!(
                     reply.outcome,
                     Outcome::AwaitingPage {
@@ -3305,7 +3335,9 @@ fn check_ordinary_submissions(
                             .borrow_mut()
                             .push(format!("{previous}{}", written.borrow().last().unwrap()));
                     }
-                    SavedReadback::DuringRender | SavedReadback::EditedWhileAnswering => {
+                    SavedReadback::DuringRender
+                    | SavedReadback::EditedWhileAnswering
+                    | SavedReadback::DestinationDeleted => {
                         unreachable!()
                     }
                 }

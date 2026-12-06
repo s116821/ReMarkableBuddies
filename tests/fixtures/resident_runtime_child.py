@@ -234,6 +234,8 @@ while True:
                 facts = current_source_facts()
                 if mode == "reconnect-source-handoff-open-first" and facts[:16] == source_document and facts[16:32] != source_page:
                     (root.parent / "observed-open-page").write_text(str(uuid.UUID(bytes=facts[16:32])))
+                if inserted_target is not None and facts == source_facts and len(source_order) == 1:
+                    (root.parent / "observed-source-after-removal").touch()
                 send(request[:202] + b"\x03" + digest + b"\x00" + facts)
                 continue
             if request[202:204] in (b"\x02\x05", b"\x02\x06"):
