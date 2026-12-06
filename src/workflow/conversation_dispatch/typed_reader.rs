@@ -4,6 +4,7 @@ use crate::{
         AttemptReason, ExpectedHeads, HistoricalPageAssociationInspection, Ledger, Mode, Outcome,
         Record, SourceObservation, SubmittedUser, Turn,
     },
+    device::native_page::NoOpenDocument,
     storage::{Namespace, Uuid},
     workflow::exchange_history::{
         verify_edit_result, Edit, EditAction, PageState, PresentedExchange, PresentedTurn,
@@ -47,16 +48,14 @@ impl Dispatch<'_> {
             source,
         };
         let composer_bound = submitted.composer_visit().is_some();
-        let before = if scope.submitted_page_changed(&submitted, &page.observe_source()?)? {
+        let before = if scope.submitted_page_changed(&submitted, page.observe_source())? {
             None
         } else {
-            let before = page.observe()?;
-            if before.matches_source(&scope.source) {
-                Some(before)
-            } else if scope.submitted_page_changed(&submitted, &page.observe_source()?)? {
-                None
-            } else {
-                bail!("composer page changed");
+            match scope.submitted_foreground(composer_bound, page.observe())? {
+                Some(before) if before.matches_source(&scope.source) => Some(before),
+                None => None,
+                _ if scope.submitted_page_changed(&submitted, page.observe_source())? => None,
+                _ => bail!("composer page changed"),
             }
         };
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = ledger
@@ -133,23 +132,25 @@ impl Dispatch<'_> {
                     .map_err(|failure| failure.record(ledger, &saved_root, &saved_user, user))?;
                 *shown
             };
-            let current = page.observe_source().map_err(|error| {
-                PageFailure::Unconfirmed(error).record(ledger, &saved_root, &saved_user, user)
-            })?;
-            if same_page_visit(&scope.source, &current)
-                && current.evidence_procedure == scope.source.evidence_procedure
-                && shown.matches_source(&current)
-            {
-                scope.source = current;
-                Some(shown)
-            } else if scope.confirms_foreground_change(composer_bound, &current) {
-                Some(shown)
-            } else {
-                return Err(PageFailure::Unconfirmed(anyhow::anyhow!(
-                    "submitted question lost its page confirmation"
-                ))
-                .record(ledger, &saved_root, &saved_user, user));
+            let current = scope
+                .submitted_foreground(composer_bound, page.observe_source())
+                .map_err(|error| {
+                    PageFailure::Unconfirmed(error).record(ledger, &saved_root, &saved_user, user)
+                })?;
+            if let Some(current) = current {
+                if same_page_visit(&scope.source, &current)
+                    && current.evidence_procedure == scope.source.evidence_procedure
+                    && shown.matches_source(&current)
+                {
+                    scope.source = current;
+                } else if !scope.confirms_foreground_change(composer_bound, &current) {
+                    return Err(PageFailure::Unconfirmed(anyhow::anyhow!(
+                        "submitted question lost its page confirmation"
+                    ))
+                    .record(ledger, &saved_root, &saved_user, user));
+                }
             }
+            Some(shown)
         } else {
             None
         };
@@ -191,24 +192,32 @@ impl Dispatch<'_> {
             .context("conversation revision missing")?;
         // Observe before any answer effect. An unavailable observation leaves
         // the saved draft intact without recording an uncertain native write.
-        let current = page.observe_source()?;
-        let changed = scope.confirms_foreground_change(composer_bound, &current);
-        ensure!(changed || current == scope.source, "request visit changed");
-        let destination = match shown {
-            Some(shown)
+        let current = scope.submitted_foreground(composer_bound, page.observe_source())?;
+        ensure!(
+            current
+                .as_ref()
+                .is_none_or(|current| current == &scope.source
+                    || scope.confirms_foreground_change(composer_bound, current)),
+            "request visit changed"
+        );
+        let destination = match (shown, current) {
+            (Some(shown), Some(current))
                 if (current.document, current.page)
                     == (scope.source.document, scope.source.page)
                     && current.order_revision == scope.source.order_revision =>
             {
-                let fresh = page.observe()?;
-                (fresh.matches_source(&current)
-                    && fresh.seal == shown.seal
-                    && fresh.content == shown.content)
-                    .then_some(fresh)
+                scope
+                    .submitted_foreground(composer_bound, page.observe())?
+                    .filter(|fresh| {
+                        fresh.matches_source(&current)
+                            && fresh.seal == shown.seal
+                            && fresh.content == shown.content
+                    })
+                    .map(|fresh| (fresh, current))
             }
             _ => None,
         };
-        let Some(destination) = destination else {
+        let Some((destination, current)) = destination else {
             ledger.store().with_current_heads(
                 generation,
                 Namespace::Conversation,
@@ -313,7 +322,7 @@ impl RequestScope {
     pub(super) fn submitted_page_changed(
         &self,
         submitted: &SubmittedUser,
-        current: &SourceObservation,
+        observation: Result<SourceObservation>,
     ) -> Result<bool> {
         self.validate_source()?;
         let origin = submitted.composer_visit();
@@ -328,9 +337,30 @@ impl RequestScope {
                 "request differs from the submitted editor visit"
             );
         }
-        let changed = self.confirms_foreground_change(origin.is_some(), current);
-        ensure!(current == &self.source || changed, "request visit changed");
+        let Some(current) = self.submitted_foreground(origin.is_some(), observation)? else {
+            return Ok(true);
+        };
+        let changed = self.confirms_foreground_change(origin.is_some(), &current);
+        ensure!(current == self.source || changed, "request visit changed");
         Ok(changed)
+    }
+
+    fn submitted_foreground<T>(
+        &self,
+        composer_bound: bool,
+        observation: Result<T>,
+    ) -> Result<Option<T>> {
+        match observation {
+            Err(error)
+                if composer_bound
+                    && error
+                        .downcast_ref::<NoOpenDocument>()
+                        .is_some_and(|closed| closed.session == self.source.session) =>
+            {
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
     }
 
     fn confirms_foreground_change(
