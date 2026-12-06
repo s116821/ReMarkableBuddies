@@ -86,6 +86,7 @@ pub(crate) use writer_flow::{
 };
 
 type TurnCounter<'a> = dyn Fn(&[Turn]) -> Result<usize> + 'a;
+pub(crate) const MAX_REQUEST_BYTES: usize = 4096;
 const TEXT_SOURCE_SCHEMA: u32 = 2;
 
 struct AppendBatch {
