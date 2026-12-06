@@ -50,10 +50,11 @@ pub(super) struct Scenario {
 }
 
 #[cfg(test)]
-type SourceRead = Box<dyn FnMut(&mut PageState) -> Result<()> + Send>;
+type SourceRead = Box<dyn FnMut(&mut PageState, &mut Option<String>) -> Result<()> + Send>;
 
 pub(super) struct ModeledPage {
     pub(super) state: PageState,
+    pub(super) order_revision: Option<String>,
     pub(super) receipt: Option<PresentationReceipt>,
     pub(super) fault: Option<Case>,
     pub(super) calls: usize,
@@ -62,14 +63,14 @@ pub(super) struct ModeledPage {
     pub(super) on_source_read: Option<SourceRead>,
 }
 
-fn source_observation(page: &PageState) -> SourceObservation {
+fn source_observation(page: &PageState, order_revision: Option<&str>) -> SourceObservation {
     SourceObservation {
         document: page.owner.document,
         page: page.owner.page,
         visit: page.owner.visit.clone(),
         session: page.owner.session.clone(),
         content_revision: Some(page.seal.clone()),
-        order_revision: None,
+        order_revision: order_revision.map(str::to_owned),
         capability_revision: "modeled-conditional-page-edit".into(),
         evidence_procedure: "modeled-page-owner-observation".into(),
     }
@@ -79,9 +80,12 @@ impl SubmittedReaderPage for ModeledPage {
     fn observe_source(&mut self) -> Result<SourceObservation> {
         #[cfg(test)]
         if let Some(on_source_read) = &mut self.on_source_read {
-            on_source_read(&mut self.state)?;
+            on_source_read(&mut self.state, &mut self.order_revision)?;
         }
-        Ok(source_observation(&self.state))
+        Ok(source_observation(
+            &self.state,
+            self.order_revision.as_deref(),
+        ))
     }
 }
 
@@ -125,7 +129,7 @@ impl PageBackend for ModeledPage {
                 evidence: Box::new(CompletionEvidence {
                     native_operation: result,
                     exact_text: answer.text.clone(),
-                    observation: source_observation(&page),
+                    observation: source_observation(&page, self.order_revision.as_deref()),
                     procedure: history::MODELED_PAIR_PROCEDURE.into(),
                 }),
                 page: Box::new(page),
@@ -338,6 +342,7 @@ fn run_case(case: Case, composer: &str, exchanges: usize) -> Result<()> {
     };
     let mut page = ModeledPage {
         state: before.clone(),
+        order_revision: None,
         #[cfg(test)]
         on_source_read: None,
         calls: 0,

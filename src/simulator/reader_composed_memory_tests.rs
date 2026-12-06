@@ -1110,6 +1110,7 @@ fn ordinary_marked_sdk_reader_composes_one_erase_with_the_saved_user_projection(
                 strokes: strokes.clone(),
                 viewport: "modeled-viewport-1".into(),
                 page: ModeledPage {
+                    order_revision: None,
                     on_source_read: None,
                     state: PageState {
                         owner,
