@@ -747,7 +747,7 @@ fn handle(
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum WireRequest {
-    Grant(Request),
+    Grant(Box<Request>),
     Consent(consent::Request),
 }
 
@@ -845,7 +845,7 @@ fn run_with_provider(
                 let path = config_path.as_deref().ok_or(Status::Unavailable)?;
                 let custody = Custody::open(path)?;
                 let result =
-                    custody.with_observation(path, |current| handle(request, current, hook))?;
+                    custody.with_observation(path, |current| handle(*request, current, hook))?;
                 custody.retain(&mut report);
                 Ok(result)
             }
