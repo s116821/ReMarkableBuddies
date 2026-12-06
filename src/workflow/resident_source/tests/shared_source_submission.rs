@@ -2139,7 +2139,12 @@ ANSWER: NONE";
 
 impl crate::LLMEngine for PageFirstModel {
     fn guarded_timeout(&self) -> Option<Duration> {
-        self.inner.guarded_timeout()
+        if self.first && self.reader_enabled && self.writer_enabled {
+            // The first shared call still has its normal provider budget after page opening.
+            Some(crate::llm::openai::DEFAULT_TIMEOUT)
+        } else {
+            self.inner.guarded_timeout()
+        }
     }
 
     fn add_text_content(&mut self, text: &str) {

@@ -1163,13 +1163,14 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn opened_capture_deadline(&self) -> Result<Instant> {
-        ensure!(
-            self.opened_output.is_some(),
-            "Reader destination is not bound"
-        );
-        let deadline = self.deadline.context("Reader capture already consumed")?;
-        before(deadline)?;
+    pub(super) fn opened_request_deadline(&self) -> Result<Instant> {
+        let opened = self
+            .opened_output
+            .as_ref()
+            .context("Reader destination is not bound")?;
+        ensure!(self.deadline.is_some(), "Reader capture already consumed");
+        let deadline = opened.request_deadline;
+        super::resident_request::before(deadline, "Reader request expired")?;
         Ok(deadline)
     }
 
