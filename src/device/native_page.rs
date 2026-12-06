@@ -187,8 +187,26 @@ fn last_open(settings: &Path) -> Result<Option<String>> {
     parse_last_open(std::str::from_utf8(&bytes)?)
 }
 
+/// An explicitly empty LastOpen from the observed stock session.
+#[derive(Debug)]
+pub(crate) struct NoOpenDocument {
+    pub(crate) session: String,
+}
+
+impl std::fmt::Display for NoOpenDocument {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("No open document")
+    }
+}
+
+fn require_open_document(settings: &Path, session: &str) -> Result<String> {
+    last_open(settings)?.with_context(|| NoOpenDocument {
+        session: session.to_owned(),
+    })
+}
+
 pub fn observed_owner(root: &Path, settings: &Path, session: String) -> Result<Owner> {
-    let document = last_open(settings)?.context("No open document")?;
+    let document = require_open_document(settings, &session)?;
     let metadata: Value = serde_json::from_slice(&bounded(
         &root.join(format!("{document}.metadata")),
         META_LIMIT,
@@ -578,7 +596,7 @@ pub fn session_matches(proc_root: &Path, session: &str) -> Result<bool> {
 /// It persists in the page overview, so input observation is still essential.
 /// Never infer editing permission from this read-only result alone.
 pub fn observed_candidate(root: &Path, settings: &Path, session: String) -> Result<PageState> {
-    let document = last_open(settings)?.context("No open document")?;
+    let document = require_open_document(settings, &session)?;
     let metadata: Value = serde_json::from_slice(&bounded(
         &root.join(format!("{document}.metadata")),
         META_LIMIT,

@@ -376,7 +376,7 @@ impl<'a> Dispatch<'a> {
                     admitted.operation,
                     &admitted.root,
                 )?;
-                admitted.submitted_page_changed(submission, &observe()?)?;
+                admitted.submitted_page_changed(submission, observe())?;
                 submission.check_current(ledger)?;
                 (
                     Some(submission.turn().sequence),
@@ -452,9 +452,8 @@ impl<'a> Dispatch<'a> {
             .as_deref()
             .context("Reader submission text absent")?;
         let mut progress = || {
-            let current = observe().context(AnswerRefusal::ProgressFailed)?;
             admitted
-                .submitted_page_changed(&submission, &current)
+                .submitted_page_changed(&submission, observe())
                 .context(AnswerRefusal::ProgressFailed)?;
             submission
                 .check_current(ledger)

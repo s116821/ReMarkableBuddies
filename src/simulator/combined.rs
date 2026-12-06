@@ -1904,6 +1904,9 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
     enum Case {
         DepartOnRead(usize),
         DepartDuringAnswer,
+        CloseOnRead(usize),
+        CloseDuringAnswer,
+        ClosedInDifferentSession,
         EditBeforeDispatch,
         EditDuringAnswer,
         RevisitDuringAnswer,
@@ -1919,11 +1922,20 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         IncompleteObservation,
     }
 
+    let closed_notebook = SimulatorLedger::new();
+    std::fs::create_dir(&closed_notebook.0)?;
+    let settings = closed_notebook.0.join("xochitl.conf");
+    std::fs::write(&settings, "[General]\nLastOpen=@ByteArray()\n")?;
+
     for case in [
         Case::DepartOnRead(1), // before presenting the question
         Case::DepartOnRead(2), // after confirming its presentation
         Case::DepartOnRead(3), // at the Reader handoff
         Case::DepartDuringAnswer,
+        Case::CloseOnRead(1),
+        Case::CloseOnRead(2),
+        Case::CloseDuringAnswer,
+        Case::ClosedInDifferentSession,
         Case::EditBeforeDispatch,
         Case::EditDuringAnswer,
         Case::RevisitDuringAnswer,
@@ -2015,6 +2027,8 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
             case,
             Case::DepartOnRead(_)
                 | Case::DepartDuringAnswer
+                | Case::CloseOnRead(_)
+                | Case::CloseDuringAnswer
                 | Case::EditBeforeDispatch
                 | Case::EditDuringAnswer
                 | Case::RevisitEditedDuringAnswer
@@ -2038,11 +2052,28 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         let before = page.state.clone();
         let mut reads = 0;
         let mut return_page = None;
+        let settings = settings.clone();
         page.on_source_read = Some(Box::new(move |state| {
             reads += 1;
             let answering = on_source_read.load(Ordering::Relaxed);
             if matches!(case, Case::ObservationUnavailable) || (answering && canceled) {
                 anyhow::bail!("page observer revoked");
+            }
+            if matches!(case, Case::CloseOnRead(n) if reads >= n)
+                || (answering && matches!(case, Case::CloseDuringAnswer))
+                || matches!(case, Case::ClosedInDifferentSession)
+            {
+                let session = if matches!(case, Case::ClosedInDifferentSession) {
+                    "restarted-session".to_owned()
+                } else {
+                    state.owner.session.clone()
+                };
+                return crate::device::native_page::observed_owner(
+                    settings.parent().unwrap(),
+                    &settings,
+                    session,
+                )
+                .map(|_| ());
             }
             if switch_on == Some(reads) || (answering && matches!(case, Case::DepartDuringAnswer)) {
                 if revisited {
@@ -2093,6 +2124,8 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
             case,
             Case::DepartOnRead(2..)
                 | Case::DepartDuringAnswer
+                | Case::CloseOnRead(2..)
+                | Case::CloseDuringAnswer
                 | Case::EditDuringAnswer
                 | Case::RevisitDuringAnswer
                 | Case::RevisitEditedDuringAnswer
