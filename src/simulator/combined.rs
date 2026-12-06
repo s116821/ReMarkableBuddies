@@ -1890,14 +1890,25 @@ fn typed_question(request: &RequestScope, text: &str) -> Turn {
 }
 
 #[test]
-fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Result<()> {
+fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() -> Result<()> {
     use super::exchange_history::{seed, ModeledPage};
     use crate::conversation::AttemptReason;
+    use crate::workflow::conversation_dispatch::TypedReplyDelivery;
     use crate::workflow::exchange_history::{project, Content, PageState, SubmittedReaderPage};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
 
     #[derive(Clone, Copy, Debug)]
     enum Case {
         DepartOnRead(usize),
+        DepartDuringAnswer,
+        EditBeforeDispatch,
+        EditDuringAnswer,
+        RevisitDuringAnswer,
+        RevisitEditedDuringAnswer,
+        CancelDuringAnswer,
         ForeignSource,
         StaleVisit,
         StaleVisitAfterDeparture,
@@ -1912,6 +1923,12 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
         Case::DepartOnRead(1), // before presenting the question
         Case::DepartOnRead(2), // after confirming its presentation
         Case::DepartOnRead(3), // at the Reader handoff
+        Case::DepartDuringAnswer,
+        Case::EditBeforeDispatch,
+        Case::EditDuringAnswer,
+        Case::RevisitDuringAnswer,
+        Case::RevisitEditedDuringAnswer,
+        Case::CancelDuringAnswer,
         Case::ForeignSource,
         Case::StaleVisit,
         Case::StaleVisitAfterDeparture,
@@ -1964,11 +1981,14 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
         let user = saved.turn().clone();
         let mut supplied = original.clone();
         let mut other_page = page.state.clone();
-        other_page.owner.page = Uuid::new_v4();
+        let (other_conversation, other_owner, ..) = seed(&ledger, 1)?;
+        let other_records = ledger.inspect(other_conversation, false)?;
+        other_page.owner = other_owner;
         other_page.owner.visit = "another visit".into();
         other_page.seal = "another page".into();
         other_page.content.composer = "another draft".into();
-        other_page.content.exchanges.clear();
+        other_page.content.exchanges =
+            project(&ledger, other_conversation, &other_page.owner, "")?.exchanges;
         match case {
             Case::ForeignSource => supplied.page = Uuid::new_v4(),
             Case::StaleVisit | Case::StaleVisitAfterDeparture => {
@@ -1981,6 +2001,7 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
         }
         let switch_on = match case {
             Case::DepartOnRead(n) => Some(n),
+            Case::RevisitDuringAnswer | Case::RevisitEditedDuringAnswer => Some(3),
             Case::DifferentSession | Case::IncompleteObservation => Some(1),
             _ => None,
         };
@@ -1990,35 +2011,139 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
         ) {
             page.state = other_page.clone();
         }
-        let expected_page = if switch_on.is_some() {
-            other_page.clone()
-        } else {
-            page.state.clone()
-        };
+        let retained = matches!(
+            case,
+            Case::DepartOnRead(_)
+                | Case::DepartDuringAnswer
+                | Case::EditBeforeDispatch
+                | Case::EditDuringAnswer
+                | Case::RevisitEditedDuringAnswer
+                | Case::StaleContent
+        );
+        let canceled = matches!(case, Case::CancelDuringAnswer);
+        let edited = matches!(
+            case,
+            Case::EditBeforeDispatch | Case::EditDuringAnswer | Case::RevisitEditedDuringAnswer
+        );
+        let revisited = matches!(
+            case,
+            Case::RevisitDuringAnswer | Case::RevisitEditedDuringAnswer
+        );
+        let confirmed = matches!(case, Case::RevisitDuringAnswer);
+        let at_provider = Arc::new(AtomicBool::new(false));
+        let on_source_read = at_provider.clone();
+        let expected_other_page = (!revisited
+            && (switch_on.is_some() || matches!(case, Case::DepartDuringAnswer)))
+        .then(|| other_page.clone());
+        let before = page.state.clone();
         let mut reads = 0;
+        let mut return_page = None;
         page.on_source_read = Some(Box::new(move |state| {
             reads += 1;
-            if matches!(case, Case::ObservationUnavailable) {
-                anyhow::bail!("page observation unavailable");
+            let answering = on_source_read.load(Ordering::Relaxed);
+            if matches!(case, Case::ObservationUnavailable) || (answering && canceled) {
+                anyhow::bail!("page observer revoked");
             }
-            if switch_on == Some(reads) {
+            if switch_on == Some(reads) || (answering && matches!(case, Case::DepartDuringAnswer)) {
+                if revisited {
+                    let mut original = state.clone();
+                    original.owner.visit = "reopened A".into();
+                    if edited {
+                        original.seal = "independently edited".into();
+                        original.content.unrelated = "user edit".into();
+                    }
+                    return_page = Some(original);
+                }
                 *state = other_page.clone();
+            }
+            if answering {
+                if let Some(original) = return_page.take() {
+                    assert_eq!(*state, other_page, "B changed before returning to A");
+                    *state = original;
+                }
+            }
+            if (answering && matches!(case, Case::EditDuringAnswer))
+                || (reads == 1 && matches!(case, Case::EditBeforeDispatch))
+            {
+                state.seal = "independently edited".into();
+                state.content.unrelated = "user edit".into();
             }
             Ok(())
         }));
         let config = Config::default();
         let mut dispatch = Dispatch::local(&config, &ledger)?;
-        let mut model = Model::default();
-        assert!(dispatch
-            .answer_typed_followup(&ledger, &mut model, saved, supplied, &mut page)
-            .is_err());
-        assert_eq!(page.state, expected_page, "{case:?}");
+        let mut model = Model {
+            replies: ["8".into()].into(),
+            after_execute: Some(Box::new(move || {
+                at_provider.store(true, Ordering::Relaxed);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let result =
+            dispatch.answer_typed_followup(&ledger, &mut model, saved, supplied, &mut page);
+        if confirmed {
+            assert_eq!(result?, TypedReplyDelivery::Confirmed, "{case:?}");
+        } else if retained {
+            assert_eq!(result?, TypedReplyDelivery::AwaitingPage, "{case:?}");
+        } else {
+            assert!(result.is_err(), "{case:?}");
+        }
+        let presented_question = matches!(
+            case,
+            Case::DepartOnRead(2..)
+                | Case::DepartDuringAnswer
+                | Case::EditDuringAnswer
+                | Case::RevisitDuringAnswer
+                | Case::RevisitEditedDuringAnswer
+                | Case::CancelDuringAnswer
+        );
+        if let Some(expected) = expected_other_page {
+            assert_eq!(page.state, expected, "{case:?}");
+        } else {
+            let mut actual = page.state.clone();
+            let mut expected = before.clone();
+            if edited {
+                expected.seal = "independently edited".into();
+                expected.content.unrelated = "user edit".into();
+            }
+            if revisited {
+                expected.owner.visit = "reopened A".into();
+            }
+            if presented_question {
+                let exchange = actual.content.exchanges.remove(0);
+                assert_eq!(exchange.id, user.exchange);
+                assert_eq!(exchange.turns.len(), 1 + usize::from(confirmed));
+                assert_eq!(exchange.turns[0].text, "double that");
+                if confirmed {
+                    assert_eq!(exchange.turns[1].text, "8");
+                }
+                if !edited {
+                    assert_ne!(actual.seal, before.seal);
+                    actual.seal = before.seal.clone();
+                }
+            }
+            assert_eq!(actual, expected, "{case:?}");
+        }
         assert_eq!(
             page.calls,
-            usize::from(switch_on.is_some_and(|n| n > 1)),
+            usize::from(presented_question) + usize::from(confirmed),
             "{case:?}"
         );
-        assert!(model.seen.is_empty(), "{case:?}");
+        assert!(page.pair_operation.is_none(), "{case:?}");
+        assert_eq!(
+            model.seen.len(),
+            usize::from(retained || confirmed || canceled),
+            "{case:?}"
+        );
+        if retained || confirmed {
+            let payload = model.seen[0]
+                .0
+                .iter()
+                .find_map(|part| serde_json::from_str::<serde_json::Value>(part).ok())
+                .expect("typed Reader payload");
+            assert_eq!(payload["request"], "double that");
+        }
         drop((dispatch, ledger));
 
         let reopened = files.open()?;
@@ -2031,28 +2156,79 @@ fn leaving_before_the_typed_model_call_cancels_only_the_bound_question() -> Resu
             })
             .expect("saved typed question");
         assert_eq!(stored.text.as_deref(), Some("double that"));
-        let canceled = records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+        assert_eq!(
+            stored.outcome,
+            if canceled {
+                Outcome::Canceled
+            } else {
+                Outcome::Interpreted
+            },
+            "{case:?}"
+        );
+        assert_eq!(
+            reopened.inspect(other_conversation, false)?,
+            other_records,
+            "{case:?}"
+        );
+        let recorded_cancellation = records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
             if fact.turn == user.id && fact.outcome == Outcome::Canceled && fact.reason == AttemptReason::Canceled));
-        assert_eq!(canceled, matches!(case, Case::DepartOnRead(_)), "{case:?}");
-        if !canceled {
-            assert_eq!(stored.outcome, Outcome::Interpreted, "{case:?}");
-            continue;
+        assert_eq!(recorded_cancellation, canceled, "{case:?}");
+        let answers: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.exchange == user.exchange && turn.role == Role::Assistant =>
+                {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .collect();
+        if retained || confirmed {
+            let [answer] = answers.as_slice() else {
+                panic!("expected one retained answer for {case:?}");
+            };
+            assert_eq!(answer.conversation, conversation);
+            assert_eq!(answer.text.as_deref(), Some("8"));
+            if confirmed {
+                assert_eq!(answer.outcome, Outcome::Completed);
+                let receipt = answer.completion.as_ref().expect("verified answer receipt");
+                assert_eq!(receipt.observation, page.observe_source()?);
+                assert_eq!(receipt.observation.visit, "reopened A");
+                assert_eq!(receipt.native_operation, user.exchange);
+            } else {
+                assert_eq!(
+                    answer.outcome,
+                    Outcome::AwaitingPage {
+                        document: original.document,
+                        page: original.page,
+                    }
+                );
+                assert!(answer.completion.is_none());
+            }
+            let original_owner = if revisited || edited {
+                &page.state.owner
+            } else {
+                &before.owner
+            };
+            let reopened_page = project(&reopened, conversation, original_owner, "")?;
+            let exchange = reopened_page
+                .exchanges
+                .first()
+                .expect("typed exchange on A");
+            assert_eq!(exchange.id, user.exchange);
+            assert_eq!(
+                exchange
+                    .turns
+                    .iter()
+                    .map(|turn| turn.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["double that", "8"]
+            );
+            assert_eq!(model.seen.len(), 1, "reopening A must use the saved reply");
+        } else {
+            assert!(answers.is_empty(), "{case:?}");
         }
-        assert_eq!(stored.outcome, Outcome::Canceled);
-        let mut dispatch = Dispatch::local(&config, &reopened)?;
-        let next = scope(&reopened, conversation, &original)?;
-        model.replies.push_back("Your first question.".into());
-        dispatch.reader(
-            &reopened,
-            &mut model,
-            "What did I ask first?",
-            None,
-            &next,
-            &mut || Ok(original.clone()),
-        )?;
-        let prompt = model.seen[0].0.join("\n");
-        assert!(prompt.contains("Question 0?"));
-        assert!(!prompt.contains("double that"));
     }
     Ok(())
 }
@@ -2265,7 +2441,10 @@ fn exercise_typed_page(
             panic!("expected answer")
         };
         assert_eq!(model.seen.len(), 2);
-        result?;
+        assert_eq!(
+            result?,
+            crate::workflow::conversation_dispatch::TypedReplyDelivery::Confirmed
+        );
         assert_eq!(page.calls, if question_visible { 1 } else { 2 });
         assert_eq!(turn.outcome, Outcome::Completed);
         assert_eq!(turn.completion.unwrap().observation, page.observe_source()?);

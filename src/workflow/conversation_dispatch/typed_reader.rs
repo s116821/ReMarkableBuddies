@@ -1,4 +1,4 @@
-use super::{identifies_page_revision, same_page_visit, Dispatch, RequestScope};
+use super::{identifies_page_revision, same_page_visit, Dispatch, OutputPage, RequestScope};
 use crate::{
     conversation::{
         AttemptReason, ExpectedHeads, HistoricalPageAssociationInspection, Ledger, Mode, Outcome,
@@ -13,8 +13,15 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 
+/// Whether the original conversation page confirmed an answer write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypedReplyDelivery {
+    Confirmed,
+    AwaitingPage,
+}
+
 impl Dispatch<'_> {
-    /// Deliver one freshly saved composer turn on its bound, currently displayed page.
+    /// Answer a freshly saved composer turn and present it only on its bound page.
     /// The caller owns the actual Submit event and clearing the input field.
     pub fn answer_typed_followup(
         &mut self,
@@ -23,7 +30,7 @@ impl Dispatch<'_> {
         submitted: SubmittedUser,
         source: SourceObservation,
         page: &mut impl SubmittedReaderPage,
-    ) -> Result<()> {
+    ) -> Result<TypedReplyDelivery> {
         self.require_ledger(ledger)?;
         ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         let user = submitted.turn();
@@ -39,21 +46,24 @@ impl Dispatch<'_> {
             root: submitted.prior_root().clone(),
             source,
         };
-        scope.check_submitted_source(ledger, &submitted, &mut || page.observe_source())?;
-        let before = page.observe()?;
-        if !before.matches_source(&scope.source) {
-            if (before.owner.document, before.owner.page)
-                != (scope.source.document, scope.source.page)
-            {
-                scope.check_submitted_source(ledger, &submitted, &mut || page.observe_source())?;
+        let composer_bound = submitted.composer_visit().is_some();
+        let before = if scope.submitted_page_changed(&submitted, &page.observe_source()?)? {
+            None
+        } else {
+            let before = page.observe()?;
+            if before.matches_source(&scope.source) {
+                Some(before)
+            } else if scope.submitted_page_changed(&submitted, &page.observe_source()?)? {
+                None
+            } else {
+                bail!("composer page changed");
             }
-            bail!("composer page changed");
-        }
+        };
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = ledger
             .inspect_page_association(
                 user.conversation,
-                before.owner.document,
-                before.owner.page,
+                scope.source.document,
+                scope.source.page,
             )?
         else {
             bail!("composer page does not belong to this conversation")
@@ -64,87 +74,100 @@ impl Dispatch<'_> {
             "submitted conversation changed"
         );
         let binding_head = (
-            Ledger::binding_id(before.owner.document, before.owner.page),
+            Ledger::binding_id(scope.source.document, scope.source.page),
             binding.binding_revision(),
         );
         let user_head = (user.id, submitted.turn_revision());
         let generation = submitted.generation();
         let operation = user.exchange;
-        let text = user.text.as_deref().context("submitted question missing")?;
-        let question = PresentedTurn {
-            id: user.id,
-            revision: user_head.1,
-            text: text.to_owned(),
-            about: None,
-        };
-        let shown = if let Some(index) = before
-            .content
-            .exchanges
-            .iter()
-            .position(|exchange| exchange.id == operation)
-        {
-            ensure!(
-                index == 0
-                    && before.content.exchanges[0].turns.as_slice() == [question]
-                    && !before.content.exchanges[1..]
-                        .iter()
-                        .any(|exchange| exchange.id == operation),
-                "submitted exchange already differs on the page"
-            );
-            before
-        } else {
-            let mut expected = before.content.clone();
-            expected.exchanges.insert(
-                0,
-                PresentedExchange {
-                    id: operation,
-                    turns: vec![question],
-                },
-            );
-            let edit = Edit {
-                operation: writer::stage(operation, "composer-present-user"),
-                action: EditAction::PresentUser,
-                before,
-                expected,
+        let shown = if let Some(before) = before {
+            let text = user.text.as_deref().context("submitted question missing")?;
+            let question = PresentedTurn {
+                id: user.id,
+                revision: user_head.1,
+                text: text.to_owned(),
+                about: None,
             };
-            let displayed = apply_edit(
-                ledger,
-                generation,
-                [
-                    (user.conversation, binding.root_revision()),
-                    binding_head,
-                    user_head,
-                ],
-                page,
-                &edit,
-            )?;
-            let (shown, _) = displayed
-                .map_err(|failure| failure.record(ledger, &saved_root, &saved_user, user))?;
-            *shown
-        };
-        let current = page.observe_source().map_err(|error| {
-            PageFailure::Unconfirmed(error).record(ledger, &saved_root, &saved_user, user)
-        })?;
-        if !same_page_visit(&scope.source, &current) || !shown.matches_source(&current) {
-            if scope.cancel_departed_submission(ledger, &submitted, &current)? {
-                bail!("submitted question left its page");
+            let shown = if let Some(index) = before
+                .content
+                .exchanges
+                .iter()
+                .position(|exchange| exchange.id == operation)
+            {
+                ensure!(
+                    index == 0
+                        && before.content.exchanges[0].turns.as_slice() == [question]
+                        && !before.content.exchanges[1..]
+                            .iter()
+                            .any(|exchange| exchange.id == operation),
+                    "submitted exchange already differs on the page"
+                );
+                before
+            } else {
+                let mut expected = before.content.clone();
+                expected.exchanges.insert(
+                    0,
+                    PresentedExchange {
+                        id: operation,
+                        turns: vec![question],
+                    },
+                );
+                let edit = Edit {
+                    operation: writer::stage(operation, "composer-present-user"),
+                    action: EditAction::PresentUser,
+                    before,
+                    expected,
+                };
+                let displayed = apply_edit(
+                    ledger,
+                    generation,
+                    [
+                        (user.conversation, binding.root_revision()),
+                        binding_head,
+                        user_head,
+                    ],
+                    page,
+                    &edit,
+                )?;
+                let (shown, _) = displayed
+                    .map_err(|failure| failure.record(ledger, &saved_root, &saved_user, user))?;
+                *shown
+            };
+            let current = page.observe_source().map_err(|error| {
+                PageFailure::Unconfirmed(error).record(ledger, &saved_root, &saved_user, user)
+            })?;
+            if same_page_visit(&scope.source, &current)
+                && current.evidence_procedure == scope.source.evidence_procedure
+                && shown.matches_source(&current)
+            {
+                scope.source = current;
+                Some(shown)
+            } else if scope.confirms_foreground_change(composer_bound, &current) {
+                Some(shown)
+            } else {
+                return Err(PageFailure::Unconfirmed(anyhow::anyhow!(
+                    "submitted question lost its page confirmation"
+                ))
+                .record(ledger, &saved_root, &saved_user, user));
             }
-            return Err(PageFailure::Unconfirmed(anyhow::anyhow!(
-                "submitted question left its page"
-            ))
-            .record(ledger, &saved_root, &saved_user, user));
-        }
-        scope.source = current;
+        } else {
+            None
+        };
 
         let received = self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
             page.observe_source()
         });
-        let pending = match received {
+        let mut pending = match received {
             Ok(answer) => answer,
             Err(error) => {
-                let Some(feedback) = error.downcast_ref::<SavedProviderFeedback>() else {
+                let (Some(feedback), Some(shown)) =
+                    (error.downcast_ref::<SavedProviderFeedback>(), shown)
+                else {
                     return Err(error);
                 };
+                if !shown.matches_source(&scope.source) {
+                    return Err(error);
+                }
                 if let Err(display) =
                     feedback.present(ledger, &scope, generation, binding_head, shown, page)
                 {
@@ -166,6 +189,54 @@ impl Dispatch<'_> {
             .0
             .first()
             .context("conversation revision missing")?;
+        // Observe before any answer effect. An unavailable observation leaves
+        // the saved draft intact without recording an uncertain native write.
+        let current = page.observe_source()?;
+        let changed = scope.confirms_foreground_change(composer_bound, &current);
+        ensure!(changed || current == scope.source, "request visit changed");
+        let destination = match shown {
+            Some(shown)
+                if (current.document, current.page)
+                    == (scope.source.document, scope.source.page)
+                    && current.order_revision == scope.source.order_revision =>
+            {
+                let fresh = page.observe()?;
+                (fresh.matches_source(&current)
+                    && fresh.seal == shown.seal
+                    && fresh.content == shown.content)
+                    .then_some(fresh)
+            }
+            _ => None,
+        };
+        let Some(destination) = destination else {
+            ledger.store().with_current_heads(
+                generation,
+                Namespace::Conversation,
+                [
+                    (scope.conversation, root),
+                    binding_head,
+                    user_head,
+                    (draft.id, draft_revision),
+                ],
+                || (),
+            )?;
+            let mut retained = draft;
+            retained.outcome = Outcome::AwaitingPage {
+                document: scope.source.document,
+                page: scope.source.page,
+            };
+            ledger.advance(
+                writer::stage(retained.id, "reader-awaiting-page"),
+                pending.root,
+                pending.revision,
+                retained,
+            )?;
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        };
+        // Pin the verified current visit for the conditional write and its
+        // readback. The original conversation and exchange stay unchanged.
+        scope.source = current;
+        pending.page = OutputPage::AfterTypedReply(scope.source.clone());
         let reply = PresentedTurn {
             id: draft.id,
             revision: draft_revision,
@@ -176,12 +247,12 @@ impl Dispatch<'_> {
                 .to_owned(),
             about: None,
         };
-        let mut expected = shown.content.clone();
+        let mut expected = destination.content.clone();
         expected.exchanges[0].turns.push(reply);
         let edit = Edit {
             operation,
             action: EditAction::PresentAnswer,
-            before: shown,
+            before: destination,
             expected,
         };
         let displayed = apply_edit(
@@ -234,19 +305,19 @@ impl Dispatch<'_> {
         if !bind_revision().unwrap_or(false) {
             log::warn!("Typed reply completed without current presentation revision metadata");
         }
-        Ok(())
+        Ok(TypedReplyDelivery::Confirmed)
     }
 }
 
 impl RequestScope {
-    pub(super) fn check_submitted_source(
+    pub(super) fn submitted_page_changed(
         &self,
-        ledger: &Ledger,
         submitted: &SubmittedUser,
-        observe: &mut dyn FnMut() -> Result<SourceObservation>,
-    ) -> Result<()> {
+        current: &SourceObservation,
+    ) -> Result<bool> {
         self.validate_source()?;
-        if let Some(origin) = submitted.composer_visit() {
+        let origin = submitted.composer_visit();
+        if let Some(origin) = origin {
             ensure!(
                 origin
                     == (
@@ -257,46 +328,23 @@ impl RequestScope {
                 "request differs from the submitted editor visit"
             );
         }
-        let current = observe()?;
-        if current != self.source {
-            self.cancel_departed_submission(ledger, submitted, &current)?;
-            bail!("request visit changed");
-        }
-        Ok(())
+        let changed = self.confirms_foreground_change(origin.is_some(), current);
+        ensure!(current == &self.source || changed, "request visit changed");
+        Ok(changed)
     }
 
-    // Settle only a saved composer question whose bound page the same observer
-    // has positively seen the user leave. A stale draft or a lost read is inconclusive.
-    fn cancel_departed_submission(
+    fn confirms_foreground_change(
         &self,
-        ledger: &Ledger,
-        submitted: &SubmittedUser,
+        composer_bound: bool,
         current: &SourceObservation,
-    ) -> Result<bool> {
+    ) -> bool {
         let original = &self.source;
-        if submitted.composer_visit()
-            != Some((original.document, original.page, original.visit.as_str()))
-            || (current.document, current.page) == (original.document, original.page)
-            || !identifies_page_revision(current)
-            || current.session != original.session
-            || current.capability_revision != original.capability_revision
-            || current.evidence_procedure != original.evidence_procedure
-        {
-            return Ok(false);
-        }
-        submitted.check_current(ledger)?;
-        let (root, head) = submitted.heads();
-        let user = submitted.turn();
-        let mut canceled = user.clone();
-        canceled.outcome = Outcome::Canceled;
-        ledger.record_attempt_outcome(
-            writer::stage(user.exchange, "reader-failure"),
-            root,
-            head,
-            canceled,
-            AttemptReason::Canceled,
-        )?;
-        Ok(true)
+        composer_bound
+            && current != original
+            && identifies_page_revision(current)
+            && current.session == original.session
+            && current.capability_revision == original.capability_revision
+            && current.evidence_procedure == original.evidence_procedure
     }
 }
 

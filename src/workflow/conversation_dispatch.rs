@@ -23,6 +23,7 @@ use crate::{
 use anyhow::{ensure, Result};
 pub(crate) use followup_research::FollowupResearch;
 use std::sync::Arc;
+pub use typed_reader::TypedReplyDelivery;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeRoute {
@@ -375,7 +376,7 @@ impl<'a> Dispatch<'a> {
                     admitted.operation,
                     &admitted.root,
                 )?;
-                admitted.check_submitted_source(ledger, submission, observe)?;
+                admitted.submitted_page_changed(submission, &observe()?)?;
                 submission.check_current(ledger)?;
                 (
                     Some(submission.turn().sequence),
@@ -457,8 +458,9 @@ impl<'a> Dispatch<'a> {
             .as_deref()
             .context("Reader submission text absent")?;
         let mut progress = || {
+            let current = observe().context(AnswerRefusal::ProgressFailed)?;
             admitted
-                .check_source(observe)
+                .submitted_page_changed(&submission, &current)
                 .context(AnswerRefusal::ProgressFailed)?;
             submission
                 .check_current(ledger)
