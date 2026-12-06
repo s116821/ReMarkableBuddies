@@ -376,7 +376,7 @@ impl<'a> Dispatch<'a> {
                     admitted.operation,
                     &admitted.root,
                 )?;
-                admitted.submitted_page_departed(submission, &observe()?)?;
+                admitted.submitted_page_changed(submission, &observe()?)?;
                 submission.check_current(ledger)?;
                 (
                     Some(submission.turn().sequence),
@@ -460,7 +460,7 @@ impl<'a> Dispatch<'a> {
         let mut progress = || {
             let current = observe().context(AnswerRefusal::ProgressFailed)?;
             admitted
-                .submitted_page_departed(&submission, &current)
+                .submitted_page_changed(&submission, &current)
                 .context(AnswerRefusal::ProgressFailed)?;
             submission
                 .check_current(ledger)

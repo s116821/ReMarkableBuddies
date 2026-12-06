@@ -1890,7 +1890,7 @@ fn typed_question(request: &RequestScope, text: &str) -> Turn {
 }
 
 #[test]
-fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result<()> {
+fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() -> Result<()> {
     use super::exchange_history::{seed, ModeledPage};
     use crate::conversation::AttemptReason;
     use crate::workflow::conversation_dispatch::TypedReplyDelivery;
@@ -1904,7 +1904,9 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
     enum Case {
         DepartOnRead(usize),
         DepartDuringAnswer,
+        EditBeforeDispatch,
         EditDuringAnswer,
+        RevisitDuringAnswer,
         CancelDuringAnswer,
         ForeignSource,
         StaleVisit,
@@ -1921,7 +1923,9 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
         Case::DepartOnRead(2), // after confirming its presentation
         Case::DepartOnRead(3), // at the Reader handoff
         Case::DepartDuringAnswer,
+        Case::EditBeforeDispatch,
         Case::EditDuringAnswer,
+        Case::RevisitDuringAnswer,
         Case::CancelDuringAnswer,
         Case::ForeignSource,
         Case::StaleVisit,
@@ -1995,6 +1999,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
         }
         let switch_on = match case {
             Case::DepartOnRead(n) => Some(n),
+            Case::RevisitDuringAnswer => Some(3),
             Case::DifferentSession | Case::IncompleteObservation => Some(1),
             _ => None,
         };
@@ -2004,26 +2009,49 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
         ) {
             page.state = other_page.clone();
         }
-        let departed = matches!(case, Case::DepartOnRead(_) | Case::DepartDuringAnswer);
-        let interrupts_answer = matches!(case, Case::EditDuringAnswer | Case::CancelDuringAnswer);
+        let retained = matches!(
+            case,
+            Case::DepartOnRead(_)
+                | Case::DepartDuringAnswer
+                | Case::EditBeforeDispatch
+                | Case::EditDuringAnswer
+                | Case::RevisitDuringAnswer
+                | Case::StaleContent
+        );
+        let canceled = matches!(case, Case::CancelDuringAnswer);
+        let edited = matches!(case, Case::EditBeforeDispatch | Case::EditDuringAnswer);
+        let revisited = matches!(case, Case::RevisitDuringAnswer);
         let at_provider = Arc::new(AtomicBool::new(false));
         let on_source_read = at_provider.clone();
-        let expected_page = (switch_on.is_some() || matches!(case, Case::DepartDuringAnswer))
-            .then(|| other_page.clone());
+        let expected_other_page = (!revisited
+            && (switch_on.is_some() || matches!(case, Case::DepartDuringAnswer)))
+        .then(|| other_page.clone());
         let before = page.state.clone();
         let mut reads = 0;
+        let mut return_page = None;
         page.on_source_read = Some(Box::new(move |state| {
             reads += 1;
             let answering = on_source_read.load(Ordering::Relaxed);
-            if matches!(case, Case::ObservationUnavailable)
-                || (answering && matches!(case, Case::CancelDuringAnswer))
-            {
+            if matches!(case, Case::ObservationUnavailable) || (answering && canceled) {
                 anyhow::bail!("page observer revoked");
             }
             if switch_on == Some(reads) || (answering && matches!(case, Case::DepartDuringAnswer)) {
+                if revisited {
+                    let mut original = state.clone();
+                    original.owner.visit = "reopened A".into();
+                    return_page = Some(original);
+                }
                 *state = other_page.clone();
             }
-            if answering && matches!(case, Case::EditDuringAnswer) {
+            if answering {
+                if let Some(original) = return_page.take() {
+                    assert_eq!(*state, other_page, "B changed before returning to A");
+                    *state = original;
+                }
+            }
+            if (answering && matches!(case, Case::EditDuringAnswer))
+                || (reads == 1 && matches!(case, Case::EditBeforeDispatch))
+            {
                 state.seal = "independently edited".into();
                 state.content.unrelated = "user edit".into();
             }
@@ -2041,37 +2069,51 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
         };
         let result =
             dispatch.answer_typed_followup(&ledger, &mut model, saved, supplied, &mut page);
-        if departed {
+        if retained {
             assert_eq!(result?, TypedReplyDelivery::AwaitingPage, "{case:?}");
         } else {
             assert!(result.is_err(), "{case:?}");
-        }
-        if let Some(expected) = expected_page {
-            assert_eq!(page.state, expected, "{case:?}");
-        } else if interrupts_answer {
-            assert_eq!(page.state.owner, before.owner);
-            assert_eq!(page.state.content.exchanges[0].turns.len(), 1);
-            if matches!(case, Case::EditDuringAnswer) {
-                assert_eq!(page.state.content.unrelated, "user edit");
-            }
-        } else {
-            assert_eq!(page.state, before, "{case:?}");
         }
         let presented_question = matches!(
             case,
             Case::DepartOnRead(2..)
                 | Case::DepartDuringAnswer
                 | Case::EditDuringAnswer
+                | Case::RevisitDuringAnswer
                 | Case::CancelDuringAnswer
         );
+        if let Some(expected) = expected_other_page {
+            assert_eq!(page.state, expected, "{case:?}");
+        } else {
+            let mut actual = page.state.clone();
+            let mut expected = before.clone();
+            if edited {
+                expected.seal = "independently edited".into();
+                expected.content.unrelated = "user edit".into();
+            }
+            if revisited {
+                expected.owner.visit = "reopened A".into();
+            }
+            if presented_question {
+                let exchange = actual.content.exchanges.remove(0);
+                assert_eq!(exchange.id, user.exchange);
+                assert_eq!(exchange.turns.len(), 1);
+                assert_eq!(exchange.turns[0].text, "double that");
+                if !edited {
+                    assert_ne!(actual.seal, before.seal);
+                    actual.seal = before.seal.clone();
+                }
+            }
+            assert_eq!(actual, expected, "{case:?}");
+        }
         assert_eq!(page.calls, usize::from(presented_question), "{case:?}");
         assert!(page.pair_operation.is_none(), "{case:?}");
         assert_eq!(
             model.seen.len(),
-            usize::from(departed || interrupts_answer),
+            usize::from(retained || canceled),
             "{case:?}"
         );
-        if departed {
+        if retained {
             let payload = model.seen[0]
                 .0
                 .iter()
@@ -2093,7 +2135,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
         assert_eq!(stored.text.as_deref(), Some("double that"));
         assert_eq!(
             stored.outcome,
-            if interrupts_answer {
+            if canceled {
                 Outcome::Canceled
             } else {
                 Outcome::Interpreted
@@ -2105,9 +2147,9 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
             other_records,
             "{case:?}"
         );
-        let canceled = records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+        let recorded_cancellation = records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
             if fact.turn == user.id && fact.outcome == Outcome::Canceled && fact.reason == AttemptReason::Canceled));
-        assert_eq!(canceled, interrupts_answer, "{case:?}");
+        assert_eq!(recorded_cancellation, canceled, "{case:?}");
         let answers: Vec<_> = records
             .iter()
             .filter_map(|record| match record {
@@ -2119,7 +2161,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
                 _ => None,
             })
             .collect();
-        if departed {
+        if retained {
             let [answer] = answers.as_slice() else {
                 panic!("expected one retained answer for {case:?}");
             };
@@ -2133,7 +2175,12 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
                 }
             );
             assert!(answer.completion.is_none());
-            let reopened_page = project(&reopened, conversation, &before.owner, "")?;
+            let original_owner = if revisited || edited {
+                &page.state.owner
+            } else {
+                &before.owner
+            };
+            let reopened_page = project(&reopened, conversation, original_owner, "")?;
             let exchange = reopened_page
                 .exchanges
                 .first()

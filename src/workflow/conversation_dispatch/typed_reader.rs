@@ -47,13 +47,13 @@ impl Dispatch<'_> {
             source,
         };
         let composer_bound = submitted.composer_visit().is_some();
-        let before = if scope.submitted_page_departed(&submitted, &page.observe_source()?)? {
+        let before = if scope.submitted_page_changed(&submitted, &page.observe_source()?)? {
             None
         } else {
             let before = page.observe()?;
             if before.matches_source(&scope.source) {
                 Some(before)
-            } else if scope.submitted_page_departed(&submitted, &page.observe_source()?)? {
+            } else if scope.submitted_page_changed(&submitted, &page.observe_source()?)? {
                 None
             } else {
                 bail!("composer page changed");
@@ -142,7 +142,7 @@ impl Dispatch<'_> {
             {
                 scope.source = current;
                 Some(shown)
-            } else if scope.confirms_departure(composer_bound, &current) {
+            } else if scope.confirms_foreground_change(composer_bound, &current) {
                 None
             } else {
                 return Err(PageFailure::Unconfirmed(anyhow::anyhow!(
@@ -154,12 +154,20 @@ impl Dispatch<'_> {
             None
         };
 
+        // The saved request may finish after losing foreground write authority.
+        // Once lost, this attempt will not write even if the page is revisited.
+        let mut placement_lost = shown.is_none();
         let received = self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
-            page.observe_source()
+            let current = page.observe_source()?;
+            placement_lost |= current != scope.source;
+            Ok(current)
         });
         let pending = match received {
             Ok(answer) => answer,
             Err(error) => {
+                if placement_lost {
+                    return Err(error);
+                }
                 let (Some(feedback), Some(shown)) =
                     (error.downcast_ref::<SavedProviderFeedback>(), shown)
                 else {
@@ -189,9 +197,9 @@ impl Dispatch<'_> {
         // Observe before any answer effect. An unavailable observation leaves
         // the saved draft intact without recording an uncertain native write.
         let current = page.observe_source()?;
-        let departed = scope.confirms_departure(composer_bound, &current);
-        if shown.is_none() || departed {
-            ensure!(departed || current == scope.source, "request visit changed");
+        let changed = scope.confirms_foreground_change(composer_bound, &current);
+        ensure!(changed || current == scope.source, "request visit changed");
+        if placement_lost || changed {
             ledger.store().with_current_heads(
                 generation,
                 Namespace::Conversation,
@@ -294,7 +302,7 @@ impl Dispatch<'_> {
 }
 
 impl RequestScope {
-    pub(super) fn submitted_page_departed(
+    pub(super) fn submitted_page_changed(
         &self,
         submitted: &SubmittedUser,
         current: &SourceObservation,
@@ -312,15 +320,19 @@ impl RequestScope {
                 "request differs from the submitted editor visit"
             );
         }
-        let departed = self.confirms_departure(origin.is_some(), current);
-        ensure!(current == &self.source || departed, "request visit changed");
-        Ok(departed)
+        let changed = self.confirms_foreground_change(origin.is_some(), current);
+        ensure!(current == &self.source || changed, "request visit changed");
+        Ok(changed)
     }
 
-    fn confirms_departure(&self, composer_bound: bool, current: &SourceObservation) -> bool {
+    fn confirms_foreground_change(
+        &self,
+        composer_bound: bool,
+        current: &SourceObservation,
+    ) -> bool {
         let original = &self.source;
         composer_bound
-            && (current.document, current.page) != (original.document, original.page)
+            && current != original
             && identifies_page_revision(current)
             && current.session == original.session
             && current.capability_revision == original.capability_revision
