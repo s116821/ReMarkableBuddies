@@ -126,6 +126,379 @@ impl Drop for Fixture {
     }
 }
 
+mod connected {
+    use super::*;
+    use crate::storage::sync::Status as SyncStatus;
+    use std::{cell::Cell, time::Instant};
+
+    struct Provider<F> {
+        exchange: F,
+        calls: Cell<usize>,
+        refreshes: Cell<usize>,
+        different_account: bool,
+    }
+
+    impl<F: Fn(&str, &str, &str)> Provider<F> {
+        fn new(exchange: F) -> Self {
+            Self {
+                exchange,
+                calls: Cell::new(0),
+                refreshes: Cell::new(0),
+                different_account: false,
+            }
+        }
+    }
+
+    impl<F: Fn(&str, &str, &str)> consent::Provider for Provider<F> {
+        fn exchange(
+            &self,
+            _client: &consent::Registration,
+            redirect: &str,
+            verifier: &str,
+            code: &str,
+            _deadline: Instant,
+        ) -> consent::ProviderResult<consent::TokenGrant> {
+            self.calls.set(self.calls.get() + 1);
+            (self.exchange)(redirect, verifier, code);
+            Ok(grant("never-emit-new-access"))
+        }
+
+        fn refresh(
+            &self,
+            saved: &Credentials,
+            _deadline: Instant,
+        ) -> consent::ProviderResult<consent::TokenGrant> {
+            assert_eq!(saved.refresh_token, "never-emit-next-refresh");
+            self.refreshes.set(self.refreshes.get() + 1);
+            let mut renewed = grant("never-emit-renewed-access");
+            renewed.refresh_token = Some("never-emit-rotated-refresh".into());
+            Ok(renewed)
+        }
+
+        fn account(
+            &self,
+            token: &str,
+            _deadline: Instant,
+        ) -> consent::ProviderResult<consent::Account> {
+            assert!(matches!(
+                token,
+                "never-emit-new-access" | "never-emit-renewed-access"
+            ));
+            let permission_id = if self.different_account {
+                "never-emit-other-account"
+            } else {
+                "never-emit-synthetic-account"
+            };
+            Ok(consent::Account {
+                permission_id: permission_id.into(),
+                label: Some("Synthetic User".into()),
+            })
+        }
+    }
+
+    fn grant(token: &str) -> consent::TokenGrant {
+        consent::TokenGrant {
+            access_token: token.into(),
+            refresh_token: Some("never-emit-next-refresh".into()),
+            expires_at: unix_seconds().unwrap() + 3600,
+            exact_scope_returned: true,
+        }
+    }
+
+    fn register(fixture: &Fixture) {
+        let path = fixture.paths.credentials.join("drive-client.json");
+        files::atomic_json(
+            &path,
+            &json!({
+                "schema":1,
+                "type":"google-desktop",
+                "clientId":"fixture.apps.googleusercontent.com",
+                "clientSecret":"never-emit-desktop-registration",
+            }),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn run(fixture: &Fixture, request: &Value, provider: &impl consent::Provider) -> Value {
+        let bytes = serde_json::to_vec(request).unwrap();
+        fixture.report(run_with_provider(
+            ModeReport::new(Operation::DriveCredential, ModeStatus::Unavailable),
+            Some(fixture.config.clone()),
+            &mut bytes.as_slice(),
+            |_| Ok(()),
+            provider,
+        ))
+    }
+
+    fn begin(fixture: &Fixture, operation: Uuid) -> Value {
+        fixture.run(&json!({
+            "control_version":1,"action":"begin-consent","operation":operation,
+            "expected_mode":fixture.token,"redirect_port":41351,
+        }))
+    }
+
+    fn callback(begin: &Value) -> (Value, String) {
+        assert_eq!(begin["outcome"], "consent-required", "{begin}");
+        let url = begin["consent"]["authorization_url"].as_str().unwrap();
+        let query: std::collections::BTreeMap<_, _> = url
+            .strip_prefix("https://accounts.google.com/o/oauth2/v2/auth?")
+            .unwrap()
+            .split('&')
+            .map(|item| item.split_once('=').unwrap())
+            .collect();
+        let decoded = |key| {
+            percent_encoding::percent_decode_str(query[key])
+                .decode_utf8()
+                .unwrap()
+        };
+        assert_eq!(
+            decoded("redirect_uri"),
+            "http://127.0.0.1:41351/oauth/callback"
+        );
+        assert_eq!(decoded("scope"), APP_SCOPE);
+        assert_eq!(decoded("code_challenge_method"), "S256");
+        assert_eq!(decoded("access_type"), "offline");
+        (
+            json!({
+                "control_version":1,"action":"finish-consent","operation":begin["operation"],
+                "state":decoded("state"),"code":"never-emit-callback-code",
+            }),
+            decoded("code_challenge").into_owned(),
+        )
+    }
+
+    #[test]
+    fn connected_first_consent_and_renewal_report_only_verified_tablet_state() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use sha2::{Digest, Sha256};
+
+        let mut fixture = Fixture::new();
+        let operation = Uuid::new_v4();
+        if option_env!("REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID").is_none() {
+            assert_eq!(begin(&fixture, operation)["outcome"], "unsupported");
+        }
+        register(&fixture);
+        let request = |fixture: &Fixture| {
+            json!({
+                "control_version":1,"action":"check-connection","expected_mode":fixture.token,
+            })
+        };
+        assert_eq!(fixture.run(&request(&fixture))["outcome"], "not-connected");
+        let (callback, challenge) = callback(&begin(&fixture, operation));
+        assert_eq!(begin(&fixture, Uuid::new_v4())["outcome"], "busy");
+        assert_eq!(
+            fs::metadata(fixture.paths.credentials.join("drive-consent.json"))
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let provider = Provider::new(|redirect, verifier: &str, code| {
+            assert_eq!(redirect, "http://127.0.0.1:41351/oauth/callback");
+            assert_eq!(challenge, URL_SAFE_NO_PAD.encode(Sha256::digest(verifier)));
+            assert_eq!(code, "never-emit-callback-code");
+        });
+        let mut wrong_state = callback.clone();
+        wrong_state["state"] = json!("b".repeat(64));
+        assert_eq!(
+            run(&fixture, &wrong_state, &provider)["outcome"],
+            "conflict"
+        );
+        assert_eq!(provider.calls.get(), 0);
+
+        let completed = run(&fixture, &callback, &provider);
+        assert_eq!(completed["outcome"], "verified", "{completed}");
+        assert_eq!(completed["operation"], json!(operation));
+        assert_eq!(completed["connection"]["account_verified"], true);
+        assert_eq!(completed["connection"]["backup"]["mode"], "local-only");
+        assert!(!fixture
+            .paths
+            .credentials
+            .join("drive-consent.json")
+            .exists());
+        assert_eq!(run(&fixture, &callback, &provider)["outcome"], "conflict");
+        assert_eq!(provider.calls.get(), 1);
+
+        let saved = fs::read(fixture.target()).unwrap();
+        assert_eq!(
+            run(&fixture, &request(&fixture), &provider)["outcome"],
+            "verified"
+        );
+        assert_eq!(saved, fs::read(fixture.target()).unwrap());
+        let mut expired = decode(&saved).unwrap();
+        expired.expires_at = unix_seconds().unwrap() - 1;
+        fs::write(fixture.target(), serde_json::to_vec(&expired).unwrap()).unwrap();
+
+        let store = Store::open_existing_for_mode(fixture.paths.clone()).unwrap();
+        fixture.token = Fixture::choose(
+            &store,
+            SyncModeChoice::IsolatedBackup {
+                binding_sha256: expired.binding_digest(),
+            },
+        );
+        let snapshot = store.sync_mode_snapshot().unwrap();
+        let Some(SyncMode::IsolatedBackup { backup, .. }) = snapshot.mode else {
+            panic!("isolated mode");
+        };
+        files::atomic_json(&store.paths.data.join("sync/health.json"), &json!({
+            "version":1,"mode":"isolated-backup","device":snapshot.device,"backup":Uuid::new_v4(),
+            "status":SyncStatus::Current,"latest_verified":{
+                "marker_sha256":"c".repeat(64),"complete_media":true,"verified_at_unix_seconds":1,
+            },
+        })).unwrap();
+        drop(store);
+
+        let refreshed = run(&fixture, &request(&fixture), &provider);
+        assert_eq!(refreshed["outcome"], "verified", "{refreshed}");
+        assert_eq!(
+            refreshed["connection"]["backup"]["last_reported_status"],
+            Value::Null
+        );
+        let renewed = decode(&fs::read(fixture.target()).unwrap()).unwrap();
+        assert_eq!(renewed.binding_digest(), expired.binding_digest());
+        assert_eq!(renewed.refresh_token, "never-emit-rotated-refresh");
+        assert_eq!(provider.refreshes.get(), 1);
+
+        let health = fixture.paths.data.join("sync/health.json");
+        let mut value: Value = files::json(&health, 8192).unwrap();
+        value["backup"] = json!(backup);
+        files::atomic_json(&health, &value).unwrap();
+        let status = run(&fixture, &request(&fixture), &provider);
+        assert_eq!(
+            status["connection"]["backup"]["last_reported_status"],
+            "current"
+        );
+        assert_eq!(
+            status["connection"]["backup"]["latest_verified"]["complete_media"],
+            true
+        );
+        assert_eq!(provider.refreshes.get(), 1);
+    }
+
+    #[test]
+    fn connected_cancellation_and_wrong_account_preserve_existing_grant() {
+        let fixture = Fixture::new();
+        register(&fixture);
+        let prior = fixture.credential("never-emit-prior-access");
+        assert_eq!(
+            fixture.run(&fixture.apply("create", &fixture.inspect(), &prior))["outcome"],
+            "verified"
+        );
+        let operation = Uuid::new_v4();
+        let (submitted, _) = callback(&begin(&fixture, operation));
+        let cancellation =
+            json!({"control_version":1,"action":"cancel-consent","operation":operation});
+        let provider = Provider::new(|_: &str, _: &str, _: &str| {
+            assert_eq!(fixture.run(&cancellation)["outcome"], "cancelled");
+        });
+        assert_eq!(run(&fixture, &submitted, &provider)["outcome"], "conflict");
+        assert_eq!(fs::read(fixture.target()).unwrap(), prior);
+        assert_eq!(fixture.run(&cancellation)["outcome"], "no-pending-consent");
+
+        let (submitted, _) = callback(&begin(&fixture, Uuid::new_v4()));
+        let mut provider = Provider::new(|_: &str, _: &str, _: &str| {});
+        provider.different_account = true;
+        assert_eq!(run(&fixture, &submitted, &provider)["outcome"], "conflict");
+        assert_eq!(fs::read(fixture.target()).unwrap(), prior);
+        assert!(!fixture
+            .paths
+            .credentials
+            .join("drive-consent.json")
+            .exists());
+    }
+
+    #[test]
+    fn connected_status_reads_from_the_running_owner_without_provider_or_writes() {
+        let mut fixture = Fixture::new();
+        let grant = fixture.credential("never-emit-running-access");
+        let create = fixture.apply("create", &fixture.inspect(), &grant);
+        assert_eq!(fixture.run(&create)["outcome"], "verified");
+        let request = json!({"control_version":1,"action":"check-connection"});
+        let provider = Provider::new(|_: &str, _: &str, _: &str| panic!("unexpected exchange"));
+        assert_eq!(run(&fixture, &request, &provider)["outcome"], "observed");
+        assert_eq!(provider.refreshes.get(), 0);
+
+        let previous_token = fixture.token.clone();
+        let owner = Arc::new(Store::open_existing_for_mode(fixture.paths.clone()).unwrap());
+        fixture.token = Fixture::choose(
+            &owner,
+            SyncModeChoice::IsolatedBackup {
+                binding_sha256: decode(&grant).unwrap().binding_digest(),
+            },
+        );
+        let snapshot = owner.sync_mode_snapshot().unwrap();
+        let Some(SyncMode::IsolatedBackup { backup, .. }) = snapshot.mode else {
+            panic!("isolated mode");
+        };
+        let health_path = fixture.paths.data.join("sync/health.json");
+        let mut health = json!({
+            "version":1,"mode":"isolated-backup","device":snapshot.device,"backup":Uuid::new_v4(),
+            "status":SyncStatus::Current,"latest_verified":{
+                "marker_sha256":"c".repeat(64),"complete_media":true,"verified_at_unix_seconds":1,
+            },
+        });
+        files::atomic_json(&health_path, &health).unwrap();
+        assert_eq!(fixture.run(&request)["outcome"], "busy");
+
+        let config = Config::load(Some(fixture.config.clone())).unwrap();
+        let live = crate::config::personalization::start_live(&config, owner.clone()).unwrap();
+        let stale_health = run(&fixture, &request, &provider);
+        assert_eq!(stale_health["outcome"], "observed", "{stale_health}");
+        assert_eq!(
+            stale_health["connection"]["backup"]["last_reported_status"],
+            Value::Null
+        );
+
+        health["backup"] = json!(backup);
+        files::atomic_json(&health_path, &health).unwrap();
+        let reported_at = unix_seconds().unwrap() - 120;
+        let written = UNIX_EPOCH + std::time::Duration::from_secs(reported_at);
+        fs::File::options()
+            .write(true)
+            .open(&health_path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(written))
+            .unwrap();
+        let observed = run(&fixture, &request, &provider);
+        assert_eq!(observed["outcome"], "observed", "{observed}");
+        assert_eq!(observed["current"]["slot"]["kind"], "present");
+        assert_eq!(observed["current"]["mode_token"], fixture.token);
+        assert_eq!(observed["disk_readback_verified"], true);
+        assert_eq!(observed["connection"]["account_verified"], false);
+        assert_eq!(observed["connection"]["account_label"], Value::Null);
+        assert_eq!(
+            observed["connection"]["backup"]["last_reported_status"],
+            "current"
+        );
+        assert_eq!(
+            observed["connection"]["backup"]["last_reported_at_unix_seconds"],
+            reported_at
+        );
+        assert!(
+            observed["connection"]["backup"]["last_reported_age_seconds"]
+                .as_u64()
+                .unwrap()
+                >= 120
+        );
+        assert_eq!(
+            observed["connection"]["backup"]["latest_verified"]["complete_media"],
+            true
+        );
+        assert_eq!(provider.calls.get(), 0);
+        assert_eq!(provider.refreshes.get(), 0);
+        assert_eq!(fs::read(fixture.target()).unwrap(), grant);
+        assert_eq!(files::json::<Value>(&health_path, 8192).unwrap(), health);
+
+        let mut stale_request = request.clone();
+        stale_request["expected_mode"] = previous_token;
+        assert_eq!(fixture.run(&stale_request)["outcome"], "conflict");
+        assert_eq!(begin(&fixture, Uuid::new_v4())["outcome"], "busy");
+        drop(live);
+        assert_eq!(fixture.run(&request)["outcome"], "busy");
+    }
+}
+
 #[test]
 fn fixed_selector_creates_then_reconnects_same_isolated_binding_and_removes() {
     let mut fixture = Fixture::new();

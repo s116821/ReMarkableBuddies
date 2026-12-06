@@ -18,6 +18,8 @@ pub(crate) mod shared_fixture;
 pub mod slot;
 
 pub const APP_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+pub(crate) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub(crate) const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
 const CHUNK: usize = 256 * 1024;
 pub(super) const RESUMABLE_THRESHOLD: u64 = CHUNK as u64;
 type VerifyCreate<'a> = dyn Fn(&mut GoogleDrive, &str, &ObjectRef) -> Result<()> + 'a;
@@ -310,7 +312,7 @@ fn response_read_error(error: ureq::Error) -> anyhow::Error {
         _ => anyhow::anyhow!("Drive response read failed"),
     }
 }
-fn json_response(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
+pub(crate) fn json_response(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     check(&mut response)?;
     let bytes = response
         .body_mut()
@@ -398,9 +400,9 @@ impl GoogleDrive {
             agent,
             credential_path,
             credentials,
-            api: "https://www.googleapis.com/drive/v3".into(),
+            api: DRIVE_API.into(),
             upload_api: "https://www.googleapis.com/upload/drive/v3".into(),
-            token_url: "https://oauth2.googleapis.com/token".into(),
+            token_url: TOKEN_URL.into(),
             token_info_url: "https://oauth2.googleapis.com/tokeninfo".into(),
             request_deadline: None,
             request_cancel: None,

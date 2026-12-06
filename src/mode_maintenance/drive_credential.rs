@@ -1,4 +1,4 @@
-//! Fixed local Drive grant possession, without OAuth or publisher activation.
+//! Fixed tablet-owned Drive consent, grant possession and connection status.
 use super::{Operation, Report as ModeReport, Status as ModeStatus, Uuid, MAX_OUTPUT};
 use anyhow::{ensure, Result};
 use serde::Serialize;
@@ -15,6 +15,10 @@ pub(super) struct Report {
     outcome: &'static str,
     current: Option<serde_json::Value>,
     disk_readback_verified: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consent: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    connection: Option<serde_json::Value>,
 }
 
 impl Report {
@@ -26,6 +30,8 @@ impl Report {
             outcome,
             current: None,
             disk_readback_verified: false,
+            consent: None,
+            connection: None,
         }
     }
 
@@ -66,3 +72,5 @@ pub(super) fn run(
 mod linux;
 #[cfg(target_os = "linux")]
 pub(crate) use linux::RefreshWriter;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};

@@ -11,6 +11,8 @@ use std::{
 #[cfg(target_os = "linux")]
 mod live;
 #[cfg(target_os = "linux")]
+pub(crate) use live::forward_drive_status;
+#[cfg(target_os = "linux")]
 pub use live::{start_live, LivePersonalization};
 
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;

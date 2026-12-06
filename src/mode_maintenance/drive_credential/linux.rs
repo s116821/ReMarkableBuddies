@@ -31,6 +31,9 @@ const MAX_INPUT: usize = 68 * 1024;
 const MAX_CREDENTIAL: usize = 48 * 1024;
 type Checked<T> = Result<T, Status>;
 
+mod consent;
+pub(crate) use consent::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
+
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct ModeToken {
@@ -645,11 +648,10 @@ fn refusal(identity: (Option<&'static str>, Option<Uuid>), status: Status) -> Re
 fn evidence(
     identity: (Option<&'static str>, Option<Uuid>),
     outcome: &'static str,
-    observed: &Observed,
+    original: &Original,
 ) -> Checked<Report> {
     let mut report = Report::new(identity.0, identity.1, outcome);
-    report.current =
-        Some(serde_json::to_value(&observed.original).map_err(|_| Status::Unavailable)?);
+    report.current = Some(serde_json::to_value(original).map_err(|_| Status::Unavailable)?);
     report.disk_readback_verified = true;
     Ok(report)
 }
@@ -674,7 +676,7 @@ fn handle(
                 if current.original.mode_token != expected_mode {
                     return Err(Status::Conflict);
                 }
-                evidence(identity, "observed", &current)
+                evidence(identity, "observed", &current.original)
             }
             Request::Apply {
                 original, change, ..
@@ -717,7 +719,7 @@ fn handle(
                 {
                     return Err(Status::Unavailable);
                 }
-                evidence(identity, "verified", &observed)
+                evidence(identity, "verified", &observed.original)
             }
             Request::Readback {
                 original, desired, ..
@@ -726,9 +728,9 @@ fn handle(
                     return Ok(Report::new(identity.0, identity.1, "unresolved"));
                 }
                 if desired.matches(&current.original.slot) {
-                    evidence(identity, "desired-state-observed", &current)
+                    evidence(identity, "desired-state-observed", &current.original)
                 } else if current.original.slot == original.slot {
-                    evidence(identity, "original-state-observed", &current)
+                    evidence(identity, "original-state-observed", &current.original)
                 } else {
                     Ok(Report::new(identity.0, identity.1, "unresolved"))
                 }
@@ -742,7 +744,14 @@ fn handle(
     }
 }
 
-fn read_request(stdin: &mut impl Read) -> Checked<Request> {
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireRequest {
+    Grant(Box<Request>),
+    Consent(consent::Request),
+}
+
+fn read_request(stdin: &mut impl Read) -> Checked<WireRequest> {
     let mut bytes = Vec::new();
     stdin
         .take((MAX_INPUT + 1) as u64)
@@ -755,27 +764,14 @@ fn read_request(stdin: &mut impl Read) -> Checked<Request> {
         .map_err(|_| Status::InvalidInput)
 }
 
-pub(super) fn run(
-    report: ModeReport,
-    config_path: Option<PathBuf>,
-    stdin: &mut impl Read,
-) -> ModeReport {
-    run_with(report, config_path, stdin, |_| Ok(()))
+struct Custody {
+    mode: OutputLease,
+    store: Arc<Store>,
 }
 
-fn run_with(
-    mut report: ModeReport,
-    config_path: Option<PathBuf>,
-    stdin: &mut impl Read,
-    hook: impl FnMut(Phase) -> Checked<()>,
-) -> ModeReport {
-    let mut identity = (None, None);
-    let result = (|| {
-        let request = read_request(stdin)?;
-        identity = request.identity();
-        request.validate()?;
-        let path = config_path.as_deref().ok_or(Status::Unavailable)?;
-        let config = Config::load(config_path.clone()).map_err(|_| Status::Unavailable)?;
+impl Custody {
+    fn open(path: &Path) -> Checked<Self> {
+        let config = Config::load(Some(path.to_owned())).map_err(|_| Status::Unavailable)?;
         valid_config(&config, path)?;
         let store = Arc::new(Store::open_existing_for_mode(config.paths).map_err(refusal_status)?);
         if !store
@@ -787,18 +783,79 @@ fn run_with(
         let snapshot = store
             .sync_mode_snapshot()
             .map_err(|_| Status::Unavailable)?;
-        report._mode = Some(OutputLease::acquire(&store, &snapshot).map_err(|_| Status::Conflict)?);
-        let result = store
+        let mode = OutputLease::acquire(&store, &snapshot).map_err(|_| Status::Conflict)?;
+        Ok(Self { mode, store })
+    }
+
+    fn with_observation<T>(
+        &self,
+        path: &Path,
+        operation: impl FnOnce(&dyn Fn() -> Checked<Observed>) -> T,
+    ) -> Checked<T> {
+        self.store
             .with_credential_mode(|read_mode| {
-                handle(
-                    request,
-                    || observe(path, &store, read_mode().map_err(|_| Status::Unavailable)?),
-                    hook,
-                )
+                operation(&|| {
+                    observe(
+                        path,
+                        &self.store,
+                        read_mode().map_err(|_| Status::Unavailable)?,
+                    )
+                })
             })
-            .map_err(|_| Status::Unavailable)?;
-        report._store = Some(store);
-        Ok(result)
+            .map_err(|_| Status::Unavailable)
+    }
+
+    fn retain(self, report: &mut ModeReport) {
+        report._mode = Some(self.mode);
+        report._store = Some(self.store);
+    }
+}
+
+pub(super) fn run(
+    report: ModeReport,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+) -> ModeReport {
+    run_with(report, config_path, stdin, |_| Ok(()))
+}
+
+fn run_with(
+    report: ModeReport,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+    hook: impl FnMut(Phase) -> Checked<()>,
+) -> ModeReport {
+    run_with_provider(report, config_path, stdin, hook, &consent::Google)
+}
+
+fn run_with_provider(
+    mut report: ModeReport,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+    hook: impl FnMut(Phase) -> Checked<()>,
+    provider: &impl consent::Provider,
+) -> ModeReport {
+    let mut identity = (None, None);
+    let result = (|| {
+        let request = read_request(stdin)?;
+        match request {
+            WireRequest::Grant(request) => {
+                identity = request.identity();
+                request.validate()?;
+                let path = config_path.as_deref().ok_or(Status::Unavailable)?;
+                let custody = Custody::open(path)?;
+                let result =
+                    custody.with_observation(path, |current| handle(*request, current, hook))?;
+                custody.retain(&mut report);
+                Ok(result)
+            }
+            WireRequest::Consent(request) => {
+                identity = request.identity();
+                request.validate()?;
+                let path = config_path.as_deref().ok_or(Status::Unavailable)?;
+                consent::run(request, path, provider, &mut report, hook)
+            }
+        }
     })();
     report.drive_credential = Some(result.unwrap_or_else(|status| refusal(identity, status)));
     report
