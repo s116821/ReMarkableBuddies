@@ -256,13 +256,35 @@ fn pending_editor_clear_allows_reopening_the_saved_reader_question() {
 
     let text = "double that";
     let user = composer_user(conversation, Mode::Reader, text);
-    let draft = wire::Draft {
-        state,
-        units: text.encode_utf16().collect(),
-    };
     let root = ledger
         .expected(Namespace::Conversation, conversation)
         .unwrap();
+
+    // This fits the editor's UTF-16 frame, but exceeds Reader's UTF-8 request limit.
+    let oversized = format!("{}x", "é".repeat(2048));
+    let first_draft = wire::Draft {
+        state: state.clone(),
+        units: oversized.encode_utf16().collect(),
+    };
+    assert!(first_draft.units.len() <= wire::MAX_DRAFT_UNITS);
+    let first_user = Turn {
+        text: Some(oversized),
+        ..user.clone()
+    };
+    let rejected = RetainedUser::submit(&ledger, root.clone(), first_user, first_draft);
+    assert!(matches!(rejected, Err(error) if error.to_string().contains("4096 UTF-8 bytes")));
+    assert!(store
+        .value(Namespace::Conversation, user.id)
+        .unwrap()
+        .is_none());
+
+    let draft = wire::Draft {
+        state: wire::RangeState {
+            revision: state.revision + 1,
+            ..state
+        },
+        units: text.encode_utf16().collect(),
+    };
     let (clear, submitted) = RetainedUser::submit(&ledger, root, user, draft).unwrap();
     clear.check(&store, clear.operation()).unwrap();
     submitted.check_current(&ledger).unwrap();
