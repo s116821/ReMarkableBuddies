@@ -622,6 +622,18 @@ impl Workflow {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn check_captured_reader_progress(&mut self) -> Result<()> {
+        if self.opened_submission().is_none() {
+            return self.check_request_progress();
+        }
+        anyhow::ensure!(!self.runtime_failed(), "Reader service stopped");
+        self.resident_source
+            .as_mut()
+            .expect("opened source owner")
+            .captured_progress(self.service_health.as_mut().expect("selected health owner"))
+    }
+
     pub fn finish_request(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.resident_source {

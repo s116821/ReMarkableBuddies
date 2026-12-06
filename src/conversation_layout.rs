@@ -203,6 +203,12 @@ pub fn plan<'a>(
             "invalid original source references"
         );
         previous = Some(turn.sequence);
+        if matches!(turn.outcome, crate::conversation::Outcome::AwaitingPage {
+            document: answer_document, page: answer_page,
+        } if (answer_document, answer_page) != (document, page))
+        {
+            continue;
+        }
         let exchange = exchanges.entry(turn.exchange).or_default();
         ensure!(
             !exchange.is_empty() || turn.role == Role::User,

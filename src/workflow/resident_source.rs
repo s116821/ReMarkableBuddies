@@ -298,6 +298,7 @@ struct OpenedOutput {
     association: crate::conversation::HistoricalPageAssociation,
     request_deadline: Instant,
     render_started: bool,
+    answer_retained: bool,
     question: Option<DisplayedReaderQuestion>,
 }
 
@@ -335,6 +336,7 @@ pub(super) struct ResidentSourceOwner {
     deadline: Option<Instant>,
     reconnect: bool,
     canceled: bool,
+    foreground_interrupted: bool,
     fatal: bool,
     captured_source: Option<ReaderFacts>,
     #[cfg(feature = "installed-resident-output")]
@@ -368,6 +370,7 @@ impl ResidentSourceOwner {
             deadline: None,
             reconnect: false,
             canceled: false,
+            foreground_interrupted: false,
             fatal: false,
             captured_source: None,
             #[cfg(feature = "installed-resident-output")]
@@ -499,7 +502,7 @@ impl ResidentSourceOwner {
         self.fatal
     }
     pub(super) fn canceled(&self) -> bool {
-        self.canceled
+        self.canceled || self.foreground_interrupted
     }
     pub(super) fn blank_start_requested(&self) -> bool {
         self.gesture == Some(ResidentGesture::BlankStart)
@@ -676,6 +679,7 @@ impl ResidentSourceOwner {
         self.input = Some(released.input);
         self.gesture = Some(released.gesture);
         self.canceled = false;
+        self.foreground_interrupted = false;
         self.captured_source = None;
         self.progress(health)?;
         check()?;
@@ -717,6 +721,15 @@ impl ResidentSourceOwner {
         Err(anyhow::Error::new(error))
     }
     pub(super) fn progress(&mut self, health: &mut ServiceHealth) -> Result<()> {
+        self.captured_progress(health)?;
+        ensure!(
+            !self.foreground_interrupted,
+            "Resident source request canceled"
+        );
+        Ok(())
+    }
+
+    pub(super) fn captured_progress(&mut self, health: &mut ServiceHealth) -> Result<()> {
         ensure!(!self.fatal, "Resident source integrity lost");
         if let Err(error) = health.progress() {
             self.fatal = true;
@@ -732,7 +745,7 @@ impl ResidentSourceOwner {
         if let Some(input) = &mut self.input {
             match input.poll() {
                 Ok(InputProgress::Quiet) => {}
-                Ok(InputProgress::Canceled) => self.canceled = true,
+                Ok(InputProgress::Canceled) => self.foreground_interrupted = true,
                 Err(error) => {
                     self.fatal = true;
                     health.poison();
@@ -1129,6 +1142,17 @@ impl ResidentSourceOwner {
         Ok(())
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn consume_routed_capture(&mut self) -> Result<()> {
+        // The router already admitted and submitted this exact image. Its
+        // interpretation does not read the tablet a second time.
+        ensure!(
+            self.opened_output.is_some() && self.deadline.take().is_some(),
+            "shared Reader capture was not active"
+        );
+        Ok(())
+    }
+
     pub(super) fn check_source_delivery(&mut self, health: &mut ServiceHealth) -> Result<Instant> {
         self.acquisition_current(health)?;
         let deadline = self.deadline.unwrap();
@@ -1151,7 +1175,12 @@ impl ResidentSourceOwner {
     }
     pub(super) fn finish(&mut self, health: &mut ServiceHealth) -> Result<()> {
         let result = self.progress(health);
-        let canceled = result.is_err() && self.canceled && !self.fatal && !health.failed();
+        let canceled = result.is_err() && self.canceled() && !self.fatal && !health.failed();
+        #[cfg(feature = "installed-resident-output")]
+        let retained = self
+            .opened_output
+            .as_ref()
+            .is_some_and(|output| output.answer_retained);
         #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
             if result.is_ok() && save.pending.is_some() {
@@ -1183,8 +1212,13 @@ impl ResidentSourceOwner {
             self.opened_output = None;
         }
         self.canceled = false;
+        self.foreground_interrupted = false;
         // Only a distinct release can begin another request.
         if canceled {
+            #[cfg(feature = "installed-resident-output")]
+            if retained {
+                return Ok(());
+            }
             Err(FinalizedCancellation.into())
         } else {
             result
@@ -1296,7 +1330,7 @@ impl ResidentSourceOwner {
         self.reconnect_for_observation(health, deadline)?;
         let current = self.output_observe(health, deadline)?;
         if current != expected && already_open {
-            self.canceled = true;
+            self.foreground_interrupted = true;
         }
         // Provider and indexing work can outlast an idle client connection.
         // Retain the same owner and open a fresh read-only connection when needed.
@@ -1536,6 +1570,7 @@ impl ResidentSourceOwner {
             // Source delivery consumes the acquisition deadline before the model runs.
             request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
+            answer_retained: false,
             question: None,
         });
         self.session
@@ -1559,6 +1594,26 @@ impl ResidentSourceOwner {
                 HistoricalCandidate(current) if current.binding_revision() == binding.binding_revision()),
             "opened Buddy page binding changed"
         );
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn opened_foreground_interrupted(&self) -> bool {
+        self.opened_output.is_some() && self.foreground_interrupted && !self.canceled && !self.fatal
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn retain_opened_answer(
+        &mut self,
+        attempt: &mut super::reader_attempt::Attempt,
+        ledger: &crate::conversation::Ledger,
+    ) -> Result<()> {
+        let opened = self
+            .opened_output
+            .as_mut()
+            .context("opened conversation absent")?;
+        attempt.retain_answer_for_page(ledger, &opened.association)?;
+        opened.answer_retained = true;
         Ok(())
     }
 
@@ -1593,7 +1648,7 @@ impl ResidentSourceOwner {
         });
         self.opened_output.as_mut().unwrap().question = Some(shown);
         if confirmed.is_err() {
-            self.canceled = true;
+            self.foreground_interrupted = true;
         }
         confirmed.context("Buddy could not confirm the question on the open page")
     }
@@ -2009,7 +2064,7 @@ impl ResidentSourceOwner {
         }
         let observed = self.output_observe(health, end)?;
         if already_open && observed != target {
-            self.canceled = true;
+            self.foreground_interrupted = true;
         }
         exact(&observed, &target)?;
         if !append {
@@ -2069,7 +2124,7 @@ impl ResidentSourceOwner {
         }
         let final_target = self.output_observe(health, end)?;
         if already_open && final_target != target {
-            self.canceled = true;
+            self.foreground_interrupted = true;
         }
         exact(&final_target, &target)?;
         if already_open {

@@ -1200,6 +1200,34 @@ impl Attempt {
         Ok(pending)
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn retain_answer_for_page(
+        &mut self,
+        ledger: &Ledger,
+        opened: &crate::conversation::HistoricalPageAssociation,
+    ) -> Result<()> {
+        let mut draft = self.assistant.clone().context("Reader answer absent")?;
+        let receipt = opened.receipt();
+        let document = receipt.observed_document;
+        let page = receipt.observed_page;
+        anyhow::ensure!(
+            draft.outcome == Outcome::Generated
+                && draft.conversation == receipt.conversation
+                && draft.exchange == self.user.exchange,
+            "answer differs from the opened conversation"
+        );
+        draft.outcome = Outcome::AwaitingPage { document, page };
+        draft.updated_ms = now()?;
+        ledger.advance(
+            crate::writer::stage(draft.id, "reader-awaiting-page"),
+            ledger.expected(Namespace::Conversation, draft.conversation)?,
+            ledger.expected(Namespace::Conversation, draft.id)?,
+            draft.clone(),
+        )?;
+        self.assistant = Some(draft);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn refuse_after_restored_page(
         &mut self,

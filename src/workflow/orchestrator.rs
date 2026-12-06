@@ -1414,6 +1414,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                         && self.workflow.input_failed()
                         && !self.workflow.runtime_failed() =>
                 {
+                    #[cfg(feature = "installed-resident-output")]
+                    if let Some(owner) = self
+                        .workflow
+                        .resident_source
+                        .as_mut()
+                        .filter(|owner| owner.opened_foreground_interrupted())
+                    {
+                        return owner.retain_opened_answer(attempt, &self.ledger);
+                    }
                     attempt.outcome(
                         &self.ledger,
                         true,

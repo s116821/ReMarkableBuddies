@@ -177,7 +177,19 @@ impl OrdinarySource<'_> {
         self.book.map_or(Ok(()), OriginalBook::check_file)
     }
 
+    fn progress(&self, workflow: &mut Workflow) -> Result<()> {
+        if self.book.is_none() {
+            workflow.check_captured_reader_progress()
+        } else {
+            workflow.check_request_progress()
+        }
+    }
+
     fn require_current(&self, workflow: &mut Workflow) -> Result<()> {
+        if self.book.is_none() && workflow.opened_submission().is_some() {
+            self.check_deadline()?;
+            return workflow.check_captured_reader_progress();
+        }
         workflow.check_request_progress()?;
         let owner = workflow
             .resident_source
@@ -341,7 +353,11 @@ impl<M: LLMEngine> Orchestrator<M> {
                 );
                 source.require_current(&mut self.workflow)?;
                 prepared.with_current(self.ledger.store(), || Ok(()))?;
-                self.workflow.deliver_reader_acquisition()?;
+                self.workflow
+                    .resident_source
+                    .as_mut()
+                    .context("opened Reader source absent")?
+                    .consume_routed_capture()?;
                 proposed
             }
             FirstReading::Images(images) => {
@@ -506,7 +522,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 source.check_deadline()?;
                 prepared.advance(interpreted)?;
                 let ledger = &self.ledger;
-                self.workflow.render_resident_answer(
+                let displayed = self.workflow.render_resident_answer(
                     ledger,
                     attempt.user.conversation,
                     ResidentOutputText::ReaderQuestion {
@@ -518,7 +534,17 @@ impl<M: LLMEngine> Orchestrator<M> {
                         source.check_deadline()?;
                         prepared.with_current(ledger.store(), || Ok(()))
                     },
-                )?;
+                );
+                if let Err(error) = displayed {
+                    if !self
+                        .workflow
+                        .resident_source
+                        .as_ref()
+                        .is_some_and(|owner| owner.opened_foreground_interrupted())
+                    {
+                        return Err(error);
+                    }
+                }
                 self.workflow
                     .opened_reader_ascii_answer_space(&result.question, result.selection.center)
             } else {
@@ -651,7 +677,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let progress = || {
             source.check_deadline()?;
             attempt.model_progress()?;
-            workflow.borrow_mut().check_request_progress()?;
+            source.progress(&mut workflow.borrow_mut())?;
             prepared.with_current(store, || Ok(()))
         };
         let submit = |call: &mut dyn FnMut() -> Result<()>| {
@@ -693,7 +719,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             let mut progress = || {
                 source.check_deadline()?;
                 attempt.model_progress()?;
-                self.workflow.check_request_progress()?;
+                source.progress(&mut self.workflow)?;
                 let (live_generation, heads) = ledger
                     .store()
                     .conditional_snapshot(Namespace::Conversation, conversation)?;
@@ -775,7 +801,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             let workflow = RefCell::new(&mut self.workflow);
             let progress = || {
                 source.check_deadline()?;
-                workflow.borrow_mut().check_request_progress()
+                source.progress(&mut workflow.borrow_mut())
             };
             let check = || {
                 progress()?;

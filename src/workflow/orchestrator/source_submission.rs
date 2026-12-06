@@ -94,6 +94,13 @@ impl<M: LLMEngine> Orchestrator<M> {
         if self.workflow.opened_submission().is_none() {
             self.require_same_resident_source(deadline)?;
         }
+        let progress = |workflow: &mut super::Workflow| {
+            if interpret_reader {
+                workflow.check_captured_reader_progress()
+            } else {
+                workflow.check_request_progress()
+            }
+        };
 
         let handwriting = if interpret_reader {
             self.handwriting.as_ref().map(|runtime| {
@@ -101,8 +108,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     self.ledger.store(),
                     &[crate::storage::digest(png)].into_iter().collect(),
                     &mut || {
-                        self.workflow
-                            .check_request_progress()
+                        progress(&mut self.workflow)
                             .map_err(|_| crate::handwriting::ContextFailure::Canceled)
                     },
                 )
@@ -117,7 +123,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             use crate::handwriting::ContextFailure;
             match failure {
                 ContextFailure::Canceled => {
-                    self.workflow.check_request_progress()?;
+                    progress(&mut self.workflow)?;
                     anyhow::bail!("Handwriting context capture canceled");
                 }
                 ContextFailure::Storage => anyhow::bail!("Handwriting context storage unavailable"),
@@ -173,7 +179,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             let mut guarded = writer::ModelStage::new(&mut *model.0, deadline);
             guarded.execute_with_progress(&mut || {
-                self.workflow.check_request_progress()?;
+                progress(&mut self.workflow)?;
                 if let Some((conversation, root, _)) = &history {
                     ensure!(
                         self.ledger
@@ -185,7 +191,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                 Ok(())
             })?
         };
-        self.require_same_resident_source(deadline)?;
         if let Some((conversation, root, _)) = &history {
             ensure!(
                 self.ledger
@@ -196,6 +201,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         }
         ensure!(reply.len() <= 8192, "Source intent result exceeds bound");
         let (mut intent, guidance) = parse_source_submission(&reply)?;
+        if interpret_reader && matches!(intent, SourceIntent::Reader { .. }) {
+            progress(&mut self.workflow)?;
+        } else {
+            self.require_same_resident_source(deadline)?;
+        }
         match &mut intent {
             SourceIntent::WriterCurrentPage { request }
             | SourceIntent::WriterWholeNotebook { request }
