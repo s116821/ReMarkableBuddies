@@ -662,12 +662,14 @@ impl Workflow {
 
     fn request_canceled(&self) -> bool {
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        if self
+        if let Some(owner) = self
             .resident_source
             .as_ref()
-            .is_some_and(|owner| owner.opened_foreground_interrupted())
+            .filter(|owner| owner.opened_association().is_some())
         {
-            return false;
+            return !self.runtime_failed()
+                && owner.canceled()
+                && !owner.opened_foreground_interrupted();
         }
         self.input_failed()
     }
