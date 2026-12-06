@@ -108,10 +108,11 @@ elif mode == "reconnect-source-handoff-research-pages":
     source_order.append(uuid.UUID((root.parent / "research-successor").read_text()).bytes)
 source_facts = source_document + source_page + struct.pack(">H", len(source_order)) + b"".join(source_order)
 inserted_target = None
-other_document, other_page = uuid.uuid4().bytes, uuid.uuid4().bytes
 
 def current_source_facts():
-    if mode == "reconnect-source-handoff-open-first" and (root.parent / "source-switch").is_file():
+    notebook_switch = root.parent / "source-switch"
+    if mode == "reconnect-source-handoff-open-first" and notebook_switch.is_file():
+        other_document, other_page = [uuid.UUID(value).bytes for value in json.loads(notebook_switch.read_text())]
         return other_document + other_page + struct.pack(">H", 1) + other_page
     if inserted_target is not None:
         successor_index = source_order.index(source_page) + 1
@@ -231,7 +232,7 @@ while True:
                     send(request[:202] + b"\x03" + digest + reply)
                     continue
                 facts = current_source_facts()
-                if mode == "reconnect-source-handoff-open-first" and facts[16:32] != source_page:
+                if mode == "reconnect-source-handoff-open-first" and facts[:16] == source_document and facts[16:32] != source_page:
                     (root.parent / "observed-open-page").write_text(str(uuid.UUID(bytes=facts[16:32])))
                 send(request[:202] + b"\x03" + digest + b"\x00" + facts)
                 continue
