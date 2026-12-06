@@ -2095,11 +2095,17 @@ struct QuestionDisplay {
     edited: bool,
 }
 
+struct NotebookSwitch {
+    signal: std::path::PathBuf,
+    step: usize,
+    destination: [ConversationId; 2],
+}
+
 struct PageFirstModel {
     inner: SubmissionModel,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
-    switch_notebook: Option<(std::path::PathBuf, usize)>,
+    switch_notebook: Option<NotebookSwitch>,
     source_digest: Rc<RefCell<Option<String>>>,
     first: bool,
     refuse_at: Option<usize>,
@@ -2239,9 +2245,9 @@ impl crate::LLMEngine for PageFirstModel {
                 .iter()
                 .all(|part| !part.contains(IN_FLIGHT_WRITER_EDIT)));
         }
-        if let Some((switch, step_to_leave)) = &self.switch_notebook {
-            if step == *step_to_leave {
-                std::fs::write(switch, [])?;
+        if let Some(switch) = &self.switch_notebook {
+            if step == switch.step {
+                std::fs::write(&switch.signal, serde_json::to_vec(&switch.destination)?)?;
             }
         }
         if self.refuse_at == Some(self.inner.steps.get()) {
@@ -2732,6 +2738,8 @@ fn check_ordinary_submissions(
         )
         .unwrap();
         let (observed_open_page, switch) = native.opened_page_probe();
+        let other_document = ConversationId::new_v4();
+        let other_page = ConversationId::new_v4();
         let position = native.successor_position();
         if reuse {
             native.declare_source_order(&[page, buddy]);
@@ -2821,10 +2829,11 @@ fn check_ordinary_submissions(
             observed_open_page: observed_open_page.clone(),
             switch_notebook: (switch_page
                 && saved_readback != Some(SavedReadback::EditedWhileAnswering))
-            .then_some((
-                switch,
-                usize::from(!writer_enabled) + usize::from(saved_readback.is_some()),
-            )),
+            .then_some(NotebookSwitch {
+                signal: switch,
+                step: usize::from(!writer_enabled) + usize::from(saved_readback.is_some()),
+                destination: [other_document, other_page],
+            }),
             source_digest: source_digest.clone(),
             first: true,
             refuse_at,
@@ -3114,8 +3123,8 @@ fn check_ordinary_submissions(
                 let other = plan(
                     PresentationIdentity::Persisted {
                         conversation,
-                        document: ConversationId::new_v4(),
-                        page: ConversationId::new_v4(),
+                        document: other_document,
+                        page: other_page,
                     },
                     &view,
                     "",
