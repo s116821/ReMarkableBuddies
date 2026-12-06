@@ -203,8 +203,7 @@ impl Dispatch<'_> {
         let destination = match (shown, current) {
             (Some(shown), Some(current))
                 if (current.document, current.page)
-                    == (scope.source.document, scope.source.page)
-                    && current.order_revision == scope.source.order_revision =>
+                    == (scope.source.document, scope.source.page) =>
             {
                 scope
                     .submitted_foreground(composer_bound, page.observe())?

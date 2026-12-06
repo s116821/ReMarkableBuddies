@@ -1910,7 +1910,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         RestartWhileClosing,
         EditBeforeDispatch,
         EditDuringAnswer,
-        RevisitDuringAnswer,
+        RevisitDuringAnswer { reordered: bool },
         RevisitEditedDuringAnswer,
         CancelDuringAnswer,
         ForeignSource,
@@ -1940,7 +1940,8 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         Case::RestartWhileClosing,
         Case::EditBeforeDispatch,
         Case::EditDuringAnswer,
-        Case::RevisitDuringAnswer,
+        Case::RevisitDuringAnswer { reordered: false },
+        Case::RevisitDuringAnswer { reordered: true },
         Case::RevisitEditedDuringAnswer,
         Case::CancelDuringAnswer,
         Case::ForeignSource,
@@ -1956,6 +1957,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         let ledger = files.open()?;
         let (conversation, owner, ..) = seed(&ledger, 1)?;
         let mut page = ModeledPage {
+            order_revision: Some("initial order".into()),
             state: PageState {
                 content: Content {
                     header: "Buddy".into(),
@@ -2015,7 +2017,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         }
         let switch_on = match case {
             Case::DepartOnRead(n) => Some(n),
-            Case::RevisitDuringAnswer | Case::RevisitEditedDuringAnswer => Some(3),
+            Case::RevisitDuringAnswer { .. } | Case::RevisitEditedDuringAnswer => Some(3),
             Case::DifferentSession | Case::IncompleteObservation => Some(1),
             _ => None,
         };
@@ -2043,9 +2045,9 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         );
         let revisited = matches!(
             case,
-            Case::RevisitDuringAnswer | Case::RevisitEditedDuringAnswer
+            Case::RevisitDuringAnswer { .. } | Case::RevisitEditedDuringAnswer
         );
-        let confirmed = matches!(case, Case::RevisitDuringAnswer);
+        let confirmed = matches!(case, Case::RevisitDuringAnswer { .. });
         let at_provider = Arc::new(AtomicBool::new(false));
         let on_source_read = at_provider.clone();
         let expected_other_page = (!revisited
@@ -2055,7 +2057,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         let mut reads = 0;
         let mut return_page = None;
         let settings = settings.clone();
-        page.on_source_read = Some(Box::new(move |state| {
+        page.on_source_read = Some(Box::new(move |state, order_revision| {
             reads += 1;
             let answering = on_source_read.load(Ordering::Relaxed);
             if matches!(case, Case::ObservationUnavailable) || (answering && canceled) {
@@ -2100,6 +2102,9 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 if let Some(original) = return_page.take() {
                     assert_eq!(*state, other_page, "B changed before returning to A");
                     *state = original;
+                    if matches!(case, Case::RevisitDuringAnswer { reordered: true }) {
+                        *order_revision = Some("reordered pages".into());
+                    }
                 }
             }
             if (answering && matches!(case, Case::EditDuringAnswer))
@@ -2136,7 +2141,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 | Case::CloseOnRead(2..)
                 | Case::CloseDuringAnswer
                 | Case::EditDuringAnswer
-                | Case::RevisitDuringAnswer
+                | Case::RevisitDuringAnswer { .. }
                 | Case::RevisitEditedDuringAnswer
                 | Case::CancelDuringAnswer
         );
@@ -2237,6 +2242,12 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 let receipt = answer.completion.as_ref().expect("verified answer receipt");
                 assert_eq!(receipt.observation, page.observe_source()?);
                 assert_eq!(receipt.observation.visit, "reopened A");
+                if matches!(case, Case::RevisitDuringAnswer { reordered: true }) {
+                    assert_eq!(
+                        receipt.observation.order_revision.as_deref(),
+                        Some("reordered pages")
+                    );
+                }
                 assert_eq!(receipt.native_operation, user.exchange);
             } else {
                 assert_eq!(
@@ -2350,6 +2361,7 @@ fn exercise_typed_page(
         let (conversation, owner, ..) = seed(&ledger, 0)?;
         let mut page = ModeledPage {
             on_source_read: None,
+            order_revision: None,
             state: PageState {
                 owner,
                 content: Content {
@@ -2419,7 +2431,7 @@ fn exercise_typed_page(
             );
         }
         let (witness, at_model_call) = std::sync::mpsc::channel();
-        page.on_source_read = Some(Box::new(move |state| {
+        page.on_source_read = Some(Box::new(move |state, _| {
             let _ = witness.send(state.clone());
             Ok(())
         }));
