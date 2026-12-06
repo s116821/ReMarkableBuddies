@@ -2133,6 +2133,21 @@ fn typed_reply_stays_with_its_submitted_conversation_after_departure() -> Result
                 }
             );
             assert!(answer.completion.is_none());
+            let reopened_page = project(&reopened, conversation, &before.owner, "")?;
+            let exchange = reopened_page
+                .exchanges
+                .first()
+                .expect("typed exchange on A");
+            assert_eq!(exchange.id, user.exchange);
+            assert_eq!(
+                exchange
+                    .turns
+                    .iter()
+                    .map(|turn| turn.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["double that", "8"]
+            );
+            assert_eq!(model.seen.len(), 1, "reopening A must use the saved reply");
         } else {
             assert!(answers.is_empty(), "{case:?}");
         }

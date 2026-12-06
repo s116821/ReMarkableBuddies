@@ -136,7 +136,10 @@ impl Dispatch<'_> {
             let current = page.observe_source().map_err(|error| {
                 PageFailure::Unconfirmed(error).record(ledger, &saved_root, &saved_user, user)
             })?;
-            if same_page_visit(&scope.source, &current) && shown.matches_source(&current) {
+            if same_page_visit(&scope.source, &current)
+                && current.evidence_procedure == scope.source.evidence_procedure
+                && shown.matches_source(&current)
+            {
                 scope.source = current;
                 Some(shown)
             } else if scope.confirms_departure(composer_bound, &current) {
