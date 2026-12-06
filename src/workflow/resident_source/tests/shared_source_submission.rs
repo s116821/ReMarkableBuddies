@@ -305,6 +305,7 @@ const QUESTION: &str = "What's this?";
 const PAGE_TEXT: &str = "24 / 6 = 4. This is the rest of the page.";
 const DRAFT: &str = "# Page note\n\nThe page records an equation and its result.";
 const UNPUBLISHED: &str = "A short generated draft with no completed placement.";
+const SAVED_ANSWER: &str = "The answer to the original question is four.";
 
 fn draft_at_export_display_boundary() -> String {
     use crate::{
@@ -681,9 +682,13 @@ impl SubmissionModel {
                     let history: Vec<(u64, Role, Mode, String)> =
                         serde_json::from_str(&self.text[1])?;
                     assert_eq!(history.len(), 6);
-                    assert_eq!(history[0].3, "Prior question 2");
-                    assert_eq!(&history[5].3, latest);
+                    assert_eq!(history[0].3, "Prior question 3");
+                    assert_eq!(&history[4].3, latest);
+                    assert_eq!(history[5].1, Role::Assistant);
+                    assert_eq!(history[5].2, Mode::Reader);
+                    assert_eq!(history[5].3, SAVED_ANSWER);
                     assert!(!history.iter().any(|turn| turn.3 == UNPUBLISHED));
+                    assert!(!history.iter().any(|turn| turn.3 == "Other page's answer"));
                     return Ok(r#"{"intent":"unresolved"}"#.into());
                 }
                 assert_eq!(self.text.len(), 1, "fresh notebook has no history part");
@@ -875,6 +880,21 @@ fn seed_history(
             Mode::Reader,
             Outcome::Interpreted,
             latest.clone(),
+        ),
+        (
+            Role::Assistant,
+            Mode::Reader,
+            Outcome::AwaitingPage { document, page },
+            SAVED_ANSWER.to_owned(),
+        ),
+        (
+            Role::Assistant,
+            Mode::Reader,
+            Outcome::AwaitingPage {
+                document,
+                page: ConversationId::new_v4(),
+            },
+            "Other page's answer".to_owned(),
         ),
         (
             Role::Assistant,
