@@ -720,6 +720,26 @@ impl ResidentSourceOwner {
         self.reconnect = true;
         Err(anyhow::Error::new(error))
     }
+    fn read_failure<T>(&mut self, health: &ServiceHealth, error: RequestFailure) -> Result<T> {
+        if error.kind == FailureKind::Canceled {
+            if let Some(input) = self.input.as_mut() {
+                match input.poll() {
+                    Ok(InputProgress::Canceled) => {
+                        self.foreground_interrupted = true;
+                        self.reconnect = true;
+                        return Err(error.into());
+                    }
+                    Err(lost) => {
+                        self.fatal = true;
+                        health.poison();
+                        return Err(lost);
+                    }
+                    Ok(InputProgress::Quiet) => {}
+                }
+            }
+        }
+        self.failure(health, error)
+    }
     pub(super) fn progress(&mut self, health: &mut ServiceHealth) -> Result<()> {
         self.captured_progress(health)?;
         ensure!(
@@ -1143,9 +1163,19 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn consume_routed_capture(&mut self) -> Result<()> {
-        // The router already admitted and submitted this exact image. Its
-        // interpretation does not read the tablet a second time.
+    pub(super) fn opened_capture_deadline(&self) -> Result<Instant> {
+        ensure!(
+            self.opened_output.is_some(),
+            "Reader destination is not bound"
+        );
+        let deadline = self.deadline.context("Reader capture already consumed")?;
+        before(deadline)?;
+        Ok(deadline)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn consume_opened_capture(&mut self) -> Result<()> {
+        // Capture delivery was checked before opening the destination.
         ensure!(
             self.opened_output.is_some() && self.deadline.take().is_some(),
             "shared Reader capture was not active"
@@ -1177,10 +1207,11 @@ impl ResidentSourceOwner {
         let result = self.progress(health);
         let canceled = result.is_err() && self.canceled() && !self.fatal && !health.failed();
         #[cfg(feature = "installed-resident-output")]
-        let retained = self
-            .opened_output
-            .as_ref()
-            .is_some_and(|output| output.answer_retained);
+        let retained = !self.canceled
+            && self
+                .opened_output
+                .as_ref()
+                .is_some_and(|output| output.answer_retained);
         #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
             if result.is_ok() && save.pending.is_some() {
@@ -1360,7 +1391,7 @@ impl ResidentSourceOwner {
                     reconnect_end,
                 );
             if let Err(error) = result {
-                return self.failure(health, error);
+                return self.read_failure(health, error);
             }
             self.reconnect = false;
         }
@@ -1392,7 +1423,7 @@ impl ResidentSourceOwner {
                 Ok(facts)
             }
             Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
-            Err(error) => self.failure(health, error),
+            Err(error) => self.read_failure(health, error),
         }
     }
     fn output_capture(
@@ -1538,7 +1569,7 @@ impl ResidentSourceOwner {
             self.opened_output.is_none(),
             "Buddy page already opened for this request"
         );
-        let end = self.deadline.context("Resident source deadline absent")?;
+        let end = self.check_source_delivery(health)?;
         let placement = self
             .place_output(
                 health,
@@ -1583,18 +1614,27 @@ impl ResidentSourceOwner {
     }
 
     fn check_opened_binding(
-        &self,
+        &mut self,
         ledger: &crate::conversation::Ledger,
         binding: &crate::conversation::HistoricalPageAssociation,
     ) -> Result<()> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
         let receipt = binding.receipt();
-        ensure!(
-            matches!(ledger.inspect_page_association(receipt.conversation, receipt.observed_document, receipt.observed_page)?,
-                HistoricalCandidate(current) if current.binding_revision() == binding.binding_revision()),
-            "opened Buddy page binding changed"
-        );
-        Ok(())
+        match ledger.inspect_page_association(
+            receipt.conversation,
+            receipt.observed_document,
+            receipt.observed_page,
+        )? {
+            HistoricalCandidate(current)
+                if current.binding_revision() == binding.binding_revision() =>
+            {
+                Ok(())
+            }
+            _ => {
+                self.foreground_interrupted = true;
+                anyhow::bail!("opened Buddy page binding changed")
+            }
+        }
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -2060,7 +2100,7 @@ impl ResidentSourceOwner {
                 .unwrap()
                 .delivery(health, self.input.as_mut().unwrap(), end);
         if let Err(error) = delivery {
-            return self.failure(health, error);
+            return self.read_failure(health, error);
         }
         let observed = self.output_observe(health, end)?;
         if already_open && observed != target {
@@ -2120,7 +2160,7 @@ impl ResidentSourceOwner {
             end,
         );
         if let Err(error) = final_admission {
-            return self.failure(health, error);
+            return self.read_failure(health, error);
         }
         let final_target = self.output_observe(health, end)?;
         if already_open && final_target != target {

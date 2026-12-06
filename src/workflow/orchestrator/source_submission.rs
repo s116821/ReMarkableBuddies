@@ -80,17 +80,21 @@ impl<M: LLMEngine> Orchestrator<M> {
             !png.is_empty() && png.len() <= 8 * 1024 * 1024,
             "Invalid source submission image"
         );
-        let deadline = self
+        let owner = self
             .workflow
             .resident_source
             .as_mut()
-            .context("Installed source owner unavailable")?
-            .check_source_delivery(
+            .context("Installed source owner unavailable")?;
+        let deadline = if interpret_reader {
+            owner.opened_capture_deadline()?
+        } else {
+            owner.check_source_delivery(
                 self.workflow
                     .service_health
                     .as_mut()
                     .context("Installed source health unavailable")?,
-            )?;
+            )?
+        };
         if self.workflow.opened_submission().is_none() {
             self.require_same_resident_source(deadline)?;
         }
@@ -257,7 +261,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             storage::{Namespace, Uuid},
         };
 
-        let canceled = self.workflow.input_failed() && !self.workflow.runtime_failed();
+        let foreground_lost = self
+            .workflow
+            .resident_source
+            .as_ref()
+            .is_some_and(|owner| owner.opened_foreground_interrupted());
+        let canceled =
+            self.workflow.input_failed() && !foreground_lost && !self.workflow.runtime_failed();
         let outcome = if canceled {
             Outcome::Canceled
         } else {
@@ -401,6 +411,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             vec![],
         )?;
         if !canceled
+            && !foreground_lost
             && !self.workflow.runtime_failed()
             && !self
                 .workflow

@@ -357,7 +357,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .resident_source
                     .as_mut()
                     .context("opened Reader source absent")?
-                    .consume_routed_capture()?;
+                    .consume_opened_capture()?;
                 proposed
             }
             FirstReading::Images(images) => {
@@ -670,7 +670,15 @@ impl<M: LLMEngine> Orchestrator<M> {
         }
         if !verification {
             source.check_file()?;
-            self.workflow.deliver_reader_acquisition()?;
+            if source.book.is_none() && self.workflow.opened_submission().is_some() {
+                self.workflow
+                    .resident_source
+                    .as_mut()
+                    .context("opened Reader source absent")?
+                    .consume_opened_capture()?;
+            } else {
+                self.workflow.deliver_reader_acquisition()?;
+            }
         }
         let workflow = RefCell::new(&mut self.workflow);
         let store = self.ledger.store();

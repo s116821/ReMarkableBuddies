@@ -1021,7 +1021,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             runtime.capture(self.ledger.store(), &targets, &mut || {
                 attempt
                     .check_selected()
-                    .and_then(|_| self.workflow.check_request_progress())
+                    .and_then(|_| self.workflow.check_captured_reader_progress())
                     .map_err(|_| crate::handwriting::ContextFailure::Canceled)
             })
         });
@@ -1037,7 +1037,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             "handwriting context unavailable"
         );
 
-        self.workflow.check_request_progress()?;
+        self.workflow.check_captured_reader_progress()?;
         Ok(images)
     }
 
