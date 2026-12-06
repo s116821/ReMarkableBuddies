@@ -471,9 +471,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                     }
                     SourceIntent::Reader { reading } => {
                         if interpret_reader {
-                            reader_reading = Some(reading.ok_or_else(|| {
-                                source_submission::RefusedSubmission(AttemptReason::UnclearRequest)
-                            })?);
+                            reader_reading = Some(reading.ok_or(
+                                source_submission::RefusedSubmission(AttemptReason::UnclearRequest),
+                            )?);
                         }
                     }
                     SourceIntent::WriterCurrentPage { request, .. } => {
