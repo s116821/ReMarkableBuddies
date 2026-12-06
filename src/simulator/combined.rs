@@ -1907,6 +1907,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         EditBeforeDispatch,
         EditDuringAnswer,
         RevisitDuringAnswer,
+        RevisitEditedDuringAnswer,
         CancelDuringAnswer,
         ForeignSource,
         StaleVisit,
@@ -1926,6 +1927,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         Case::EditBeforeDispatch,
         Case::EditDuringAnswer,
         Case::RevisitDuringAnswer,
+        Case::RevisitEditedDuringAnswer,
         Case::CancelDuringAnswer,
         Case::ForeignSource,
         Case::StaleVisit,
@@ -1999,7 +2001,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         }
         let switch_on = match case {
             Case::DepartOnRead(n) => Some(n),
-            Case::RevisitDuringAnswer => Some(3),
+            Case::RevisitDuringAnswer | Case::RevisitEditedDuringAnswer => Some(3),
             Case::DifferentSession | Case::IncompleteObservation => Some(1),
             _ => None,
         };
@@ -2015,12 +2017,19 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 | Case::DepartDuringAnswer
                 | Case::EditBeforeDispatch
                 | Case::EditDuringAnswer
-                | Case::RevisitDuringAnswer
+                | Case::RevisitEditedDuringAnswer
                 | Case::StaleContent
         );
         let canceled = matches!(case, Case::CancelDuringAnswer);
-        let edited = matches!(case, Case::EditBeforeDispatch | Case::EditDuringAnswer);
-        let revisited = matches!(case, Case::RevisitDuringAnswer);
+        let edited = matches!(
+            case,
+            Case::EditBeforeDispatch | Case::EditDuringAnswer | Case::RevisitEditedDuringAnswer
+        );
+        let revisited = matches!(
+            case,
+            Case::RevisitDuringAnswer | Case::RevisitEditedDuringAnswer
+        );
+        let confirmed = matches!(case, Case::RevisitDuringAnswer);
         let at_provider = Arc::new(AtomicBool::new(false));
         let on_source_read = at_provider.clone();
         let expected_other_page = (!revisited
@@ -2039,6 +2048,10 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 if revisited {
                     let mut original = state.clone();
                     original.owner.visit = "reopened A".into();
+                    if edited {
+                        original.seal = "independently edited".into();
+                        original.content.unrelated = "user edit".into();
+                    }
                     return_page = Some(original);
                 }
                 *state = other_page.clone();
@@ -2069,7 +2082,9 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         };
         let result =
             dispatch.answer_typed_followup(&ledger, &mut model, saved, supplied, &mut page);
-        if retained {
+        if confirmed {
+            assert_eq!(result?, TypedReplyDelivery::Confirmed, "{case:?}");
+        } else if retained {
             assert_eq!(result?, TypedReplyDelivery::AwaitingPage, "{case:?}");
         } else {
             assert!(result.is_err(), "{case:?}");
@@ -2080,6 +2095,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 | Case::DepartDuringAnswer
                 | Case::EditDuringAnswer
                 | Case::RevisitDuringAnswer
+                | Case::RevisitEditedDuringAnswer
                 | Case::CancelDuringAnswer
         );
         if let Some(expected) = expected_other_page {
@@ -2097,8 +2113,11 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
             if presented_question {
                 let exchange = actual.content.exchanges.remove(0);
                 assert_eq!(exchange.id, user.exchange);
-                assert_eq!(exchange.turns.len(), 1);
+                assert_eq!(exchange.turns.len(), 1 + usize::from(confirmed));
                 assert_eq!(exchange.turns[0].text, "double that");
+                if confirmed {
+                    assert_eq!(exchange.turns[1].text, "8");
+                }
                 if !edited {
                     assert_ne!(actual.seal, before.seal);
                     actual.seal = before.seal.clone();
@@ -2106,14 +2125,18 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
             }
             assert_eq!(actual, expected, "{case:?}");
         }
-        assert_eq!(page.calls, usize::from(presented_question), "{case:?}");
+        assert_eq!(
+            page.calls,
+            usize::from(presented_question) + usize::from(confirmed),
+            "{case:?}"
+        );
         assert!(page.pair_operation.is_none(), "{case:?}");
         assert_eq!(
             model.seen.len(),
-            usize::from(retained || canceled),
+            usize::from(retained || confirmed || canceled),
             "{case:?}"
         );
-        if retained {
+        if retained || confirmed {
             let payload = model.seen[0]
                 .0
                 .iter()
@@ -2161,20 +2184,28 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 _ => None,
             })
             .collect();
-        if retained {
+        if retained || confirmed {
             let [answer] = answers.as_slice() else {
                 panic!("expected one retained answer for {case:?}");
             };
             assert_eq!(answer.conversation, conversation);
             assert_eq!(answer.text.as_deref(), Some("8"));
-            assert_eq!(
-                answer.outcome,
-                Outcome::AwaitingPage {
-                    document: original.document,
-                    page: original.page
-                }
-            );
-            assert!(answer.completion.is_none());
+            if confirmed {
+                assert_eq!(answer.outcome, Outcome::Completed);
+                let receipt = answer.completion.as_ref().expect("verified answer receipt");
+                assert_eq!(receipt.observation, page.observe_source()?);
+                assert_eq!(receipt.observation.visit, "reopened A");
+                assert_eq!(receipt.native_operation, user.exchange);
+            } else {
+                assert_eq!(
+                    answer.outcome,
+                    Outcome::AwaitingPage {
+                        document: original.document,
+                        page: original.page,
+                    }
+                );
+                assert!(answer.completion.is_none());
+            }
             let original_owner = if revisited || edited {
                 &page.state.owner
             } else {

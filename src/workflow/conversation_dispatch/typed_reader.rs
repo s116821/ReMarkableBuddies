@@ -1,4 +1,4 @@
-use super::{identifies_page_revision, same_page_visit, Dispatch, RequestScope};
+use super::{identifies_page_revision, same_page_visit, Dispatch, OutputPage, RequestScope};
 use crate::{
     conversation::{
         AttemptReason, ExpectedHeads, HistoricalPageAssociationInspection, Ledger, Mode, Outcome,
@@ -143,7 +143,7 @@ impl Dispatch<'_> {
                 scope.source = current;
                 Some(shown)
             } else if scope.confirms_foreground_change(composer_bound, &current) {
-                None
+                Some(shown)
             } else {
                 return Err(PageFailure::Unconfirmed(anyhow::anyhow!(
                     "submitted question lost its page confirmation"
@@ -154,25 +154,20 @@ impl Dispatch<'_> {
             None
         };
 
-        // The saved request may finish after losing foreground write authority.
-        // Once lost, this attempt will not write even if the page is revisited.
-        let mut placement_lost = shown.is_none();
         let received = self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
-            let current = page.observe_source()?;
-            placement_lost |= current != scope.source;
-            Ok(current)
+            page.observe_source()
         });
-        let pending = match received {
+        let mut pending = match received {
             Ok(answer) => answer,
             Err(error) => {
-                if placement_lost {
-                    return Err(error);
-                }
                 let (Some(feedback), Some(shown)) =
                     (error.downcast_ref::<SavedProviderFeedback>(), shown)
                 else {
                     return Err(error);
                 };
+                if !shown.matches_source(&scope.source) {
+                    return Err(error);
+                }
                 if let Err(display) =
                     feedback.present(ledger, &scope, generation, binding_head, shown, page)
                 {
@@ -199,7 +194,21 @@ impl Dispatch<'_> {
         let current = page.observe_source()?;
         let changed = scope.confirms_foreground_change(composer_bound, &current);
         ensure!(changed || current == scope.source, "request visit changed");
-        if placement_lost || changed {
+        let destination = match shown {
+            Some(shown)
+                if (current.document, current.page)
+                    == (scope.source.document, scope.source.page)
+                    && current.order_revision == scope.source.order_revision =>
+            {
+                let fresh = page.observe()?;
+                (fresh.matches_source(&current)
+                    && fresh.seal == shown.seal
+                    && fresh.content == shown.content)
+                    .then_some(fresh)
+            }
+            _ => None,
+        };
+        let Some(destination) = destination else {
             ledger.store().with_current_heads(
                 generation,
                 Namespace::Conversation,
@@ -223,12 +232,11 @@ impl Dispatch<'_> {
                 retained,
             )?;
             return Ok(TypedReplyDelivery::AwaitingPage);
-        }
-        let shown = shown.context("submitted question presentation missing")?;
-        ensure!(
-            current == scope.source && shown.matches_source(&current),
-            "typed reply destination changed"
-        );
+        };
+        // Pin the verified current visit for the conditional write and its
+        // readback. The original conversation and exchange stay unchanged.
+        scope.source = current;
+        pending.page = OutputPage::AfterTypedReply(scope.source.clone());
         let reply = PresentedTurn {
             id: draft.id,
             revision: draft_revision,
@@ -239,12 +247,12 @@ impl Dispatch<'_> {
                 .to_owned(),
             about: None,
         };
-        let mut expected = shown.content.clone();
+        let mut expected = destination.content.clone();
         expected.exchanges[0].turns.push(reply);
         let edit = Edit {
             operation,
             action: EditAction::PresentAnswer,
-            before: shown,
+            before: destination,
             expected,
         };
         let displayed = apply_edit(
