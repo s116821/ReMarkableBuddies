@@ -200,7 +200,31 @@ impl std::fmt::Display for NoOpenDocument {
 }
 
 fn require_open_document(settings: &Path, session: &str) -> Result<String> {
-    last_open(settings)?.with_context(|| NoOpenDocument {
+    if let Some(document) = last_open(settings)? {
+        return Ok(document);
+    }
+    // Only a closed notebook needs a new, session-checked reading. Keep
+    // ordinary page observation on its existing fast path.
+    read_document_in_session(settings, session, || {
+        session_matches(Path::new("/proc"), session)
+    })
+}
+
+pub(crate) fn read_document_in_session(
+    settings: &Path,
+    session: &str,
+    mut session_is_current: impl FnMut() -> Result<bool>,
+) -> Result<String> {
+    ensure!(
+        session_is_current()?,
+        "Native session changed before reading LastOpen"
+    );
+    let document = last_open(settings)?;
+    ensure!(
+        session_is_current()?,
+        "Native session changed while reading LastOpen"
+    );
+    document.with_context(|| NoOpenDocument {
         session: session.to_owned(),
     })
 }

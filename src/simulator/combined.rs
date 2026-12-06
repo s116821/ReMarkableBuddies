@@ -1907,6 +1907,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         CloseOnRead(usize),
         CloseDuringAnswer,
         ClosedInDifferentSession,
+        RestartWhileClosing,
         EditBeforeDispatch,
         EditDuringAnswer,
         RevisitDuringAnswer,
@@ -1936,6 +1937,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         Case::CloseOnRead(2),
         Case::CloseDuringAnswer,
         Case::ClosedInDifferentSession,
+        Case::RestartWhileClosing,
         Case::EditBeforeDispatch,
         Case::EditDuringAnswer,
         Case::RevisitDuringAnswer,
@@ -2061,17 +2063,24 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
             }
             if matches!(case, Case::CloseOnRead(n) if reads >= n)
                 || (answering && matches!(case, Case::CloseDuringAnswer))
-                || matches!(case, Case::ClosedInDifferentSession)
+                || matches!(
+                    case,
+                    Case::ClosedInDifferentSession | Case::RestartWhileClosing
+                )
             {
                 let session = if matches!(case, Case::ClosedInDifferentSession) {
                     "restarted-session".to_owned()
                 } else {
                     state.owner.session.clone()
                 };
-                return crate::device::native_page::observed_owner(
-                    settings.parent().unwrap(),
+                let mut checks = 0;
+                return crate::device::native_page::read_document_in_session(
                     &settings,
-                    session,
+                    &session,
+                    || {
+                        checks += 1;
+                        Ok(!matches!(case, Case::RestartWhileClosing) || checks == 1)
+                    },
                 )
                 .map(|_| ());
             }
