@@ -1,5 +1,7 @@
 //! Classify the current handwritten submission from the ordinary resident input.
-use super::source_recognition::{parse_source_submission, routing_prompt, SourceIntent};
+use super::source_recognition::{
+    parse_source_submission, routing_prompt, routing_with_reader_prompt, SourceIntent,
+};
 use super::{Dispatch, ModelContent, Orchestrator};
 use crate::{
     conversation::{target, AttemptReason, ContextBudget, Outcome, ResidentSourceCapture},
@@ -33,6 +35,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         capture: &ResidentSourceCapture,
         dispatch: &Dispatch<'_>,
         opened: Option<&mut OpenedRequest>,
+        interpret_reader: bool,
     ) -> Result<(SourceIntent, Option<String>)> {
         dispatch.require_ledger(&self.ledger)?;
         let association = self
@@ -92,15 +95,79 @@ impl<M: LLMEngine> Orchestrator<M> {
             self.require_same_resident_source(deadline)?;
         }
 
+        let handwriting = if interpret_reader {
+            self.handwriting.as_ref().map(|runtime| {
+                runtime.capture(
+                    self.ledger.store(),
+                    &[crate::storage::digest(png)].into_iter().collect(),
+                    &mut || {
+                        self.workflow
+                            .check_request_progress()
+                            .map_err(|_| crate::handwriting::ContextFailure::Canceled)
+                    },
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(failure) = handwriting
+            .as_ref()
+            .and_then(|capture| capture.failure.as_ref())
+        {
+            use crate::handwriting::ContextFailure;
+            match failure {
+                ContextFailure::Canceled => {
+                    self.workflow.check_request_progress()?;
+                    anyhow::bail!("Handwriting context capture canceled");
+                }
+                ContextFailure::Storage => anyhow::bail!("Handwriting context storage unavailable"),
+                ContextFailure::Invalid
+                | ContextFailure::Stale
+                | ContextFailure::Conflict
+                | ContextFailure::Unavailable => {
+                    log::debug!(
+                        "Optional Reader handwriting examples unavailable for shared submission"
+                    );
+                }
+            }
+        }
+        let handwriting_context = handwriting
+            .as_ref()
+            .filter(|capture| capture.failure.is_none())
+            .and_then(|capture| capture.context.as_deref());
+        let destination = dispatch.config.export_destination();
+        let prompt = if interpret_reader {
+            let targets = self.ledger.store().source_target_generation()?.is_some();
+            let mut reading = super::ordinary_pdf::analysis_prompt(true, targets, true);
+            if targets {
+                reading.push('\n');
+                reading.push_str(crate::conversation::target::GEOMETRY_CONTRACT);
+            }
+            routing_with_reader_prompt(destination, &reading)
+        } else {
+            routing_prompt(destination)
+        };
         let reply = {
             let model = ModelContent(&mut self.llm);
             model.0.clear_content();
-            let destination = dispatch.config.export_destination();
-            model.0.add_text_content(&routing_prompt(destination));
+            if let Some(context) = handwriting_context {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                let parts = crate::handwriting::runtime::researched_reader_payload(
+                    &prompt,
+                    false,
+                    &[STANDARD.encode(png)],
+                    context,
+                )?;
+                crate::handwriting::runtime::send_parts(model.0, &parts);
+            } else {
+                model.0.add_text_content(&prompt);
+            }
             if let Some((_, _, Some(context))) = &history {
                 model.0.add_text_content(context);
             }
-            model.0.add_png_content(png);
+            if handwriting_context.is_none() {
+                model.0.add_png_content(png);
+            }
             if let Some(request) = opened {
                 request.routing_source = Some(capture.clone());
             }
@@ -162,7 +229,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 *target = candidate;
             }
-            SourceIntent::Reader
+            SourceIntent::Reader { .. }
             | SourceIntent::Unresolved
             | SourceIntent::MissingCircledTarget { .. } => {}
         }

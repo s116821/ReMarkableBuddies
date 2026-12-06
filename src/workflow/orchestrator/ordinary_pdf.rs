@@ -40,6 +40,31 @@ type Acquisition = (AcquiredEvidence, Result<Option<OrdinaryBookSource>>);
 
 const QUESTION_VERIFICATION_SCOPE: &str = "Use the page layout to distinguish the handwritten request from its subject. A circle, outline, or highlight can mark the material the request refers to. When a separate question is written nearby, transcribe only that question, even when it refers to the marked content as 'this'. A marked equation, label, or passage is source material even when handwritten. If the request itself is inside the outline, transcribe only the writing that forms the request. Report unclear if you cannot distinguish the request from its subject.";
 
+pub(super) fn analysis_prompt(source_page: bool, targets: bool, single_pass: bool) -> String {
+    let mut prompt = format!(
+        "{}\n{INTENT_INSTRUCTIONS}\nTranscribe and locate the request only. Use ANSWER: Deferred as the format placeholder. The actual answer is generated later.",
+        ANALYSIS_PROMPT.replace(
+            "QUESTION: [question]\n",
+            "QUESTION: [question]\nREQUEST_WEB_JSON: [one intent metadata JSON object]\n",
+        )
+    );
+    if source_page {
+        prompt.push_str(&format!("\n{MARKED_QUESTION_PROMPT}\nIf a readable marked fragment has no usable selection, retain it with ANSWER: NONE. Otherwise use ANSWER: Deferred."));
+    }
+    if !targets {
+        prompt.push_str(&format!("\n{SOURCE_SUBJECT_PROMPT}"));
+    }
+    if single_pass {
+        prompt.push_str(&format!("\n{QUESTION_VERIFICATION_SCOPE}\nDo not guess missing words. If a clearly readable handwritten question with its own question mark has a missing or ambiguous selection, return its QUESTION, QUESTION_BOX, HANDWRITTEN_QUESTION_MARK: present and REQUEST_WEB_JSON, followed by the separator and ANSWER: NONE. Omit selection fields in that case. Use standalone NONE when there is no usable question to retain."));
+    }
+    prompt
+}
+
+enum FirstReading {
+    Images(Vec<Vec<u8>>),
+    Shared(String),
+}
+
 pub(super) fn acquire(
     workflow: &mut Workflow,
     local: Option<&Dispatch<'_>>,
@@ -258,7 +283,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             dispatch,
             search,
-            images,
+            FirstReading::Images(images),
         )?;
         self.ordinary_book_cache = cache;
         Ok(())
@@ -268,6 +293,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         &mut self,
         attempt: &mut Attempt,
         dispatch: &Dispatch<'_>,
+        reading: Option<String>,
     ) -> Result<()> {
         dispatch.require_ledger(&self.ledger)?;
         let mut prepared = attempt.capture_pdf_reading(&self.ledger)?;
@@ -277,7 +303,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             .as_ref()
             .context("Resident Reader owner absent")?
             .ordinary_book_deadline()?;
-        let images = self.prepare_model_images(attempt)?;
+        let reading = match reading {
+            Some(reading) => FirstReading::Shared(reading),
+            None => FirstReading::Images(self.prepare_model_images(attempt)?),
+        };
         self.run_ordinary_source(
             attempt,
             &mut prepared,
@@ -287,7 +316,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             dispatch,
             Some(OrdinarySearch::for_installed_page()),
-            images,
+            reading,
         )
     }
 
@@ -298,29 +327,29 @@ impl<M: LLMEngine> Orchestrator<M> {
         source: &OrdinarySource<'_>,
         dispatch: &Dispatch<'_>,
         search: Option<OrdinarySearch<'_>>,
-        images: Vec<Vec<u8>>,
+        reading: FirstReading,
     ) -> Result<()> {
         let policy = dispatch.config.research_policy_snapshot()?.policy();
-        let prompt = format!(
-            "{}\n{INTENT_INSTRUCTIONS}\nTranscribe and locate the request only. Use ANSWER: Deferred as the format placeholder. The actual answer is generated later from verified context.",
-            ANALYSIS_PROMPT.replace(
-                "QUESTION: [question]\n",
-                "QUESTION: [question]\nREQUEST_WEB_JSON: [one intent metadata JSON object]\n",
-            )
-        );
         let source_page = attempt.current_reader_answer_page().is_none();
-        let prompt = if source_page {
-            format!("{prompt}\n{MARKED_QUESTION_PROMPT}\nIf a readable marked fragment has no usable selection, retain it with ANSWER: NONE. Otherwise use ANSWER: Deferred.")
-        } else {
-            prompt
+        let single_pass =
+            source_page && source.book.is_none() && self.workflow.opened_submission().is_some();
+        let proposed = match reading {
+            FirstReading::Shared(proposed) => {
+                ensure!(
+                    single_pass,
+                    "Shared Reader reading has no opened conversation"
+                );
+                source.require_current(&mut self.workflow)?;
+                prepared.with_current(self.ledger.store(), || Ok(()))?;
+                self.workflow.deliver_reader_acquisition()?;
+                proposed
+            }
+            FirstReading::Images(images) => {
+                let prompt =
+                    analysis_prompt(source_page, attempt.source_target_enabled(), single_pass);
+                self.read_ordinary_source(attempt, prepared, source, &prompt, images, false)?
+            }
         };
-        let prompt = if attempt.source_target_enabled() {
-            prompt
-        } else {
-            format!("{prompt}\n{SOURCE_SUBJECT_PROMPT}")
-        };
-        let proposed =
-            self.read_ordinary_source(attempt, prepared, source, &prompt, images, false)?;
         if proposed.trim().eq_ignore_ascii_case("NONE") {
             source.require_current(&mut self.workflow)?;
             prepared.with_current(self.ledger.store(), || Ok(()))?;
@@ -357,8 +386,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                     prepared,
                     source,
                     marked,
-                    AttemptReason::NoSelection,
+                    if single_pass {
+                        AttemptReason::UnclearRequest
+                    } else {
+                        AttemptReason::NoSelection
+                    },
+                    !single_pass,
                 );
+            }
+            (Err(_), None) if single_pass => {
+                return Err(RefusedSubmission(AttemptReason::NoSelection).into())
             }
             (Err(error), None) => return Err(error),
         };
@@ -371,56 +408,71 @@ impl<M: LLMEngine> Orchestrator<M> {
             "Reader question bounds invalid"
         );
 
-        // The independent reader receives the acknowledged images again and
-        // none of the first reply, geometry or web-intent claims.
-        let verification = attempt.images(&self.ledger)?;
-        let verification = self.read_ordinary_source(
-            attempt,
-            prepared,
-            source,
-            &format!("{QUESTION_VERIFICATION_SCOPE}\n{VERIFY_PROMPT}\n{INTENT_INSTRUCTIONS}"),
-            verification,
-            true,
-        );
-        let agreement = match (verification, &marked) {
-            (Ok(verified), _) => reader_intent::parse_verification_response(&verified)
-                .and_then(|reading| reader_intent::agree(analysis, reading)),
-            (Err(error), Some(marked)) if error.is::<crate::llm::ProviderRefused>() => {
-                return self.preserve_ordinary_marked_question(
-                    attempt,
-                    prepared,
-                    source,
-                    marked,
-                    AttemptReason::ProviderFailure,
-                );
+        let intent = if single_pass {
+            ensure!(
+                analysis.question() == result.question,
+                "Reader question changed during parsing"
+            );
+            if analysis.intent() == Intent::Unclear {
+                return Err(RefusedSubmission(AttemptReason::UnclearRequest).into());
             }
-            (Err(error), _) => return Err(error),
-        };
-        let agreement = match agreement {
-            Ok(value) => value,
-            Err(error) => {
-                let reason = match error {
-                    reader_intent::Refusal::TranscriptionDisagreement => {
-                        AttemptReason::TranscriptionDisagreement
-                    }
-                    reader_intent::Refusal::Unclear
-                    | reader_intent::Refusal::IntentDisagreement => AttemptReason::UnclearRequest,
-                    _ if marked.is_some() => AttemptReason::NoSelection,
-                    _ => return Err(error.into()),
-                };
-                if let Some(marked) = &marked {
+            analysis.intent()
+        } else {
+            // The independent reader receives the acknowledged images again and
+            // none of the first reply, geometry or web-intent claims.
+            let verification = attempt.images(&self.ledger)?;
+            let verification = self.read_ordinary_source(
+                attempt,
+                prepared,
+                source,
+                &format!("{QUESTION_VERIFICATION_SCOPE}\n{VERIFY_PROMPT}\n{INTENT_INSTRUCTIONS}"),
+                verification,
+                true,
+            );
+            let agreement = match (verification, &marked) {
+                (Ok(verified), _) => reader_intent::parse_verification_response(&verified)
+                    .and_then(|reading| reader_intent::agree(analysis, reading)),
+                (Err(error), Some(marked)) if error.is::<crate::llm::ProviderRefused>() => {
                     return self.preserve_ordinary_marked_question(
-                        attempt, prepared, source, marked, reason,
+                        attempt,
+                        prepared,
+                        source,
+                        marked,
+                        AttemptReason::ProviderFailure,
+                        true,
                     );
                 }
-                return Err(RefusedSubmission(reason).into());
-            }
+                (Err(error), _) => return Err(error),
+            };
+            let agreement = match agreement {
+                Ok(value) => value,
+                Err(error) => {
+                    let reason = match error {
+                        reader_intent::Refusal::TranscriptionDisagreement => {
+                            AttemptReason::TranscriptionDisagreement
+                        }
+                        reader_intent::Refusal::Unclear
+                        | reader_intent::Refusal::IntentDisagreement => {
+                            AttemptReason::UnclearRequest
+                        }
+                        _ if marked.is_some() => AttemptReason::NoSelection,
+                        _ => return Err(error.into()),
+                    };
+                    if let Some(marked) = &marked {
+                        return self.preserve_ordinary_marked_question(
+                            attempt, prepared, source, marked, reason, true,
+                        );
+                    }
+                    return Err(RefusedSubmission(reason).into());
+                }
+            };
+            ensure!(
+                agreement.question() == result.question,
+                "Verified Reader question changed"
+            );
+            agreement.intent()
         };
-        ensure!(
-            agreement.question() == result.question,
-            "Verified Reader question changed"
-        );
-        let directive = match agreement.intent() {
+        let directive = match intent {
             Intent::NoInternet => {
                 crate::conversation::receiving::memory::research::ResearchDirective::NoInternet
             }
@@ -436,7 +488,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             result.target.as_ref(),
             Some(&result.selection),
             prepared,
-            marked.as_ref().map(|marked| marked.region),
+            marked
+                .as_ref()
+                .filter(|_| !single_pass)
+                .map(|marked| marked.region),
         )?;
         #[cfg(test)]
         super::researched_fixture::after_ordinary_pdf_interpret(&self.ledger, &attempt.user)?;
@@ -495,15 +550,16 @@ impl<M: LLMEngine> Orchestrator<M> {
         source: &OrdinarySource<'_>,
         marked: &MarkedFragment,
         reason: AttemptReason,
+        retain_mark: bool,
     ) -> Result<()> {
         source.require_current(&mut self.workflow)?;
         let (head, _) = attempt.interpret_ordinary_pdf(
             &self.ledger,
             &marked.text,
-            marked.target.as_ref(),
+            marked.target.as_ref().filter(|_| retain_mark),
             None,
             prepared,
-            Some(marked.region),
+            retain_mark.then_some(marked.region),
         )?;
         let current = head.capture_interpreted(&self.ledger, &attempt.user)?;
         if self.workflow.opened_submission().is_some() {

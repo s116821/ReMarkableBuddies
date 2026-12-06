@@ -429,6 +429,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let _ = local;
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let mut reader_reading = None;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         if let (Some(dispatch), super::AcquiredEvidence::ResidentHistorical(capture)) =
             (local, &acquired)
         {
@@ -436,8 +438,18 @@ impl<M: LLMEngine> Orchestrator<M> {
                 && dispatch.shared_source_writer_enabled()
             {
                 use source_recognition::SourceIntent;
-                let (intent, guidance) =
-                    self.classify_source_submission(capture, dispatch, opened.as_deref_mut())?;
+                let interpret_reader = self.workflow.opened_submission().is_some_and(|binding| {
+                    let receipt = binding.receipt();
+                    receipt.observed_document != capture.document()
+                        || receipt.observed_page != capture.page()
+                }) && dispatch.config.reader_enabled()
+                    && observed_book.as_ref().is_ok_and(Option::is_none);
+                let (intent, guidance) = self.classify_source_submission(
+                    capture,
+                    dispatch,
+                    opened.as_deref_mut(),
+                    interpret_reader,
+                )?;
                 if let (Some(opened), Some((request, stage))) =
                     (opened.as_deref_mut(), intent.writer_exchange())
                 {
@@ -447,7 +459,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     opened.request = Some(request.to_owned());
                 }
                 match intent {
-                    SourceIntent::Reader if !dispatch.config.reader_enabled() => {
+                    SourceIntent::Reader { .. } if !dispatch.config.reader_enabled() => {
                         if let Some(request) = opened {
                             request.mode = crate::conversation::Mode::Reader;
                             return Err(source_submission::RefusedSubmission(
@@ -457,7 +469,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                         }
                         return Ok(());
                     }
-                    SourceIntent::Reader => {}
+                    SourceIntent::Reader { reading } => {
+                        if interpret_reader {
+                            reader_reading = Some(reading.ok_or_else(|| {
+                                source_submission::RefusedSubmission(AttemptReason::UnclearRequest)
+                            })?);
+                        }
+                    }
                     SourceIntent::WriterCurrentPage { request, .. } => {
                         return self.run_resident_current_page_writer(
                             request, guidance, capture, dispatch, None,
@@ -566,7 +584,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             ),
             None if self.workflow.uses_installed_reader_history() && attempt.resident_output() => {
                 if let Some(dispatch) = local {
-                    self.run_ordinary_captured_page(&mut attempt, dispatch)
+                    self.run_ordinary_captured_page(&mut attempt, dispatch, reader_reading)
                 } else {
                     self.run_prepared(&mut attempt)
                 }
