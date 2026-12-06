@@ -852,10 +852,7 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
         anyhow::bail!("Expected one interpretation and one captured-page answer");
     };
     let frame: Value = serde_json::from_str(&answer.0[1])?;
-    assert_eq!(
-        frame["context"]["research"]["disabled_reason"],
-        "request-no-internet"
-    );
+    assert_eq!(frame["research"]["disabled_reason"], "request-no-internet");
     let request = &frame["context"]["request_context"];
     assert_eq!(
         request["request"]["text"],
