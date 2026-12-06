@@ -113,6 +113,11 @@ impl Ledger {
 
     fn validate_composer_draft(&self, user: &Turn, draft: &str) -> Result<()> {
         ensure!(
+            draft.len() <= super::MAX_REQUEST_BYTES,
+            "typed request exceeds {} UTF-8 bytes",
+            super::MAX_REQUEST_BYTES
+        );
+        ensure!(
             !draft.trim().is_empty() && !draft.contains('\0'),
             "invalid submitted composer text"
         );
