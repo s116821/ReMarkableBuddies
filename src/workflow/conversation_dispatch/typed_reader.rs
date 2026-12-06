@@ -186,9 +186,9 @@ impl Dispatch<'_> {
             .0
             .first()
             .context("conversation revision missing")?;
-        let current = page.observe_source().map_err(|error| {
-            PageFailure::Unconfirmed(error).record(ledger, &pending.root, &pending.revision, &draft)
-        })?;
+        // Observe before any answer effect. An unavailable observation leaves
+        // the saved draft intact without recording an uncertain native write.
+        let current = page.observe_source()?;
         let departed = scope.confirms_departure(composer_bound, &current);
         if shown.is_none() || departed {
             ensure!(departed || current == scope.source, "request visit changed");
@@ -217,12 +217,10 @@ impl Dispatch<'_> {
             return Ok(TypedReplyDelivery::AwaitingPage);
         }
         let shown = shown.context("submitted question presentation missing")?;
-        if current != scope.source || !shown.matches_source(&current) {
-            return Err(PageFailure::Unconfirmed(anyhow::anyhow!(
-                "typed reply destination changed"
-            ))
-            .record(ledger, &pending.root, &pending.revision, &draft));
-        }
+        ensure!(
+            current == scope.source && shown.matches_source(&current),
+            "typed reply destination changed"
+        );
         let reply = PresentedTurn {
             id: draft.id,
             revision: draft_revision,
