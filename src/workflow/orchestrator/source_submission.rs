@@ -86,7 +86,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             .as_mut()
             .context("Installed source owner unavailable")?;
         let deadline = if interpret_reader {
-            owner.opened_capture_deadline()?
+            owner.opened_request_deadline()?
         } else {
             owner.check_source_delivery(
                 self.workflow
