@@ -692,8 +692,9 @@ pub(super) fn check_typed_reader_on_bound_page(
             assert_eq!(
                 history
                     .iter()
-                    .any(|turn| turn["role"] == "assistant" && turn["text"] == answer),
-                included
+                    .filter(|turn| turn["role"] == "assistant" && turn["text"] == answer)
+                    .count(),
+                usize::from(included)
             );
         }
         assert_eq!(frame["archived_sources"], json!([]));
@@ -878,8 +879,13 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
         .as_array()
         .unwrap()
         .contains(&json!(archive.id)));
+    let crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+        ledger.inspect_page_association(conversation, document, buddy)?
+    else {
+        anyhow::bail!("Expected the installed conversation page binding");
+    };
     let prompt_history = ledger.recent_model_turns(
-        conversation,
+        &binding,
         &crate::conversation::ContextBudget {
             max_text_bytes: 16 * 1024,
             max_turns: 64,

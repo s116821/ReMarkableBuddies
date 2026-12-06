@@ -50,7 +50,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .expected(Namespace::Conversation, conversation)?;
                 const HISTORY_BYTES: usize = 24 * 1024;
                 let turns = self.ledger.recent_model_turns(
-                    conversation,
+                    binding,
                     &ContextBudget {
                         max_text_bytes: HISTORY_BYTES,
                         max_turns: 6,

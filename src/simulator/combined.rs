@@ -2226,6 +2226,65 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 ["double that", "8"]
             );
             assert_eq!(model.seen.len(), 1, "reopening A must use the saved reply");
+            if matches!(case, Case::DepartDuringAnswer) {
+                page.on_source_read = None;
+                let mut dispatch = Dispatch::local(&config, &reopened)?;
+                let mut followups = Model {
+                    replies: ["B answer".into(), "16".into()].into(),
+                    ..Default::default()
+                };
+                for (target, question) in [
+                    (other_conversation, "What is on this page?"),
+                    (conversation, "Double the last answer again."),
+                ] {
+                    if target == conversation {
+                        page.state = before.clone();
+                        page.state.owner.visit = "back in A".into();
+                    }
+                    page.state.content.exchanges =
+                        project(&reopened, target, &page.state.owner, "")?.exchanges;
+                    let source = page.observe_source()?;
+                    let request = scope(&reopened, target, &source)?;
+                    let submitted = submit_typed_question(&reopened, request, question)?;
+                    assert_eq!(
+                        dispatch.answer_typed_followup(
+                            &reopened,
+                            &mut followups,
+                            submitted,
+                            source,
+                            &mut page
+                        )?,
+                        TypedReplyDelivery::Confirmed
+                    );
+                    let (parts, _) = followups.seen.last().expect("follow-up provider call");
+                    let payload: serde_json::Value = serde_json::from_str(&parts[1])?;
+                    assert_eq!(payload["request"], question);
+                    let history = payload["history"].as_array().expect("Reader turn history");
+                    assert!(history
+                        .iter()
+                        .all(|turn| turn["conversation"] == serde_json::json!(target)));
+                    let saved: Vec<_> = history
+                        .iter()
+                        .filter(|turn| turn["id"] == serde_json::json!(answer.id))
+                        .collect();
+                    if target == conversation {
+                        let [saved] = saved.as_slice() else {
+                            panic!("expected A's saved answer exactly once")
+                        };
+                        assert_eq!(saved["role"], "assistant");
+                        assert_eq!(saved["text"], "8");
+                        assert_eq!(saved["outcome"], "awaiting-page");
+                        assert!(saved["completion"].is_null());
+                    } else {
+                        assert!(saved.is_empty());
+                    }
+                }
+                assert_eq!(followups.seen.len(), 2);
+                assert!(reopened
+                    .inspect(conversation, false)?
+                    .iter()
+                    .any(|record| matches!(record, Record::Turn(current) if current == *answer)));
+            }
         } else {
             assert!(answers.is_empty(), "{case:?}");
         }
@@ -2384,7 +2443,7 @@ fn exercise_typed_page(
                 conversation,
                 None,
                 None,
-                false,
+                None,
                 &crate::conversation::ContextBudget {
                     max_text_bytes: 8192,
                     max_turns: 16,

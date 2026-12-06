@@ -3146,6 +3146,17 @@ fn check_ordinary_submissions(
                         "My new page text"
                     );
                 }
+                if saved_readback == Some(SavedReadback::Missing) {
+                    super::installed_reader_memory::check_typed_reader_on_bound_page(
+                        &ledger,
+                        &config,
+                        conversation,
+                        document,
+                        opened,
+                        (QUESTION, Some((message, true))),
+                        None,
+                    )?;
+                }
             }
             assert_eq!(
                 write_count,
