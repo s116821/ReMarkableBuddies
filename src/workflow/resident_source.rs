@@ -2006,6 +2006,7 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let opened: Option<(PlacedOutput, crate::conversation::HistoricalPageAssociation)> = None;
         let already_open = opened.is_some();
+        let bound_answer = already_open && matches!(text, ResidentOutputText::Reader { .. });
         #[cfg(feature = "installed-resident-output")]
         let question_on_page = self.displayed_reader_question();
         #[cfg(not(feature = "installed-resident-output"))]
@@ -2107,7 +2108,7 @@ impl ResidentSourceOwner {
             self.foreground_interrupted = true;
         }
         exact(&observed, &target)?;
-        if !append {
+        if !append && !bound_answer {
             before_effect()?;
         }
         admitted_progress(end, || self.progress(health))?;
@@ -2180,14 +2181,16 @@ impl ResidentSourceOwner {
                 ledger,
                 association.context("opened output binding absent")?,
             )?;
-            before_effect()?;
+            if !bound_answer {
+                before_effect()?;
+            }
         }
         admitted_progress(end, || self.progress(health))?;
         #[cfg(feature = "installed-resident-output")]
         if let Some(opened) = &mut self.opened_output {
             opened.render_started = true;
         }
-        let mut check_question = || admitted_progress(end, &mut *before_effect);
+        let mut check_input = || admitted_progress(end, &mut *before_effect);
         let mut lease = DevelopmentTargetLease {
             owner: self,
             health,
@@ -2195,7 +2198,7 @@ impl ResidentSourceOwner {
             runtime,
             end,
             steps: 0,
-            before_input: showing_question.then_some(&mut check_question),
+            before_input: (showing_question || bound_answer).then_some(&mut check_input),
         };
         let render_started = Instant::now();
         let _typed = renderer.render_output(output, &mut lease)?;
@@ -2296,9 +2299,13 @@ impl DevelopmentTargetLease<'_> {
             self.end,
         );
         if let Err(error) = result {
-            return self.owner.failure(self.health, error);
+            return self.owner.read_failure(self.health, error);
         }
         let observed = self.owner.output_observe(self.health, self.end)?;
+        #[cfg(feature = "installed-resident-output")]
+        if self.owner.opened_output.is_some() && observed != self.target {
+            self.owner.foreground_interrupted = true;
+        }
         super::resident_output::exact(&observed, &self.target)?;
         self.current()?;
         if let Some(check) = self.before_input.as_mut() {

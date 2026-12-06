@@ -595,7 +595,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let result = self.run_prepared(&mut attempt);
         match &result {
             Err(error) if attempt.user.outcome == Outcome::Prepared => {
-                let (outcome, reason) = if self.workflow.input_failed() {
+                let (outcome, reason) = if self.workflow.request_canceled() {
                     (Outcome::Canceled, AttemptReason::Canceled)
                 } else {
                     (Outcome::Failed, request_failure_reason(error))

@@ -266,8 +266,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             .resident_source
             .as_ref()
             .is_some_and(|owner| owner.opened_foreground_interrupted());
-        let canceled =
-            self.workflow.input_failed() && !foreground_lost && !self.workflow.runtime_failed();
+        let canceled = self.workflow.request_canceled() && !self.workflow.runtime_failed();
         let outcome = if canceled {
             Outcome::Canceled
         } else {

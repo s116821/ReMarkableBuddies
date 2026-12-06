@@ -660,6 +660,18 @@ impl Workflow {
         self.input_failed
     }
 
+    fn request_canceled(&self) -> bool {
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if self
+            .resident_source
+            .as_ref()
+            .is_some_and(|owner| owner.opened_foreground_interrupted())
+        {
+            return false;
+        }
+        self.input_failed()
+    }
+
     pub(super) fn invalidate_captured_viewport(&mut self) {
         self.input_failed = true;
     }
