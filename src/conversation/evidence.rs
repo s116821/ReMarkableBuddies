@@ -156,7 +156,9 @@ impl SubmittedUser {
                 && turn.sources.is_empty()
                 && turn.correction_of.is_none()
                 && turn.text.as_deref().is_some_and(|text| {
-                    !text.trim().is_empty() && text.len() <= 4096 && !text.contains('\0')
+                    !text.trim().is_empty()
+                        && text.len() <= super::MAX_REQUEST_BYTES
+                        && !text.contains('\0')
                 }),
             "invalid Reader submission"
         );

@@ -320,27 +320,42 @@ fn typed_followup_is_saved_once_on_the_bound_page_and_survives_reopening() {
         )
         .unwrap();
 
-    let draft = "double that";
-    let mut user = turn(conversation, Mode::Reader, draft);
+    let draft = "é".repeat(2048);
+    let mut user = turn(conversation, Mode::Reader, &draft);
     user.id = remarkable_reader_buddy::writer::stage(user.exchange, "composer-user");
-    let submit = |page| {
+    let submit = |page, text: &str| {
+        let mut edit = user.clone();
+        edit.text = Some(text.to_owned());
         ledger.submit_composer_draft_at(
             expected(&ledger, conversation),
-            user.clone(),
-            draft,
+            edit,
+            text,
             document,
             page,
             "current visit",
         )
     };
-    assert!(submit(source_page).is_err());
-    let saved = submit(conversation_page).unwrap();
+    assert!(submit(source_page, &draft).is_err());
+    let before = expected(&ledger, conversation);
+    for oversized in ["a".repeat(4097), format!("{draft}!")] {
+        let error = submit(conversation_page, &oversized)
+            .err()
+            .expect("oversize draft was accepted");
+        assert!(error.to_string().contains("4096 UTF-8 bytes"));
+    }
+    assert_eq!(expected(&ledger, conversation), before);
+    assert!(ledger
+        .store()
+        .value(Namespace::Conversation, user.id)
+        .unwrap()
+        .is_none());
+    let saved = submit(conversation_page, &draft).unwrap();
     assert_eq!(
         saved.composer_visit(),
         Some((document, conversation_page, "current visit"))
     );
     saved.check_current(&ledger).unwrap();
-    assert!(submit(conversation_page).is_err());
+    assert!(submit(conversation_page, &draft).is_err());
 
     drop(ledger);
     let reopened = Ledger::new(fixture.open());

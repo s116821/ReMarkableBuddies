@@ -93,7 +93,8 @@ impl Ledger {
         user: Turn,
         draft: &str,
     ) -> Result<SubmittedUser> {
-        self.save_composer_draft(expected, user, draft, None)
+        self.validate_composer_draft(&user, draft)?;
+        self.append_submitted_user(expected, user)
     }
 
     /// Bind a fresh editor submission to the visit where the draft was read.
@@ -110,21 +111,21 @@ impl Ledger {
             !document.is_nil() && !page.is_nil() && !visit.trim().is_empty(),
             "composer page visit missing"
         );
+        self.validate_composer_draft(&user, draft)?;
         let origin = ComposerVisit {
             document,
             page,
             visit: visit.to_owned(),
         };
-        self.save_composer_draft(expected, user, draft, Some(origin))
+        self.append_with_origin(expected, user, Some(origin))
     }
 
-    fn save_composer_draft(
-        &self,
-        expected: ExpectedHeads,
-        user: Turn,
-        draft: &str,
-        origin: Option<ComposerVisit>,
-    ) -> Result<SubmittedUser> {
+    fn validate_composer_draft(&self, user: &Turn, draft: &str) -> Result<()> {
+        ensure!(
+            draft.len() <= super::MAX_REQUEST_BYTES,
+            "typed request exceeds {} UTF-8 bytes",
+            super::MAX_REQUEST_BYTES
+        );
         ensure!(
             !draft.trim().is_empty() && !draft.contains('\0'),
             "invalid submitted composer text"
@@ -143,7 +144,7 @@ impl Ledger {
                 .is_empty(),
             "composer submission already retained"
         );
-        self.append_with_origin(expected, user, origin)
+        Ok(())
     }
 
     /// Save a new user message and return its original commit. Replayed or
