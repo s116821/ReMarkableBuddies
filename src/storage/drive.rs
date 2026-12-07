@@ -256,6 +256,8 @@ pub struct GoogleDrive {
     request_deadline: Option<std::time::Instant>,
     request_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     isolated_grant: Option<IsolatedGrant>,
+    #[cfg(target_os = "linux")]
+    installed_registration: Option<crate::mode_maintenance::InstalledDriveRegistration>,
 }
 fn now() -> u64 {
     SystemTime::now()
@@ -407,7 +409,56 @@ impl GoogleDrive {
             request_deadline: None,
             request_cancel: None,
             isolated_grant: None,
+            #[cfg(target_os = "linux")]
+            installed_registration: None,
         })
+    }
+
+    pub(super) fn open_installed_isolated(
+        store: &super::Store,
+        config: &std::path::Path,
+    ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            let allowed = crate::mode_maintenance::installed_drive_client_id()
+                .ok_or_else(isolated_authorization_required)?;
+            Self::open_registered_isolated(store, config, allowed)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (store, config);
+            Err(isolated_authorization_required())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_registered_isolated(
+        store: &super::Store,
+        config: &std::path::Path,
+        allowed_client_id: &str,
+    ) -> Result<Self> {
+        let registration = crate::mode_maintenance::InstalledDriveRegistration::pin(
+            config,
+            store,
+            allowed_client_id,
+        )
+        .ok_or_else(isolated_authorization_required)?;
+        let mut drive = Self::open(store.paths.credentials.join("drive.json"))?;
+        drive.installed_registration = Some(registration);
+        drive.check_registration(&drive.credentials)?;
+        Ok(drive)
+    }
+
+    fn check_registration(&self, _credentials: &Credentials) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if self
+            .installed_registration
+            .as_ref()
+            .is_some_and(|registration| !registration.matches(_credentials))
+        {
+            return Err(isolated_authorization_required());
+        }
+        Ok(())
     }
     pub(in crate::storage) fn set_request_window(
         &mut self,
@@ -418,6 +469,7 @@ impl GoogleDrive {
         self.request_cancel = cancel;
     }
     fn bounded<B>(&self, request: ureq::RequestBuilder<B>) -> Result<ureq::RequestBuilder<B>> {
+        self.check_registration(&self.credentials)?;
         ensure!(
             !self
                 .request_cancel
@@ -471,6 +523,7 @@ impl GoogleDrive {
                 .send_form(fields)
                 .map_err(|_| anyhow::anyhow!("Drive token transport failed"))?;
             let value = json_response(response)?;
+            self.check_registration(&self.credentials)?;
             if let Some(grant) = &self.isolated_grant {
                 if !read_secret_file(&self.credential_path)
                     .is_ok_and(|raw| digest(&raw) == grant.revision)
@@ -483,11 +536,18 @@ impl GoogleDrive {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow::anyhow!("Drive token response missing credential"))?;
-            if let Some(scopes) = value.get("scope").and_then(Value::as_str) {
-                if !scopes.split_whitespace().any(|s| s == APP_SCOPE) {
-                    if self.isolated_grant.is_some() {
+            if let Some(scope) = value.get("scope") {
+                if self.isolated_grant.is_some() {
+                    if !scope
+                        .as_str()
+                        .is_some_and(|scopes| scopes.split_whitespace().eq([APP_SCOPE]))
+                    {
                         return Err(isolated_authorization_required());
                     }
+                } else if scope
+                    .as_str()
+                    .is_some_and(|scopes| !scopes.split_whitespace().any(|s| s == APP_SCOPE))
+                {
                     anyhow::bail!("Drive grant lacks required scope");
                 }
             }
@@ -503,14 +563,6 @@ impl GoogleDrive {
                         .as_str()
                         .ok_or_else(isolated_authorization_required)?;
                     if refresh != self.credentials.refresh_token {
-                        if let Some(scope) = value.get("scope") {
-                            if !scope
-                                .as_str()
-                                .is_some_and(|s| s.split_whitespace().eq([APP_SCOPE]))
-                            {
-                                return Err(isolated_authorization_required());
-                            }
-                        }
                         let grant = self
                             .isolated_grant
                             .as_mut()
@@ -536,6 +588,7 @@ impl GoogleDrive {
     }
 
     fn check_refresh_owner(&self) -> Result<()> {
+        self.check_registration(&self.credentials)?;
         let Some(grant) = &self.isolated_grant else {
             return Ok(());
         };
@@ -583,6 +636,7 @@ impl GoogleDrive {
         if !verified {
             return Err(isolated_authorization_required());
         }
+        self.check_refresh_owner()?;
         let grant = self
             .isolated_grant
             .as_mut()
@@ -774,6 +828,7 @@ impl GoogleDrive {
         {
             return Err(isolated_authorization_required());
         }
+        self.check_registration(&credentials)?;
         self.credentials = credentials;
         Ok(digest(&raw))
     }
@@ -798,7 +853,9 @@ impl GoogleDrive {
                     .as_ref()
                     .is_none_or(|grant| digest(&raw) == grant.revision)
                     && parse::<Credentials>(&raw).is_ok_and(|credentials| {
-                        credentials.validate().is_ok() && credentials.binding_digest() == binding
+                        credentials.validate().is_ok()
+                            && credentials.binding_digest() == binding
+                            && self.check_registration(&credentials).is_ok()
                     })
             })
     }

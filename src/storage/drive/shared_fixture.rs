@@ -1,6 +1,8 @@
 //! Test-only append/exclusive HTTP model used by real Worker/GoogleDrive tests.
 //! It supplies no production provider qualification or configurable transport.
 use super::*;
+#[cfg(target_os = "linux")]
+use std::path::Path;
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -10,6 +12,8 @@ use std::{
     },
     thread,
 };
+
+pub(crate) const CLIENT_ID: &str = "shared-wire-app.apps.googleusercontent.com";
 
 #[derive(Clone)]
 struct File {
@@ -40,6 +44,7 @@ struct Model {
     transient_about_failures: usize,
     drop_about_body: bool,
     next_token_ttl: Option<u64>,
+    next_token_scope: Option<Value>,
     rotating_refresh: Option<&'static str>,
     lose_root_once: bool,
     observer: Option<RequestObserver>,
@@ -100,7 +105,7 @@ impl Wire {
             &credential_path,
             &Credentials {
                 credential_version: 1,
-                client_id: "shared-wire-app".into(),
+                client_id: CLIENT_ID.into(),
                 client_secret: None,
                 access_token: "shared-wire-token".into(),
                 refresh_token: "shared-wire-refresh".into(),
@@ -114,7 +119,26 @@ impl Wire {
         self.reopen_client(credential_path)
     }
     pub fn reopen_client(&self, credential_path: PathBuf) -> GoogleDrive {
-        let mut client = GoogleDrive::open(credential_path).unwrap();
+        self.route(GoogleDrive::open(credential_path).unwrap())
+    }
+    #[cfg(target_os = "linux")]
+    pub fn reopen_registered(
+        &self,
+        store: &crate::storage::Store,
+        config: &Path,
+        allowed_client_id: &str,
+    ) -> Result<GoogleDrive> {
+        Ok(self.route(GoogleDrive::open_registered_isolated(
+            store,
+            config,
+            allowed_client_id,
+        )?))
+    }
+    #[cfg(target_os = "linux")]
+    pub fn reply_with_scope(&self, scope: Value) {
+        self.model.lock().unwrap().next_token_scope = Some(scope);
+    }
+    fn route(&self, mut client: GoogleDrive) -> GoogleDrive {
         client.api = format!("{}/drive/v3", self.base);
         client.upload_api = format!("{}/upload/drive/v3", self.base);
         client.token_url = format!("{}/token", self.base);
@@ -277,10 +301,8 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
         );
         (
             200,
-            serde_json::to_vec(
-                &json!({"aud":"shared-wire-app","expires_in":"3600","scope":APP_SCOPE}),
-            )
-            .unwrap(),
+            serde_json::to_vec(&json!({"aud":CLIENT_ID,"expires_in":"3600","scope":APP_SCOPE}))
+                .unwrap(),
         )
     } else if method == "GET" && path == "/drive/v3/about" {
         if std::mem::take(&mut model.drop_about_body) {
@@ -533,6 +555,9 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
     } else if method == "POST" && path == "/token" {
         let mut reply =
             json!({"access_token":"shared-wire-token","expires_in":3600,"scope":APP_SCOPE});
+        if let Some(scope) = model.next_token_scope.take() {
+            reply["scope"] = scope;
+        }
         let mut status = 200;
         if let Some(expected) = model.rotating_refresh {
             let sent = std::str::from_utf8(body)

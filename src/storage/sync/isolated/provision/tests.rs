@@ -85,6 +85,79 @@ impl Setup {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn installed_registration_qualifies_original_grant_before_provision_and_worker() {
+    use crate::storage::drive::shared_fixture::CLIENT_ID;
+
+    let test = Setup::new();
+    let request = test.isolated();
+    let config = test.root.root.join("config.json");
+    let path = test.store.paths.credentials.join("drive-client.json");
+    let grant = test.store.paths.credentials.join("drive.json");
+    let original_grant = fs::read(&grant).unwrap();
+    let registration = json!({"schema":1,"type":"google-desktop","clientId":CLIENT_ID});
+    let write_registration = |value: &Value| files::atomic_json(&path, value).unwrap();
+    let open = || test.wire.reopen_registered(&test.store, &config, CLIENT_ID);
+
+    write_registration(&json!({
+        "schema":1,"type":"google-desktop","clientId":"unapproved.apps.googleusercontent.com",
+    }));
+    assert!(open().is_err());
+    assert!(test.wire.requests().is_empty());
+    write_registration(&registration);
+
+    let mut wrong_grant: Value = serde_json::from_slice(&original_grant).unwrap();
+    wrong_grant["client_id"] = json!("unapproved.apps.googleusercontent.com");
+    files::atomic_json(&grant, &wrong_grant).unwrap();
+    assert!(open().is_err());
+    assert!(test.wire.requests().is_empty());
+    files::atomic(&grant, &original_grant).unwrap();
+
+    let provision = || {
+        run_with(
+            test.store.clone(),
+            request.clone(),
+            &config,
+            Ok(open().unwrap()),
+        )
+        .unwrap()
+    };
+    test.wire.reply_with_scope(json!(format!(
+        "{} other-scope",
+        crate::storage::drive::APP_SCOPE
+    )));
+    assert_eq!(provision().outcome, State::AuthorizationRequired);
+    assert_eq!(test.allocations(), 0);
+    let changed = path.clone();
+    let mut changed_registration = serde_json::to_vec(&registration).unwrap();
+    changed_registration.push(b'\n');
+    test.wire.observe_requests(move |line| {
+        if line.starts_with("GET /drive/v3/about?") {
+            files::atomic(&changed, &changed_registration).unwrap();
+        }
+    });
+    assert_eq!(provision().outcome, State::AuthorizationRequired);
+    assert_eq!(test.allocations(), 0);
+    test.wire.observe_requests(|_| {});
+    write_registration(&registration);
+
+    let qualified = provision();
+    assert_eq!(qualified.outcome, State::RootVerified);
+    assert_eq!(test.allocations(), 1);
+    assert_eq!(fs::read(grant).unwrap(), original_grant);
+    test.store
+        .commit(vec![record(&test.store)], BTreeMap::new())
+        .unwrap();
+    let worker = launch_rooted(test.store.clone(), SyncPolicy::default(), &config, |_| {
+        open()
+    })
+    .unwrap()
+    .unwrap();
+    wait_for_publication(&test.store, &worker);
+    drop(worker);
+}
+
 #[test]
 fn root_lost_ack_reopens_original_and_worker_publishes_existing_v1_package() {
     let test = Setup::new();
@@ -139,7 +212,7 @@ fn root_lost_ack_reopens_original_and_worker_publishes_existing_v1_package() {
         test.store.clone(),
         SyncPolicy::default(),
         &test.root.root.join("config.json"),
-        Ok(test.client()),
+        |_| Ok(test.client()),
     )
     .unwrap()
     .unwrap();
@@ -207,12 +280,9 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
     test.store
         .commit(vec![record(&test.store)], BTreeMap::new())
         .unwrap();
-    let worker = launch_rooted(
-        test.store.clone(),
-        SyncPolicy::default(),
-        &path,
-        Ok(test.client()),
-    )
+    let worker = launch_rooted(test.store.clone(), SyncPolicy::default(), &path, |_| {
+        Ok(test.client())
+    })
     .unwrap()
     .unwrap();
     wait_for_publication(&test.store, &worker);
@@ -442,7 +512,7 @@ fn rotated_refresh_survives_restart_and_the_worker_publishes_without_reinstallin
         reopened.clone(),
         SyncPolicy::default(),
         &root.root.join("config.json"),
-        Ok(wire.reopen_client(path.clone())),
+        |_| Ok(wire.reopen_client(path.clone())),
     )
     .unwrap()
     .unwrap();
@@ -684,7 +754,7 @@ fn current_epoch_cannot_rebind_unsettled_package_or_adopt_foreign_root() {
         test.store.clone(),
         SyncPolicy::default(),
         &test.root.root.join("config.json"),
-        missing
+        |_| missing
     )
     .unwrap()
     .is_none());
@@ -802,7 +872,7 @@ impl Setup {
             self.store.clone(),
             SyncPolicy::default(),
             &self.root.root.join("config.json"),
-            Ok(self.client()),
+            |_| Ok(self.client()),
         )
         .unwrap();
         assert_eq!(self.wire.requests(), before);

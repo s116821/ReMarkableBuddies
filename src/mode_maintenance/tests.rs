@@ -70,13 +70,17 @@ fn connected_backup_read_honors_the_installed_provider_gate_and_fixed_stdin() {
         ))
     };
     let report = call("-", &input);
-    assert_eq!(report["status"], "unsupported");
-    assert_eq!(
-        report["isolated_backup_read"],
-        json!({
-            "action":"list","operation":operation,"outcome":"provider-binding-unqualified",
-        })
-    );
+    if isolated_provision::installed_eligible() {
+        assert_eq!(report["status"], "unavailable");
+    } else {
+        assert_eq!(report["status"], "unsupported");
+        assert_eq!(
+            report["isolated_backup_read"],
+            json!({
+                "action":"list","operation":operation,"outcome":"provider-binding-unqualified",
+            })
+        );
+    }
     assert_eq!(call("input.json", &input)["status"], "invalid-input");
     input["action"] = json!("select");
     assert_eq!(call("-", &input)["status"], "invalid-input");
@@ -94,12 +98,16 @@ fn connected_backup_read_honors_the_installed_provider_gate_and_fixed_stdin() {
     .err()
     .unwrap();
     let report = report_value(*report);
-    assert_eq!(report["status"], "unsupported");
     assert_eq!(report["operation"], "download-isolated-backup");
-    assert_eq!(
-        report["isolated_backup_read"]["outcome"],
-        "provider-binding-unqualified"
-    );
+    if isolated_provision::installed_eligible() {
+        assert_eq!(report["status"], "unavailable");
+    } else {
+        assert_eq!(report["status"], "unsupported");
+        assert_eq!(
+            report["isolated_backup_read"]["outcome"],
+            "provider-binding-unqualified"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -302,19 +310,21 @@ fn provision_command_uses_original_and_preserves_the_inspect_shape() {
     let busy = report_value(invoke(&bytes));
     assert_eq!(busy["status"], "busy");
     drop(store);
-    let gate = capture(
-        "unqualified",
-        run(
-            operation,
-            Some(Path::new("-")),
-            Some(config.clone()),
-            &mut bytes.as_slice(),
-        ),
-    );
-    assert_eq!(
-        gate["data"]["isolated_root"]["outcome"],
-        "provider-binding-unqualified"
-    );
+    if !isolated_provision::installed_eligible() {
+        let gate = capture(
+            "unqualified",
+            run(
+                operation,
+                Some(Path::new("-")),
+                Some(config.clone()),
+                &mut bytes.as_slice(),
+            ),
+        );
+        assert_eq!(
+            gate["data"]["isolated_root"]["outcome"],
+            "provider-binding-unqualified"
+        );
+    }
     assert!(wire.requests().is_empty());
     assert_eq!(
         report_value(invoke(br#"{"control_version":1,"control_version":1}"#))["status"],

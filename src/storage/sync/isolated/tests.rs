@@ -395,7 +395,14 @@ fn empty_store_and_offline_startup_leave_credentials_unopened() {
         .unwrap()
         .is_none());
     let health: Value = files::json(&store.paths.data.join("sync/health.json"), 8192).unwrap();
-    assert_eq!(health["reason"], "provider-binding-unqualified");
+    assert_eq!(
+        health["reason"],
+        if provision::installed_eligible() {
+            "root-provisioning-required"
+        } else {
+            "provider-binding-unqualified"
+        }
+    );
     assert_eq!(health["backup"], binding.backup.to_string());
     assert!(wire.requests().is_empty());
     let mut legacy = config.clone();
