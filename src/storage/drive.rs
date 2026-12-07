@@ -209,7 +209,7 @@ pub trait DriveTransport: Send {
 
 struct IsolatedGrant {
     revision: String,
-    historical: bool,
+    read_only: bool,
     pending: Option<PendingRefresh>,
     #[cfg(target_os = "linux")]
     writer: Option<Box<crate::mode_maintenance::RefreshWriter>>,
@@ -539,7 +539,7 @@ impl GoogleDrive {
         let Some(grant) = &self.isolated_grant else {
             return Ok(());
         };
-        if grant.historical {
+        if grant.read_only {
             return Err(isolated_authorization_required());
         }
         #[cfg(target_os = "linux")]
@@ -604,7 +604,7 @@ impl GoogleDrive {
             .is_some_and(|grant| grant.pending.is_some())
     }
 
-    fn verify_historical_bearer(&self) -> Result<()> {
+    fn verify_isolated_bearer(&self) -> Result<()> {
         if self.credentials.expires_at <= now() + 60 {
             return Err(isolated_authorization_required());
         }
@@ -714,24 +714,7 @@ impl GoogleDrive {
         expected: &super::sync::mode::SyncModeToken,
     ) -> Result<()> {
         if self.isolated_grant.is_none() {
-            if self.credential_path != store.paths.credentials.join("drive.json") {
-                return Err(isolated_authorization_required());
-            }
-            let raw = read_secret_file(&self.credential_path)
-                .map_err(|_| isolated_authorization_required())?;
-            let credentials: Credentials =
-                parse(&raw).map_err(|_| isolated_authorization_required())?;
-            credentials
-                .validate()
-                .map_err(|_| isolated_authorization_required())?;
-            if credentials.binding_digest() != binding
-                || credentials.refresh_token.is_empty()
-                || credentials.scopes != [APP_SCOPE]
-            {
-                return Err(isolated_authorization_required());
-            }
-            self.credentials = credentials;
-            let revision = digest(&raw);
+            let revision = self.load_isolated_grant(binding, store)?;
             let historical = store.sync_mode_snapshot()?.token != *expected;
             #[cfg(not(target_os = "linux"))]
             let _ = config;
@@ -748,22 +731,63 @@ impl GoogleDrive {
                 #[cfg(target_os = "linux")]
                 writer,
                 revision,
-                historical,
+                read_only: historical,
                 pending: None,
             });
             if !historical {
                 self.credentials.expires_at = 0;
             }
         }
+        self.authorize_bound_isolated_grant(binding)
+    }
+
+    pub(super) fn qualify_isolated_read(
+        &mut self,
+        binding: &str,
+        store: &super::Store,
+    ) -> Result<()> {
+        let revision = self.load_isolated_grant(binding, store)?;
+        self.isolated_grant = Some(IsolatedGrant {
+            revision,
+            read_only: true,
+            pending: None,
+            #[cfg(target_os = "linux")]
+            writer: None,
+        });
+        self.authorize_bound_isolated_grant(binding)
+    }
+
+    fn load_isolated_grant(&mut self, binding: &str, store: &super::Store) -> Result<String> {
+        if self.credential_path != store.paths.credentials.join("drive.json") {
+            return Err(isolated_authorization_required());
+        }
+        let raw = read_secret_file(&self.credential_path)
+            .map_err(|_| isolated_authorization_required())?;
+        let credentials: Credentials =
+            parse(&raw).map_err(|_| isolated_authorization_required())?;
+        credentials
+            .validate()
+            .map_err(|_| isolated_authorization_required())?;
+        if credentials.binding_digest() != binding
+            || credentials.refresh_token.is_empty()
+            || credentials.scopes != [APP_SCOPE]
+        {
+            return Err(isolated_authorization_required());
+        }
+        self.credentials = credentials;
+        Ok(digest(&raw))
+    }
+
+    fn authorize_bound_isolated_grant(&mut self, binding: &str) -> Result<()> {
         if self
             .isolated_grant
             .as_ref()
-            .is_some_and(|grant| grant.historical)
+            .is_some_and(|grant| grant.read_only)
         {
             if !self.original_grant_present(binding) {
                 return Err(isolated_authorization_required());
             }
-            self.verify_historical_bearer()?;
+            self.verify_isolated_bearer()?;
         }
         self.authorize_grant(binding)
     }
@@ -783,6 +807,18 @@ impl GoogleDrive {
         id_value: &str,
         properties: &BTreeMap<String, String>,
     ) -> Result<bool> {
+        match self.isolated_file_size(id_value, properties)? {
+            Some(0) => Ok(true),
+            Some(_) => Err(InvalidRemoteData.into()),
+            None => Ok(false),
+        }
+    }
+
+    fn isolated_file_size(
+        &mut self,
+        id_value: &str,
+        properties: &BTreeMap<String, String>,
+    ) -> Result<Option<u64>> {
         id(id_value)?;
         validate_properties(properties)?;
         let token = self.token()?;
@@ -793,7 +829,7 @@ impl GoogleDrive {
             .call()
             .map_err(|_| anyhow::anyhow!("Drive root observation failed"))?;
         if response.status().as_u16() == 404 {
-            return Ok(false);
+            return Ok(None);
         }
         let value = json_response(response)?;
         let existing: RemoteFile =
@@ -803,11 +839,36 @@ impl GoogleDrive {
             || existing.app_properties != *properties
             || value["spaces"] != json!(["appDataFolder"])
             || value["mimeType"] != "application/octet-stream"
-            || value["size"] != "0"
         {
             return Err(InvalidRemoteData.into());
         }
-        Ok(true)
+        let size = value["size"].as_str().ok_or(InvalidRemoteData)?;
+        let bytes = size.parse::<u64>().map_err(|_| InvalidRemoteData)?;
+        if bytes.to_string() != size {
+            return Err(InvalidRemoteData.into());
+        }
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn read_isolated_marker(
+        &mut self,
+        id: &str,
+        properties: &BTreeMap<String, String>,
+        expected_sha256: &str,
+    ) -> Result<Vec<u8>> {
+        use super::recovery::isolated_backup::MAX_MARKER;
+
+        let size = self
+            .isolated_file_size(id, properties)?
+            .ok_or(InvalidRemoteData)?;
+        if !(1..=MAX_MARKER).contains(&size) {
+            return Err(InvalidRemoteData.into());
+        }
+        let bytes = self.download(id, size)?;
+        if bytes.len() as u64 != size || digest(&bytes) != expected_sha256 {
+            return Err(InvalidRemoteData.into());
+        }
+        Ok(bytes)
     }
     pub(super) fn create_isolated_root(
         &mut self,
@@ -943,15 +1004,22 @@ impl GoogleDrive {
                 .call()
                 .map_err(|_| anyhow::anyhow!("Drive listing failed"))?,
         )?;
-        ensure!(
-            value.get("incompleteSearch").and_then(Value::as_bool) != Some(true),
-            "Drive listing incomplete"
-        );
+        if !matches!(
+            value.get("incompleteSearch"),
+            None | Some(Value::Bool(false))
+        ) {
+            return Err(InvalidRemoteData.into());
+        }
         let items =
             serde_json::from_value(value["files"].clone()).map_err(|_| InvalidRemoteData)?;
+        let next = match value.get("nextPageToken") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(token)) => Some(token.clone()),
+            _ => return Err(InvalidRemoteData.into()),
+        };
         Ok(Page {
             items,
-            next: value["nextPageToken"].as_str().map(str::to_owned),
+            next,
             checkpoint: None,
         })
     }

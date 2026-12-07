@@ -30,6 +30,8 @@ struct Model {
     requests: Vec<String>,
     lose_create: Option<String>,
     fail_get_once: Option<String>,
+    incomplete_listing: bool,
+    omit_from_listing: Option<String>,
     slot_posts: Vec<String>,
     uploads_sent: Vec<(String, Value)>,
     expire_once: bool,
@@ -49,6 +51,14 @@ pub(crate) struct Wire {
     server: Option<thread::JoinHandle<()>>,
 }
 impl Wire {
+    pub fn incomplete_listing(&self, incomplete: bool) {
+        self.model.lock().unwrap().incomplete_listing = incomplete;
+    }
+
+    pub fn omit_from_listing(&self, id: Option<&str>) {
+        self.model.lock().unwrap().omit_from_listing = id.map(str::to_owned);
+    }
+
     pub fn new() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -327,13 +337,21 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
             .files
             .values()
             .filter(|file| {
-                filters
-                    .iter()
-                    .all(|(key, value)| file.metadata["appProperties"][key].as_str() == Some(value))
+                (model.omit_from_listing.is_none()
+                    || file.metadata["id"].as_str() != model.omit_from_listing.as_deref())
+                    && filters.iter().all(|(key, value)| {
+                        file.metadata["appProperties"][key].as_str() == Some(value)
+                    })
             })
             .map(|file| file.metadata.clone())
             .collect();
-        (200, serde_json::to_vec(&json!({"files":entries})).unwrap())
+        (
+            200,
+            serde_json::to_vec(
+                &json!({"files":entries,"incompleteSearch":model.incomplete_listing}),
+            )
+            .unwrap(),
+        )
     } else if method == "GET" && path.starts_with("/drive/v3/files/") {
         let id = path.trim_start_matches("/drive/v3/files/");
         if model.fail_get_once.as_deref() == Some(id) {
@@ -342,6 +360,23 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
         } else {
             match model.files.get(id) {
                 Some(file) if target.contains("alt=media") => (200, file.bytes.clone()),
+                Some(file)
+                    if target.contains("mimeType")
+                        && file.metadata["appProperties"]["kind"] == "marker" =>
+                {
+                    let mut metadata = file.metadata.clone();
+                    let actual = metadata.as_object_mut().unwrap();
+                    actual
+                        .entry("spaces")
+                        .or_insert_with(|| json!(["appDataFolder"]));
+                    actual
+                        .entry("mimeType")
+                        .or_insert_with(|| json!("application/octet-stream"));
+                    actual
+                        .entry("size")
+                        .or_insert_with(|| json!(file.bytes.len().to_string()));
+                    (200, serde_json::to_vec(&metadata).unwrap())
+                }
                 Some(file) => (200, serde_json::to_vec(&file.metadata).unwrap()),
                 None => (404, b"{}".to_vec()),
             }

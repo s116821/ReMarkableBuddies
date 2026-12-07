@@ -6,6 +6,7 @@ use crate::storage::recovery::isolated_backup::{
 use serde_json::Value;
 
 pub(crate) mod provision;
+pub(crate) mod reader;
 
 type Properties = BTreeMap<String, String>;
 const CHECKPOINT_LIMIT: u64 = MAX_METADATA as u64;

@@ -52,6 +52,35 @@ fn report_value(report: Report) -> Value {
     report.write_to(&mut bytes).unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
+
+#[test]
+fn connected_backup_read_honors_the_installed_provider_gate_and_fixed_stdin() {
+    let operation = Uuid::new_v4();
+    let mut input = json!({
+        "control_version":1,"operation":operation,"action":"list",
+        "expected_mode":{"actor":Uuid::new_v4(),"sha256":"1".repeat(64)},"budget_ms":10_000,
+    });
+    let call = |path: &str, request: &Value| {
+        let bytes = serde_json::to_vec(request).unwrap();
+        report_value(run(
+            Operation::ReadIsolatedBackup,
+            Some(Path::new(path)),
+            None,
+            &mut bytes.as_slice(),
+        ))
+    };
+    let report = call("-", &input);
+    assert_eq!(report["status"], "unsupported");
+    assert_eq!(
+        report["isolated_backup_read"],
+        json!({
+            "action":"list","operation":operation,"outcome":"provider-binding-unqualified",
+        })
+    );
+    assert_eq!(call("input.json", &input)["status"], "invalid-input");
+    input["action"] = json!("select");
+    assert_eq!(call("-", &input)["status"], "invalid-input");
+}
 fn validated(value: &Value) -> Validated {
     serde_json::from_value::<Request>(value.clone())
         .unwrap()
