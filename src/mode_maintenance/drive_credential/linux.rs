@@ -29,9 +29,11 @@ use std::{
 
 const MAX_INPUT: usize = 68 * 1024;
 const MAX_CREDENTIAL: usize = 48 * 1024;
+const MAX_CONTROL_FILE: usize = 8 * 1024;
 type Checked<T> = Result<T, Status>;
 
 mod consent;
+mod reconnect;
 pub(crate) use consent::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -313,6 +315,7 @@ struct Observed {
     target: PathBuf,
     original: Original,
     mode: Option<u32>,
+    client_id_sha256: Option<String>,
 }
 
 fn valid_config(config: &Config, path: &Path) -> Checked<()> {
@@ -379,21 +382,23 @@ fn observe(path: &Path, store: &Store, mode: SyncModeSnapshot) -> Checked<Observ
     if matches!(selected, SyncMode::SharedGroup { .. }) {
         return Err(Status::Unsupported);
     }
-    let (slot, mode_bits) = match leaf::observe(&target, &config_meta, MAX_CREDENTIAL)? {
-        None => (Slot::Absent {}, None),
-        Some(leaf) => {
-            let value = decode(&leaf.bytes).map_err(|_| Status::Unsupported)?;
-            (
-                Slot::Present {
-                    sha256: digest(&leaf.bytes),
-                    metadata_sha256: leaf.metadata_sha256,
-                    binding_sha256: value.binding_digest(),
-                    collection: value.collection,
-                },
-                Some(leaf.mode),
-            )
-        }
-    };
+    let (slot, mode_bits, client_id_sha256) =
+        match leaf::observe(&target, &config_meta, MAX_CREDENTIAL)? {
+            None => (Slot::Absent {}, None, None),
+            Some(leaf) => {
+                let value = decode(&leaf.bytes).map_err(|_| Status::Unsupported)?;
+                (
+                    Slot::Present {
+                        sha256: digest(&leaf.bytes),
+                        metadata_sha256: leaf.metadata_sha256,
+                        binding_sha256: value.binding_digest(),
+                        collection: value.collection,
+                    },
+                    Some(leaf.mode),
+                    Some(digest(value.client_id.as_bytes())),
+                )
+            }
+        };
     store
         .verify_drive_credential_root()
         .map_err(refusal_status)?;
@@ -422,7 +427,56 @@ fn observe(path: &Path, store: &Store, mode: SyncModeSnapshot) -> Checked<Observ
         target,
         original,
         mode: mode_bits,
+        client_id_sha256,
     })
+}
+
+fn read_control_leaf(config: &Path, target: &Path) -> Checked<Option<leaf::Leaf>> {
+    let config_meta = fs::symlink_metadata(config).map_err(|_| Status::Unavailable)?;
+    leaf::observe(target, &config_meta, MAX_CONTROL_FILE)
+}
+
+fn write_control_leaf(
+    config: &Path,
+    target: &Path,
+    before: Option<&leaf::Leaf>,
+    after: Option<&[u8]>,
+    revalidate: impl FnOnce() -> Checked<()>,
+) -> Checked<()> {
+    let mutation = match (before, after) {
+        (None, Some(bytes)) => leaf::Mutation::Create(bytes, 0o600),
+        (Some(file), Some(bytes)) => leaf::Mutation::Replace(bytes, file.mode),
+        (Some(_), None) => leaf::Mutation::Remove,
+        (None, None) => return Err(Status::Conflict),
+    };
+    let mut attempted = false;
+    leaf::publish(
+        target,
+        mutation,
+        || {
+            revalidate()?;
+            match (before, read_control_leaf(config, target)?) {
+                (None, None) => Ok(()),
+                (Some(before), Some(now))
+                    if before.metadata_sha256 == now.metadata_sha256
+                        && before.bytes == now.bytes =>
+                {
+                    Ok(())
+                }
+                _ => Err(Status::Conflict),
+            }
+        },
+        |_| Ok(()),
+        &mut attempted,
+    )?;
+    if read_control_leaf(config, target)?
+        .as_ref()
+        .map(|file| file.bytes.as_slice())
+        != after
+    {
+        return Err(Status::Unavailable);
+    }
+    Ok(())
 }
 
 fn decode(bytes: &[u8]) -> Checked<Credentials> {
@@ -658,6 +712,7 @@ fn evidence(
 
 fn handle(
     request: Request,
+    config: &Path,
     observe_current: impl Fn() -> Checked<Observed>,
     hook: impl FnMut(Phase) -> Checked<()>,
 ) -> Report {
@@ -685,6 +740,11 @@ fn handle(
                     return Err(Status::Conflict);
                 }
                 let (publication, desired, expires_at) = prepare(change, &current)?;
+                let reconnect = if matches!(publication, Publication::Remove) {
+                    reconnect::retain_for_removal(config, &current, &observe_current)?
+                } else {
+                    None
+                };
                 let mutation = match &publication {
                     Publication::Create(bytes) => leaf::Mutation::Create(bytes, 0o600),
                     Publication::Replace(bytes, mode) => leaf::Mutation::Replace(bytes, *mode),
@@ -694,8 +754,12 @@ fn handle(
                     &current.target,
                     mutation,
                     || {
-                        if observe_current()?.original != original {
+                        let before = observe_current()?;
+                        if before.original != original {
                             return Err(Status::Conflict);
+                        }
+                        if let Some(reconnect) = &reconnect {
+                            reconnect.verify_current(config, &before)?;
                         }
                         if let Some(expires_at) = expires_at {
                             if expires_at <= unix_seconds()? {
@@ -718,6 +782,9 @@ fn handle(
                     || observed.mode != expected_mode
                 {
                     return Err(Status::Unavailable);
+                }
+                if let Some(reconnect) = &reconnect {
+                    reconnect.verify_current(config, &observed)?;
                 }
                 evidence(identity, "verified", &observed.original)
             }
@@ -844,8 +911,8 @@ fn run_with_provider(
                 request.validate()?;
                 let path = config_path.as_deref().ok_or(Status::Unavailable)?;
                 let custody = Custody::open(path)?;
-                let result =
-                    custody.with_observation(path, |current| handle(*request, current, hook))?;
+                let result = custody
+                    .with_observation(path, |current| handle(*request, path, current, hook))?;
                 custody.retain(&mut report);
                 Ok(result)
             }

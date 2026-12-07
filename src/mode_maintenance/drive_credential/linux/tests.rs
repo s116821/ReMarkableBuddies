@@ -408,6 +408,126 @@ mod connected {
             .exists());
     }
 
+    fn isolated_grant() -> (Fixture, Vec<u8>) {
+        let mut fixture = Fixture::new();
+        register(&fixture);
+        let grant = fixture.credential("never-emit-old-access");
+        let create = fixture.apply("create", &fixture.inspect(), &grant);
+        assert_eq!(fixture.run(&create)["outcome"], "verified");
+        let store = Store::open_existing_for_mode(fixture.paths.clone()).unwrap();
+        fixture.token = Fixture::choose(
+            &store,
+            SyncModeChoice::IsolatedBackup {
+                binding_sha256: decode(&grant).unwrap().binding_digest(),
+            },
+        );
+        (fixture, grant)
+    }
+
+    #[test]
+    fn connected_reconnect_after_interrupted_remove_preserves_the_isolated_backup() {
+        let (fixture, grant) = isolated_grant();
+        let original = fixture.inspect();
+        let remove = fixture.apply("remove", &original, &grant);
+        let saved_binding = fixture.paths.credentials.join("drive-reconnect.json");
+
+        // Until the reconnect record is durable, the credential must stay in place.
+        symlink(fixture.target(), &saved_binding).unwrap();
+        assert_eq!(fixture.run(&remove)["outcome"], "unsupported");
+        assert_eq!(fs::read(fixture.target()).unwrap(), grant);
+        fs::remove_file(&saved_binding).unwrap();
+
+        let failed = fixture.with_hook(&remove, |phase| {
+            if matches!(phase, Phase::BeforeSyscall) {
+                return Err(Status::Unavailable);
+            }
+            Ok(())
+        });
+        assert_eq!(failed["outcome"], "unavailable");
+        assert_eq!(fs::read(fixture.target()).unwrap(), grant);
+
+        let lost = fixture.with_hook(&remove, |phase| {
+            if matches!(phase, Phase::AfterSyscall) {
+                return Err(Status::Unavailable);
+            }
+            Ok(())
+        });
+        assert_eq!(lost["outcome"], "outcome-unknown");
+        assert_eq!(
+            fixture.readback(&remove, json!({"kind":"absent"}))["outcome"],
+            "desired-state-observed"
+        );
+        assert_eq!(fs::metadata(&saved_binding).unwrap().mode() & 0o777, 0o600);
+        let binding_bytes = fs::read(&saved_binding).unwrap();
+        let binding: Value = serde_json::from_slice(&binding_bytes).unwrap();
+        assert!(!String::from_utf8_lossy(&binding_bytes).contains("never-emit"));
+        assert_eq!(binding["collection"], json!(fixture.collection));
+        assert_eq!(binding["backup"], original["mode"]["backup"]);
+        assert!(!fixture.target().exists());
+
+        let operation = Uuid::new_v4();
+        let (submission, _) = callback(&begin(&fixture, operation));
+        let mut provider = Provider::new(|_: &str, _: &str, _: &str| {});
+        provider.different_account = true;
+        assert_eq!(run(&fixture, &submission, &provider)["outcome"], "conflict");
+        assert!(!fixture.target().exists());
+
+        let (submission, _) = callback(&begin(&fixture, Uuid::new_v4()));
+        provider.different_account = false;
+        let reconnected = run(&fixture, &submission, &provider);
+        assert_eq!(reconnected["outcome"], "verified", "{reconnected}");
+        for field in ["mode", "mode_token", "epoch", "device"] {
+            assert_eq!(reconnected["current"][field], original[field]);
+        }
+        let reopened = fixture.inspect();
+        assert_eq!(reopened, reconnected["current"]);
+        assert_eq!(
+            reopened["slot"]["collection"],
+            original["slot"]["collection"]
+        );
+        assert_eq!(
+            reopened["slot"]["binding_sha256"],
+            original["slot"]["binding_sha256"]
+        );
+        assert_eq!(fs::read(&saved_binding).unwrap(), binding_bytes);
+    }
+
+    #[test]
+    fn connected_older_or_stale_isolated_binding_requires_recovery_before_consent() {
+        let (fixture, grant) = isolated_grant();
+        let original = fixture.inspect();
+        // Reproduce a pre-upgrade removal, where only the mode digest survives.
+        fs::remove_file(fixture.target()).unwrap();
+        assert_eq!(
+            begin(&fixture, Uuid::new_v4())["outcome"],
+            "recovery-required"
+        );
+        assert!(!fixture
+            .paths
+            .credentials
+            .join("drive-consent.json")
+            .exists());
+
+        let create = fixture.apply("create", &fixture.inspect(), &grant);
+        assert_eq!(fixture.run(&create)["outcome"], "verified");
+        let remove = fixture.apply("remove", &fixture.inspect(), &grant);
+        assert_eq!(fixture.run(&remove)["outcome"], "verified");
+        let (submission, _) = callback(&begin(&fixture, Uuid::new_v4()));
+        let retained_file = fixture.paths.credentials.join("drive-reconnect.json");
+        let mut stale: Value = files::json(&retained_file, 8192).unwrap();
+        stale["epoch"] = json!(Uuid::new_v4());
+        fs::write(&retained_file, serde_json::to_vec(&stale).unwrap()).unwrap();
+
+        let provider = Provider::new(|_: &str, _: &str, _: &str| panic!("unexpected exchange"));
+        assert_eq!(run(&fixture, &submission, &provider)["outcome"], "conflict");
+        assert_eq!(
+            begin(&fixture, Uuid::new_v4())["outcome"],
+            "recovery-required"
+        );
+        assert!(!fixture.target().exists());
+        assert_eq!(fixture.inspect()["mode"], original["mode"]);
+    }
+
     #[test]
     fn connected_status_reads_from_the_running_owner_without_provider_or_writes() {
         let mut fixture = Fixture::new();
