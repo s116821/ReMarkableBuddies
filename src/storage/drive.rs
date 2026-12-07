@@ -783,6 +783,18 @@ impl GoogleDrive {
         id_value: &str,
         properties: &BTreeMap<String, String>,
     ) -> Result<bool> {
+        match self.isolated_file_size(id_value, properties)? {
+            Some(0) => Ok(true),
+            Some(_) => Err(InvalidRemoteData.into()),
+            None => Ok(false),
+        }
+    }
+
+    fn isolated_file_size(
+        &mut self,
+        id_value: &str,
+        properties: &BTreeMap<String, String>,
+    ) -> Result<Option<u64>> {
         id(id_value)?;
         validate_properties(properties)?;
         let token = self.token()?;
@@ -793,7 +805,7 @@ impl GoogleDrive {
             .call()
             .map_err(|_| anyhow::anyhow!("Drive root observation failed"))?;
         if response.status().as_u16() == 404 {
-            return Ok(false);
+            return Ok(None);
         }
         let value = json_response(response)?;
         let existing: RemoteFile =
@@ -803,11 +815,42 @@ impl GoogleDrive {
             || existing.app_properties != *properties
             || value["spaces"] != json!(["appDataFolder"])
             || value["mimeType"] != "application/octet-stream"
-            || value["size"] != "0"
         {
             return Err(InvalidRemoteData.into());
         }
-        Ok(true)
+        let size = value["size"].as_str().ok_or(InvalidRemoteData)?;
+        let bytes = size.parse::<u64>().map_err(|_| InvalidRemoteData)?;
+        if bytes.to_string() != size {
+            return Err(InvalidRemoteData.into());
+        }
+        Ok(Some(bytes))
+    }
+
+    pub(super) fn read_isolated_marker(
+        &mut self,
+        id: &str,
+        properties: &BTreeMap<String, String>,
+        expected_sha256: &str,
+    ) -> Result<Vec<u8>> {
+        use super::recovery::isolated_backup::MAX_MARKER;
+
+        let size = self
+            .isolated_file_size(id, properties)?
+            .ok_or(InvalidRemoteData)?;
+        if !(1..=MAX_MARKER).contains(&size) {
+            return Err(InvalidRemoteData.into());
+        }
+        let bytes = self
+            .media_response(id)?
+            .body_mut()
+            .with_config()
+            .limit(size)
+            .read_to_vec()
+            .map_err(response_read_error)?;
+        if bytes.len() as u64 != size || digest(&bytes) != expected_sha256 {
+            return Err(InvalidRemoteData.into());
+        }
+        Ok(bytes)
     }
     pub(super) fn create_isolated_root(
         &mut self,
@@ -943,15 +986,22 @@ impl GoogleDrive {
                 .call()
                 .map_err(|_| anyhow::anyhow!("Drive listing failed"))?,
         )?;
-        ensure!(
-            value.get("incompleteSearch").and_then(Value::as_bool) != Some(true),
-            "Drive listing incomplete"
-        );
+        if !matches!(
+            value.get("incompleteSearch"),
+            None | Some(Value::Bool(false))
+        ) {
+            return Err(InvalidRemoteData.into());
+        }
         let items =
             serde_json::from_value(value["files"].clone()).map_err(|_| InvalidRemoteData)?;
+        let next = match value.get("nextPageToken") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(token)) => Some(token.clone()),
+            _ => return Err(InvalidRemoteData.into()),
+        };
         Ok(Page {
             items,
-            next: value["nextPageToken"].as_str().map(str::to_owned),
+            next,
             checkpoint: None,
         })
     }

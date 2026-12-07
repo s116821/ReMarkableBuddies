@@ -167,6 +167,114 @@ fn wait_for_publication(store: &Store, worker: &Worker) -> Value {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
+    use crate::config::Config;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let test = Setup::new();
+    let original = test.isolated();
+    let verified = test.execute(&original);
+    assert_eq!(verified.outcome, State::RootVerified);
+    let path = test.root.root.join("config.json");
+    let config = Config::load(Some(path.clone())).unwrap();
+    let snapshot = test.store.sync_mode_snapshot().unwrap();
+    let read = |action: Value| {
+        let mut frame = json!({
+            "control_version":1, "operation":Uuid::new_v4(), "expected_mode":snapshot.token,
+            "budget_ms":10_000,
+        });
+        frame
+            .as_object_mut()
+            .unwrap()
+            .extend(action.as_object().unwrap().clone());
+        let request = reader::Request::parse(&serde_json::to_vec(&frame).unwrap()).unwrap();
+        let _lease = test.store.sync_mode_lease(&snapshot.token).unwrap();
+        reader::read_with(&test.store, &config, &path, &request, || Ok(test.client()))
+            .map(|outcome| serde_json::to_value(request.report(outcome)).unwrap())
+    };
+    let list = || read(json!({"action":"list"})).unwrap();
+    assert_eq!(list()["revisions"], json!([]));
+
+    test.store
+        .commit(vec![record(&test.store)], BTreeMap::new())
+        .unwrap();
+    let worker = launch_rooted(
+        test.store.clone(),
+        SyncPolicy::default(),
+        &path,
+        Ok(test.client()),
+    )
+    .unwrap()
+    .unwrap();
+    wait_for_publication(&test.store, &worker);
+    drop(worker);
+    let state: Checkpoint = read_private(&test.checkpoint(&verified)).unwrap();
+    let latest = state.latest.unwrap();
+    let retained = list();
+    assert_eq!(retained["revisions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        retained["revisions"][0]["marker_sha256"],
+        latest.marker.sha256
+    );
+    test.wire.omit_from_listing(Some(&latest.id));
+    assert!(matches!(
+        read(json!({"action":"list"})),
+        Err(reader::Failure::Unavailable)
+    ));
+    test.wire.omit_from_listing(None);
+    let selected = retained["revisions"][0]["reference"].clone();
+    let downloads_before = test.wire.requests().len();
+    let select = || read(json!({"action":"select", "revision":selected}));
+    let original = select().unwrap();
+    let marker = STANDARD
+        .decode(original["marker_b64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(digest(&marker), latest.marker.sha256);
+    assert!(!original.to_string().contains(&latest.id));
+    assert!(!original.to_string().contains(&state.binding.root));
+    assert!(test.wire.requests()[downloads_before..]
+        .iter()
+        .all(|line| line.starts_with("GET ") || line.starts_with("POST /token ")));
+
+    test.wire.immutable(
+        "later-marker",
+        &state.binding.marker_properties(&latest.id, &latest.marker),
+        marker.clone(),
+    );
+    let after_append = list();
+    assert_eq!(after_append["revisions"].as_array().unwrap().len(), 2);
+    assert_eq!(after_append["revisions"][1], retained["revisions"][0]);
+    assert_eq!(select().unwrap()["marker_b64"], original["marker_b64"]);
+
+    test.wire.incomplete_listing(true);
+    assert!(matches!(
+        read(json!({"action":"list"})),
+        Err(reader::Failure::Unavailable)
+    ));
+    test.wire.incomplete_listing(false);
+    test.wire.immutable(
+        &latest.id,
+        &state
+            .binding
+            .marker_properties(&latest.predecessor, &latest.marker),
+        vec![b' '; marker.len()],
+    );
+    assert!(matches!(select(), Err(reader::Failure::Unavailable)));
+    test.wire.immutable(
+        "ambiguous-marker",
+        &state
+            .binding
+            .marker_properties(&latest.predecessor, &latest.marker),
+        marker,
+    );
+    assert!(matches!(
+        read(json!({"action":"list"})),
+        Err(reader::Failure::Unavailable)
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn rotated_refresh_survives_restart_and_the_worker_publishes_without_reinstalling() {
     use std::os::unix::fs::PermissionsExt;
     let test = Setup::new();

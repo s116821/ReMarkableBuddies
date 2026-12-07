@@ -5,7 +5,7 @@ use crate::{
         self, files,
         maintenance::Refusal,
         sync::{
-            isolated_provision,
+            isolated_provision, isolated_read,
             mode::{
                 self, OrdinaryModeLease, SyncModeLease, SyncModeReceipt, SyncModeSnapshot,
                 SyncModeToken,
@@ -40,6 +40,7 @@ pub enum Operation {
     CreateGroup,
     ProvisionIsolatedBackup,
     DriveCredential,
+    ReadIsolatedBackup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -180,6 +181,8 @@ pub struct Report {
     _mode: Option<OutputLease>,
     #[serde(skip)]
     drive_credential: Option<drive_credential::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isolated_backup_read: Option<isolated_read::Report>,
 }
 impl Report {
     fn new(operation: Operation, status: Status) -> Self {
@@ -193,6 +196,7 @@ impl Report {
             _store: None,
             _mode: None,
             drive_credential: None,
+            isolated_backup_read: None,
         }
     }
     fn encoded(&self) -> Result<Vec<u8>> {
@@ -201,7 +205,12 @@ impl Report {
         }
         let mut bytes = serde_json::to_vec(self)?;
         bytes.push(b'\n');
-        if bytes.len() <= MAX_OUTPUT {
+        let limit = if self.operation == Operation::ReadIsolatedBackup {
+            isolated_read::MAX_OUTPUT
+        } else {
+            MAX_OUTPUT
+        };
+        if bytes.len() <= limit {
             return Ok(bytes);
         }
         let mut bytes = serde_json::to_vec(&Self::new(self.operation, Status::Unavailable))?;
@@ -304,6 +313,9 @@ pub fn run(
     if operation == Operation::DriveCredential {
         return drive_credential::run(input, config_path, stdin);
     }
+    if operation == Operation::ReadIsolatedBackup {
+        return read_isolated_backup(input, config_path, stdin);
+    }
     run_with_provision(
         operation,
         input,
@@ -311,6 +323,66 @@ pub fn run(
         stdin,
         isolated_provision::run,
     )
+}
+
+fn read_isolated_backup(
+    input: Option<&Path>,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+) -> Report {
+    let operation = Operation::ReadIsolatedBackup;
+    let mut bytes = Vec::new();
+    if input != Some(Path::new("-"))
+        || stdin
+            .take((MAX_INPUT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        || bytes.len() > MAX_INPUT
+    {
+        return Report::new(operation, Status::InvalidInput);
+    }
+    let Ok(request) = isolated_read::Request::parse(&bytes) else {
+        return Report::new(operation, Status::InvalidInput);
+    };
+    if !isolated_provision::installed_eligible() {
+        let mut report = Report::new(operation, Status::Unsupported);
+        report.isolated_backup_read =
+            Some(request.report(isolated_read::Outcome::ProviderBindingUnqualified));
+        return report;
+    }
+    let Some(path) = config_path else {
+        return Report::new(operation, Status::Unavailable);
+    };
+    let Ok(config) = Config::load(Some(path.clone())) else {
+        return Report::new(operation, Status::Unavailable);
+    };
+    let store = match Store::open_existing_for_mode(config.paths.clone()) {
+        Ok(store) => Arc::new(store),
+        Err(Refusal::Busy) => return Report::new(operation, Status::Busy),
+        Err(Refusal::Unsupported) => return Report::new(operation, Status::Unsupported),
+        Err(Refusal::Unavailable) => return Report::new(operation, Status::Unavailable),
+    };
+    let Ok(snapshot) = store.sync_mode_snapshot() else {
+        return Report::new(operation, Status::Unavailable);
+    };
+    let Ok(lease) = OutputLease::acquire(&store, &snapshot) else {
+        return Report::new(operation, Status::Busy);
+    };
+    let outcome = match isolated_read::read(&store, &config, &path, &request) {
+        Ok(outcome) => outcome,
+        Err(isolated_read::Failure::Conflict) => return Report::new(operation, Status::Conflict),
+        Err(isolated_read::Failure::Unsupported) => {
+            return Report::new(operation, Status::Unsupported)
+        }
+        Err(isolated_read::Failure::Unavailable) => {
+            return Report::new(operation, Status::Unavailable)
+        }
+    };
+    let mut report = Report::new(operation, Status::Ok);
+    report._store = Some(store);
+    report._mode = Some(lease);
+    report.isolated_backup_read = Some(request.report(outcome));
+    report
 }
 
 fn run_with_provision(

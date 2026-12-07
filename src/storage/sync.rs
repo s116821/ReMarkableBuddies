@@ -5,6 +5,7 @@
 )]
 mod isolated;
 pub(crate) use isolated::provision as isolated_provision;
+pub(crate) use isolated::reader as isolated_read;
 pub mod mode;
 pub(crate) mod selected;
 use super::{drive::*, *};

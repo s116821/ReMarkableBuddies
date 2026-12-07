@@ -202,8 +202,33 @@ impl RootRecord {
 /// No production implementation is eligible until installed qualification
 /// supplies the supported app/grant handoff. The injected fixture invokes
 /// the same control and rooted Worker constructor with a loopback adapter.
-pub(in crate::storage::sync) fn installed_eligible() -> bool {
+pub(crate) fn installed_eligible() -> bool {
     false
+}
+
+pub(super) fn read_current_checkpoint(
+    store: &Store,
+    snapshot: &mode::SyncModeSnapshot,
+) -> Result<Option<Checkpoint>> {
+    let Some(mode::SyncMode::IsolatedBackup { backup, .. }) = snapshot.mode.as_ref() else {
+        return Ok(None);
+    };
+    let Some(Custody::Publisher(publisher)) =
+        read_publisher_custody(&checkpoint_dir(store, *backup))?
+    else {
+        return Ok(None);
+    };
+    publisher.validate(&publisher.binding)?;
+    publisher
+        .provisioning
+        .as_ref()
+        .context("missing isolated root provenance")?
+        .validate(store, &publisher.binding)?;
+    ensure!(
+        publisher.binding.matches(store, snapshot),
+        "isolated root custody is stale"
+    );
+    Ok(Some(*publisher))
 }
 
 pub(crate) fn run(

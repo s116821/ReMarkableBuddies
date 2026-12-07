@@ -8,14 +8,14 @@ const DATA: &str = "data";
 const BACKUP: &str = "backup.json";
 const OBJECTS: &str = "objects";
 const PREFERENCES: &str = "portable-configuration.json";
-const MAX_MARKER: u64 = 16 * 1024;
+pub(in crate::storage) const MAX_MARKER: u64 = 16 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Marker {
+pub(in crate::storage) struct Marker {
     isolated_backup_version: u32,
-    data_backup: ObjectRef,
-    portable_configuration: ObjectRef,
+    pub data_backup: ObjectRef,
+    pub portable_configuration: ObjectRef,
 }
 
 pub(super) enum IsolatedArchive {
@@ -136,7 +136,11 @@ fn members(
     Ok(())
 }
 
-fn inspect_components(root: &Path, marker_bytes: &[u8]) -> Result<VerifiedPackage> {
+pub(in crate::storage) fn parse_marker(marker_bytes: &[u8]) -> Result<Marker> {
+    ensure!(
+        marker_bytes.len() as u64 <= MAX_MARKER,
+        "isolated backup marker exceeds bound"
+    );
     let value = config::inspection::strict_json(marker_bytes)
         .map_err(|_| anyhow::anyhow!("invalid isolated backup marker"))?;
     let marker: Marker = serde_json::from_value(value)
@@ -145,6 +149,20 @@ fn inspect_components(root: &Path, marker_bytes: &[u8]) -> Result<VerifiedPackag
         marker.isolated_backup_version == 1,
         "unsupported isolated backup version"
     );
+    for (reference, limit) in [
+        (&marker.data_backup, MAX_METADATA as u64),
+        (&marker.portable_configuration, portable::MAX_IO as u64),
+    ] {
+        ensure!(
+            (1..=limit).contains(&reference.bytes) && valid_digest(&reference.sha256),
+            "invalid isolated backup component reference"
+        );
+    }
+    Ok(marker)
+}
+
+fn inspect_components(root: &Path, marker_bytes: &[u8]) -> Result<VerifiedPackage> {
+    let marker = parse_marker(marker_bytes)?;
     let data = root.join(DATA);
     members(&data, [BACKUP, OBJECTS])?;
     let bytes = read_component(&data.join(BACKUP), &marker.data_backup, MAX_METADATA as u64)?;
