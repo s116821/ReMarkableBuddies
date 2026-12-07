@@ -129,12 +129,19 @@ impl Drop for Fixture {
 mod connected {
     use super::*;
     use crate::storage::sync::Status as SyncStatus;
-    use std::{cell::Cell, time::Instant};
+    use std::{
+        cell::{Cell, RefCell},
+        collections::VecDeque,
+        time::Instant,
+    };
 
     struct Provider<F> {
         exchange: F,
         calls: Cell<usize>,
         refreshes: Cell<usize>,
+        next_refresh: Cell<&'static str>,
+        account_reads: Cell<usize>,
+        account_errors: RefCell<VecDeque<consent::ProviderError>>,
         different_account: bool,
     }
 
@@ -144,6 +151,9 @@ mod connected {
                 exchange,
                 calls: Cell::new(0),
                 refreshes: Cell::new(0),
+                next_refresh: Cell::new("never-emit-next-refresh"),
+                account_reads: Cell::new(0),
+                account_errors: RefCell::default(),
                 different_account: false,
             }
         }
@@ -168,7 +178,10 @@ mod connected {
             saved: &Credentials,
             _deadline: Instant,
         ) -> consent::ProviderResult<consent::TokenGrant> {
-            assert_eq!(saved.refresh_token, "never-emit-next-refresh");
+            assert_eq!(
+                saved.refresh_token,
+                self.next_refresh.replace("never-emit-rotated-refresh")
+            );
             self.refreshes.set(self.refreshes.get() + 1);
             let mut renewed = grant("never-emit-renewed-access");
             renewed.refresh_token = Some("never-emit-rotated-refresh".into());
@@ -184,6 +197,10 @@ mod connected {
                 token,
                 "never-emit-new-access" | "never-emit-renewed-access"
             ));
+            self.account_reads.set(self.account_reads.get() + 1);
+            if let Some(error) = self.account_errors.borrow_mut().pop_front() {
+                return Err(error);
+            }
             let permission_id = if self.different_account {
                 "never-emit-other-account"
             } else {
@@ -422,6 +439,61 @@ mod connected {
             },
         );
         (fixture, grant)
+    }
+
+    fn expired_connection() -> (Fixture, Value) {
+        let (fixture, bytes) = isolated_grant();
+        let mut saved = decode(&bytes).unwrap();
+        saved.refresh_token = "never-emit-next-refresh".into();
+        saved.expires_at = unix_seconds().unwrap() - 1;
+        fs::write(fixture.target(), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let request =
+            json!({"control_version":1,"action":"check-connection","expected_mode":fixture.token});
+        (fixture, request)
+    }
+
+    #[test]
+    fn connected_rotated_grant_recovers_an_interrupted_identity_read_and_reopens() {
+        let (fixture, request) = expired_connection();
+        let provider = Provider::new(|_, _, _| panic!("unexpected consent"));
+        provider
+            .account_errors
+            .borrow_mut()
+            .push_back(consent::ProviderError::Temporary);
+        let checked = run(&fixture, &request, &provider);
+        assert_eq!(checked["outcome"], "verified", "{checked}");
+        assert_eq!(provider.account_reads.get(), 2);
+        assert_eq!(provider.refreshes.get(), 1);
+        let mut saved = decode(&fs::read(fixture.target()).unwrap()).unwrap();
+        assert_eq!(saved.refresh_token, "never-emit-rotated-refresh");
+
+        // A fresh maintenance invocation must renew using the installed replacement.
+        saved.expires_at = unix_seconds().unwrap() - 1;
+        fs::write(fixture.target(), serde_json::to_vec(&saved).unwrap()).unwrap();
+        let reopened = run(&fixture, &request, &provider);
+        assert_eq!(reopened["outcome"], "verified", "{reopened}");
+        assert_eq!(provider.refreshes.get(), 2);
+    }
+
+    #[test]
+    fn connected_rotation_never_publishes_without_a_verified_account() {
+        use consent::ProviderError::{Temporary, Unavailable};
+        for (errors, other_account, reads, outcome) in [
+            (vec![Temporary, Temporary], false, 2, "unavailable"),
+            (vec![Unavailable], false, 1, "unavailable"),
+            (vec![Temporary], true, 2, "authorization-required"),
+        ] {
+            let (fixture, request) = expired_connection();
+            let before = fs::read(fixture.target()).unwrap();
+            let mut provider = Provider::new(|_, _, _| panic!("unexpected consent"));
+            provider.different_account = other_account;
+            provider.account_errors.borrow_mut().extend(errors);
+            let checked = run(&fixture, &request, &provider);
+            assert_eq!(checked["outcome"], outcome, "{checked}");
+            assert_eq!(provider.refreshes.get(), 1);
+            assert_eq!(provider.account_reads.get(), reads);
+            assert_eq!(fs::read(fixture.target()).unwrap(), before);
+        }
     }
 
     #[test]

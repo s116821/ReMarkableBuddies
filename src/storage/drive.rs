@@ -301,7 +301,7 @@ pub(super) fn validate_properties(properties: &BTreeMap<String, String>) -> Resu
     }
     Ok(())
 }
-fn response_read_error(error: ureq::Error) -> anyhow::Error {
+pub(crate) fn response_read_error(error: ureq::Error) -> anyhow::Error {
     match error {
         ureq::Error::Io(_)
         | ureq::Error::Timeout(_)

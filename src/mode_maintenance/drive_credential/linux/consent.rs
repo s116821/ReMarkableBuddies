@@ -1,6 +1,8 @@
 //! Connected Google Desktop consent. The host carries a loopback result only.
 use super::*;
-use crate::storage::drive::{json_response, TransportFailure, DRIVE_API, TOKEN_URL};
+use crate::storage::drive::{
+    json_response, response_read_error, TransportFailure, DRIVE_API, TOKEN_URL,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
@@ -300,6 +302,7 @@ pub(super) struct Account {
 #[derive(Clone, Copy)]
 pub(super) enum ProviderError {
     AuthorizationRequired,
+    Temporary,
     Unavailable,
 }
 
@@ -307,7 +310,7 @@ impl ProviderError {
     fn report(self, identity: (Option<&'static str>, Option<Uuid>)) -> Report {
         let outcome = match self {
             Self::AuthorizationRequired => "authorization-required",
-            Self::Unavailable => "unavailable",
+            Self::Temporary | Self::Unavailable => "unavailable",
         };
         Report::new(identity.0, identity.1, outcome)
     }
@@ -344,15 +347,12 @@ fn agent(deadline: Instant) -> ProviderResult<ureq::Agent> {
 }
 
 fn provider_response(response: ureq::http::Response<ureq::Body>) -> ProviderResult<Value> {
-    json_response(response).map_err(|error| {
-        if error
-            .downcast_ref::<TransportFailure>()
-            .is_some_and(|failure| failure.authorization_required)
-        {
-            ProviderError::AuthorizationRequired
-        } else {
-            ProviderError::Unavailable
-        }
+    let asks_to_wait = response.headers().contains_key("retry-after");
+    json_response(response).map_err(|error| match error.downcast_ref::<TransportFailure>() {
+        Some(failure) if failure.authorization_required => ProviderError::AuthorizationRequired,
+        Some(failure) if failure.retryable && !asks_to_wait => ProviderError::Temporary,
+        None if error.is::<std::io::Error>() && !asks_to_wait => ProviderError::Temporary,
+        _ => ProviderError::Unavailable,
     })
 }
 
@@ -452,7 +452,13 @@ impl Provider for Google {
             .query("fields", "user(permissionId,emailAddress,displayName)")
             .header("Authorization", format!("Bearer {token}"))
             .call()
-            .map_err(|_| ProviderError::Unavailable)?;
+            .map_err(|error| {
+                if response_read_error(error).is::<std::io::Error>() {
+                    ProviderError::Temporary
+                } else {
+                    ProviderError::Unavailable
+                }
+            })?;
         let value = provider_response(response)?;
         let user = &value["user"];
         let permission_id = user["permissionId"]
@@ -826,25 +832,35 @@ fn verify_connection(
                 return Ok((account.label, false));
             }
             Ok(_) => return Err(ProviderError::AuthorizationRequired),
-            Err(ProviderError::Unavailable) => return Err(ProviderError::Unavailable),
             Err(ProviderError::AuthorizationRequired) => {}
+            Err(error) => return Err(error),
         }
     }
     if grant.refresh_token.is_empty() {
         return Err(ProviderError::AuthorizationRequired);
     }
     let token = provider.refresh(grant, deadline)?;
-    let account = provider.account(&token.access_token, deadline)?;
+    let rotated = token
+        .refresh_token
+        .as_deref()
+        .is_some_and(|replacement| replacement != grant.refresh_token);
+    if rotated && !token.exact_scope_returned {
+        return Err(ProviderError::AuthorizationRequired);
+    }
+    // Google may already have retired the old refresh token. Repeat only the
+    // read of the account with the bearer we just received, on the same deadline.
+    let account = match provider.account(&token.access_token, deadline) {
+        Err(ProviderError::Temporary) if rotated && Instant::now() < deadline => {
+            provider.account(&token.access_token, deadline)?
+        }
+        result => result?,
+    };
     if account.permission_id != grant.account_permission_id {
         return Err(ProviderError::AuthorizationRequired);
     }
-    let mut renewed =
-        grant.access_token != token.access_token || grant.expires_at != token.expires_at;
+    let renewed =
+        rotated || grant.access_token != token.access_token || grant.expires_at != token.expires_at;
     if let Some(refresh) = token.refresh_token {
-        if refresh != grant.refresh_token && !token.exact_scope_returned {
-            return Err(ProviderError::AuthorizationRequired);
-        }
-        renewed |= grant.refresh_token != refresh;
         grant.refresh_token = refresh;
     }
     grant.access_token = token.access_token;
