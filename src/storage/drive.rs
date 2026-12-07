@@ -840,13 +840,7 @@ impl GoogleDrive {
         if !(1..=MAX_MARKER).contains(&size) {
             return Err(InvalidRemoteData.into());
         }
-        let bytes = self
-            .media_response(id)?
-            .body_mut()
-            .with_config()
-            .limit(size)
-            .read_to_vec()
-            .map_err(response_read_error)?;
+        let bytes = self.download(id, size)?;
         if bytes.len() as u64 != size || digest(&bytes) != expected_sha256 {
             return Err(InvalidRemoteData.into());
         }
