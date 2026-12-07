@@ -131,6 +131,8 @@ impl Fixture {
             request_deadline: None,
             request_cancel: None,
             isolated_grant: None,
+            #[cfg(target_os = "linux")]
+            installed_registration: None,
         };
         Self {
             root,
