@@ -77,6 +77,7 @@ impl Write for Output<'_> {
 
 /// An outer refusal precedes all output. An inner error invalidates the
 /// stream, so the caller must exit unsuccessfully without a second frame.
+#[cfg(target_os = "linux")]
 pub(crate) fn download(
     store: &Store,
     config: &Config,

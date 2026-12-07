@@ -22,6 +22,8 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_os = "linux")]
+mod download_output;
 mod drive_credential;
 #[cfg(target_os = "linux")]
 pub(crate) use drive_credential::RefreshWriter;
@@ -338,7 +340,7 @@ pub fn write_cli(
     input: Option<&Path>,
     config_path: Option<PathBuf>,
     stdin: &mut impl Read,
-    stdout: &mut impl Write,
+    stdout: &mut std::io::StdoutLock<'_>,
 ) -> Result<()> {
     if operation != Operation::DownloadIsolatedBackup {
         return run(operation, input, config_path, stdin).write_to(stdout);
@@ -347,17 +349,25 @@ pub fn write_cli(
         Ok(admitted) => admitted,
         Err(report) => return report.write_to(stdout),
     };
-    match isolated_read::download(
-        &admitted.store,
-        &admitted.config,
-        &admitted.path,
-        &admitted.request,
-        admitted.deadline,
-        stdout,
-    ) {
-        Ok(stream) => stream,
-        Err(failure) => admitted.refusal(failure).write_to(stdout),
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+
+        download_output::write(admitted, stdout.as_fd(), |admitted, output| {
+            isolated_read::download(
+                &admitted.store,
+                &admitted.config,
+                &admitted.path,
+                &admitted.request,
+                admitted.deadline,
+                output,
+            )
+        })
     }
+    #[cfg(not(target_os = "linux"))]
+    admitted
+        .refusal(isolated_read::Failure::Unsupported)
+        .write_to(stdout)
 }
 
 struct IsolatedReadAdmission {

@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::time::Instant;
 
 mod transfer;
+#[cfg(target_os = "linux")]
 pub(crate) use transfer::download;
 #[cfg(test)]
 pub(super) use transfer::download_with;
