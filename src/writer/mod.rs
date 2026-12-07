@@ -20,7 +20,6 @@ use std::{
 };
 
 const MAX_HISTORY: usize = 16 * 1024;
-const MAX_REQUEST: usize = 4096;
 const MAX_DRAFT: usize = 24 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -120,7 +119,9 @@ impl Request {
 }
 pub(crate) fn validate_request(request: &str) -> Result<()> {
     ensure!(
-        !request.trim().is_empty() && request.len() <= MAX_REQUEST && !request.contains('\0'),
+        !request.trim().is_empty()
+            && request.len() <= crate::conversation::MAX_REQUEST_BYTES
+            && !request.contains('\0'),
         "invalid Writer request"
     );
     Ok(())

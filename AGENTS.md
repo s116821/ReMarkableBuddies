@@ -11,25 +11,10 @@
   repository-hosted images needed for inline comments and pin their URLs to a commit.
   Verify rendering before removing redundant evidence from the source diff; preserve
   local originals. Keep reusable fixtures/tooling, not one-off execution archives.
-- Follow the scoped semantic-title convention in README; include verified related
-  ticket IDs when applicable and do not imply incomplete tickets are fully resolved.
+- Use the [scoped PR title format](README.md#pull-request-titles) and describe the
+  behavior this change delivers.
 
 ## OpenSpec workflow
-
-Before planning or implementing an issue, read its available description and every
-page of accessible timestamped comments, including inline comments and linked
-clarifications. Use public GitHub discussions, repo specs/docs and task-provided
-requirements; also review private Linear chronology when already accessible.
-Private boards, Codex/connectors and a development tablet are not contributor
-prerequisites. Maintainers must copy relevant acceptance criteria and decisions
-into public issues, PRs or specs. Note genuinely unavailable context once, proceed
-with available requirements, and ask a focused clarification only when necessary;
-do not repeatedly request integrations, installation or private credentials.
-Reconcile additions and superseded requests in chronological order;
-do not assume the description contains the full scope. Map each applicable request
-to a task and acceptance check. Re-read new comments before review and closure.
-Reviewers must check this coverage as well as code/spec agreement. Track confirmed
-omissions as actionable work; documenting an omission does not complete it.
 
 All OpenSpec artifacts and workflow assets live exclusively in the public
 [RemarkableBuddiesDocs repository](https://github.com/s116821/RemarkableBuddiesDocs).
@@ -45,9 +30,8 @@ sync canonical specs and archive only completed work in the linked delivery.
 Do not split a feature into a completed prerequisite planning-only PR or archive
 unfinished work. Legacy references to `openspec/...` in implementation guides
 now resolve in Docs, including release-versioning and archived release changes.
-Current task requirements and source behavior outrank historical plans.
-REM-35 alone owns the integrated 1.0 gate; Docs changes must not trigger app tags
-or builds. Read [public contribution routing](https://github.com/s116821/RemarkableBuddiesDocs/blob/main/CONTRIBUTING.md).
+Docs-only changes must not trigger application builds or tags. Reserve 1.0 for the
+integrated release. See [contribution routing](https://github.com/s116821/RemarkableBuddiesDocs/blob/main/CONTRIBUTING.md).
 
 ## Simulator learning
 
@@ -58,8 +42,8 @@ alone is not success. Keep input serialized and ownership/recovery guards intact
 Document the reason, scope, bound and validation for necessary fixed waits;
 gesture qualification, animation, polling and timeout timing are distinct from
 completion assumptions. Test delayed/lost/stale/repeated signals and cancellation
-through the real operation path. Public/manual workflows remain supported; do not
-require private integrations or invasive tablet dependencies. The final integrated
+through the real operation path. Keep the manual workflow usable with standard
+tools and supported tablet interfaces. The final integrated
 performance gate must audit later features for preservation of these properties.
 
 For each device/workflow change or native finding, check its simulator impact.
@@ -112,7 +96,7 @@ coordinate-based input. Do not hide menu automation behind helpers or optional
 fallbacks. If a feature requires menus, document the limitation and resolve the
 design explicitly before adding it. Deliberate developer/manual test setup may
 operate menus with advance notice, but must remain separate from product paths
-and be labeled clearly in evidence. REM35 audits integrated features for this rule.
+and be labeled clearly in evidence. Verify this behavior in the integrated release test.
 
 When the no-menu rule blocks an operation, investigate relevant current open-source
 reMarkable community implementations before concluding it is unavailable. Keep the
@@ -131,11 +115,11 @@ standard `openspec/` structure in the repository that owns that workflow. Root
 README/CONTRIBUTING/AGENTS, license/security files and conventional tool-discovery
 files (GitHub templates, skills) are exceptions. Test data remains fixtures, not
 documentation by default. Preserve evidence/provenance and link canonical bodies;
-do not sweep unrelated historical archives or private task outputs.
+limit cleanup to repository-owned artifacts and preserve unrelated archives.
+
 ## Conditional supervised native integration
 
-The October 1 REM-25 direction supersedes categorical XOVI production bans. It is
-an unselected candidate where robust direct/native mechanisms are insufficient.
+XOVI remains a candidate where supported direct or native mechanisms are insufficient.
 A tiny independent Buddy Supervisor and normal runtime may be separate processes
 in this repository and the same release/Manager installation, with internally
 managed vetted payload. Cold boot stays stock; only the first supported Buddy

@@ -30,17 +30,19 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 
 ## Using Reader on the tablet
 
-On a reMarkable 2 with the [matching resident package](#installation), enable
-automatic answer-page mode and start with a single notebook page.
+The signed resident package for automatic answer pages targets reMarkable 2
+firmware `3.28.0.172`. A working build for `3.29.2.1` is still pending.
+[Firmware and installation](#installation)
 
-1. Circle `24 / 6` and write “What is the answer to this?” beside it. You can also highlight a passage or draw another closed shape around your subject.
+1. With automatic answer pages enabled, start with a single notebook page. Circle `24 / 6` and write “What is the answer to this?” beside it.
 2. Hold one finger in the **lower-right corner** for three seconds, then release once.
-3. Leave the notebook open. For this example, the adjacent Buddy page should show your question and the answer **4**. The circle and expression stay on your source page.
+3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
-The combined development preview captures your source, then opens its Buddy
-page before the first model call. It reuses the linked adjacent page or inserts
-one there. Stay on the Buddy page to see the answer or a short explanation if
-the request fails. [Preview change](https://github.com/s116821/ReMarkableBuddies/pull/227)
+The combined development preview captures your page and opens the linked Buddy
+page, or adds one next to it, before the first model call. Once Buddy accepts
+the question, you can switch notebooks. It keeps the reply with the original
+conversation. The notebook-switch behavior has passed application tests and
+still awaits verification on the tablet. [Page opening](https://github.com/s116821/ReMarkableBuddies/pull/227) · [Notebook switching](https://github.com/s116821/ReMarkableBuddies/pull/338)
 
 With the complete resident installation running v0.78.6, Buddy verifies the
 handwritten question before opening the answer page. [v0.78.6 release notes](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.78.6)
@@ -50,13 +52,15 @@ immediately after the source before the hold, or use an existing Reader answer
 page there.
 See [manual answer-page setup](#manual-workflow-cannot-find-an-answer-page).
 
-The circle selects the topic to explain. Answers may use surrounding page content
-and general knowledge; paper-specific values must match the visible paper. The
-default model is `gpt-5.6-terra`; use `--model` to override it. The extra question
-check adds an API request for recognized questions. It reduces confident misreads
-but can reject valid handwriting when the readings differ; agreement is not a
-guarantee of correctness. See the [hardware evidence comments](https://github.com/s116821/ReMarkableBuddies/pull/10#issuecomment-5687876142)
-for results and limitations, and the [build and cost details](https://github.com/s116821/ReMarkableBuddies/pull/10#issuecomment-5687876514).
+You can also highlight a passage or draw another closed shape around the subject.
+Answers can use surrounding page content and general knowledge. Values attributed
+to the page should match what is written there. The default model is
+`gpt-5.6-terra`. Use `--model` to override it.
+
+With web research off, the combined preview can answer this example in two model
+calls. The first reads the request and identifies the circled subject. The
+second answers. Earlier Reader builds used a separate handwriting verification
+call. [Combined preview results](https://github.com/s116821/ReMarkableBuddies/pull/330#issuecomment-7448196171) · [Earlier verification and cost](https://github.com/s116821/ReMarkableBuddies/pull/10#issuecomment-5687876514)
 
 ## Using Writer on the tablet
 
@@ -94,11 +98,10 @@ Synthetic native tests do not establish physical-finger or Paper Pro acceptance.
 
 ## Installation
 
-The signed resident package for Buddy's automatic one-page workflow targets
-reMarkable 2 firmware `3.28.0.172`. Manager can read tablet status on RM2 firmware
-`3.29.2.1`. On that firmware, capturing the source, automatically opening the
-adjacent Buddy page, and showing the answer await a matching signed resident
-package. [SDK firmware comparison](https://github.com/s116821/ReMarkableOpenSDK/blob/main/docs/native/resident-components.md#rm2-firmware-comparison)
+Check the firmware in the tablet's settings or read it with Manager before
+choosing a resident package. Manager can read tablet status on RM2 firmware
+`3.29.2.1`. The one-page Reader workflow on that firmware still needs a
+compatible SDK and signed package. [SDK firmware comparison](https://github.com/s116821/ReMarkableOpenSDK/blob/main/docs/native/resident-components.md#rm2-firmware-comparison)
 
 ### Prerequisites
 
@@ -703,12 +706,10 @@ killall reader-buddy
 ## Pull request titles
 
 Use a Conventional Commit title with a scope: `type(scope): description`.
-Include related Linear ticket IDs in the scope when applicable, for example
-`fix(REM-17,REM-18): restore RM2 capture and verify handwritten questions`.
-For work without a related ticket, use a descriptive scope such as `ci` or `docs`.
+Use a scope that names the area changed, such as
+`fix(reader): preserve the handwritten question` or `docs(simulator): explain page turns`.
 The title check runs when a pull request is opened, edited, updated, or reopened.
-Link related tickets in the description and distinguish partial work from completed
-acceptance criteria.
+Link a related public issue or pull request when it helps reviewers understand the change.
 
 ## Automated Releases
 
@@ -719,8 +720,8 @@ bytes. Python Semantic Release supplies candidate/tag semantics; vergen-gitcl
 embeds the frozen identity. No project version is maintained in Cargo.toml.
 
 Scoped feat increments minor; fix and supported maintenance types increment patch;
-explicit breaking syntax/footer increments major even at 0.x. REM-35 still holds
-premature 1.0. Documentation-only changes do not compile or release the application.
+explicit breaking syntax/footer increments major even at 0.x. Reserve 1.0 for the
+integrated release. Documentation-only changes do not compile or release the application.
 Unknown, mixed, executable fixture and build/dependency paths remain relevant.
 
 Main pushes must have one first-parent commit and final exact merged-PR identity,
@@ -745,7 +746,7 @@ Contributions welcome! Areas for enhancement:
 
 **Version bumps** follow semantic squash messages as described above; branch names
 do not determine the version. Public issue/PR discussions and repository specs carry
-acceptance criteria. Private Linear access, Codex and a tablet are not prerequisites.
+acceptance criteria. See the [contributor guide](AGENTS.md) for testing and PR conventions.
 
 See [docs/TECHNICAL.md](docs/TECHNICAL.md) for implementation details and TODOs.
 
