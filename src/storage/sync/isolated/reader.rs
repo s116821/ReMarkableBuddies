@@ -412,7 +412,7 @@ impl<'a> Session<'a> {
             path,
             deadline,
             snapshot,
-            config_sha256,
+            config_sha256: config_sha256.to_owned(),
             binding: checkpoint.binding,
             drive,
             ordered,

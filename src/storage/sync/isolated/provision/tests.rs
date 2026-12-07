@@ -256,7 +256,7 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
     assert_eq!(after_append["revisions"][1], retained["revisions"][0]);
     assert_eq!(select().unwrap()["marker_b64"], original["marker_b64"]);
 
-    let transfer = |marker_sha256, output: &mut Vec<u8>| {
+    let transfer = |marker_sha256: &str, output: &mut Vec<u8>| {
         let request = reader::Request::parse(
             &serde_json::to_vec(&json!({
                 "control_version":1, "operation":Uuid::new_v4(), "expected_mode":snapshot.token,
