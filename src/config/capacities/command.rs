@@ -1,7 +1,7 @@
 //! Linux one-shot confidential Capacities actor. One request and one sanitized frame.
 use super::{
     lifecycle::{Enrollment, Exchange, GrantOwner, Phase, Status},
-    oauth::{Budget, OAuth, Proof, Registration},
+    oauth::{Budget, ConsentParameters, OAuth, Proof, Registration},
     ExportConnection,
 };
 use crate::{
@@ -37,6 +37,7 @@ const ATTEST_LIMIT: Duration = Duration::from_secs(8);
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum Selector {
+    Begin,
     Exchange,
     Status,
     Resume,
@@ -202,6 +203,8 @@ struct CaptureReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Outcome {
+    AuthorizationReady,
+    Unconfigured,
     NotDispatched,
     Staged,
     Unresolved,
@@ -218,6 +221,8 @@ struct Report {
     installed_config_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     space_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authorization: Option<ConsentParameters>,
     #[serde(skip)]
     _permit: Option<Exchange>,
     #[serde(skip)]
@@ -234,6 +239,7 @@ impl Report {
             status: Outcome::NotDispatched,
             installed_config_sha256: None,
             space_id: None,
+            authorization: None,
             _permit: None,
             _owner: None,
             _store: None,
@@ -495,11 +501,15 @@ async fn handle(
             }
             Some((registration, proof))
         }
-        Selector::Status | Selector::Resume => None,
+        Selector::Begin | Selector::Status | Selector::Resume => None,
     };
     let budget = Budget::new(started + Duration::from_millis(request.budget_ms), canceled);
     if boot != Some(binding.boot_id) || budget.current().is_err() {
         report.status = Outcome::Unresolved;
+        return report;
+    }
+    if request.selector == Selector::Begin {
+        prepare_consent(path, binding, registration, &budget, &mut report).await;
         return report;
     }
     let Some(doc) = Document::load(path) else {
@@ -645,6 +655,73 @@ async fn handle(
         _ => report.status = Outcome::Unresolved,
     }
     report
+}
+
+async fn prepare_consent(
+    path: Option<PathBuf>,
+    binding: &Binding,
+    registration: Option<&Registration>,
+    budget: &Budget,
+    report: &mut Report,
+) {
+    let Some(registration) = registration else {
+        report.status = Outcome::Unconfigured;
+        return;
+    };
+    let Some(doc) = Document::load(path).filter(|doc| doc.sha256 == binding.config_sha256) else {
+        report.status = Outcome::Unresolved;
+        return;
+    };
+    let paths = &doc.config.paths;
+    let Ok(store) = Store::open_existing_for_capacities_capture(paths.clone()) else {
+        report.status = Outcome::Unresolved;
+        return;
+    };
+    if store.actor_id.to_string() != binding.tablet_id
+        || doc
+            .config
+            .capacities_export
+            .as_ref()
+            .is_some_and(|saved| saved.grant_id == binding.grant_id)
+    {
+        report.status = Outcome::Unresolved;
+        return;
+    }
+    let Ok(custody) = Custody::acquire(Arc::new(store)) else {
+        report.status = Outcome::Unresolved;
+        return;
+    };
+    report._store = Some(custody);
+    match GrantOwner::open_existing(&paths.credentials, binding.grant_id) {
+        Ok(None) => {}
+        Ok(Some(owner))
+            if owner
+                .status()
+                .is_ok_and(|status| status.phase == Phase::Absent) =>
+        {
+            report._owner = Some(owner);
+        }
+        _ => {
+            report.status = Outcome::Unresolved;
+            return;
+        }
+    }
+    if !config_matches(&doc.path, &binding.config_sha256) || budget.current().is_err() {
+        report.status = Outcome::Unresolved;
+        return;
+    }
+    let Ok(oauth) = OAuth::new(registration) else {
+        return;
+    };
+    let Ok(authorization) = oauth.consent_parameters(budget).await else {
+        return;
+    };
+    if !config_matches(&doc.path, &binding.config_sha256) || budget.current().is_err() {
+        report.status = Outcome::Unresolved;
+        return;
+    }
+    report.status = Outcome::AuthorizationReady;
+    report.authorization = Some(authorization);
 }
 
 fn local_boot() -> Option<Uuid> {
