@@ -12,7 +12,7 @@ use crate::{
     storage::Uuid,
 };
 use reqwest::{header, Client, Response, Url};
-use serde::{de::DeserializeOwned, Deserialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -136,6 +136,21 @@ struct Metadata {
     token_endpoint_auth_methods_supported: Vec<String>,
     scopes_supported: Vec<String>,
     revocation_endpoint: Option<String>,
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: bool,
+}
+
+/// Public authorization inputs for the bound Manager browser callback.
+#[derive(Serialize)]
+pub(super) struct ConsentParameters {
+    issuer: String,
+    authorization_endpoint: String,
+    client_id: String,
+    redirect_uri: &'static str,
+    resource: &'static str,
+    scopes: [&'static str; 3],
+    code_challenge_method: &'static str,
+    authorization_response_iss_parameter_supported: bool,
 }
 
 #[derive(Deserialize)]
@@ -217,6 +232,36 @@ impl<'a> OAuth<'a> {
         budget: &Budget,
         operation: Option<GrantOperation>,
     ) -> Result<()> {
+        self.verified_metadata(budget, operation).await.map(|_| ())
+    }
+
+    pub(super) async fn consent_parameters(&self, budget: &Budget) -> Result<ConsentParameters> {
+        if !private_text(&self.registration.client_id, 256) {
+            return Err(Failure::Unsupported);
+        }
+        let metadata = self.verified_metadata(budget, None).await?;
+        let origin = self.registration.origin.as_str();
+        if metadata.issuer != origin && metadata.issuer != origin.trim_end_matches('/') {
+            return Err(Failure::Unsupported);
+        }
+        Ok(ConsentParameters {
+            issuer: metadata.issuer,
+            authorization_endpoint: metadata.authorization_endpoint,
+            client_id: self.registration.client_id.clone(),
+            redirect_uri: REDIRECT,
+            resource: RESOURCE,
+            scopes: SCOPES,
+            code_challenge_method: "S256",
+            authorization_response_iss_parameter_supported: metadata
+                .authorization_response_iss_parameter_supported,
+        })
+    }
+
+    async fn verified_metadata(
+        &self,
+        budget: &Budget,
+        operation: Option<GrantOperation>,
+    ) -> Result<Metadata> {
         let url = self
             .registration
             .endpoint("/.well-known/oauth-authorization-server")?;
@@ -262,7 +307,7 @@ impl<'a> OAuth<'a> {
             }
             _ => {}
         }
-        Ok(())
+        Ok(metadata)
     }
 
     pub(super) async fn redeem(

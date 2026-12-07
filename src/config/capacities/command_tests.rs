@@ -240,6 +240,8 @@ fn attested_actor_admits_only_exact_mutating_handoffs() {
     request.as_object_mut().unwrap().remove("space_id");
     request["selector"] = json!("status");
     assert!(!admits(&request));
+    request["selector"] = json!("begin");
+    assert!(!admits(&request));
     request["selector"] = json!("exchange");
     request["proof"] = json!({
         "code": "synthetic-code",
@@ -281,6 +283,12 @@ async fn unregistered_exchange_and_absent_original_status_do_not_create_storage(
     let empty = Fixture::new(false);
     let registration = Registration::production();
     assert!(registration.is_none());
+    let begin = empty.act("begin", registration.as_ref()).await;
+    assert_eq!(begin.status, Outcome::Unconfigured);
+    assert!(serde_json::to_value(begin)
+        .unwrap()
+        .get("authorization")
+        .is_none());
     let report = empty.act("exchange", registration.as_ref()).await;
     assert_eq!(report.status, Outcome::NotDispatched);
     assert_eq!(empty.act("status", None).await.status, Outcome::Unresolved);
@@ -338,22 +346,32 @@ async fn response(stream: &mut TcpStream, body: Value) {
     stream.shutdown().await.unwrap();
 }
 
-async fn provider(listener: TcpListener, origin: String, space: Option<Uuid>) {
+fn discovery_metadata(origin: &str) -> Value {
+    json!({
+        "issuer": origin,
+        "authorization_endpoint": format!("{origin}/oauth/authorize"),
+        "token_endpoint": format!("{origin}/oauth/token"),
+        "code_challenge_methods_supported": ["S256"],
+        "grant_types_supported": ["authorization_code"],
+        "response_types_supported": ["code"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["api:read", "api:write", "offline_access"]
+    })
+}
+
+async fn discovery_stream(listener: &TcpListener) -> TcpStream {
     let (mut stream, _) = listener.accept().await.unwrap();
-    let (headers, _) = request(&mut stream).await;
+    let (headers, body) = request(&mut stream).await;
     assert!(headers.starts_with("GET /.well-known/oauth-authorization-server HTTP/1.1"));
+    assert!(!headers.to_ascii_lowercase().contains("authorization:"));
+    assert!(body.is_empty());
+    stream
+}
+
+async fn provider(listener: TcpListener, origin: String, space: Option<Uuid>) {
     response(
-        &mut stream,
-        json!({
-            "issuer": origin,
-            "authorization_endpoint": format!("{origin}/oauth/authorize"),
-            "token_endpoint": format!("{origin}/oauth/token"),
-            "code_challenge_methods_supported": ["S256"],
-            "grant_types_supported": ["authorization_code"],
-            "response_types_supported": ["code"],
-            "token_endpoint_auth_methods_supported": ["none"],
-            "scopes_supported": ["api:read", "api:write", "offline_access"]
-        }),
+        &mut discovery_stream(&listener).await,
+        discovery_metadata(&origin),
     )
     .await;
     let (mut stream, _) = listener.accept().await.unwrap();
@@ -397,6 +415,92 @@ async fn fixture_provider(space: Option<Uuid>) -> (Registration, tokio::task::Jo
             .unwrap();
     });
     (registration, task)
+}
+
+#[tokio::test]
+async fn begin_reports_public_discovery_for_the_same_tablet_exchange() {
+    let fixture = Fixture::new(true);
+    let space = Uuid::new_v4();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let registration = Registration::loopback(&origin);
+    let mut metadata = discovery_metadata(&origin);
+    metadata["authorization_response_iss_parameter_supported"] = json!(true);
+    let provider_origin = origin.clone();
+    let server = tokio::spawn(async move {
+        response(&mut discovery_stream(&listener).await, metadata).await;
+        provider(listener, provider_origin, Some(space)).await;
+    });
+    let begin = fixture.act("begin", Some(&registration)).await;
+    assert_eq!(begin.status, Outcome::AuthorizationReady);
+    let receipt = serde_json::to_value(&begin).unwrap();
+    let mut expected = serde_json::to_value(&fixture.binding).unwrap();
+    expected["contract_version"] = json!(1);
+    expected["status"] = json!("authorization-ready");
+    expected["authorization"] = json!({
+        "issuer": origin,
+        "authorization_endpoint": format!("{origin}/oauth/authorize"),
+        "client_id": "fixture-public-client",
+        "redirect_uri": "http://127.0.0.1:48761/oauth/capacities/callback",
+        "resource": "https://api.capacities.io",
+        "scopes": ["api:read", "api:write", "offline_access"],
+        "code_challenge_method": "S256",
+        "authorization_response_iss_parameter_supported": true
+    });
+    assert_eq!(receipt, expected);
+    assert!(config_matches(
+        &fixture.path,
+        &fixture.binding.config_sha256
+    ));
+    assert!(!fixture.grant_path("json").exists());
+    assert!(!fixture.grant_path("lock").exists());
+    drop(begin);
+    assert_eq!(
+        fixture.act("exchange", Some(&registration)).await.status,
+        Outcome::Committed
+    );
+    server.await.unwrap();
+    assert_eq!(fixture.act("status", None).await.space_id, Some(space));
+}
+
+#[tokio::test]
+async fn begin_refuses_unverified_metadata_and_config_changes_during_discovery() {
+    for drift in [false, true] {
+        let fixture = Fixture::new(true);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let registration = Registration::loopback(&origin);
+        let path = fixture.path.clone();
+        let server = tokio::spawn(async move {
+            let mut stream = discovery_stream(&listener).await;
+            let mut metadata = discovery_metadata(&origin);
+            if drift {
+                // Preserve valid JSON while invalidating the original config digest.
+                let mut bytes = fs::read(&path).unwrap();
+                bytes.push(b'\n');
+                fs::write(&path, bytes).unwrap();
+            } else {
+                metadata["authorization_endpoint"] = json!(format!("{origin}/different"));
+            }
+            response(&mut stream, metadata).await;
+        });
+        let result = fixture.act("begin", Some(&registration)).await;
+        server.await.unwrap();
+        assert_eq!(
+            result.status,
+            if drift {
+                Outcome::Unresolved
+            } else {
+                Outcome::NotDispatched
+            }
+        );
+        assert!(serde_json::to_value(result)
+            .unwrap()
+            .get("authorization")
+            .is_none());
+        assert!(!fixture.grant_path("json").exists());
+        assert!(!fixture.grant_path("lock").exists());
+    }
 }
 
 #[tokio::test]
