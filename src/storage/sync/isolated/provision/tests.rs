@@ -178,7 +178,7 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
     let path = test.root.root.join("config.json");
     let config = Config::load(Some(path.clone())).unwrap();
     let snapshot = test.store.sync_mode_snapshot().unwrap();
-    let read = |action: Value| {
+    let read_started = |action: Value, started| {
         let mut frame = json!({
             "control_version":1, "operation":Uuid::new_v4(), "expected_mode":snapshot.token,
             "budget_ms":10_000,
@@ -189,9 +189,17 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
             .extend(action.as_object().unwrap().clone());
         let request = reader::Request::parse(&serde_json::to_vec(&frame).unwrap()).unwrap();
         let _lease = test.store.sync_mode_lease(&snapshot.token).unwrap();
-        reader::read_with(&test.store, &config, &path, &request, || Ok(test.client()))
-            .map(|outcome| serde_json::to_value(request.report(outcome)).unwrap())
+        reader::read_with(
+            &test.store,
+            &config,
+            &path,
+            &request,
+            request.deadline(started),
+            || Ok(test.client()),
+        )
+        .map(|outcome| serde_json::to_value(request.report(outcome)).unwrap())
     };
+    let read = |action| read_started(action, std::time::Instant::now());
     let list = || read(json!({"action":"list"})).unwrap();
     assert_eq!(list()["revisions"], json!([]));
 
@@ -208,7 +216,12 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
     .unwrap();
     wait_for_publication(&test.store, &worker);
     drop(worker);
-    let state: Checkpoint = read_private(&test.checkpoint(&verified)).unwrap();
+    let checkpoint_path = test.checkpoint(&verified);
+    let checkpoint_bytes = fs::read(&checkpoint_path).unwrap();
+    let state: Checkpoint = read_private(&checkpoint_path).unwrap();
+    let grant_path = test.store.paths.credentials.join("drive.json");
+    let grant_bytes = fs::read(&grant_path).unwrap();
+    let provider_before = test.wire.requests().len();
     let latest = state.latest.unwrap();
     let retained = list();
     assert_eq!(retained["revisions"].as_array().unwrap().len(), 1);
@@ -223,7 +236,6 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
     ));
     test.wire.omit_from_listing(None);
     let selected = retained["revisions"][0]["reference"].clone();
-    let downloads_before = test.wire.requests().len();
     let select = || read(json!({"action":"select", "revision":selected}));
     let original = select().unwrap();
     let marker = STANDARD
@@ -232,9 +244,6 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
     assert_eq!(digest(&marker), latest.marker.sha256);
     assert!(!original.to_string().contains(&latest.id));
     assert!(!original.to_string().contains(&state.binding.root));
-    assert!(test.wire.requests()[downloads_before..]
-        .iter()
-        .all(|line| line.starts_with("GET ") || line.starts_with("POST /token ")));
 
     test.wire.immutable(
         "later-marker",
@@ -271,6 +280,42 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
         read(json!({"action":"list"})),
         Err(reader::Failure::Unavailable)
     ));
+    let requests = test.wire.requests();
+    let reads = &requests[provider_before..];
+    assert!(reads
+        .iter()
+        .all(|line| line.starts_with("GET ") || line.starts_with("POST /tokeninfo ")));
+    assert!(reads
+        .iter()
+        .any(|line| line.starts_with("POST /tokeninfo ")));
+    assert!(reads
+        .iter()
+        .any(|line| line.starts_with("GET /drive/v3/about?")));
+    assert_eq!(fs::read(checkpoint_path).unwrap(), checkpoint_bytes);
+    assert_eq!(fs::read(&grant_path).unwrap(), grant_bytes);
+
+    let mut expired: Value = serde_json::from_slice(&grant_bytes).unwrap();
+    expired["expires_at"] = json!(1);
+    files::atomic_json(&grant_path, &expired).unwrap();
+    let expired_bytes = fs::read(&grant_path).unwrap();
+    let requests_before_refusal = test.wire.requests().len();
+    assert!(matches!(
+        read(json!({"action":"list"})),
+        Err(reader::Failure::AuthorizationRequired)
+    ));
+    assert!(matches!(
+        select(),
+        Err(reader::Failure::AuthorizationRequired)
+    ));
+    assert!(matches!(
+        read_started(
+            json!({"action":"list"}),
+            std::time::Instant::now() - Duration::from_secs(11),
+        ),
+        Err(reader::Failure::Unavailable)
+    ));
+    assert_eq!(test.wire.requests().len(), requests_before_refusal);
+    assert_eq!(fs::read(grant_path).unwrap(), expired_bytes);
 }
 
 #[cfg(target_os = "linux")]

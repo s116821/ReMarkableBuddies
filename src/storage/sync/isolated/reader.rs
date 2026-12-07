@@ -70,6 +70,10 @@ impl Request {
         )
     }
 
+    pub(crate) fn deadline(&self, started: Instant) -> Instant {
+        started + Duration::from_millis(self.budget_ms)
+    }
+
     pub(crate) fn report(&self, outcome: Outcome) -> Report {
         Report {
             action: self.action,
@@ -91,6 +95,7 @@ pub(crate) struct Report {
 #[serde(tag = "outcome", rename_all = "kebab-case")]
 pub(crate) enum Outcome {
     ProviderBindingUnqualified,
+    AuthorizationRequired,
     Listed {
         device: Uuid,
         backup: Uuid,
@@ -216,6 +221,20 @@ pub(crate) enum Failure {
     Conflict,
     Unsupported,
     Unavailable,
+    AuthorizationRequired,
+}
+
+impl Failure {
+    fn from_drive(error: anyhow::Error) -> Self {
+        if error
+            .downcast_ref::<TransportFailure>()
+            .is_some_and(|failure| failure.authorization_required)
+        {
+            Self::AuthorizationRequired
+        } else {
+            Self::Unavailable
+        }
+    }
 }
 
 pub(crate) fn read(
@@ -223,8 +242,9 @@ pub(crate) fn read(
     config: &Config,
     path: &Path,
     request: &Request,
+    deadline: Instant,
 ) -> std::result::Result<Outcome, Failure> {
-    read_with(store, config, path, request, || {
+    read_with(store, config, path, request, deadline, || {
         GoogleDrive::open(store.paths.credentials.join("drive.json"))
     })
 }
@@ -234,9 +254,12 @@ pub(super) fn read_with(
     config: &Config,
     path: &Path,
     request: &Request,
+    deadline: Instant,
     open_drive: impl FnOnce() -> Result<GoogleDrive>,
 ) -> std::result::Result<Outcome, Failure> {
-    let deadline = Instant::now() + Duration::from_millis(request.budget_ms);
+    if Instant::now() >= deadline {
+        return Err(Failure::Unavailable);
+    }
     if config.paths != store.paths
         || config.sync.enabled
         || config.reader.selection.is_some()
@@ -266,9 +289,7 @@ pub(super) fn read_with(
         .and_then(|source| source.fingerprint().1)
         .ok_or(Failure::Unavailable)?;
     let current = || {
-        Instant::now() < deadline
-            && files::read(path, MAX_RECORD as u64)
-                .is_ok_and(|bytes| digest(&bytes) == config_sha256)
+        files::read(path, MAX_RECORD as u64).is_ok_and(|bytes| digest(&bytes) == config_sha256)
             && store
                 .sync_mode_snapshot()
                 .is_ok_and(|now| now.token == snapshot.token)
@@ -280,16 +301,16 @@ pub(super) fn read_with(
     let mut drive = open_drive().map_err(|_| Failure::Unavailable)?;
     drive.set_request_window(Some(deadline), None);
     drive
-        .qualify_isolated_grant(&binding.grant, store, path, &snapshot.token)
-        .map_err(|_| Failure::Unavailable)?;
+        .qualify_isolated_read(&binding.grant, store)
+        .map_err(Failure::from_drive)?;
     if !drive
         .observe_isolated_root(&binding.root, &binding.root_properties())
-        .map_err(|_| Failure::Unavailable)?
+        .map_err(Failure::from_drive)?
     {
         return Err(Failure::Unavailable);
     }
     let ordered =
-        catalogue(&mut drive, binding, config_sha256, current).map_err(|_| Failure::Unavailable)?;
+        catalogue(&mut drive, binding, config_sha256, current).map_err(Failure::from_drive)?;
     if !current() {
         return Err(Failure::Conflict);
     }
@@ -337,7 +358,7 @@ pub(super) fn read_with(
                     &marker.properties,
                     &marker.summary.marker_sha256,
                 )
-                .map_err(|_| Failure::Unavailable)?;
+                .map_err(Failure::from_drive)?;
             let checked = parse_marker(&raw).map_err(|_| Failure::Unavailable)?;
             Outcome::Selected {
                 device: binding.device,
@@ -356,6 +377,9 @@ pub(super) fn read_with(
             .is_ok_and(|seen| seen.is_some_and(|value| value.binding == *binding))
     {
         return Err(Failure::Conflict);
+    }
+    if Instant::now() >= deadline {
+        return Err(Failure::Unavailable);
     }
     Ok(result)
 }

@@ -330,6 +330,7 @@ fn read_isolated_backup(
     config_path: Option<PathBuf>,
     stdin: &mut impl Read,
 ) -> Report {
+    let started = std::time::Instant::now();
     let operation = Operation::ReadIsolatedBackup;
     let mut bytes = Vec::new();
     if input != Some(Path::new("-"))
@@ -368,16 +369,25 @@ fn read_isolated_backup(
     let Ok(lease) = OutputLease::acquire(&store, &snapshot) else {
         return Report::new(operation, Status::Busy);
     };
-    let outcome = match isolated_read::read(&store, &config, &path, &request) {
-        Ok(outcome) => outcome,
-        Err(isolated_read::Failure::Conflict) => return Report::new(operation, Status::Conflict),
-        Err(isolated_read::Failure::Unsupported) => {
-            return Report::new(operation, Status::Unsupported)
-        }
-        Err(isolated_read::Failure::Unavailable) => {
-            return Report::new(operation, Status::Unavailable)
-        }
-    };
+    let outcome =
+        match isolated_read::read(&store, &config, &path, &request, request.deadline(started)) {
+            Ok(outcome) => outcome,
+            Err(isolated_read::Failure::Conflict) => {
+                return Report::new(operation, Status::Conflict)
+            }
+            Err(isolated_read::Failure::Unsupported) => {
+                return Report::new(operation, Status::Unsupported)
+            }
+            Err(isolated_read::Failure::Unavailable) => {
+                return Report::new(operation, Status::Unavailable)
+            }
+            Err(isolated_read::Failure::AuthorizationRequired) => {
+                let mut report = Report::new(operation, Status::Unavailable);
+                report.isolated_backup_read =
+                    Some(request.report(isolated_read::Outcome::AuthorizationRequired));
+                return report;
+            }
+        };
     let mut report = Report::new(operation, Status::Ok);
     report._store = Some(store);
     report._mode = Some(lease);
