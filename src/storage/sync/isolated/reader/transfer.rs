@@ -37,7 +37,14 @@ impl Member {
         );
         let mut descriptor = [0; 40];
         descriptor[..8].copy_from_slice(&reference.bytes.to_be_bytes());
-        for (i, pair) in reference.sha256.as_bytes().chunks_exact(2).enumerate() {
+        for (i, pair) in reference
+            .sha256
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+        {
             descriptor[8 + i] = u8::from_str_radix(std::str::from_utf8(pair)?, 16)?;
         }
         Ok(Self {
