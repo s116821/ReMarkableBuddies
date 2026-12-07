@@ -13,7 +13,6 @@ use std::{
 const CALLBACK_PATH: &str = "/oauth/callback";
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const PENDING_LIFETIME_SECONDS: u64 = 600;
-const MAX_CONTROL_FILE: usize = 8 * 1024;
 // Leave headroom for the existing wired command deadline and its verified readback.
 const PROVIDER_WINDOW: Duration = Duration::from_secs(6);
 
@@ -108,6 +107,8 @@ pub(super) struct Registration {
 struct Pending {
     operation: Uuid,
     original: Original,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reconnect: Option<reconnect::Reconnect>,
     registration_sha256: String,
     redirect_port: u16,
     state: String,
@@ -120,14 +121,9 @@ fn sibling(current: &Observed, name: &str) -> PathBuf {
     current.target.with_file_name(name)
 }
 
-fn read_leaf(config: &Path, target: &Path) -> Checked<Option<leaf::Leaf>> {
-    let config_meta = fs::symlink_metadata(config).map_err(|_| Status::Unavailable)?;
-    leaf::observe(target, &config_meta, MAX_CONTROL_FILE)
-}
-
 fn registration(config: &Path, current: &Observed) -> Checked<(Registration, String)> {
     let (registration, sha256) =
-        if let Some(file) = read_leaf(config, &sibling(current, "drive-client.json"))? {
+        if let Some(file) = read_control_leaf(config, &sibling(current, "drive-client.json"))? {
             let value = strict_json(&file.bytes).map_err(|_| Status::Unsupported)?;
             let registration = serde_json::from_value(value).map_err(|_| Status::Unsupported)?;
             (registration, digest(&file.bytes))
@@ -167,7 +163,7 @@ fn registration(config: &Path, current: &Observed) -> Checked<(Registration, Str
 }
 
 fn pending(config: &Path, target: &Path) -> Checked<Option<(Pending, leaf::Leaf)>> {
-    let Some(file) = read_leaf(config, target)? else {
+    let Some(file) = read_control_leaf(config, target)? else {
         return Ok(None);
     };
     let value = strict_json(&file.bytes).map_err(|_| Status::Unavailable)?;
@@ -187,43 +183,11 @@ fn update_pending(
         .map(serde_json::to_vec)
         .transpose()
         .map_err(|_| Status::Unavailable)?;
-    let mutation = match (before, bytes.as_deref()) {
-        (None, Some(bytes)) => leaf::Mutation::Create(bytes, 0o600),
-        (Some(file), Some(bytes)) => leaf::Mutation::Replace(bytes, file.mode),
-        (Some(_), None) => leaf::Mutation::Remove,
-        (None, None) => return Err(Status::Conflict),
-    };
-    let mut attempted = false;
-    leaf::publish(
-        &target,
-        mutation,
-        || {
-            if observe_current()?.original != current.original {
-                return Err(Status::Conflict);
-            }
-            let observed = read_leaf(config, &target)?;
-            match (before, observed) {
-                (None, None) => Ok(()),
-                (Some(before), Some(after))
-                    if before.metadata_sha256 == after.metadata_sha256
-                        && before.bytes == after.bytes =>
-                {
-                    Ok(())
-                }
-                _ => Err(Status::Conflict),
-            }
-        },
-        |_| Ok(()),
-        &mut attempted,
-    )?;
-    if read_leaf(config, &target)?
-        .as_ref()
-        .map(|file| file.bytes.as_slice())
-        != bytes.as_deref()
-    {
-        return Err(Status::Unavailable);
-    }
-    Ok(())
+    write_control_leaf(config, &target, before, bytes.as_deref(), || {
+        (observe_current()?.original == current.original)
+            .then_some(())
+            .ok_or(Status::Conflict)
+    })
 }
 
 fn redirect(port: u16) -> String {
@@ -281,6 +245,7 @@ fn installed(current: &Observed) -> Checked<Option<Credentials>> {
 }
 
 fn publish_grant(
+    config: &Path,
     identity: (Option<&'static str>, Option<Uuid>),
     original: Original,
     grant: &Credentials,
@@ -311,6 +276,7 @@ fn publish_grant(
             original,
             change,
         },
+        config,
         current,
         hook,
     );
@@ -620,16 +586,21 @@ pub(super) fn run(
             if current.original.mode_token != expected_mode {
                 return Err(Status::Conflict);
             }
+            let reconnect = if reconnect::needs_retained_binding(&current.original) {
+                let Some(retained) = reconnect::load(config, &current)? else {
+                    return Ok(Report::new(identity.0, identity.1, "recovery-required"));
+                };
+                Some(retained)
+            } else {
+                None
+            };
             let (client, registration_sha256) = registration(config, &current)?;
-            match installed(&current)? {
-                Some(existing) if existing.client_id != client.client_id => {
-                    return Err(Status::Conflict);
-                }
-                None if matches!(current.original.mode, SyncMode::IsolatedBackup { .. }) => {
-                    // The mode retains the binding hash but cannot recover a lost collection ID.
-                    return Err(Status::Conflict);
-                }
-                _ => {}
+            if installed(&current)?.is_some_and(|existing| existing.client_id != client.client_id)
+                || reconnect
+                    .as_ref()
+                    .is_some_and(|saved| !saved.matches_client(&client.client_id))
+            {
+                return Err(Status::Conflict);
             }
             let target = sibling(&current, "drive-consent.json");
             let existing = pending(config, &target)?;
@@ -644,6 +615,7 @@ pub(super) fn run(
             let record = Pending {
                 operation,
                 original: current.original.clone(),
+                reconnect,
                 registration_sha256,
                 redirect_port,
                 state: format!("{}{}", nonce(), nonce()),
@@ -739,8 +711,16 @@ fn finish(
                 || record.original != current.original
                 || record.registration_sha256 != revision
                 || record.expires_at <= unix_seconds()?
+                || record.reconnect.is_some()
+                    != reconnect::needs_retained_binding(&current.original)
             {
                 return Err(Status::Conflict);
+            }
+            if let Some(reconnect) = &record.reconnect {
+                reconnect.verify_current(config, &current)?;
+                if !reconnect.matches_client(&client.client_id) {
+                    return Err(Status::Conflict);
+                }
             }
             let verifier = record.verifier.take().ok_or(Status::Conflict)?;
             update_pending(
@@ -750,7 +730,7 @@ fn finish(
                 Some(&file),
                 Some(&record),
             )?;
-            let claimed = read_leaf(config, &target)?.ok_or(Status::Unavailable)?;
+            let claimed = read_control_leaf(config, &target)?.ok_or(Status::Unavailable)?;
             if claimed.bytes != serde_json::to_vec(&record).map_err(|_| Status::Unavailable)? {
                 return Err(Status::Conflict);
             }
@@ -776,7 +756,10 @@ fn finish(
         let account = provider.account(&token.access_token, deadline)?;
         let collection = match &record.original.slot {
             Slot::Present { collection, .. } => *collection,
-            Slot::Absent {} => Uuid::new_v4(),
+            Slot::Absent {} => record
+                .reconnect
+                .as_ref()
+                .map_or_else(Uuid::new_v4, |saved| saved.collection),
         };
         Ok((
             Credentials {
@@ -810,7 +793,14 @@ fn finish(
             Ok(receipt) => receipt,
             Err(error) => return Ok(error.report(identity)),
         };
-        let mut report = publish_grant(identity, record.original, &grant, observe_current, hook)?;
+        let pinned = || {
+            let observed = observe_current()?;
+            if let Some(reconnect) = &record.reconnect {
+                reconnect.verify_current(config, &observed)?;
+            }
+            Ok(observed)
+        };
+        let mut report = publish_grant(config, identity, record.original, &grant, &pinned, hook)?;
         if report.outcome == "verified" {
             report.connection = Some(verified_connection(
                 &custody.store,
@@ -903,7 +893,7 @@ fn check(
             Err(error) => return Ok(error.report(identity)),
         };
         let mut report = if renewed {
-            publish_grant(identity, original, &grant, observe_current, hook)?
+            publish_grant(config, identity, original, &grant, observe_current, hook)?
         } else {
             evidence(identity, "verified", &current.original)?
         };
