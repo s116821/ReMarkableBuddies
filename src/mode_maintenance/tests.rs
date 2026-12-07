@@ -80,6 +80,27 @@ fn connected_backup_read_honors_the_installed_provider_gate_and_fixed_stdin() {
     assert_eq!(call("input.json", &input)["status"], "invalid-input");
     input["action"] = json!("select");
     assert_eq!(call("-", &input)["status"], "invalid-input");
+    input["action"] = json!("download");
+    input["revision"] = json!("2".repeat(64));
+    input["marker_sha256"] = json!("3".repeat(64));
+    assert_eq!(call("-", &input)["status"], "invalid-input");
+    let bytes = serde_json::to_vec(&input).unwrap();
+    let mut output = Vec::new();
+    write_cli(
+        Operation::DownloadIsolatedBackup,
+        Some(Path::new("-")),
+        None,
+        &mut bytes.as_slice(),
+        &mut output,
+    )
+    .unwrap();
+    let report: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(report["status"], "unsupported");
+    assert_eq!(report["operation"], "download-isolated-backup");
+    assert_eq!(
+        report["isolated_backup_read"]["outcome"],
+        "provider-binding-unqualified"
+    );
 }
 fn validated(value: &Value) -> Validated {
     serde_json::from_value::<Request>(value.clone())

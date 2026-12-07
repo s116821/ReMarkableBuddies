@@ -645,13 +645,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Some(operation) = args.sync_mode_operation {
-        let report = remarkable_reader_buddy::mode_maintenance::run(
+        remarkable_reader_buddy::mode_maintenance::write_cli(
             operation,
             args.sync_mode_input.as_deref(),
             std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into),
             &mut std::io::stdin().lock(),
-        );
-        report.write_to(&mut std::io::stdout().lock())?;
+            &mut std::io::stdout().lock(),
+        )?;
         return Ok(());
     }
     if let Some(operation) = args.memory_operation {

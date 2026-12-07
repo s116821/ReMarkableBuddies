@@ -362,7 +362,10 @@ fn serve(mut stream: TcpStream, base: &str, model: &Arc<Mutex<Model>>) {
                 Some(file) if target.contains("alt=media") => (200, file.bytes.clone()),
                 Some(file)
                     if target.contains("mimeType")
-                        && file.metadata["appProperties"]["kind"] == "marker" =>
+                        && matches!(
+                            file.metadata["appProperties"]["kind"].as_str(),
+                            Some("marker" | "object")
+                        ) =>
                 {
                     let mut metadata = file.metadata.clone();
                     let actual = metadata.as_object_mut().unwrap();

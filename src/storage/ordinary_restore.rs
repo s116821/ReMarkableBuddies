@@ -211,6 +211,12 @@ pub(super) fn load_archive(source: &Path) -> Result<(Backup, String)> {
 }
 
 pub(super) fn parse_archive(source: &Path, bytes: &[u8]) -> Result<(Backup, BackupInspection)> {
+    let backup = decode_archive(bytes)?;
+    let inspection = backup.inspect(source).map_err(|_| Refused::InvalidInput)?;
+    Ok((backup, inspection))
+}
+
+pub(super) fn decode_archive(bytes: &[u8]) -> Result<Backup> {
     require(bytes.len() <= MAX_METADATA, Refused::InvalidInput)?;
     let raw = strict_json(bytes).map_err(|_| Refused::InvalidInput)?;
     require(raw.is_object(), Refused::InvalidInput)?;
@@ -233,9 +239,7 @@ pub(super) fn parse_archive(source: &Path, bytes: &[u8]) -> Result<(Backup, Back
         crate::config::inspection::document(&serde_json::to_vec(config)?)
             .map_err(|_| Refused::InvalidInput)?;
     }
-    let backup: Backup = serde_json::from_slice(bytes).map_err(|_| Refused::InvalidInput)?;
-    let inspection = backup.inspect(source).map_err(|_| Refused::InvalidInput)?;
-    Ok((backup, inspection))
+    serde_json::from_slice(bytes).map_err(|_| Refused::InvalidInput.into())
 }
 fn staged_hash(backup: &Backup) -> Result<Option<String>> {
     backup

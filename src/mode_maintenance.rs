@@ -41,6 +41,7 @@ pub enum Operation {
     ProvisionIsolatedBackup,
     DriveCredential,
     ReadIsolatedBackup,
+    DownloadIsolatedBackup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -314,7 +315,14 @@ pub fn run(
         return drive_credential::run(input, config_path, stdin);
     }
     if operation == Operation::ReadIsolatedBackup {
-        return read_isolated_backup(input, config_path, stdin);
+        let admitted = match admit_isolated_backup_read(operation, input, config_path, stdin) {
+            Ok(admitted) => admitted,
+            Err(report) => return *report,
+        };
+        return admitted.read();
+    }
+    if operation == Operation::DownloadIsolatedBackup {
+        return Report::new(operation, Status::Unsupported);
     }
     run_with_provision(
         operation,
@@ -325,13 +333,89 @@ pub fn run(
     )
 }
 
-fn read_isolated_backup(
+pub fn write_cli(
+    operation: Operation,
     input: Option<&Path>,
     config_path: Option<PathBuf>,
     stdin: &mut impl Read,
-) -> Report {
+    stdout: &mut impl Write,
+) -> Result<()> {
+    if operation != Operation::DownloadIsolatedBackup {
+        return run(operation, input, config_path, stdin).write_to(stdout);
+    }
+    let admitted = match admit_isolated_backup_read(operation, input, config_path, stdin) {
+        Ok(admitted) => admitted,
+        Err(report) => return report.write_to(stdout),
+    };
+    match isolated_read::download(
+        &admitted.store,
+        &admitted.config,
+        &admitted.path,
+        &admitted.request,
+        admitted.deadline,
+        stdout,
+    ) {
+        Ok(stream) => stream,
+        Err(failure) => admitted.refusal(failure).write_to(stdout),
+    }
+}
+
+struct IsolatedReadAdmission {
+    operation: Operation,
+    request: isolated_read::Request,
+    deadline: std::time::Instant,
+    path: PathBuf,
+    config: Config,
+    store: Arc<Store>,
+    lease: OutputLease,
+}
+
+impl IsolatedReadAdmission {
+    fn read(self) -> Report {
+        match isolated_read::read(
+            &self.store,
+            &self.config,
+            &self.path,
+            &self.request,
+            self.deadline,
+        ) {
+            Ok(outcome) => {
+                let mut report = Report::new(self.operation, Status::Ok);
+                report._store = Some(self.store);
+                report._mode = Some(self.lease);
+                report.isolated_backup_read = Some(self.request.report(outcome));
+                report
+            }
+            Err(failure) => self.refusal(failure),
+        }
+    }
+
+    fn refusal(&self, failure: isolated_read::Failure) -> Report {
+        use isolated_read::Failure;
+        let status = match failure {
+            Failure::Conflict => Status::Conflict,
+            Failure::Unsupported => Status::Unsupported,
+            Failure::Unavailable | Failure::AuthorizationRequired => Status::Unavailable,
+        };
+        let mut report = Report::new(self.operation, status);
+        if matches!(failure, Failure::AuthorizationRequired) {
+            report.isolated_backup_read = Some(
+                self.request
+                    .report(isolated_read::Outcome::AuthorizationRequired),
+            );
+        }
+        report
+    }
+}
+
+fn admit_isolated_backup_read(
+    operation: Operation,
+    input: Option<&Path>,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+) -> std::result::Result<IsolatedReadAdmission, Box<Report>> {
     let started = std::time::Instant::now();
-    let operation = Operation::ReadIsolatedBackup;
+    let refuse = |status| Box::new(Report::new(operation, status));
     let mut bytes = Vec::new();
     if input != Some(Path::new("-"))
         || stdin
@@ -340,59 +424,48 @@ fn read_isolated_backup(
             .is_err()
         || bytes.len() > MAX_INPUT
     {
-        return Report::new(operation, Status::InvalidInput);
+        return Err(refuse(Status::InvalidInput));
     }
     let Ok(request) = isolated_read::Request::parse(&bytes) else {
-        return Report::new(operation, Status::InvalidInput);
+        return Err(refuse(Status::InvalidInput));
     };
+    if request.is_download() != (operation == Operation::DownloadIsolatedBackup) {
+        return Err(refuse(Status::InvalidInput));
+    }
+    let deadline = request.deadline(started);
     if !isolated_provision::installed_eligible() {
         let mut report = Report::new(operation, Status::Unsupported);
         report.isolated_backup_read =
             Some(request.report(isolated_read::Outcome::ProviderBindingUnqualified));
-        return report;
+        return Err(Box::new(report));
     }
     let Some(path) = config_path else {
-        return Report::new(operation, Status::Unavailable);
+        return Err(refuse(Status::Unavailable));
     };
     let Ok(config) = Config::load(Some(path.clone())) else {
-        return Report::new(operation, Status::Unavailable);
+        return Err(refuse(Status::Unavailable));
     };
     let store = match Store::open_existing_for_mode(config.paths.clone()) {
         Ok(store) => Arc::new(store),
-        Err(Refusal::Busy) => return Report::new(operation, Status::Busy),
-        Err(Refusal::Unsupported) => return Report::new(operation, Status::Unsupported),
-        Err(Refusal::Unavailable) => return Report::new(operation, Status::Unavailable),
+        Err(Refusal::Busy) => return Err(refuse(Status::Busy)),
+        Err(Refusal::Unsupported) => return Err(refuse(Status::Unsupported)),
+        Err(Refusal::Unavailable) => return Err(refuse(Status::Unavailable)),
     };
     let Ok(snapshot) = store.sync_mode_snapshot() else {
-        return Report::new(operation, Status::Unavailable);
+        return Err(refuse(Status::Unavailable));
     };
     let Ok(lease) = OutputLease::acquire(&store, &snapshot) else {
-        return Report::new(operation, Status::Busy);
+        return Err(refuse(Status::Busy));
     };
-    let outcome =
-        match isolated_read::read(&store, &config, &path, &request, request.deadline(started)) {
-            Ok(outcome) => outcome,
-            Err(isolated_read::Failure::Conflict) => {
-                return Report::new(operation, Status::Conflict)
-            }
-            Err(isolated_read::Failure::Unsupported) => {
-                return Report::new(operation, Status::Unsupported)
-            }
-            Err(isolated_read::Failure::Unavailable) => {
-                return Report::new(operation, Status::Unavailable)
-            }
-            Err(isolated_read::Failure::AuthorizationRequired) => {
-                let mut report = Report::new(operation, Status::Unavailable);
-                report.isolated_backup_read =
-                    Some(request.report(isolated_read::Outcome::AuthorizationRequired));
-                return report;
-            }
-        };
-    let mut report = Report::new(operation, Status::Ok);
-    report._store = Some(store);
-    report._mode = Some(lease);
-    report.isolated_backup_read = Some(request.report(outcome));
-    report
+    Ok(IsolatedReadAdmission {
+        operation,
+        request,
+        deadline,
+        path,
+        config,
+        store,
+        lease,
+    })
 }
 
 fn run_with_provision(
