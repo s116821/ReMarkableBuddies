@@ -103,7 +103,15 @@ impl Source {
         })
     }
 }
-pub fn verify_reader(mut reader: impl Read, reference: &ObjectRef) -> Result<()> {
+pub fn verify_reader(reader: impl Read, reference: &ObjectRef) -> Result<()> {
+    verify_stream(reader, std::io::sink(), reference)
+}
+
+pub(super) fn verify_stream(
+    mut reader: impl Read,
+    mut output: impl Write,
+    reference: &ObjectRef,
+) -> Result<()> {
     ensure!(
         valid_digest(&reference.sha256) && reference.bytes <= MAX_MEDIA,
         "invalid streamed reference"
@@ -119,6 +127,7 @@ pub fn verify_reader(mut reader: impl Read, reference: &ObjectRef) -> Result<()>
         total += n as u64;
         ensure!(total <= reference.bytes, "stream exceeds declared size");
         hash.update(&buffer[..n]);
+        output.write_all(&buffer[..n])?;
     }
     ensure!(
         total == reference.bytes && format!("{:x}", hash.finalize()) == reference.sha256,
@@ -126,7 +135,7 @@ pub fn verify_reader(mut reader: impl Read, reference: &ObjectRef) -> Result<()>
     );
     Ok(())
 }
-pub fn copy_verified(path: &Path, mut reader: impl Read, reference: &ObjectRef) -> Result<()> {
+pub fn copy_verified(path: &Path, reader: impl Read, reference: &ObjectRef) -> Result<()> {
     safe_path(path)?;
     ensure!(
         valid_digest(&reference.sha256) && reference.bytes <= MAX_MEDIA,
@@ -136,26 +145,7 @@ pub fn copy_verified(path: &Path, mut reader: impl Read, reference: &ObjectRef) 
         let _ = Source::open(path, reference)?;
         return Ok(());
     }
-    atomic_with(path, |file| {
-        let mut total = 0_u64;
-        let mut hash = Sha256::new();
-        let mut buffer = [0_u8; 64 * 1024];
-        loop {
-            let n = reader.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            total += n as u64;
-            ensure!(total <= reference.bytes, "stream exceeds declared size");
-            hash.update(&buffer[..n]);
-            file.write_all(&buffer[..n])?;
-        }
-        ensure!(
-            total == reference.bytes && format!("{:x}", hash.finalize()) == reference.sha256,
-            "stream integrity failure"
-        );
-        Ok(())
-    })
+    atomic_with(path, |file| verify_stream(reader, file, reference))
 }
 
 pub fn safe_path(path: &Path) -> Result<()> {

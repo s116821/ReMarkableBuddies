@@ -170,6 +170,7 @@ fn wait_for_publication(store: &Store, worker: &Worker) -> Value {
 fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
     use crate::config::Config;
     use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use sha2::Digest;
 
     let test = Setup::new();
     let original = test.isolated();
@@ -254,6 +255,96 @@ fn connected_catalogue_selects_the_original_published_marker_after_an_append() {
     assert_eq!(after_append["revisions"].as_array().unwrap().len(), 2);
     assert_eq!(after_append["revisions"][1], retained["revisions"][0]);
     assert_eq!(select().unwrap()["marker_b64"], original["marker_b64"]);
+
+    let transfer = |marker_sha256: &str, output: &mut Vec<u8>| {
+        let request = reader::Request::parse(
+            &serde_json::to_vec(&json!({
+                "control_version":1, "operation":Uuid::new_v4(), "expected_mode":snapshot.token,
+                "budget_ms":10_000, "action":"download", "revision":selected, "marker_sha256":marker_sha256,
+            })).unwrap(),
+        ).unwrap();
+        let _lease = test.store.sync_mode_lease(&snapshot.token).unwrap();
+        reader::download_with(
+            &test.store,
+            &config,
+            &path,
+            &request,
+            request.deadline(std::time::Instant::now()),
+            output,
+            || Ok(test.client()),
+        )
+    };
+    let mut output = Vec::new();
+    assert!(matches!(
+        transfer(&"0".repeat(64), &mut output),
+        Err(reader::Failure::Conflict)
+    ));
+    assert!(output.is_empty());
+    transfer(&latest.marker.sha256, &mut output)
+        .unwrap()
+        .unwrap();
+    let header_end = output.iter().position(|byte| *byte == b'\n').unwrap();
+    let header: Value = serde_json::from_slice(&output[..header_end]).unwrap();
+    assert_eq!(header["revision"]["reference"], selected);
+    assert_eq!(header["revision"]["marker_sha256"], latest.marker.sha256);
+    assert_eq!(header["status"], "streaming");
+    let object_count = header["object_count"].as_u64().unwrap() as usize;
+    let stage = test.root.root.join("selected-package");
+    files::directory(&stage.join("data/objects")).unwrap();
+    let mut inventory = sha2::Sha256::new();
+    inventory.update(b"remarkable-buddies-restore-stage-inventory-v1\0");
+    inventory.update((object_count as u32).to_be_bytes());
+    let mut remaining = &output[header_end + 1..];
+    let mut payload_bytes = 0;
+    for member in 0..object_count + 3 {
+        let (descriptor, rest) = remaining.split_at(40);
+        inventory.update(descriptor);
+        let size = u64::from_be_bytes(descriptor[..8].try_into().unwrap()) as usize;
+        let (bytes, rest) = rest.split_at(size);
+        payload_bytes += size;
+        remaining = rest;
+        let sha256 = digest(bytes);
+        assert_eq!(
+            descriptor[8..]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            sha256
+        );
+        let name = if member == 0 {
+            "data/backup.json".into()
+        } else if member <= object_count {
+            format!("data/objects/{sha256}")
+        } else if member == object_count + 1 {
+            "portable-configuration.json".into()
+        } else {
+            assert_eq!(bytes, marker.as_slice());
+            "isolated-backup.json".into()
+        };
+        files::atomic(&stage.join(name), bytes).unwrap();
+    }
+    assert!(remaining.is_empty());
+    assert_eq!(
+        header["inventory_sha256"],
+        format!("{:x}", inventory.finalize())
+    );
+    assert_eq!(header["payload_bytes"], payload_bytes);
+    let package = package_members(&stage, &latest.marker.sha256).unwrap();
+    assert_eq!(package.objects.len(), object_count + 2);
+    let backup_marker = crate::storage::recovery::isolated_backup::parse_marker(&marker).unwrap();
+    test.wire.immutable(
+        "duplicate-portable",
+        &state
+            .binding
+            .object_properties(&backup_marker.portable_configuration),
+        fs::read(stage.join("portable-configuration.json")).unwrap(),
+    );
+    let mut interrupted = Vec::new();
+    assert!(transfer(&latest.marker.sha256, &mut interrupted)
+        .unwrap()
+        .is_err());
+    assert!(!interrupted.is_empty() && interrupted.len() < output.len());
+    test.wire.remove_fixture_object("duplicate-portable");
 
     test.wire.incomplete_listing(true);
     assert!(matches!(

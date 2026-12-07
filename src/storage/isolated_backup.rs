@@ -51,14 +51,24 @@ impl IsolatedArchive {
     }
 
     fn parse(path: &Path, bytes: &[u8]) -> Result<(Self, BackupInspection)> {
+        let archive = Self::decode(bytes)?;
+        let inspection = archive.inspect(path)?;
+        Ok((archive, inspection))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
         #[derive(Deserialize)]
         struct Header {
             format: u32,
         }
         match serde_json::from_slice::<Header>(bytes)?.format {
             FORMAT => {
-                let (archive, inspection) = ordinary_restore::parse_archive(path, bytes)?;
-                Ok((Self::Ordinary(archive), inspection))
+                let archive = ordinary_restore::decode_archive(bytes)?;
+                ensure!(
+                    archive.config_snapshot.is_none(),
+                    "isolated archive contains configuration"
+                );
+                Ok(Self::Ordinary(archive))
             }
             target_generation::VERSION => {
                 let raw = config::inspection::strict_json(bytes)
@@ -68,8 +78,7 @@ impl IsolatedArchive {
                     archive.config_snapshot.is_none(),
                     "isolated archive contains configuration"
                 );
-                let inspection = archive.inspect(path)?;
-                Ok((Self::Notebook(archive), inspection))
+                Ok(Self::Notebook(archive))
             }
             _ => anyhow::bail!("unsupported isolated data format"),
         }
@@ -81,6 +90,17 @@ impl IsolatedArchive {
             Self::Notebook(backup) => (backup.manifests, backup.objects),
         }
     }
+}
+
+/// Obtain the typed object inventory from already hash-verified archive bytes.
+/// The staged package still requires the complete package oracle.
+pub(in crate::storage) fn transfer_objects(bytes: &[u8]) -> Result<Vec<ObjectRef>> {
+    let (manifests, objects) = IsolatedArchive::decode(bytes)?.into_members();
+    ensure!(
+        !manifests.is_empty() && manifests.len() <= 4096 && objects.len() <= 4096,
+        "isolated archive inventory exceeds transfer allowance"
+    );
+    Ok(objects)
 }
 
 /// Redacted inspection of a complete package. Hashes refer to raw file bytes.

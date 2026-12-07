@@ -870,6 +870,27 @@ impl GoogleDrive {
         }
         Ok(bytes)
     }
+
+    pub(super) fn stream_isolated_object(
+        &mut self,
+        id: &str,
+        properties: &BTreeMap<String, String>,
+        reference: &ObjectRef,
+        output: impl std::io::Write,
+    ) -> Result<()> {
+        if self.isolated_file_size(id, properties)? != Some(reference.bytes) {
+            return Err(InvalidRemoteData.into());
+        }
+        let mut response = self.media_response(id)?;
+        if response
+            .body()
+            .content_length()
+            .is_some_and(|bytes| bytes != reference.bytes)
+        {
+            return Err(InvalidRemoteData.into());
+        }
+        files::verify_stream(response.body_mut().as_reader(), output, reference)
+    }
     pub(super) fn create_isolated_root(
         &mut self,
         candidate: &str,
