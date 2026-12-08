@@ -38,19 +38,21 @@ firmware `3.28.0.172`. A working build for `3.29.2.1` is still pending.
 2. Hold one finger in the **lower-right corner** for three seconds, then release once.
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
-The combined development preview captures your page and opens the linked Buddy
-page, or adds one next to it, before the first model call. Once Buddy accepts
-the question, you can switch notebooks. It keeps the reply with the original
-conversation. The notebook-switch behavior has passed application tests and
-still awaits verification on the tablet. [Page opening](https://github.com/s116821/ReMarkableBuddies/pull/227) · [Notebook switching](https://github.com/s116821/ReMarkableBuddies/pull/338)
+With the complete resident installation, Buddy captures your source page, then
+opens the linked conversation or inserts one immediately to its right. Only
+then does it ask the model to read your handwriting and answer. This order
+shipped in v0.80.1 and also applies to the combined Reader/Writer preview.
+[v0.80.1 release](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.80.1) · [Page-opening checks](https://github.com/s116821/ReMarkableBuddies/pull/364)
 
-With the complete resident installation running v0.78.6, Buddy verifies the
-handwritten question before opening the answer page. [v0.78.6 release notes](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.78.6)
+In the combined preview, if you switch notebooks after Buddy accepts the
+question, it saves the reply with the original conversation. This behavior
+passed application tests and awaits verification on the tablet.
+[Notebook switching](https://github.com/s116821/ReMarkableBuddies/pull/338)
 
-For the standalone workflow on supported firmware, prepare a blank page
-immediately after the source before the hold, or use an existing Reader answer
-page there.
-See [manual answer-page setup](#manual-workflow-cannot-find-an-answer-page).
+The standalone Reader and its handwriting simulator move to an existing page
+after the model answers. For that workflow, put a blank page or a previous
+Reader answer page immediately after the source before you start.
+[Manual answer-page setup](#manual-workflow-cannot-find-an-answer-page)
 
 You can also highlight a passage or draw another closed shape around the subject.
 Answers can use surrounding page content and general knowledge. Values attributed
