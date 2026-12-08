@@ -181,7 +181,6 @@ pub(crate) struct InstalledDriveRegistration {
 
 impl InstalledDriveRegistration {
     pub(crate) fn pin(config: &Path, store: &Store, allowed_client_id: &str) -> Option<Self> {
-        store.verify_drive_credential_root().ok()?;
         let target = store.paths.credentials.join("drive.json");
         let (registered, revision) = registration(config, &target).ok()?;
         (registered.client_id == allowed_client_id).then(|| Self {

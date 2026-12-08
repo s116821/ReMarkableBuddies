@@ -8,6 +8,7 @@ use crate::{
     storage::drive::shared_fixture::CLIENT_ID,
 };
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 
 fn install(fixture: &Fixture, wire: &Wire) -> String {
     let credentials = fixture.paths().credentials;
@@ -26,6 +27,65 @@ fn use_mode(store: &Store, choice: mode::SyncModeChoice) -> mode::SyncModeSnapsh
         .set_sync_mode(&before.token, Uuid::new_v4(), choice)
         .unwrap();
     store.sync_mode_snapshot().unwrap()
+}
+
+#[test]
+fn recovery_discovery_distinguishes_signed_out_from_an_unavailable_grant() {
+    let target = Fixture::new();
+    let wire = Wire::new();
+    let store = target.open();
+    let mode = use_mode(&store, mode::SyncModeChoice::LocalOnly);
+    install(&target, &wire);
+    let credentials = store.paths.credentials.clone();
+    let grant = credentials.join("drive.json");
+    let valid_grant = fs::read(&grant).unwrap();
+    drop(store);
+    fs::remove_file(&grant).unwrap();
+    let request = serde_json::to_vec(&json!({
+        "control_version":1, "operation":Uuid::new_v4(), "expected_mode":mode.token,
+        "budget_ms":10_000, "action":"discover", "recovery":{},
+    }))
+    .unwrap();
+    let discover = || {
+        let file = target.root.join("wired-output");
+        let mut output = fs::File::create(&file).unwrap();
+        mode_maintenance::write_backup_cli_with(
+            ModeOp::ReadIsolatedBackup,
+            Some(Path::new("-")),
+            Some(target.root.join("config.json")),
+            &mut request.as_slice(),
+            &mut output,
+            true,
+            |store, config| wire.reopen_registered(store, config, CLIENT_ID),
+        )
+        .unwrap();
+        serde_json::from_slice::<Value>(&fs::read(file).unwrap()).unwrap()
+    };
+    let signed_out = discover();
+    assert_eq!(signed_out["status"], "unavailable");
+    assert_eq!(
+        signed_out["isolated_backup_read"]["outcome"],
+        "authorization-required"
+    );
+    assert!(!grant.exists());
+
+    let assert_unavailable = || {
+        let report = discover();
+        assert_eq!(report["status"], "unavailable");
+        assert!(report.get("isolated_backup_read").is_none(), "{report}");
+    };
+    files::atomic(&grant, b"malformed grant").unwrap();
+    assert_unavailable();
+    files::atomic(&grant, &valid_grant).unwrap();
+    fs::set_permissions(&grant, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_unavailable();
+    fs::remove_file(&grant).unwrap();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_unavailable();
+    fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::remove_file(credentials.join("owner.json")).unwrap();
+    assert_unavailable();
+    assert!(wire.requests().is_empty());
 }
 
 #[test]

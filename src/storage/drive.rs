@@ -437,13 +437,33 @@ impl GoogleDrive {
         config: &std::path::Path,
         allowed_client_id: &str,
     ) -> Result<Self> {
+        store.verify_drive_credential_root()?;
         let registration = crate::mode_maintenance::InstalledDriveRegistration::pin(
             config,
             store,
             allowed_client_id,
         )
         .ok_or_else(isolated_authorization_required)?;
-        let mut drive = Self::open(store.paths.credentials.join("drive.json"))?;
+        let path = store.paths.credentials.join("drive.json");
+        let mut drive = Self::open(path.clone()).or_else(|error| {
+            if !error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(error);
+            }
+            // Distinguish an empty credential slot from a vanished or unsafe
+            // parent, or a file that changed during the protected read.
+            store.verify_drive_credential_root()?;
+            crate::config::model_credential::linux::parent(&store.paths.credentials)
+                .map_err(|_| anyhow::anyhow!("protected credential directory unavailable"))?;
+            match std::fs::symlink_metadata(&path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                    Err(isolated_authorization_required())
+                }
+                _ => Err(error),
+            }
+        })?;
         drive.installed_registration = Some(registration);
         drive.check_registration(&drive.credentials)?;
         Ok(drive)
