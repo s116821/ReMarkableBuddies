@@ -2782,8 +2782,13 @@ fn check_ordinary_submissions(
             (ConversationId::new_v4(), ConversationId::new_v4())
         };
         let position = native.successor_position();
+        let mut revisited_order = vec![page, buddy];
         if reuse {
-            native.declare_source_order(&[page, buddy]);
+            // The binding predates the user's new page at the back of the notebook.
+            if saved_readback == Some(SavedReadback::Exact) {
+                revisited_order.push(ConversationId::new_v4());
+            }
+            native.declare_source_order(&revisited_order);
         }
         let case = format!(
             "only mode={only_mode:?}, reuse={reuse}, switch={switch_page}, failure={failure:?}, after oversized={after_oversized:?}, saved readback={saved_readback:?}"
@@ -2837,8 +2842,14 @@ fn check_ordinary_submissions(
             ledger.create(conversation, ConversationId::new_v4(), 1)?;
             // This page already belonged to the conversation before this session started.
             backend.bind_opened_page(&ledger, conversation, &existing_facts)?;
-            backend.early_source.as_mut().unwrap().0 =
-                ReaderFacts::new(source_facts.page(), existing_facts.order().to_vec()).unwrap();
+            backend.early_source.as_mut().unwrap().0 = ReaderFacts::new(
+                source_facts.page(),
+                revisited_order
+                    .iter()
+                    .map(|id| Uuid::parse(&id.to_string()).unwrap())
+                    .collect(),
+            )
+            .unwrap();
         }
         workflow.device = Box::new(
             RefusingBackend::with_resident_releases(
