@@ -104,7 +104,11 @@ if opening_fixture.is_file():
     document_id, source_id, target_id = json.loads(opening_fixture.read_text())
     source_document, source_page = uuid.UUID(document_id).bytes, uuid.UUID(source_id).bytes
     opening_target = uuid.UUID(target_id).bytes if target_id else None
-    source_order = [source_page] + ([opening_target] if opening_target else [])
+    source_order = [source_page]
+    if opening_target is not None:
+        # The saved binding predates an unrelated page added after the answer.
+        later_page = uuid.uuid5(uuid.UUID(document_id), "later page").bytes
+        source_order.extend([opening_target, later_page])
 
 def page_facts(page, order):
     return source_document + page + struct.pack(">H", len(order)) + b"".join(order)

@@ -213,7 +213,7 @@ fn default_cli_logs_omit_reader_content_and_arbitrary_provider_metadata() {
 }
 
 #[test]
-fn delayed_success_checks_source_ownership_without_feedback_ink() {
+fn delayed_success_checks_the_answer_page_while_the_model_runs() {
     let path = directory();
     let (endpoint, handle) = server_with_delay(replies(), false, Duration::from_millis(1100));
     let mut value = fixture();
@@ -227,20 +227,34 @@ fn delayed_success_checks_source_ownership_without_feedback_ink() {
     assert_eq!(handle.join().unwrap().len(), 2);
     let report: Value =
         serde_json::from_slice(&std::fs::read(path.join("result/report.json")).unwrap()).unwrap();
-    let source_ticks = report["trace"]
-        .as_array()
-        .unwrap()
+    std::fs::remove_dir_all(path).unwrap();
+    let trace = report["trace"].as_array().unwrap();
+    let mut calls = trace.split(|event| event["action"] == "model_request");
+    let before_model = calls.next().unwrap();
+    assert!(before_model
         .iter()
-        .filter(|event| event["page"] == 0 && event["action"] == "requestguard")
-        .count();
-    assert!(source_ticks >= 4);
+        .any(|e| e["action"] == "requestguard" && e["page"] == 0));
+    assert!(before_model
+        .iter()
+        .any(|e| e["action"] == "navigation_settled" && e["page"] == 1));
+    let calls: Vec<_> = calls.collect();
+    assert_eq!(calls.len(), 2);
+    for call in calls {
+        let response = call
+            .iter()
+            .position(|e| e["action"] == "model_response")
+            .expect("provider request had no response");
+        assert!(call[..=response].iter().all(|e| e["page"] == 1));
+        assert!(call[..response]
+            .iter()
+            .any(|e| e["action"] == "requestguard"));
+    }
     assert!(report["pages"]
         .as_array()
         .unwrap()
         .iter()
         .all(|page| page["indicator_visible"] == false));
     assert_eq!(report["pages"][0]["unchanged"], true);
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 fn replies() -> Vec<String> {
@@ -332,6 +346,17 @@ fn live_cli_delegates_real_content_and_exports_without_credentials() {
     let report: Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["model_mode"], "live-provider");
     assert_eq!(report["model_calls"], 2);
+    let trace = report["trace"].as_array().unwrap();
+    let opened = trace
+        .iter()
+        .position(|event| event["action"] == "navigation_settled" && event["page"] == 1)
+        .unwrap();
+    let first_request = trace
+        .iter()
+        .position(|event| event["action"] == "model_request")
+        .unwrap();
+    assert!(opened < first_request);
+    assert_eq!(trace[first_request]["page"], 1);
     assert_eq!(report["pages"][0]["unchanged"], true);
     assert!(path.join("result/page-1.png").exists());
     std::fs::remove_dir_all(path).unwrap();
@@ -349,7 +374,7 @@ fn call_limit_prevents_second_request_and_retains_report() {
     let report: Value =
         serde_json::from_slice(&std::fs::read(path.join("result/report.json")).unwrap()).unwrap();
     assert_eq!(report["model_calls"], 1);
-    assert_eq!(report["active_page"], 0);
+    assert_eq!(report["active_page"], 1);
     assert!(report["trace"]
         .as_array()
         .unwrap()
@@ -371,7 +396,7 @@ fn live_timeout_is_bounded_and_retains_failure_evidence() {
     let report: Value =
         serde_json::from_slice(&std::fs::read(path.join("result/report.json")).unwrap()).unwrap();
     assert_eq!(report["model_calls"], 1);
-    assert_eq!(report["active_page"], 0);
+    assert_eq!(report["active_page"], 1);
     assert_eq!(report["pages"][0]["indicator_visible"], false);
     assert!(report["trace"]
         .as_array()
