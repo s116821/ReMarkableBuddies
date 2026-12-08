@@ -743,7 +743,13 @@ pub(crate) fn render_references(draft: &AnswerDraft) -> Result<String> {
         })
         .collect::<Result<Vec<_>>>()?;
     references.sort_by_key(|(offset, _)| *offset);
-    let mut text = draft.text().to_owned();
+    // The tablet enters one Return per line break.
+    let body = draft.text();
+    let mut text = if body.contains('\r') {
+        body.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        body.to_owned()
+    };
     if !references.is_empty() {
         text.push_str(REFERENCES_HEADING);
         for (_, reference) in references {
@@ -1103,6 +1109,31 @@ mod guarded_tests {
             assert_eq!(render_references(&draft)?, expected);
             assert_eq!(expected.len(), space);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rendered_answer_keeps_paragraphs_from_provider_line_endings() -> Result<()> {
+        let original = "24 / 6 = 4.\r\n\r\nEach group has four.\rDone.\n";
+        let reply = serde_json::json!({
+            "status": "answered",
+            "text": original,
+            "citations": []
+        });
+        let mut engine = Engine::new(&reply.to_string());
+        let draft = answer(
+            &context(),
+            &mut engine,
+            AnswerOptions::default(),
+            |text| Ok(text.len()),
+            &mut |_| Ok(()),
+        )?;
+
+        assert_eq!(draft.text(), original);
+        assert_eq!(
+            render_references(&draft)?,
+            "24 / 6 = 4.\n\nEach group has four.\nDone.\n"
+        );
         Ok(())
     }
 
