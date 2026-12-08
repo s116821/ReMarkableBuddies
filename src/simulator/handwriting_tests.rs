@@ -32,6 +32,11 @@ impl LLMEngine for Model {
         self.parts.borrow_mut().clear();
     }
     fn execute(&mut self) -> Result<String> {
+        assert_eq!(
+            self.state.borrow().active,
+            1,
+            "Reader must open the answer page before either handwriting request"
+        );
         let mode = self.store.sync_mode_snapshot()?;
         ensure!(
             self.store
