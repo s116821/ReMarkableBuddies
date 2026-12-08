@@ -199,10 +199,14 @@ impl RootRecord {
     }
 }
 
-/// No production implementation is eligible until installed qualification
-/// supplies the supported app/grant handoff. The injected fixture invokes
-/// the same control and rooted Worker constructor with a loopback adapter.
+/// Release builds can supply the independently qualified Desktop registration.
+/// Each tablet still verifies its own protected grant and account before use.
 pub(crate) fn installed_eligible() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::mode_maintenance::installed_drive_client_id().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
     false
 }
 
@@ -253,8 +257,10 @@ pub(crate) fn run(
             State::ProviderBindingUnqualified,
         ));
     }
-    let drive = GoogleDrive::open(store.paths.credentials.join("drive.json"));
-    run_with(store, request, config, drive)
+    let Ok(drive) = GoogleDrive::open_installed_isolated(&store, config) else {
+        return Ok(outcome(&request, &original, State::AuthorizationRequired));
+    };
+    run_with(store, request, config, Ok(drive))
 }
 
 fn outcome(request: &Request, original: &mode::IsolatedOriginal, state: State) -> Outcome {
@@ -634,7 +640,7 @@ pub(in crate::storage::sync) fn launch_rooted(
     store: Arc<Store>,
     policy: SyncPolicy,
     config: &Path,
-    drive: Result<GoogleDrive>,
+    open_drive: impl FnOnce(&Store) -> Result<GoogleDrive>,
 ) -> Result<Option<Worker>> {
     let snapshot = store.sync_mode_snapshot()?;
     let Some(mode::SyncMode::IsolatedBackup { backup, .. }) = snapshot.mode else {
@@ -697,8 +703,11 @@ pub(in crate::storage::sync) fn launch_rooted(
         ),
         _ => (None, "root-custody-invalid", Status::RecoveryRequired),
     };
-    if let (Some(state), Ok(transport)) = (&state, drive) {
-        if state.binding.matches(&store, &snapshot) {
+    if let Some(state) = state
+        .as_ref()
+        .filter(|state| state.binding.matches(&store, &snapshot))
+    {
+        if let Ok(transport) = open_drive(&store) {
             let binding = state.binding.clone();
             let lease = store.sync_mode_lease(&snapshot.token)?;
             let local = (|| -> Result<_> {

@@ -87,7 +87,7 @@ pub(crate) fn download(
     output: &mut dyn Write,
 ) -> std::result::Result<Result<()>, Failure> {
     download_with(store, config, path, request, deadline, output, || {
-        GoogleDrive::open(store.paths.credentials.join("drive.json"))
+        GoogleDrive::open_installed_isolated(store, path)
     })
 }
 

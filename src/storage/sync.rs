@@ -877,8 +877,9 @@ impl Worker {
             "isolated mode requires legacy sync disabled"
         );
         if isolated_provision::installed_eligible() {
-            let credentials = GoogleDrive::open(store.paths.credentials.join("drive.json"));
-            isolated_provision::launch_rooted(store, policy, saved_config, credentials)
+            isolated_provision::launch_rooted(store, policy, saved_config, |store| {
+                GoogleDrive::open_installed_isolated(store, saved_config)
+            })
         } else {
             Self::isolated_unavailable(&store, snapshot.device, backup);
             Ok(None)

@@ -264,7 +264,7 @@ pub(crate) fn read(
     deadline: Instant,
 ) -> std::result::Result<Outcome, Failure> {
     read_with(store, config, path, request, deadline, || {
-        GoogleDrive::open(store.paths.credentials.join("drive.json"))
+        GoogleDrive::open_installed_isolated(store, path)
     })
 }
 

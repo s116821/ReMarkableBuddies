@@ -28,6 +28,8 @@ mod drive_credential;
 #[cfg(target_os = "linux")]
 pub(crate) use drive_credential::RefreshWriter;
 #[cfg(target_os = "linux")]
+pub(crate) use drive_credential::{installed_drive_client_id, InstalledDriveRegistration};
+#[cfg(target_os = "linux")]
 pub(crate) use drive_credential::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
 
 pub const MAX_INPUT: usize = 16 * 1024;

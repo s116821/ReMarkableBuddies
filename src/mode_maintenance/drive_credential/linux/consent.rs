@@ -123,30 +123,13 @@ fn sibling(current: &Observed, name: &str) -> PathBuf {
     current.target.with_file_name(name)
 }
 
-fn registration(config: &Path, current: &Observed) -> Checked<(Registration, String)> {
-    let (registration, sha256) =
-        if let Some(file) = read_control_leaf(config, &sibling(current, "drive-client.json"))? {
-            let value = strict_json(&file.bytes).map_err(|_| Status::Unsupported)?;
-            let registration = serde_json::from_value(value).map_err(|_| Status::Unsupported)?;
-            (registration, digest(&file.bytes))
-        } else {
-            // The release build may supply the existing public Desktop registration ID.
-            // Protected local overrides also support a development registration with a secret.
-            let client_id = option_env!("REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID")
-                .ok_or(Status::Unsupported)?;
-            let registration = Registration {
-                schema: 1,
-                kind: "google-desktop".into(),
-                client_id: client_id.into(),
-                client_secret: None,
-            };
-            (registration, digest(client_id.as_bytes()))
-        };
-    if registration.schema != 1
-        || registration.kind != "google-desktop"
-        || registration.client_id.len() > 256
-        || !registration
-            .client_id
+pub(crate) fn installed_drive_client_id() -> Option<&'static str> {
+    option_env!("REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID").filter(|id| valid_client_id(id))
+}
+
+fn valid_client_id(client_id: &str) -> bool {
+    client_id.len() <= 256
+        && client_id
             .strip_suffix(".apps.googleusercontent.com")
             .is_some_and(|id| {
                 !id.is_empty()
@@ -154,6 +137,30 @@ fn registration(config: &Path, current: &Observed) -> Checked<(Registration, Str
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
             })
+}
+
+fn registration(config: &Path, target: &Path) -> Checked<(Registration, String)> {
+    let (registration, sha256) = if let Some(file) =
+        read_control_leaf(config, &target.with_file_name("drive-client.json"))?
+    {
+        let value = strict_json(&file.bytes).map_err(|_| Status::Unsupported)?;
+        let registration = serde_json::from_value(value).map_err(|_| Status::Unsupported)?;
+        (registration, digest(&file.bytes))
+    } else {
+        // The release build may supply the existing public Desktop registration ID.
+        // Protected local overrides also support a development registration with a secret.
+        let client_id = installed_drive_client_id().ok_or(Status::Unsupported)?;
+        let registration = Registration {
+            schema: 1,
+            kind: "google-desktop".into(),
+            client_id: client_id.into(),
+            client_secret: None,
+        };
+        (registration, digest(client_id.as_bytes()))
+    };
+    if registration.schema != 1
+        || registration.kind != "google-desktop"
+        || !valid_client_id(&registration.client_id)
         || registration
             .client_secret
             .as_ref()
@@ -162,6 +169,35 @@ fn registration(config: &Path, current: &Observed) -> Checked<(Registration, Str
         return Err(Status::Unsupported);
     }
     Ok((registration, sha256))
+}
+
+/// Pins the same registration that tablet consent used. A local override may
+/// supply that registration's secret, but cannot approve a different client.
+pub(crate) struct InstalledDriveRegistration {
+    config: PathBuf,
+    target: PathBuf,
+    revision: String,
+}
+
+impl InstalledDriveRegistration {
+    pub(crate) fn pin(config: &Path, store: &Store, allowed_client_id: &str) -> Option<Self> {
+        store.verify_drive_credential_root().ok()?;
+        let target = store.paths.credentials.join("drive.json");
+        let (registered, revision) = registration(config, &target).ok()?;
+        (registered.client_id == allowed_client_id).then(|| Self {
+            config: config.to_owned(),
+            target,
+            revision,
+        })
+    }
+
+    pub(crate) fn matches(&self, grant: &Credentials) -> bool {
+        registration(&self.config, &self.target).is_ok_and(|(registered, revision)| {
+            revision == self.revision
+                && registered.client_id == grant.client_id
+                && registered.client_secret == grant.client_secret
+        })
+    }
 }
 
 fn pending(config: &Path, target: &Path) -> Checked<Option<(Pending, leaf::Leaf)>> {
@@ -600,7 +636,7 @@ pub(super) fn run(
             } else {
                 None
             };
-            let (client, registration_sha256) = registration(config, &current)?;
+            let (client, registration_sha256) = registration(config, &current.target)?;
             if installed(&current)?.is_some_and(|existing| existing.client_id != client.client_id)
                 || reconnect
                     .as_ref()
@@ -711,7 +747,7 @@ fn finish(
             let current = observe_current()?;
             let target = sibling(&current, "drive-consent.json");
             let (mut record, file) = pending(config, &target)?.ok_or(Status::Conflict)?;
-            let (client, revision) = registration(config, &current)?;
+            let (client, revision) = registration(config, &current.target)?;
             if record.operation != operation
                 || record.state != state
                 || record.original != current.original
@@ -786,7 +822,7 @@ fn finish(
     let custody = Custody::open(config)?;
     let report = custody.with_observation(config, |observe_current| {
         let current = observe_current()?;
-        let (_, new_registration) = registration(config, &current)?;
+        let (_, new_registration) = registration(config, &current.target)?;
         if record.original != current.original
             || record.expires_at <= unix_seconds()?
             || record.registration_sha256 != new_registration

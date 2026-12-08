@@ -33,6 +33,7 @@ const MAX_CONTROL_FILE: usize = 8 * 1024;
 type Checked<T> = Result<T, Status>;
 
 mod consent;
+pub(crate) use consent::{installed_drive_client_id, InstalledDriveRegistration};
 mod reconnect;
 pub(crate) use consent::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
 
