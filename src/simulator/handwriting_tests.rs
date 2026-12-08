@@ -32,6 +32,11 @@ impl LLMEngine for Model {
         self.parts.borrow_mut().clear();
     }
     fn execute(&mut self) -> Result<String> {
+        assert_eq!(
+            self.state.borrow().active,
+            1,
+            "Reader must open the answer page before either handwriting request"
+        );
         let mode = self.store.sync_mode_snapshot()?;
         ensure!(
             self.store
@@ -165,8 +170,13 @@ fn runtime_handwriting_actual_reader_two_passes_none_compatibility_and_failures(
                 assert_eq!(images(&calls[0]), images(&calls[1]));
             }
         }
+        let state = state.borrow();
+        if case == 6 {
+            assert_eq!(state.active, 1, "open before validating confirmed examples");
+            assert!(state.pages[0].image() == state.initial[0]);
+        }
         if case >= 3 {
-            assert!(state.borrow().pages.iter().all(|page| page.text.is_empty()));
+            assert!(state.pages.iter().all(|page| page.text.is_empty()));
         }
     }
 }

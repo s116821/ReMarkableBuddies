@@ -49,9 +49,10 @@ question, it saves the reply with the original conversation. This behavior
 passed application tests and awaits verification on the tablet.
 [Notebook switching](https://github.com/s116821/ReMarkableBuddies/pull/338)
 
-The standalone Reader and its handwriting simulator move to an existing page
-after the model answers. For that workflow, put a blank page or a previous
-Reader answer page immediately after the source before you start.
+The standalone Reader and its handwriting simulator open an existing adjacent
+page before the first model request, then read the original capture. Put a
+blank page or a previous Reader answer page immediately after the source before
+you start. If that page cannot be opened and confirmed, Buddy sends no model request.
 [Manual answer-page setup](#manual-workflow-cannot-find-an-answer-page)
 
 You can also highlight a passage or draw another closed shape around the subject.

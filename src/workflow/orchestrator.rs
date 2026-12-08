@@ -79,6 +79,7 @@ pub struct Orchestrator<M: LLMEngine = OpenAI> {
     trigger_enabled: bool,
     ledger: Ledger,
     memory: Option<std::sync::Arc<dyn crate::memory::Provider>>,
+    selected_subject_memory: bool,
     personalization: crate::config::PersonalizationSnapshot,
     handwriting: Option<crate::handwriting::runtime::Runtime>,
     handwriting_operation: Option<crate::handwriting::runtime::Capture>,
@@ -90,9 +91,9 @@ impl<M: LLMEngine> Drop for ModelContent<'_, M> {
     }
 }
 
-enum RenderOutcome {
-    NoOutput(AttemptReason),
-    SubmittedUnverified,
+enum StandaloneOpening {
+    Opened(AnswerPageType),
+    Refused(AttemptReason),
 }
 
 impl<M: LLMEngine> Orchestrator<M> {
@@ -126,6 +127,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             trigger_enabled: true,
             ledger,
             memory: None,
+            selected_subject_memory: false,
             handwriting: None,
             handwriting_operation: None,
             personalization: crate::config::Personalization::default()
@@ -150,6 +152,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     ) {
         self.memory =
             memory.map(|provider| provider as std::sync::Arc<dyn crate::memory::Provider>);
+        self.selected_subject_memory = false;
     }
 
     /// Set a provider for guarded selected publication. Admission still checks
@@ -159,6 +162,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         memory: std::sync::Arc<dyn crate::memory::Provider>,
     ) {
         self.memory = Some(memory);
+        self.selected_subject_memory = true;
     }
 
     pub fn invalidate_history(&mut self) {
@@ -567,10 +571,23 @@ impl<M: LLMEngine> Orchestrator<M> {
             "handwriting context already captured for this operation"
         );
         let images = attempt.images(&self.ledger)?;
-        let screenshot_png_data = images
+        let overview = images
             .first()
-            .ok_or_else(|| anyhow::anyhow!("prepared overview absent"))?
-            .clone();
+            .ok_or_else(|| anyhow::anyhow!("prepared overview absent"))?;
+        // Selected memory publication may read a legacy capture but does not
+        // have authority to navigate or write a standalone page.
+        let standalone_page = if attempt.legacy_output() && !self.selected_subject_memory {
+            let source = image::load_from_memory(overview)?;
+            match self.open_standalone_page(&source)? {
+                StandaloneOpening::Opened(page) => Some(page),
+                StandaloneOpening::Refused(reason) => {
+                    attempt.outcome(&self.ledger, false, Outcome::Failed, reason)?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         let encoded: Vec<String> = images.iter().map(|bytes| STANDARD.encode(bytes)).collect();
         let screenshot_base64 = &encoded[0];
         let handwriting = self.handwriting.as_ref().map(|runtime| {
@@ -605,7 +622,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let result = self.analyze_and_answer(
             attempt,
             screenshot_base64,
-            screenshot_png_data,
+            overview.clone(),
             &encoded[1..],
             confirmed_context.as_deref(),
         )?;
@@ -680,10 +697,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                 let memory = self.memory.clone();
                 if let (Some(memory), Some(view)) = (memory, memory_view.as_ref()) {
                     let published = if attempt.is_selected() {
-                        self.publish_answer(attempt, &result, false, Some((memory.as_ref(), view)))
+                        self.publish_answer(
+                            attempt,
+                            &result,
+                            standalone_page,
+                            false,
+                            Some((memory.as_ref(), view)),
+                        )
                     } else {
                         memory.with_current(view, &mut || {
-                            self.publish_answer(attempt, &result, !view.selected(), None)
+                            self.publish_answer(
+                                attempt,
+                                &result,
+                                standalone_page,
+                                !view.selected(),
+                                None,
+                            )
                         })
                     };
                     if let Err(error) = published {
@@ -707,7 +736,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         return Err(error);
                     }
                 } else {
-                    self.publish_answer(attempt, &result, true, None)?;
+                    self.publish_answer(attempt, &result, standalone_page, true, None)?;
                 }
             }
         }
@@ -720,6 +749,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         &mut self,
         attempt: &mut Attempt,
         result: &AnalysisResult,
+        standalone_page: Option<AnswerPageType>,
         allow_native: bool,
         memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
     ) -> Result<()> {
@@ -735,7 +765,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         if attempt.is_selected() {
             anyhow::bail!("Selected Generated draft acknowledged; qualified Pending/native output unavailable");
         }
-        if !allow_native {
+        if !allow_native || (attempt.legacy_output() && self.selected_subject_memory) {
             attempt.outcome(
                 &self.ledger,
                 true,
@@ -852,19 +882,18 @@ impl<M: LLMEngine> Orchestrator<M> {
             )?;
             return Ok(());
         }
-        // Persist uncertainty before the first navigation/output effect.
+        let page = standalone_page
+            .ok_or_else(|| anyhow::anyhow!("Standalone Reader answer page was not opened"))?;
+        // Persist uncertainty before the first text output effect.
         attempt.outcome(
             &self.ledger,
             true,
             Outcome::ReconcileRequired,
             AttemptReason::OutputPending,
         )?;
-        let rendered = self.render_answer(result);
+        let rendered = self.render_standalone_answer(result, page);
         let recorded = match &rendered {
-            Ok(RenderOutcome::NoOutput(reason)) => {
-                attempt.outcome(&self.ledger, true, Outcome::Failed, reason.clone())
-            }
-            Ok(RenderOutcome::SubmittedUnverified) => attempt.outcome(
+            Ok(()) => attempt.outcome(
                 &self.ledger,
                 true,
                 Outcome::ReconcileRequired,
@@ -1236,33 +1265,20 @@ impl<M: LLMEngine> Orchestrator<M> {
         Ok(retrieved)
     }
 
-    /// Render the answer on the next page
-    ///
-    /// Simplified flow:
-    /// 1. Store original page screenshot for later comparison
-    /// 2. Navigate right to next page
-    /// 3. Compare to original to verify we actually moved
-    /// 4. Check if page is valid (blank or existing QA page)
-    /// 5. If not valid or didn't move â†’ verify the source and record a non-ink failure
-    /// 6. If valid â†’ render Q&A on that page
-    fn render_answer(&mut self, result: &AnalysisResult) -> Result<RenderOutcome> {
+    /// Transfer the source request guard to its confirmed, existing adjacent page.
+    fn open_standalone_page(&mut self, source: &image::DynamicImage) -> Result<StandaloneOpening> {
         anyhow::ensure!(
             !self.workflow.is_selected(),
             "Selected branch-dependent answer rendering unsupported"
         );
-        info!("Attempting to render Q&A on next page");
-
-        // Step 1: Store original page screenshot for comparison
-        let original_img = self.workflow.capture_page()?;
-
-        // Step 2: Attempt to navigate to next page
+        info!("Opening the adjacent Reader page before model dispatch");
         let completion = self.workflow.navigate_to_next_page()?;
         if completion == crate::device::backend::NavigationCompletion::Legacy {
             // Unverified backends retain the bounded transition fallback.
             self.workflow.delay(std::time::Duration::from_millis(800));
         }
 
-        let unchanged = self.workflow.verify_navigation_to(&original_img)?;
+        let unchanged = self.workflow.verify_navigation_to(source)?;
         if completion == crate::device::backend::NavigationCompletion::NoMovement && !unchanged {
             self.workflow.invalidate_captured_viewport();
             anyhow::bail!(
@@ -1272,36 +1288,45 @@ impl<M: LLMEngine> Orchestrator<M> {
         if unchanged {
             info!("No page movement detected; no source feedback input");
             self.workflow.report_failure(Failure::NoSuccessor)?;
-            return Ok(RenderOutcome::NoOutput(AttemptReason::NoSuccessor));
+            return Ok(StandaloneOpening::Refused(AttemptReason::NoSuccessor));
         }
 
-        // Step 4: Check if the page we navigated to is valid (blank or QA)
         if completion == crate::device::backend::NavigationCompletion::Legacy {
             self.workflow.delay(std::time::Duration::from_millis(500));
         }
         let page_type = self.workflow.is_valid_answer_page()?;
 
-        match page_type {
-            AnswerPageType::Invalid => {
-                // Page exists but is not suitable - return to original
-                info!(
-                    "Next page is not valid (not blank and not a QA page) - returning to original"
-                );
+        if page_type == AnswerPageType::Invalid {
+            // Page exists but is not suitable - return to original
+            info!("Next page is not valid (not blank and not a QA page) - returning to original");
 
-                // Navigate back and verify we're on original
-                let returned = self.workflow.return_to_original_page(&original_img)?;
-                self.workflow
-                    .report_failure(if returned == ReturnOutcome::Unconfirmed {
-                        Failure::Device
-                    } else {
-                        Failure::InvalidSuccessor
-                    })?;
-                anyhow::ensure!(
-                    returned != ReturnOutcome::Unconfirmed,
-                    "Unconfirmed return after invalid successor"
-                );
-                return Ok(RenderOutcome::NoOutput(AttemptReason::InvalidSuccessor));
-            }
+            // Navigate back and verify we're on original
+            let returned = self.workflow.return_to_original_page(source)?;
+            self.workflow
+                .report_failure(if returned == ReturnOutcome::Unconfirmed {
+                    Failure::Device
+                } else {
+                    Failure::InvalidSuccessor
+                })?;
+            anyhow::ensure!(
+                returned != ReturnOutcome::Unconfirmed,
+                "Unconfirmed return after invalid successor"
+            );
+            return Ok(StandaloneOpening::Refused(AttemptReason::InvalidSuccessor));
+        }
+        self.workflow.check_request_progress()?;
+        Ok(StandaloneOpening::Opened(page_type))
+    }
+
+    fn render_standalone_answer(
+        &mut self,
+        result: &AnalysisResult,
+        page: AnswerPageType,
+    ) -> Result<()> {
+        // Navigation already handed the request guard to this exact visit.
+        self.workflow.check_request_progress()?;
+        match page {
+            AnswerPageType::Invalid => anyhow::bail!("Standalone Reader answer page is invalid"),
             AnswerPageType::Blank => {
                 // Step 5a: Blank page - render header first, then Q&A
                 info!("Blank page found, rendering header and Q&A");
@@ -1345,7 +1370,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         self.workflow.render_qa(&formatted_output)?;
 
         info!("Q&A rendered successfully");
-        Ok(RenderOutcome::SubmittedUnverified)
+        Ok(())
     }
 
     pub(crate) fn set_local_handwriting(
