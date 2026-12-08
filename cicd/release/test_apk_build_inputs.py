@@ -7,9 +7,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import apk_build_inputs as inputs
-from apk_contract import (Refusal, RM2_BINARY, RM2_FEATURE, RM2_PROFILE,
+from apk_contract import (DRIVE_CLIENT_ID_ENV, Refusal, RM2_BINARY, RM2_FEATURE, RM2_PROFILE,
                           RM2_SDK_SHA, SDK_REPOSITORY)
-from test_apk_contract import specimen
+from test_apk_contract import PUBLIC_TEST_ID, specimen
 import apk_source_build
 
 class BuildInputs(unittest.TestCase):
@@ -22,9 +22,9 @@ class BuildInputs(unittest.TestCase):
             source_sha='1'*40, producer_sha='9'*40)
 
     def build_fixture(self, root):
-        def build(source, tag, target, cache, configuration, **kwargs):
+        def build(source, tag, target, cache, configuration, embedded_client_id='', **kwargs):
             path = root / ('binary-' + target)
-            path.write_bytes(b'synthetic executable control ' + target.encode())
+            path.write_bytes(b'synthetic executable control ' + target.encode() + embedded_client_id.encode())
             metadata = specimen()
             metadata['binary'].update(bytes=path.stat().st_size,
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())
@@ -131,6 +131,34 @@ class BuildInputs(unittest.TestCase):
                  patch('apk_build_inputs.build',side_effect=wrong), self.assertRaisesRegex(Refusal,'SDK correspondence'):
                 inputs.produce(args)
             self.assertFalse((args.output/inputs.COMPLETION).exists())
+
+    def test_registration_must_match_retained_environment_and_both_targets(self):
+        for fault in [None, 'unrecorded', 'private-only', 'different-target', 'ignored-armv7', 'ignored-aarch64']:
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                root=Path(directory);args=self.arguments(root);fake=self.build_fixture(root)
+                def build(*values,**kwargs):
+                    client_id=PUBLIC_TEST_ID
+                    if fault == 'different-target' and not kwargs['rm2_resident']:
+                        client_id='other-'+client_id
+                    arch='armv7' if kwargs['rm2_resident'] else 'aarch64'
+                    embedded='' if fault == 'ignored-'+arch else client_id
+                    binary,metadata,evidence=fake(*values,embedded_client_id=embedded,**kwargs)
+                    if fault != 'private-only':
+                        metadata['build']['environment'][DRIVE_CLIENT_ID_ENV]=client_id
+                    if fault != 'unrecorded':
+                        evidence['recorded_environment']={DRIVE_CLIENT_ID_ENV:client_id}
+                    return binary,metadata,evidence
+                with patch('apk_build_inputs.producer_identity'), \
+                     patch('apk_build_inputs.source_snapshot',return_value={'source':specimen()['source']}), \
+                     patch('apk_build_inputs.sdk_release_source',return_value=self.sdk_proof()), \
+                     patch('apk_build_inputs.build',side_effect=build):
+                    if fault is None:
+                        receipt=inputs.produce(args)
+                        self.assertEqual(inputs.verify(args.output,args.tag,args.source_sha,args.producer_sha),receipt)
+                    else:
+                        with self.assertRaisesRegex(Refusal,'public (Drive|Google Desktop) client ID'):
+                            inputs.produce(args)
+                        self.assertFalse((args.output/inputs.COMPLETION).exists())
 
     def test_sdk_proof_change_between_targets_or_before_completion_refuses(self):
         for phase in ['between-targets','before-completion']:

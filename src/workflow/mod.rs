@@ -370,6 +370,36 @@ impl Workflow {
         )
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn open_installed_reader_page(
+        &mut self,
+        ledger: &crate::conversation::Ledger,
+        conversation: crate::storage::Uuid,
+        association: Option<&crate::conversation::HistoricalPageAssociation>,
+        retained: &remarkable_open_sdk::native_adapter::HistoricalCapture,
+    ) -> Result<crate::conversation::HistoricalPageAssociation> {
+        use anyhow::Context;
+        let _timing = crate::measurement::Span::new("reader.open_conversation");
+        let owner = self
+            .resident_source
+            .as_mut()
+            .context("resident Reader owner absent")?;
+        let backend = self
+            .device
+            .resident_output_backend()
+            .context("installed Reader output absent")?;
+        owner.open_reader_page(
+            self.service_health
+                .as_mut()
+                .context("resident Reader health absent")?,
+            backend,
+            ledger,
+            conversation,
+            association,
+            retained,
+        )
+    }
+
     pub fn check_request_progress(&mut self) -> Result<()> {
         anyhow::ensure!(
             !self.runtime_failed(),

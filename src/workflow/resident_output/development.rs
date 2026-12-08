@@ -606,6 +606,18 @@ impl NativeOutputBackend {
 }
 
 impl ResidentOutputBackend for NativeOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn bind_opened_page(
+        &mut self,
+        ledger: &Ledger,
+        conversation: Uuid,
+        target: &ReaderFacts,
+    ) -> Result<()> {
+        self.pin.current()?;
+        self.bind(ledger, conversation, target, true, None)?;
+        Ok(())
+    }
+
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
         self.pin.current()?;
         Ok(self.plan.as_ref().and_then(|plan| {
@@ -624,13 +636,12 @@ impl ResidentOutputBackend for NativeOutputBackend {
 
     fn validate_new_page_text(&self, text: &str) -> Result<()> {
         self.pin.current()?;
-        validate_text(
-            &self.keyboard.borrow(),
-            &self
-                .pin
-                .new_page_display()
-                .format(true, ResidentOutputText::Plain(text), |_| true),
-        )
+        self.pin
+            .new_page_display()
+            .text_for_keyboard(true, ResidentOutputText::Plain(text), |value| {
+                self.keyboard.borrow().supports_text(value)
+            })
+            .map(|_| ())
     }
 
     fn admit(
@@ -1139,8 +1150,31 @@ impl DisplayFormat {
         text: ResidentOutputText<'_>,
         admits_about: impl FnOnce(&str) -> bool,
     ) -> String {
+        let heading = if new {
+            let title = match self {
+                Self::Legacy => LEGACY_TITLE,
+                Self::Unified => crate::conversation_layout::CONVERSATION_TITLE,
+            };
+            format!("{title}\n\n")
+        } else {
+            String::new()
+        };
         let (content, subject) = match text {
             ResidentOutputText::Plain(text) => (text.to_owned(), None),
+            ResidentOutputText::ReaderFeedback { question, message } => {
+                // Choose the fixed reply before emitting keys if the known question
+                // cannot fit. The full question is still retained in the ledger.
+                if let Some(question) = question {
+                    let pair = format!(
+                        "{heading}{}",
+                        super::format_reader_feedback(Some(question), message)
+                    );
+                    if admits_about(&pair) {
+                        return pair;
+                    }
+                }
+                return format!("{heading}{}", super::format_reader_feedback(None, message));
+            }
             ResidentOutputText::Reader {
                 question,
                 answer,
@@ -1154,15 +1188,6 @@ impl DisplayFormat {
                 (body, subject)
             }
         };
-        let heading = if new {
-            let title = match self {
-                Self::Legacy => LEGACY_TITLE,
-                Self::Unified => crate::conversation_layout::CONVERSATION_TITLE,
-            };
-            format!("{title}\n\n")
-        } else {
-            String::new()
-        };
         if let Some(subject) = subject {
             let description = match subject {
                 crate::analysis::ReaderSubject::Recognized(subject) => subject.as_str(),
@@ -1175,13 +1200,32 @@ impl DisplayFormat {
         }
         format!("{heading}{content}")
     }
+
+    fn text_for_keyboard(
+        self,
+        new: bool,
+        output: ResidentOutputText<'_>,
+        supports: impl Fn(&str) -> bool,
+    ) -> Result<String> {
+        let fits = |text: &str| text.len() <= 2048 && text.chars().count() <= 512 && supports(text);
+        let reader_answer = matches!(output, ResidentOutputText::Reader { .. });
+        let rendered = self.format(new, output, fits);
+        if !fits(&rendered) {
+            if reader_answer {
+                anyhow::bail!(super::ReaderTextUnavailable);
+            }
+            anyhow::bail!("development text/keyboard repertoire bound");
+        }
+        Ok(rendered)
+    }
 }
-fn validate_text(keyboard: &Keyboard, text: &str) -> Result<()> {
-    ensure!(
-        text.chars().count() <= 512 && text.len() <= 2048 && keyboard.supports_text(text),
-        "development text/keyboard repertoire bound"
-    );
-    Ok(())
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_keyboard_text(
+    new: bool,
+    output: ResidentOutputText<'_>,
+) -> Result<String> {
+    DisplayFormat::Unified.text_for_keyboard(new, output, str::is_ascii)
 }
 
 impl ResidentRenderer for Renderer {
@@ -1196,11 +1240,8 @@ impl ResidentRenderer for Renderer {
     ) -> Result<()> {
         let text = {
             let keyboard = self.keyboard.borrow();
-            let rendered = self.display.format(self.new, text, |candidate| {
-                validate_text(&keyboard, candidate).is_ok()
-            });
-            validate_text(&keyboard, &rendered)?;
-            rendered
+            self.display
+                .text_for_keyboard(self.new, text, |value| keyboard.supports_text(value))?
         };
         lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
             pulse()?;

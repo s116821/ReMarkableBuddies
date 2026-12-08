@@ -122,7 +122,11 @@ fn current_turn(ledger: &Ledger, turn: &Turn) -> Result<PresentedTurn> {
     Ok(PresentedTurn {
         id: turn.id,
         revision: envelope.revision_id,
-        text: turn.text.clone().context("presentation text unavailable")?,
+        text: match &turn.text {
+            Some(text) => text.clone(),
+            None if turn.role == Role::User && turn.outcome == Outcome::Failed => String::new(),
+            None => anyhow::bail!("presentation text unavailable"),
+        },
     })
 }
 
@@ -136,7 +140,7 @@ pub(crate) fn project(
     let HistoricalPageAssociationInspection::HistoricalCandidate(before) = inspect()? else {
         anyhow::bail!("presentation binding unavailable")
     };
-    let context = ledger.context(
+    let context = ledger.presentation_context(
         conversation,
         &ContextBudget {
             max_text_bytes: 64 * 1024,

@@ -1,7 +1,7 @@
 """Internal offline container phase; inputs come only from the source builder."""
 import hashlib,json,os,resource,shutil,tempfile
 from pathlib import Path
-from apk_contract import dependencies,parse_build,require,tags
+from apk_contract import dependencies,package_targets,parse_build,require,tags,validate_package_input
 from apk_source_build import run,sha
 from apk_index import compare,parse_dump,FILENAME_PATTERN
 from apk_payload import ORDINARY_FILES as FILES, directories as payload_directories, prepare, selected_bundle
@@ -45,7 +45,7 @@ def generate():
  resource.setrlimit(resource.RLIMIT_FSIZE,(268435456,268435456))
  raw=bounded_file(INPUT/'input-set.json',4096)
  manifest=parse_dump(raw);require(set(manifest)=={'pkgrel','source_license','targets'},'internal input-set members')
- require(manifest['targets']==['armv7','aarch64'],'both input architectures')
+ targets=package_targets(manifest['targets'])
  pkgrel=manifest['pkgrel'];license_id=manifest['source_license']
  require(license_id in {'GPL-3.0','GPL-3.0-only'},'reviewed existing source SPDX license')
  builds={};sizes={};licenses={};packages=[];observed={}
@@ -61,9 +61,9 @@ def generate():
   invoke(['openssl','pkey','-pubin','-in',str(public),'-outform','DER','-out',str(spki)])
   require(spki.stat().st_size<=8192,'fixture SPKI bound');fingerprint=sha(spki)
   common=[str(TOOL),'--root',str(meta),'--keys-dir','keys','--no-network','--no-cache','--no-logfile','--repositories-file',str(meta/'repositories')]
-  for arch in manifest['targets']:
+  for arch in targets:
    source=INPUT/arch;build=parse_build(bounded_file(source/'build.json',65536))
-   require(build['target']['apk_arch']==arch,'input architecture');builds[arch]=build;licenses[arch]=license_id
+   validate_package_input(build,arch,targets);builds[arch]=build;licenses[arch]=license_id
    epoch=build['source']['epoch'];env['SOURCE_DATE_EPOCH']=str(epoch)
    if arch=='aarch64':require(build['source']==builds['armv7']['source'],'same two-target source identity')
    tree=temporary/('payload-'+arch)
@@ -88,7 +88,7 @@ def generate():
    readbacks.append(invoke(common+['adbdump','--format','json',str(index)],metadata=True).encode());indexes.append(index)
   binding=compare(*readbacks,builds,pkgrel,licenses,sizes)
   for arch in observed:observed[arch].update(binding[arch])
-  for arch,package in zip(manifest['targets'],packages):
+  for arch,package in zip(targets,packages):
    require(sha(package)==observed[arch]['apk_file_sha256'] and package.stat().st_size==observed[arch]['apk_file_bytes'],'APK changed during index verification')
   exported={}
   for path in [*packages,indexes[0],public]:

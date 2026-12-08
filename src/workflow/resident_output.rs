@@ -51,12 +51,35 @@ pub enum SelectedConversationRequest {
 
 pub enum ResidentOutputText<'a> {
     Plain(&'a str),
+    ReaderFeedback {
+        question: Option<&'a str>,
+        message: &'static str,
+    },
     Reader {
         question: &'a str,
         answer: &'a str,
         center: crate::analysis::SelectionCenter,
         subject: Option<&'a crate::analysis::ReaderSubject>,
     },
+}
+
+/// The formatted answer cannot be entered by this page writer. No input was sent.
+#[derive(Debug)]
+pub(super) struct ReaderTextUnavailable;
+
+impl std::fmt::Display for ReaderTextUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reader answer cannot be displayed in full")
+    }
+}
+
+impl std::error::Error for ReaderTextUnavailable {}
+
+pub(super) fn format_reader_feedback(question: Option<&str>, message: &str) -> String {
+    question.map_or_else(
+        || format!("A: {message}\n"),
+        |question| format!("Q: {question}\n\nA: {message}\n"),
+    )
 }
 
 impl ResidentOutputText<'_> {
@@ -69,6 +92,16 @@ impl ResidentOutputText<'_> {
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must use existing Ledger bindings/adoption, not a second map.
 pub trait ResidentOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn bind_opened_page(
+        &mut self,
+        _ledger: &Ledger,
+        _conversation: Uuid,
+        _target: &ReaderFacts,
+    ) -> Result<()> {
+        anyhow::bail!("early Reader page binding unavailable")
+    }
+
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
         Ok(None)
     }
@@ -161,6 +194,9 @@ pub trait ResidentRenderer {
     ) -> Result<()> {
         match text {
             ResidentOutputText::Plain(text) => self.render(text, lease),
+            ResidentOutputText::ReaderFeedback { question, message } => {
+                self.render(&format_reader_feedback(question, message), lease)
+            }
             ResidentOutputText::Reader {
                 question,
                 answer,
