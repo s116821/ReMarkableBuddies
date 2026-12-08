@@ -1,5 +1,5 @@
 //! Atomic historical association facts, never current native effect permission.
-use super::{BindingReceipt, IncompleteStore, Ledger, Record};
+use super::{BindingAcquisition, BindingReceipt, IncompleteStore, Ledger, Record};
 use crate::storage::{Kind, Namespace, Uuid, MAX_ITEMS};
 use anyhow::{ensure, Result};
 
@@ -23,6 +23,45 @@ pub struct HistoricalPageAssociation {
     root_revision: Uuid,
     binding_revision: Uuid,
     receipt: BindingReceipt,
+}
+
+impl BindingReceipt {
+    /// An installed source and its answer can stay adjacent across visits even
+    /// when other pages change. The caller still verifies the live visit and order.
+    pub(crate) fn matches_resident_placement(
+        &self,
+        request_page: Uuid,
+        mut order: impl Iterator<Item = Uuid>,
+    ) -> bool {
+        if self.evidence_origin == "installed-native-guarded-v1"
+            && self.acquisition != BindingAcquisition::ExistingCurrent
+            && (request_page == self.source.page || request_page == self.observed_page)
+        {
+            return order.any(|page| page == self.source.page)
+                && order.next() == Some(self.observed_page);
+        }
+        self.observed_order.iter().copied().eq(order)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn installed_adjacent_binding_follows_its_source_and_answer_across_visits() {
+    let mut receipt: BindingReceipt =
+        serde_json::from_str(include_str!("../../tests/fixtures/binding-v1.json")).unwrap();
+    let source = receipt.source.page;
+    let answer = receipt.observed_page;
+    let other = Uuid::new_v4();
+    let order = [other, source, answer];
+    assert!(!receipt.matches_resident_placement(source, order.into_iter()));
+    receipt.evidence_origin = "installed-native-guarded-v1".into();
+    for page in [source, answer] {
+        assert!(receipt.matches_resident_placement(page, order.into_iter()));
+        assert!(!receipt.matches_resident_placement(page, [source, other, answer].into_iter()));
+        assert!(!receipt.matches_resident_placement(page, [answer, source].into_iter()));
+        assert!(!receipt.matches_resident_placement(page, [source, other].into_iter()));
+    }
+    assert!(!receipt.matches_resident_placement(other, order.into_iter()));
 }
 
 impl HistoricalPageAssociation {
