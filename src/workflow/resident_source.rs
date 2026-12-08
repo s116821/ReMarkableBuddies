@@ -308,6 +308,8 @@ struct DisplayedReaderQuestion {
     typed: String,
     // The final save must verify both writes against the page as it was before either.
     watch: Box<dyn super::resident_output::ReaderSaveObservation>,
+    // A missing save event can be retried. A lost or conflicting witness is final.
+    prewrite: Result<Option<String>, ()>,
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -1644,6 +1646,43 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn observe_saved_reader_question(&mut self) {
+        if self.canceled() {
+            return;
+        }
+        let Some(input) = &mut self.input else {
+            return;
+        };
+        let Some(opened) = &mut self.opened_output else {
+            return;
+        };
+        let Some(question) = &mut opened.question else {
+            return;
+        };
+        if !matches!(question.prewrite, Ok(None)) || opened.render_started {
+            return;
+        }
+        let receipt = opened.association.receipt();
+        question.prewrite = match question.watch.observe(&question.typed) {
+            Ok(None) => Ok(None),
+            Ok(Some(observation))
+                if observation.document == receipt.observed_document
+                    && observation.page == receipt.observed_page
+                    && observation.session == runtime_session(&opened.placement.runtime)
+                    && !observation.visit.is_empty()
+                    && input.require_quiet().is_ok() =>
+            {
+                observation
+                    .content_revision
+                    .filter(|revision| crate::storage::valid_digest(revision))
+                    .map(Some)
+                    .ok_or(())
+            }
+            _ => Err(()),
+        };
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn retain_opened_answer(
         &mut self,
         attempt: &mut super::reader_attempt::Attempt,
@@ -1653,7 +1692,13 @@ impl ResidentSourceOwner {
             .opened_output
             .as_mut()
             .context("opened conversation absent")?;
-        attempt.retain_answer_for_page(ledger, &opened.association)?;
+        let scene_sha256 = opened
+            .question
+            .as_ref()
+            .filter(|shown| attempt.user.text.as_deref() == Some(shown.question.as_str()))
+            .and_then(|shown| shown.prewrite.as_ref().ok())
+            .and_then(|revision| revision.as_deref());
+        attempt.retain_answer_for_page(ledger, &opened.association, scene_sha256)?;
         opened.answer_retained = true;
         Ok(())
     }
@@ -2230,6 +2275,7 @@ impl ResidentSourceOwner {
                 watch: watch
                     .take()
                     .context("Reader question save baseline absent")?,
+                prewrite: Ok(None),
             });
             opened.render_started = false;
             return Ok(Outcome::SubmittedUnverified);

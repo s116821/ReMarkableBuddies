@@ -232,6 +232,7 @@ impl Dispatch<'_> {
             retained.outcome = Outcome::AwaitingPage {
                 document: scope.source.document,
                 page: scope.source.page,
+                prewrite: None,
             };
             ledger.advance(
                 writer::stage(retained.id, "reader-awaiting-page"),

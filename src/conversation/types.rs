@@ -110,12 +110,23 @@ pub enum Outcome {
     AwaitingPage {
         document: Uuid,
         page: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prewrite: Option<Box<ReaderPrewrite>>,
     },
     Clarification,
     Completed,
     Failed,
     Canceled,
     ReconcileRequired,
+}
+/// Historical evidence of the saved destination before any answer input.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReaderPrewrite {
+    pub(crate) binding_revision: Uuid,
+    pub(crate) question: Uuid,
+    pub(crate) question_revision: Uuid,
+    pub(crate) scene_sha256: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AttemptReason {

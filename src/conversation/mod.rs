@@ -22,6 +22,8 @@ pub(crate) mod marked_question;
 mod pending;
 #[cfg(test)]
 pub(crate) use pending::tests::{fixture_defer_pending_for_worker, fixture_pending_for_worker};
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+mod reader_deferred;
 #[cfg(test)]
 mod reader_dispatch;
 pub(crate) mod reader_plan;
@@ -461,11 +463,11 @@ impl Ledger {
     ) -> Result<(Envelope, Root)> {
         self.complete_store()?;
         let heads = self.store.heads(Namespace::Conversation, conversation)?;
-        if let Some(expected) = expected {
-            ensure!(
-                heads.iter().map(|e| e.revision_id).collect::<BTreeSet<_>>() == expected.0,
-                "stale conversation heads"
-            );
+        if expected.is_some_and(|expected| {
+            heads.iter().map(|e| e.revision_id).collect::<BTreeSet<_>>() != expected.0
+        }) {
+            return Err(anyhow::Error::new(crate::storage::conditional::Refused))
+                .context("stale conversation heads");
         }
         if heads.len() > 1 {
             return Err(Conflict {
@@ -1268,12 +1270,23 @@ impl Ledger {
                 turn.role == Role::Assistant && turn.text.is_some(),
                 "invalid generated draft"
             ),
-            Outcome::AwaitingPage { document, page } => ensure!(
+            Outcome::AwaitingPage {
+                document,
+                page,
+                ref prewrite,
+            } => ensure!(
                 turn.role == Role::Assistant
                     && turn.mode == Mode::Reader
                     && turn.text.is_some()
                     && !document.is_nil()
-                    && !page.is_nil(),
+                    && !page.is_nil()
+                    && prewrite.as_ref().is_none_or(|proof| {
+                        !proof.binding_revision.is_nil()
+                            && !proof.question.is_nil()
+                            && proof.question != turn.id
+                            && !proof.question_revision.is_nil()
+                            && crate::storage::valid_digest(&proof.scene_sha256)
+                    }),
                 "invalid undelivered Reader answer"
             ),
             Outcome::Clarification => ensure!(
@@ -2989,7 +3002,7 @@ impl ContextPurpose<'_> {
             (Outcome::Completed | Outcome::Interpreted | Outcome::Clarification, _) => true,
             (_, Self::Pair(draft)) if turn == draft => true,
             (Outcome::AwaitingPage { .. }, Self::Presentation) => true,
-            (Outcome::AwaitingPage { document, page }, Self::BoundReader(binding)) => {
+            (Outcome::AwaitingPage { document, page, .. }, Self::BoundReader(binding)) => {
                 turn.mode == Mode::Reader
                     && turn.role == Role::Assistant
                     && turn.conversation == binding.conversation

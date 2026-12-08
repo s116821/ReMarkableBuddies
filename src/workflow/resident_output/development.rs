@@ -1424,6 +1424,7 @@ mod saved_reader {
         events: Inotify,
         path: PathBuf,
         retry: bool,
+        lost: bool,
     }
 
     impl SceneEvents {
@@ -1444,10 +1445,18 @@ mod saved_reader {
                 events,
                 path,
                 retry: false,
+                lost: false,
             })
         }
 
-        fn drain(&self) -> Result<bool> {
+        fn drain(&mut self) -> Result<bool> {
+            ensure!(!self.lost, "Reader save event continuity lost");
+            let saved = self.read_events();
+            self.lost = saved.is_err();
+            saved
+        }
+
+        fn read_events(&self) -> Result<bool> {
             let mut saved = false;
             // Each read is nonblocking and bounded by nix's inotify buffer.
             // Refuse a burst we cannot fully classify during an idle pulse.
@@ -1551,7 +1560,7 @@ mod saved_reader {
                     && owner.page == target.page().page.to_string(),
                 "Reader save target is not the open page"
             );
-            let scene = SceneEvents::new(NativeOutputBackend::page_path(target))?;
+            let mut scene = SceneEvents::new(NativeOutputBackend::page_path(target))?;
             let before = NativeOutputBackend::page_file(target)?;
             let baseline = crate::storage::digest(&before);
             let previous = if let Some(revision) = fresh_revision {
@@ -1800,6 +1809,7 @@ mod saved_reader {
                 .unwrap_err()
                 .to_string()
                 .contains("continuity lost"));
+            assert!(events.stable().is_err());
             Ok(())
         })();
         std::fs::remove_dir_all(root)?;

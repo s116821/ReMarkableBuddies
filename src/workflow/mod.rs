@@ -626,11 +626,11 @@ impl Workflow {
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         if self.opened_submission().is_some() {
             anyhow::ensure!(!self.runtime_failed(), "Reader service stopped");
-            return self
-                .resident_source
-                .as_mut()
-                .expect("opened source owner")
-                .captured_progress(self.service_health.as_mut().expect("selected health owner"));
+            let owner = self.resident_source.as_mut().expect("opened source owner");
+            owner
+                .captured_progress(self.service_health.as_mut().expect("selected health owner"))?;
+            owner.observe_saved_reader_question();
+            return Ok(());
         }
         self.check_request_progress()
     }

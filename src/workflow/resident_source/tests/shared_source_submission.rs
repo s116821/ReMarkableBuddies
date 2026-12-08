@@ -884,7 +884,11 @@ fn seed_history(
         (
             Role::Assistant,
             Mode::Reader,
-            Outcome::AwaitingPage { document, page },
+            Outcome::AwaitingPage {
+                document,
+                page,
+                prewrite: None,
+            },
             SAVED_ANSWER.to_owned(),
         ),
         (
@@ -893,6 +897,7 @@ fn seed_history(
             Outcome::AwaitingPage {
                 document,
                 page: ConversationId::new_v4(),
+                prewrite: None,
             },
             "Other page's answer".to_owned(),
         ),
@@ -2119,6 +2124,7 @@ struct NotebookSwitch {
     signal: std::path::PathBuf,
     step: usize,
     destination: [ConversationId; 2],
+    confirm_question_first: bool,
 }
 
 struct PageFirstModel {
@@ -2207,6 +2213,13 @@ impl crate::LLMEngine for PageFirstModel {
             result = Some(self.execute());
             Ok(())
         })?;
+        if let Some(switch) = &self.switch_notebook {
+            if step == switch.step && switch.confirm_question_first {
+                // Deliver the question save while A is still current, before switching.
+                progress()?;
+                std::fs::write(&switch.signal, serde_json::to_vec(&switch.destination)?)?;
+            }
+        }
         // Fault the next read after the model handoff releases Store locks.
         if self
             .fail_source_readback
@@ -2287,7 +2300,7 @@ impl crate::LLMEngine for PageFirstModel {
                 .all(|part| !part.contains(IN_FLIGHT_WRITER_EDIT)));
         }
         if let Some(switch) = &self.switch_notebook {
-            if step == switch.step {
+            if step == switch.step && !switch.confirm_question_first {
                 std::fs::write(&switch.signal, serde_json::to_vec(&switch.destination)?)?;
             }
         }
@@ -2512,6 +2525,7 @@ impl ResidentRenderer for SavedSceneOutput {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SavedReadback {
     DuringRender,
+    ConfirmedBeforeLeaving,
     EditedWhileAnswering,
     DestinationDeleted,
     Exact,
@@ -2560,6 +2574,11 @@ fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -
         [(None, Submission::Reader, false, true, None, None)],
         false,
         Some(SavedReadback::EditedWhileAnswering),
+    )?;
+    check_ordinary_submissions(
+        [(None, Submission::Reader, false, true, None, None)],
+        false,
+        Some(SavedReadback::ConfirmedBeforeLeaving),
     )
 }
 
@@ -2996,6 +3015,8 @@ fn check_ordinary_submissions(
                 signal: switch,
                 step: usize::from(!writer_enabled) + usize::from(saved_readback.is_some()),
                 destination: [other_document, other_page],
+                confirm_question_first: saved_readback
+                    == Some(SavedReadback::ConfirmedBeforeLeaving),
             }),
             source_digest: source_digest.clone(),
             first: true,
@@ -3424,13 +3445,43 @@ fn check_ordinary_submissions(
                         1
                     );
                 }
-                assert_eq!(
-                    reply.outcome,
-                    Outcome::AwaitingPage {
-                        document,
-                        page: opened
-                    }
-                );
+                let Outcome::AwaitingPage {
+                    document: saved_document,
+                    page: saved_page,
+                    prewrite,
+                } = &reply.outcome
+                else {
+                    anyhow::bail!("expected an undelivered Reader reply");
+                };
+                assert_eq!((*saved_document, *saved_page), (document, opened));
+                if saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) {
+                    let proof = prewrite.as_ref().context("saved question scene absent")?;
+                    let question = view
+                        .turns
+                        .iter()
+                        .find(|turn| turn.exchange == reply.exchange && turn.role == Role::User)
+                        .context("original Reader question absent")?;
+                    let association =
+                        ledger.inspect_page_association(conversation, document, opened)?;
+                    let crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(binding) = association else {
+                        anyhow::bail!("original binding absent");
+                    };
+                    let question_head = store
+                        .value(Namespace::Conversation, question.id)?
+                        .context("original question revision absent")?;
+                    assert_eq!(proof.question, question.id);
+                    assert_eq!(proof.question_revision, question_head.revision_id);
+                    assert_eq!(proof.binding_revision, binding.binding_revision());
+                    let scene = scene.as_ref().context("question scene fixture absent")?;
+                    assert_eq!(
+                        proof.scene_sha256,
+                        crate::storage::digest(scene.borrow().last().unwrap().as_bytes())
+                    );
+                } else if saved_readback.is_none()
+                    || saved_readback == Some(SavedReadback::EditedWhileAnswering)
+                {
+                    assert!(prewrite.is_none());
+                }
                 assert!(records
                     .iter()
                     .all(|record| !matches!(record, Record::Turn(turn)
@@ -3598,6 +3649,7 @@ fn check_ordinary_submissions(
                             .push(format!("{previous}{}", written.borrow().last().unwrap()));
                     }
                     SavedReadback::DuringRender
+                    | SavedReadback::ConfirmedBeforeLeaving
                     | SavedReadback::EditedWhileAnswering
                     | SavedReadback::DestinationDeleted => {
                         unreachable!()
@@ -3643,6 +3695,14 @@ fn check_ordinary_submissions(
             }));
         }
         drop((live, workflow, dispatch, ledger, store));
+        if saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) {
+            let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
+            let saved = reopened.inspect(conversation, false)?;
+            assert!(saved.iter().any(|record| matches!(record, Record::Turn(turn)
+                if matches!(turn.outcome, Outcome::AwaitingPage { prewrite: Some(_), .. })
+                && turn.text.as_deref() == Some("Four.")
+                && records.iter().any(|original| matches!(original, Record::Turn(old) if old == turn)))));
+        }
         std::fs::remove_dir_all(base)?;
     }
     Ok(())

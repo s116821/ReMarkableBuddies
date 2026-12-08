@@ -1205,26 +1205,11 @@ impl Attempt {
         &mut self,
         ledger: &Ledger,
         opened: &crate::conversation::HistoricalPageAssociation,
+        scene_sha256: Option<&str>,
     ) -> Result<()> {
-        let mut draft = self.assistant.clone().context("Reader answer absent")?;
-        let receipt = opened.receipt();
-        let document = receipt.observed_document;
-        let page = receipt.observed_page;
-        anyhow::ensure!(
-            draft.outcome == Outcome::Generated
-                && draft.conversation == receipt.conversation
-                && draft.exchange == self.user.exchange,
-            "answer differs from the opened conversation"
-        );
-        draft.outcome = Outcome::AwaitingPage { document, page };
-        draft.updated_ms = now()?;
-        ledger.advance(
-            crate::writer::stage(draft.id, "reader-awaiting-page"),
-            ledger.expected(Namespace::Conversation, draft.conversation)?,
-            ledger.expected(Namespace::Conversation, draft.id)?,
-            draft.clone(),
-        )?;
-        self.assistant = Some(draft);
+        let draft = self.assistant.clone().context("Reader answer absent")?;
+        self.assistant =
+            Some(ledger.defer_resident_reader_answer(draft, &self.user, opened, scene_sha256)?);
         Ok(())
     }
 
