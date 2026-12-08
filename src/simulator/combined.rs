@@ -1910,6 +1910,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         RestartWhileClosing,
         EditBeforeDispatch,
         EditDuringAnswer,
+        ReorderBeforeDispatch,
         RevisitDuringAnswer { reordered: bool },
         RevisitEditedDuringAnswer,
         CancelDuringAnswer,
@@ -1940,6 +1941,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         Case::RestartWhileClosing,
         Case::EditBeforeDispatch,
         Case::EditDuringAnswer,
+        Case::ReorderBeforeDispatch,
         Case::RevisitDuringAnswer { reordered: false },
         Case::RevisitDuringAnswer { reordered: true },
         Case::RevisitEditedDuringAnswer,
@@ -2047,7 +2049,10 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
             case,
             Case::RevisitDuringAnswer { .. } | Case::RevisitEditedDuringAnswer
         );
-        let confirmed = matches!(case, Case::RevisitDuringAnswer { .. });
+        let confirmed = matches!(
+            case,
+            Case::ReorderBeforeDispatch | Case::RevisitDuringAnswer { .. }
+        );
         let at_provider = Arc::new(AtomicBool::new(false));
         let on_source_read = at_provider.clone();
         let expected_other_page = (!revisited
@@ -2060,6 +2065,9 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
         page.on_source_read = Some(Box::new(move |state, order_revision| {
             reads += 1;
             let answering = on_source_read.load(Ordering::Relaxed);
+            if reads == 1 && matches!(case, Case::ReorderBeforeDispatch) {
+                *order_revision = Some("reordered pages".into());
+            }
             if matches!(case, Case::ObservationUnavailable) || (answering && canceled) {
                 anyhow::bail!("page observer revoked");
             }
@@ -2141,6 +2149,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 | Case::CloseOnRead(2..)
                 | Case::CloseDuringAnswer
                 | Case::EditDuringAnswer
+                | Case::ReorderBeforeDispatch
                 | Case::RevisitDuringAnswer { .. }
                 | Case::RevisitEditedDuringAnswer
                 | Case::CancelDuringAnswer
@@ -2241,8 +2250,16 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 assert_eq!(answer.outcome, Outcome::Completed);
                 let receipt = answer.completion.as_ref().expect("verified answer receipt");
                 assert_eq!(receipt.observation, page.observe_source()?);
-                assert_eq!(receipt.observation.visit, "reopened A");
-                if matches!(case, Case::RevisitDuringAnswer { reordered: true }) {
+                let visit = if revisited {
+                    "reopened A"
+                } else {
+                    &original.visit
+                };
+                assert_eq!(receipt.observation.visit, visit);
+                if matches!(
+                    case,
+                    Case::ReorderBeforeDispatch | Case::RevisitDuringAnswer { reordered: true }
+                ) {
                     assert_eq!(
                         receipt.observation.order_revision.as_deref(),
                         Some("reordered pages")
