@@ -377,7 +377,7 @@ impl Workflow {
         conversation: crate::storage::Uuid,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         retained: &remarkable_open_sdk::native_adapter::HistoricalCapture,
-    ) -> Result<()> {
+    ) -> Result<crate::conversation::HistoricalPageAssociation> {
         use anyhow::Context;
         let _timing = crate::measurement::Span::new("reader.open_conversation");
         let owner = self

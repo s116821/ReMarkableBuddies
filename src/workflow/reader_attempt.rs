@@ -194,11 +194,21 @@ impl Attempt {
             .map_or(Ok(None), |selected| selected.document())
     }
     pub fn prepare(ledger: &Ledger, acquired: AcquiredEvidence) -> Result<Self> {
+        Self::prepare_with_resident_association(ledger, acquired, None)
+    }
+
+    pub(super) fn prepare_with_resident_association(
+        ledger: &Ledger,
+        acquired: AcquiredEvidence,
+        opened: Option<HistoricalPageAssociation>,
+    ) -> Result<Self> {
         let timestamp = now()?;
+        let opened_for_request = opened.is_some();
         let resident_answer = match &acquired {
-            AcquiredEvidence::ResidentHistorical(capture) => {
-                ledger.resident_answer_association(capture)?
-            }
+            AcquiredEvidence::ResidentHistorical(capture) => match opened {
+                Some(opened) => Some(opened),
+                None => ledger.resident_answer_association(capture)?,
+            },
             _ => None,
         };
         let conversation = resident_answer
@@ -281,12 +291,13 @@ impl Attempt {
                 (prepared.evidence.id, EvidenceKind::Development)
             }
             AcquiredEvidence::ResidentHistorical(capture) => {
-                let prepared = ledger.prepare_resident_historical(
+                let prepared = ledger.prepare_resident_historical_for_page(
                     Uuid::new_v4(),
                     expected,
                     user.clone(),
                     Uuid::new_v4(),
                     &capture,
+                    resident_answer.as_ref().filter(|_| opened_for_request),
                 )?;
                 (prepared.evidence.id, EvidenceKind::ResidentHistorical)
             }

@@ -1043,7 +1043,7 @@ impl ResidentSourceOwner {
         conversation: crate::storage::Uuid,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         retained: &remarkable_open_sdk::native_adapter::HistoricalCapture,
-    ) -> Result<()> {
+    ) -> Result<crate::conversation::HistoricalPageAssociation> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
 
         ensure!(self.opened_reader.is_none(), "Reader page already opened");
@@ -1076,9 +1076,9 @@ impl ResidentSourceOwner {
         self.acquisition_current(health)?;
         self.opened_reader = Some(OpenedReaderPage {
             placement,
-            binding: *binding,
+            binding: (*binding).clone(),
         });
-        Ok(())
+        Ok(*binding)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1969,6 +1969,13 @@ mod tests {
         ) -> Result<PageUse> {
             #[cfg(feature = "installed-resident-output")]
             if let Some(opening) = &self.opening {
+                assert!(
+                    _ledger
+                        .store()
+                        .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)?
+                        .is_empty(),
+                    "provider images were prepared before opening"
+                );
                 let page = ConversationId::from_bytes(*_facts.page().page.as_bytes());
                 if page == opening.source {
                     return Ok(PageUse::ConfirmedNonBuddy);
@@ -2134,12 +2141,38 @@ mod tests {
                     .count(),
                 expected_inserts
             );
+            let staged = store
+                .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
+                .unwrap();
             if expected_calls == 0 {
+                assert!(staged.is_empty());
                 assert!(result.unwrap_err().to_string().contains("InsertionRefused"));
                 assert!(!observed.exists());
                 assert!(written.borrow().is_empty());
             } else {
                 result.unwrap();
+                let [entry] = staged.as_slice() else {
+                    panic!("expected exactly one prepared source capture");
+                };
+                let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
+                    panic!("wrong prepared source kind");
+                };
+                let target =
+                    ConversationId::parse_str(&std::fs::read_to_string(&observed).unwrap())
+                        .unwrap();
+                assert_ne!(capture.before.page, target);
+                assert!(matches!(
+                    ledger
+                        .inspect_page_association(
+                            capture.conversation,
+                            capture.before.document,
+                            target
+                        )
+                        .unwrap(),
+                    crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(
+                        _
+                    )
+                ));
                 let text = written.borrow();
                 assert_eq!(text.len(), 1);
                 assert!(
@@ -2445,7 +2478,6 @@ mod tests {
     #[cfg(feature = "installed-resident-output")]
     #[test]
     fn reader_checks_original_insert_loss_before_paying_for_a_different_notebook() {
-        use crate::conversation::AttemptReason;
         use remarkable_open_sdk::{native_adapter::Rejection, PageKey};
 
         for (mode, prior_reply, blocked) in [
@@ -2532,7 +2564,6 @@ mod tests {
                 kill_pid: None,
                 selection_subject: None,
             };
-            let ledger = Ledger::new(store.clone());
             let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
             let result = reader.run_iteration();
             if blocked {
@@ -2553,27 +2584,10 @@ mod tests {
             let entries = store
                 .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
                 .unwrap();
-            assert_eq!(entries.len(), 1);
-            let Record::ResidentCapture(capture) =
-                serde_json::from_value(entries[0].payload.clone()).unwrap()
-            else {
-                panic!("expected the second notebook capture");
-            };
-            assert_ne!(
-                capture.before.document.as_bytes(),
-                source.document.as_bytes()
+            assert!(
+                entries.is_empty(),
+                "refused opening staged provider evidence"
             );
-            assert_ne!(capture.conversation, prior);
-            let turns = ledger.inspect(capture.conversation, false).unwrap();
-            let reason = if blocked {
-                AttemptReason::NativeOutputUnavailable
-            } else {
-                AttemptReason::RequestFailed
-            };
-            assert!(turns.iter().any(|r| matches!(r, Record::OutcomeFact(f) if f.outcome == Outcome::Failed && f.reason == reason)));
-            assert!(!turns.iter().any(
-                |r| matches!(r, Record::Turn(t) if t.role == crate::conversation::Role::Assistant)
-            ));
             if blocked {
                 let saved_heads = || {
                     store
@@ -2606,7 +2620,6 @@ mod tests {
                 );
             }
             drop(reader);
-            drop(ledger);
             drop(store);
             std::fs::remove_dir_all(base).unwrap();
         }
