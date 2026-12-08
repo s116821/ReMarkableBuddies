@@ -48,7 +48,19 @@ impl Dispatch<'_> {
             source,
         };
         let composer_bound = submitted.composer_visit().is_some();
-        let before = if scope.submitted_page_changed(&submitted, page.observe_source())? {
+        let observed = page.observe_source();
+        if let (true, Ok(current)) = (composer_bound, &observed) {
+            // The editor binds the draft to its page. Adopt a new notebook order
+            // only when every other part of the observation still matches.
+            let reordered = SourceObservation {
+                order_revision: current.order_revision.clone(),
+                ..scope.source.clone()
+            };
+            if &reordered == current {
+                scope.source = reordered;
+            }
+        }
+        let before = if scope.submitted_page_changed(&submitted, observed)? {
             None
         } else {
             match scope.submitted_foreground(composer_bound, page.observe())? {
