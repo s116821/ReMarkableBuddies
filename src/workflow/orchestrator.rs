@@ -494,15 +494,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                 );
             }
         }
-        let personalization = self.personalization.clone();
-        let images = attempt.images(&self.ledger)?;
-        let screenshot_png_data = images
-            .first()
-            .ok_or_else(|| anyhow::anyhow!("prepared overview absent"))?
-            .clone();
-        let encoded: Vec<String> = images.iter().map(|bytes| STANDARD.encode(bytes)).collect();
-        let screenshot_base64 = &encoded[0];
-
         self.workflow.check_request_progress()?;
 
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -515,6 +506,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .ok_or_else(|| anyhow::anyhow!("installed Reader source capture absent"))?,
             )?;
         }
+
+        let personalization = self.personalization.clone();
+        let images = attempt.images(&self.ledger)?;
+        let screenshot_png_data = images
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("prepared overview absent"))?
+            .clone();
+        let encoded: Vec<String> = images.iter().map(|bytes| STANDARD.encode(bytes)).collect();
+        let screenshot_base64 = &encoded[0];
 
         // Analyze the retained source and independently verify the question:
         // - Detect outlined or highlighted region
