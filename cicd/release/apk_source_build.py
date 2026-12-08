@@ -1,7 +1,7 @@
 """Actual developer source-build admission. No external artifacts or release writes."""
 import hashlib,json,os,re,shutil,stat,subprocess,tomllib,threading,time,queue
 from pathlib import Path
-from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM2_BINARY, RM2_FEATURE,
+from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM1_BINARY, RM1_PROFILE, RM2_BINARY, RM2_FEATURE,
                           RM2_PROFILE, RM2_SDK_SHA, REPOSITORY, SDK_REPOSITORY,
                           TARGETS, Refusal, drive_client_build_input, require, stable)
 from process_guard import OwnedProcess
@@ -488,13 +488,14 @@ def elf_header(path):
  require((cls,machine) in [(32,40),(64,183)],'supported actual ELF')
  return cls,'ARM' if machine==40 else 'AArch64'
 
-def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_resident=False,sdk_tag_source=None,diagnostics=None):
+def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_resident=False,sdk_tag_source=None,diagnostics=None,rm1_maintenance=False):
  from apk_compiler import identity as compiler_identity
  from docker_owned import cross_phase
  from abi import qualify, verify_drive_client_id
  repo=repo.resolve();target_dir=target_dir.resolve();configuration=cross_configuration.resolve()
  require(target in TARGETS and configuration.is_file(),'build target/configuration')
  require(not rm2_resident or TARGETS[target][0]=='armv7','resident build requires ARMv7')
+ require(not rm1_maintenance or (not rm2_resident and TARGETS[target][0]=='armv7'),'RM1 maintenance requires ordinary ARMv7')
  require(not target_dir.exists() and not target_dir.is_relative_to(repo),'fresh external target root required')
  require((repo/'.git').is_dir(),'initial Cross source requires standalone full Git checkout')
  config=tomllib.loads(configuration.read_text());image=config['target'][target]['image']
@@ -508,6 +509,7 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
  require(config==tomllib.loads(Path(__file__).with_name('Cross.apk.toml').read_text()),'reviewed Cross configuration required')
  env=dict(os.environ)
  public_input=drive_client_build_input(env)
+ require(not rm1_maintenance or public_input,'RM1 maintenance requires a public Google Desktop client ID')
  before_host=source_snapshot(repo,tag)
  before_source=before_host['source']
  mapping=cross_source_mapping(repo,cross)
@@ -575,6 +577,8 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
  fields=before_compiler['rustc_fields'];sdk=before_cargo['sdk']
  profile=RM2_PROFILE if rm2_resident else ('legacy-no-sdk' if sdk is None else 'unqualified-development')
  binary_path=RM2_BINARY if rm2_resident else ORDINARY_BINARY
+ if rm1_maintenance:
+  profile,binary_path=RM1_PROFILE,RM1_BINARY
  observed_image=next(value for value in before_compiler['image']['digests'] if value==image)
  metadata=dict(schema=1,evidence='developer-source-build',eligibility='not-qualified',source=before_source,
   target=dict(rust_target=target,apk_arch=arch,abi=abi,elf_class=cls,elf_machine=machine,elf_endian='little',interpreter=actual_elf['elf']['interpreter']),

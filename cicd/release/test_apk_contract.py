@@ -1,6 +1,6 @@
 """Synthetic parser controls, never executable/source-build qualification."""
 import copy,json,unittest
-from apk_contract import (DRIVE_CLIENT_ID_ENV,RM2_BINARY,RM2_BUNDLE_SHA,RM2_FEATURE,RM2_PROFILE,RM2_SDK_SHA,
+from apk_contract import (DRIVE_CLIENT_ID_ENV,RM1_BINARY,RM1_PROFILE,RM2_BINARY,RM2_BUNDLE_SHA,RM2_FEATURE,RM2_PROFILE,RM2_SDK_SHA,
                           SDK_REPOSITORY,canonical,dependencies,parse_build,tags,verify_tags,
                           Refusal,REPOSITORY)
 
@@ -36,6 +36,19 @@ class Serialization(unittest.TestCase):
   raw=canonical(specimen())
   for changed in [raw.replace(b'"schema":1',b'"schema":1,"schema":1'),raw.replace(b'"schema":1',b'"schema":1.0'),raw.replace(b'\n',b'\r\n'),b' '+raw]:
    with self.subTest(changed=changed[-20:]),self.assertRaises(Refusal):parse_build(changed)
+ def test_rm1_profile_requires_public_registration_and_ordinary_armv7(self):
+  value=specimen()
+  value['build']['profile']=RM1_PROFILE
+  value['binary']['path']=RM1_BINARY
+  with self.assertRaisesRegex(Refusal,'public Drive client ID'):
+   canonical(value)
+  value['build']['environment'][DRIVE_CLIENT_ID_ENV]=PUBLIC_TEST_ID
+  self.assertEqual(parse_build(canonical(value)),value)
+  self.assertEqual(dependencies(value),['remarkable-os=3.29.1.0-r0','rm1'])
+  self.assertIn('remarkable-buddies:device=rm1',tags(value,0))
+  value['cargo']['features']=[RM2_FEATURE]
+  with self.assertRaisesRegex(Refusal,'resident Cargo'):
+   canonical(value)
  def test_contradictions(self):
   for path,value in [('epoch',True),('tag','v01.2.3')]:
    data=specimen();data['source'][path]=value
