@@ -414,7 +414,7 @@ impl GoogleDrive {
         })
     }
 
-    pub(super) fn open_installed_isolated(
+    pub(crate) fn open_installed_isolated(
         store: &super::Store,
         config: &std::path::Path,
     ) -> Result<Self> {

@@ -212,6 +212,17 @@ impl NotebookBackup {
             _ => anyhow::bail!("unsupported notebook backup"),
         }
     }
+
+    pub(super) fn replacement_origin(&self) -> Result<(Uuid, Uuid)> {
+        self.validate_format()?;
+        ensure!(
+            self.format == target_generation::VERSION
+                && self.config_snapshot.is_none()
+                && self.complete_media,
+            "replacement requires a complete data-only notebook backup"
+        );
+        Ok((self.origin_actor, self.origin_generation))
+    }
     fn target_context<'a>(&'a self, root: &'a Path) -> Result<Option<TargetArchiveContext<'a>>> {
         self.validate_format()?;
         Ok(self.target_feature.as_ref().map(|_| TargetArchiveContext {

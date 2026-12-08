@@ -1,6 +1,6 @@
 //! Streaming source for Manager's checked isolated restore stage.
 use super::*;
-use crate::storage::recovery::isolated_backup::transfer_objects;
+use crate::storage::recovery::isolated_backup::transfer_inventory;
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
 
@@ -16,7 +16,12 @@ struct Header<'a> {
     request_operation: Uuid,
     device: Uuid,
     backup: Uuid,
-    epoch: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    epoch: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_reference: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<ArchiveOrigin>,
     revision: &'a RevisionSummary,
     inventory_sha256: String,
     object_count: u32,
@@ -77,21 +82,7 @@ impl Write for Output<'_> {
 
 /// An outer refusal precedes all output. An inner error invalidates the
 /// stream, so the caller must exit unsuccessfully without a second frame.
-#[cfg(target_os = "linux")]
-pub(crate) fn download(
-    store: &Store,
-    config: &Config,
-    path: &Path,
-    request: &Request,
-    deadline: Instant,
-    output: &mut dyn Write,
-) -> std::result::Result<Result<()>, Failure> {
-    download_with(store, config, path, request, deadline, output, || {
-        GoogleDrive::open_installed_isolated(store, path)
-    })
-}
-
-pub(in crate::storage::sync::isolated) fn download_with(
+pub(crate) fn download_with(
     store: &Store,
     config: &Config,
     path: &Path,
@@ -107,19 +98,16 @@ pub(in crate::storage::sync::isolated) fn download_with(
     let (revision, marker_bytes) = session.marker(request)?;
     let marker = parse_marker(&marker_bytes).map_err(|_| Failure::Unavailable)?;
     let mut list_calls = 0;
-    let mut backup_bytes = Vec::with_capacity(marker.data_backup.bytes as usize);
-    let backup_id = object_id(&mut session, &marker.data_backup, &mut list_calls)
+    let backup_bytes = backup_bytes(&mut session, &marker.data_backup, &mut list_calls)
         .map_err(Failure::from_drive)?;
-    session
-        .drive
-        .stream_isolated_object(
-            &backup_id,
-            &session.binding.object_properties(&marker.data_backup),
-            &marker.data_backup,
-            &mut backup_bytes,
-        )
-        .map_err(Failure::from_drive)?;
-    let mut objects = transfer_objects(&backup_bytes).map_err(|_| Failure::Unavailable)?;
+    let (mut objects, origin) = if request.recovery.is_some() {
+        let (objects, origin) = recovery::inventory(&backup_bytes, store.actor_id)?;
+        (objects, Some(origin))
+    } else {
+        let inventory =
+            transfer_inventory(&backup_bytes, false).map_err(|_| Failure::Unavailable)?;
+        (inventory.objects, None)
+    };
     objects.sort_unstable_by(|a, b| a.sha256.cmp(&b.sha256));
     if objects
         .windows(2)
@@ -149,15 +137,27 @@ pub(in crate::storage::sync::isolated) fn download_with(
     if payload_bytes > MAX_PAYLOAD {
         return Err(Failure::Unavailable);
     }
-    session.check()?;
+    session.check_source()?;
+    let (device, backup, epoch, source_reference) = match &session.source {
+        ReadSource::Current(binding) => (binding.device, binding.backup, Some(binding.epoch), None),
+        ReadSource::Recovery(root) => (
+            root.summary.device,
+            root.summary.backup,
+            None,
+            Some(root.summary.reference.clone()),
+        ),
+        ReadSource::Discovery(_) => return Err(Failure::Unsupported),
+    };
     let header = Header {
         report_version: 1,
         operation: "download-isolated-backup",
         status: "streaming",
         request_operation: request.operation,
-        device: session.binding.device,
-        backup: session.binding.backup,
-        epoch: session.binding.epoch,
+        device,
+        backup,
+        epoch,
+        source_reference: source_reference.as_deref(),
+        origin,
         revision: &revision,
         inventory_sha256: format!("{:x}", inventory.finalize()),
         object_count,
@@ -178,12 +178,32 @@ pub(in crate::storage::sync::isolated) fn download_with(
     ))
 }
 
+pub(super) fn backup_bytes(
+    session: &mut Session<'_>,
+    reference: &ObjectRef,
+    calls: &mut usize,
+) -> Result<Vec<u8>> {
+    let properties = session
+        .namespace()
+        .map_err(|_| anyhow::anyhow!("backup source absent"))?
+        .object_properties(reference);
+    let candidate = object_id(session, reference, calls)?;
+    let mut bytes = Vec::with_capacity(reference.bytes as usize);
+    session
+        .drive
+        .stream_isolated_object(&candidate, &properties, reference, &mut bytes)?;
+    Ok(bytes)
+}
+
 fn object_id(
     session: &mut Session<'_>,
     reference: &ObjectRef,
     calls: &mut usize,
 ) -> Result<String> {
-    let properties = session.binding.object_properties(reference);
+    let properties = session
+        .namespace()
+        .map_err(|_| anyhow::anyhow!("backup source absent"))?
+        .object_properties(reference);
     let mut tokens = BTreeSet::new();
     let mut next = None;
     let mut candidate = None;
@@ -237,7 +257,10 @@ fn stream(
             .check()
             .map_err(|_| anyhow::anyhow!("backup transfer unavailable"))?;
         let candidate = object_id(session, &member.reference, list_calls)?;
-        let properties = session.binding.object_properties(&member.reference);
+        let properties = session
+            .namespace()
+            .map_err(|_| anyhow::anyhow!("backup source absent"))?
+            .object_properties(&member.reference);
         output.write_all(&member.descriptor)?;
         session.drive.stream_isolated_object(
             &candidate,
@@ -247,12 +270,12 @@ fn stream(
         )?;
     }
     session
-        .check()
+        .check_source()
         .map_err(|_| anyhow::anyhow!("backup transfer unavailable"))?;
     output.write_all(&last.descriptor)?;
     output.write_all(marker)?;
     output.flush()?;
     session
-        .check()
+        .check_source()
         .map_err(|_| anyhow::anyhow!("backup transfer unavailable"))
 }

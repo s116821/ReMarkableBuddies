@@ -328,10 +328,19 @@ pub fn run_cli(
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
-        isolated_stage::run(operation, config_path, stdin.as_raw_fd())
+        run_stage_fd(operation, config_path, stdin.as_raw_fd())
     }
     #[cfg(not(target_os = "linux"))]
     Report::new(operation, Status::Unsupported)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_stage_fd(
+    operation: Operation,
+    config_path: Option<PathBuf>,
+    fd: std::os::fd::RawFd,
+) -> Report {
+    isolated_stage::run(operation, config_path, fd)
 }
 
 pub fn run(

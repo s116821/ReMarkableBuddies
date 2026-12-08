@@ -318,15 +318,20 @@ pub fn run(
     if operation == Operation::DriveCredential {
         return drive_credential::run(input, config_path, stdin);
     }
-    if operation == Operation::ReadIsolatedBackup {
-        let admitted = match admit_isolated_backup_read(operation, input, config_path, stdin) {
-            Ok(admitted) => admitted,
-            Err(report) => return *report,
-        };
-        return admitted.read();
-    }
-    if operation == Operation::DownloadIsolatedBackup {
-        return Report::new(operation, Status::Unsupported);
+    if matches!(
+        operation,
+        Operation::ReadIsolatedBackup | Operation::DownloadIsolatedBackup
+    ) {
+        // This dispatcher only writes reports. Linux download streams enter
+        // through write_backup_cli_with; other callers still validate input.
+        let eligible =
+            operation == Operation::ReadIsolatedBackup && isolated_provision::installed_eligible();
+        let admitted =
+            match admit_isolated_backup_read(operation, input, config_path, stdin, eligible) {
+                Ok(admitted) => admitted,
+                Err(report) => return *report,
+            };
+        return admitted.read(storage::drive::GoogleDrive::open_installed_isolated);
     }
     run_with_provision(
         operation,
@@ -344,32 +349,56 @@ pub fn write_cli(
     stdin: &mut impl Read,
     stdout: &mut std::io::StdoutLock<'_>,
 ) -> Result<()> {
-    if operation != Operation::DownloadIsolatedBackup {
-        return run(operation, input, config_path, stdin).write_to(stdout);
+    #[cfg(target_os = "linux")]
+    if matches!(
+        operation,
+        Operation::ReadIsolatedBackup | Operation::DownloadIsolatedBackup
+    ) {
+        return write_backup_cli_with(
+            operation,
+            input,
+            config_path,
+            stdin,
+            stdout,
+            isolated_provision::installed_eligible(),
+            storage::drive::GoogleDrive::open_installed_isolated,
+        );
     }
-    let admitted = match admit_isolated_backup_read(operation, input, config_path, stdin) {
+    run(operation, input, config_path, stdin).write_to(stdout)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write_backup_cli_with(
+    operation: Operation,
+    input: Option<&Path>,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+    stdout: &mut (impl Write + std::os::fd::AsFd),
+    eligible: bool,
+    open_drive: impl FnOnce(&Store, &Path) -> Result<storage::drive::GoogleDrive>,
+) -> Result<()> {
+    let admitted = match admit_isolated_backup_read(operation, input, config_path, stdin, eligible)
+    {
         Ok(admitted) => admitted,
         Err(report) => return report.write_to(stdout),
     };
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsFd;
-
-        download_output::write(admitted, stdout.as_fd(), |admitted, output| {
-            isolated_read::download(
-                &admitted.store,
-                &admitted.config,
-                &admitted.path,
-                &admitted.request,
-                admitted.deadline,
-                output,
-            )
-        })
+    match operation {
+        Operation::ReadIsolatedBackup => admitted.read(open_drive).write_to(stdout),
+        Operation::DownloadIsolatedBackup => {
+            download_output::write(admitted, stdout.as_fd(), |admitted, output| {
+                isolated_read::download_with(
+                    &admitted.store,
+                    &admitted.config,
+                    &admitted.path,
+                    &admitted.request,
+                    admitted.deadline,
+                    output,
+                    || open_drive(&admitted.store, &admitted.path),
+                )
+            })
+        }
+        _ => unreachable!("only wired backup readers use this output path"),
     }
-    #[cfg(not(target_os = "linux"))]
-    admitted
-        .refusal(isolated_read::Failure::Unsupported)
-        .write_to(stdout)
 }
 
 struct IsolatedReadAdmission {
@@ -383,13 +412,17 @@ struct IsolatedReadAdmission {
 }
 
 impl IsolatedReadAdmission {
-    fn read(self) -> Report {
-        match isolated_read::read(
+    fn read(
+        self,
+        open_drive: impl FnOnce(&Store, &Path) -> Result<storage::drive::GoogleDrive>,
+    ) -> Report {
+        match isolated_read::read_with(
             &self.store,
             &self.config,
             &self.path,
             &self.request,
             self.deadline,
+            || open_drive(&self.store, &self.path),
         ) {
             Ok(outcome) => {
                 let mut report = Report::new(self.operation, Status::Ok);
@@ -425,6 +458,7 @@ fn admit_isolated_backup_read(
     input: Option<&Path>,
     config_path: Option<PathBuf>,
     stdin: &mut impl Read,
+    eligible: bool,
 ) -> std::result::Result<IsolatedReadAdmission, Box<Report>> {
     let started = std::time::Instant::now();
     let refuse = |status| Box::new(Report::new(operation, status));
@@ -445,7 +479,7 @@ fn admit_isolated_backup_read(
         return Err(refuse(Status::InvalidInput));
     }
     let deadline = request.deadline(started);
-    if !isolated_provision::installed_eligible() {
+    if !eligible {
         let mut report = Report::new(operation, Status::Unsupported);
         report.isolated_backup_read =
             Some(request.report(isolated_read::Outcome::ProviderBindingUnqualified));

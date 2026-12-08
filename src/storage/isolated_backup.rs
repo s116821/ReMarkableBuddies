@@ -94,13 +94,37 @@ impl IsolatedArchive {
 
 /// Obtain the typed object inventory from already hash-verified archive bytes.
 /// The staged package still requires the complete package oracle.
-pub(in crate::storage) fn transfer_objects(bytes: &[u8]) -> Result<Vec<ObjectRef>> {
-    let (manifests, objects) = IsolatedArchive::decode(bytes)?.into_members();
+pub(in crate::storage) struct TransferInventory {
+    pub objects: Vec<ObjectRef>,
+    pub origin: Option<ArchiveOrigin>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ArchiveOrigin {
+    pub actor: Uuid,
+    pub generation: Uuid,
+}
+
+pub(in crate::storage) fn transfer_inventory(
+    bytes: &[u8],
+    replacement: bool,
+) -> Result<TransferInventory> {
+    let archive = IsolatedArchive::decode(bytes)?;
+    let origin = if replacement {
+        let IsolatedArchive::Notebook(notebook) = &archive else {
+            anyhow::bail!("notebook source provenance unavailable");
+        };
+        let (actor, generation) = notebook.replacement_origin()?;
+        Some(ArchiveOrigin { actor, generation })
+    } else {
+        None
+    };
+    let (manifests, objects) = archive.into_members();
     ensure!(
         !manifests.is_empty() && manifests.len() <= 4096 && objects.len() <= 4096,
         "isolated archive inventory exceeds transfer allowance"
     );
-    Ok(objects)
+    Ok(TransferInventory { objects, origin })
 }
 
 /// Redacted inspection of a complete package. Hashes refer to raw file bytes.

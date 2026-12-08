@@ -31,12 +31,14 @@ impl Binding {
     }
 
     fn properties(&self, kind: &str) -> Properties {
-        BTreeMap::from([
-            ("buddy_isolated".into(), "1".into()),
-            ("root".into(), self.root.clone()),
-            ("backup".into(), self.backup.to_string()),
-            ("kind".into(), kind.into()),
-        ])
+        self.namespace().properties(kind)
+    }
+
+    fn namespace(&self) -> BackupNamespace<'_> {
+        BackupNamespace {
+            backup: self.backup,
+            root: &self.root,
+        }
     }
 
     fn root_properties(&self) -> Properties {
@@ -47,20 +49,46 @@ impl Binding {
     }
 
     fn object_properties(&self, reference: &ObjectRef) -> Properties {
-        let mut properties = self.properties("object");
-        properties.insert("sha256".into(), reference.sha256.clone());
-        properties
+        self.namespace().object_properties(reference)
     }
 
     fn children(&self, predecessor: &str) -> Properties {
-        let mut properties = self.properties("marker");
-        properties.insert("predecessor".into(), predecessor.into());
-        properties
+        self.namespace().children(predecessor)
     }
 
     fn marker_properties(&self, predecessor: &str, reference: &ObjectRef) -> Properties {
         let mut properties = self.children(predecessor);
         properties.insert("sha256".into(), reference.sha256.clone());
+        properties
+    }
+}
+
+/// Provider custody independently of the live tablet's actor, mode and epoch.
+#[derive(Clone, Copy)]
+struct BackupNamespace<'a> {
+    backup: Uuid,
+    root: &'a str,
+}
+
+impl BackupNamespace<'_> {
+    fn properties(self, kind: &str) -> Properties {
+        BTreeMap::from([
+            ("buddy_isolated".into(), "1".into()),
+            ("root".into(), self.root.into()),
+            ("backup".into(), self.backup.to_string()),
+            ("kind".into(), kind.into()),
+        ])
+    }
+
+    fn object_properties(self, reference: &ObjectRef) -> Properties {
+        let mut properties = self.properties("object");
+        properties.insert("sha256".into(), reference.sha256.clone());
+        properties
+    }
+
+    fn children(self, predecessor: &str) -> Properties {
+        let mut properties = self.properties("marker");
+        properties.insert("predecessor".into(), predecessor.into());
         properties
     }
 }
