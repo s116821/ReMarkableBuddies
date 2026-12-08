@@ -21,7 +21,7 @@ struct Header<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_reference: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    origin: Option<recovery::ArchiveOrigin>,
+    origin: Option<ArchiveOrigin>,
     revision: &'a RevisionSummary,
     inventory_sha256: String,
     object_count: u32,
@@ -104,9 +104,9 @@ pub(crate) fn download_with(
         let (objects, origin) = recovery::inventory(&backup_bytes, store.actor_id)?;
         (objects, Some(origin))
     } else {
-        let (objects, _) =
+        let inventory =
             transfer_inventory(&backup_bytes, false).map_err(|_| Failure::Unavailable)?;
-        (objects, None)
+        (inventory.objects, None)
     };
     objects.sort_unstable_by(|a, b| a.sha256.cmp(&b.sha256));
     if objects

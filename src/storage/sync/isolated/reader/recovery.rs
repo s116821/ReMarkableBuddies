@@ -10,22 +10,16 @@ pub(crate) struct SourceSummary {
     pub(super) backup: Uuid,
 }
 
-#[derive(Serialize)]
-pub(crate) struct ArchiveOrigin {
-    actor: Uuid,
-    generation: Uuid,
-}
-
 pub(super) fn inventory(
     bytes: &[u8],
     destination_actor: Uuid,
 ) -> std::result::Result<(Vec<ObjectRef>, ArchiveOrigin), Failure> {
-    let (objects, origin) = transfer_inventory(bytes, true).map_err(|_| Failure::Unsupported)?;
-    let (actor, generation) = origin.ok_or(Failure::Unsupported)?;
-    if actor == destination_actor {
+    let inventory = transfer_inventory(bytes, true).map_err(|_| Failure::Unsupported)?;
+    let origin = inventory.origin.ok_or(Failure::Unsupported)?;
+    if origin.actor == destination_actor {
         return Err(Failure::Conflict);
     }
-    Ok((objects, ArchiveOrigin { actor, generation }))
+    Ok((inventory.objects, origin))
 }
 
 pub(super) struct Root {

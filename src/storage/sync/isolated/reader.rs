@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     config::{inspection::strict_json, Config},
-    storage::recovery::isolated_backup::parse_marker,
+    storage::recovery::isolated_backup::{parse_marker, ArchiveOrigin},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::time::Instant;
@@ -161,7 +161,7 @@ pub(crate) enum Outcome {
     },
     RecoverySelected {
         source: recovery::SourceSummary,
-        origin: recovery::ArchiveOrigin,
+        origin: ArchiveOrigin,
         revision: RevisionSummary,
         marker_b64: String,
         data_backup: ObjectRef,
