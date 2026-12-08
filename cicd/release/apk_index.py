@@ -1,6 +1,6 @@
 """Compare authenticated pinned-tool index readbacks; no custom metadata hash."""
 import json
-from apk_contract import HEX64,dependencies,require,tags,integer
+from apk_contract import HEX64,dependencies,package_targets,require,tags,integer,validate_package_input
 
 FIELDS={'name','version','arch','origin','repo-commit','build-time','license','description','tags','hashes','file-size','installed-size'}
 FILENAME_PATTERN='${name}-${version}.${arch}.apk'
@@ -14,8 +14,8 @@ def parse_dump(raw):
   return value
  return json.loads(raw.decode('utf-8'),object_pairs_hook=pairs,parse_constant=lambda _:(_ for _ in ()).throw(ValueError('nonfinite readback')))
 
-def entries(value):
- require(isinstance(value,dict) and set(value)=={'packages','pkgname-spec'} and value['pkgname-spec']==FILENAME_PATTERN and isinstance(value['packages'],list) and len(value['packages'])==2,'exact two-target index and filename pattern')
+def entries(value,targets=('armv7','aarch64')):
+ require(isinstance(value,dict) and set(value)=={'packages','pkgname-spec'} and value['pkgname-spec']==FILENAME_PATTERN and isinstance(value['packages'],list) and len(value['packages'])==len(targets),'exact target index and filename pattern')
  result={}
  for item in value['packages']:
   require(isinstance(item,dict) and set(item) in (FIELDS,FIELDS|{'depends'}),'exact initial index fields')
@@ -23,15 +23,17 @@ def entries(value):
   require(isinstance(item['hashes'],str) and HEX64.fullmatch(item['hashes']),'pinned mkndx SHA256 metadata identity')
   require(integer(item['file-size'],1,268435456) and integer(item['installed-size'],0,268435456),'index sizes')
   result[arch]=item
- require(set(result)=={'armv7','aarch64'},'both index architectures')
+ require(set(result)==set(targets),'exact index architectures')
  return result
 
 def compare(original_raw,regenerated_raw,builds,pkgrel,licenses,apk_sizes):
- original=entries(parse_dump(original_raw));regenerated=entries(parse_dump(regenerated_raw))
+ targets=package_targets(sorted(builds,reverse=True))
+ original=entries(parse_dump(original_raw),targets);regenerated=entries(parse_dump(regenerated_raw),targets)
  require(original==regenerated,'authenticated index differs from newly regenerated APK metadata index')
- require(set(builds)==set(original) and set(licenses)==set(original) and set(apk_sizes)==set(original),'two-target observations')
+ require(set(licenses)==set(original) and set(apk_sizes)==set(original),'target observations')
  for arch,item in original.items():
   build=builds[arch];source=build['source']
+  validate_package_input(build,arch,targets)
   expected=dict(name='remarkable-buddies',origin='remarkable-buddies',version=source['tag'][1:]+'-r'+str(pkgrel),arch=arch,
    **{'repo-commit':source['sha'],'build-time':source['epoch'],'license':licenses[arch],
       'description':'ReMarkableBuddies test-key source-build package','tags':tags(build,pkgrel),'file-size':apk_sizes[arch]})
