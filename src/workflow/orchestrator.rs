@@ -986,7 +986,14 @@ impl<M: LLMEngine> Orchestrator<M> {
             .blocked_unbound_insertion()
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     fn prepare_model_images(&mut self, attempt: &mut Attempt) -> Result<Vec<Vec<u8>>> {
+        let images = self.load_model_images(attempt)?;
+        self.prepare_handwriting_context(attempt, &images)?;
+        Ok(images)
+    }
+
+    fn load_model_images(&mut self, attempt: &mut Attempt) -> Result<Vec<Vec<u8>>> {
         anyhow::ensure!(
             self.handwriting_operation.is_none(),
             "handwriting context already captured for this operation"
@@ -1009,6 +1016,14 @@ impl<M: LLMEngine> Orchestrator<M> {
         }
         let images = attempt.images(&self.ledger)?;
         anyhow::ensure!(!images.is_empty(), "prepared overview absent");
+        Ok(images)
+    }
+
+    fn prepare_handwriting_context(
+        &mut self,
+        attempt: &mut Attempt,
+        images: &[Vec<u8>],
+    ) -> Result<()> {
         #[cfg(any(target_os = "linux", test))]
         if attempt.selected_resident() {
             let targets = images
@@ -1041,13 +1056,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             "handwriting context unavailable"
         );
 
-        self.workflow.check_captured_reader_progress()?;
-        Ok(images)
+        self.workflow.check_captured_reader_progress()
     }
 
     fn run_prepared(&mut self, attempt: &mut Attempt) -> Result<()> {
         let personalization = self.personalization.clone();
-        let images = self.prepare_model_images(attempt)?;
+        let images = self.load_model_images(attempt)?;
         // Selected memory publication may read a legacy capture but does not
         // have authority to navigate or write a standalone page.
         let standalone_page = if attempt.legacy_output() && !self.selected_subject_memory {
@@ -1062,6 +1076,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         } else {
             None
         };
+        self.prepare_handwriting_context(attempt, &images)?;
         let encoded = encode_model_images(images);
         let confirmed_context = self
             .handwriting_operation
