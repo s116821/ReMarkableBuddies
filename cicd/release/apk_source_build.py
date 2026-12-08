@@ -1,8 +1,9 @@
 """Actual developer source-build admission. No external artifacts or release writes."""
 import hashlib,json,os,re,shutil,stat,subprocess,tomllib,threading,time,queue
 from pathlib import Path
-from apk_contract import (ORDINARY_BINARY, RM2_BINARY, RM2_FEATURE, RM2_PROFILE, RM2_SDK_SHA,
-                          REPOSITORY, SDK_REPOSITORY, TARGETS, Refusal, require, stable)
+from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM1_BINARY, RM1_PROFILE, RM2_BINARY, RM2_FEATURE,
+                          RM2_PROFILE, RM2_SDK_SHA, REPOSITORY, SDK_REPOSITORY,
+                          TARGETS, Refusal, drive_client_build_input, require, stable)
 from process_guard import OwnedProcess
 
 OVERRIDES=['RUSTFLAGS','CFLAGS','CXXFLAGS','CPPFLAGS','LDFLAGS']
@@ -487,13 +488,14 @@ def elf_header(path):
  require((cls,machine) in [(32,40),(64,183)],'supported actual ELF')
  return cls,'ARM' if machine==40 else 'AArch64'
 
-def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_resident=False,sdk_tag_source=None,diagnostics=None):
+def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_resident=False,sdk_tag_source=None,diagnostics=None,rm1_maintenance=False):
  from apk_compiler import identity as compiler_identity
  from docker_owned import cross_phase
- from abi import qualify
+ from abi import qualify, verify_drive_client_id
  repo=repo.resolve();target_dir=target_dir.resolve();configuration=cross_configuration.resolve()
  require(target in TARGETS and configuration.is_file(),'build target/configuration')
  require(not rm2_resident or TARGETS[target][0]=='armv7','resident build requires ARMv7')
+ require(not rm1_maintenance or (not rm2_resident and TARGETS[target][0]=='armv7'),'RM1 maintenance requires ordinary ARMv7')
  require(not target_dir.exists() and not target_dir.is_relative_to(repo),'fresh external target root required')
  require((repo/'.git').is_dir(),'initial Cross source requires standalone full Git checkout')
  config=tomllib.loads(configuration.read_text());image=config['target'][target]['image']
@@ -505,6 +507,9 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
  require(not any((key in UNRECORDED_OVERRIDES or key.startswith(('CARGO_PROFILE_','CROSS_')) or key in {'DOCKER_OPTS','DOCKER_HOST','DOCKER_CONTEXT'} or key=='RUSTUP_TOOLCHAIN' or (key.startswith('CARGO_TARGET_') and key.endswith(('_RUSTFLAGS','_LINKER','_RUNNER')))) for key in os.environ),'unrecorded compiler/linker/runner/toolchain override')
  require(not any(k.startswith('VERGEN_') for k in os.environ),'version override')
  require(config==tomllib.loads(Path(__file__).with_name('Cross.apk.toml').read_text()),'reviewed Cross configuration required')
+ env=dict(os.environ)
+ public_input=drive_client_build_input(env)
+ require(not rm1_maintenance or public_input,'RM1 maintenance requires a public Google Desktop client ID')
  before_host=source_snapshot(repo,tag)
  before_source=before_host['source']
  mapping=cross_source_mapping(repo,cross)
@@ -525,8 +530,9 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
   'cross' not in (package.get('metadata') or {}) for package in metadata['packages']
   if package['id'] in metadata['workspace_members']),'unreviewed Cross workspace configuration')
  target_dir.mkdir(exist_ok=False)
- env=dict(os.environ,READER_BUDDY_RELEASE_TAG=tag,READER_BUDDY_RELEASE_SHA=before_source['sha'],CROSS_CONFIG=str(configuration),LD_BIND_NOW='1',SOURCE_DATE_EPOCH=str(before_source['epoch']))
- env.update({key:'' for key in OVERRIDES})
+ env.update(READER_BUDDY_RELEASE_TAG=tag,READER_BUDDY_RELEASE_SHA=before_source['sha'],CROSS_CONFIG=str(configuration),LD_BIND_NOW='1',SOURCE_DATE_EPOCH=str(before_source['epoch']))
+ recorded_build_environment={key:'' for key in OVERRIDES}|public_input
+ env.update(recorded_build_environment)
  before_compiler=compiler_identity(repo,target,image,cross,run,sha)
  # Use exactly the observed stable Linux counterpart chosen by the pinned
  # Cross image platform. A source/compiler/container switch refuses below.
@@ -562,6 +568,7 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
  cls,machine=elf_header(frozen);arch,abi,expected_cls,expected_machine=TARGETS[target]
  require((cls,machine)==(expected_cls,expected_machine),'target ELF correspondence')
  actual_elf=qualify(frozen,target,lambda command:run(command,repo,stdout_limit=65536,combined_limit=None))
+ verify_drive_client_id(frozen,public_input.get(DRIVE_CLIENT_ID_ENV))
  after_compiler=compiler_identity(repo,target,image,cross,run,sha)
  require(after_compiler==before_compiler,'actual Cross compiler/image identity changed')
  require(cargo_identity(repo,target,sdk_tag,private_cargo,rm2_resident,sdk_tag_source)==before_cargo,'build inputs changed')
@@ -570,16 +577,19 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
  fields=before_compiler['rustc_fields'];sdk=before_cargo['sdk']
  profile=RM2_PROFILE if rm2_resident else ('legacy-no-sdk' if sdk is None else 'unqualified-development')
  binary_path=RM2_BINARY if rm2_resident else ORDINARY_BINARY
+ if rm1_maintenance:
+  profile,binary_path=RM1_PROFILE,RM1_BINARY
  observed_image=next(value for value in before_compiler['image']['digests'] if value==image)
  metadata=dict(schema=1,evidence='developer-source-build',eligibility='not-qualified',source=before_source,
   target=dict(rust_target=target,apk_arch=arch,abi=abi,elf_class=cls,elf_machine=machine,elf_endian='little',interpreter=actual_elf['elf']['interpreter']),
   sdk=sdk,cargo={key:before_cargo[key] for key in ['lock_sha256','metadata_identity_sha256','features']},
   toolchain=dict(rustc_release=fields['release'],rustc_commit=None if fields.get('commit-hash')=='unknown' else fields.get('commit-hash'),rustc_host=fields['host'],cross_version=before_compiler['cross_version'],cross_binary_sha256=before_compiler['cross_binary_sha256'],image_digest='sha256:'+observed_image.split('@sha256:',1)[1],build_configuration_sha256=configuration_hash),
-  build=dict(argv=['TOOL_ROOT/'+cross.name,'+stable','build','--locked','--release','--target',target,'--target-dir','TARGET_ROOT','--bin','reader-buddy',*feature_args],environment={key:'' for key in OVERRIDES},profile=profile,source_build_helper_sha256=helper_hash),
+  build=dict(argv=['TOOL_ROOT/'+cross.name,'+stable','build','--locked','--release','--target',target,'--target-dir','TARGET_ROOT','--bin','reader-buddy',*feature_args],environment=recorded_build_environment,profile=profile,source_build_helper_sha256=helper_hash),
   binary=dict(path=binary_path,sha256=executed_hash,bytes=before.st_size,mode=493))
  from apk_contract import canonical
  canonical(metadata)
- private_evidence=dict(source_root=str(repo),target_root=str(target_dir),configuration_path=str(configuration),cargo_configuration_digests=configurations,actual_build_argv=argv,actual_runtime_argv=runtime_argv,recorded_environment={key:env[key] for key in [*OVERRIDES,'READER_BUDDY_RELEASE_TAG','READER_BUDDY_RELEASE_SHA','CROSS_CONFIG','LD_BIND_NOW','SOURCE_DATE_EPOCH']},cargo_observations=private_cargo,compiler_before=before_compiler,compiler_after=after_compiler,executed_binary_identity=list(identity(before)),executed_binary_sha256=executed_hash,elf_observation=actual_elf,runtime_version_output=output,source_license=license_id,license_basis=dict(project_declaration=LICENSE_DECLARATION,committed_blob=LICENSE_BLOB,actual_file_sha256=sha(repo/'LICENSE'),existing_detected_identifier='GPL-3.0',classifier_is_owner_grant=False))
+ recorded_environment=recorded_build_environment|{key:env[key] for key in ['READER_BUDDY_RELEASE_TAG','READER_BUDDY_RELEASE_SHA','CROSS_CONFIG','LD_BIND_NOW','SOURCE_DATE_EPOCH']}
+ private_evidence=dict(source_root=str(repo),target_root=str(target_dir),configuration_path=str(configuration),cargo_configuration_digests=configurations,actual_build_argv=argv,actual_runtime_argv=runtime_argv,recorded_environment=recorded_environment,cargo_observations=private_cargo,compiler_before=before_compiler,compiler_after=after_compiler,executed_binary_identity=list(identity(before)),executed_binary_sha256=executed_hash,elf_observation=actual_elf,runtime_version_output=output,source_license=license_id,license_basis=dict(project_declaration=LICENSE_DECLARATION,committed_blob=LICENSE_BLOB,actual_file_sha256=sha(repo/'LICENSE'),existing_detected_identifier='GPL-3.0',classifier_is_owner_grant=False))
  private_evidence['git_conversion']=before_host['conversion']
  private_evidence['source_git_admission']=dict(tag_oid=before_host['tag_oid'],mount=mapping[0],user=mapping[1],
   tracked_files=len(before_host['working']),file_identity_sha256=before_host['file_identity'],raw_committed_match=before_host['working']==before_host['committed'],

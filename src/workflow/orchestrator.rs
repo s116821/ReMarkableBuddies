@@ -244,6 +244,27 @@ impl<M: LLMEngine> Orchestrator<M> {
                 } => self.run_resident_writer_refinement(&request, &capture, require_current_draft),
             };
         }
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let opened = if self.workflow.uses_installed_reader_history() {
+            match &acquired {
+                super::AcquiredEvidence::ResidentHistorical(capture) => {
+                    Some(self.open_installed_reader(capture)?)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let mut attempt = if let Some(binding) = opened {
+            use anyhow::Context;
+            let conversation = binding.receipt().conversation;
+            Attempt::prepare_with_resident_association(&self.ledger, acquired, Some(binding))
+                .with_context(|| format!("prepare opened Reader conversation {conversation}"))?
+        } else {
+            Attempt::prepare(&self.ledger, acquired)?
+        };
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let mut attempt = Attempt::prepare(&self.ledger, acquired)?;
         let result = self.run_prepared(&mut attempt);
         match &result {
@@ -478,23 +499,68 @@ impl<M: LLMEngine> Orchestrator<M> {
             .blocked_unbound_insertion()
     }
 
-    fn run_prepared(&mut self, attempt: &mut Attempt) -> Result<()> {
-        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        if attempt.resident_output() && attempt.resident_answer.is_none() {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn open_installed_reader(
+        &mut self,
+        capture: &crate::conversation::ResidentSourceCapture,
+    ) -> Result<crate::conversation::HistoricalPageAssociation> {
+        use crate::storage::Uuid;
+
+        self.workflow.check_request_progress()?;
+        let association = self.ledger.resident_answer_association(capture)?;
+        let conversation = if let Some(binding) = &association {
+            binding.receipt().conversation
+        } else {
             if let Some(original) = self.blocked_unbound_insertion() {
-                self.workflow.check_request_progress()?;
-                attempt.outcome(
-                    &self.ledger,
-                    false,
-                    Outcome::Failed,
-                    AttemptReason::NativeOutputUnavailable,
-                )?;
                 anyhow::bail!(
                     "Reader cannot insert an answer page until original operation {} is reconciled",
                     original.0
                 );
             }
+            let conversation = Uuid::new_v4();
+            let created_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?;
+            self.ledger
+                .create(conversation, Uuid::new_v4(), created_ms)?;
+            conversation
+        };
+        self.workflow.open_installed_reader_page(
+            &self.ledger,
+            conversation,
+            association.as_ref(),
+            capture.original_capture(),
+        )
+    }
+
+    fn fail_reader_request(&mut self, attempt: &mut Attempt, reason: AttemptReason) -> Result<()> {
+        let opened = self.workflow.uses_installed_reader_history() && attempt.resident_output();
+        attempt.fail_request(&self.ledger, reason.clone(), opened)?;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if opened && !self.workflow.input_failed() && !self.workflow.runtime_failed() {
+            use super::resident_output::{ResidentOutputOutcome, ResidentOutputText};
+
+            let message = crate::conversation_feedback::opened_reader_message(&reason);
+            let result = self.workflow.render_resident_answer(
+                &self.ledger,
+                attempt.user.conversation,
+                ResidentOutputText::ReaderFeedback {
+                    question: attempt.user.text.as_deref(),
+                    message,
+                },
+                attempt.resident_answer.as_ref(),
+                &mut || Ok(()),
+            );
+            if !matches!(result, Ok(ResidentOutputOutcome::SubmittedUnverified)) {
+                log::warn!("Reader failure reply remains in conversation history: {result:?}");
+            }
         }
+        Ok(())
+    }
+
+    fn run_prepared(&mut self, attempt: &mut Attempt) -> Result<()> {
+        self.workflow.check_request_progress()?;
         let personalization = self.personalization.clone();
         anyhow::ensure!(
             self.handwriting_operation.is_none(),
@@ -532,10 +598,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             "handwriting context unavailable"
         );
 
-        self.workflow.check_request_progress()?;
-
-        // Step 3: Propose a question and answer, then independently verify
-        // the question before navigating or writing:
+        // Analyze the retained source and independently verify the question:
         // - Detect outlined or highlighted region
         // - Extract question text
         // - Generate answer
@@ -550,14 +613,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         match result {
             None => {
                 info!("No clear selected region or readable question detected");
-                // Record a non-ink diagnostic (no text output)
                 self.workflow.report_failure(Failure::Selection)?;
-                attempt.outcome(
-                    &self.ledger,
-                    false,
-                    Outcome::Failed,
-                    AttemptReason::NoSelection,
-                )?;
+                self.fail_reader_request(attempt, AttemptReason::NoSelection)?;
                 return Ok(());
             }
             Some(mut result) => {
@@ -577,10 +634,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                         "Independent question reading disagreed or was uncertain; no answer written"
                     );
                     self.workflow.report_failure(failure)?;
-                    attempt.outcome(
-                        &self.ledger,
-                        false,
-                        Outcome::Failed,
+                    self.fail_reader_request(
+                        attempt,
                         if failure == Failure::Provider {
                             AttemptReason::ProviderFailure
                         } else {
@@ -607,21 +662,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                     if let Err(error) = enriched {
                         log::warn!("Contextual answer was not completed");
                         self.workflow.report_failure(Failure::Provider)?;
-                        let canceled = self.workflow.input_failed();
-                        attempt.outcome(
-                            &self.ledger,
-                            false,
-                            if canceled {
-                                Outcome::Canceled
-                            } else {
-                                Outcome::Failed
-                            },
-                            if canceled {
-                                AttemptReason::Canceled
-                            } else {
-                                AttemptReason::ProviderFailure
-                            },
-                        )?;
+                        if self.workflow.input_failed() {
+                            attempt.outcome(
+                                &self.ledger,
+                                false,
+                                Outcome::Canceled,
+                                AttemptReason::Canceled,
+                            )?;
+                        } else {
+                            self.fail_reader_request(attempt, AttemptReason::ProviderFailure)?;
+                        }
                         return Err(error);
                     }
                     memory_view = enriched?;
@@ -723,6 +773,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                     Ok(())
                 },
             );
+            if installed
+                && !output_started
+                && rendered
+                    .as_ref()
+                    .is_err_and(|error| error.is::<super::resident_output::ReaderTextUnavailable>())
+            {
+                return self.fail_reader_request(attempt, AttemptReason::NativeOutputUnavailable);
+            }
             let recorded = match &rendered {
                 Ok(super::resident_output::ResidentOutputOutcome::Unavailable) => attempt.outcome(
                     &self.ledger,
@@ -846,7 +904,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     /// Returns None if no clear selection/question is found.
     fn analyze_and_answer(
         &mut self,
-        attempt: &Attempt,
+        attempt: &mut Attempt,
         screenshot_base64: &str,
         screenshot_png_data: Vec<u8>,
         details: &[String],
@@ -896,6 +954,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             Err(error) => {
                 if !progress_failed {
                     self.workflow.report_failure(Failure::Provider)?;
+                    if self.workflow.uses_installed_reader_history() && attempt.resident_output() {
+                        self.fail_reader_request(attempt, AttemptReason::ProviderFailure)?;
+                    }
                 }
                 return Err(error);
             }

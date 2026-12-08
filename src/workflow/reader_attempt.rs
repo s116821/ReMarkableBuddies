@@ -194,11 +194,21 @@ impl Attempt {
             .map_or(Ok(None), |selected| selected.document())
     }
     pub fn prepare(ledger: &Ledger, acquired: AcquiredEvidence) -> Result<Self> {
+        Self::prepare_with_resident_association(ledger, acquired, None)
+    }
+
+    pub(super) fn prepare_with_resident_association(
+        ledger: &Ledger,
+        acquired: AcquiredEvidence,
+        opened: Option<HistoricalPageAssociation>,
+    ) -> Result<Self> {
         let timestamp = now()?;
+        let opened_for_request = opened.is_some();
         let resident_answer = match &acquired {
-            AcquiredEvidence::ResidentHistorical(capture) => {
-                ledger.resident_answer_association(capture)?
-            }
+            AcquiredEvidence::ResidentHistorical(capture) => match opened {
+                Some(opened) => Some(opened),
+                None => ledger.resident_answer_association(capture)?,
+            },
             _ => None,
         };
         let conversation = resident_answer
@@ -281,12 +291,13 @@ impl Attempt {
                 (prepared.evidence.id, EvidenceKind::Development)
             }
             AcquiredEvidence::ResidentHistorical(capture) => {
-                let prepared = ledger.prepare_resident_historical(
+                let prepared = ledger.prepare_resident_historical_for_page(
                     Uuid::new_v4(),
                     expected,
                     user.clone(),
                     Uuid::new_v4(),
                     &capture,
+                    resident_answer.as_ref().filter(|_| opened_for_request),
                 )?;
                 (prepared.evidence.id, EvidenceKind::ResidentHistorical)
             }
@@ -500,6 +511,47 @@ impl Attempt {
         self.assistant = Some(self.load_turn(ledger, turn.id)?);
         Ok(())
     }
+    pub(super) fn fail_request(
+        &mut self,
+        ledger: &Ledger,
+        reason: AttemptReason,
+        opened: bool,
+    ) -> Result<()> {
+        if !opened {
+            return self.outcome(ledger, false, Outcome::Failed, reason);
+        }
+        anyhow::ensure!(
+            self.resident_answer.is_some() && !self.is_selected(),
+            "opened Reader failure has no eligible exchange"
+        );
+        let original = match (&mut self.assistant, &reason) {
+            (Some(answer), AttemptReason::NativeOutputUnavailable)
+                if answer.outcome == Outcome::Generated =>
+            {
+                answer
+            }
+            (
+                None,
+                AttemptReason::NoSelection
+                | AttemptReason::TranscriptionDisagreement
+                | AttemptReason::ProviderFailure,
+            ) => &mut self.user,
+            _ => anyhow::bail!("opened Reader failure has no eligible turn"),
+        };
+        let mut turn = original.clone();
+        turn.outcome = Outcome::Failed;
+        turn.updated_ms = now()?;
+        ledger.record_opened_reader_failure(
+            crate::writer::stage(turn.exchange, "installed-submission-failure"),
+            ledger.expected(Namespace::Conversation, turn.conversation)?,
+            ledger.expected(Namespace::Conversation, turn.id)?,
+            turn.clone(),
+            reason,
+        )?;
+        *original = turn;
+        Ok(())
+    }
+
     pub fn outcome(
         &mut self,
         ledger: &Ledger,

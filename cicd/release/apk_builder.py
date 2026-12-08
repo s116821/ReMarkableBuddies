@@ -9,7 +9,7 @@ from docker_owned import phase
 IMAGE='sha256:8d79948df2c7c568a043683f786e7ce4ad2e25e469673b72b8da8d2dbb2fa9ac'
 TOOL_SHA='7488a9650411143a205bf80af511203fadd79499e21613c970b4ef8c207fe11a'
 TARGETS=[('armv7','armv7-unknown-linux-gnueabihf'),('aarch64','aarch64-unknown-linux-gnu')]
-MODULES=['apk_generate.py','apk_observe.py','apk_contract.py','apk_source_build.py','apk_index.py','process_guard.py','docker_owned.py','apk_compiler.py','apk_payload.py']
+MODULES=['apk_generate.py','apk_observe.py','apk_contract.py','apk_source_build.py','apk_index.py','process_guard.py','docker_owned.py','apk_compiler.py','apk_payload.py','abi.py']
 
 def admit_apk_tool(tool):
  require(tool.name=='apk' and tool.is_file() and not tool.is_symlink() and sha(tool)==TOOL_SHA,'pinned APK tool')
@@ -60,6 +60,9 @@ def produce(args):
  require((sdk_tag is None)==(sdk_source is None),'--sdk-tag and --sdk-tag-source must be supplied together')
  identity=source_identity(source,args.tag);license_id=source_license(source)
  bundle=getattr(args,'rm2_native_bundle',None)
+ rm1_maintenance=getattr(args,'rm1_maintenance',False)
+ require(not rm1_maintenance or bundle is None,'RM1 maintenance cannot include RM2 native inputs')
+ targets=TARGETS[:1] if rm1_maintenance else TARGETS
  if bundle is not None:
   require(bundle.is_file() and not bundle.is_symlink() and 0<bundle.stat().st_size<=8*1024*1024,'bounded RM2 native bundle')
   require(sha(bundle)==RM2_BUNDLE_SHA,'approved RM2 native bundle')
@@ -78,9 +81,10 @@ def produce(args):
    shutil.copyfile(Path(__file__).resolve().parent.parent/'deploy/rm2-resident'/name,resident_tools/name)
   copy_verified(bundle,inputs/BUNDLE_FILE,bundle.stat().st_size,RM2_BUNDLE_SHA)
   input_hashes[BUNDLE_FILE]=RM2_BUNDLE_SHA
- for arch,target in TARGETS:
+ for arch,target in targets:
   binary,metadata,evidence=build(source,args.tag,target,target_root/arch,Path(__file__).with_name('Cross.apk.toml'),args.sdk_tag,
-                                 rm2_resident=bundle is not None and arch=='armv7',sdk_tag_source=sdk_source)
+                                 rm2_resident=bundle is not None and arch=='armv7',sdk_tag_source=sdk_source,
+                                 **({'rm1_maintenance':True} if rm1_maintenance else {}))
   require(metadata['source']==identity,'source unchanged across targets')
   directory=inputs/arch;directory.mkdir()
   copy_verified(binary,directory/'reader-buddy',metadata['binary']['bytes'],metadata['binary']['sha256'])
@@ -90,7 +94,7 @@ def produce(args):
   if arch=='aarch64':require(private[arch].get('sdk_release_source')==private['armv7'].get('sdk_release_source'),'SDK release source changed across targets')
   for path in directory.iterdir():input_hashes[str(path.relative_to(inputs))]=sha(path)
  with (inputs/'input-set.json').open('x',encoding='ascii',newline='\n') as stream:
-  json.dump(dict(pkgrel=args.pkgrel,source_license=license_id,targets=[arch for arch,_ in TARGETS]),stream,sort_keys=True,separators=(',',':'));stream.write('\n')
+  json.dump(dict(pkgrel=args.pkgrel,source_license=license_id,targets=[arch for arch,_ in targets]),stream,sort_keys=True,separators=(',',':'));stream.write('\n')
  input_hashes['input-set.json']=sha(inputs/'input-set.json')
  with (work/'private-source-build-evidence.json').open('x',encoding='utf-8') as stream:json.dump(private,stream,sort_keys=True)
  def after_generation():
@@ -116,7 +120,8 @@ def generate_and_observe(source,tag,pkgrel,output,work,inputs,artifacts,modules,
  require(all(sha(inputs/path)==digest for path,digest in input_hashes.items()),'internal inputs changed during generation')
  admit_mount_access(work,inputs,artifacts,modules,tool)
  version=tag[1:]+'-r'+str(pkgrel)
- names={f'remarkable-buddies-{version}.{arch}.apk' for arch,_ in TARGETS}|{'buddy-index.adb','fixture.pub'}
+ targets=json.loads((inputs/'input-set.json').read_bytes())['targets']
+ names={f'remarkable-buddies-{version}.{arch}.apk' for arch in targets}|{'buddy-index.adb','fixture.pub'}
  require({path.name for path in artifacts.iterdir()}==names,'exact completed artifact set')
  require(result['status']=='generation-self-checks-only' and result['eligibility']=='not-qualified' and result['private_key_exported'] is False,'generation result')
  require(set(result['artifact_files'])==names,'generation artifact observations')
@@ -161,5 +166,7 @@ if __name__=='__main__':
  parser.add_argument('--sdk-tag-source',type=Path,help='Independent clean full SDK release Git source; required with --sdk-tag')
  parser.add_argument('--target-dir',type=Path,required=True);parser.add_argument('--output',type=Path,required=True)
  parser.add_argument('--apk-tool',type=Path,required=True)
- parser.add_argument('--rm2-native-bundle',type=Path,help='Approved native bundle for the ARMv7 resident test-key package')
+ profiles=parser.add_mutually_exclusive_group()
+ profiles.add_argument('--rm2-native-bundle',type=Path,help='Approved native bundle for the ARMv7 resident test-key package')
+ profiles.add_argument('--rm1-maintenance',action='store_true',help='Build only the RM1 3.29.1.0 maintenance test-key package')
  print(json.dumps(produce(parser.parse_args()),sort_keys=True))

@@ -21,6 +21,36 @@ The build-only entry is `cicd/release/apk_build_inputs.py`. It requires explicit
 and external to all three checkouts. It builds ARMv7 resident then ordinary
 AArch64, using the existing producer rather than a new compiler wrapper.
 
+For a source release that supports tablet-owned Drive consent, the optional
+`google_desktop_client_id` workflow input supplies the approved public Google
+Desktop OAuth client ID to both builds. The CLI takes the same public input
+through `REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID`. The ordinary release
+workflow reads a repository variable of that name. Omitting the input preserves
+the previous build and receipt shape. Both producers require the selected ID
+to be present in each executable before completing its receipt. The strict
+input records bind the ID across both targets, and ordinary release provenance
+records it under `toolchain.build_environment`. Users connect their own Google
+Drive through Manager and approve access for the connected tablet in their
+browser using the app's registration.
+
+## Local RM1 maintenance fixture
+
+The existing local `cicd/release/apk_builder.py` entry point accepts
+`--rm1-maintenance` for the separate RM1 firmware 3.29.1.0 backup trial. Use a
+clean full checkout of an existing stable tag that contains the tablet-owned
+Drive maintenance command. Supply the public build input described above.
+Pass the existing `--source`, `--tag`, `--apk-tool`, `--target-dir`, and
+`--output` arguments. The output contains one ARMv7 test-key APK and its
+index, public fixture key and checked receipt.
+
+The package retains the `remarkable-buddies` identity and requires
+`rm1` and `remarkable-os=3.29.1.0-r0`. Its only files are the executable,
+license and build record in `/home/root/.local/lib/remarkable-buddies`.
+Manager uses the executable for the backup flow after checking the connected
+tablet and the local Vellum ownership record. This fixture qualifies the
+packing and verification path. Physical installation, Drive consent and
+support for the RM1 Reader remain separate.
+
 Each target emits `reader-buddy`, canonical `build.json` and retained
 `private-evidence.json`. `build-input-receipt.json` is exclusively published only
 after both targets and their exact hashes/source/SDK/profile correspondence

@@ -110,7 +110,11 @@ impl Fixture {
         assert!(output.stdout.ends_with(b"\n"));
         let value: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(value["report_version"], 1);
-        assert_eq!(value["activation_performed"], false);
+        if operation == "drive-credential" {
+            assert!(value.get("activation_performed").is_none());
+        } else {
+            assert_eq!(value["activation_performed"], false);
+        }
         assert!(!String::from_utf8_lossy(&output.stdout).contains("PRIVATE_"));
         value
     }
@@ -173,6 +177,155 @@ fn isolated() -> Value {
 }
 fn shared(group: Uuid) -> Value {
     json!({"kind":"shared-group","group":group,"binding_sha256":storage::digest(b"fixture"),"root_id":"fixture-root"})
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn drive_credential_cli_checks_registration_and_binds_consent_to_the_original_operation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let local = fixture.choose(&request(&fixture.initialize(), local()));
+    assert_eq!(local["status"], "ok");
+    let token = &local["data"]["current_snapshot"]["token"];
+    let operation = Uuid::new_v4();
+    let run = |value: Value| {
+        fixture.run(
+            "drive-credential",
+            Some(&serde_json::to_vec(&value).unwrap()),
+            false,
+        )
+    };
+    let check =
+        || run(json!({"control_version":1,"action":"check-connection","expected_mode":token}));
+    let begin = || {
+        run(
+            json!({"control_version":1,"action":"begin-consent","expected_mode":token,
+            "operation":operation,"redirect_port":41351}),
+        )
+    };
+    let cancel =
+        || run(json!({"control_version":1,"action":"cancel-consent","operation":operation}));
+    assert_eq!(check()["outcome"], "not-connected");
+    let before = fixture.inventory();
+    assert_eq!(
+        fixture.run("drive-credential", None, false)["outcome"],
+        "invalid-input"
+    );
+    assert_eq!(
+        fixture.run("drive-credential", Some(b"{}"), true)["outcome"],
+        "invalid-input"
+    );
+    let unconfigured = begin();
+    if let Some(client_id) = option_env!("REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID") {
+        assert_eq!(unconfigured["outcome"], "consent-required");
+        let url = unconfigured["consent"]["authorization_url"]
+            .as_str()
+            .unwrap();
+        let url = percent_encoding::percent_decode_str(url)
+            .decode_utf8()
+            .unwrap();
+        assert!(url.contains(&format!("client_id={client_id}&")));
+        assert_eq!(cancel()["outcome"], "cancelled");
+    } else {
+        assert_eq!(unconfigured["outcome"], "unsupported");
+    }
+    assert_eq!(before, fixture.inventory());
+
+    let registration = fixture.paths().credentials.join("drive-client.json");
+    fs::write(&registration, br#"{"schema":1,"type":"google-desktop","clientId":"fixture.apps.googleusercontent.com","clientSecret":"PRIVATE_TEST_SECRET"}"#).unwrap();
+    fs::set_permissions(registration, fs::Permissions::from_mode(0o600)).unwrap();
+    let consent = begin();
+    assert_eq!(consent["outcome"], "consent-required");
+    assert_eq!(consent["operation"], json!(operation));
+    let url = consent["consent"]["authorization_url"].as_str().unwrap();
+    assert!(url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+    assert!(url.contains("code_challenge_method=S256"));
+    assert_eq!(
+        run(
+            json!({"control_version":1,"action":"finish-consent","operation":operation,
+            "state":"x".repeat(64),"code":"PRIVATE_TEST_CODE"})
+        )["outcome"],
+        "conflict"
+    );
+    assert_eq!(cancel()["outcome"], "cancelled");
+    assert_eq!(check()["outcome"], "not-connected");
+    assert!(!fixture
+        .paths()
+        .credentials
+        .join("drive-consent.json")
+        .exists());
+    assert!(!fixture.paths().credentials.join("drive.json").exists());
+    assert_eq!(
+        fixture.run("inspect", None, false)["data"]["current_snapshot"],
+        local["data"]["current_snapshot"]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn drive_credential_cli_preserves_historical_apply_and_verified_removal() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let fixture = Fixture::new();
+    let local = fixture.choose(&request(&fixture.initialize(), local()));
+    assert_eq!(local["status"], "ok");
+    let token = &local["data"]["current_snapshot"]["token"];
+    let run = |value: Value| {
+        fixture.run(
+            "drive-credential",
+            Some(&serde_json::to_vec(&value).unwrap()),
+            false,
+        )
+    };
+    let initial = run(json!({"control_version":1,"action":"inspect","expected_mode":token}));
+    assert_eq!(initial["outcome"], "observed");
+    assert_eq!(initial["current"]["slot"], json!({"kind":"absent"}));
+
+    let client_id = "fixture.apps.googleusercontent.com";
+    let account = "PRIVATE_FIXTURE_ACCOUNT";
+    let collection = Uuid::new_v4();
+    let binding = storage::digest(&serde_json::to_vec(&(client_id, account, collection)).unwrap());
+    let expires_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 1800;
+    let bytes = serde_json::to_vec(&json!({
+        "credential_version":1,"client_id":client_id,"client_secret":null,
+        "access_token":"PRIVATE_FIXTURE_ACCESS","refresh_token":"PRIVATE_FIXTURE_REFRESH",
+        "expires_at":expires_at,"scopes":["https://www.googleapis.com/auth/drive.appdata"],
+        "account_permission_id":account,"collection":collection
+    }))
+    .unwrap();
+    let saved = run(
+        json!({"control_version":1,"action":"apply","operation":Uuid::new_v4(),
+        "original":initial["current"],"change":{"kind":"create","collection":collection,
+        "binding_sha256":binding,"credential_b64":STANDARD.encode(&bytes)}}),
+    );
+    assert_eq!(saved["outcome"], "verified");
+    assert_eq!(saved["disk_readback_verified"], true);
+    assert_eq!(
+        fs::read(fixture.paths().credentials.join("drive.json")).unwrap(),
+        bytes
+    );
+
+    let operation = Uuid::new_v4();
+    let remove = json!({"control_version":1,"action":"apply","operation":operation,
+        "original":saved["current"],"change":{"kind":"remove","collection":collection,
+        "binding_sha256":binding}});
+    let removed = run(remove);
+    assert_eq!(removed["outcome"], "verified");
+    assert_eq!(removed["disk_readback_verified"], true);
+    assert!(!fixture.paths().credentials.join("drive.json").exists());
+    let before = fixture.inventory();
+    let readback = run(
+        json!({"control_version":1,"action":"readback","operation":operation,
+        "original":saved["current"],"desired":{"kind":"absent"}}),
+    );
+    assert_eq!(readback["outcome"], "desired-state-observed");
+    assert_eq!(readback["current"], initial["current"]);
+    assert_eq!(fixture.inventory(), before);
 }
 
 #[test]
