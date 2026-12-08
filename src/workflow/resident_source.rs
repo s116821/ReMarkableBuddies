@@ -715,17 +715,28 @@ impl ResidentSourceOwner {
         conversation: crate::storage::Uuid,
         expected: &remarkable_open_sdk::native_adapter::ReaderFacts,
         blank_start_source: bool,
+        retained: Option<&remarkable_open_sdk::native_adapter::HistoricalCapture>,
         end: Instant,
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::resident_output::PageUse> {
         let runtime = self.session.as_ref().unwrap().identity();
-        let image = self.output_capture(health, expected, end)?;
+        let fresh;
+        let image = if let Some(image) = retained {
+            ensure!(
+                image.before() == expected && image.after() == expected,
+                "retained source capture does not match the current placement source"
+            );
+            image
+        } else {
+            fresh = self.output_capture(health, expected, end)?;
+            &fresh
+        };
         let mut role = backend.classify(
             ledger,
             conversation,
             &runtime,
             expected,
-            &image,
+            image,
             blank_start_source,
             end,
             &mut || admitted_progress(end, || self.progress(health)),
@@ -796,6 +807,7 @@ impl ResidentSourceOwner {
         conversation: crate::storage::Uuid,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         reader_output: bool,
+        retained: Option<&remarkable_open_sdk::native_adapter::HistoricalCapture>,
         before_effect: &mut dyn FnMut() -> Result<()>,
         end: Instant,
     ) -> Result<Result<PlacedOutput, super::resident_output::ResidentOutputOutcome>> {
@@ -870,6 +882,7 @@ impl ResidentSourceOwner {
             conversation,
             &original,
             blank_start_source,
+            retained,
             end,
             before_effect,
         )?;
@@ -905,6 +918,7 @@ impl ResidentSourceOwner {
                     conversation,
                     &expected,
                     false,
+                    None,
                     end,
                     before_effect,
                 )?;
@@ -1028,6 +1042,7 @@ impl ResidentSourceOwner {
         ledger: &crate::conversation::Ledger,
         conversation: crate::storage::Uuid,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
+        retained: &remarkable_open_sdk::native_adapter::HistoricalCapture,
     ) -> Result<()> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
 
@@ -1042,6 +1057,7 @@ impl ResidentSourceOwner {
                 conversation,
                 association,
                 true,
+                Some(retained),
                 &mut || Ok(()),
                 end,
             )?
@@ -1103,6 +1119,7 @@ impl ResidentSourceOwner {
                 conversation,
                 association,
                 reader_output,
+                None,
                 before_effect,
                 end,
             )? {
@@ -2043,6 +2060,7 @@ mod tests {
             provider: Provider,
             observed: PathBuf,
             expected: Option<ConversationId>,
+            events: Events,
         }
         impl crate::LLMEngine for PageFirst {
             fn add_text_content(&mut self, text: &str) {
@@ -2058,6 +2076,15 @@ mod tests {
                 let observed =
                     ConversationId::parse_str(&std::fs::read_to_string(&self.observed)?)?;
                 assert!(self.expected.is_none_or(|page| page == observed));
+                if self.provider.calls.get() == 0 {
+                    let captures = self
+                        .events
+                        .borrow()
+                        .iter()
+                        .filter(|&&event| event == "capture")
+                        .count();
+                    assert_eq!(captures, 1 + usize::from(self.expected.is_some()));
+                }
                 self.provider.execute()
             }
         }
@@ -2093,6 +2120,7 @@ mod tests {
                 },
                 observed: observed.clone(),
                 expected: existing,
+                events: events.clone(),
             };
             let ledger = Ledger::new(store.clone());
             let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));

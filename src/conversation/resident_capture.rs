@@ -100,6 +100,11 @@ pub struct ResidentSourceCapture {
     pub(super) correspondence: ResidentCorrespondence,
 }
 impl ResidentSourceCapture {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn original_capture(&self) -> &HistoricalCapture {
+        &self.capture
+    }
+
     pub(crate) fn document(&self) -> Uuid {
         self.correspondence.expected.document
     }

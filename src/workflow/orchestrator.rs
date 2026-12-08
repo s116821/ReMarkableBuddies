@@ -104,7 +104,11 @@ impl<M: LLMEngine> Orchestrator<M> {
             Attempt::prepare_selected(&self.ledger, &self.workflow, token, root, user, capture)?;
         self.workflow.begin_iteration()?;
         attempt.check_selected()?;
-        self.run_prepared(&mut attempt)
+        self.run_prepared(
+            &mut attempt,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            None,
+        )
     }
     pub fn new(workflow: Workflow, llm: M, ledger: Ledger) -> Self {
         Self {
@@ -220,8 +224,21 @@ impl<M: LLMEngine> Orchestrator<M> {
                 } => self.run_resident_writer_refinement(&request, &capture, require_current_draft),
             };
         }
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let retained = match &acquired {
+            super::AcquiredEvidence::ResidentHistorical(capture)
+                if self.workflow.uses_installed_reader_history() =>
+            {
+                Some(capture.original_capture().clone())
+            }
+            _ => None,
+        };
         let mut attempt = Attempt::prepare(&self.ledger, acquired)?;
-        let result = self.run_prepared(&mut attempt);
+        let result = self.run_prepared(
+            &mut attempt,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            retained.as_ref(),
+        );
         match &result {
             Err(error) if attempt.user.outcome == Outcome::Prepared => {
                 if let Err(recording) = attempt.outcome(
@@ -454,7 +471,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             .blocked_unbound_insertion()
     }
 
-    fn run_prepared(&mut self, attempt: &mut Attempt) -> Result<()> {
+    fn run_prepared(
+        &mut self,
+        attempt: &mut Attempt,
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))] retained: Option<
+            &remarkable_open_sdk::native_adapter::HistoricalCapture,
+        >,
+    ) -> Result<()> {
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         if attempt.resident_output() && attempt.resident_answer.is_none() {
             if let Some(original) = self.blocked_unbound_insertion() {
@@ -488,6 +511,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &self.ledger,
                 attempt.user.conversation,
                 attempt.resident_answer.as_ref(),
+                retained
+                    .ok_or_else(|| anyhow::anyhow!("installed Reader source capture absent"))?,
             )?;
         }
 
