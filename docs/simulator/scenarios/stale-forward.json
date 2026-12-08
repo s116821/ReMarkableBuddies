@@ -12,7 +12,7 @@
     "operations": {
       "line": 0,
       "previous": 0,
-      "capture": 3,
+      "capture": 2,
       "next": 1,
       "text": 0
     },
@@ -21,24 +21,17 @@
       "0": 0
     },
     "errors": [],
-    "model_calls": 2,
+    "model_calls": 0,
     "failure_codes": {
       "1": [
         "NoSuccessor"
       ]
     }
   },
-  "replies": [
-    {
-      "text": "QUESTION: G unc.?\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\n---\nANSWER: G = (6.674215 +/- 0.000092) * 10^-11 m^3 kg^-1 s^-2."
-    },
-    {
-      "text": "TRANSCRIPTION: G unc.?"
-    }
-  ],
+  "replies": [],
   "faults": [
     {
-      "call": 3,
+      "call": 2,
       "operation": "capture",
       "effect": "stale"
     }

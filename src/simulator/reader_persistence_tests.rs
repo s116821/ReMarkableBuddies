@@ -534,6 +534,7 @@ fn no_output_disagreement_cancellation_and_device_uncertainty_remain_explicit() 
             .iter()
             .any(|r| matches!(r,Record::Turn(t) if t.outcome==Outcome::Completed)));
         assert_eq!(state.borrow().detail_queries, 1);
+        assert_eq!(calls.borrow().len(), [0, 0, 2, 2, 1][case]);
         if case >= 3 {
             assert_eq!(
                 state
@@ -542,7 +543,7 @@ fn no_output_disagreement_cancellation_and_device_uncertainty_remain_explicit() 
                     .get(&Operation::Next)
                     .copied()
                     .unwrap_or(0),
-                0
+                1
             );
             assert_eq!(
                 state
@@ -662,7 +663,7 @@ fn storage_failure_prevents_provider_or_output_and_provider_failure_is_durable()
                 .get(&Operation::Next)
                 .copied()
                 .unwrap_or(0),
-            0
+            usize::from(case != 0)
         );
         assert_eq!(
             state

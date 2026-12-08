@@ -244,7 +244,7 @@ fn declined_new_iteration_forgets_the_previous_answer_before_analysis() {
         .expect
         .text
         .insert(1, self::scenario("blank-answer").expect.text[&1].clone());
-    scenario.expect.active_page = Some(0);
+    scenario.expect.active_page = Some(1);
     scenario.expect.model_calls = Some(3);
     scenario.expect.x_count.insert(0, 0);
     scenario.expect.unchanged_pages.clear();

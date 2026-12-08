@@ -332,6 +332,17 @@ fn live_cli_delegates_real_content_and_exports_without_credentials() {
     let report: Value = serde_json::from_str(&report).unwrap();
     assert_eq!(report["model_mode"], "live-provider");
     assert_eq!(report["model_calls"], 2);
+    let trace = report["trace"].as_array().unwrap();
+    let opened = trace
+        .iter()
+        .position(|event| event["action"] == "navigation_settled" && event["page"] == 1)
+        .unwrap();
+    let first_request = trace
+        .iter()
+        .position(|event| event["action"] == "model_request")
+        .unwrap();
+    assert!(opened < first_request);
+    assert_eq!(trace[first_request]["page"], 1);
     assert_eq!(report["pages"][0]["unchanged"], true);
     assert!(path.join("result/page-1.png").exists());
     std::fs::remove_dir_all(path).unwrap();
@@ -349,7 +360,7 @@ fn call_limit_prevents_second_request_and_retains_report() {
     let report: Value =
         serde_json::from_slice(&std::fs::read(path.join("result/report.json")).unwrap()).unwrap();
     assert_eq!(report["model_calls"], 1);
-    assert_eq!(report["active_page"], 0);
+    assert_eq!(report["active_page"], 1);
     assert!(report["trace"]
         .as_array()
         .unwrap()
@@ -371,7 +382,7 @@ fn live_timeout_is_bounded_and_retains_failure_evidence() {
     let report: Value =
         serde_json::from_slice(&std::fs::read(path.join("result/report.json")).unwrap()).unwrap();
     assert_eq!(report["model_calls"], 1);
-    assert_eq!(report["active_page"], 0);
+    assert_eq!(report["active_page"], 1);
     assert_eq!(report["pages"][0]["indicator_visible"], false);
     assert!(report["trace"]
         .as_array()
