@@ -1095,11 +1095,15 @@ impl ResidentSourceOwner {
         use super::resident_output::{exact, ResidentOutputOutcome as Outcome, ResidentOutputText};
         let placement_started = Instant::now();
         let end = placement_started + Duration::from_secs(90);
-        let reader_output = matches!(text, ResidentOutputText::Reader { .. });
+        let feedback = matches!(text, ResidentOutputText::ReaderFeedback { .. });
+        let reader_output = feedback || matches!(text, ResidentOutputText::Reader { .. });
         #[cfg(feature = "installed-resident-output")]
         let saved = self.opened_reader.as_ref().filter(|_| reader_output);
         #[cfg(not(feature = "installed-resident-output"))]
         let saved: Option<&OpenedReaderPage> = None;
+        if feedback && saved.is_none() {
+            return Ok(Outcome::Unavailable);
+        }
         let opened_binding = saved.map(|opened| opened.binding.clone());
         let PlacedOutput {
             target,
@@ -1637,6 +1641,7 @@ mod tests {
         source: ConversationId,
         position: PathBuf,
         written: Rc<RefCell<Vec<String>>>,
+        render_uncertain: Rc<Cell<bool>>,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1700,7 +1705,9 @@ mod tests {
         events: Events,
         _notify: UnixDatagram,
         observed: PathBuf,
+        position: PathBuf,
         written: Rc<RefCell<Vec<String>>>,
+        render_uncertain: Rc<Cell<bool>>,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1719,10 +1726,12 @@ mod tests {
         let opening = ReaderOpeningProbe {
             document,
             source,
-            position,
+            position: position.clone(),
             written: Rc::new(RefCell::new(vec![])),
+            render_uncertain: Rc::new(Cell::new(false)),
         };
         let written = opening.written.clone();
+        let render_uncertain = opening.render_uncertain.clone();
         if let Some(target) = existing {
             let ledger = Ledger::new(store.clone());
             let conversation = ConversationId::new_v4();
@@ -1766,7 +1775,9 @@ mod tests {
             events,
             _notify: notify,
             observed,
+            position,
             written,
+            render_uncertain,
         }
     }
 
@@ -2041,7 +2052,10 @@ mod tests {
         ) -> Result<Box<dyn ResidentRenderer + '_>> {
             #[cfg(feature = "installed-resident-output")]
             if let Some(opening) = &self.opening {
-                struct RecordAnswer(Rc<RefCell<Vec<String>>>);
+                struct RecordAnswer {
+                    writes: Rc<RefCell<Vec<String>>>,
+                    uncertain: Rc<Cell<bool>>,
+                }
                 impl ResidentRenderer for RecordAnswer {
                     fn render(
                         &mut self,
@@ -2049,12 +2063,19 @@ mod tests {
                         lease: &mut DevelopmentTargetLease<'_>,
                     ) -> Result<()> {
                         lease.step(|_| {
-                            self.0.borrow_mut().push(text.to_owned());
+                            self.writes.borrow_mut().push(text.to_owned());
+                            ensure!(
+                                !self.uncertain.get(),
+                                "modeled output acknowledgement missing"
+                            );
                             Ok(())
                         })
                     }
                 }
-                return Ok(Box::new(RecordAnswer(opening.written.clone())));
+                return Ok(Box::new(RecordAnswer {
+                    writes: opening.written.clone(),
+                    uncertain: opening.render_uncertain.clone(),
+                }));
             }
             panic!("unexpected renderer request");
         }
@@ -2114,6 +2135,7 @@ mod tests {
                 observed,
                 written,
                 _notify,
+                ..
             } = installed_opening_fixture(mode, existing);
             let calls = Rc::new(Cell::new(0));
             let model = PageFirst {
@@ -2183,6 +2205,239 @@ mod tests {
             drop(reader);
             drop(ledger);
             drop(store);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn stable_installed_reader_retains_and_displays_one_fixed_failure_reply() {
+        use crate::conversation::{AttemptReason, ContextBudget, Role};
+        use crate::workflow::exchange_history::{project, PageOwner};
+        use std::collections::VecDeque;
+
+        const PROPOSAL: &str = "QUESTION: why?\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\n---\nANSWER: draft that must not be displayed";
+        const PROVIDER_DETAIL: &str = "private provider response detail";
+
+        struct ScriptedFailure {
+            replies: VecDeque<Option<&'static str>>,
+            observed: PathBuf,
+            return_to_source: Option<PathBuf>,
+            calls: Rc<Cell<usize>>,
+        }
+        impl crate::LLMEngine for ScriptedFailure {
+            fn add_text_content(&mut self, _: &str) {}
+            fn add_image_content(&mut self, _: &str) {}
+            fn clear_content(&mut self) {}
+            fn execute(&mut self) -> Result<String> {
+                assert!(
+                    self.observed.is_file(),
+                    "provider called before page opening"
+                );
+                self.calls.set(self.calls.get() + 1);
+                if let Some(path) = self.return_to_source.take() {
+                    std::fs::remove_file(path)?;
+                }
+                self.replies
+                    .pop_front()
+                    .expect("unexpected additional provider call")
+                    .map(str::to_owned)
+                    .context(PROVIDER_DETAIL)
+            }
+        }
+
+        for (replies, reason, question, reused, moved, uncertain, returns_error) in [
+            (
+                vec![Some("NONE")],
+                AttemptReason::NoSelection,
+                None,
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                vec![Some(PROPOSAL), Some("TRANSCRIPTION: a different question?")],
+                AttemptReason::TranscriptionDisagreement,
+                None,
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                vec![Some(PROPOSAL), None],
+                AttemptReason::ProviderFailure,
+                None,
+                true,
+                false,
+                false,
+                false,
+            ),
+            (
+                vec![None],
+                AttemptReason::ProviderFailure,
+                None,
+                false,
+                false,
+                false,
+                true,
+            ),
+            (
+                vec![Some(PROPOSAL), Some("TRANSCRIPTION: why?"), None],
+                AttemptReason::ProviderFailure,
+                Some("why?"),
+                false,
+                false,
+                false,
+                true,
+            ),
+            (
+                vec![None],
+                AttemptReason::ProviderFailure,
+                None,
+                false,
+                true,
+                false,
+                true,
+            ),
+            (
+                vec![Some("NONE")],
+                AttemptReason::NoSelection,
+                None,
+                false,
+                false,
+                true,
+                false,
+            ),
+        ] {
+            let existing = reused.then(ConversationId::new_v4);
+            let ReaderOpeningFixture {
+                workflow,
+                store,
+                base,
+                events,
+                observed,
+                position,
+                written,
+                render_uncertain,
+                _notify,
+            } = installed_opening_fixture("reconnect-source-handoff-open-first", existing);
+            render_uncertain.set(uncertain);
+            let calls = Rc::new(Cell::new(0));
+            let expected_calls = replies.len();
+            let mut reader = Orchestrator::new(
+                workflow,
+                ScriptedFailure {
+                    replies: replies.into(),
+                    observed: observed.clone(),
+                    return_to_source: moved.then_some(position),
+                    calls: calls.clone(),
+                },
+                Ledger::new(store.clone()),
+            );
+            if question.is_some() {
+                reader.set_personalization(
+                    crate::config::Personalization {
+                        enabled: true,
+                        text: "Use ordinary wording.".into(),
+                        ..Default::default()
+                    }
+                    .snapshot()
+                    .unwrap(),
+                );
+            }
+            let result = reader.run_iteration();
+            assert_eq!(result.is_err(), returns_error, "{result:?}");
+            assert_eq!(calls.get(), expected_calls);
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|&&event| event == "insert")
+                    .count(),
+                usize::from(!reused)
+            );
+            let target =
+                ConversationId::parse_str(&std::fs::read_to_string(observed).unwrap()).unwrap();
+            let paths = store.paths.clone();
+            drop(reader);
+            drop(store);
+
+            let ledger = Ledger::new(Arc::new(Store::open(paths).unwrap()));
+            let captures = ledger
+                .store()
+                .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
+                .unwrap();
+            let [entry] = captures.as_slice() else {
+                panic!("expected retained source");
+            };
+            let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
+                panic!("expected Reader capture");
+            };
+            let records = ledger.inspect(capture.conversation, false).unwrap();
+            let turns: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .collect();
+            let [user, reply] = turns.as_slice() else {
+                panic!("expected one failed exchange");
+            };
+            assert_eq!(user.role, Role::User);
+            assert_eq!(user.text.as_deref(), question);
+            assert_eq!(user.outcome, Outcome::Failed);
+            assert!(records
+                .iter()
+                .any(|record| matches!(record, Record::OutcomeFact(fact)
+                if fact.turn == user.id && fact.reason == reason)));
+            assert_eq!(reply.exchange, user.exchange);
+            assert!(crate::conversation_feedback::is_opened_reply(reply));
+            let message = crate::conversation_feedback::describe_reason(&reason, false).2;
+            assert_eq!(reply.text.as_deref(), Some(message));
+            let projection = project(
+                &ledger,
+                capture.conversation,
+                &PageOwner {
+                    document: capture.before.document,
+                    page: target,
+                    visit: "test-reopen".into(),
+                    session: "test-reopen".into(),
+                },
+                "",
+            )
+            .unwrap();
+            assert_eq!(projection.exchanges.len(), 1);
+            assert_eq!(
+                projection.exchanges[0].turns[0].text,
+                question.unwrap_or_default()
+            );
+            assert_eq!(projection.exchanges[0].turns[1].text, message);
+            let context = ledger
+                .context(
+                    capture.conversation,
+                    &ContextBudget {
+                        max_text_bytes: 1024,
+                        max_turns: 16,
+                        provider_token_limit: Some(1024),
+                    },
+                    |_| Ok(0),
+                )
+                .unwrap();
+            assert!(context.turns.is_empty());
+            if moved {
+                assert!(
+                    written.borrow().is_empty(),
+                    "a different foreground page was written"
+                );
+            } else {
+                let expected =
+                    crate::workflow::resident_output::format_reader_feedback(question, message);
+                assert_eq!(&*written.borrow(), &[expected]);
+            }
+            drop(ledger);
             std::fs::remove_dir_all(base).unwrap();
         }
     }

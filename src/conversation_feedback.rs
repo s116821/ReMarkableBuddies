@@ -1,8 +1,28 @@
 //! Static descriptions of historical facts, never rendering or cancellation authority.
-use crate::conversation::{AttemptReason, Outcome, OutcomeFact};
+use crate::conversation::{AttemptReason, Outcome, OutcomeFact, Role, Turn};
 use crate::storage::Uuid;
 use anyhow::{ensure, Result};
 use serde::Serialize;
+
+pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
+    crate::writer::stage(exchange, "installed-submission-feedback")
+}
+
+pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
+    turn.role == Role::Assistant
+        && turn.id == opened_reply_id(turn.exchange)
+        && turn.outcome == Outcome::Failed
+        && turn.sources.is_empty()
+        && turn.correction_of.is_none()
+        && [
+            AttemptReason::NoSelection,
+            AttemptReason::TranscriptionDisagreement,
+            AttemptReason::ProviderFailure,
+        ]
+        .iter()
+        .any(|reason| turn.text.as_deref() == Some(describe_reason(reason, false).2))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FeedbackKind {

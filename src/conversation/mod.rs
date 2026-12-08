@@ -94,6 +94,7 @@ pub struct Ledger {
 enum AttemptFact {
     Explicit(AttemptReason),
     ReaderPreparationFailed,
+    OpenedReaderFailure(AttemptReason),
 }
 
 impl Ledger {
@@ -1179,6 +1180,37 @@ impl Ledger {
         )
     }
 
+    /// Save the terminal request and its fixed reply in one history commit.
+    pub(crate) fn record_opened_reader_failure(
+        &self,
+        operation: Uuid,
+        expected_root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        turn: Turn,
+        reason: AttemptReason,
+    ) -> Result<WriteResult> {
+        ensure!(
+            turn.role == Role::User
+                && turn.mode == Mode::Reader
+                && turn.outcome == Outcome::Failed
+                && matches!(
+                    reason,
+                    AttemptReason::NoSelection
+                        | AttemptReason::TranscriptionDisagreement
+                        | AttemptReason::ProviderFailure
+                ),
+            "invalid opened Reader failure"
+        );
+        self.advance_fact(
+            operation,
+            expected_root,
+            expected_turn,
+            turn,
+            Some(AttemptFact::OpenedReaderFailure(reason)),
+            None,
+        )
+    }
+
     pub(crate) fn fail_reader_follow_up_preparation(
         &self,
         expected_root: ExpectedHeads,
@@ -1212,12 +1244,13 @@ impl Ledger {
         attempt: Option<AttemptFact>,
         resident_target: Option<(Uuid, &crate::analysis::ReaderSelection)>,
     ) -> Result<WriteResult> {
-        let (reason, local_reader_failure) = match attempt {
-            Some(AttemptFact::Explicit(reason)) => (Some(reason), false),
+        let (reason, local_reader_failure, opened_reader_failure) = match attempt {
+            Some(AttemptFact::Explicit(reason)) => (Some(reason), false, false),
             Some(AttemptFact::ReaderPreparationFailed) => {
-                (Some(AttemptReason::RequestFailed), true)
+                (Some(AttemptReason::RequestFailed), true, false)
             }
-            None => (None, false),
+            Some(AttemptFact::OpenedReaderFailure(reason)) => (Some(reason), false, true),
+            None => (None, false, false),
         };
         let fingerprint = if let Some((capture, selection)) = resident_target {
             let target = (capture, selection.center.normalized());
@@ -1233,6 +1266,8 @@ impl Ledger {
         } else if let Some(reason) = &reason {
             let operation_kind = if local_reader_failure {
                 "reader-follow-up-preparation-failure"
+            } else if opened_reader_failure {
+                "opened-reader-failure"
             } else {
                 "attempt-outcome"
             };
@@ -1325,6 +1360,39 @@ impl Ledger {
             .transpose()?;
         root.updated_ms = turn.updated_ms;
         let binding = root.binding;
+        let reply = if opened_reader_failure {
+            let id = crate::conversation_feedback::opened_reply_id(turn.exchange);
+            let message = crate::conversation_feedback::describe_reason(
+                reason.as_ref().context("opened failure reason absent")?,
+                false,
+            )
+            .2;
+            let reply = Turn {
+                id,
+                sequence: root.next_sequence,
+                role: Role::Assistant,
+                text: Some(message.to_owned()),
+                sources: vec![],
+                correction_of: None,
+                completion: None,
+                created_ms: turn.updated_ms,
+                ..turn.clone()
+            };
+            Self::validate_turn(&reply)?;
+            root.next_sequence = root
+                .next_sequence
+                .checked_add(1)
+                .context("sequence exhausted")?;
+            Some(self.envelope(
+                Namespace::Conversation,
+                id,
+                ExpectedHeads::default(),
+                Record::Turn(reply),
+                vec![],
+            )?)
+        } else {
+            None
+        };
         let updated = self.envelope(
             Namespace::Conversation,
             turn.id,
@@ -1341,6 +1409,7 @@ impl Ledger {
         )?;
         let mut records = vec![updated];
         records.extend(capture);
+        records.extend(reply);
         if let Some(reason) = reason {
             let id = Uuid::new_v5(
                 &Uuid::NAMESPACE_URL,
@@ -1846,12 +1915,66 @@ impl Ledger {
         token_count: Option<&TurnCounter<'_>>,
         media_available: impl Fn(&Media) -> bool,
     ) -> Result<ContextView> {
+        Self::context_records_with_feedback(
+            records,
+            selection,
+            budget,
+            token_count,
+            media_available,
+            false,
+        )
+    }
+
+    pub(crate) fn presentation_context(
+        &self,
+        conversation: Uuid,
+        budget: &ContextBudget,
+        token_count: impl Fn(&[Turn]) -> Result<usize>,
+    ) -> Result<ContextView> {
+        Self::context_records_with_feedback(
+            self.inspect(conversation, false)?,
+            None,
+            budget,
+            Some(&token_count),
+            |media| {
+                self.store
+                    .open_object(&ObjectRef {
+                        sha256: media.sha256.clone(),
+                        bytes: media.bytes,
+                    })
+                    .is_ok()
+            },
+            true,
+        )
+    }
+
+    fn context_records_with_feedback(
+        records: Vec<Record>,
+        selection: Option<TurnRange>,
+        budget: &ContextBudget,
+        token_count: Option<&TurnCounter<'_>>,
+        media_available: impl Fn(&Media) -> bool,
+        presentation: bool,
+    ) -> Result<ContextView> {
         let token_limit = Self::context_token_limit(selection, budget)?;
+        let mut feedback_exchanges = BTreeSet::new();
+        if presentation {
+            feedback_exchanges.extend(records.iter().filter_map(|record| match record {
+                Record::Turn(turn) if crate::conversation_feedback::is_opened_reply(turn) => {
+                    Some(turn.exchange)
+                }
+                _ => None,
+            }));
+        }
         let turns: Vec<Turn> = records
             .iter()
             .filter_map(|r| match r {
                 Record::Turn(t)
-                    if (t.outcome == Outcome::Completed || t.outcome == Outcome::Interpreted)
+                    if (t.outcome == Outcome::Completed
+                        || t.outcome == Outcome::Interpreted
+                        || (feedback_exchanges.contains(&t.exchange)
+                            && (crate::conversation_feedback::is_opened_reply(t)
+                                || (t.role == Role::User && t.outcome == Outcome::Failed))))
                         && selection.is_none_or(|range| {
                             t.sequence >= range.start && t.sequence < range.end_exclusive
                         }) =>

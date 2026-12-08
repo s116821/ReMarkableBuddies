@@ -511,6 +511,33 @@ impl Attempt {
         self.assistant = Some(self.load_turn(ledger, turn.id)?);
         Ok(())
     }
+    pub(super) fn fail_request(
+        &mut self,
+        ledger: &Ledger,
+        reason: AttemptReason,
+        opened: bool,
+    ) -> Result<()> {
+        if !opened {
+            return self.outcome(ledger, false, Outcome::Failed, reason);
+        }
+        anyhow::ensure!(
+            self.resident_answer.is_some() && self.assistant.is_none() && !self.is_selected(),
+            "opened Reader failure has no eligible exchange"
+        );
+        let mut turn = self.user.clone();
+        turn.outcome = Outcome::Failed;
+        turn.updated_ms = now()?;
+        ledger.record_opened_reader_failure(
+            crate::writer::stage(turn.exchange, "installed-submission-failure"),
+            ledger.expected(Namespace::Conversation, turn.conversation)?,
+            ledger.expected(Namespace::Conversation, turn.id)?,
+            turn.clone(),
+            reason,
+        )?;
+        self.user = turn;
+        Ok(())
+    }
+
     pub fn outcome(
         &mut self,
         ledger: &Ledger,
