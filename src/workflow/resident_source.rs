@@ -1254,8 +1254,9 @@ impl DevelopmentTargetLease<'_> {
         ensure!(self.steps < 512, "development render step bound");
         // An already-open answer can fail formatting before any input. Record the
         // pending write only when the renderer actually asks for its first step.
-        if let Some(before_input) = self.before_first_input.take() {
+        if let Some(before_input) = self.before_first_input.as_mut() {
             before_input()?;
+            self.before_first_input = None;
         }
         self.current()?;
         let result = self.owner.session.as_mut().unwrap().delivery(
