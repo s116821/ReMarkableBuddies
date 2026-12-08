@@ -165,7 +165,7 @@ based; operation call numbers are one based and span the whole scenario.
 | `llm` | Defaults to scripted/offline. Explicit live configuration is documented in local development setup. |
 | `personalization` | Optional version1 configured preference, default disabled/empty. Only verified ordinary Reader answer generation receives it; recognition and historical evidence remain separate. No running reload or native qualification is modeled. |
 | `name`, `mode` | Nonempty name; currently only `reader` executes. |
-| `pages` | Ordered pages. `{}` is blank. `image` loads a 768x1024 PNG; optional `text` and `strokes` add deterministic text or existing JSON pen paths. |
+| `pages` | Ordered pages. `{}` is blank. `image` loads a 768×1024 PNG or a 1404×1872 portrait RM2 PNG directly. Optional `text` and `strokes` use 768×1024 page coordinates for either size. |
 | `active_page` | Starting page, default zero. |
 | `verified_navigation` | Default false retains legacy delays; true models an already verified backend completion result, not native rendering proof. |
 | `iterations` | 1–100 bounded Reader iterations. Optional `page` models the user selecting a source between iterations. `wait_for_trigger` defaults false. |
@@ -203,7 +203,7 @@ technical PDF and handwriting inputs; existing pen-path fixtures can be overlaid
 | Navigation | Ordered pages, no implicit page at document end, 700 ms modeled swipe/transition; legacy completion retains caller waits, while verified completion skips them. |
 | Classification/header | Same pixel comparison and header crop; local in-memory cache substitutes for `/var/cache/reader-buddy`. |
 | Rendering | Deterministic bitmap lettering and line strokes; exact case/text in JSON, uppercase approximate lettering in PNG. Overflow is clipped visually but retained in the report. |
-| Model detail | Three overlapping strips from the simulated overview; these cannot replace full native-resolution vision evidence. |
+| Model detail | Three overlapping full-width strips use the supplied image resolution. A portrait RM2 input gives Reader three 1404×748 strips and a 768×1024 overview. |
 | Failures | Explicit deterministic faults; they do not establish physical input failure rates or framebuffer reliability. |
 
 Virtual time records requested waits, not CPU runtime, API latency or physical
