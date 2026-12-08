@@ -7,7 +7,9 @@ from pathlib import Path, PurePosixPath
 import runpy
 import tempfile
 
-from apk_contract import ORDINARY_BINARY, RM2_PROFILE, canonical, require
+from abi import verify_drive_client_id
+from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM1_BINARY, RM1_PROFILE,
+                          RM2_PROFILE, canonical, require)
 
 
 LICENSE = "usr/share/remarkable-buddies/LICENSE"
@@ -53,12 +55,16 @@ def prepare(source, build, bundle, tree):
     tree.mkdir()
     tree.chmod(0o755)
     epoch = build["source"]["epoch"]
-    layout = {LICENSE: 0o644, METADATA: 0o644}
+    maintenance = build["build"]["profile"] == RM1_PROFILE
+    metadata_root = PurePosixPath(RM1_BINARY).parent
+    license_path = str(metadata_root / "LICENSE") if maintenance else LICENSE
+    metadata_path = str(metadata_root / "build.json") if maintenance else METADATA
+    layout = {license_path: 0o644, metadata_path: 0o644}
     expected = {
-        LICENSE: copy_input(source / "LICENSE", tree / LICENSE, 65536, 0o644, epoch),
-        METADATA: copy_input(source / "build.json", tree / METADATA, 65536, 0o644, epoch),
+        license_path: copy_input(source / "LICENSE", tree / license_path, 65536, 0o644, epoch),
+        metadata_path: copy_input(source / "build.json", tree / metadata_path, 65536, 0o644, epoch),
     }
-    require((tree / METADATA).read_bytes() == canonical(build), "canonical build metadata")
+    require((tree / metadata_path).read_bytes() == canonical(build), "canonical build metadata")
     binary = build["binary"]
     if resident:
         tools = HERE / "rm2-resident"
@@ -77,9 +83,11 @@ def prepare(source, build, bundle, tree):
                         "resident payload input correspondence")
                 layout[path] = mode
     else:
-        layout[ORDINARY_BINARY] = 0o755
-        expected[ORDINARY_BINARY] = copy_input(source / "reader-buddy", tree / ORDINARY_BINARY,
-                                               134217728, 0o755, epoch)
+        path = RM1_BINARY if maintenance else ORDINARY_BINARY
+        layout[path] = 0o755
+        expected[path] = copy_input(source / "reader-buddy", tree / path, 134217728, 0o755, epoch)
+        if maintenance:
+            verify_drive_client_id(tree / path, build["build"]["environment"][DRIVE_CLIENT_ID_ENV])
     require(expected[binary["path"]] == {"bytes": binary["bytes"], "sha256": binary["sha256"]},
             "actual executable identity")
     for directory in directories(layout):

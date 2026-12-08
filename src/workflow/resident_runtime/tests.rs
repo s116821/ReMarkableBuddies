@@ -20,6 +20,24 @@ impl Fixture {
         }
         Self(path)
     }
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn reader_opening(
+        &self,
+        document: StoreUuid,
+        source: StoreUuid,
+        target: Option<StoreUuid>,
+    ) -> (PathBuf, PathBuf) {
+        fs::write(
+            self.0.join("reader-opening.json"),
+            serde_json::to_vec(&(document, source, target)).unwrap(),
+        )
+        .unwrap();
+        (
+            self.0.join("reader-opening-position"),
+            self.0.join("reader-opening-observed"),
+        )
+    }
+
     fn store(&self) -> Arc<Store> {
         Arc::new(
             Store::open(StorePaths {

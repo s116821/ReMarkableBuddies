@@ -53,6 +53,7 @@ jobs:
         env:
           TAG: ${{ steps.freeze.outputs.tag }}
           SHA: ${{ steps.freeze.outputs.sha }}
+          REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID: ${{ vars.REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID }}
       - name: Build bounded resident bootstrap diagnostics for qualification
         if: ${{ !inputs.release }}
         env:

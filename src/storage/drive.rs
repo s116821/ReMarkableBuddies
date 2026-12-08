@@ -14,6 +14,8 @@ use std::{
 pub mod slot;
 
 pub const APP_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+pub(crate) const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+pub(crate) const DRIVE_API: &str = "https://www.googleapis.com/drive/v3";
 const CHUNK: usize = 256 * 1024;
 
 #[derive(Serialize, Deserialize)]
@@ -30,7 +32,7 @@ pub struct Credentials {
     pub collection: Uuid,
 }
 impl Credentials {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         ensure!(
             self.credential_version == 1
                 && !self.access_token.trim().is_empty()
@@ -44,6 +46,18 @@ impl Credentials {
             "Drive grant binding missing"
         );
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn binding_digest(&self) -> String {
+        digest(
+            &serde_json::to_vec(&(
+                &self.client_id,
+                &self.account_permission_id,
+                self.collection,
+            ))
+            .expect("string tuple serialization"),
+        )
     }
 }
 
@@ -206,14 +220,39 @@ pub(crate) fn id(value: &str) -> Result<()> {
     );
     Ok(())
 }
-fn json_response(mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
+#[cfg(target_os = "linux")]
+pub(crate) fn response_read_error(error: ureq::Error) -> anyhow::Error {
+    match error {
+        ureq::Error::Io(_)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::HostNotFound => {
+            std::io::Error::other("Drive connection or response interrupted").into()
+        }
+        _ => anyhow::anyhow!("Drive response read failed"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn consent_json_response(response: ureq::http::Response<ureq::Body>) -> Result<Value> {
+    json_response_with(response, response_read_error)
+}
+
+fn json_response(response: ureq::http::Response<ureq::Body>) -> Result<Value> {
+    json_response_with(response, |_| anyhow::anyhow!("Drive response read failed"))
+}
+
+fn json_response_with(
+    mut response: ureq::http::Response<ureq::Body>,
+    read_error: impl FnOnce(ureq::Error) -> anyhow::Error,
+) -> Result<Value> {
     check(&mut response)?;
     let bytes = response
         .body_mut()
         .with_config()
         .limit(MAX_METADATA as u64)
         .read_to_vec()
-        .map_err(|_| anyhow::anyhow!("Drive response read failed"))?;
+        .map_err(read_error)?;
     parse(&bytes)
 }
 fn check(response: &mut ureq::http::Response<ureq::Body>) -> Result<()> {
@@ -269,9 +308,9 @@ impl GoogleDrive {
             agent,
             credential_path,
             credentials,
-            api: "https://www.googleapis.com/drive/v3".into(),
+            api: DRIVE_API.into(),
             upload_api: "https://www.googleapis.com/upload/drive/v3".into(),
-            token_url: "https://oauth2.googleapis.com/token".into(),
+            token_url: TOKEN_URL.into(),
         })
     }
     fn token(&mut self) -> Result<String> {
