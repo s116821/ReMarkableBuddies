@@ -48,7 +48,19 @@ impl Dispatch<'_> {
             source,
         };
         let composer_bound = submitted.composer_visit().is_some();
-        let before = if scope.submitted_page_changed(&submitted, page.observe_source())? {
+        let observed = page.observe_source();
+        if let (true, Ok(current)) = (composer_bound, &observed) {
+            // The editor binds the draft to its page. Adopt a new notebook order
+            // only when every other part of the observation still matches.
+            let reordered = SourceObservation {
+                order_revision: current.order_revision.clone(),
+                ..scope.source.clone()
+            };
+            if &reordered == current {
+                scope.source = reordered;
+            }
+        }
+        let before = if scope.submitted_page_changed(&submitted, observed)? {
             None
         } else {
             match scope.submitted_foreground(composer_bound, page.observe())? {
@@ -340,15 +352,6 @@ impl RequestScope {
         let Some(current) = self.submitted_foreground(origin.is_some(), observation)? else {
             return Ok(true);
         };
-        // A bound draft still belongs to this unchanged page if its position
-        // in the notebook changed between pressing Submit and showing the question.
-        if origin.is_some()
-            && same_page_visit(&self.source, &current)
-            && self.source.content_revision == current.content_revision
-            && self.source.evidence_procedure == current.evidence_procedure
-        {
-            return Ok(false);
-        }
         let changed = self.confirms_foreground_change(origin.is_some(), &current);
         ensure!(current == self.source || changed, "request visit changed");
         Ok(changed)
