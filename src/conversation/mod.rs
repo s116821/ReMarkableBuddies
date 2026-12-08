@@ -1190,14 +1190,16 @@ impl Ledger {
         reason: AttemptReason,
     ) -> Result<WriteResult> {
         ensure!(
-            turn.role == Role::User
-                && turn.mode == Mode::Reader
+            turn.mode == Mode::Reader
                 && turn.outcome == Outcome::Failed
                 && matches!(
-                    reason,
-                    AttemptReason::NoSelection
-                        | AttemptReason::TranscriptionDisagreement
-                        | AttemptReason::ProviderFailure
+                    (&turn.role, &reason),
+                    (
+                        Role::User,
+                        AttemptReason::NoSelection
+                            | AttemptReason::TranscriptionDisagreement
+                            | AttemptReason::ProviderFailure
+                    ) | (Role::Assistant, AttemptReason::NativeOutputUnavailable)
                 ),
             "invalid opened Reader failure"
         );
@@ -1362,11 +1364,9 @@ impl Ledger {
         let binding = root.binding;
         let reply = if opened_reader_failure {
             let id = crate::conversation_feedback::opened_reply_id(turn.exchange);
-            let message = crate::conversation_feedback::describe_reason(
+            let message = crate::conversation_feedback::opened_reader_message(
                 reason.as_ref().context("opened failure reason absent")?,
-                false,
-            )
-            .2;
+            );
             let reply = Turn {
                 id,
                 sequence: root.next_sequence,

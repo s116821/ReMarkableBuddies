@@ -63,6 +63,18 @@ pub enum ResidentOutputText<'a> {
     },
 }
 
+/// The formatted answer cannot be entered by this page writer. No input was sent.
+#[derive(Debug)]
+pub(super) struct ReaderTextUnavailable;
+
+impl std::fmt::Display for ReaderTextUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reader answer cannot be displayed in full")
+    }
+}
+
+impl std::error::Error for ReaderTextUnavailable {}
+
 pub(super) fn format_reader_feedback(question: Option<&str>, message: &str) -> String {
     question.map_or_else(
         || format!("A: {message}\n"),
