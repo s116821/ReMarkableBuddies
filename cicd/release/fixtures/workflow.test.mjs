@@ -29,6 +29,8 @@ test('strict package build inputs require deliberate manual execution and normal
   }
   const build = steps.find(s => /apk_build_inputs.py/.test(s.run ?? ''));
   assert(build);
+  assert.equal(w.on.workflow_dispatch.inputs.google_desktop_client_id.required, false);
+  assert.equal(build.env.REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID, expr('inputs.google_desktop_client_id'));
   assert.match(build.run, /--source-sha "\$RELEASE_SHA"/);
   assert.match(build.run, /--producer-sha "\$PRODUCER_SHA"/);
   for (const step of steps) {
@@ -71,6 +73,8 @@ test('native bootstrap diagnostics stay outside official release inventory', () 
   assert.match(compile.run, /--example resident_bootstrap_observer --features development-resident-bootstrap/);
   assert.match(compile.run, /sha256sum resident_bootstrap_observer resident_bootstrap_control/);
   const applicationBuild = build.steps.find(s => /cicd\/release\/build.py build/.test(s.run ?? ''));
+  assert.equal(applicationBuild.env.REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID,
+    expr('vars.REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID'));
   assert.ok(!JSON.stringify(applicationBuild).includes('development-resident-bootstrap'));
   assert.ok(!pipeline.jobs.release.steps.some(s => JSON.stringify(s).includes('resident-observer')));
   assert.ok(build.steps.indexOf(compile) > build.steps.findIndex(s => /cicd\/release\/build.py build/.test(s.run ?? '')));
