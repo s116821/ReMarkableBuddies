@@ -14,6 +14,10 @@ on:
         description: Exact selected full Buddy release commit
         type: string
         required: true
+      google_desktop_client_id:
+        description: Optional approved public Google Desktop client ID
+        type: string
+        required: false
 permissions:
   contents: read
 jobs:
@@ -64,6 +68,8 @@ jobs:
           docker pull ghcr.io/cross-rs/armv7-unknown-linux-gnueabihf@sha256:1ab143450cd888657baa3563ad663203bc5887629e338ef77718ef515d56fb7a
           docker pull ghcr.io/cross-rs/aarch64-unknown-linux-gnu@sha256:99294ae75048aa07d00bb4f1a18a017e0812ff25753768d21d5938bf7562b40a
       - name: Produce strict build inputs without APK or signing
+        env:
+          REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID: ${{ inputs.google_desktop_client_id }}
         run: |
           python producer/cicd/release/apk_build_inputs.py \
             --source "$GITHUB_WORKSPACE/release-source" --source-sha "$RELEASE_SHA" --tag "$RELEASE_TAG" \

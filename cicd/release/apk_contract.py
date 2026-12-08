@@ -17,6 +17,7 @@ RM2_SDK_SHA='a0c6480be6785480c2e0da76a3c06697a18efae4'
 RM2_BUNDLE_SHA='f9c4b44b9baf281bc47c74470ddd8d098853e79383e9323e5ff02ef2846fb477'
 RM2_BINARY='home/root/.local/lib/remarkable-buddies/reader-buddy'
 ORDINARY_BINARY='usr/bin/reader-buddy'
+DRIVE_CLIENT_ID_ENV='REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID'
 
 class Refusal(ValueError): pass
 
@@ -34,6 +35,18 @@ def exact(value,keys):
 def integer(value,minimum,maximum): return type(value) is int and minimum<=value<=maximum
 
 def digest(value,pattern=HEX64): return isinstance(value,str) and pattern.fullmatch(value)
+
+def valid_drive_client_id(value):
+ return isinstance(value,str) and len(value)<=256 and re.fullmatch(r'[A-Za-z0-9_-]+\.apps\.googleusercontent\.com',value) is not None
+
+def drive_client_build_input(environment):
+ """Normalize an unset workflow value and retain only the approved public input."""
+ client_id=environment.get(DRIVE_CLIENT_ID_ENV,'')
+ if client_id=='':
+  environment.pop(DRIVE_CLIENT_ID_ENV,None)
+  return {}
+ require(valid_drive_client_id(client_id),'invalid public Google Desktop client ID')
+ return {DRIVE_CLIENT_ID_ENV:client_id}
 
 def validate_build(value):
  exact(value,['schema','evidence','eligibility','source','target','sdk','cargo','toolchain','build','binary'])
@@ -54,8 +67,13 @@ def validate_build(value):
  tools=value['toolchain'];exact(tools,['rustc_release','rustc_commit','rustc_host','cross_version','cross_binary_sha256','image_digest','build_configuration_sha256'])
  require(all(ascii_text(tools[k],128) for k in ['rustc_release','rustc_host','cross_version']) and (tools['rustc_commit'] is None or digest(tools['rustc_commit'],HEX40)) and all(digest(tools[k]) for k in ['cross_binary_sha256','build_configuration_sha256']) and isinstance(tools['image_digest'],str) and tools['image_digest'].startswith('sha256:') and digest(tools['image_digest'][7:]),'toolchain')
  build=value['build'];exact(build,['argv','environment','profile','source_build_helper_sha256'])
- exact(build['environment'],['RUSTFLAGS','CFLAGS','CXXFLAGS','CPPFLAGS','LDFLAGS'])
- require(all(isinstance(v,str) and len(v)<=1024 and all(32<=ord(c)<127 for c in v) for v in build['environment'].values()),'environment')
+ environment=build['environment']
+ require(isinstance(environment,dict),'environment')
+ overrides={key:val for key,val in environment.items() if key!=DRIVE_CLIENT_ID_ENV}
+ exact(overrides,['RUSTFLAGS','CFLAGS','CXXFLAGS','CPPFLAGS','LDFLAGS'])
+ require(all(isinstance(v,str) and len(v)<=1024 and all(32<=ord(c)<127 for c in v) for v in overrides.values()),'environment')
+ if DRIVE_CLIENT_ID_ENV in environment:
+  require(valid_drive_client_id(environment[DRIVE_CLIENT_ID_ENV]),'invalid public Google Desktop client ID')
  require(isinstance(build['argv'],list) and len(build['argv'])<=64 and all(ascii_text(a,256) for a in build['argv']) and digest(build['source_build_helper_sha256']),'build command')
  resident=build['profile']==RM2_PROFILE
  require(resident==(RM2_FEATURE in cargo['features']),'resident Cargo feature/profile')
