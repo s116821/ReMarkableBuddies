@@ -494,8 +494,9 @@ pub fn run_file(path: &Path) -> Result<Report> {
     save_reader(&scenario, path.parent().unwrap_or_else(|| Path::new(".")))
 }
 fn save_reader(scenario: &Scenario, root: &Path) -> Result<Report> {
-    let run = execute(scenario, root)?;
     let output = root.join(&scenario.output);
+    protect_source_images(scenario, root, &output)?;
+    let run = execute(scenario, root)?;
     std::fs::create_dir_all(&output)?;
     for (index, image) in run.images.iter().enumerate() {
         image.save(output.join(format!("page-{index}.png")))?;
@@ -511,6 +512,36 @@ fn save_reader(scenario: &Scenario, root: &Path) -> Result<Report> {
         run.report.assertion_failures.join("; ")
     );
     Ok(run.report)
+}
+
+fn protect_source_images(scenario: &Scenario, root: &Path, output: &Path) -> Result<()> {
+    let mut destinations = std::collections::HashSet::new();
+    let page_names = (0..scenario.pages.len()).map(|index| format!("page-{index}.png"));
+    for name in page_names.chain(std::iter::once(String::from("report.json"))) {
+        match same_file::Handle::from_path(output.join(name)) {
+            Ok(file) => {
+                destinations.insert(file);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if !destinations.is_empty() {
+        for image in scenario
+            .pages
+            .iter()
+            .filter_map(|page| page.image.as_ref())
+            .chain(&scenario.header_image)
+        {
+            let input = root.join(image);
+            ensure!(
+                !destinations.contains(&same_file::Handle::from_path(&input)?),
+                "Simulator output would overwrite source image {}",
+                input.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 enum ParsedScenario {

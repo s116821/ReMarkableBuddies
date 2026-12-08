@@ -418,6 +418,30 @@ fn landscape_page_reports_accepted_sizes_before_calling_the_provider() {
 }
 
 #[test]
+fn report_cannot_replace_a_source_image_even_through_a_hard_link() {
+    let path = directory();
+    let source = path.join("source.png");
+    image::GrayImage::new(1404, 1872).save(&source).unwrap();
+    let before = std::fs::read(&source).unwrap();
+    std::fs::hard_link(&source, path.join("page-1.png")).unwrap();
+    let mut value = fixture();
+    value["pages"][0]["image"] = "source.png".into();
+    value["output"] = ".".into();
+    let output = invoke(
+        &path,
+        &value,
+        "http://127.0.0.1:1",
+        "local-test-secret-not-real",
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("would overwrite source image"), "{error}");
+    assert_eq!(std::fs::read(source).unwrap(), before);
+    assert!(!path.join("report.json").exists());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn call_limit_prevents_second_request_and_retains_report() {
     let path = directory();
     let (endpoint, handle) = server(vec![replies().remove(0)], false);
