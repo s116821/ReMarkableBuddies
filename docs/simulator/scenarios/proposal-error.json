@@ -9,11 +9,11 @@
     "operations": {
       "line": 0,
       "previous": 0,
-      "capture": 1,
-      "next": 0,
+      "capture": 3,
+      "next": 1,
       "text": 0
     },
-    "active_page": 0,
+    "active_page": 1,
     "errors": [
       "Scripted model error: proposal unavailable"
     ],
@@ -22,7 +22,7 @@
       "1": 0
     },
     "failure_codes": {
-      "0": [
+      "1": [
         "Provider"
       ]
     }
