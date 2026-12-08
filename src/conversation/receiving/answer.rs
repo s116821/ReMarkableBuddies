@@ -743,7 +743,13 @@ pub(crate) fn render_references(draft: &AnswerDraft) -> Result<String> {
         })
         .collect::<Result<Vec<_>>>()?;
     references.sort_by_key(|(offset, _)| *offset);
-    let mut text = draft.text().to_owned();
+    // The tablet enters one Return per line break.
+    let body = draft.text();
+    let mut text = if body.contains('\r') {
+        body.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        body.to_owned()
+    };
     if !references.is_empty() {
         text.push_str(REFERENCES_HEADING);
         for (_, reference) in references {
