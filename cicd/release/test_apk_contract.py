@@ -1,8 +1,10 @@
 """Synthetic parser controls, never executable/source-build qualification."""
 import copy,json,unittest
-from apk_contract import (RM2_BINARY,RM2_BUNDLE_SHA,RM2_FEATURE,RM2_PROFILE,RM2_SDK_SHA,
+from apk_contract import (DRIVE_CLIENT_ID_ENV,RM2_BINARY,RM2_BUNDLE_SHA,RM2_FEATURE,RM2_PROFILE,RM2_SDK_SHA,
                           SDK_REPOSITORY,canonical,dependencies,parse_build,tags,verify_tags,
                           Refusal,REPOSITORY)
+
+PUBLIC_TEST_ID='synthetic-release-check.apps.googleusercontent.com'
 
 def specimen():
  return dict(schema=1,evidence='developer-source-build',eligibility='not-qualified',
@@ -16,6 +18,20 @@ def specimen():
 class Serialization(unittest.TestCase):
  def test_exact_roundtrip(self):
   value=specimen();self.assertEqual(parse_build(canonical(value)),value)
+ def test_public_client_id_is_the_only_optional_environment_field(self):
+  value=specimen()
+  environment=value['build']['environment']
+  environment[DRIVE_CLIENT_ID_ENV]=PUBLIC_TEST_ID
+  self.assertEqual(parse_build(canonical(value)),value)
+  self.assertEqual(tags(value,0),tags(specimen(),0))
+  for invalid in ['', ' '+PUBLIC_TEST_ID, 'looks-like-a-secret', 'x'*256+PUBLIC_TEST_ID]:
+   environment[DRIVE_CLIENT_ID_ENV]=invalid
+   with self.subTest(invalid=invalid),self.assertRaisesRegex(Refusal,'invalid public Google Desktop client ID'):
+    canonical(value)
+  del environment[DRIVE_CLIENT_ID_ENV]
+  environment['OTHER_INPUT']='unexpected'
+  with self.assertRaisesRegex(Refusal,'exact object members'):
+   canonical(value)
  def test_noncanonical_and_duplicate(self):
   raw=canonical(specimen())
   for changed in [raw.replace(b'"schema":1',b'"schema":1,"schema":1'),raw.replace(b'"schema":1',b'"schema":1.0'),raw.replace(b'\n',b'\r\n'),b' '+raw]:

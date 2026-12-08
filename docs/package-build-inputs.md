@@ -21,6 +21,18 @@ The build-only entry is `cicd/release/apk_build_inputs.py`. It requires explicit
 and external to all three checkouts. It builds ARMv7 resident then ordinary
 AArch64, using the existing producer rather than a new compiler wrapper.
 
+For a source release that supports tablet-owned Drive consent, the optional
+`google_desktop_client_id` workflow input supplies the approved public Google
+Desktop OAuth client ID to both builds. The CLI takes the same public input
+through `REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID`. The ordinary release
+workflow reads a repository variable of that name. Omitting the input preserves
+the previous build and receipt shape. Both producers require the selected ID
+to be present in each executable before completing its receipt. The strict
+input records bind the ID across both targets, and ordinary release provenance
+records it under `toolchain.build_environment`. Users connect their own Google
+Drive through Manager and approve access for the connected tablet in their
+browser using the app's registration.
+
 Each target emits `reader-buddy`, canonical `build.json` and retained
 `private-evidence.json`. `build-input-receipt.json` is exclusively published only
 after both targets and their exact hashes/source/SDK/profile correspondence

@@ -3,8 +3,9 @@ import argparse
 import json
 import stat
 from pathlib import Path
+from abi import verify_drive_client_id
 from apk_builder import copy_verified
-from apk_contract import (HEX40, REPOSITORY, RM2_FEATURE, RM2_SDK_SHA,
+from apk_contract import (DRIVE_CLIENT_ID_ENV, HEX40, REPOSITORY, RM2_FEATURE, RM2_SDK_SHA,
                           canonical, parse_build, require, stable)
 from apk_source_build import build, sha, source_git, source_snapshot, sdk_release_source
 
@@ -51,6 +52,7 @@ def _verify(directory, tag, commit, producer_commit, completion):
     require(set(receipt['files']) == {f'{arch}/{name}' for arch, _ in TARGETS for name in MEMBERS}, 'completion inventory')
     sdk = None
     sdk_proof = None
+    drive_client_id = None
     for arch, target in TARGETS:
         folder = directory / arch
         require(not folder.is_symlink() and folder.is_dir() and names(folder, 3) == set(MEMBERS), 'target input inventory')
@@ -74,6 +76,14 @@ def _verify(directory, tag, commit, producer_commit, completion):
         require(sdk is None or sdk == current_sdk, 'cross-target SDK changed')
         sdk = current_sdk
         evidence = json.loads(read_regular(folder / 'private-evidence.json', MAX_EVIDENCE))
+        client_id = metadata['build']['environment'].get(DRIVE_CLIENT_ID_ENV)
+        recorded = evidence.get('recorded_environment', {})
+        require(isinstance(recorded, dict) and
+                (DRIVE_CLIENT_ID_ENV in recorded) == (client_id is not None) and
+                recorded.get(DRIVE_CLIENT_ID_ENV) == client_id, 'public Drive client ID evidence changed')
+        require(arch == TARGETS[0][0] or client_id == drive_client_id, 'cross-target public Drive client ID changed')
+        drive_client_id = client_id
+        verify_drive_client_id(folder / 'reader-buddy', client_id)
         proof = evidence.get('sdk_release_source')
         require(isinstance(proof, dict) and proof.get('manifest_sha256') == sdk['manifest_sha256'], 'retained SDK proof required')
         require(sdk_proof is None or sdk_proof == proof, 'cross-target SDK release proof changed')
