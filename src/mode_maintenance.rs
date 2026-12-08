@@ -318,21 +318,20 @@ pub fn run(
     if operation == Operation::DriveCredential {
         return drive_credential::run(input, config_path, stdin);
     }
-    if operation == Operation::ReadIsolatedBackup {
-        let admitted = match admit_isolated_backup_read(
-            operation,
-            input,
-            config_path,
-            stdin,
-            isolated_provision::installed_eligible(),
-        ) {
-            Ok(admitted) => admitted,
-            Err(report) => return *report,
-        };
+    if matches!(
+        operation,
+        Operation::ReadIsolatedBackup | Operation::DownloadIsolatedBackup
+    ) {
+        // This dispatcher only writes reports. Linux download streams enter
+        // through write_backup_cli_with; other callers still validate input.
+        let eligible =
+            operation == Operation::ReadIsolatedBackup && isolated_provision::installed_eligible();
+        let admitted =
+            match admit_isolated_backup_read(operation, input, config_path, stdin, eligible) {
+                Ok(admitted) => admitted,
+                Err(report) => return *report,
+            };
         return admitted.read(storage::drive::GoogleDrive::open_installed_isolated);
-    }
-    if operation == Operation::DownloadIsolatedBackup {
-        return Report::new(operation, Status::Unsupported);
     }
     run_with_provision(
         operation,

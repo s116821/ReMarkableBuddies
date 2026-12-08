@@ -111,6 +111,39 @@ fn connected_backup_read_honors_the_installed_provider_gate_and_fixed_stdin() {
     }
 }
 
+#[test]
+fn report_only_backup_download_validates_and_preserves_unqualified_receipt() {
+    let operation = Uuid::new_v4();
+    let mut request = json!({
+        "control_version":1, "operation":operation, "action":"download",
+        "expected_mode":{"actor":Uuid::new_v4(),"sha256":"1".repeat(64)},
+        "budget_ms":10_000, "revision":"2".repeat(64),
+    });
+    // The non-Linux CLI uses this report-only dispatcher.
+    let write = |request: &Value| {
+        let bytes = serde_json::to_vec(request).unwrap();
+        report_value(run(
+            Operation::DownloadIsolatedBackup,
+            Some(Path::new("-")),
+            None,
+            &mut bytes.as_slice(),
+        ))
+    };
+    let invalid = write(&request);
+    assert_eq!(invalid["status"], "invalid-input");
+    assert!(invalid.get("isolated_backup_read").is_none());
+    request["marker_sha256"] = json!("3".repeat(64));
+    let refused = write(&request);
+    assert_eq!(refused["operation"], "download-isolated-backup");
+    assert_eq!(refused["status"], "unsupported");
+    assert_eq!(
+        refused["isolated_backup_read"],
+        json!({
+            "action":"download", "operation":operation, "outcome":"provider-binding-unqualified"
+        })
+    );
+}
+
 #[cfg(target_os = "linux")]
 mod download {
     use super::*;
