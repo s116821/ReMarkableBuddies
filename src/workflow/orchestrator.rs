@@ -220,6 +220,27 @@ impl<M: LLMEngine> Orchestrator<M> {
                 } => self.run_resident_writer_refinement(&request, &capture, require_current_draft),
             };
         }
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let opened = if self.workflow.uses_installed_reader_history() {
+            match &acquired {
+                super::AcquiredEvidence::ResidentHistorical(capture) => {
+                    Some(self.open_installed_reader(capture)?)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let mut attempt = if let Some(binding) = opened {
+            use anyhow::Context;
+            let conversation = binding.receipt().conversation;
+            Attempt::prepare_with_resident_association(&self.ledger, acquired, Some(binding))
+                .with_context(|| format!("prepare opened Reader conversation {conversation}"))?
+        } else {
+            Attempt::prepare(&self.ledger, acquired)?
+        };
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let mut attempt = Attempt::prepare(&self.ledger, acquired)?;
         let result = self.run_prepared(&mut attempt);
         match &result {
@@ -454,23 +475,43 @@ impl<M: LLMEngine> Orchestrator<M> {
             .blocked_unbound_insertion()
     }
 
-    fn run_prepared(&mut self, attempt: &mut Attempt) -> Result<()> {
-        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        if attempt.resident_output() && attempt.resident_answer.is_none() {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn open_installed_reader(
+        &mut self,
+        capture: &crate::conversation::ResidentSourceCapture,
+    ) -> Result<crate::conversation::HistoricalPageAssociation> {
+        use crate::storage::Uuid;
+
+        self.workflow.check_request_progress()?;
+        let association = self.ledger.resident_answer_association(capture)?;
+        let conversation = if let Some(binding) = &association {
+            binding.receipt().conversation
+        } else {
             if let Some(original) = self.blocked_unbound_insertion() {
-                self.workflow.check_request_progress()?;
-                attempt.outcome(
-                    &self.ledger,
-                    false,
-                    Outcome::Failed,
-                    AttemptReason::NativeOutputUnavailable,
-                )?;
                 anyhow::bail!(
                     "Reader cannot insert an answer page until original operation {} is reconciled",
                     original.0
                 );
             }
-        }
+            let conversation = Uuid::new_v4();
+            let created_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?;
+            self.ledger
+                .create(conversation, Uuid::new_v4(), created_ms)?;
+            conversation
+        };
+        self.workflow.open_installed_reader_page(
+            &self.ledger,
+            conversation,
+            association.as_ref(),
+            capture.original_capture(),
+        )
+    }
+
+    fn run_prepared(&mut self, attempt: &mut Attempt) -> Result<()> {
+        self.workflow.check_request_progress()?;
         let personalization = self.personalization.clone();
         let images = attempt.images(&self.ledger)?;
         let screenshot_png_data = images
@@ -480,10 +521,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let encoded: Vec<String> = images.iter().map(|bytes| STANDARD.encode(bytes)).collect();
         let screenshot_base64 = &encoded[0];
 
-        self.workflow.check_request_progress()?;
-
-        // Step 3: Propose a question and answer, then independently verify
-        // the question before navigating or writing:
+        // Analyze the retained source and independently verify the question:
         // - Detect outlined or highlighted region
         // - Extract question text
         // - Generate answer

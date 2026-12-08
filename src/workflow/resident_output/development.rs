@@ -606,6 +606,18 @@ impl NativeOutputBackend {
 }
 
 impl ResidentOutputBackend for NativeOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn bind_opened_page(
+        &mut self,
+        ledger: &Ledger,
+        conversation: Uuid,
+        target: &ReaderFacts,
+    ) -> Result<()> {
+        self.pin.current()?;
+        self.bind(ledger, conversation, target, true, None)?;
+        Ok(())
+    }
+
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
         self.pin.current()?;
         Ok(self.plan.as_ref().and_then(|plan| {

@@ -94,7 +94,28 @@ if mode == "reconnect-source-handoff-indeterminate-successor":
     source_order.append(uuid.uuid4().bytes)
 elif mode == "reconnect-source-handoff-indeterminate-last-page":
     source_order.insert(0, uuid.uuid4().bytes)
-source_facts = uuid.uuid4().bytes + source_page + struct.pack(">H", len(source_order)) + b"".join(source_order)
+source_document = uuid.uuid4().bytes
+opening_fixture = root.parent / "reader-opening.json"
+opening_target = None
+position = root.parent / "reader-opening-position"
+observed_target = root.parent / "reader-opening-observed"
+if opening_fixture.is_file():
+    import json
+    document_id, source_id, target_id = json.loads(opening_fixture.read_text())
+    source_document, source_page = uuid.UUID(document_id).bytes, uuid.UUID(source_id).bytes
+    opening_target = uuid.UUID(target_id).bytes if target_id else None
+    source_order = [source_page] + ([opening_target] if opening_target else [])
+
+def page_facts(page, order):
+    return source_document + page + struct.pack(">H", len(order)) + b"".join(order)
+
+source_facts = page_facts(source_page, source_order)
+current_order = source_order
+
+def current_facts():
+    if opening_target is not None and position.is_file():
+        return page_facts(opening_target, current_order)
+    return page_facts(source_page, current_order)
 while True:
     peer, _ = listener.accept()
     # The companion-startup fixture must outlive its five-second readiness
@@ -170,6 +191,14 @@ while True:
                     response[146] ^= 1
                 send(response)
                 continue
+            if mode == "reconnect-source-handoff-open-first" and request[202:204] == b"\x02\x01":
+                assert opening_target is None and request[204:-16] == source_facts
+                opening_target = request[-16:]
+                assert opening_target != source_page
+                current_order = [source_page, opening_target]
+                position.touch()
+                send(request[:202] + b"\x03" + digest + b"\x01" + current_facts())
+                continue
             if mode in ("reconnect-source-handoff-current-rejected", "reconnect-source-handoff-current-indeterminate") and request[202:204] == b"\x02\x01":
                 assert request[204:-16] == source_facts and request[-16:] != source_page
                 reply = b"\x03\x02" if mode.endswith("-rejected") else b"\x04"
@@ -183,7 +212,10 @@ while True:
                 send(request[:202] + b"\x03" + digest + reply)
                 continue
             if mode.startswith("reconnect-source-handoff") and request[202:204] == b"\x02\x00":
-                send(request[:202] + b"\x03" + digest + b"\x00" + source_facts)
+                facts = current_facts()
+                if opening_target is not None and facts[16:32] == opening_target:
+                    observed_target.write_text(str(uuid.UUID(bytes=opening_target)))
+                send(request[:202] + b"\x03" + digest + b"\x00" + facts)
                 continue
             if request[202:204] in (b"\x02\x05", b"\x02\x06"):
                 # Independent owned PNG encoder, not a native Reader model.
@@ -191,7 +223,7 @@ while True:
                 facts = request[204:]
                 assert not visual or not facts
                 if mode.startswith("reconnect-source-handoff"):
-                    assert facts == source_facts
+                    assert facts == current_facts()
                 (root / "capture-received").touch()
                 if mode in ("reconnect-capture-cancel", "reconnect-capture-timeout") and count == 1:
                     assert peer.recv(1) == b""
