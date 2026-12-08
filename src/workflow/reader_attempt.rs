@@ -521,10 +521,24 @@ impl Attempt {
             return self.outcome(ledger, false, Outcome::Failed, reason);
         }
         anyhow::ensure!(
-            self.resident_answer.is_some() && self.assistant.is_none() && !self.is_selected(),
+            self.resident_answer.is_some() && !self.is_selected(),
             "opened Reader failure has no eligible exchange"
         );
-        let mut turn = self.user.clone();
+        let original = match (&mut self.assistant, &reason) {
+            (Some(answer), AttemptReason::NativeOutputUnavailable)
+                if answer.outcome == Outcome::Generated =>
+            {
+                answer
+            }
+            (
+                None,
+                AttemptReason::NoSelection
+                | AttemptReason::TranscriptionDisagreement
+                | AttemptReason::ProviderFailure,
+            ) => &mut self.user,
+            _ => anyhow::bail!("opened Reader failure has no eligible turn"),
+        };
+        let mut turn = original.clone();
         turn.outcome = Outcome::Failed;
         turn.updated_ms = now()?;
         ledger.record_opened_reader_failure(
@@ -534,7 +548,7 @@ impl Attempt {
             turn.clone(),
             reason,
         )?;
-        self.user = turn;
+        *original = turn;
         Ok(())
     }
 

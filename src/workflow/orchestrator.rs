@@ -517,7 +517,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         if opened && !self.workflow.input_failed() && !self.workflow.runtime_failed() {
             use super::resident_output::{ResidentOutputOutcome, ResidentOutputText};
 
-            let message = crate::conversation_feedback::describe_reason(&reason, false).2;
+            let message = crate::conversation_feedback::opened_reader_message(&reason);
             let result = self.workflow.render_resident_answer(
                 &self.ledger,
                 attempt.user.conversation,
@@ -715,6 +715,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                     Ok(())
                 },
             );
+            if installed
+                && !output_started
+                && rendered
+                    .as_ref()
+                    .is_err_and(|error| error.is::<super::resident_output::ReaderTextUnavailable>())
+            {
+                return self.fail_reader_request(attempt, AttemptReason::NativeOutputUnavailable);
+            }
             let recorded = match &rendered {
                 Ok(super::resident_output::ResidentOutputOutcome::Unavailable) => attempt.outcome(
                     &self.ledger,

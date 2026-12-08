@@ -1105,6 +1105,7 @@ impl ResidentSourceOwner {
             return Ok(Outcome::Unavailable);
         }
         let opened_binding = saved.map(|opened| opened.binding.clone());
+        let opened_answer = opened_binding.is_some() && !feedback;
         let PlacedOutput {
             target,
             runtime,
@@ -1147,7 +1148,9 @@ impl ResidentSourceOwner {
         }
         let observed = self.output_observe(health, end)?;
         exact(&observed, &target)?;
-        before_effect()?;
+        if !opened_answer {
+            before_effect()?;
+        }
         admitted_progress(end, || self.progress(health))?;
         let mut renderer = backend.renderer(
             ledger,
@@ -1191,6 +1194,7 @@ impl ResidentSourceOwner {
             runtime,
             end,
             steps: 0,
+            before_first_input: opened_answer.then_some(before_effect),
         };
         let render_started = Instant::now();
         renderer.render_output(text, &mut lease)?;
@@ -1226,6 +1230,7 @@ pub struct DevelopmentTargetLease<'a> {
     runtime: RuntimeIdentity,
     end: Instant,
     steps: usize,
+    before_first_input: Option<&'a mut dyn FnMut() -> Result<()>>,
 }
 impl DevelopmentTargetLease<'_> {
     pub fn current(&mut self) -> Result<()> {
@@ -1247,6 +1252,12 @@ impl DevelopmentTargetLease<'_> {
         action: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         ensure!(self.steps < 512, "development render step bound");
+        // An already-open answer can fail formatting before any input. Record the
+        // pending write only when the renderer actually asks for its first step.
+        if let Some(before_input) = self.before_first_input.as_mut() {
+            before_input()?;
+            self.before_first_input = None;
+        }
         self.current()?;
         let result = self.owner.session.as_mut().unwrap().delivery(
             self.health,
@@ -2046,7 +2057,7 @@ mod tests {
             _: ConversationId,
             _: &RuntimeIdentity,
             _: &ReaderFacts,
-            _: bool,
+            _new_page: bool,
             _: Instant,
             _: &mut dyn FnMut() -> Result<()>,
         ) -> Result<Box<dyn ResidentRenderer + '_>> {
@@ -2055,8 +2066,21 @@ mod tests {
                 struct RecordAnswer {
                     writes: Rc<RefCell<Vec<String>>>,
                     uncertain: Rc<Cell<bool>>,
+                    new_page: bool,
                 }
                 impl ResidentRenderer for RecordAnswer {
+                    fn render_output(
+                        &mut self,
+                        text: super::super::resident_output::ResidentOutputText<'_>,
+                        lease: &mut DevelopmentTargetLease<'_>,
+                    ) -> Result<()> {
+                        let text = super::super::resident_output::development::test_keyboard_text(
+                            self.new_page,
+                            text,
+                        )?;
+                        self.render(&text, lease)
+                    }
+
                     fn render(
                         &mut self,
                         text: &str,
@@ -2075,6 +2099,7 @@ mod tests {
                 return Ok(Box::new(RecordAnswer {
                     writes: opening.written.clone(),
                     uncertain: opening.render_uncertain.clone(),
+                    new_page: _new_page,
                 }));
             }
             panic!("unexpected renderer request");
@@ -2220,7 +2245,7 @@ mod tests {
         const PROVIDER_DETAIL: &str = "private provider response detail";
 
         struct ScriptedFailure {
-            replies: VecDeque<Option<&'static str>>,
+            replies: VecDeque<Option<String>>,
             observed: PathBuf,
             return_to_source: Option<PathBuf>,
             calls: Rc<Cell<usize>>,
@@ -2241,11 +2266,13 @@ mod tests {
                 self.replies
                     .pop_front()
                     .expect("unexpected additional provider call")
-                    .map(str::to_owned)
                     .context(PROVIDER_DETAIL)
             }
         }
 
+        let long_proposal = PROPOSAL.replace("draft that must not be displayed", &"a".repeat(550));
+        let unsupported_proposal =
+            PROPOSAL.replace("draft that must not be displayed", "An octopus: \u{1f419}");
         for (replies, reason, question, reused, moved, uncertain, returns_error) in [
             (
                 vec![Some("NONE")],
@@ -2310,6 +2337,27 @@ mod tests {
                 true,
                 false,
             ),
+            (
+                vec![Some(long_proposal.as_str()), Some("TRANSCRIPTION: why?")],
+                AttemptReason::NativeOutputUnavailable,
+                Some("why?"),
+                false,
+                false,
+                false,
+                false,
+            ),
+            (
+                vec![
+                    Some(unsupported_proposal.as_str()),
+                    Some("TRANSCRIPTION: why?"),
+                ],
+                AttemptReason::NativeOutputUnavailable,
+                Some("why?"),
+                true,
+                false,
+                true,
+                false,
+            ),
         ] {
             let existing = reused.then(ConversationId::new_v4);
             let ReaderOpeningFixture {
@@ -2326,17 +2374,22 @@ mod tests {
             render_uncertain.set(uncertain);
             let calls = Rc::new(Cell::new(0));
             let expected_calls = replies.len();
+            let retained_answer = (reason == AttemptReason::NativeOutputUnavailable)
+                .then(|| replies[0].unwrap().split_once("ANSWER: ").unwrap().1);
             let mut reader = Orchestrator::new(
                 workflow,
                 ScriptedFailure {
-                    replies: replies.into(),
+                    replies: replies
+                        .into_iter()
+                        .map(|reply| reply.map(str::to_owned))
+                        .collect(),
                     observed: observed.clone(),
                     return_to_source: moved.then_some(position),
                     calls: calls.clone(),
                 },
                 Ledger::new(store.clone()),
             );
-            if question.is_some() {
+            if question.is_some() && reason == AttemptReason::ProviderFailure {
                 reader.set_personalization(
                     crate::config::Personalization {
                         enabled: true,
@@ -2383,19 +2436,32 @@ mod tests {
                     _ => None,
                 })
                 .collect();
-            let [user, reply] = turns.as_slice() else {
-                panic!("expected one failed exchange");
+            let (user, reply, failed_turn) = match (turns.as_slice(), retained_answer) {
+                ([user, reply], None) => {
+                    assert_eq!(user.outcome, Outcome::Failed);
+                    (*user, *reply, user.id)
+                }
+                ([user, draft, reply], Some(answer)) => {
+                    assert_eq!(user.outcome, Outcome::Interpreted);
+                    assert_eq!(draft.role, Role::Assistant);
+                    assert_eq!(draft.outcome, Outcome::Failed);
+                    assert_eq!(draft.text.as_deref(), Some(answer));
+                    assert_eq!(draft.exchange, user.exchange);
+                    assert!(!records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+                        if fact.turn == draft.id && matches!(fact.reason, AttemptReason::OutputPending | AttemptReason::DeviceUncertain | AttemptReason::SubmittedUnverified))));
+                    (*user, *reply, draft.id)
+                }
+                _ => panic!("unexpected exchange for {reason:?}"),
             };
             assert_eq!(user.role, Role::User);
             assert_eq!(user.text.as_deref(), question);
-            assert_eq!(user.outcome, Outcome::Failed);
             assert!(records
                 .iter()
                 .any(|record| matches!(record, Record::OutcomeFact(fact)
-                if fact.turn == user.id && fact.reason == reason)));
+                if fact.turn == failed_turn && fact.reason == reason)));
             assert_eq!(reply.exchange, user.exchange);
             assert!(crate::conversation_feedback::is_opened_reply(reply));
-            let message = crate::conversation_feedback::describe_reason(&reason, false).2;
+            let message = crate::conversation_feedback::opened_reader_message(&reason);
             assert_eq!(reply.text.as_deref(), Some(message));
             let projection = project(
                 &ledger,
@@ -2426,7 +2492,11 @@ mod tests {
                     |_| Ok(0),
                 )
                 .unwrap();
-            assert!(context.turns.is_empty());
+            let expected_context: Vec<_> = retained_answer.map(|_| user.id).into_iter().collect();
+            assert_eq!(
+                context.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(),
+                expected_context
+            );
             if moved {
                 assert!(
                     written.borrow().is_empty(),
@@ -2435,7 +2505,12 @@ mod tests {
             } else {
                 let expected =
                     crate::workflow::resident_output::format_reader_feedback(question, message);
-                assert_eq!(&*written.borrow(), &[expected]);
+                let heading = if reused {
+                    String::new()
+                } else {
+                    format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
+                };
+                assert_eq!(&*written.borrow(), &[format!("{heading}{expected}")]);
             }
             drop(ledger);
             std::fs::remove_dir_all(base).unwrap();
