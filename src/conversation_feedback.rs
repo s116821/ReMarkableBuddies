@@ -4,6 +4,8 @@ use crate::storage::Uuid;
 use anyhow::{ensure, Result};
 use serde::Serialize;
 const CANCELED_REQUEST: &str = "This request was canceled.";
+pub(crate) const SAVED_ANSWER_UNDISPLAYABLE: &str =
+    "I saved the answer, but couldn't display it on this page.";
 
 pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
     crate::writer::stage(exchange, "installed-submission-feedback")
@@ -56,20 +58,21 @@ pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
         return turn.text.as_deref() == Some(CANCELED_REQUEST);
     }
     turn.outcome == Outcome::Failed
-        && [
-            AttemptReason::NoSelection,
-            AttemptReason::UnclearRequest,
-            AttemptReason::ReaderDisabled,
-            AttemptReason::TranscriptionDisagreement,
-            AttemptReason::ProviderFailure,
-            AttemptReason::NativeOutputUnavailable,
-            AttemptReason::NoSuccessor,
-            AttemptReason::InvalidSuccessor,
-            AttemptReason::RequestFailed,
-            AttemptReason::DeviceUncertain,
-        ]
-        .iter()
-        .any(|reason| turn.text.as_deref() == Some(describe_reason(reason, false).2))
+        && (turn.text.as_deref() == Some(SAVED_ANSWER_UNDISPLAYABLE)
+            || [
+                AttemptReason::NoSelection,
+                AttemptReason::UnclearRequest,
+                AttemptReason::ReaderDisabled,
+                AttemptReason::TranscriptionDisagreement,
+                AttemptReason::ProviderFailure,
+                AttemptReason::NativeOutputUnavailable,
+                AttemptReason::NoSuccessor,
+                AttemptReason::InvalidSuccessor,
+                AttemptReason::RequestFailed,
+                AttemptReason::DeviceUncertain,
+            ]
+            .iter()
+            .any(|reason| turn.text.as_deref() == Some(describe_reason(reason, false).2)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]

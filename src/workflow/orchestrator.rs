@@ -1409,6 +1409,17 @@ impl<M: LLMEngine> Orchestrator<M> {
                         Outcome::Failed,
                         AttemptReason::NativeOutputUnavailable,
                     ),
+                Err(error)
+                    if pending_output.is_none()
+                        && error.is::<super::resident_output::ReaderTextUnavailable>() =>
+                {
+                    attempt.outcome(
+                        &self.ledger,
+                        true,
+                        Outcome::Failed,
+                        AttemptReason::NativeOutputUnavailable,
+                    )
+                }
                 Err(_)
                     if pending_output.is_none()
                         && self.workflow.input_failed()

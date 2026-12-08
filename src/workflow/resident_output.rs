@@ -133,6 +133,18 @@ pub(super) fn format_exchange(request: &str, response: impl std::fmt::Display) -
     format!("Q: {request}\n\nA: {response}\n")
 }
 
+/// The open conversation's writer refused the completed answer before any input.
+#[derive(Debug)]
+pub(super) struct ReaderTextUnavailable;
+
+impl std::fmt::Display for ReaderTextUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reader answer cannot be displayed in full")
+    }
+}
+
+impl std::error::Error for ReaderTextUnavailable {}
+
 impl ResidentOutputText<'_> {
     pub(super) fn is_empty(&self) -> bool {
         matches!(self, Self::Plain(text) if text.is_empty())

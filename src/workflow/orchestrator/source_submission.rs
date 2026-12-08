@@ -309,9 +309,14 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             _ => None,
         });
-        let message = describe(existing.unwrap_or(&fallback))?
-            .context("terminal Buddy feedback unavailable")?
-            .text;
+        let message =
+            if !canceled && error.is::<crate::workflow::resident_output::ReaderTextUnavailable>() {
+                crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+            } else {
+                describe(existing.unwrap_or(&fallback))?
+                    .context("terminal Buddy feedback unavailable")?
+                    .text
+            };
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis()

@@ -2128,6 +2128,7 @@ struct PageFirstModel {
     switch_notebook: Option<NotebookSwitch>,
     source_digest: Rc<RefCell<Option<String>>>,
     first: bool,
+    answer_too_long: bool,
     refuse_at: Option<usize>,
     fail_source_readback: Option<(Arc<Store>, usize)>,
     reader_enabled: bool,
@@ -2139,6 +2140,13 @@ struct PageFirstModel {
 
 const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
 const IN_FLIGHT_WRITER_EDIT: &str = "Use a different style.";
+
+fn oversized_reader_answer() -> String {
+    format!(
+        "{}The final answer is four.",
+        "Dividing 24 by 6 gives four. ".repeat(22)
+    )
+}
 
 const UNCLEAR_WEB_READING: &str = "\
 QUESTION: What is the answer to this?\n\
@@ -2353,8 +2361,13 @@ impl crate::LLMEngine for PageFirstModel {
         }
         if answering {
             self.inner.steps.set(step + 1);
+            let answer = if self.answer_too_long {
+                oversized_reader_answer()
+            } else {
+                "Four.".to_owned()
+            };
             return Ok(
-                serde_json::json!({"status":"answered","text":"Four.","citations":[]}).to_string(),
+                serde_json::json!({"status":"answered","text":answer,"citations":[]}).to_string(),
             );
         }
         self.inner.execute()
@@ -2369,6 +2382,8 @@ enum OversizedObservation {
 
 #[derive(Clone, Copy, Debug)]
 enum SubmissionFailure {
+    AnswerTooLong,
+    AnswerWriteUncertain,
     OpeningRefused,
     Provider(usize),
     SourceReadback(usize),
@@ -2439,6 +2454,7 @@ pub(super) struct SavedSceneOutput {
     pub(super) newly_created: bool,
     pub(super) ledger: Ledger,
     pub(super) conversation: ConversationId,
+    pub(super) fail_after_answer_input: bool,
 }
 
 impl ResidentRenderer for SavedSceneOutput {
@@ -2477,6 +2493,10 @@ impl ResidentRenderer for SavedSceneOutput {
         )
         .context("expected qualified keyboard text")?;
         self.render(&typed, lease)?;
+        anyhow::ensure!(
+            !self.fail_after_answer_input || typed != "\nA: Four.\n",
+            "fixture lost the answer input acknowledgment"
+        );
         Ok(Some(typed))
     }
 }
@@ -2532,6 +2552,42 @@ fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -
         [(None, Submission::Reader, false, true, None, None)],
         false,
         Some(SavedReadback::EditedWhileAnswering),
+    )
+}
+
+#[test]
+fn installed_reader_keeps_a_long_answer_and_only_explains_a_definite_refusal() -> Result<()> {
+    use SubmissionFailure::{AnswerTooLong, AnswerWriteUncertain};
+
+    check_ordinary_submissions(
+        [
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(AnswerTooLong),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                true,
+                false,
+                Some(AnswerTooLong),
+                None,
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(AnswerWriteUncertain),
+                None,
+            ),
+        ],
+        false,
+        Some(SavedReadback::Missing),
     )
 }
 
@@ -2715,6 +2771,8 @@ fn check_ordinary_submissions(
 ) -> Result<()> {
     use SubmissionFailure::{Provider, SourceReadback};
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
+        let answer_too_long = matches!(failure, Some(SubmissionFailure::AnswerTooLong));
+        let uncertain_answer = matches!(failure, Some(SubmissionFailure::AnswerWriteUncertain));
         let refuse_at = match failure {
             Some(Provider(step)) => Some(step),
             _ => None,
@@ -2854,6 +2912,7 @@ fn check_ordinary_submissions(
             }),
             rendered_text: Some(written.clone()),
             saved_reader_scene: scene.clone(),
+            fail_after_answer_input: uncertain_answer,
             report_binding_session: saved_readback == Some(SavedReadback::PriorSession),
             ..RecognitionProbe::default()
         };
@@ -2908,6 +2967,7 @@ fn check_ordinary_submissions(
             }),
             source_digest: source_digest.clone(),
             first: true,
+            answer_too_long,
             refuse_at,
             fail_source_readback: readback_fault.map(|step| (store.clone(), step)),
             reader_enabled,
@@ -3035,7 +3095,63 @@ fn check_ordinary_submissions(
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
         let refuse = failure.is_some() || disabled_reader || missing_outline || unclear;
-        if switch_page || refuse {
+        if answer_too_long || uncertain_answer {
+            let error = result.expect_err("the complete answer could not be displayed");
+            assert_eq!(steps.get(), 2, "one interpretation and one answer");
+            let answer = if answer_too_long {
+                assert!(error.is::<crate::workflow::resident_output::ReaderTextUnavailable>());
+                oversized_reader_answer()
+            } else {
+                assert!(error
+                    .to_string()
+                    .contains("fixture lost the answer input acknowledgment"));
+                "Four.".to_owned()
+            };
+            let answers = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn)
+                        if turn.role == Role::Assistant
+                            && turn.text.as_deref() == Some(answer.as_str()) =>
+                    {
+                        Some(turn)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [generated] = answers.as_slice() else {
+                anyhow::bail!("expected one complete saved model answer");
+            };
+            let reason = if answer_too_long {
+                assert_eq!(generated.outcome, Outcome::Failed);
+                crate::conversation::AttemptReason::NativeOutputUnavailable
+            } else {
+                assert_eq!(generated.outcome, Outcome::ReconcileRequired);
+                crate::conversation::AttemptReason::DeviceUncertain
+            };
+            assert!(generated.completion.is_none());
+            assert!(records
+                .iter()
+                .any(|record| matches!(record, Record::OutcomeFact(fact)
+                if fact.turn == generated.id && fact.reason == reason)));
+            let expected = if answer_too_long {
+                let message = crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE;
+                let reply_id = crate::conversation_feedback::opened_reply_id(generated.exchange);
+                assert!(records
+                    .iter()
+                    .any(|record| matches!(record, Record::Turn(turn)
+                    if turn.id == reply_id && turn.text.as_deref() == Some(message))));
+                assert!(!records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+                    if fact.turn == generated.id && fact.reason == crate::conversation::AttemptReason::OutputPending)));
+                format!("\nA: {message}\n")
+            } else {
+                "\nA: Four.\n".to_owned()
+            };
+            assert_eq!(write_count, 2);
+            let writes = written.borrow();
+            assert_eq!(writes[0].matches(&format!("Q: {QUESTION}")).count(), 1);
+            assert_eq!(writes[1], expected);
+        } else if switch_page || refuse {
             if refuse {
                 assert!(result.is_err(), "{result:?}");
             } else {

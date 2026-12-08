@@ -2072,6 +2072,9 @@ impl ResidentSourceOwner {
                 "opened Buddy runtime changed"
             );
             if !backend.supports_page_text(output, placement.newly_created && !append)? {
+                if bound_answer {
+                    return Err(super::resident_output::ReaderTextUnavailable.into());
+                }
                 return Ok(Outcome::Unavailable);
             }
             placement
@@ -3716,6 +3719,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         saved_reader_scene: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
+        fail_after_answer_input: bool,
+        #[cfg(feature = "installed-resident-output")]
         admitted_session: Option<String>,
         #[cfg(feature = "installed-resident-output")]
         report_binding_session: bool,
@@ -4159,6 +4164,7 @@ pub(crate) mod tests {
                         newly_created: _newly_created,
                         ledger: Ledger::new(_ledger.store().clone()),
                         conversation: _conversation,
+                        fail_after_answer_input: self.fail_after_answer_input,
                     }));
                 }
                 return Ok(Box::new(output));
