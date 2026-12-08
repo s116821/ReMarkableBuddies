@@ -1,9 +1,9 @@
 """Actual developer source-build admission. No external artifacts or release writes."""
 import hashlib,json,os,re,shutil,stat,subprocess,tomllib,threading,time,queue
 from pathlib import Path
-from apk_contract import (ORDINARY_BINARY, RM2_BINARY, RM2_FEATURE, RM2_PROFILE, RM2_SDK_SHA,
-                          REPOSITORY, SDK_REPOSITORY, TARGETS, Refusal, drive_client_build_input,
-                          require, stable)
+from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM2_BINARY, RM2_FEATURE,
+                          RM2_PROFILE, RM2_SDK_SHA, REPOSITORY, SDK_REPOSITORY,
+                          TARGETS, Refusal, drive_client_build_input, require, stable)
 from process_guard import OwnedProcess
 
 OVERRIDES=['RUSTFLAGS','CFLAGS','CXXFLAGS','CPPFLAGS','LDFLAGS']
@@ -491,7 +491,7 @@ def elf_header(path):
 def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_resident=False,sdk_tag_source=None,diagnostics=None):
  from apk_compiler import identity as compiler_identity
  from docker_owned import cross_phase
- from abi import qualify
+ from abi import qualify, verify_drive_client_id
  repo=repo.resolve();target_dir=target_dir.resolve();configuration=cross_configuration.resolve()
  require(target in TARGETS and configuration.is_file(),'build target/configuration')
  require(not rm2_resident or TARGETS[target][0]=='armv7','resident build requires ARMv7')
@@ -566,6 +566,7 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
  cls,machine=elf_header(frozen);arch,abi,expected_cls,expected_machine=TARGETS[target]
  require((cls,machine)==(expected_cls,expected_machine),'target ELF correspondence')
  actual_elf=qualify(frozen,target,lambda command:run(command,repo,stdout_limit=65536,combined_limit=None))
+ verify_drive_client_id(frozen,public_input.get(DRIVE_CLIENT_ID_ENV))
  after_compiler=compiler_identity(repo,target,image,cross,run,sha)
  require(after_compiler==before_compiler,'actual Cross compiler/image identity changed')
  require(cargo_identity(repo,target,sdk_tag,private_cargo,rm2_resident,sdk_tag_source)==before_cargo,'build inputs changed')

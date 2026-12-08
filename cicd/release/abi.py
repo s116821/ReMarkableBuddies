@@ -8,6 +8,8 @@ import re
 import shlex
 import subprocess
 
+from apk_contract import Refusal, require, valid_drive_client_id
+
 
 def inspect_elf(binary, bounded_read=None):
     command = shlex.split(os.environ.get("READELF", "readelf"))
@@ -134,6 +136,21 @@ def qualify(binary, target, bounded_read=None):
     return dict(target=target, elf=artifact, runtime=qualification,
                 remarkable_open_sdk_revision=None,
                 build_backend="legacy cross toolchain; no ReMarkableOpenSDK consumption claimed")
+
+
+def verify_drive_client_id(binary, client_id):
+    if client_id is None:
+        return
+    require(valid_drive_client_id(client_id), "invalid public Google Desktop client ID")
+    expected = client_id.encode("ascii")
+    overlap = b""
+    with binary.open("rb") as stream:
+        while block := stream.read(65536):
+            window = overlap + block
+            if expected in window:
+                return
+            overlap = window[-(len(expected) - 1):]
+    raise Refusal("built ELF lacks the selected public Google Desktop client ID")
 
 
 if __name__ == "__main__":

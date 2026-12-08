@@ -22,9 +22,9 @@ class BuildInputs(unittest.TestCase):
             source_sha='1'*40, producer_sha='9'*40)
 
     def build_fixture(self, root):
-        def build(source, tag, target, cache, configuration, **kwargs):
+        def build(source, tag, target, cache, configuration, embedded_client_id='', **kwargs):
             path = root / ('binary-' + target)
-            path.write_bytes(b'synthetic executable control ' + target.encode())
+            path.write_bytes(b'synthetic executable control ' + target.encode() + embedded_client_id.encode())
             metadata = specimen()
             metadata['binary'].update(bytes=path.stat().st_size,
                 sha256=hashlib.sha256(path.read_bytes()).hexdigest())
@@ -133,14 +133,16 @@ class BuildInputs(unittest.TestCase):
             self.assertFalse((args.output/inputs.COMPLETION).exists())
 
     def test_registration_must_match_retained_environment_and_both_targets(self):
-        for fault in [None, 'unrecorded', 'private-only', 'different-target']:
+        for fault in [None, 'unrecorded', 'private-only', 'different-target', 'ignored-armv7', 'ignored-aarch64']:
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
                 root=Path(directory);args=self.arguments(root);fake=self.build_fixture(root)
                 def build(*values,**kwargs):
-                    binary,metadata,evidence=fake(*values,**kwargs)
                     client_id=PUBLIC_TEST_ID
                     if fault == 'different-target' and not kwargs['rm2_resident']:
                         client_id='other-'+client_id
+                    arch='armv7' if kwargs['rm2_resident'] else 'aarch64'
+                    embedded='' if fault == 'ignored-'+arch else client_id
+                    binary,metadata,evidence=fake(*values,embedded_client_id=embedded,**kwargs)
                     if fault != 'private-only':
                         metadata['build']['environment'][DRIVE_CLIENT_ID_ENV]=client_id
                     if fault != 'unrecorded':
@@ -154,7 +156,7 @@ class BuildInputs(unittest.TestCase):
                         receipt=inputs.produce(args)
                         self.assertEqual(inputs.verify(args.output,args.tag,args.source_sha,args.producer_sha),receipt)
                     else:
-                        with self.assertRaisesRegex(Refusal,'public Drive client ID'):
+                        with self.assertRaisesRegex(Refusal,'public (Drive|Google Desktop) client ID'):
                             inputs.produce(args)
                         self.assertFalse((args.output/inputs.COMPLETION).exists())
 

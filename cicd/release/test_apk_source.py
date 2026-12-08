@@ -259,26 +259,29 @@ class FreshBuildAdmission(unittest.TestCase):
  def test_runtime_replacement_or_compiler_switch_refuses(self):
   # Real file changes, with compiler/runner transport mocked. No source-build
   # result or real executable authority is inferred from this fixture.
-  for fault in [None,'runtime-replacement','compiler-switch','git-conversion-switch','container-refusal','sdk-proof-change']:
+  for fault in [None,'legacy-ignored-client-id','runtime-replacement','compiler-switch','git-conversion-switch','container-refusal','sdk-proof-change']:
    with self.subTest(fault=fault),tempfile.TemporaryDirectory() as directory:
     root=pathlib.Path(directory);source=root/'source';source.mkdir();(source/'.git').mkdir();target=root/'fresh-output'
     configuration=pathlib.Path(__file__).with_name('Cross.apk.toml')
     (source/'LICENSE').write_bytes(b'controlled license fixture')
     fake_cross=root/'cross';fake_cross.write_bytes(b'controlled tool fixture')
-    source_id=dict(repository='https://github.com/s116821/ReMarkableBuddies',tag='v1.2.3',sha='1'*40,epoch=1)
+    tag='v0.79.9' if fault=='legacy-ignored-client-id' else 'v1.2.3'
+    source_id=dict(repository='https://github.com/s116821/ReMarkableBuddies',tag=tag,sha='1'*40,epoch=1)
     cargo=dict(sdk=None,features=[],lock_sha256='2'*64,metadata_identity_sha256='3'*64)
     compiler=dict(rustc_fields=dict(release='1.98.1',host='x86_64-unknown-linux-gnu',**{'commit-hash':'4'*40}),cross_version='cross controlled fixture',cross_binary_sha256='5'*64,image=dict(digests=[IMAGES['armv7-unknown-linux-gnueabihf']]))
     changed=dict(compiler,cross_binary_sha256='6'*64)
     def cross_call(argv,*args,**kwargs):
      file=target/'armv7-unknown-linux-gnueabihf/release/reader-buddy'
      if argv[2]=='build':
-      file.parent.mkdir(parents=True);raw=bytearray(64);raw[:6]=b'\x7fELF\x01\x01';raw[18:20]=(40).to_bytes(2,'little');file.write_bytes(raw)
+      file.parent.mkdir(parents=True);raw=bytearray(64);raw[:6]=b'\x7fELF\x01\x01';raw[18:20]=(40).to_bytes(2,'little')
+      if fault!='legacy-ignored-client-id':raw.extend(PUBLIC_TEST_ID.encode())
+      file.write_bytes(raw)
       return ''
      if fault=='runtime-replacement':file.write_bytes(b'changed after runtime')
      return 'reader-buddy 1.2.3'
     def runtime_call(binary,*args):
      if fault=='runtime-replacement':binary.write_bytes(b'changed after runtime')
-     return 'reader-buddy 1.2.3',dict(actual_container_argv=[[],['docker','run','observed-runtime'],[]])
+     return 'reader-buddy '+tag[1:],dict(actual_container_argv=[[],['docker','run','observed-runtime'],[]])
     identities=[compiler,changed if fault=='compiler-switch' else compiler]
     def cargo_call(repo,target,sdk_tag,observations,rm2_resident,sdk_tag_source=None):
      self.assertFalse(rm2_resident)
@@ -302,20 +305,21 @@ class FreshBuildAdmission(unittest.TestCase):
          patch('apk_compiler.identity',side_effect=identities) as compiler_probe, \
          patch('docker_owned.cross_phase',side_effect=cross_call) as cross_build, \
          patch('abi.qualify',return_value={'elf':{'interpreter':'/lib/ld-linux-armhf.so.3'}}):
-     messages={'runtime-replacement':'executed binary file identity changed',
+     messages={'legacy-ignored-client-id':'ELF lacks the selected public Google Desktop client ID',
+               'runtime-replacement':'executed binary file identity changed',
                'compiler-switch':'actual Cross compiler/image identity changed',
                'git-conversion-switch':'source Git admission identity changed',
                'container-refusal':'ordinary container Git ownership',
                'sdk-proof-change':'build inputs changed'}
      if fault is None:
-      _,metadata,evidence=build(source,'v1.2.3','armv7-unknown-linux-gnueabihf',target,configuration)
+      _,metadata,evidence=build(source,tag,'armv7-unknown-linux-gnueabihf',target,configuration)
       cross_environment=cross_build.call_args.args[2]
       self.assertEqual(cross_environment[DRIVE_CLIENT_ID_ENV],PUBLIC_TEST_ID)
       self.assertEqual(metadata['build']['environment'][DRIVE_CLIENT_ID_ENV],PUBLIC_TEST_ID)
       self.assertEqual(evidence['recorded_environment'][DRIVE_CLIENT_ID_ENV],PUBLIC_TEST_ID)
      else:
       with self.assertRaisesRegex(Refusal,messages[fault]):
-       build(source,'v1.2.3','armv7-unknown-linux-gnueabihf',target,configuration)
+       build(source,tag,'armv7-unknown-linux-gnueabihf',target,configuration)
      if fault=='container-refusal':
       compiler_probe.assert_not_called();cross_build.assert_not_called()
       self.assertFalse(target.exists())

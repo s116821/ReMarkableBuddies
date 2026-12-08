@@ -3,6 +3,7 @@ import argparse
 import json
 import stat
 from pathlib import Path
+from abi import verify_drive_client_id
 from apk_builder import copy_verified
 from apk_contract import (DRIVE_CLIENT_ID_ENV, HEX40, REPOSITORY, RM2_FEATURE, RM2_SDK_SHA,
                           canonical, parse_build, require, stable)
@@ -82,6 +83,7 @@ def _verify(directory, tag, commit, producer_commit, completion):
                 recorded.get(DRIVE_CLIENT_ID_ENV) == client_id, 'public Drive client ID evidence changed')
         require(arch == TARGETS[0][0] or client_id == drive_client_id, 'cross-target public Drive client ID changed')
         drive_client_id = client_id
+        verify_drive_client_id(folder / 'reader-buddy', client_id)
         proof = evidence.get('sdk_release_source')
         require(isinstance(proof, dict) and proof.get('manifest_sha256') == sdk['manifest_sha256'], 'retained SDK proof required')
         require(sdk_proof is None or sdk_proof == proof, 'cross-target SDK release proof changed')

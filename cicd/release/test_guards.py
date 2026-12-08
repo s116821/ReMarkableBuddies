@@ -18,8 +18,10 @@ from test_apk_contract import PUBLIC_TEST_ID
 
 class PublicReleaseInput(unittest.TestCase):
     def test_each_compiler_gets_the_same_optional_input_as_provenance(self):
-        for client_id in ('', PUBLIC_TEST_ID):
-            with self.subTest(client_id=client_id), tempfile.TemporaryDirectory() as directory:
+        cases = [('', None), (PUBLIC_TEST_ID, None)]
+        cases.extend((PUBLIC_TEST_ID, target) for target in build.TARGETS)
+        for client_id, ignored_by in cases:
+            with self.subTest(client_id=client_id, ignored_by=ignored_by), tempfile.TemporaryDirectory() as directory:
                 repo = Path(directory)
                 gitdir = repo / '.git'
                 gitdir.mkdir()
@@ -38,7 +40,9 @@ class PublicReleaseInput(unittest.TestCase):
                     target = argv[argv.index('--target') + 1]
                     binary = repo / target_dir / target / 'release' / 'reader-buddy'
                     binary.parent.mkdir(parents=True)
-                    binary.write_bytes(target.encode())
+                    embedded = client_id if target != ignored_by else ''
+                    # An embedded ID can span two reads of the executable.
+                    binary.write_bytes(b'\0' * 65532 + embedded.encode() + target.encode())
 
                 with patch.dict(os.environ, {DRIVE_CLIENT_ID_ENV: client_id}), \
                      patch('build.source_identity'), patch('build.git', side_effect=[str(gitdir), '']), \
@@ -46,6 +50,11 @@ class PublicReleaseInput(unittest.TestCase):
                      patch('build.subprocess.check_output', return_value='rustc fixture'), \
                      patch('build.subprocess.run', side_effect=compile) as cross, \
                      patch('build.qualify', side_effect=lambda _binary, _target: {}):
+                    if ignored_by is not None:
+                        with self.assertRaisesRegex(ValueError, 'ELF lacks the selected public Google Desktop client ID'):
+                            build.build(repo, release, output)
+                        self.assertFalse((output / 'provenance.json').exists())
+                        continue
                     build.build(repo, release, output)
                 self.assertEqual(cross.call_count, 2)
                 provenance = build.verify_packages(output, release)

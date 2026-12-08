@@ -8,8 +8,8 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
-from abi import qualify
-from apk_contract import drive_client_build_input
+from abi import qualify, verify_drive_client_id
+from apk_contract import DRIVE_CLIENT_ID_ENV, drive_client_build_input
 from artifacts import Release, git, sha256, source_identity, verify_identity as identity, verify_packages as packages
 
 TARGETS = ("armv7-unknown-linux-gnueabihf", "aarch64-unknown-linux-gnu")
@@ -55,6 +55,7 @@ def build(repo, release, directory):
                            cwd=repo, env=env, check=True)
             binary = repo / target_dir / target / "release/reader-buddy"
             artifacts[target] = qualify(binary, target)
+            verify_drive_client_id(binary, public_input.get(DRIVE_CLIENT_ID_ENV))
             artifacts[target]["build_image"] = images[target]["image"]
             archive = directory / f"reader-buddy-{target}.tar.gz"
             with tarfile.open(archive, "w:gz") as package:
@@ -69,7 +70,8 @@ def build(repo, release, directory):
     verify_packages(directory, release)
 
 def integrate(directory, release):
-    verify_packages(directory, release)
+    manifest = verify_packages(directory, release)
+    public_input = manifest.get("toolchain", {}).get("build_environment", {})
     images = tomllib.loads(CONFIG.read_text())["target"]
     with tempfile.TemporaryDirectory(prefix="retained-binaries-") as temp:
         root = Path(temp).resolve()
@@ -84,6 +86,7 @@ def integrate(directory, release):
             binary = folder / "reader-buddy"
             binary.chmod(0o755)
             qualify(binary, target)
+            verify_drive_client_id(binary, public_input.get(DRIVE_CLIENT_ID_ENV))
             arch = "armv7hf" if target.startswith("armv7") else "aarch64"
             # The pinned cross image's public runner executes the extracted binary;
             # this command has no Cargo/source mount and cannot silently rebuild it.

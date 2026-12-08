@@ -26,10 +26,12 @@ For a source release that supports tablet-owned Drive consent, the optional
 Desktop OAuth client ID to both builds. The CLI takes the same public input
 through `REMARKABLE_BUDDIES_GOOGLE_DESKTOP_CLIENT_ID`. The ordinary release
 workflow reads a repository variable of that name. Omitting the input preserves
-the previous build and receipt shape. The strict input records bind the ID
-across both targets, and ordinary release provenance records it under
-`toolchain.build_environment`. Client credentials are provisioned separately
-on the tablet.
+the previous build and receipt shape. Both producers require the selected ID
+to be present in each executable before completing its receipt. The strict
+input records bind the ID across both targets, and ordinary release provenance
+records it under `toolchain.build_environment`. Users connect their own Google
+Drive through Manager and approve access for the connected tablet in their
+browser using the app's registration.
 
 Each target emits `reader-buddy`, canonical `build.json` and retained
 `private-evidence.json`. `build-input-receipt.json` is exclusively published only
