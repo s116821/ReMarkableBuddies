@@ -482,8 +482,16 @@ impl<M: LLMEngine> Orchestrator<M> {
 
         self.workflow.check_request_progress()?;
 
-        // Step 3: Propose a question and answer, then independently verify
-        // the question before navigating or writing:
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if self.workflow.uses_installed_reader_history() && attempt.resident_output() {
+            self.workflow.open_installed_reader_page(
+                &self.ledger,
+                attempt.user.conversation,
+                attempt.resident_answer.as_ref(),
+            )?;
+        }
+
+        // Analyze the retained source and independently verify the question:
         // - Detect outlined or highlighted region
         // - Extract question text
         // - Generate answer

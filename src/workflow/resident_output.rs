@@ -69,6 +69,16 @@ impl ResidentOutputText<'_> {
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must use existing Ledger bindings/adoption, not a second map.
 pub trait ResidentOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn bind_opened_page(
+        &mut self,
+        _ledger: &Ledger,
+        _conversation: Uuid,
+        _target: &ReaderFacts,
+    ) -> Result<()> {
+        anyhow::bail!("early Reader page binding unavailable")
+    }
+
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
         Ok(None)
     }
