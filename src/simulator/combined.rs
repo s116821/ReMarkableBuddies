@@ -2255,6 +2255,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                     Outcome::AwaitingPage {
                         document: original.document,
                         page: original.page,
+                        prewrite: None,
                     }
                 );
                 assert!(answer.completion.is_none());

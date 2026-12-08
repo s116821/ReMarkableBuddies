@@ -204,7 +204,7 @@ pub fn plan<'a>(
         );
         previous = Some(turn.sequence);
         if matches!(turn.outcome, crate::conversation::Outcome::AwaitingPage {
-            document: answer_document, page: answer_page,
+            document: answer_document, page: answer_page, ..
         } if (answer_document, answer_page) != (document, page))
         {
             continue;
