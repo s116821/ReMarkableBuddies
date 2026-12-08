@@ -943,13 +943,15 @@ impl<M: LLMEngine> Orchestrator<M> {
         // payload assembly all consume the original acquisition budget. Retire
         // that deadline only at the actual first provider-admission boundary.
         self.workflow.deliver_reader_acquisition()?;
-        let response = match owned.0.execute_with_progress(&mut || {
+        let response = owned.0.execute_with_progress(&mut || {
             let result = attempt
                 .check_selected()
                 .and_then(|_| self.workflow.check_request_progress());
             progress_failed |= result.is_err();
             result
-        }) {
+        });
+        drop(owned);
+        let response = match response {
             Ok(response) => response,
             Err(error) => {
                 if !progress_failed {
