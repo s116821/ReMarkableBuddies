@@ -22,6 +22,8 @@ pub(crate) mod marked_question;
 mod pending;
 #[cfg(test)]
 pub(crate) use pending::tests::{fixture_defer_pending_for_worker, fixture_pending_for_worker};
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+mod reader_deferred;
 #[cfg(test)]
 mod reader_dispatch;
 pub(crate) mod reader_plan;
@@ -461,11 +463,11 @@ impl Ledger {
     ) -> Result<(Envelope, Root)> {
         self.complete_store()?;
         let heads = self.store.heads(Namespace::Conversation, conversation)?;
-        if let Some(expected) = expected {
-            ensure!(
-                heads.iter().map(|e| e.revision_id).collect::<BTreeSet<_>>() == expected.0,
-                "stale conversation heads"
-            );
+        if expected.is_some_and(|expected| {
+            heads.iter().map(|e| e.revision_id).collect::<BTreeSet<_>>() != expected.0
+        }) {
+            return Err(anyhow::Error::new(crate::storage::conditional::Refused))
+                .context("stale conversation heads");
         }
         if heads.len() > 1 {
             return Err(Conflict {
@@ -1739,93 +1741,6 @@ impl Ledger {
             None,
         )?;
         Ok(())
-    }
-
-    /// Save a deferred reply and any already confirmed question scene together.
-    /// The scene digest remains historical evidence, even on a matching future visit.
-    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn defer_resident_reader_answer(
-        &self,
-        mut draft: Turn,
-        user: &Turn,
-        opened: &HistoricalPageAssociation,
-        scene_sha256: Option<&str>,
-    ) -> Result<Turn> {
-        let receipt = opened.receipt();
-        let document = receipt.observed_document;
-        let page = receipt.observed_page;
-        ensure!(
-            draft.outcome == Outcome::Generated
-                && draft.conversation == receipt.conversation
-                && user.conversation == draft.conversation
-                && draft.exchange == user.exchange,
-            "answer differs from the opened conversation"
-        );
-        let captured =
-            scene_sha256.and_then(|digest| self.capture_reader_prewrite(user, opened, digest).ok());
-        let (prewrite, captured) = match captured {
-            Some((proof, read_set)) => (Some(Box::new(proof)), Some(read_set)),
-            None => (None, None),
-        };
-        draft.outcome = Outcome::AwaitingPage {
-            document,
-            page,
-            prewrite,
-        };
-        self.advance_with_capture(
-            crate::writer::stage(draft.id, "reader-awaiting-page"),
-            self.expected(Namespace::Conversation, draft.conversation)?,
-            self.expected(Namespace::Conversation, draft.id)?,
-            draft.clone(),
-            None,
-            None,
-            None,
-            captured.as_ref(),
-            None,
-            None,
-        )?;
-        Ok(draft)
-    }
-
-    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    fn capture_reader_prewrite(
-        &self,
-        user: &Turn,
-        opened: &HistoricalPageAssociation,
-        scene_sha256: &str,
-    ) -> Result<(ReaderPrewrite, crate::storage::captured::Captured)> {
-        let receipt = opened.receipt();
-        let binding = Self::binding_id(receipt.observed_document, receipt.observed_page);
-        let captured = self.store.capture_values(
-            [user.id, binding]
-                .map(|id| (Namespace::Conversation, id))
-                .into(),
-        )?;
-        let current = |id| {
-            captured
-                .records
-                .iter()
-                .find(|(_, reference)| reference.record == id)
-                .map(|(envelope, _)| envelope)
-                .context("Reader prewrite record unavailable")
-        };
-        let question = current(user.id)?;
-        ensure!(
-            crate::storage::valid_digest(scene_sha256)
-                && current(binding)?.revision_id == opened.binding_revision()
-                && user.role == Role::User
-                && user.mode == Mode::Reader
-                && user.outcome == Outcome::Interpreted
-                && matches!(Self::decode(question)?, Record::Turn(turn) if turn == *user),
-            "Reader question or binding changed before deferral"
-        );
-        let proof = ReaderPrewrite {
-            binding_revision: opened.binding_revision(),
-            question: user.id,
-            question_revision: question.revision_id,
-            scene_sha256: scene_sha256.to_owned(),
-        };
-        Ok((proof, captured))
     }
 
     #[allow(clippy::too_many_arguments)]

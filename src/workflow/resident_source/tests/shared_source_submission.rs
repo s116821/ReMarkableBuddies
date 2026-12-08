@@ -3477,7 +3477,9 @@ fn check_ordinary_submissions(
                         proof.scene_sha256,
                         crate::storage::digest(scene.borrow().last().unwrap().as_bytes())
                     );
-                } else {
+                } else if saved_readback.is_none()
+                    || saved_readback == Some(SavedReadback::EditedWhileAnswering)
+                {
                     assert!(prewrite.is_none());
                 }
                 assert!(records

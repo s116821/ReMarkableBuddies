@@ -1207,8 +1207,7 @@ impl Attempt {
         opened: &crate::conversation::HistoricalPageAssociation,
         scene_sha256: Option<&str>,
     ) -> Result<()> {
-        let mut draft = self.assistant.clone().context("Reader answer absent")?;
-        draft.updated_ms = now()?;
+        let draft = self.assistant.clone().context("Reader answer absent")?;
         self.assistant =
             Some(ledger.defer_resident_reader_answer(draft, &self.user, opened, scene_sha256)?);
         Ok(())
