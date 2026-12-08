@@ -39,7 +39,8 @@ fn replacement_cloud_recovery_uses_its_own_grant_after_original_storage_is_lost(
     else {
         panic!("ordinary source profile refused");
     };
-    let store = reader_runtime::ordinary_store(&config, startup).unwrap();
+    let store = reader_runtime::ordinary_store(&config, startup)
+        .unwrap_or_else(|report| panic!("{}", report.into_ordinary_startup_error()));
     let source_actor = store.actor_id;
     let source_generation = store.inner.lock().unwrap().generation;
     let ledger = Ledger::new(store.clone());
