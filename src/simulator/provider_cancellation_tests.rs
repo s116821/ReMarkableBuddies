@@ -246,10 +246,18 @@ fn actual_reader_cancels_recognition_and_context_wait_without_page_output() {
         assert!(state.request_lost);
         assert_eq!(state.pages[0].image(), state.initial[0]);
         assert!(state.pages.iter().all(|page| page.text.is_empty()));
+        assert_eq!(
+            state
+                .events
+                .iter()
+                .filter(|event| event.action == "next")
+                .count(),
+            1,
+        );
         assert!(!state
             .events
             .iter()
-            .any(|event| matches!(event.action.as_str(), "next" | "previous" | "text" | "body")));
+            .any(|event| matches!(event.action.as_str(), "previous" | "text" | "body")));
         let records: Vec<Record> = store
             .snapshot_heads_matching(
                 &[
