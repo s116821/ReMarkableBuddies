@@ -1,6 +1,6 @@
 use remarkable_reader_buddy::simulator::{
     execute,
-    scenario::{Operation, Scenario},
+    scenario::{ModelConfig, Operation, Scenario},
     Run,
 };
 use std::path::{Path, PathBuf};
@@ -114,6 +114,36 @@ fn root() -> PathBuf {
 }
 fn load(name: &str) -> Scenario {
     serde_json::from_slice(&std::fs::read(root().join(format!("{name}.json"))).unwrap()).unwrap()
+}
+
+#[test]
+fn live_examples_accept_a_decline_on_the_opened_page() {
+    let live = root().parent().unwrap().join("live");
+    for name in [
+        "highlight-no-question",
+        "question-no-selection",
+        "highlight-illegible",
+    ] {
+        let bytes = std::fs::read(live.join(format!("{name}.json"))).unwrap();
+        let mut scenario: Scenario = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(scenario.llm, ModelConfig::Live { .. }));
+        scenario.llm = ModelConfig::Scripted;
+        scenario.replies = load(name).replies;
+        let result = execute(&scenario, &live).unwrap();
+        assert!(
+            result
+                .report
+                .trace
+                .iter()
+                .any(|event| event.action == "model_request" && event.page == 1),
+            "{name}"
+        );
+        assert!(
+            result.report.assertion_failures.is_empty(),
+            "{name}: {:?}",
+            result.report.assertion_failures
+        );
+    }
 }
 
 #[test]
