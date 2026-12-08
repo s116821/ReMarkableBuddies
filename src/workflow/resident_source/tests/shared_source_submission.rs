@@ -2369,6 +2369,7 @@ enum OversizedObservation {
 
 #[derive(Clone, Copy, Debug)]
 enum SubmissionFailure {
+    OpeningRefused,
     Provider(usize),
     SourceReadback(usize),
     UnclearSelection,
@@ -2571,7 +2572,7 @@ fn revisited_buddy_page_carries_only_the_answer_saved_in_the_current_session() -
 
 #[test]
 fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_page() -> Result<()> {
-    use SubmissionFailure::{Provider, SourceReadback};
+    use SubmissionFailure::{OpeningRefused, Provider, SourceReadback};
     check_ordinary_submissions(
         [
             (
@@ -2592,6 +2593,14 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
             ),
             (None, Submission::Reader, false, false, None, None),
             (None, Submission::Reader, true, false, None, None),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(OpeningRefused),
+                None,
+            ),
             (None, Submission::Unclear, false, false, None, None),
             (
                 None,
@@ -2716,7 +2725,10 @@ fn check_ordinary_submissions(
         };
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
-        let mode = if saved_readback.is_some() {
+        let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
+        let mode = if opening_refused {
+            "reconnect-source-handoff-current-rejected"
+        } else if saved_readback.is_some() {
             "reconnect-source-handoff-open-first-delayed-save"
         } else {
             "reconnect-source-handoff-open-first"
@@ -2930,6 +2942,64 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if opening_refused {
+            use remarkable_open_sdk::native_adapter::Rejection;
+
+            let error = result.expect_err("native insertion refusal must end the submission");
+            assert!(error.to_string().contains("InsertionRefused"), "{error:#}");
+            assert_eq!(steps.get(), 0, "provider was called before opening");
+            assert_eq!(
+                crate::device::screenshot::Screenshot::reader_image_derivations(),
+                derivations,
+                "source image recipe was prepared despite refusal"
+            );
+            assert!(
+                source_digest.borrow().is_some(),
+                "original source was not acquired"
+            );
+            assert!(!observed_open_page.exists());
+            assert!(!position.exists(), "refused insertion navigated away");
+            assert!(
+                written.borrow().is_empty(),
+                "refused insertion rendered onto a page"
+            );
+
+            let attempts = super::super::super::resident_client::attempts(&store)?;
+            let [attempt] = attempts.as_slice() else {
+                panic!("expected exactly one recorded insertion");
+            };
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|&&event| event == "insert")
+                    .count(),
+                1,
+                "refused insertion dispatched again"
+            );
+            assert_eq!(
+                attempt.reply,
+                Some(Reply::Rejected(Rejection::ExecutorBeforeMutation))
+            );
+            assert!(matches!(
+                &attempt.request.frame().message,
+                Message::Request(Command::InsertAfter(insertion)) if insertion.source == source_facts
+            ));
+            assert!(ledger
+                .inspect(attempt.conversation, false)?
+                .iter()
+                .all(|record| {
+                    !matches!(
+                        record,
+                        Record::Turn(_) | Record::Binding(_) | Record::ResidentCapture(_)
+                    )
+                }));
+            drop(service);
+            drop(ledger);
+            drop(store);
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if !reuse && saved_readback == Some(SavedReadback::Exact) {
             let performed =
                 crate::device::screenshot::Screenshot::reader_image_derivations() - derivations;
