@@ -340,6 +340,15 @@ impl RequestScope {
         let Some(current) = self.submitted_foreground(origin.is_some(), observation)? else {
             return Ok(true);
         };
+        // A bound draft still belongs to this unchanged page if its position
+        // in the notebook changed between pressing Submit and showing the question.
+        if origin.is_some()
+            && same_page_visit(&self.source, &current)
+            && self.source.content_revision == current.content_revision
+            && self.source.evidence_procedure == current.evidence_procedure
+        {
+            return Ok(false);
+        }
         let changed = self.confirms_foreground_change(origin.is_some(), &current);
         ensure!(current == self.source || changed, "request visit changed");
         Ok(changed)

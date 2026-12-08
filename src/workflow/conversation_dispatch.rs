@@ -1084,6 +1084,7 @@ impl OutputPage {
             Self::AfterTypedReply(before) => {
                 before == submitted
                     && same_page_visit(before, saved)
+                    && before.order_revision == saved.order_revision
                     && before.content_revision != saved.content_revision
             }
         }
@@ -1095,7 +1096,6 @@ fn same_page_visit(before: &SourceObservation, after: &SourceObservation) -> boo
         && before.page == after.page
         && before.session == after.session
         && before.visit == after.visit
-        && before.order_revision == after.order_revision
         && before.capability_revision == after.capability_revision
 }
 
