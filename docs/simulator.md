@@ -329,8 +329,8 @@ The history_snapshot unavailable fault preserves the observed post-restart case 
 ## Coordinate tags and native history limits
 
 REM-11 scripted circle/highlight responses pass a selected-content center in the
-full 768 by 1024 overview. Production parsing rejects invalid centers before the
-independent model call or navigation. Exact expectations cover compact normalized
+full 768 by 1024 overview. Reader opens the answer page before the first model
+call. An invalid center stops the independent reading. Tests cover normalized
 tags, and shared history tests preserve earlier untagged content. Native tagged
 first-Q&A applied/deleted/restored snapshots additionally replay complete text,
 styles, root layout and scene-record preservation through the production parser.
