@@ -1,5 +1,5 @@
 """Synthetic trust-boundary controls only; never real source-build admission."""
-import copy,hashlib,json,os,shutil,subprocess,sys,tempfile,unittest
+import copy,hashlib,json,os,shutil,stat,subprocess,sys,tempfile,unittest
 from pathlib import Path
 from unittest.mock import patch
 from apk_contract import DRIVE_CLIENT_ID_ENV,RM1_BINARY,RM1_PROFILE,canonical,Refusal
@@ -114,5 +114,38 @@ class PublicObservation(unittest.TestCase):
     result=subprocess.run(argv,capture_output=True,text=True,timeout=15)
     self.assertEqual(result.returncode==0,valid,result.stdout+result.stderr)
     self.assertFalse((payload/RM1_BINARY).exists(),'solver simulation installed a file')
+    if valid:
+     self.assert_local_install_and_remove(payload,database,argv)
+
+ def assert_local_install_and_remove(self,payload,database,simulated_argv):
+  home=payload/'home/root';home.parent.mkdir()
+  home.mkdir(mode=0o700)
+  sentinel=home/'preexisting';sentinel.write_text('keep\n')
+  argv=[arg for arg in simulated_argv if arg!='--simulate']
+  installed=subprocess.run(argv,capture_output=True,text=True,timeout=15)
+  self.assertEqual(installed.returncode,0,installed.stdout+installed.stderr)
+  deployed=payload/RM1_BINARY
+  self.assertTrue(deployed.is_file())
+  self.assertEqual(stat.S_IMODE(home.stat().st_mode),0o700)
+  records=(database/'installed').read_text().split('\n\n')
+  buddy=[record for record in records if 'P:remarkable-buddies' in record.splitlines()]
+  self.assertEqual(len(buddy),1)
+  fields=buddy[0].splitlines()
+  self.assertIn('A:armv7',fields)
+  dependency=next(line[2:] for line in fields if line.startswith('D:'))
+  self.assertEqual(set(dependency.split()),{'rm1','remarkable-os=3.29.1.0-r0'})
+  directory_index=fields.index('F:'+str(Path(RM1_BINARY).parent))
+  owned=[]
+  for field in fields[directory_index+1:]:
+   if field.startswith('F:'):break
+   if field.startswith('R:'):owned.append(field[2:])
+  self.assertCountEqual(owned,['reader-buddy','LICENSE','build.json'])
+  removed=subprocess.run(argv[:argv.index('add')]+['del','remarkable-buddies'],
+                         capture_output=True,text=True,timeout=15)
+  self.assertEqual(removed.returncode,0,removed.stdout+removed.stderr)
+  self.assertFalse(deployed.exists())
+  self.assertNotIn('P:remarkable-buddies\n',(database/'installed').read_text())
+  self.assertEqual(stat.S_IMODE(home.stat().st_mode),0o700)
+  self.assertEqual(sentinel.read_text(),'keep\n')
 
 if __name__=='__main__':unittest.main()
