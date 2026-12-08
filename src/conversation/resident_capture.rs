@@ -506,7 +506,7 @@ impl Ledger {
                 "development-native-guarded-v1" | "installed-native-guarded-v1"
             ) || receipt.adapter_fingerprint != capture.correspondence.adapter_sha256
                 || receipt.source.capability_revision != capture.correspondence.profile_sha256
-                || receipt.observed_order != facts.order
+                || !receipt.matches_resident_placement(facts.page, facts.order.iter().copied())
                 || (page != facts.page && receipt.source.page != facts.page)
             {
                 return Ok(None);

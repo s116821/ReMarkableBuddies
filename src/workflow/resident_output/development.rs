@@ -905,15 +905,15 @@ impl ResidentOutputBackend for NativeOutputBackend {
         match &association {
             HistoricalPageAssociationInspection::HistoricalCandidate(binding) => {
                 let receipt = binding.receipt();
+                let source = self.original.as_ref().context("missing request source")?;
                 if plan.is_none_or(|plan| plan.creation_follow_up.is_none())
                     && receipt.evidence_origin == self.pin.evidence_origin()
                     && receipt.adapter_fingerprint == hex(&runtime.adapter_sha256)
                     && receipt.source.capability_revision == hex(&runtime.profile_sha256)
-                    && receipt.observed_order.iter().copied().eq(facts
-                        .order()
-                        .iter()
-                        .copied()
-                        .map(stored))
+                    && receipt.matches_resident_placement(
+                        stored(source.page().page),
+                        facts.order().iter().copied().map(stored),
+                    )
                 {
                     return Ok(PageUse::RelevantBuddy);
                 }
