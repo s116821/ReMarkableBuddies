@@ -2071,10 +2071,12 @@ impl ResidentSourceOwner {
                 self.session.as_ref().unwrap().identity() == placement.runtime,
                 "opened Buddy runtime changed"
             );
-            if !backend.supports_page_text(output, placement.newly_created && !append)? {
-                if bound_answer {
+            let new_page = placement.newly_created && !append;
+            if bound_answer {
+                if !backend.supports_bound_reader_text(binding.receipt(), output, new_page)? {
                     return Err(super::resident_output::ReaderTextUnavailable.into());
                 }
+            } else if !backend.supports_page_text(output, new_page)? {
                 return Ok(Outcome::Unavailable);
             }
             placement
@@ -3721,6 +3723,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         fail_after_answer_input: bool,
         #[cfg(feature = "installed-resident-output")]
+        legacy_answer_binding: bool,
+        #[cfg(feature = "installed-resident-output")]
         admitted_session: Option<String>,
         #[cfg(feature = "installed-resident-output")]
         report_binding_session: bool,
@@ -3999,9 +4003,12 @@ pub(crate) mod tests {
                         content_revision: None,
                         order_revision: None,
                         capability_revision: crate::storage::digest(b"profile"),
-                        evidence_procedure:
+                        evidence_procedure: if self.legacy_answer_binding {
+                            crate::workflow::resident_output::development::ADOPTED_BINDING
+                        } else {
                             crate::workflow::resident_output::development::UNIFIED_BINDING_PROCEDURE
-                                .into(),
+                        }
+                        .into(),
                     },
                     intended_target: Some(stored(target.page().page)),
                     observed_document: stored(target.page().document),
@@ -4011,7 +4018,11 @@ pub(crate) mod tests {
                     persisted_revision: "fixture-scene".into(),
                     observed_ms: 3,
                     evidence_origin: "installed-native-guarded-v1".into(),
-                    acquisition: BindingAcquisition::Inserted,
+                    acquisition: if self.legacy_answer_binding {
+                        BindingAcquisition::ExistingAdjacent
+                    } else {
+                        BindingAcquisition::Inserted
+                    },
                 },
             )?;
             Ok(())
@@ -4041,6 +4052,24 @@ pub(crate) mod tests {
                     )
             );
             Ok(!self.refuse_new_reader_text)
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn supports_bound_reader_text(
+            &self,
+            binding: &crate::conversation::BindingReceipt,
+            text: ResidentOutputText<'_>,
+            new_page: bool,
+        ) -> Result<bool> {
+            use crate::workflow::resident_output::development::{
+                fits_test_bound_keyboard, fits_test_keyboard,
+            };
+            let fits = fits_test_bound_keyboard(binding, text, new_page);
+            if self.legacy_answer_binding {
+                assert!(fits_test_keyboard(text, new_page));
+                assert!(!fits, "the legacy markers must exceed the writer limit");
+            }
+            Ok(fits)
         }
 
         fn admit(

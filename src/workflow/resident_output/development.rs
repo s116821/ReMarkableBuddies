@@ -28,7 +28,7 @@ pub(crate) const PROFILE: &str = "91ba3d8c200f8bfa3898ef7410595bf4ddff62f25fba31
 pub(crate) const ADAPTER: &str = "fe52512fd08f26bc727357106a7e9e5e0bdacdd0f93c8b3a6ba1e0ee63b843fc";
 const LEGACY_TITLE: &str = "=== Reader Buddy Answers ===";
 const LEGACY_INSTALLED_BINDING: &str = "installed-full-admission-fresh-observe-guarded-v1";
-const ADOPTED_BINDING: &str = "installed-explicit-legacy-adoption-v1";
+pub(in crate::workflow) const ADOPTED_BINDING: &str = "installed-explicit-legacy-adoption-v1";
 pub(in crate::workflow) const UNIFIED_BINDING_PROCEDURE: &str =
     "installed-full-admission-fresh-observe-unified-display-v1";
 const KEYBOARD_MAX_CHARACTERS: usize = 512;
@@ -524,8 +524,7 @@ impl NativeOutputBackend {
             )?
         {
             let receipt = binding.receipt();
-            return Ok(installed_display
-                .for_binding(receipt.acquisition, &receipt.source.evidence_procedure));
+            return Ok(installed_display.for_receipt(receipt));
         }
         let operation = legacy.map_or_else(Uuid::new_v4, |approval| approval.operation);
         let runtime = self.runtime.as_ref().unwrap();
@@ -595,7 +594,7 @@ impl NativeOutputBackend {
                 BindingAcquisition::ExistingAdjacent
             },
         };
-        let display = installed_display.for_binding(receipt.acquisition, evidence_procedure);
+        let display = installed_display.for_receipt(&receipt);
         ledger.bind(
             operation,
             ledger.expected(Namespace::Conversation, conversation)?,
@@ -704,6 +703,22 @@ impl ResidentOutputBackend for NativeOutputBackend {
         Ok(self
             .pin
             .new_page_display()
+            .text_for_keyboard(new_page, text, |value| keyboard.supports_text(value))
+            .is_some())
+    }
+
+    fn supports_bound_reader_text(
+        &self,
+        binding: &BindingReceipt,
+        text: ResidentOutputText<'_>,
+        new_page: bool,
+    ) -> Result<bool> {
+        self.pin.current()?;
+        let keyboard = self.keyboard.borrow();
+        Ok(self
+            .pin
+            .new_page_display()
+            .for_receipt(binding)
             .text_for_keyboard(new_page, text, |value| keyboard.supports_text(value))
             .is_some())
     }
@@ -1196,6 +1211,10 @@ enum DisplayFormat {
 }
 
 impl DisplayFormat {
+    fn for_receipt(self, binding: &BindingReceipt) -> Self {
+        self.for_binding(binding.acquisition, &binding.source.evidence_procedure)
+    }
+
     fn for_binding(self, acquisition: BindingAcquisition, procedure: &str) -> Self {
         if self == Self::Unified
             && acquisition == BindingAcquisition::Inserted
@@ -1287,8 +1306,7 @@ pub(in crate::workflow) fn unified_ascii_answer_space(
     new_page: bool,
     empty_answer: ResidentOutputText<'_>,
 ) -> Option<usize> {
-    let display =
-        DisplayFormat::Unified.for_binding(binding.acquisition, &binding.source.evidence_procedure);
+    let display = DisplayFormat::Unified.for_receipt(binding);
     if display != DisplayFormat::Unified {
         return None;
     }
@@ -1315,6 +1333,18 @@ pub(in crate::workflow) fn test_keyboard_text(
     new_page: bool,
 ) -> Option<String> {
     DisplayFormat::Unified.text_for_keyboard(new_page, text, str::is_ascii)
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn fits_test_bound_keyboard(
+    binding: &BindingReceipt,
+    text: ResidentOutputText<'_>,
+    new_page: bool,
+) -> bool {
+    DisplayFormat::Unified
+        .for_receipt(binding)
+        .text_for_keyboard(new_page, text, str::is_ascii)
+        .is_some()
 }
 
 impl ResidentRenderer for Renderer {

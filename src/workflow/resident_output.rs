@@ -208,6 +208,15 @@ pub trait ResidentOutputBackend {
         Ok(true)
     }
 
+    fn supports_bound_reader_text(
+        &self,
+        _binding: &crate::conversation::BindingReceipt,
+        text: ResidentOutputText<'_>,
+        new_page: bool,
+    ) -> Result<bool> {
+        self.supports_page_text(text, new_page)
+    }
+
     /// Optional diagnostics from fresh native pixels after rendering. This is
     /// neither a target permission nor a persistence receipt.
     fn record_rendered(

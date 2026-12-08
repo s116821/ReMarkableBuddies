@@ -2128,7 +2128,8 @@ struct PageFirstModel {
     switch_notebook: Option<NotebookSwitch>,
     source_digest: Rc<RefCell<Option<String>>>,
     first: bool,
-    answer_too_long: bool,
+    answer: String,
+    legacy_answer_binding: bool,
     refuse_at: Option<usize>,
     fail_source_readback: Option<(Arc<Store>, usize)>,
     reader_enabled: bool,
@@ -2146,6 +2147,13 @@ fn oversized_reader_answer() -> String {
         "{}The final answer is four.",
         "Dividing 24 by 6 gives four. ".repeat(22)
     )
+}
+
+fn answer_that_only_fits_without_legacy_markers() -> String {
+    let blank = crate::workflow::resident_output::format_exchange(QUESTION, "");
+    let mut answer = "Dividing 24 by 6 gives four. ".repeat(20);
+    answer.truncate(512 - blank.len());
+    answer.trim_end().to_owned()
 }
 
 const UNCLEAR_WEB_READING: &str = "\
@@ -2306,7 +2314,10 @@ impl crate::LLMEngine for PageFirstModel {
                 format!("{heading}Q: {QUESTION}\n\nA: \n")
             };
             let available = 512 - body.len();
-            assert!(instructions.contains(&format!("at most {available} ASCII characters")));
+            assert_eq!(
+                instructions.contains(&format!("at most {available} ASCII characters")),
+                !self.legacy_answer_binding,
+            );
             let center = crate::analysis::SelectionCenter::from_pixels(385.0, 230.0, 768, 1024)
                 .expect("fixture center");
             let fits = super::super::super::resident_output::development::fits_test_keyboard;
@@ -2361,13 +2372,9 @@ impl crate::LLMEngine for PageFirstModel {
         }
         if answering {
             self.inner.steps.set(step + 1);
-            let answer = if self.answer_too_long {
-                oversized_reader_answer()
-            } else {
-                "Four.".to_owned()
-            };
             return Ok(
-                serde_json::json!({"status":"answered","text":answer,"citations":[]}).to_string(),
+                serde_json::json!({"status":"answered","text":self.answer,"citations":[]})
+                    .to_string(),
             );
         }
         self.inner.execute()
@@ -2383,6 +2390,7 @@ enum OversizedObservation {
 #[derive(Clone, Copy, Debug)]
 enum SubmissionFailure {
     AnswerTooLong,
+    LegacyAnswerTooLong,
     AnswerWriteUncertain,
     OpeningRefused,
     Provider(usize),
@@ -2588,6 +2596,18 @@ fn installed_reader_keeps_a_long_answer_and_only_explains_a_definite_refusal() -
         ],
         false,
         Some(SavedReadback::Missing),
+    )?;
+    check_ordinary_submissions(
+        [(
+            None,
+            Submission::Reader,
+            true,
+            false,
+            Some(SubmissionFailure::LegacyAnswerTooLong),
+            None,
+        )],
+        false,
+        None,
     )
 }
 
@@ -2771,7 +2791,14 @@ fn check_ordinary_submissions(
 ) -> Result<()> {
     use SubmissionFailure::{Provider, SourceReadback};
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
-        let answer_too_long = matches!(failure, Some(SubmissionFailure::AnswerTooLong));
+        let legacy_answer_binding = matches!(failure, Some(SubmissionFailure::LegacyAnswerTooLong));
+        let long_answer = match failure {
+            Some(SubmissionFailure::AnswerTooLong) => Some(oversized_reader_answer()),
+            Some(SubmissionFailure::LegacyAnswerTooLong) => {
+                Some(answer_that_only_fits_without_legacy_markers())
+            }
+            _ => None,
+        };
         let uncertain_answer = matches!(failure, Some(SubmissionFailure::AnswerWriteUncertain));
         let refuse_at = match failure {
             Some(Provider(step)) => Some(step),
@@ -2839,7 +2866,11 @@ fn check_ordinary_submissions(
                 document: document_key,
                 page: source_key,
             },
-            vec![source_key],
+            if legacy_answer_binding {
+                vec![source_key, buddy_key]
+            } else {
+                vec![source_key]
+            },
         )
         .unwrap();
         let existing_facts = ReaderFacts::new(
@@ -2913,6 +2944,7 @@ fn check_ordinary_submissions(
             rendered_text: Some(written.clone()),
             saved_reader_scene: scene.clone(),
             fail_after_answer_input: uncertain_answer,
+            legacy_answer_binding,
             report_binding_session: saved_readback == Some(SavedReadback::PriorSession),
             ..RecognitionProbe::default()
         };
@@ -2967,7 +2999,8 @@ fn check_ordinary_submissions(
             }),
             source_digest: source_digest.clone(),
             first: true,
-            answer_too_long,
+            answer: long_answer.clone().unwrap_or_else(|| "Four.".to_owned()),
+            legacy_answer_binding,
             refuse_at,
             fail_source_readback: readback_fault.map(|step| (store.clone(), step)),
             reader_enabled,
@@ -3095,24 +3128,23 @@ fn check_ordinary_submissions(
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
         let refuse = failure.is_some() || disabled_reader || missing_outline || unclear;
-        if answer_too_long || uncertain_answer {
+        if long_answer.is_some() || uncertain_answer {
             let error = result.expect_err("the complete answer could not be displayed");
             assert_eq!(steps.get(), 2, "one interpretation and one answer");
-            let answer = if answer_too_long {
+            let answer = if let Some(answer) = long_answer.as_deref() {
                 assert!(error.is::<crate::workflow::resident_output::ReaderTextUnavailable>());
-                oversized_reader_answer()
+                answer
             } else {
                 assert!(error
                     .to_string()
                     .contains("fixture lost the answer input acknowledgment"));
-                "Four.".to_owned()
+                "Four."
             };
             let answers = records
                 .iter()
                 .filter_map(|record| match record {
                     Record::Turn(turn)
-                        if turn.role == Role::Assistant
-                            && turn.text.as_deref() == Some(answer.as_str()) =>
+                        if turn.role == Role::Assistant && turn.text.as_deref() == Some(answer) =>
                     {
                         Some(turn)
                     }
@@ -3122,7 +3154,7 @@ fn check_ordinary_submissions(
             let [generated] = answers.as_slice() else {
                 anyhow::bail!("expected one complete saved model answer");
             };
-            let reason = if answer_too_long {
+            let reason = if long_answer.is_some() {
                 assert_eq!(generated.outcome, Outcome::Failed);
                 crate::conversation::AttemptReason::NativeOutputUnavailable
             } else {
@@ -3134,7 +3166,7 @@ fn check_ordinary_submissions(
                 .iter()
                 .any(|record| matches!(record, Record::OutcomeFact(fact)
                 if fact.turn == generated.id && fact.reason == reason)));
-            let expected = if answer_too_long {
+            let expected = if long_answer.is_some() {
                 let message = crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE;
                 let reply_id = crate::conversation_feedback::opened_reply_id(generated.exchange);
                 assert!(records
@@ -3143,14 +3175,21 @@ fn check_ordinary_submissions(
                     if turn.id == reply_id && turn.text.as_deref() == Some(message))));
                 assert!(!records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
                     if fact.turn == generated.id && fact.reason == crate::conversation::AttemptReason::OutputPending)));
-                format!("\nA: {message}\n")
+                if legacy_answer_binding {
+                    crate::workflow::resident_output::format_exchange(QUESTION, message)
+                } else {
+                    format!("\nA: {message}\n")
+                }
             } else {
                 "\nA: Four.\n".to_owned()
             };
-            assert_eq!(write_count, 2);
             let writes = written.borrow();
-            assert_eq!(writes[0].matches(&format!("Q: {QUESTION}")).count(), 1);
-            assert_eq!(writes[1], expected);
+            assert_eq!(write_count, 1 + usize::from(!legacy_answer_binding));
+            assert_eq!(
+                writes.concat().matches(&format!("Q: {QUESTION}")).count(),
+                1
+            );
+            assert_eq!(writes.last(), Some(&expected));
         } else if switch_page || refuse {
             if refuse {
                 assert!(result.is_err(), "{result:?}");
