@@ -51,12 +51,23 @@ pub enum SelectedConversationRequest {
 
 pub enum ResidentOutputText<'a> {
     Plain(&'a str),
+    ReaderFeedback {
+        question: Option<&'a str>,
+        message: &'static str,
+    },
     Reader {
         question: &'a str,
         answer: &'a str,
         center: crate::analysis::SelectionCenter,
         subject: Option<&'a crate::analysis::ReaderSubject>,
     },
+}
+
+pub(super) fn format_reader_feedback(question: Option<&str>, message: &str) -> String {
+    question.map_or_else(
+        || format!("A: {message}\n"),
+        |question| format!("Q: {question}\n\nA: {message}\n"),
+    )
 }
 
 impl ResidentOutputText<'_> {
@@ -171,6 +182,9 @@ pub trait ResidentRenderer {
     ) -> Result<()> {
         match text {
             ResidentOutputText::Plain(text) => self.render(text, lease),
+            ResidentOutputText::ReaderFeedback { question, message } => {
+                self.render(&format_reader_feedback(question, message), lease)
+            }
             ResidentOutputText::Reader {
                 question,
                 answer,

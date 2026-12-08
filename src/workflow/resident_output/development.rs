@@ -1151,8 +1151,31 @@ impl DisplayFormat {
         text: ResidentOutputText<'_>,
         admits_about: impl FnOnce(&str) -> bool,
     ) -> String {
+        let heading = if new {
+            let title = match self {
+                Self::Legacy => LEGACY_TITLE,
+                Self::Unified => crate::conversation_layout::CONVERSATION_TITLE,
+            };
+            format!("{title}\n\n")
+        } else {
+            String::new()
+        };
         let (content, subject) = match text {
             ResidentOutputText::Plain(text) => (text.to_owned(), None),
+            ResidentOutputText::ReaderFeedback { question, message } => {
+                // Choose the fixed reply before emitting keys if the known question
+                // cannot fit. The full question is still retained in the ledger.
+                if let Some(question) = question {
+                    let pair = format!(
+                        "{heading}{}",
+                        super::format_reader_feedback(Some(question), message)
+                    );
+                    if admits_about(&pair) {
+                        return pair;
+                    }
+                }
+                return format!("{heading}{}", super::format_reader_feedback(None, message));
+            }
             ResidentOutputText::Reader {
                 question,
                 answer,
@@ -1165,15 +1188,6 @@ impl DisplayFormat {
                 };
                 (body, subject)
             }
-        };
-        let heading = if new {
-            let title = match self {
-                Self::Legacy => LEGACY_TITLE,
-                Self::Unified => crate::conversation_layout::CONVERSATION_TITLE,
-            };
-            format!("{title}\n\n")
-        } else {
-            String::new()
         };
         if let Some(subject) = subject {
             let description = match subject {
