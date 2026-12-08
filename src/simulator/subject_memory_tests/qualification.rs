@@ -223,11 +223,12 @@ fn run_case(
         .map(|envelope| serde_json::from_value(envelope.payload))
         .collect::<std::result::Result<_, _>>()?;
     ensure!(state.borrow().pages.iter().all(|page| page.text.is_empty()));
+    ensure!(state.borrow().counts.get(&Operation::Next) == Some(&1));
     ensure!(!state
         .borrow()
         .events
         .iter()
-        .any(|event| matches!(event.action.as_str(), "text" | "next" | "previous")));
+        .any(|event| matches!(event.action.as_str(), "text" | "previous")));
     let user = records
         .iter()
         .find_map(|record| match record {

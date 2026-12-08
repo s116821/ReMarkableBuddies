@@ -211,10 +211,11 @@ fn selected_reader_revalidates_after_model_and_at_actual_journal_boundary_withou
         }
         let state = state.borrow();
         assert!(state.pages.iter().all(|page| page.text.is_empty()));
+        assert_eq!(state.counts.get(&Operation::Next), Some(&1));
         assert!(!state
             .events
             .iter()
-            .any(|event| matches!(event.action.as_str(), "text" | "next")));
+            .any(|event| matches!(event.action.as_str(), "text" | "previous")));
     }
 }
 impl LLMEngine for Model {
@@ -520,10 +521,11 @@ fn reader_withheld_only_abstention_provider_failure_and_cancel_never_publish_pro
         assert_eq!(calls.borrow().len(), if mode == 0 { 2 } else { 3 });
         let state = state.borrow();
         assert!(state.pages.iter().all(|p| p.text.is_empty()));
+        assert_eq!(state.counts.get(&Operation::Next), Some(&1));
         assert!(!state
             .events
             .iter()
-            .any(|event| matches!(event.action.as_str(), "text" | "next")));
+            .any(|event| matches!(event.action.as_str(), "text" | "previous")));
         let inspect = Ledger::new(store.clone());
         let envelopes = store
             .snapshot_heads_matching(&[Namespace::Conversation], 4096, |_| true)
