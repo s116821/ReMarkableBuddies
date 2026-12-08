@@ -5,12 +5,52 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 from artifacts import Release, git, sha256
 from admission import validate_range, validate
 from verify_release import observe, observe_assets, retained
+import build
+from apk_contract import DRIVE_CLIENT_ID_ENV
 from build import NAMES
+from test_apk_contract import PUBLIC_TEST_ID
+
+class PublicReleaseInput(unittest.TestCase):
+    def test_each_compiler_gets_the_same_optional_input_as_provenance(self):
+        for client_id in ('', PUBLIC_TEST_ID):
+            with self.subTest(client_id=client_id), tempfile.TemporaryDirectory() as directory:
+                repo = Path(directory)
+                gitdir = repo / '.git'
+                gitdir.mkdir()
+                tool = repo / 'cross'
+                tool.write_bytes(b'compiler fixture')
+                output = repo / 'packages'
+                release = Release('v0.4.1', 'a' * 40)
+
+                def compile(argv, *, cwd, env, check):
+                    self.assertTrue(check)
+                    self.assertEqual(cwd, repo)
+                    self.assertEqual(env.get(DRIVE_CLIENT_ID_ENV), client_id or None)
+                    config = tomllib.loads(Path(env['CROSS_CONFIG']).read_text())
+                    self.assertIn(DRIVE_CLIENT_ID_ENV, config['build']['env']['passthrough'])
+                    target_dir = Path(argv[argv.index('--target-dir') + 1])
+                    target = argv[argv.index('--target') + 1]
+                    binary = repo / target_dir / target / 'release' / 'reader-buddy'
+                    binary.parent.mkdir(parents=True)
+                    binary.write_bytes(target.encode())
+
+                with patch.dict(os.environ, {DRIVE_CLIENT_ID_ENV: client_id}), \
+                     patch('build.source_identity'), patch('build.git', side_effect=[str(gitdir), '']), \
+                     patch('build.shutil.which', return_value=str(tool)), \
+                     patch('build.subprocess.check_output', return_value='rustc fixture'), \
+                     patch('build.subprocess.run', side_effect=compile) as cross, \
+                     patch('build.qualify', side_effect=lambda _binary, _target: {}):
+                    build.build(repo, release, output)
+                self.assertEqual(cross.call_count, 2)
+                provenance = build.verify_packages(output, release)
+                expected = {DRIVE_CLIENT_ID_ENV: client_id} if client_id else None
+                self.assertEqual(provenance['toolchain'].get('build_environment'), expected)
 
 class AdmissionAndAssets(unittest.TestCase):
     def test_squash_merge_identity_and_direct_push_refusal(self):

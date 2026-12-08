@@ -9,6 +9,7 @@ import tarfile
 import tempfile
 import tomllib
 from abi import qualify
+from apk_contract import drive_client_build_input
 from artifacts import Release, git, sha256, source_identity, verify_identity as identity, verify_packages as packages
 
 TARGETS = ("armv7-unknown-linux-gnueabihf", "aarch64-unknown-linux-gnu")
@@ -23,12 +24,15 @@ def verify_packages(directory, release):
 
 def build(repo, release, directory):
     source_identity(repo, release)
-    directory.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, READER_BUDDY_CANDIDATE_TAG=release.tag,
                READER_BUDDY_CANDIDATE_SHA=release.sha, CROSS_CONFIG=str(CONFIG))
+    public_input = drive_client_build_input(env)
+    directory.mkdir(parents=True, exist_ok=False)
     images = tomllib.loads(CONFIG.read_text())["target"]
     toolchain = {"host_rustc": subprocess.check_output(["rustc", "--version", "--verbose"], text=True).strip(),
                  "cross_binary_sha256": sha256(Path(shutil.which("cross")))}
+    if public_input:
+        toolchain["build_environment"] = public_input
     artifacts = {}
     # Keep the old container ownership accommodation scoped inside this clone.
     gitdir = Path(git(repo, "rev-parse", "--absolute-git-dir"))
