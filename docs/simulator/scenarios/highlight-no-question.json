@@ -11,7 +11,7 @@
   ],
   "output": "../../../target/simulator/highlight-no-question",
   "expect": {
-    "active_page": 0,
+    "active_page": 1,
     "model_calls": 1,
     "text": {
       "0": "",
@@ -25,14 +25,14 @@
       1
     ],
     "operations": {
-      "next": 0,
+      "next": 1,
       "previous": 0,
       "text": 0,
       "body": 0,
       "line": 0
     },
     "failure_codes": {
-      "0": [
+      "1": [
         "Selection"
       ]
     }

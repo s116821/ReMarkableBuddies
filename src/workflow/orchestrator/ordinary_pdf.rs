@@ -904,7 +904,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             source.require_current(&mut self.workflow)?;
         }
         attempt.generated_from_pdf(ledger, &mut evidence, result.answer.clone())?;
-        self.place_answer(attempt, result, true, &mut |ledger| {
+        self.place_answer(attempt, result, None, true, &mut |ledger| {
             source.check_file()?;
             evidence.with_current(ledger, || Ok(()))
         })

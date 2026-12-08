@@ -32,6 +32,10 @@ impl LLMEngine for Model {
         self.parts.borrow_mut().clear();
     }
     fn execute(&mut self) -> Result<String> {
+        ensure!(
+            self.state.borrow().active == 1,
+            "standalone handwriting model called before opening the adjacent page"
+        );
         let mode = self.store.sync_mode_snapshot()?;
         ensure!(
             self.store

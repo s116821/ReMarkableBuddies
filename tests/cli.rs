@@ -4,7 +4,13 @@ use std::{fs, path::Path, process::Command};
 #[test]
 fn offline_entrypoint_ignores_normal_environment_and_preserves_scenario_assertions() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/simulator/scenarios");
-    for name in ["blank-answer", "disagreement"] {
+    for name in [
+        "blank-answer",
+        "append",
+        "disagreement",
+        "end-page",
+        "occupied-return",
+    ] {
         let temp = std::env::temp_dir().join(format!("reader-cli-{}-{name}", std::process::id()));
         fs::create_dir_all(&temp).unwrap();
         let mut scenario: serde_json::Value =
@@ -40,6 +46,22 @@ fn offline_entrypoint_ignores_normal_environment_and_preserves_scenario_assertio
         let report: serde_json::Value =
             serde_json::from_slice(&fs::read(temp.join("output/report.json")).unwrap()).unwrap();
         assert_eq!(report["assertion_failures"], serde_json::json!([]));
+        let mut destination = None;
+        for event in report["trace"].as_array().unwrap() {
+            match event["action"].as_str().unwrap() {
+                "iteration" => destination = None,
+                "navigation_settled" => destination = event["page"].as_u64(),
+                "model_request" => {
+                    assert_eq!(
+                        destination,
+                        Some(1),
+                        "{name}: open before the first request"
+                    );
+                    assert_eq!(event["page"], 1, "{name}: model request destination");
+                }
+                _ => {}
+            }
+        }
         // The maintained scenarios assert exact positive text and negative no-write policy.
         // Preserve all artifacts on failure; remove only this test's owned temp directory.
         fs::remove_dir_all(temp).unwrap();
