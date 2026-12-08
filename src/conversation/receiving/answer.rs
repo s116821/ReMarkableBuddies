@@ -1107,6 +1107,31 @@ mod guarded_tests {
     }
 
     #[test]
+    fn rendered_answer_keeps_paragraphs_from_provider_line_endings() -> Result<()> {
+        let original = "24 / 6 = 4.\r\n\r\nEach group has four.\rDone.\n";
+        let reply = serde_json::json!({
+            "status": "answered",
+            "text": original,
+            "citations": []
+        });
+        let mut engine = Engine::new(&reply.to_string());
+        let draft = answer(
+            &context(),
+            &mut engine,
+            AnswerOptions::default(),
+            |text| Ok(text.len()),
+            &mut |_| Ok(()),
+        )?;
+
+        assert_eq!(draft.text(), original);
+        assert_eq!(
+            render_references(&draft)?,
+            "24 / 6 = 4.\n\nEach group has four.\nDone.\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn guarded_answer_refusals_preserve_limits_validation_and_content_retirement() {
         let context = context();
         let preference = preference();
