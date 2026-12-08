@@ -2,6 +2,7 @@ use super::{raster, scenario::*};
 use crate::{
     device::{
         backend::{DeviceBackend, Frame},
+        screenshot::{Screenshot, SCREENSHOT_VIRTUAL_HEIGHT, SCREENSHOT_VIRTUAL_WIDTH},
         touch::HoldTimer,
     },
     workflow::xochitl_integration::NavigationDirection,
@@ -9,7 +10,7 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use image::{DynamicImage, Rgba, RgbaImage};
+use image::{imageops, DynamicImage, Rgba, RgbaImage};
 use serde::Serialize;
 use std::{
     cell::RefCell,
@@ -20,6 +21,34 @@ use std::{
 };
 
 pub type Shared = Rc<RefCell<State>>;
+
+const OVERVIEW_SIZE: (u32, u32) = (SCREENSHOT_VIRTUAL_WIDTH, SCREENSHOT_VIRTUAL_HEIGHT);
+const RM2_PORTRAIT_SIZE: (u32, u32) = (1404, 1872);
+
+/// Scenario strokes and UI marks use overview coordinates at either input size.
+fn draw_in_page_coordinates<T>(page: &mut RgbaImage, draw: impl FnOnce(&mut RgbaImage) -> T) -> T {
+    if page.dimensions() == OVERVIEW_SIZE {
+        return draw(page);
+    }
+    let mut marks = RgbaImage::new(OVERVIEW_SIZE.0, OVERVIEW_SIZE.1);
+    let result = draw(&mut marks);
+    let scaled = imageops::resize(
+        &marks,
+        page.width(),
+        page.height(),
+        imageops::FilterType::Nearest,
+    );
+    imageops::overlay(page, &scaled, 0, 0);
+    result
+}
+
+fn overview(image: RgbaImage) -> RgbaImage {
+    if image.dimensions() == OVERVIEW_SIZE {
+        image
+    } else {
+        Screenshot::rgba_overview(&image)
+    }
+}
 
 #[derive(Clone)]
 pub struct Page {
@@ -34,13 +63,22 @@ pub struct Page {
 }
 impl Page {
     pub fn image(&self) -> RgbaImage {
+        overview(self.source_image())
+    }
+    fn source_image(&self) -> RgbaImage {
         let mut image = self.background.clone();
-        raster::text(&mut image, &self.text);
+        if !self.text.is_empty() || !self.indicator_paths.is_empty() || !self.lines.is_empty() {
+            draw_in_page_coordinates(&mut image, |canvas| self.draw_marks(canvas));
+        }
+        image
+    }
+    fn draw_marks(&self, image: &mut RgbaImage) {
+        raster::text(image, &self.text);
         for (stroke, passes) in &self.indicator_paths {
             let shade = 180u8.saturating_sub(passes.saturating_mul(40));
             for pair in stroke.points().windows(2) {
                 imageproc::drawing::draw_line_segment_mut(
-                    &mut image,
+                    image,
                     (pair[0].0 as f32, pair[0].1 as f32),
                     (pair[1].0 as f32, pair[1].1 as f32),
                     Rgba([shade, shade, shade, 255]),
@@ -49,13 +87,12 @@ impl Page {
         }
         for &(from, to) in &self.lines {
             imageproc::drawing::draw_line_segment_mut(
-                &mut image,
+                image,
                 (from.0 as f32, from.1 as f32),
                 (to.0 as f32, to.1 as f32),
                 Rgba([0, 0, 0, 255]),
             );
         }
-        image
     }
     /// Non-visual diagnostics, never inferred from source ink.
     pub fn failure_codes(&self) -> Vec<String> {
@@ -196,27 +233,30 @@ impl State {
                 RgbaImage::from_pixel(768, 1024, Rgba([255, 255, 255, 255]))
             };
             anyhow::ensure!(
-                background.dimensions() == (768, 1024),
-                "Page images must be 768x1024"
+                matches!(background.dimensions(), OVERVIEW_SIZE | RM2_PORTRAIT_SIZE),
+                "Page image is {}x{}; supported sizes are 768x1024 and 1404x1872",
+                background.width(),
+                background.height()
             );
             if let Some(path) = &spec.strokes {
                 let strokes: Vec<Vec<[i32; 2]>> =
                     serde_json::from_slice(&std::fs::read(root.join(path))?)?;
-                for stroke in strokes {
-                    for pair in stroke.windows(2) {
+                draw_in_page_coordinates(&mut background, |canvas| -> Result<()> {
+                    for pair in strokes.iter().flat_map(|stroke| stroke.windows(2)) {
                         anyhow::ensure!(
                             pair.iter()
                                 .all(|p| (0..768).contains(&p[0]) && (0..1024).contains(&p[1])),
                             "Stroke outside page"
                         );
                         imageproc::drawing::draw_line_segment_mut(
-                            &mut background,
+                            canvas,
                             (pair[0][0] as f32, pair[0][1] as f32),
                             (pair[1][0] as f32, pair[1][1] as f32),
                             Rgba([0, 0, 0, 255]),
                         );
                     }
-                }
+                    Ok(())
+                })?;
             }
             pages.push(Page {
                 diagnostics: Vec::new(),
@@ -549,13 +589,12 @@ impl DeviceBackend for SimDevice {
             } else {
                 state.active
             };
-            let image = DynamicImage::ImageRgba8(state.pages[captured].image());
-            let h = image.height();
-            let th = h * 2 / 5;
-            let details = [0, (h - th) / 2, h - th]
-                .iter()
-                .map(|&y| Ok(STANDARD.encode(png(&image.crop_imm(0, y, image.width(), th))?)))
-                .collect::<Result<Vec<_>>>()?;
+            let source = DynamicImage::ImageRgba8(state.pages[captured].source_image());
+            let details = Screenshot::detail_pngs(&source)?
+                .into_iter()
+                .map(|tile| STANDARD.encode(tile))
+                .collect();
+            let image = DynamicImage::ImageRgba8(overview(source.into_rgba8()));
             state.last = Frame {
                 png: png(&image)?,
                 details,
@@ -714,12 +753,14 @@ impl DeviceBackend for SimDevice {
         let mut state = self.0.borrow_mut();
         state.event("erase", format!("{from:?} {to:?}"));
         let page = state.active;
-        let mut image = state.pages[page].image();
-        for y in from.1.max(0)..to.1.min(1024) {
-            for x in from.0.max(0)..to.0.min(768) {
-                image.put_pixel(x as u32, y as u32, Rgba([255, 255, 255, 255]));
+        let mut image = state.pages[page].source_image();
+        draw_in_page_coordinates(&mut image, |canvas| {
+            for y in from.1.max(0)..to.1.min(1024) {
+                for x in from.0.max(0)..to.0.min(768) {
+                    canvas.put_pixel(x as u32, y as u32, Rgba([255, 255, 255, 255]));
+                }
             }
-        }
+        });
         state.pages[page] = Page {
             diagnostics: state.pages[page].diagnostics.clone(),
             status_capability: state.pages[page].status_capability,
@@ -736,17 +777,15 @@ impl DeviceBackend for SimDevice {
         let mut state = self.0.borrow_mut();
         state.event("bitmap", "");
         let page = state.active;
-        for (y, row) in bitmap.iter().take(1024).enumerate() {
-            for (x, pixel) in row.iter().take(768).enumerate() {
-                if *pixel {
-                    state.pages[page].background.put_pixel(
-                        x as u32,
-                        y as u32,
-                        Rgba([0, 0, 0, 255]),
-                    );
+        draw_in_page_coordinates(&mut state.pages[page].background, |canvas| {
+            for (y, row) in bitmap.iter().take(1024).enumerate() {
+                for (x, pixel) in row.iter().take(768).enumerate() {
+                    if *pixel {
+                        canvas.put_pixel(x as u32, y as u32, Rgba([0, 0, 0, 255]));
+                    }
                 }
             }
-        }
+        });
         Ok(())
     }
     fn progress(&mut self, message: Option<&str>) -> Result<()> {

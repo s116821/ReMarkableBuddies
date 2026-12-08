@@ -919,10 +919,10 @@ impl Screenshot {
     fn normalize_native(img: &image::DynamicImage) -> Result<image::DynamicImage> {
         let (width, height) = (img.width(), img.height());
         anyhow::ensure!(width > 0 && height > 0, "Empty native capture");
-        let xs = Self::nearest_positions(width, SCREENSHOT_VIRTUAL_WIDTH);
-        let ys = Self::nearest_positions(height, SCREENSHOT_VIRTUAL_HEIGHT);
         match img {
             image::DynamicImage::ImageLuma8(source) => {
+                let xs = Self::nearest_positions(width, SCREENSHOT_VIRTUAL_WIDTH);
+                let ys = Self::nearest_positions(height, SCREENSHOT_VIRTUAL_HEIGHT);
                 Ok(image::DynamicImage::ImageLuma8(image::GrayImage::from_fn(
                     SCREENSHOT_VIRTUAL_WIDTH,
                     SCREENSHOT_VIRTUAL_HEIGHT,
@@ -930,14 +930,20 @@ impl Screenshot {
                 )))
             }
             image::DynamicImage::ImageRgba8(source) => {
-                Ok(image::DynamicImage::ImageRgba8(image::RgbaImage::from_fn(
-                    SCREENSHOT_VIRTUAL_WIDTH,
-                    SCREENSHOT_VIRTUAL_HEIGHT,
-                    |x, y| *source.get_pixel(xs[x as usize], ys[y as usize]),
-                )))
+                Ok(image::DynamicImage::ImageRgba8(Self::rgba_overview(source)))
             }
             _ => anyhow::bail!("Unexpected native capture pixel format"),
         }
+    }
+
+    pub(crate) fn rgba_overview(source: &image::RgbaImage) -> image::RgbaImage {
+        let xs = Self::nearest_positions(source.width(), SCREENSHOT_VIRTUAL_WIDTH);
+        let ys = Self::nearest_positions(source.height(), SCREENSHOT_VIRTUAL_HEIGHT);
+        image::RgbaImage::from_fn(
+            SCREENSHOT_VIRTUAL_WIDTH,
+            SCREENSHOT_VIRTUAL_HEIGHT,
+            |x, y| *source.get_pixel(xs[x as usize], ys[y as usize]),
+        )
     }
 
     fn nearest_positions(source: u32, destination: u32) -> Vec<u32> {
@@ -1062,7 +1068,7 @@ impl Screenshot {
             .collect())
     }
 
-    fn detail_pngs(img: &image::DynamicImage) -> Result<Vec<Vec<u8>>> {
+    pub(crate) fn detail_pngs(img: &image::DynamicImage) -> Result<Vec<Vec<u8>>> {
         let (w, h) = (img.width(), img.height());
         let th = h * 2 / 5;
         anyhow::ensure!(w > 0 && th > 0, "Empty reader detail strip");
