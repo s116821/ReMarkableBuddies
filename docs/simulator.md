@@ -305,8 +305,8 @@ and can fail on a conservative decline; its expectations require the requested
 uncertainty, not an unrelated requirement to repeat the central G value.
 
 In the standalone Reader examples, Buddy opens the adjacent page before recognition.
-If it cannot identify a marked question, the page stays open, both page images
-remain unchanged, and the report records `Selection` on page index 1. The three
+If it cannot identify a marked question, the page stays open, the source keeps
+its original contents, and the report records `Selection` on page index 1. The three
 live examples cover a highlight without a question, a question without a
 selection, and an illegible question beside a highlight.
 
