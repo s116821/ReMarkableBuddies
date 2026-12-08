@@ -1,6 +1,6 @@
 """Real child-process refusal controls; no device or network access."""
 import argparse,json,os,pathlib,sys,time,unittest,tempfile,hashlib
-from apk_contract import DRIVE_CLIENT_ID_ENV, Refusal
+from apk_contract import DRIVE_CLIENT_ID_ENV, RM1_BINARY, RM1_PROFILE, Refusal
 from apk_source_build import run,source_license,LICENSE_BLOB,build,git_conversion,container_source_snapshot,source_snapshot,runtime,RUNTIMES,IMAGES
 from test_apk_contract import PUBLIC_TEST_ID
 from apk_builder import copy_verified,produce
@@ -259,7 +259,7 @@ class FreshBuildAdmission(unittest.TestCase):
  def test_runtime_replacement_or_compiler_switch_refuses(self):
   # Real file changes, with compiler/runner transport mocked. No source-build
   # result or real executable authority is inferred from this fixture.
-  for fault in [None,'legacy-ignored-client-id','runtime-replacement','compiler-switch','git-conversion-switch','container-refusal','sdk-proof-change']:
+  for fault in [None,'rm1-maintenance','legacy-ignored-client-id','runtime-replacement','compiler-switch','git-conversion-switch','container-refusal','sdk-proof-change']:
    with self.subTest(fault=fault),tempfile.TemporaryDirectory() as directory:
     root=pathlib.Path(directory);source=root/'source';source.mkdir();(source/'.git').mkdir();target=root/'fresh-output'
     configuration=pathlib.Path(__file__).with_name('Cross.apk.toml')
@@ -311,12 +311,17 @@ class FreshBuildAdmission(unittest.TestCase):
                'git-conversion-switch':'source Git admission identity changed',
                'container-refusal':'ordinary container Git ownership',
                'sdk-proof-change':'build inputs changed'}
-     if fault is None:
-      _,metadata,evidence=build(source,tag,'armv7-unknown-linux-gnueabihf',target,configuration)
+     if fault in (None,'rm1-maintenance'):
+      _,metadata,evidence=build(source,tag,'armv7-unknown-linux-gnueabihf',target,configuration,
+                                rm1_maintenance=fault=='rm1-maintenance')
       cross_environment=cross_build.call_args.args[2]
       self.assertEqual(cross_environment[DRIVE_CLIENT_ID_ENV],PUBLIC_TEST_ID)
       self.assertEqual(metadata['build']['environment'][DRIVE_CLIENT_ID_ENV],PUBLIC_TEST_ID)
       self.assertEqual(evidence['recorded_environment'][DRIVE_CLIENT_ID_ENV],PUBLIC_TEST_ID)
+      if fault=='rm1-maintenance':
+       self.assertEqual(metadata['build']['profile'],RM1_PROFILE)
+       self.assertEqual(metadata['binary']['path'],RM1_BINARY)
+       self.assertEqual(metadata['cargo']['features'],[])
      else:
       with self.assertRaisesRegex(Refusal,messages[fault]):
        build(source,tag,'armv7-unknown-linux-gnueabihf',target,configuration)
