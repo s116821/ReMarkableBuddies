@@ -259,9 +259,9 @@ historical fixed-offset fallback is used. Pure tests cover bounds, permissions,
 alignment, merged maps, invalid headers and ambiguity; retrieved screenshots after
 fresh UI restarts are the separate evidence for actual image correctness.
 
-Screenshot identity remains heuristic: `stale-forward` intentionally shows how a
-stale source capture can leave the X on the successor. The simulator records this
-limitation; it does not pretend page identity became native or reliable.
+In `stale-forward`, the simulated page turns, but the next capture still shows
+the source. Reader records `NoSuccessor` and stops before calling the model or
+writing on either page.
 
 ## Later product coverage
 
@@ -304,7 +304,11 @@ an ambiguous question through. The live G scenario states the intended acceptanc
 and can fail on a conservative decline; its expectations require the requested
 uncertainty, not an unrelated requirement to repeat the central G value.
 
-The highlighted illegible-question fixture also declines in separate live local and native checks; the deterministic case checks the corresponding no-navigation/no-answer route.
+In the standalone Reader examples, Buddy opens the adjacent page before recognition.
+If it cannot identify a marked question, the page stays open, the source keeps
+its original contents, and the report records `Selection` on page index 1. The three
+live examples cover a highlight without a question, a question without a
+selection, and an illegible question beside a highlight.
 
 ## Retired feedback and request ownership coverage
 
@@ -325,8 +329,8 @@ The history_snapshot unavailable fault preserves the observed post-restart case 
 ## Coordinate tags and native history limits
 
 REM-11 scripted circle/highlight responses pass a selected-content center in the
-full 768 by 1024 overview. Production parsing rejects invalid centers before the
-independent model call or navigation. Exact expectations cover compact normalized
+full 768 by 1024 overview. Reader opens the answer page before the first model
+call. An invalid center stops the independent reading. Tests cover normalized
 tags, and shared history tests preserve earlier untagged content. Native tagged
 first-Q&A applied/deleted/restored snapshots additionally replay complete text,
 styles, root layout and scene-record preservation through the production parser.
