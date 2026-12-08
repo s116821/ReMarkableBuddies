@@ -16,25 +16,19 @@
   ],
   "output": "../../../target/simulator/live-highlight-no-question",
   "expect": {
-    "active_page": 0,
+    "active_page": 1,
     "model_calls": 1,
-    "text": {
-      "0": "",
-      "1": ""
-    },
+    "text": { "0": "" },
     "x_count": {
-      "0": 1,
+      "0": 0,
       "1": 0
     },
-    "unchanged_pages": [
-      1
-    ],
+    "unchanged_pages": [0],
+    "failure_codes": { "1": ["Selection"] },
     "operations": {
-      "next": 0,
+      "next": 1,
       "previous": 0,
-      "text": 0,
-      "body": 0,
-      "line": 2
+      "line": 0
     }
   }
 }
