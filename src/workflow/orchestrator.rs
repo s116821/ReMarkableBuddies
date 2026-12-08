@@ -79,6 +79,7 @@ pub struct Orchestrator<M: LLMEngine = OpenAI> {
     trigger_enabled: bool,
     ledger: Ledger,
     memory: Option<std::sync::Arc<dyn crate::memory::Provider>>,
+    selected_subject_memory: bool,
     personalization: crate::config::PersonalizationSnapshot,
 }
 enum StandaloneOpening {
@@ -113,6 +114,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             trigger_enabled: true,
             ledger,
             memory: None,
+            selected_subject_memory: false,
             personalization: crate::config::Personalization::default()
                 .snapshot()
                 .expect("valid default preference"),
@@ -135,6 +137,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     ) {
         self.memory =
             memory.map(|provider| provider as std::sync::Arc<dyn crate::memory::Provider>);
+        self.selected_subject_memory = false;
     }
 
     /// Set a provider for guarded selected publication. Admission still checks
@@ -144,6 +147,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         memory: std::sync::Arc<dyn crate::memory::Provider>,
     ) {
         self.memory = Some(memory);
+        self.selected_subject_memory = true;
     }
 
     pub fn invalidate_history(&mut self) {
@@ -542,7 +546,9 @@ impl<M: LLMEngine> Orchestrator<M> {
         let overview = images
             .first()
             .ok_or_else(|| anyhow::anyhow!("prepared overview absent"))?;
-        let standalone_page = if attempt.legacy_output() {
+        // Selected memory publication may read a legacy capture but does not
+        // have authority to navigate or write a standalone page.
+        let standalone_page = if attempt.legacy_output() && !self.selected_subject_memory {
             let source = image::load_from_memory(overview)?;
             match self.open_standalone_page(&source)? {
                 StandaloneOpening::Opened(page) => Some(page),
@@ -697,7 +703,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         if attempt.is_selected() {
             anyhow::bail!("Selected Generated draft acknowledged; qualified Pending/native output unavailable");
         }
-        if !allow_native {
+        if !allow_native || (attempt.legacy_output() && self.selected_subject_memory) {
             attempt.outcome(
                 &self.ledger,
                 true,
