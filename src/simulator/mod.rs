@@ -708,9 +708,10 @@ mod request_retirement_tests {
         }
     }
     #[test]
-    fn lost_source_after_response_never_rebaselines_or_starts_verification() {
+    fn lost_destination_after_response_never_rebaselines_or_starts_verification() {
         for change in 0..4 {
             let (state, workflow) = blank_successor();
+            state.borrow_mut().active = 0;
             let model = ChangingModel {
                 state: state.clone(),
                 change,
@@ -723,19 +724,14 @@ mod request_retirement_tests {
             assert!(orchestrator.run_iteration().is_err());
             let state = state.borrow();
             assert_eq!(state.model_calls, 1);
+            assert_eq!(state.counts.get(&Operation::Next), Some(&1));
             assert!(state
                 .pages
                 .iter()
                 .all(|p| p.lines.is_empty() && p.text.is_empty() && !p.indicator_visible));
             assert!(!state.events.iter().any(|e| matches!(
                 e.action.as_str(),
-                "next"
-                    | "previous"
-                    | "text"
-                    | "body"
-                    | "statusstylebegin"
-                    | "statusstroke"
-                    | "statusclear"
+                "previous" | "text" | "body" | "statusstylebegin" | "statusstroke" | "statusclear"
             )));
         }
     }

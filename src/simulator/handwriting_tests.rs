@@ -32,6 +32,10 @@ impl LLMEngine for Model {
         self.parts.borrow_mut().clear();
     }
     fn execute(&mut self) -> Result<String> {
+        ensure!(
+            self.state.borrow().active == 1,
+            "standalone handwriting model called before opening the adjacent page"
+        );
         let mode = self.store.sync_mode_snapshot()?;
         ensure!(
             self.store
@@ -115,7 +119,7 @@ fn runtime_handwriting_actual_reader_two_passes_none_compatibility_and_failures(
         );
         reader.set_trigger_enabled(false);
         reader.set_local_handwriting(&dispatch).unwrap();
-        let _ = reader.run_iteration();
+        let result = reader.run_iteration();
         assert!(parts.borrow().is_empty());
         let calls = calls.borrow();
         assert_eq!(
@@ -167,6 +171,19 @@ fn runtime_handwriting_actual_reader_two_passes_none_compatibility_and_failures(
         }
         if case >= 3 {
             assert!(state.borrow().pages.iter().all(|page| page.text.is_empty()));
+        }
+        if case == 6 {
+            let error = result.expect_err("oversized handwriting context must stop dispatch");
+            assert!(
+                format!("{error:#}").contains("handwriting Reader payload exceeds bound"),
+                "{error:#}"
+            );
+            let state = state.borrow();
+            assert_eq!(state.active, 1);
+            assert_eq!(state.counts.get(&Operation::Next), Some(&1));
+            assert_eq!(state.pages[0].image(), state.initial[0]);
+            assert!(!state.counts.contains_key(&Operation::Body));
+            assert!(!state.counts.contains_key(&Operation::Text));
         }
     }
 }

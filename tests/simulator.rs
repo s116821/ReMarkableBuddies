@@ -117,7 +117,7 @@ fn load(name: &str) -> Scenario {
 }
 
 #[test]
-fn invalid_selection_centers_stop_before_verification_or_navigation() {
+fn invalid_selection_centers_stop_before_verification_or_writing() {
     for center in [
         "",
         "SELECTION_CENTER: NaN,230",
@@ -134,9 +134,9 @@ fn invalid_selection_centers_stop_before_verification_or_navigation() {
         );
         scenario.expect = Default::default();
         scenario.replies.truncate(1);
-        scenario.expect.active_page = Some(0);
+        scenario.expect.active_page = Some(1);
         scenario.expect.model_calls = Some(1);
-        scenario.expect.operations.insert(Operation::Next, 0);
+        scenario.expect.operations.insert(Operation::Next, 1);
         scenario.expect.operations.insert(Operation::Text, 0);
         scenario.expect.unchanged_pages.push(1);
         scenario.expect.history = Some("empty".into());
@@ -171,11 +171,11 @@ fn no_movement_with_conflicting_pixels_never_advances_to_classification_or_outpu
     scenario.expect = Default::default();
     scenario.faults.push(Fault {
         operation: Operation::Capture,
-        call: 3,
+        call: 2,
         effect: Effect::WrongPage,
     });
     let run = execute(&scenario, &root()).unwrap();
-    assert_eq!(run.report.model_calls, 2);
+    assert_eq!(run.report.model_calls, 0);
     assert_eq!(run.report.errors.len(), 1);
     assert!(
         run.report.errors[0].contains("Unconfirmed source after navigation reported no movement")
@@ -186,7 +186,7 @@ fn no_movement_with_conflicting_pixels_never_advances_to_classification_or_outpu
             .iter()
             .filter(|event| event.action == "capture")
             .count(),
-        3
+        2
     );
     assert_eq!(
         run.report
