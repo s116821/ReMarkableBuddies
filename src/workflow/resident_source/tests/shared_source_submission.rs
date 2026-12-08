@@ -2515,6 +2515,14 @@ fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -
                 Some(SubmissionFailure::Provider(1)),
                 None,
             ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                true,
+                Some(SubmissionFailure::Provider(1)),
+                None,
+            ),
             (None, Submission::Reader, true, true, None, None),
         ],
         false,
@@ -3228,7 +3236,24 @@ fn check_ordinary_submissions(
                 .turns
                 .iter()
                 .any(|turn| turn.text == request.unwrap_or_default()));
-            if switch_page {
+            if switch_page && refuse {
+                assert_eq!(reply.outcome, Outcome::Failed);
+                let other_owner = crate::workflow::exchange_history::PageOwner {
+                    document: other_document,
+                    page: other_page,
+                    visit: "fixture-other-notebook".into(),
+                    session: "fixture-redisplay".into(),
+                };
+                let error = crate::workflow::exchange_history::project(
+                    &ledger,
+                    conversation,
+                    &other_owner,
+                    "",
+                )
+                .err()
+                .context("the other notebook exposed the original exchange")?;
+                assert_eq!(error.to_string(), "presentation binding unavailable");
+            } else if switch_page {
                 assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
                 if removed {
                     assert!(
@@ -3289,13 +3314,14 @@ fn check_ordinary_submissions(
                     )?;
                 }
             }
+            let show_feedback = refuse && !switch_page;
             assert_eq!(
                 write_count,
-                usize::from(staged_question) + usize::from(refuse)
+                usize::from(staged_question) + usize::from(show_feedback)
             );
-            if refuse && staged_question {
+            if show_feedback && staged_question {
                 assert_eq!(written.borrow()[1], format!("\nA: {message}\n"));
-            } else if refuse {
+            } else if show_feedback {
                 let expected = request.map_or_else(
                     || format!("A: {message}\n"),
                     |request| crate::workflow::resident_output::format_exchange(request, message),
