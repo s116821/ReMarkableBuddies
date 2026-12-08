@@ -7,11 +7,10 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use std::time::Instant;
 
+mod recovery;
 mod transfer;
-#[cfg(target_os = "linux")]
-pub(crate) use transfer::download;
-#[cfg(test)]
-pub(super) use transfer::download_with;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use transfer::download_with;
 
 const MAX_PAGE: usize = 64;
 const MAX_REVISIONS: usize = 4096;
@@ -22,6 +21,7 @@ pub(crate) const MAX_OUTPUT: usize = 32 * 1024;
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Action {
+    Discover,
     List,
     Select,
     Download,
@@ -38,6 +38,13 @@ pub(crate) struct Request {
     cursor: Option<String>,
     revision: Option<String>,
     marker_sha256: Option<String>,
+    recovery: Option<RecoveryRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryRequest {
+    source_reference: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -58,8 +65,20 @@ impl Request {
             "invalid backup read operation or budget"
         );
         ensure!(
+            match (&request.recovery, request.action) {
+                (Some(recovery), Action::Discover) => recovery.source_reference.is_none(),
+                (Some(recovery), _) => recovery
+                    .source_reference
+                    .as_deref()
+                    .is_some_and(valid_digest),
+                (None, Action::Discover) => false,
+                (None, _) => true,
+            },
+            "invalid replacement backup source"
+        );
+        ensure!(
             match request.action {
-                Action::List =>
+                Action::Discover | Action::List =>
                     request.marker_sha256.is_none()
                         && request.revision.is_none()
                         && request.cursor.as_deref().is_none_or(valid_digest),
@@ -131,6 +150,23 @@ pub(crate) enum Outcome {
         data_backup: ObjectRef,
         portable_configuration: ObjectRef,
     },
+    RecoverySources {
+        sources: Vec<recovery::SourceSummary>,
+        next_cursor: Option<String>,
+    },
+    RecoveryListed {
+        source: recovery::SourceSummary,
+        revisions: Vec<RevisionSummary>,
+        next_cursor: Option<String>,
+    },
+    RecoverySelected {
+        source: recovery::SourceSummary,
+        origin: recovery::ArchiveOrigin,
+        revision: RevisionSummary,
+        marker_b64: String,
+        data_backup: ObjectRef,
+        portable_configuration: ObjectRef,
+    },
 }
 
 #[derive(Clone, Serialize)]
@@ -147,13 +183,13 @@ struct RemoteMarker {
 
 fn catalogue(
     drive: &mut GoogleDrive,
-    binding: &Binding,
-    config_sha256: &str,
+    namespace: BackupNamespace<'_>,
+    mut previous: String,
     current: impl Fn() -> bool,
 ) -> Result<Vec<RemoteMarker>> {
-    let filter = binding.properties("marker");
+    let filter = namespace.properties("marker");
     let mut children = BTreeMap::new();
-    let mut ids = BTreeSet::from([binding.root.clone()]);
+    let mut ids = BTreeSet::from([namespace.root.to_owned()]);
     let mut pages = BTreeSet::new();
     let mut next = None;
     loop {
@@ -173,7 +209,7 @@ fn catalogue(
                 .clone();
             id(&file.id)?;
             id(&predecessor)?;
-            let mut exact = binding.children(&predecessor);
+            let mut exact = namespace.children(&predecessor);
             exact.insert("sha256".into(), sha256.clone());
             validate_properties(&exact)?;
             ensure!(
@@ -215,12 +251,7 @@ fn catalogue(
     }
 
     let mut ordered = Vec::with_capacity(children.len());
-    let mut parent = binding.root.clone();
-    let mut previous = digest(&serde_json::to_vec(&(
-        "isolated-selection-v1",
-        binding,
-        config_sha256,
-    ))?);
+    let mut parent = namespace.root.to_owned();
     while let Some(mut marker) = children.remove(&parent) {
         marker.summary.reference = digest(&serde_json::to_vec(&(
             &previous,
@@ -256,19 +287,7 @@ impl Failure {
     }
 }
 
-pub(crate) fn read(
-    store: &Arc<Store>,
-    config: &Config,
-    path: &Path,
-    request: &Request,
-    deadline: Instant,
-) -> std::result::Result<Outcome, Failure> {
-    read_with(store, config, path, request, deadline, || {
-        GoogleDrive::open_installed_isolated(store, path)
-    })
-}
-
-pub(super) fn read_with(
+pub(crate) fn read_with(
     store: &Arc<Store>,
     config: &Config,
     path: &Path,
@@ -277,48 +296,89 @@ pub(super) fn read_with(
     open_drive: impl FnOnce() -> Result<GoogleDrive>,
 ) -> std::result::Result<Outcome, Failure> {
     let mut session = Session::open(store, config, path, request, deadline, open_drive)?;
-    let binding = &session.binding;
     let result = match request.action {
+        Action::Discover => session.discover(request.cursor.as_ref())?,
         Action::List => {
-            let mut remaining = session.ordered.iter().rev();
-            if let Some(cursor) = &request.cursor {
-                remaining
-                    .find(|marker| &marker.summary.reference == cursor)
-                    .ok_or(Failure::Conflict)?;
-            }
-            let revisions = remaining
-                .by_ref()
-                .take(MAX_PAGE)
-                .map(|marker| marker.summary.clone())
-                .collect::<Vec<_>>();
-            let next_cursor = remaining
-                .next()
-                .and_then(|_| revisions.last().map(|last| last.reference.clone()));
-            Outcome::Listed {
-                device: binding.device,
-                backup: binding.backup,
-                epoch: binding.epoch,
-                revisions,
-                next_cursor,
+            let (revisions, next_cursor) = page(
+                session.ordered.iter().rev().map(|marker| &marker.summary),
+                request.cursor.as_ref(),
+                |marker| &marker.reference,
+            )?;
+            match &session.source {
+                ReadSource::Current(binding) => Outcome::Listed {
+                    device: binding.device,
+                    backup: binding.backup,
+                    epoch: binding.epoch,
+                    revisions,
+                    next_cursor,
+                },
+                ReadSource::Recovery(root) => Outcome::RecoveryListed {
+                    source: root.summary.clone(),
+                    revisions,
+                    next_cursor,
+                },
+                ReadSource::Discovery(_) => return Err(Failure::Unsupported),
             }
         }
         Action::Select => {
             let (revision, raw) = session.marker(request)?;
             let checked = parse_marker(&raw).map_err(|_| Failure::Unavailable)?;
-            Outcome::Selected {
-                device: session.binding.device,
-                backup: session.binding.backup,
-                epoch: session.binding.epoch,
-                revision,
-                marker_b64: STANDARD.encode(raw),
-                data_backup: checked.data_backup,
-                portable_configuration: checked.portable_configuration,
+            match &session.source {
+                ReadSource::Current(binding) => Outcome::Selected {
+                    device: binding.device,
+                    backup: binding.backup,
+                    epoch: binding.epoch,
+                    revision,
+                    marker_b64: STANDARD.encode(raw),
+                    data_backup: checked.data_backup,
+                    portable_configuration: checked.portable_configuration,
+                },
+                ReadSource::Recovery(root) => {
+                    let source = root.summary.clone();
+                    let mut calls = 0;
+                    let manifest =
+                        transfer::backup_bytes(&mut session, &checked.data_backup, &mut calls)
+                            .map_err(Failure::from_drive)?;
+                    let (_, origin) = recovery::inventory(&manifest, store.actor_id)?;
+                    Outcome::RecoverySelected {
+                        source,
+                        origin,
+                        revision,
+                        marker_b64: STANDARD.encode(raw),
+                        data_backup: checked.data_backup,
+                        portable_configuration: checked.portable_configuration,
+                    }
+                }
+                ReadSource::Discovery(_) => return Err(Failure::Unsupported),
             }
         }
         Action::Download => return Err(Failure::Unsupported),
     };
-    session.check()?;
+    session.check_source()?;
     Ok(result)
+}
+
+fn page<'a, T: Clone + 'a>(
+    mut entries: impl Iterator<Item = &'a T>,
+    cursor: Option<&String>,
+    reference: impl Fn(&T) -> &String,
+) -> std::result::Result<(Vec<T>, Option<String>), Failure> {
+    if let Some(cursor) = cursor {
+        entries
+            .find(|entry| reference(entry) == cursor)
+            .ok_or(Failure::Conflict)?;
+    }
+    let results: Vec<_> = entries.by_ref().take(MAX_PAGE).cloned().collect();
+    let next = entries
+        .next()
+        .and_then(|_| results.last().map(&reference).cloned());
+    Ok((results, next))
+}
+
+enum ReadSource {
+    Current(Binding),
+    Recovery(recovery::Root),
+    Discovery(Vec<recovery::Root>),
 }
 
 struct Session<'a> {
@@ -327,7 +387,8 @@ struct Session<'a> {
     deadline: Instant,
     snapshot: mode::SyncModeSnapshot,
     config_sha256: String,
-    binding: Binding,
+    source: ReadSource,
+    grant: String,
     drive: GoogleDrive,
     ordered: Vec<RemoteMarker>,
 }
@@ -360,13 +421,22 @@ impl<'a> Session<'a> {
         if request.token().map_err(|_| Failure::Conflict)? != snapshot.token {
             return Err(Failure::Conflict);
         }
-        if !matches!(snapshot.mode, Some(mode::SyncMode::IsolatedBackup { .. })) {
+        if request.recovery.is_some()
+            && !matches!(snapshot.mode, None | Some(mode::SyncMode::LocalOnly))
+            || request.recovery.is_none()
+                && !matches!(snapshot.mode, Some(mode::SyncMode::IsolatedBackup { .. }))
+        {
             return Err(Failure::Unsupported);
         }
-        let checkpoint = provision::read_current_checkpoint(store, &snapshot)
-            .map_err(|_| Failure::Unavailable)?
-            .ok_or(Failure::Unavailable)?;
-        let binding = &checkpoint.binding;
+        let checkpoint = if request.recovery.is_none() {
+            Some(
+                provision::read_current_checkpoint(store, &snapshot)
+                    .map_err(|_| Failure::Unavailable)?
+                    .ok_or(Failure::Unavailable)?,
+            )
+        } else {
+            None
+        };
         let config_sha256 = config
             .source_snapshot
             .as_ref()
@@ -382,8 +452,51 @@ impl<'a> Session<'a> {
             return Err(Failure::Conflict);
         }
 
-        let mut drive = open_drive().map_err(|_| Failure::Unavailable)?;
+        let mut drive = open_drive().map_err(Failure::from_drive)?;
         drive.set_request_window(Some(deadline), None);
+        if let Some(recovery_request) = &request.recovery {
+            let grant = drive.binding_digest();
+            drive
+                .qualify_isolated_read(&grant, store)
+                .map_err(Failure::from_drive)?;
+            let scope = digest(
+                &serde_json::to_vec(&(
+                    "isolated-replacement-v1",
+                    &snapshot.token,
+                    config_sha256,
+                    &grant,
+                ))
+                .map_err(|_| Failure::Unavailable)?,
+            );
+            let roots =
+                recovery::roots(&mut drive, &scope, current).map_err(Failure::from_drive)?;
+            let (source, ordered) = if let Some(reference) = &recovery_request.source_reference {
+                let root = roots
+                    .into_iter()
+                    .find(|root| &root.summary.reference == reference)
+                    .ok_or(Failure::Conflict)?;
+                root.verify(&mut drive).map_err(Failure::from_drive)?;
+                let ordered = catalogue(&mut drive, root.namespace(), reference.clone(), current)
+                    .map_err(Failure::from_drive)?;
+                (ReadSource::Recovery(root), ordered)
+            } else {
+                (ReadSource::Discovery(roots), Vec::new())
+            };
+            return Ok(Self {
+                store,
+                path,
+                deadline,
+                snapshot,
+                config_sha256: config_sha256.to_owned(),
+                source,
+                grant,
+                drive,
+                ordered,
+            });
+        }
+
+        let checkpoint = checkpoint.ok_or(Failure::Unavailable)?;
+        let binding = &checkpoint.binding;
         drive
             .qualify_isolated_read(&binding.grant, store)
             .map_err(Failure::from_drive)?;
@@ -393,8 +506,12 @@ impl<'a> Session<'a> {
         {
             return Err(Failure::Unavailable);
         }
-        let ordered =
-            catalogue(&mut drive, binding, config_sha256, current).map_err(Failure::from_drive)?;
+        let initial = digest(
+            &serde_json::to_vec(&("isolated-selection-v1", binding, config_sha256))
+                .map_err(|_| Failure::Unavailable)?,
+        );
+        let ordered = catalogue(&mut drive, binding.namespace(), initial, current)
+            .map_err(Failure::from_drive)?;
         if !current() {
             return Err(Failure::Conflict);
         }
@@ -414,10 +531,52 @@ impl<'a> Session<'a> {
             deadline,
             snapshot,
             config_sha256: config_sha256.to_owned(),
-            binding: checkpoint.binding,
+            grant: checkpoint.binding.grant.clone(),
+            source: ReadSource::Current(checkpoint.binding),
             drive,
             ordered,
         })
+    }
+
+    fn namespace(&self) -> std::result::Result<BackupNamespace<'_>, Failure> {
+        match &self.source {
+            ReadSource::Current(binding) => Ok(binding.namespace()),
+            ReadSource::Recovery(root) => Ok(root.namespace()),
+            ReadSource::Discovery(_) => Err(Failure::Unsupported),
+        }
+    }
+
+    fn discover(&mut self, cursor: Option<&String>) -> std::result::Result<Outcome, Failure> {
+        let ReadSource::Discovery(roots) = &self.source else {
+            return Err(Failure::Unsupported);
+        };
+        let (sources, next_cursor) =
+            page(roots.iter().map(|root| &root.summary), cursor, |source| {
+                &source.reference
+            })?;
+        let selected = sources
+            .iter()
+            .map(|source| &source.reference)
+            .collect::<BTreeSet<_>>();
+        for root in roots
+            .iter()
+            .filter(|root| selected.contains(&root.summary.reference))
+        {
+            root.verify(&mut self.drive).map_err(Failure::from_drive)?;
+        }
+        Ok(Outcome::RecoverySources {
+            sources,
+            next_cursor,
+        })
+    }
+
+    fn check_source(&mut self) -> std::result::Result<(), Failure> {
+        self.check()?;
+        if let ReadSource::Recovery(root) = &self.source {
+            root.verify(&mut self.drive).map_err(Failure::from_drive)?;
+            self.check()?;
+        }
+        Ok(())
     }
 
     fn check(&self) -> std::result::Result<(), Failure> {
@@ -430,11 +589,16 @@ impl<'a> Session<'a> {
                 .store
                 .sync_mode_snapshot()
                 .is_ok_and(|now| now.token == self.snapshot.token)
-            || !self.drive.original_grant_present(&self.binding.grant)
-            || !provision::read_current_checkpoint(self.store, &self.snapshot)
-                .is_ok_and(|seen| seen.is_some_and(|value| value.binding == self.binding))
+            || !self.drive.original_grant_present(&self.grant)
         {
             return Err(Failure::Conflict);
+        }
+        if let ReadSource::Current(binding) = &self.source {
+            if !provision::read_current_checkpoint(self.store, &self.snapshot)
+                .is_ok_and(|seen| seen.is_some_and(|value| &value.binding == binding))
+            {
+                return Err(Failure::Conflict);
+            }
         }
         if Instant::now() >= self.deadline {
             return Err(Failure::Unavailable);

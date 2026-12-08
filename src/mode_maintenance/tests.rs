@@ -94,6 +94,7 @@ fn connected_backup_read_honors_the_installed_provider_gate_and_fixed_stdin() {
         Some(Path::new("-")),
         None,
         &mut bytes.as_slice(),
+        isolated_provision::installed_eligible(),
     )
     .err()
     .unwrap();

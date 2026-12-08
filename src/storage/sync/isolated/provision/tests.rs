@@ -4,6 +4,9 @@ use crate::storage::{
     ordinary_restore::tests::{record, Fixture},
 };
 
+#[cfg(target_os = "linux")]
+mod replacement;
+
 struct Setup {
     root: Fixture,
     wire: Wire,
