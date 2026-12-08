@@ -211,11 +211,10 @@ fn selected_reader_revalidates_after_model_and_at_actual_journal_boundary_withou
         }
         let state = state.borrow();
         assert!(state.pages.iter().all(|page| page.text.is_empty()));
-        assert_eq!(state.counts.get(&Operation::Next), Some(&1));
         assert!(!state
             .events
             .iter()
-            .any(|event| matches!(event.action.as_str(), "text" | "previous")));
+            .any(|event| matches!(event.action.as_str(), "text" | "next" | "previous")));
     }
 }
 impl LLMEngine for Model {
