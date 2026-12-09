@@ -3057,12 +3057,19 @@ fn check_ordinary_submissions(
                 use super::super::super::resident_output::development::{
                     test_recognizes_ordinary_page, test_unwritten_notebook_revision,
                 };
-                use crate::retrieval::notebook::saved_render::render_saved_blank_page;
+                use crate::retrieval::notebook::saved_render::render_saved_blank_page_rows;
 
                 let root = base.join("stock-source");
                 test_unwritten_notebook_revision(&root, &source_facts)?;
                 let ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
-                let mut capture = render_saved_blank_page(ink)?;
+                let mut capture = render_saved_blank_page_rows(ink, 1872)?;
+                if matches!(heading, NotebookHeading::SavedInk) {
+                    let clipped = render_saved_blank_page_rows(ink, 331)?;
+                    assert!(
+                        capture.rows().take(331).flatten().eq(clipped.pixels()),
+                        "the clipped raster must preserve the full-page pixels and comparison margin"
+                    );
+                }
                 assert!((110..330)
                     .any(|y| { (200..1240).any(|x| capture.get_pixel(x, y).0[..3] != [255; 3]) }));
                 if matches!(heading, NotebookHeading::UnsavedOverlay) {

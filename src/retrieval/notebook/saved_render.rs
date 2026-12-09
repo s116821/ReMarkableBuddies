@@ -36,17 +36,18 @@ pub(crate) struct SavedPage<'a> {
 }
 
 #[cfg(feature = "installed-resident-output")]
-pub(crate) fn render_saved_blank_page(bytes: &[u8]) -> Result<image::RgbaImage> {
+pub(crate) fn render_saved_blank_page_rows(bytes: &[u8], rows: u32) -> Result<image::RgbaImage> {
     let (scene, height) = saved_scene(bytes)?;
     ensure!(
         height == DEFAULT_HEIGHT,
         "saved scene extends outside the portrait page"
     );
+    ensure!((1..=height).contains(&rows), "invalid saved scene viewport");
     let png = remarkable_rm::render_page(
         &scene,
         RenderOptions {
             width: DEFAULT_WIDTH,
-            height,
+            height: rows,
         },
     )?;
     ensure!(png.len() <= MAX_PNG, "saved notebook PNG budget exceeded");

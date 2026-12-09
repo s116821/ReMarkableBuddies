@@ -687,9 +687,9 @@ impl NativeOutputBackend {
 
     #[cfg(feature = "installed-resident-output")]
     fn heading_matches_saved_ink(image: &image::RgbaImage, scene: &[u8]) -> Result<bool> {
-        use crate::retrieval::notebook::saved_render::render_saved_blank_page;
+        use crate::retrieval::notebook::saved_render::render_saved_blank_page_rows;
 
-        let saved = render_saved_blank_page(scene)?;
+        let saved = render_saved_blank_page_rows(scene, HEADING_ROWS.end + 1)?;
         // Corroborate both masks in the same portrait coordinates. A one-pixel
         // edge allowance covers raster antialiasing without translating ink.
         let nearby_ink = |raster: &image::RgbaImage, x, y| {
