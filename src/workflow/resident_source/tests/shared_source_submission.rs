@@ -2771,16 +2771,36 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
 }
 
 #[test]
-fn confirmed_insertion_is_reusable_after_departure_before_binding() -> Result<()> {
+fn reader_finishes_the_original_turn_after_departure_before_binding() -> Result<()> {
     check_ordinary_submissions(
-        [(
-            Some(Mode::Reader),
-            Submission::Reader,
-            false,
-            false,
-            Some(SubmissionFailure::DepartAfterOpening),
-            None,
-        )],
+        [Some(Mode::Reader), None].map(|mode| {
+            (
+                mode,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::DepartAfterOpening),
+                None,
+            )
+        }),
+        false,
+        None,
+    )
+}
+
+#[test]
+fn writer_does_not_act_after_departure_before_binding() -> Result<()> {
+    check_ordinary_submissions(
+        [Some(Mode::Writer), None].map(|mode| {
+            (
+                mode,
+                Submission::CurrentPage,
+                false,
+                false,
+                Some(SubmissionFailure::DepartAfterOpening),
+                None,
+            )
+        }),
         false,
         None,
     )
@@ -2958,6 +2978,10 @@ fn check_ordinary_submissions(
             refinement_slot: None,
         }));
         if depart_after_opening {
+            std::fs::write(
+                switch.with_file_name("switch-after-observed-insertion"),
+                serde_json::to_vec(&[other_document, other_page])?,
+            )?;
             events.borrow_mut().push("depart after observing insertion");
         }
         let was_classified = Rc::new(Cell::new(None));
@@ -2977,7 +3001,7 @@ fn check_ordinary_submissions(
             conversation: was_classified.clone(),
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
-            successor: (reuse || depart_after_opening).then(|| SuccessorProbe {
+            successor: reuse.then(|| SuccessorProbe {
                 position: position.clone(),
                 interrupt_restore: false,
             }),
@@ -3004,9 +3028,7 @@ fn check_ordinary_submissions(
         }
         workflow.device = Box::new(
             RefusingBackend::with_resident_releases(
-                (0..1 + usize::from(
-                    after_oversized.is_some() || scene.is_some() || depart_after_opening,
-                ))
+                (0..1 + usize::from(after_oversized.is_some() || scene.is_some()))
                     .map(|_| released(Instant::now()))
                     .collect(),
             )
@@ -3035,7 +3057,7 @@ fn check_ordinary_submissions(
             switch_notebook: (switch_page
                 && saved_readback != Some(SavedReadback::EditedWhileAnswering))
             .then_some(NotebookSwitch {
-                signal: switch,
+                signal: switch.clone(),
                 step: usize::from(!writer_enabled) + usize::from(saved_readback.is_some()),
                 destination: [other_document, other_page],
                 confirm_question_first: saved_readback
@@ -3050,7 +3072,7 @@ fn check_ordinary_submissions(
             reader_enabled,
             writer_enabled,
             reader_proposal,
-            fresh_page: !reuse && !depart_after_opening,
+            fresh_page: !reuse,
             preference_file: edit_preference.then(|| config_path.clone()),
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
@@ -3088,15 +3110,11 @@ fn check_ordinary_submissions(
             Some(&config),
         );
         if depart_after_opening {
-            let error = result.expect_err("the original foreground request must stop");
-            assert!(
-                error
-                    .to_string()
-                    .contains("Resident source request canceled"),
-                "{error:#}"
-            );
-            assert_eq!(steps.get(), 1, "Reader-only fixture made a model call");
             assert!(written.borrow().is_empty());
+            assert_eq!(
+                serde_json::from_slice::<[ConversationId; 2]>(&std::fs::read(&switch)?)?,
+                [other_document, other_page],
+            );
             let attempts = super::super::super::resident_client::attempts(&store)?;
             let [attempt] = attempts.as_slice() else {
                 anyhow::bail!("expected exactly one insertion");
@@ -3109,38 +3127,12 @@ fn check_ordinary_submissions(
                 std::fs::read_to_string(&observed_open_page)?,
                 target.to_string()
             );
-            let initial_binding =
-                ledger.inspect_page_association(attempt.conversation, document, target)?;
-            assert!(ledger
-                .inspect(attempt.conversation, false)?
-                .iter()
-                .all(|record| !matches!(record, Record::Turn(_))));
-
-            // Return to the original handwriting, then make a distinct release.
-            std::fs::write(
-                observed_open_page.with_file_name("returned-to-insertion-source"),
-                [],
-            )?;
-            std::fs::remove_file(&observed_open_page)?;
-            service
-                .run_iteration_with_trigger(true, Some(&dispatch), Some(&config))
-                .context("the original confirmed page could not be reused")?;
-            let HistoricalPageAssociationInspection::HistoricalCandidate(before) = initial_binding
-            else {
-                anyhow::bail!("the original confirmed insertion did not save its binding");
-            };
-            let HistoricalPageAssociationInspection::HistoricalCandidate(after) =
-                ledger.inspect_page_association(attempt.conversation, document, target)?
-            else {
-                anyhow::bail!("the reused page lost its original binding");
-            };
-            assert_eq!(before.binding_revision(), after.binding_revision());
+            assert!(matches!(
+                ledger.inspect_page_association(attempt.conversation, document, target)?,
+                HistoricalPageAssociationInspection::HistoricalCandidate(binding)
+                    if binding.receipt().source.page == page
+            ));
             assert_eq!(was_classified.get(), Some(attempt.conversation));
-            assert!(position.exists());
-            assert_eq!(
-                std::fs::read_to_string(observed_open_page)?,
-                target.to_string()
-            );
             assert_eq!(
                 events
                     .borrow()
@@ -3149,8 +3141,41 @@ fn check_ordinary_submissions(
                     .count(),
                 1
             );
-            assert_eq!(written.borrow().len(), 1);
-            assert!(written.borrow()[0].contains("A: Four."));
+            if submission != Submission::Reader {
+                let error = result.expect_err("Writer must still require the foreground");
+                assert!(
+                    format!("{error:#}").contains("Resident source request canceled"),
+                    "{error:#}"
+                );
+                assert_eq!(steps.get(), usize::from(reader_enabled));
+                drop((service, ledger, store));
+                std::fs::remove_dir_all(base)?;
+                continue;
+            }
+            result.context("the original captured Reader turn did not finish")?;
+            assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
+            let records = ledger.inspect(attempt.conversation, false)?;
+            let turns: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .collect();
+            let [question, answer] = turns.as_slice() else {
+                anyhow::bail!("expected one original question and answer");
+            };
+            assert_eq!(
+                (question.role.clone(), answer.role.clone()),
+                (Role::User, Role::Assistant)
+            );
+            assert_eq!(question.text.as_deref(), Some(QUESTION));
+            assert_eq!(answer.text.as_deref(), Some("Four."));
+            assert_eq!(question.exchange, answer.exchange);
+            assert!(
+                matches!(&answer.outcome, Outcome::AwaitingPage { document: saved_doc, page: saved_page, prewrite: None }
+                if *saved_doc == document && *saved_page == target)
+            );
             drop((service, ledger, store));
             std::fs::remove_dir_all(base)?;
             continue;

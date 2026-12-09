@@ -117,10 +117,7 @@ def current_source_facts():
     if inserted_target is not None:
         successor_index = source_order.index(source_page) + 1
         order = source_order[:successor_index] + [inserted_target] + source_order[successor_index:]
-        returned = (root.parent / "returned-to-insertion-source").is_file()
-        successor_selected = (root.parent / "successor-position").is_file()
-        selected = source_page if returned and not successor_selected else inserted_target
-        return source_document + selected + struct.pack(">H", len(order)) + b"".join(order)
+        return source_document + inserted_target + struct.pack(">H", len(order)) + b"".join(order)
     if mode in ("reconnect-source-handoff-text-refusal", "reconnect-source-handoff-research-pages", "reconnect-source-handoff-open-first") and (root.parent / "successor-position").is_file():
         successor = source_order.index(source_page) + 1
         return source_document + source_order[successor] + struct.pack(">H", len(source_order)) + b"".join(source_order)

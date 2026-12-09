@@ -349,6 +349,7 @@ impl Workflow {
         ledger: &crate::conversation::Ledger,
         capture: &crate::conversation::ResidentSourceCapture,
         fresh_conversation: crate::storage::Uuid,
+        continue_captured_reader: bool,
     ) -> Result<()> {
         if !self.uses_installed_reader_history() {
             return Ok(());
@@ -393,6 +394,7 @@ impl Workflow {
             conversation,
             association.as_ref(),
             capture.original_source_png(),
+            continue_captured_reader,
         )
     }
 

@@ -1565,6 +1565,7 @@ impl ResidentSourceOwner {
         conversation: crate::storage::Uuid,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         retained: &[u8],
+        continue_captured_reader: bool,
     ) -> Result<()> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
 
@@ -1591,7 +1592,11 @@ impl ResidentSourceOwner {
             admitted_progress(end, || self.captured_progress(health))?;
             backend.bind_opened_page(ledger, conversation, &placement.target)?;
         }
-        admitted_progress(end, || self.progress(health))?;
+        if placement.newly_created && continue_captured_reader {
+            admitted_progress(end, || self.captured_progress(health))?;
+        } else {
+            admitted_progress(end, || self.progress(health))?;
+        }
         let document =
             crate::storage::Uuid::from_bytes(*placement.target.page().document.as_bytes());
         let page = crate::storage::Uuid::from_bytes(*placement.target.page().page.as_bytes());
@@ -2624,6 +2629,12 @@ pub(crate) mod tests {
                     .filter(|_| events.contains(&"insert"))
                 {
                     events.remove(index);
+                    let (_, switch) = self._fixture.opened_page_probe();
+                    std::fs::rename(
+                        switch.with_file_name("switch-after-observed-insertion"),
+                        switch,
+                    )
+                    .expect("fixture notebook switch");
                     // Allow output_observe's final guard, then interrupt the
                     // request before open_submission_page saves the binding.
                     use crate::device::interaction::Interaction;
@@ -4167,7 +4178,7 @@ pub(crate) mod tests {
             #[cfg(feature = "installed-resident-output")]
             if let Some((source, captured)) = &self.early_source {
                 self.conversation.set(Some(conversation));
-                if source.page() == _facts.page() {
+                if source == _facts {
                     *captured.borrow_mut() = Some(crate::storage::digest(_pixels));
                     return Ok(PageUse::ConfirmedNonBuddy);
                 }
