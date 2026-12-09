@@ -49,19 +49,23 @@ pub(in crate::workflow) fn test_opened_target_revision(
     facts: &ReaderFacts,
 ) -> Result<String> {
     let metadata = std::fs::metadata(root)?;
-    NativeOutputBackend::inserted_notebook_revision(root, facts, (metadata.uid(), metadata.gid()))
+    let (revision, _) =
+        NativeOutputBackend::opened_reader_revision(root, facts, (metadata.uid(), metadata.gid()))?;
+    Ok(revision)
 }
 
 #[cfg(all(test, feature = "installed-resident-output"))]
-pub(in crate::workflow) fn test_require_unwritten_scene(
+pub(in crate::workflow) fn test_require_blank_scene(
     root: &Path,
     facts: &ReaderFacts,
+    saved_at_binding: bool,
 ) -> Result<()> {
     let metadata = std::fs::metadata(root)?;
-    NativeOutputBackend::verify_unwritten_notebook_scene(
+    NativeOutputBackend::require_first_reader_notebook(
         root,
         facts,
         (metadata.uid(), metadata.gid()),
+        saved_at_binding,
     )
 }
 
@@ -191,6 +195,7 @@ pub struct NativeOutputBackend {
     corner: TriggerCorner,
     runtime: Option<RuntimeIdentity>,
     original: Option<ReaderFacts>,
+    first_reader_notebook: Option<FirstReaderNotebook>,
     adoption: Option<(ReaderFacts, Option<LegacyAdoption>)>,
     admitted: u8,
     rendered: bool,
@@ -217,6 +222,7 @@ impl NativeOutputBackend {
             corner,
             runtime: None,
             original: None,
+            first_reader_notebook: None,
             adoption: None,
             admitted: 0,
             rendered: false,
@@ -477,28 +483,21 @@ impl NativeOutputBackend {
         Ok(crate::storage::digest(&Self::page_file(facts)?))
     }
 
-    fn inserted_notebook_revision(
+    fn opened_reader_revision(
         root: &Path,
         facts: &ReaderFacts,
         owner: (u32, u32),
-    ) -> Result<String> {
-        let path = Self::scene_path(root, facts);
-        if let Some(scene) = Self::read_native_asset(&path, SCENE_LIMIT, owner, true)? {
-            return Ok(crate::storage::digest(&scene));
-        }
-        Self::verify_unwritten_notebook_scene(root, facts, owner)?;
-        Ok(UNWRITTEN_SCENE.to_owned())
-    }
-
-    fn verify_unwritten_notebook_scene(
-        root: &Path,
-        facts: &ReaderFacts,
-        owner: (u32, u32),
-    ) -> Result<()> {
+    ) -> Result<(String, bool)> {
         let table = root.join(format!("{}.content", facts.page().document));
         let saved = Self::read_native_asset(&table, 1024 * 1024, owner, false)?
             .context("saved notebook page table absent")?;
         let content = crate::config::inspection::strict_json(&saved)?;
+        let scene_path = Self::scene_path(root, facts);
+        if matches!(content["fileType"].as_str(), Some("pdf" | "epub")) {
+            let bytes = Self::read_native_asset(&scene_path, SCENE_LIMIT, owner, false)?
+                .context("native scene absent")?;
+            return Ok((crate::storage::digest(&bytes), false));
+        }
         let metadata = root.join(format!("{}.metadata", facts.page().document));
         let metadata = Self::read_native_asset(&metadata, 1024 * 1024, owner, false)?
             .context("saved notebook metadata absent")?;
@@ -511,14 +510,37 @@ impl NativeOutputBackend {
                 )
                 && source_page::ordinary_page(&content, facts, true)?
                     == Some(source_page::OrdinaryPage::Notebook),
-            "missing scene is only supported for a new Blank notebook page"
+            "first scene requires the confirmed Blank notebook page"
         );
+        let revision = match Self::read_native_asset(&scene_path, SCENE_LIMIT, owner, true)? {
+            Some(bytes) => {
+                ensure!(
+                    crate::device::native_text::recognizes_empty_scene(&bytes)?,
+                    "new notebook scene contains content"
+                );
+                crate::storage::digest(&bytes)
+            }
+            None => UNWRITTEN_SCENE.to_owned(),
+        };
         ensure!(
-            Self::open_native_asset(&Self::scene_path(root, facts), SCENE_LIMIT, owner, true)?
-                .is_none()
-                && Self::read_native_asset(&table, 1024 * 1024, owner, false)?.as_deref()
-                    == Some(saved.as_slice()),
-            "new notebook scene or page table changed"
+            Self::read_native_asset(&table, 1024 * 1024, owner, false)?.as_deref()
+                == Some(saved.as_slice()),
+            "new notebook page table changed"
+        );
+        Ok((revision, true))
+    }
+
+    fn require_first_reader_notebook(
+        root: &Path,
+        facts: &ReaderFacts,
+        owner: (u32, u32),
+        saved_at_binding: bool,
+    ) -> Result<()> {
+        let (revision, notebook) = Self::opened_reader_revision(root, facts, owner)?;
+        ensure!(notebook, "first Reader notebook type changed");
+        ensure!(
+            !saved_at_binding || revision != UNWRITTEN_SCENE,
+            "saved first Reader scene disappeared"
         );
         Ok(())
     }
@@ -623,7 +645,7 @@ impl NativeOutputBackend {
         facts: &ReaderFacts,
         new: bool,
         legacy: Option<&LegacyAdoption>,
-        allow_unwritten: bool,
+        opened_reader: bool,
     ) -> Result<(DisplayFormat, bool)> {
         let original = self
             .original
@@ -678,11 +700,11 @@ impl NativeOutputBackend {
                 },
             ),
         };
-        let persisted_revision =
-            if allow_unwritten && new && installed_display == DisplayFormat::Unified {
-                Self::inserted_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
+        let (persisted_revision, first_reader_notebook) =
+            if opened_reader && new && installed_display == DisplayFormat::Unified {
+                Self::opened_reader_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
             } else {
-                Self::target_revision(facts)?
+                (Self::target_revision(facts)?, false)
             };
         let unwritten = persisted_revision == UNWRITTEN_SCENE;
         let receipt = BindingReceipt {
@@ -729,6 +751,12 @@ impl NativeOutputBackend {
             )?,
             receipt,
         )?;
+        if first_reader_notebook {
+            self.first_reader_notebook = Some(FirstReaderNotebook {
+                target: facts.clone(),
+                saved_at_binding: !unwritten,
+            });
+        }
         Ok((display, unwritten))
     }
 }
@@ -786,6 +814,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.pin.current()?;
         ensure!(Instant::now() < end, "native output intent expired");
         self.adoption = None;
+        self.first_reader_notebook = None;
         ensure!(
             crate::device::native_page::verified_contract(
                 crate::device::DeviceModel::detect(),
@@ -1249,21 +1278,33 @@ impl ResidentOutputBackend for NativeOutputBackend {
         if unwritten && !new {
             Self::page_file(target)?;
         }
+        if let Some(first) = &self.first_reader_notebook {
+            ensure!(
+                new && &first.target == target,
+                "first Reader target changed"
+            );
+        }
         Ok(Box::new(Renderer {
             keyboard: self.keyboard.clone(),
             pin: self.pin.clone(),
             new,
             display,
-            first_scene: (new && unwritten).then(|| target.clone()),
+            first_scene: self.first_reader_notebook.clone(),
         }))
     }
 }
+#[derive(Clone)]
+struct FirstReaderNotebook {
+    target: ReaderFacts,
+    saved_at_binding: bool,
+}
+
 struct Renderer {
     keyboard: Rc<RefCell<Keyboard>>,
     pin: Rc<OutputPin>,
     new: bool,
     display: DisplayFormat,
-    first_scene: Option<ReaderFacts>,
+    first_scene: Option<FirstReaderNotebook>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1386,11 +1427,12 @@ impl ResidentRenderer for Renderer {
         lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
             pulse()?;
             self.pin.current()?;
-            if let Some(target) = &self.first_scene {
-                NativeOutputBackend::verify_unwritten_notebook_scene(
+            if let Some(first) = &self.first_scene {
+                NativeOutputBackend::require_first_reader_notebook(
                     Path::new(NATIVE_ROOT),
-                    target,
+                    &first.target,
                     (0, 0),
+                    first.saved_at_binding,
                 )?;
                 pulse()?;
             }
