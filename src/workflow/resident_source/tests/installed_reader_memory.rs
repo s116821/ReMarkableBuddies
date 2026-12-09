@@ -794,7 +794,7 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
         rendered_text: Some(rendered.clone()),
         ..RecognitionProbe::default()
     };
-    backend.bind_opened_page(&ledger, conversation, &facts(buddy, &order))?;
+    backend.bind_opened_page(&ledger, conversation, &facts(buddy, &order), None)?;
     backend.early_source.as_mut().unwrap().0 = facts(source_page, &order);
     workflow.device = Box::new(
         RefusingBackend::with_resident_releases(vec![released(Instant::now())])

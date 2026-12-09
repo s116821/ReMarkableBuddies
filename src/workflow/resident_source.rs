@@ -296,6 +296,8 @@ struct PlacedOutput {
     conversation: crate::storage::Uuid,
     #[cfg(feature = "installed-resident-output")]
     recovered: bool,
+    #[cfg(feature = "installed-resident-output")]
+    stock_append: bool,
 }
 
 // A request-local binding to the page already opened, never a live write lease.
@@ -376,9 +378,9 @@ impl super::resident_output::StockNotebookObservation for StockNotebookRequest<'
         admitted_progress(self.end, || self.owner.progress(self.health))
     }
 
-    fn observe(&mut self, input: &mut RequestInput) -> Result<ReaderFacts> {
+    fn observe(&mut self, input: &mut RequestInput, end: Instant) -> Result<ReaderFacts> {
         self.owner
-            .output_observe_with(self.health, self.end, Some(input))
+            .output_observe_with(self.health, self.end.min(end), Some(input))
     }
 }
 
@@ -1667,10 +1669,20 @@ impl ResidentSourceOwner {
             )?
             .map_err(|outcome| anyhow::anyhow!("Buddy page opening: {outcome:?}"))?;
         if placement.newly_created {
+            let stock_capture = if placement.stock_append {
+                Some(self.output_capture(health, &placement.target, end)?)
+            } else {
+                None
+            };
             // Insertion and selection are already verified. Leaving the page
             // revokes foreground output, but the confirmed binding must survive.
             admitted_progress(end, || self.captured_progress(health))?;
-            backend.bind_opened_page(ledger, conversation, &placement.target)?;
+            backend.bind_opened_page(
+                ledger,
+                conversation,
+                &placement.target,
+                stock_capture.as_ref().map(|capture| capture.png()),
+            )?;
         }
         // Only the retained handwritten source can continue without the foreground.
         let from_distinct_source = self
@@ -2073,6 +2085,7 @@ impl ResidentSourceOwner {
                 newly_created: false,
                 conversation,
                 recovered: true,
+                stock_append: false,
             }));
         }
         let mut newly_created = false;
@@ -2193,6 +2206,7 @@ impl ResidentSourceOwner {
                         newly_created: true,
                         conversation,
                         recovered: false,
+                        stock_append: true,
                     }));
                 }
                 let target = Uuid::parse(&uuid::Uuid::new_v4().to_string()).expect("OS UUID");
@@ -2277,6 +2291,8 @@ impl ResidentSourceOwner {
             conversation,
             #[cfg(feature = "installed-resident-output")]
             recovered: false,
+            #[cfg(feature = "installed-resident-output")]
+            stock_append: false,
         }))
     }
 
@@ -4340,6 +4356,7 @@ pub(crate) mod tests {
             conversation: ConversationId,
             target: &ReaderFacts,
             attempt: Option<&super::super::resident_client::HistoricalAttempt>,
+            stock_capture: Option<&[u8]>,
         ) -> Result<()> {
             use crate::conversation::{
                 BindingAcquisition, BindingReceipt, ExpectedHeads, SourceObservation,
@@ -4356,7 +4373,16 @@ pub(crate) mod tests {
                 || "open-before-model-fixture".into(),
                 |attempt| crate::storage::digest(attempt.request.encoded()),
             );
-            let persisted_revision = match &self.unwritten_scene_root {
+            let persisted_revision = if let Some(capture) = stock_capture {
+                let root = self
+                    .ordinary_source_fixture
+                    .as_ref()
+                    .context("fixture notebook absent")?;
+                super::super::resident_output::development::test_live_stock_revision(
+                    root, target, capture,
+                )?
+            } else {
+                match &self.unwritten_scene_root {
                 Some(root) if attempt.is_some() => {
                     super::super::resident_output::development::test_recovered_notebook_revision(
                         root, target,
@@ -4381,6 +4407,7 @@ pub(crate) mod tests {
                     }
                 }
                 None => "fixture-scene".into(),
+            }
             };
             ledger.bind(
                 operation,
@@ -4505,8 +4532,9 @@ pub(crate) mod tests {
             ledger: &Ledger,
             conversation: ConversationId,
             target: &ReaderFacts,
+            stock_capture: Option<&[u8]>,
         ) -> Result<()> {
-            self.bind_fixture_page(ledger, conversation, target, None)
+            self.bind_fixture_page(ledger, conversation, target, None, stock_capture)
         }
 
         #[cfg(feature = "installed-resident-output")]
@@ -4520,7 +4548,7 @@ pub(crate) mod tests {
         ) -> Result<()> {
             progress()?;
             let result =
-                self.bind_fixture_page(ledger, attempt.conversation, target, Some(attempt));
+                self.bind_fixture_page(ledger, attempt.conversation, target, Some(attempt), None);
             if let Some((signal, destination)) =
                 self.leave_on_recovery_rejection.as_ref().filter(|_| {
                     result.as_ref().is_err_and(|error| {

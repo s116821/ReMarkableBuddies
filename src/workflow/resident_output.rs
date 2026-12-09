@@ -154,7 +154,7 @@ impl ResidentOutputText<'_> {
 #[cfg(feature = "installed-resident-output")]
 pub trait StockNotebookObservation {
     fn progress(&mut self) -> Result<()>;
-    fn observe(&mut self, input: &mut RequestInput) -> Result<ReaderFacts>;
+    fn observe(&mut self, input: &mut RequestInput, end: Instant) -> Result<ReaderFacts>;
 }
 
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
@@ -193,6 +193,7 @@ pub trait ResidentOutputBackend {
         _ledger: &Ledger,
         _conversation: Uuid,
         _target: &ReaderFacts,
+        _stock_capture: Option<&[u8]>,
     ) -> Result<()> {
         anyhow::bail!("early Buddy page binding unavailable")
     }

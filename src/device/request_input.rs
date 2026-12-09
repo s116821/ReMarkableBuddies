@@ -262,7 +262,7 @@ impl RequestInput {
             let &start = points
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("Missing owned swipe path"))?;
-            self.observer.begin_owned_touch(writer, start)?;
+            self.observer.begin_owned_swipe(writer, start)?;
             let sent = effect();
             let observed = self.observer.finish_owned_swipe(points, tracking);
             sent.and(observed)

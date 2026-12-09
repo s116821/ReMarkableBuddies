@@ -164,6 +164,13 @@ fn seed_retained(
     ))
 }
 
+// A matching key, contact, or loss packet still goes through the observer.
+pub(super) fn resident_passive_event(kind: u16, code: u16) -> bool {
+    let kind = EventType(kind);
+    matches!(kind, EventType::LED | EventType::SOUND | EventType::REPEAT)
+        || (kind == EventType::MISC && MiscCode(code) == MiscCode::MSC_TIMESTAMP)
+}
+
 struct Source {
     device: RawDevice,
     touch: bool,
@@ -416,6 +423,7 @@ impl InputObserver {
                 observer: self,
                 window,
                 touch: false,
+                resident_request: false,
             },
             window.started,
         );
@@ -432,9 +440,27 @@ impl InputObserver {
         writer: DescriptorIdentity,
         point: (i32, i32),
     ) -> Result<()> {
+        self.begin_owned_touch_with_policy(writer, point, false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn begin_owned_swipe(
+        &mut self,
+        writer: DescriptorIdentity,
+        point: (i32, i32),
+    ) -> Result<()> {
+        self.begin_owned_touch_with_policy(writer, point, true)
+    }
+
+    fn begin_owned_touch_with_policy(
+        &mut self,
+        writer: DescriptorIdentity,
+        point: (i32, i32),
+        resident_request: bool,
+    ) -> Result<()> {
         let result = (|| {
             ensure!(
-                self.poll()?.is_empty() && self.quiescent(),
+                self.poll_observer(resident_request)?.is_empty() && self.quiescent(),
                 "Input before owned touch window"
             );
             let indices: Vec<_> = self
@@ -498,6 +524,7 @@ impl InputObserver {
                 observer: self,
                 window: owned.window,
                 touch: true,
+                resident_request: false,
             },
             owned.window.started,
             owned.point,
@@ -522,6 +549,7 @@ impl InputObserver {
                 observer: self,
                 window: owned.window,
                 touch: true,
+                resident_request: true,
             },
             owned.window.started,
             points,
@@ -628,16 +656,11 @@ impl InputObserver {
                 };
             }
             if resident_request {
-                let kind = EventType(kind);
-                // These packets carry device output, repeat settings or timing.
-                // The corresponding actual key, pen or touch event is separate.
-                if matches!(kind, EventType::LED | EventType::SOUND | EventType::REPEAT)
-                    || (kind == EventType::MISC && MiscCode(code) == MiscCode::MSC_TIMESTAMP)
-                {
+                if resident_passive_event(kind, code) {
                     continue;
                 }
                 if !touch
-                    && kind == EventType::SYNCHRONIZATION
+                    && EventType(kind) == EventType::SYNCHRONIZATION
                     && SynchronizationCode(code) == SynchronizationCode::SYN_DROPPED
                 {
                     anyhow::bail!("Lost native input frame");
@@ -821,6 +844,7 @@ struct WindowAdapter<'a> {
     observer: &'a mut InputObserver,
     window: OwnedPen,
     touch: bool,
+    resident_request: bool,
 }
 impl super::owned_touch_window::TouchWindowIo for WindowAdapter<'_> {
     fn commit_decoder(&mut self, decoder: &ContactFrames) {
@@ -904,7 +928,8 @@ impl super::owned_pen_window::WindowIo for WindowAdapter<'_> {
     }
     fn check_other_input(&mut self) -> Result<()> {
         ensure!(
-            self.observer.poll_inner(false)?.is_empty() && self.observer.quiescent_state(),
+            self.observer.poll_inner(self.resident_request)?.is_empty()
+                && self.observer.quiescent_state(),
             "External or delayed input during owned pen window"
         );
         Ok(())

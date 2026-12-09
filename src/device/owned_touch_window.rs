@@ -157,6 +157,7 @@ pub(super) fn finish_swipe(
     let mut count = 0;
     let mut frame = 0;
     let (mut started_contact, mut ended_contact) = (false, false);
+    let (mut passive, mut active) = (false, false);
     loop {
         deadline(io)?;
         let Some(events) = io.next_events()? else {
@@ -167,6 +168,20 @@ pub(super) fn finish_swipe(
         count += events.len();
         ensure!(count <= MAX_EVENTS, "Owned swipe event limit");
         for (kind, code, value) in events {
+            if super::input_observer::resident_passive_event(kind, code) {
+                passive = true;
+                continue;
+            }
+            if (kind, code, value) == (0, 0, 0) {
+                let passive_only = passive && !active;
+                passive = false;
+                active = false;
+                if passive_only {
+                    continue;
+                }
+            } else {
+                active = true;
+            }
             let point = points.get(frame);
             let expected = match (kind, code, value) {
                 (0, 0, 0) | (3, 47, 0) => true,
@@ -333,7 +348,20 @@ mod tests {
         assert!(clean.finish_owned_swipe(&path, TRACK).is_ok());
         assert!(clean.quiescent());
 
+        let mut passive_echo = swipe.clone();
+        passive_echo.insert(1, (4, 5, 123)); // MSC_TIMESTAMP inside the exact echo.
+        passive_echo.extend([(4, 5, 124), (0, 0, 0)]);
+        let passive_devices = vec![
+            (false, vec![(17, 0, 1), (18, 1, 1), (20, 0, 200), (0, 0, 0)]),
+            (true, vec![(4, 5, 456)]),
+        ];
+        let mut passive = InputObserver::replay_owned_touch(passive_devices, passive_echo);
+        assert!(passive.finish_owned_swipe(&path, TRACK).is_ok());
+        assert!(passive.quiescent());
+
         for batch in [
+            (true, vec![(0, 3, 0)]),
+            (false, vec![(0, 3, 0)]),
             (false, vec![(1, 30, 1), (0, 0, 0), (1, 30, 0), (0, 0, 0)]),
             (false, vec![(1, 320, 1), (0, 0, 0), (1, 320, 0), (0, 0, 0)]),
             (true, vec![(3, 57, 9), (0, 0, 0), (3, 57, -1), (0, 0, 0)]),

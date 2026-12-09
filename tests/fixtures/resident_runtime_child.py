@@ -295,7 +295,14 @@ while True:
                        + chunk(b"IEND", b""))
                 assert len(png) > 65536
                 displayed_writer = root.parent / "displayed-writer.png"
-                if displayed_writer.is_file():
+                if stock_notebook and (root.parent / "stock-assigned-page").is_file() and facts[16:32] != source_page:
+                    width, height = 1404, 1872
+                    row = b"\x00" + b"\xff" * (width * 3)
+                    png = (b"\x89PNG\r\n\x1a\n"
+                           + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                           + chunk(b"IDAT", zlib.compress(row * height))
+                           + chunk(b"IEND", b""))
+                elif displayed_writer.is_file():
                     png = displayed_writer.read_bytes()
                     width, height = struct.unpack_from(">II", png, 16)
                 image_hash = hashlib.sha256(png).digest()
