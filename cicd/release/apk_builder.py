@@ -1,7 +1,7 @@
 """Build both actual tagged targets, then generate offline test-key APK artifacts."""
 import argparse,hashlib,json,os,shutil,stat,tempfile
 from pathlib import Path
-from apk_contract import RM2_BUNDLE_SHA,canonical,require,integer
+from apk_contract import canonical,require,integer,rm2_policy
 from apk_payload import BUNDLE_FILE,TOOL_FILES
 from apk_source_build import build,run,sha,source_identity,source_license,sdk_release_source
 from docker_owned import phase
@@ -64,8 +64,9 @@ def produce(args):
  require(not rm1_maintenance or bundle is None,'RM1 maintenance cannot include RM2 native inputs')
  targets=TARGETS[:1] if rm1_maintenance else TARGETS
  if bundle is not None:
+  bundle_sha256=rm2_policy()['sdk_bundle_sha256']
   require(bundle.is_file() and not bundle.is_symlink() and 0<bundle.stat().st_size<=8*1024*1024,'bounded RM2 native bundle')
-  require(sha(bundle)==RM2_BUNDLE_SHA,'approved RM2 native bundle')
+  require(sha(bundle)==bundle_sha256,'approved RM2 native bundle')
  tool=admit_apk_tool(args.apk_tool)
  require(run(['docker','image','inspect',IMAGE,'--format','{{.Id}}'],source)==IMAGE,'existing pinned generation image')
  target_root.mkdir(exist_ok=False)
@@ -79,8 +80,8 @@ def produce(args):
   resident_tools=modules/'rm2-resident';resident_tools.mkdir()
   for name in TOOL_FILES:
    shutil.copyfile(Path(__file__).resolve().parent.parent/'deploy/rm2-resident'/name,resident_tools/name)
-  copy_verified(bundle,inputs/BUNDLE_FILE,bundle.stat().st_size,RM2_BUNDLE_SHA)
-  input_hashes[BUNDLE_FILE]=RM2_BUNDLE_SHA
+  copy_verified(bundle,inputs/BUNDLE_FILE,bundle.stat().st_size,bundle_sha256)
+  input_hashes[BUNDLE_FILE]=bundle_sha256
  for arch,target in targets:
   binary,metadata,evidence=build(source,args.tag,target,target_root/arch,Path(__file__).with_name('Cross.apk.toml'),args.sdk_tag,
                                  rm2_resident=bundle is not None and arch=='armv7',sdk_tag_source=sdk_source,

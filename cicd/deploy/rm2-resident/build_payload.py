@@ -11,7 +11,6 @@ import tarfile
 HERE = Path(__file__).resolve().parent
 LIB = "home/root/.local/lib/remarkable-buddies"
 UNITS = "usr/lib/systemd/system"
-BUNDLE_SHA256 = "f9c4b44b9baf281bc47c74470ddd8d098853e79383e9323e5ff02ef2846fb477"
 SDK_FILES = {"profile.json", "libremarkable-resident.so", "LICENSE", "Dobby-LICENSE", "SHA256SUMS"}
 
 
@@ -29,8 +28,8 @@ def read_verified(path, expected, limit):
     return data
 
 
-def sdk_bundle(path):
-    raw = read_verified(path, BUNDLE_SHA256, 8 * 1024 * 1024)
+def sdk_bundle(path, expected_sha256):
+    raw = read_verified(path, expected_sha256, 8 * 1024 * 1024)
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
         files = archive.getmembers()
         if (
@@ -46,10 +45,11 @@ def build(app, app_sha256, bundle, output):
     binary = read_verified(app, app_sha256, 128 * 1024 * 1024)
     if binary[:6] != b"\x7fELF\x01\x01" or int.from_bytes(binary[18:20], "little") != 40:
         raise ValueError("The resident payload requires the ARMv7 Buddy executable")
-    sdk = sdk_bundle(bundle)
+    profile = json.loads((HERE / "policy.json").read_bytes())
+    bundle_sha256 = profile.pop("sdk_bundle_sha256")
+    sdk = sdk_bundle(bundle, bundle_sha256)
     buddy_unit = (HERE / "reader-buddy.service").read_bytes()
     helper_unit = (HERE / "reader-buddy-stock-recovery.service").read_bytes()
-    profile = json.loads((HERE / "policy.json").read_bytes())
     for key in ("stock_executable_sha256", "stock_unit_sha256", "stock_dropin_sha256"):
         profile[key] = list(bytes.fromhex(profile[key]))
     profile.update(
@@ -81,7 +81,7 @@ def build(app, app_sha256, bundle, output):
             stream.write(data)
         path.chmod(mode)
     receipt = {
-        "sdk_bundle_sha256": BUNDLE_SHA256,
+        "sdk_bundle_sha256": bundle_sha256,
         "files": {
             name: {"sha256": sha256(data), "bytes": len(data), "mode": mode}
             for name, (data, mode) in sorted(files.items())

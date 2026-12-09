@@ -1,5 +1,6 @@
 """Offline test-key APK contract; no release or installation authority."""
 import hashlib,json,re
+from pathlib import Path
 
 TARGETS={
  'armv7-unknown-linux-gnueabihf':('armv7','gnu-arm-eabihf',32,'ARM'),
@@ -12,9 +13,7 @@ HEX40=re.compile(r'[0-9a-f]{40}\Z');HEX64=re.compile(r'[0-9a-f]{64}\Z')
 PREFIX='remarkable-buddies:'
 RM2_FEATURE='installed-resident-output'
 RM2_PROFILE='rm2-resident-test-key'
-RM2_FIRMWARE='3.28.0.172'
 RM2_SDK_SHA='a0c6480be6785480c2e0da76a3c06697a18efae4'
-RM2_BUNDLE_SHA='f9c4b44b9baf281bc47c74470ddd8d098853e79383e9323e5ff02ef2846fb477'
 RM2_BINARY='home/root/.local/lib/remarkable-buddies/reader-buddy'
 RM1_PROFILE='rm1-maintenance-test-key'
 RM1_FIRMWARE='3.29.1.0'
@@ -38,6 +37,19 @@ def exact(value,keys):
 def integer(value,minimum,maximum): return type(value) is int and minimum<=value<=maximum
 
 def digest(value,pattern=HEX64): return isinstance(value,str) and pattern.fullmatch(value)
+
+def rm2_tools():
+    release = Path(__file__).resolve().parent
+    staged = release / 'rm2-resident'
+    return staged if staged.is_dir() else release.parent / 'deploy' / 'rm2-resident'
+
+def rm2_policy():
+    policy = json.loads((rm2_tools() / 'policy.json').read_bytes())
+    firmware = policy['firmware']
+    require(isinstance(firmware, str) and re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', firmware),
+            'exact RM2 firmware version')
+    require(digest(policy['sdk_bundle_sha256']), 'pinned RM2 SDK bundle digest')
+    return policy
 
 def valid_drive_client_id(value):
  return isinstance(value,str) and len(value)<=256 and re.fullmatch(r'[A-Za-z0-9_-]+\.apps\.googleusercontent\.com',value) is not None
@@ -113,7 +125,7 @@ def parse_build(raw):
 def dependencies(value):
  # Vellum's firmware package uses an APK revision, unlike the firmware tag.
  profile=value['build']['profile']
- if profile==RM2_PROFILE:return [f'remarkable-os={RM2_FIRMWARE}-r0','rm2']
+ if profile==RM2_PROFILE:return [f"remarkable-os={rm2_policy()['firmware']}-r0",'rm2']
  if profile==RM1_PROFILE:return [f'remarkable-os={RM1_FIRMWARE}-r0','rm1']
  return []
 
@@ -133,7 +145,8 @@ def tags(value,pkgrel):
   fields.update({'sdk-repo':sdk['repository'],'sdk-sha':sdk['sha']})
   if sdk['ref_kind']=='tagged-git': fields['sdk-tag']=sdk['tag']
  if value['build']['profile']==RM2_PROFILE:
-  fields.update({'device':'rm2','firmware':RM2_FIRMWARE,'sdk-bundle-sha256':RM2_BUNDLE_SHA})
+  policy=rm2_policy()
+  fields.update({'device':'rm2','firmware':policy['firmware'],'sdk-bundle-sha256':policy['sdk_bundle_sha256']})
  if value['build']['profile']==RM1_PROFILE:
   fields.update({'device':'rm1','firmware':RM1_FIRMWARE})
  values=[PREFIX+k+'='+v for k,v in sorted(fields.items())]

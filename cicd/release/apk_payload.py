@@ -9,7 +9,7 @@ import tempfile
 
 from abi import verify_drive_client_id
 from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM1_BINARY, RM1_PROFILE,
-                          RM2_PROFILE, canonical, require)
+                          RM2_PROFILE, canonical, require, rm2_tools)
 
 
 LICENSE = "usr/share/remarkable-buddies/LICENSE"
@@ -17,7 +17,6 @@ METADATA = "usr/share/remarkable-buddies/build.json"
 ORDINARY_FILES = {ORDINARY_BINARY: 0o755, LICENSE: 0o644, METADATA: 0o644}
 TOOL_FILES = ("build_payload.py", "policy.json", "reader-buddy.service",
               "reader-buddy-stock-recovery.service")
-HERE = Path(__file__).resolve().parent
 BUNDLE_FILE = "rm2-native-bundle.tar.gz"
 
 
@@ -67,10 +66,7 @@ def prepare(source, build, bundle, tree):
     require((tree / metadata_path).read_bytes() == canonical(build), "canonical build metadata")
     binary = build["binary"]
     if resident:
-        tools = HERE / "rm2-resident"
-        if not tools.is_dir():
-            tools = HERE.parent / "deploy/rm2-resident"
-        assemble = runpy.run_path(str(tools / "build_payload.py"))["build"]
+        assemble = runpy.run_path(str(rm2_tools() / "build_payload.py"))["build"]
         with tempfile.TemporaryDirectory(dir=tree.parent) as temporary:
             output = Path(temporary) / "payload"
             assemble(source / "reader-buddy", binary["sha256"], bundle, output)

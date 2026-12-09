@@ -1,8 +1,8 @@
 """Separate public-key-only observation after the generation container ends."""
 import argparse,json,shutil,tempfile
 from pathlib import Path
-from apk_contract import (HEX64, RM1_BINARY, RM1_FIRMWARE, RM1_PROFILE, RM2_BUNDLE_SHA, RM2_FIRMWARE,
-                          RM2_PROFILE, dependencies, package_targets, parse_build, require, validate_package_input)
+from apk_contract import (HEX64, RM1_BINARY, RM1_FIRMWARE, RM1_PROFILE, RM2_PROFILE,
+                          dependencies, package_targets, parse_build, require, rm2_policy, validate_package_input)
 from apk_generate import inventory,bounded_file,TOOL_SHA
 from apk_index import FILENAME_PATTERN, compare, parse_dump
 from apk_source_build import run,sha
@@ -49,12 +49,13 @@ def observe(expected_spki):
                      firmware=RM1_FIRMWARE,path='/'+RM1_BINARY,source_sha=build['source']['sha'],
                      apk_sha256=sha(package),apk_bytes=sizes[arch])
    if build['build']['profile']==RM2_PROFILE:
+    policy=rm2_policy()
     recovery_path='home/root/.local/lib/remarkable-buddies/resident-recovery.json'
     resident={
      'name': 'remarkable-buddies', 'version': version, 'apk_sha256': sha(package), 'apk_bytes': sizes[arch],
      'recovery_profile_sha256': expected[recovery_path]['sha256'],
      'source_sha': build['source']['sha'], 'sdk_sha': build['sdk']['sha'],
-     'native_bundle_sha256': RM2_BUNDLE_SHA, 'arch': arch, 'model': 'rm2', 'firmware': RM2_FIRMWARE,
+     'native_bundle_sha256': policy['sdk_bundle_sha256'], 'arch': arch, 'model': 'rm2', 'firmware': policy['firmware'],
     }
   index=artifacts/'buddy-index.adb';invoke(common+['verify',str(index)])
   raw=invoke(common+['adbdump','--format','json',str(index)],metadata=True).encode()

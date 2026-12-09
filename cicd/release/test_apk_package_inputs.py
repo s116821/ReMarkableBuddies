@@ -65,7 +65,7 @@ class PackageInputs(unittest.TestCase):
         stack.enter_context(patch('apk_package_inputs.source_snapshot', return_value=snapshot))
         stack.enter_context(patch('apk_package_inputs.source_license', return_value='GPL-3.0-only'))
         stack.enter_context(patch('apk_package_inputs.sdk_release_source', return_value=proof))
-        stack.enter_context(patch('apk_package_inputs.RM2_BUNDLE_SHA', sha(args.rm2_native_bundle)))
+        stack.enter_context(patch('apk_package_inputs.rm2_policy', return_value={'sdk_bundle_sha256': sha(args.rm2_native_bundle)}))
         stack.enter_context(patch('apk_builder.TOOL_SHA', sha(args.apk_tool)))
         stack.enter_context(patch('apk_package_inputs.run', return_value=builder.IMAGE))
         self.builds = [stack.enter_context(patch(name, side_effect=AssertionError('unexpected build')))
@@ -422,7 +422,7 @@ class PackageInputs(unittest.TestCase):
                 return 'shared tail'
             with patch('apk_builder.source_identity', return_value=receipt['source']), \
                  patch('apk_builder.source_license', return_value='GPL-3.0-only'), \
-                 patch('apk_builder.RM2_BUNDLE_SHA', sha(args.rm2_native_bundle)), \
+                 patch('apk_builder.rm2_policy', return_value={'sdk_bundle_sha256': sha(args.rm2_native_bundle)}), \
                  patch('apk_builder.TOOL_SHA', sha(args.apk_tool)), \
                  patch('apk_builder.run', return_value=builder.IMAGE), \
                  patch('apk_builder.build', side_effect=original_build) as build, \
