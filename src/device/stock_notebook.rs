@@ -272,10 +272,7 @@ fn observe(root: &Path, settings: &Path, plan: &Plan) -> Result<SavedSelection> 
             && matches!(metadata.get("deleted"), None | Some(Value::Bool(false)))
             && table["fileType"] == "notebook"
             && table["orientation"] == "portrait"
-            && table["zoomMode"] == "bestFit"
-            && table
-                .get("customZoomOrientation")
-                .is_none_or(|value| value == "portrait"),
+            && table["zoomMode"] == "bestFit",
         "stock append requires a live portrait best-fit notebook"
     );
     // This is a saved-state sample. Never supply it as resident native authority.
