@@ -28,8 +28,8 @@ def read_verified(path, expected, limit):
     return data
 
 
-def sdk_bundle(path, expected_sha256):
-    raw = read_verified(path, expected_sha256, 8 * 1024 * 1024)
+def sdk_bundle(path, bundle_sha256, stock_ui_sha256):
+    raw = read_verified(path, bundle_sha256, 8 * 1024 * 1024)
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
         files = archive.getmembers()
         if (
@@ -38,7 +38,10 @@ def sdk_bundle(path, expected_sha256):
             or any(not member.isreg() or not 0 < member.size <= 8 * 1024 * 1024 for member in files)
         ):
             raise ValueError("Unexpected native SDK bundle inventory")
-        return {member.name: archive.extractfile(member).read() for member in files}
+        contents = {member.name: archive.extractfile(member).read() for member in files}
+    if json.loads(contents["profile.json"])["executable_sha256"] != stock_ui_sha256:
+        raise ValueError("SDK bundle and RM2 recovery policy target different stock UI builds")
+    return contents
 
 
 def build(app, app_sha256, bundle, output):
@@ -47,7 +50,7 @@ def build(app, app_sha256, bundle, output):
         raise ValueError("The resident payload requires the ARMv7 Buddy executable")
     profile = json.loads((HERE / "policy.json").read_bytes())
     bundle_sha256 = profile.pop("sdk_bundle_sha256")
-    sdk = sdk_bundle(bundle, bundle_sha256)
+    sdk = sdk_bundle(bundle, bundle_sha256, profile["stock_executable_sha256"])
     buddy_unit = (HERE / "reader-buddy.service").read_bytes()
     helper_unit = (HERE / "reader-buddy-stock-recovery.service").read_bytes()
     for key in ("stock_executable_sha256", "stock_unit_sha256", "stock_dropin_sha256"):

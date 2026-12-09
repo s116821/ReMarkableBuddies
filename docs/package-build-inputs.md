@@ -24,8 +24,9 @@ AArch64, using the existing producer rather than a new compiler wrapper.
 For an RM2 firmware change, start with the [SDK firmware qualification guide](https://github.com/s116821/ReMarkableOpenSDK/blob/main/docs/native/resident-components.md#qualify-the-next-firmware-update).
 The [resident policy](../cicd/deploy/rm2-resident/policy.json) supplies the exact
 firmware version for the recovery profile and APK dependency, and the SDK bundle
-digest for both payload verification and package metadata. Change these values
-only after qualifying the matching SDK adapter. Keep the earlier release available
+digest for both payload verification and package metadata. Payload assembly also
+checks that the SDK and recovery policy identify the same stock UI build. Change
+these values after qualifying the matching SDK adapter. Keep the earlier release available
 for tablets on its firmware.
 
 For a source release that supports tablet-owned Drive consent, the optional

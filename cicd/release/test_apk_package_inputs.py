@@ -3,21 +3,41 @@ import argparse
 from contextlib import ExitStack
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
+import runpy
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import apk_builder as builder
 import apk_package_inputs as consumer
-from apk_contract import Refusal, RM2_SDK_SHA, SDK_REPOSITORY
+from apk_contract import Refusal, RM2_SDK_SHA, SDK_REPOSITORY, rm2_tools
 from apk_source_build import sha
 import test_apk_build_inputs as fixtures
 
 
 class PackageInputs(unittest.TestCase):
+    def test_pinned_bundle_must_match_recovery_stock_ui(self):
+        payload = runpy.run_path(str(rm2_tools() / 'build_payload.py'))
+        sdk_files = {name: b'fixture' for name in payload['SDK_FILES']}
+        stock_ui = 'b' * 64
+        sdk_files['profile.json'] = json.dumps({'executable_sha256': stock_ui}).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / 'sdk.tar.gz'
+            with tarfile.open(bundle, 'w:gz') as archive:
+                for name, contents in sdk_files.items():
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(contents)
+                    archive.addfile(entry, io.BytesIO(contents))
+            bundle_sha256 = sha(bundle)
+            self.assertEqual(payload['sdk_bundle'](bundle, bundle_sha256, stock_ui), sdk_files)
+            with self.assertRaisesRegex(ValueError, 'different stock UI builds'):
+                payload['sdk_bundle'](bundle, bundle_sha256, 'c' * 64)
+
     def fixture(self, root):
         helper = fixtures.BuildInputs()
         proof = dict(root=str(root / 'sdk'), location_identity=[(1, 2, 16877, 10), (1, 3, 16877, 20)],
