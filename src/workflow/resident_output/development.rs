@@ -54,6 +54,11 @@ fn blank_pixel(pixel: &image::Rgba<u8>) -> bool {
 }
 
 #[cfg(all(test, feature = "installed-resident-output"))]
+// One complete RMv6 PageInfo record with zero text and line counts.
+pub(in crate::workflow) const EMPTY_FIRST_SCENE: &[u8] = b"reMarkable .lines file, version=6          \
+    \x19\x00\x00\x00\x00\x00\x01\x0a\x14\x00\x00\x00\x00\x24\x00\x00\x00\x00\x34\x00\x00\x00\x00\x44\x00\x00\x00\x00\x54\x00\x00\x00\x00";
+
+#[cfg(all(test, feature = "installed-resident-output"))]
 pub(in crate::workflow) fn test_unwritten_notebook_revision(
     root: &Path,
     facts: &ReaderFacts,
@@ -89,6 +94,19 @@ pub(in crate::workflow) fn test_observe_notebook_revision(
 ) -> Result<String> {
     let metadata = std::fs::metadata(root.join(facts.page().document.to_string()))?;
     NativeOutputBackend::inserted_notebook_revision(root, facts, (metadata.uid(), metadata.gid()))
+        .map(|(revision, _)| revision)
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_first_notebook_save_baseline(
+    root: &Path,
+    facts: &ReaderFacts,
+    revision: &str,
+) -> Result<()> {
+    let path = NativeOutputBackend::scene_path(root, facts);
+    let owner = std::fs::metadata(path.parent().context("fixture scene directory absent")?)?;
+    saved_reader::baseline(&path, (owner.uid(), owner.gid()), Some(revision), true)?;
+    Ok(())
 }
 
 #[cfg(all(test, feature = "installed-resident-output"))]
@@ -249,6 +267,7 @@ pub struct NativeOutputBackend {
     corner: TriggerCorner,
     runtime: Option<RuntimeIdentity>,
     original: Option<ReaderFacts>,
+    first_notebook: Option<FirstNotebookScene>,
     adoption: Option<(ReaderFacts, Option<LegacyAdoption>)>,
     admitted: u8,
     rendered: bool,
@@ -275,6 +294,7 @@ impl NativeOutputBackend {
             corner,
             runtime: None,
             original: None,
+            first_notebook: None,
             adoption: None,
             admitted: 0,
             rendered: false,
@@ -540,12 +560,25 @@ impl NativeOutputBackend {
         root: &Path,
         facts: &ReaderFacts,
         owner: (u32, u32),
-    ) -> Result<String> {
-        let path = Self::scene_path(root, facts);
-        if let Some(scene) = Self::read_native_asset(&path, SCENE_LIMIT, owner, true)? {
-            return Ok(crate::storage::digest(&scene));
+    ) -> Result<(String, bool)> {
+        let saved = Self::saved_page_table(root, facts, owner)?;
+        let content = crate::config::inspection::strict_json(&saved)?;
+        if content["fileType"] == "notebook" {
+            let revision =
+                Self::checked_blank_notebook_revision(root, facts, owner, &saved, &content, true)?;
+            return Ok((revision, true));
         }
-        Self::blank_notebook_revision(root, facts, owner, false)
+
+        let path = Self::scene_path(root, facts);
+        let scene = Self::read_native_asset(&path, SCENE_LIMIT, owner, false)?
+            .context("native scene absent")?;
+        Ok((crate::storage::digest(&scene), false))
+    }
+
+    fn saved_page_table(root: &Path, facts: &ReaderFacts, owner: (u32, u32)) -> Result<Vec<u8>> {
+        let table = root.join(format!("{}.content", facts.page().document));
+        Self::read_native_asset(&table, 1024 * 1024, owner, false)?
+            .context("saved notebook page table absent")
     }
 
     fn blank_notebook_revision(
@@ -554,10 +587,26 @@ impl NativeOutputBackend {
         owner: (u32, u32),
         allow_empty_scene: bool,
     ) -> Result<String> {
-        let table = root.join(format!("{}.content", facts.page().document));
-        let saved = Self::read_native_asset(&table, 1024 * 1024, owner, false)?
-            .context("saved notebook page table absent")?;
+        let saved = Self::saved_page_table(root, facts, owner)?;
         let content = crate::config::inspection::strict_json(&saved)?;
+        Self::checked_blank_notebook_revision(
+            root,
+            facts,
+            owner,
+            &saved,
+            &content,
+            allow_empty_scene,
+        )
+    }
+
+    fn checked_blank_notebook_revision(
+        root: &Path,
+        facts: &ReaderFacts,
+        owner: (u32, u32),
+        saved: &[u8],
+        content: &serde_json::Value,
+        allow_empty_scene: bool,
+    ) -> Result<String> {
         let metadata = root.join(format!("{}.metadata", facts.page().document));
         let metadata = Self::read_native_asset(&metadata, 1024 * 1024, owner, false)?
             .context("saved notebook metadata absent")?;
@@ -568,9 +617,9 @@ impl NativeOutputBackend {
                     metadata.get("deleted"),
                     None | Some(serde_json::Value::Bool(false))
                 )
-                && source_page::ordinary_page(&content, facts, true)?
+                && source_page::ordinary_page(content, facts, true)?
                     == Some(source_page::OrdinaryPage::Notebook),
-            "missing scene is only supported for a new Blank notebook page"
+            "first scene requires the confirmed Blank notebook page"
         );
         let path = Self::scene_path(root, facts);
         let revision = if allow_empty_scene {
@@ -578,7 +627,7 @@ impl NativeOutputBackend {
                 Some(bytes) => {
                     ensure!(
                         crate::device::native_text::recognizes_empty_scene(&bytes)?,
-                        "recovered notebook scene is not empty"
+                        "new notebook scene is not empty"
                     );
                     crate::storage::digest(&bytes)
                 }
@@ -592,8 +641,7 @@ impl NativeOutputBackend {
             UNWRITTEN_SCENE.to_owned()
         };
         ensure!(
-            Self::read_native_asset(&table, 1024 * 1024, owner, false)?.as_deref()
-                == Some(saved.as_slice()),
+            Self::saved_page_table(root, facts, owner)? == saved,
             "new notebook page table changed"
         );
         Ok(revision)
@@ -819,6 +867,21 @@ impl NativeOutputBackend {
             request_fingerprint = crate::storage::digest(attempt.request.encoded());
             revision
         });
+        let (persisted_revision, first_notebook) = if let Some(revision) = observed_revision {
+            (revision, false)
+        } else if allow_unwritten
+            && new
+            && matches!(self.pin.as_ref(), OutputPin::Installed(_))
+            && installed_display == DisplayFormat::Unified
+        {
+            Self::inserted_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
+        } else {
+            (Self::target_revision(facts)?, false)
+        };
+        let first_scene = first_notebook.then(|| FirstNotebookScene {
+            target: facts.clone(),
+            revision: persisted_revision.clone(),
+        });
         let receipt = BindingReceipt {
             operation,
             conversation,
@@ -839,17 +902,7 @@ impl NativeOutputBackend {
             observed_page: stored(facts.page().page),
             expected_order,
             observed_order: facts.order().iter().copied().map(stored).collect(),
-            persisted_revision: if let Some(revision) = observed_revision {
-                revision
-            } else if allow_unwritten
-                && new
-                && matches!(self.pin.as_ref(), OutputPin::Installed(_))
-                && installed_display == DisplayFormat::Unified
-            {
-                Self::inserted_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
-            } else {
-                Self::target_revision(facts)?
-            },
+            persisted_revision,
             observed_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis()
@@ -873,6 +926,9 @@ impl NativeOutputBackend {
             )?,
             receipt,
         )?;
+        if let Some(scene) = first_scene {
+            self.first_notebook = Some(scene);
+        }
         Ok(display)
     }
 }
@@ -893,10 +949,14 @@ impl NativeOutputBackend {
         };
         pin.current()?;
         ensure!(pin.admits(runtime), "Reader save runtime differs");
+        let first_notebook = self.first_notebook.as_ref().is_some_and(|scene| {
+            &scene.target == target && Some(scene.revision.as_str()) == fresh_revision
+        });
         Ok(Some(Box::new(saved_reader::Watch::new(
             runtime,
             target,
             fresh_revision,
+            first_notebook,
         )?)))
     }
 }
@@ -1069,6 +1129,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.pin.current()?;
         ensure!(Instant::now() < end, "native output intent expired");
         self.adoption = None;
+        self.first_notebook = None;
         ensure!(
             crate::device::native_page::verified_contract(
                 crate::device::DeviceModel::detect(),
@@ -1541,19 +1602,32 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.pin.current()?;
         ensure!(Instant::now() < end, "renderer expired");
         let display = self.bind(ledger, conversation, target, new, None, false, None)?;
+        let first_notebook = self.first_notebook.as_ref().filter(|_| new);
+        if let Some(scene) = first_notebook {
+            ensure!(&scene.target == target, "first notebook target changed");
+        }
         Ok(Box::new(Renderer {
             keyboard: self.keyboard.clone(),
             pin: self.pin.clone(),
             new,
             display,
+            first_notebook: first_notebook.cloned(),
         }))
     }
 }
+
+#[derive(Clone)]
+struct FirstNotebookScene {
+    target: ReaderFacts,
+    revision: String,
+}
+
 struct Renderer {
     keyboard: Rc<RefCell<Keyboard>>,
     pin: Rc<OutputPin>,
     new: bool,
     display: DisplayFormat,
+    first_notebook: Option<FirstNotebookScene>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1719,6 +1793,19 @@ impl ResidentRenderer for Renderer {
         lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
             pulse()?;
             self.pin.current()?;
+            if let Some(scene) = &self.first_notebook {
+                let current = NativeOutputBackend::blank_notebook_revision(
+                    Path::new(NATIVE_ROOT),
+                    &scene.target,
+                    (0, 0),
+                    true,
+                )?;
+                ensure!(
+                    scene.revision == UNWRITTEN_SCENE || current == scene.revision,
+                    "first notebook scene changed before typing"
+                );
+                pulse()?;
+            }
             let primary = self.keyboard.borrow_mut().key_cmd_body();
             let release = self.keyboard.borrow_mut().release_all();
             primary?;
@@ -1770,6 +1857,7 @@ mod saved_reader {
         runtime: RuntimeIdentity,
         baseline: Option<String>,
         previous: Option<NativeText>,
+        first_notebook: bool,
     }
 
     struct SceneEvents {
@@ -1905,6 +1993,7 @@ mod saved_reader {
             runtime: &RuntimeIdentity,
             target: &ReaderFacts,
             fresh_revision: Option<&str>,
+            first_notebook: bool,
         ) -> Result<Self> {
             let owner = current_owner(runtime)?;
             ensure!(
@@ -1913,7 +2002,8 @@ mod saved_reader {
                 "Reader save target is not the open page"
             );
             let mut scene = SceneEvents::new(NativeOutputBackend::page_path(target))?;
-            let (baseline, previous) = baseline(&scene.path, (0, 0), fresh_revision)?;
+            let (baseline, previous) =
+                baseline(&scene.path, (0, 0), fresh_revision, first_notebook)?;
             ensure!(
                 ((baseline.is_some() && previous.is_none()) || !scene.drain()?)
                     && current_owner(runtime)? == owner,
@@ -1925,6 +2015,7 @@ mod saved_reader {
                 runtime: runtime.clone(),
                 baseline,
                 previous,
+                first_notebook,
             })
         }
 
@@ -1939,6 +2030,7 @@ mod saved_reader {
                 self.baseline.as_deref(),
                 self.previous.as_ref(),
                 expected,
+                self.first_notebook,
             )?;
             ensure!(
                 current_owner(&self.runtime)? == self.owner,
@@ -1948,22 +2040,35 @@ mod saved_reader {
         }
     }
 
-    fn baseline(
+    pub(super) fn baseline(
         path: &Path,
         owner: (u32, u32),
         fresh_revision: Option<&str>,
+        first_notebook: bool,
     ) -> Result<(Option<String>, Option<NativeText>)> {
         let unwritten = fresh_revision == Some(UNWRITTEN_SCENE);
         let scene = NativeOutputBackend::read_native_asset(path, SCENE_LIMIT, owner, unwritten)?;
         if unwritten {
-            ensure!(scene.is_none(), "new Reader scene appeared before typing");
-            return Ok((None, None));
+            let Some(scene) = scene else {
+                return Ok((None, None));
+            };
+            ensure!(first_notebook, "new Reader scene appeared before typing");
+            ensure!(
+                native_text::recognizes_empty_scene(&scene)?,
+                "new Reader scene is not empty"
+            );
+            return Ok((Some(crate::storage::digest(&scene)), None));
         }
         let scene = scene.context("Reader scene baseline missing")?;
         let revision = crate::storage::digest(&scene);
         if let Some(expected) = fresh_revision {
             ensure!(
-                revision == expected && native_text::recognizes_ink_only(&scene)?,
+                revision == expected
+                    && if first_notebook {
+                        native_text::recognizes_empty_scene(&scene)?
+                    } else {
+                        native_text::recognizes_ink_only(&scene)?
+                    },
                 "Reader save baseline differs from the new page binding"
             );
             return Ok((Some(revision), None));
@@ -1987,6 +2092,7 @@ mod saved_reader {
         baseline: Option<&str>,
         previous: Option<&NativeText>,
         expected: &str,
+        first_notebook: bool,
     ) -> Result<Option<String>> {
         let Some(bytes) =
             NativeOutputBackend::read_native_asset(path, SCENE_LIMIT, owner, baseline.is_none())?
@@ -1997,7 +2103,16 @@ mod saved_reader {
         if baseline == Some(revision.as_str()) {
             return Ok(None);
         }
-        let saved = native_text::read(&bytes)?;
+        let saved = match native_text::read(&bytes) {
+            Ok(saved) => saved,
+            Err(_)
+                if first_notebook
+                    && native_text::recognizes_empty_scene(&bytes).unwrap_or(false) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         Ok(matches_saved_exchange(previous, &saved, expected)?.then_some(revision))
     }
 
@@ -2153,21 +2268,69 @@ mod saved_reader {
         let owner = (root_metadata.uid(), root_metadata.gid());
         let run = (|| {
             let mut events = SceneEvents::new(path.clone())?;
-            let (revision, previous) = baseline(&path, owner, Some(UNWRITTEN_SCENE))?;
+            let (revision, previous) = baseline(&path, owner, Some(UNWRITTEN_SCENE), false)?;
             assert!(revision.is_none() && previous.is_none());
-            assert!(read_revision(&path, owner, None, None, "Saved Reader text")?.is_none());
-            assert!(baseline(&path, owner, None).is_err());
+            assert!(read_revision(&path, owner, None, None, "Saved Reader text", false)?.is_none());
+            assert!(baseline(&path, owner, None, false).is_err());
+
+            // A late empty save becomes the first request's baseline, not a completed answer.
+            std::fs::write(&path, EMPTY_FIRST_SCENE)?;
+            let empty_revision = crate::storage::digest(EMPTY_FIRST_SCENE);
+            assert!(baseline(&path, owner, Some(UNWRITTEN_SCENE), false).is_err());
+            assert_eq!(
+                baseline(&path, owner, Some(UNWRITTEN_SCENE), true)?.0,
+                Some(empty_revision.clone())
+            );
+            assert_eq!(
+                baseline(&path, owner, Some(&empty_revision), true)?.0,
+                Some(empty_revision)
+            );
+            assert!(read_revision(&path, owner, None, None, "Saved Reader text", true)?.is_none());
+            assert!(read_revision(&path, owner, None, None, "Saved Reader text", false).is_err());
+
+            let notebook = root.join("notebook");
+            let document =
+                remarkable_open_sdk::Uuid::parse("00000000-0000-0000-0000-000000000001").unwrap();
+            let target =
+                remarkable_open_sdk::Uuid::parse("00000000-0000-0000-0000-000000000002").unwrap();
+            let facts = ReaderFacts::new(
+                remarkable_open_sdk::PageKey {
+                    document,
+                    page: target,
+                },
+                vec![target],
+            )
+            .map_err(|error| anyhow::anyhow!("fixture page facts: {error:?}"))?;
+            test_unwritten_notebook_revision(&notebook, &facts)?;
+            let target_scene = NativeOutputBackend::scene_path(&notebook, &facts);
+            let ink = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
+            let typed = include_bytes!("../../../tests/fixtures/native-history/applied.rm");
+            for occupied in [ink.as_slice(), typed.as_slice()] {
+                std::fs::write(&target_scene, occupied)?;
+                let error = test_observe_notebook_revision(&notebook, &facts)
+                    .expect_err("saved content must refuse a first binding");
+                assert!(error.is::<native_text::PageContainsContent>());
+                assert!(baseline(&target_scene, owner, Some(UNWRITTEN_SCENE), true).is_err());
+                assert!(baseline(
+                    &target_scene,
+                    owner,
+                    Some(&crate::storage::digest(occupied)),
+                    true,
+                )
+                .is_err());
+                assert_eq!(std::fs::read(&target_scene)?, occupied);
+            }
 
             let saved = include_bytes!("../../../tests/fixtures/native-history/applied.rm");
             let expected = native_text::read(saved)?.text();
             std::fs::write(&path, saved)?;
             assert!(events.ready()?);
-            assert!(baseline(&path, owner, Some(UNWRITTEN_SCENE)).is_err());
+            assert!(baseline(&path, owner, Some(UNWRITTEN_SCENE), false).is_err());
             assert_eq!(
-                read_revision(&path, owner, None, None, &expected)?,
+                read_revision(&path, owner, None, None, &expected, false)?,
                 Some(crate::storage::digest(saved))
             );
-            assert!(read_revision(&path, owner, None, None, "Different text").is_err());
+            assert!(read_revision(&path, owner, None, None, "Different text", false).is_err());
             assert!(events.stable()?);
 
             std::fs::remove_file(&path)?;
@@ -2177,13 +2340,20 @@ mod saved_reader {
                 owner,
                 Some(&crate::storage::digest(saved)),
                 None,
-                &expected
+                &expected,
+                false
             )
             .is_err());
-            assert!(baseline(&path, owner, None).is_err());
+            assert!(baseline(&path, owner, None, false).is_err());
             std::os::unix::fs::symlink(root.join("missing.rm"), &path)?;
-            assert!(baseline(&path, owner, Some(UNWRITTEN_SCENE)).is_err());
-            assert!(baseline(&root.join("missing/page.rm"), owner, Some(UNWRITTEN_SCENE)).is_err());
+            assert!(baseline(&path, owner, Some(UNWRITTEN_SCENE), false).is_err());
+            assert!(baseline(
+                &root.join("missing/page.rm"),
+                owner,
+                Some(UNWRITTEN_SCENE),
+                false
+            )
+            .is_err());
             Ok(())
         })();
         std::fs::remove_dir_all(root)?;

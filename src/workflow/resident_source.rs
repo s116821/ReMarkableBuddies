@@ -4090,6 +4090,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
+        first_scene_save: Option<shared_source_submission::FirstSceneSave>,
+        #[cfg(feature = "installed-resident-output")]
         leave_on_recovery_rejection: Option<(PathBuf, [ConversationId; 2])>,
     }
 
@@ -4305,9 +4307,22 @@ pub(crate) mod tests {
                     )?
                 }
                 Some(root) => {
-                    super::super::resident_output::development::test_unwritten_notebook_revision(
-                        root, target,
-                    )?
+                    use super::super::resident_output::development::{
+                        test_observe_notebook_revision, test_unwritten_notebook_revision,
+                    };
+                    let revision = test_unwritten_notebook_revision(root, target)?;
+                    if self.first_scene_save
+                        == Some(shared_source_submission::FirstSceneSave::BeforeBinding)
+                    {
+                        std::fs::write(
+                            root.join(target.page().document.to_string())
+                                .join(format!("{}.rm", target.page().page)),
+                            shared_source_submission::EMPTY_FIRST_SCENE,
+                        )?;
+                        test_observe_notebook_revision(root, target)?
+                    } else {
+                        revision
+                    }
                 }
                 None => "fixture-scene".into(),
             };
@@ -4370,6 +4385,25 @@ pub(crate) mod tests {
             let Some(scene) = &self.saved_reader_scene else {
                 return Ok(None);
             };
+            use shared_source_submission::{FirstSceneSave, EMPTY_FIRST_SCENE};
+            if let (
+                Some(root),
+                Some(save @ (FirstSceneSave::BeforeBinding | FirstSceneSave::BeforeInput)),
+            ) = (&self.unwritten_scene_root, self.first_scene_save)
+            {
+                if save == FirstSceneSave::BeforeInput {
+                    std::fs::write(
+                        root.join(facts.page().document.to_string())
+                            .join(format!("{}.rm", facts.page().page)),
+                        EMPTY_FIRST_SCENE,
+                    )?;
+                }
+                super::super::resident_output::development::test_first_notebook_save_baseline(
+                    root,
+                    facts,
+                    &binding.receipt().persisted_revision,
+                )?;
+            }
             let previous = scene.borrow().last().cloned().unwrap_or_default();
             let target = facts.page();
             let session = runtime_session(runtime);
