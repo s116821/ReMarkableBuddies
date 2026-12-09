@@ -1585,8 +1585,10 @@ impl ResidentSourceOwner {
                 end,
             )?
             .map_err(|outcome| anyhow::anyhow!("Buddy page opening: {outcome:?}"))?;
-        admitted_progress(end, || self.progress(health))?;
         if placement.newly_created {
+            // Insertion and selection are already verified. Leaving the page
+            // revokes foreground output, but the confirmed binding must survive.
+            admitted_progress(end, || self.captured_progress(health))?;
             backend.bind_opened_page(ledger, conversation, &placement.target)?;
         }
         admitted_progress(end, || self.progress(health))?;
