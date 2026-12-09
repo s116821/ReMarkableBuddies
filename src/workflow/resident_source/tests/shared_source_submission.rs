@@ -3013,6 +3013,8 @@ fn check_ordinary_submissions(
             depart_after_opening && matches!(saved_readback, Some(SavedReadback::FirstScene(_)));
         let mode = if opening_refused {
             "reconnect-source-handoff-current-rejected"
+        } else if notebook_heading.is_some() {
+            "reconnect-source-handoff-open-first-stock-notebook"
         } else if saved_readback.is_some() {
             "reconnect-source-handoff-open-first-delayed-save"
         } else {
