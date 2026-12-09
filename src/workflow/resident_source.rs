@@ -2112,6 +2112,50 @@ impl ResidentSourceOwner {
                 ensure!(original.order().len() <= 16, "native insertion order bound");
                 let observed = self.output_observe(health, end)?;
                 exact(&observed, &original)?;
+                #[cfg(feature = "installed-resident-output")]
+                if backend.uses_stock_notebook_navigation()? {
+                    // Stock append can only open the answer page for this
+                    // captured Reader question at the end of a one-page notebook.
+                    // An uncertain result never falls back to resident insertion.
+                    if !recover_confirmed || original.order() != [original.page().page] {
+                        return Ok(Err(Outcome::Unavailable));
+                    }
+                    before_effect()?;
+                    admitted_progress(end, || self.progress(health))?;
+                    let input = self.input.take().context("stock navigation guard absent")?;
+                    let (input, target) = match backend.append_stock_notebook(
+                        input,
+                        &original,
+                        &ledger.store().paths.data,
+                        &runtime,
+                        end,
+                        &mut || admitted_progress(end, || self.progress(health)),
+                    ) {
+                        Ok(completion) => completion,
+                        Err(error) => {
+                            self.fatal = true;
+                            health.poison();
+                            return Err(error);
+                        }
+                    };
+                    self.input = Some(input);
+                    let expected = ReaderFacts::new(
+                        PageKey {
+                            document: original.page().document,
+                            page: target,
+                        },
+                        vec![original.page().page, target],
+                    )
+                    .map_err(|error| anyhow::anyhow!("stock target facts: {error:?}"))?;
+                    exact(&self.output_observe(health, end)?, &expected)?;
+                    return Ok(Ok(PlacedOutput {
+                        target: expected,
+                        runtime,
+                        newly_created: true,
+                        conversation,
+                        recovered: false,
+                    }));
+                }
                 let target = Uuid::parse(&uuid::Uuid::new_v4().to_string()).expect("OS UUID");
                 let insertion = InsertAfter {
                     source: original.clone(),
@@ -4059,6 +4103,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         ordinary_source_fixture: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
+        stock_notebook_page: Option<(PathBuf, Uuid, bool)>,
+        #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         first_scene_save: Option<shared_source_submission::FirstSceneSave>,
@@ -4582,6 +4628,30 @@ pub(crate) mod tests {
             } else {
                 PageUse::Unresolved
             })
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn uses_stock_notebook_navigation(&self) -> Result<bool> {
+            Ok(self.stock_notebook_page.is_some())
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn append_stock_notebook(
+            &mut self,
+            input: RequestInput,
+            source: &ReaderFacts,
+            _: &std::path::Path,
+            _: &RuntimeIdentity,
+            _: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<(RequestInput, Uuid)> {
+            progress()?;
+            let (selection, page, observed) = self.stock_notebook_page.as_ref().unwrap();
+            assert_eq!(source, &self.early_source.as_ref().unwrap().0);
+            if *observed {
+                std::fs::write(selection, page.to_string())?;
+            }
+            Ok((input, *page))
         }
 
         fn navigate(

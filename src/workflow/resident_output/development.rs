@@ -1375,6 +1375,36 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.rendered = true;
         Ok(())
     }
+    #[cfg(feature = "installed-resident-output")]
+    fn uses_stock_notebook_navigation(&self) -> Result<bool> {
+        if !matches!(self.pin.as_ref(), OutputPin::Installed(_)) {
+            return Ok(false);
+        }
+        self.pin.current()?;
+        crate::device::stock_notebook::matches_firmware()
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn append_stock_notebook(
+        &mut self,
+        input: RequestInput,
+        source: &ReaderFacts,
+        data: &std::path::Path,
+        runtime: &RuntimeIdentity,
+        end: Instant,
+        pulse: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(RequestInput, remarkable_open_sdk::Uuid)> {
+        ensure!(
+            matches!(self.pin.as_ref(), OutputPin::Installed(_))
+                && self.runtime.as_ref() == Some(runtime),
+            "stock append requires an admitted installed Reader runtime"
+        );
+        self.pin.current()?;
+        crate::device::stock_notebook::append(input, source, data, end, pulse, |input, pulse| {
+            self.navigate(input, LogicalDirection::Next, runtime, end, pulse)
+        })
+    }
+
     fn navigate(
         &mut self,
         mut input: RequestInput,

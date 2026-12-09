@@ -28,7 +28,7 @@ pub mod screenshot;
 mod status_readiness;
 pub mod status_style;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-pub mod stock_notebook;
+pub(crate) mod stock_notebook;
 #[cfg(all(target_os = "linux", feature = "development-input-diagnostics"))]
 mod tap_echo_raw;
 pub mod touch;

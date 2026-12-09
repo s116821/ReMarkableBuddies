@@ -306,10 +306,6 @@ impl Touch {
     }
 
     pub fn new(no_touch: bool, trigger_corner: TriggerCorner) -> Self {
-        Self::try_new(no_touch, trigger_corner).expect("open touch device")
-    }
-
-    pub(super) fn try_new(no_touch: bool, trigger_corner: TriggerCorner) -> Result<Self> {
         let device_model = DeviceModel::detect();
         info!("Touch using device model: {}", device_model.name());
 
@@ -322,10 +318,10 @@ impl Touch {
         let device = if no_touch {
             None
         } else {
-            Some(Device::open(device_path)?)
+            Some(Device::open(device_path).unwrap())
         };
 
-        Ok(Self {
+        Self {
             device,
             #[cfg(test)]
             batch_fixture: None,
@@ -333,7 +329,7 @@ impl Touch {
             diagnostic: None,
             device_model,
             trigger_corner,
-        })
+        }
     }
 
     pub fn wait_for_trigger(&mut self) -> Result<()> {

@@ -71,11 +71,6 @@ pub struct Args {
     #[arg(long, exclusive = true)]
     development_resident_output_plan: Option<std::path::PathBuf>,
 
-    /// Perform one operator-pinned stock Blank notebook append on RM2 3.29.2.1.
-    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    #[arg(long, exclusive = true)]
-    stock_notebook_append: Option<std::path::PathBuf>,
-
     /// Existing-only generation-inclusive accounting; no runtime activation
     #[arg(long, exclusive = true)]
     inspect_owned_data_v3: bool,
@@ -275,13 +270,6 @@ fn main() -> Result<()> {
     }
 
     let args = Args::parse();
-    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    if let Some(path) = args.stock_notebook_append {
-        let outcome = remarkable_reader_buddy::device::stock_notebook::run(&path)?;
-        serde_json::to_writer(std::io::stdout().lock(), &outcome)?;
-        println!();
-        return Ok(());
-    }
     if let Some(operation) = args.shared_preferences_operation {
         let report = remarkable_reader_buddy::shared_preferences::run(
             operation,

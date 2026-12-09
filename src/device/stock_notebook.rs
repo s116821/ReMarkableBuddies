@@ -2,14 +2,12 @@ use super::{
     native_page::{self, NavigationMetadata},
     native_text,
     navigation_completion::NAVIGATION_SETTLE_LIMIT,
-    request_input::{RequestInput, ResidentGesture, INPUT_POLL_INTERVAL},
-    touch::{Touch, TriggerCorner},
+    request_input::{RequestInput, INPUT_POLL_INTERVAL},
     DeviceModel,
 };
 use crate::{
     config::inspection::strict_json,
-    storage::{digest, files, StorePaths, Uuid},
-    workflow::xochitl_integration::{NavigationDirection, XochitlIntegration},
+    storage::{digest, files, Uuid},
 };
 use anyhow::{ensure, Context, Result};
 use nix::{
@@ -17,8 +15,8 @@ use nix::{
     poll::{poll, PollFd, PollTimeout},
     sys::inotify::{AddWatchFlags as Event, InitFlags, Inotify},
 };
-use remarkable_open_sdk::navigation::gesture::Orientation;
-use serde::{Deserialize, Serialize};
+use remarkable_open_sdk::{native_adapter::ReaderFacts, Uuid as SdkUuid};
+use serde::Serialize;
 use serde_json::Value;
 use std::{
     fs::{self, OpenOptions},
@@ -36,16 +34,15 @@ const SETTINGS: &str = "/home/root/.config/remarkable/xochitl.conf";
 const TABLE_LIMIT: u64 = 1024 * 1024;
 const SCENE_LIMIT: u64 = 16 * 1024 * 1024;
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Plan {
+#[derive(Serialize)]
+struct SavedSource {
     document: Uuid,
     source_page: Uuid,
     source_scene_sha256: String,
 }
 
 #[derive(Debug, Serialize)]
-pub struct StockNotebookAppend {
+struct StockNotebookAppend {
     document: Uuid,
     source_page: Uuid,
     selected_page: Uuid,
@@ -66,34 +63,59 @@ enum ObservedAppend {
     Selected(Uuid),
 }
 
-/// One explicitly pinned, already-saved notebook. The operator verifies the
-/// visible source and retains sole input ownership across both ordinary swipes.
-pub fn run(plan_path: &Path) -> Result<StockNotebookAppend> {
+pub(crate) fn matches_firmware() -> Result<bool> {
+    if DeviceModel::detect() != DeviceModel::Remarkable2 {
+        return Ok(false);
+    }
     let release = fs::read_to_string("/etc/os-release")?;
-    let mut firmware = release
+    let mut versions = release
         .lines()
         .filter_map(|line| line.strip_prefix("IMG_VERSION="));
+    Ok(versions
+        .next()
+        .is_some_and(|version| version.trim().trim_matches('"') == "3.29.2.1")
+        && versions.next().is_none())
+}
+
+/// The service supplies its accepted input guard, live captured source and
+/// guarded navigation. It independently observes the resulting live target
+/// before binding; saved selection is only corroborating evidence.
+pub(crate) fn append(
+    mut input: RequestInput,
+    source: &ReaderFacts,
+    data: &Path,
+    end: Instant,
+    pulse: &mut dyn FnMut() -> Result<()>,
+    mut next: impl FnMut(RequestInput, &mut dyn FnMut() -> Result<()>) -> Result<RequestInput>,
+) -> Result<(RequestInput, SdkUuid)> {
     ensure!(
-        DeviceModel::detect() == DeviceModel::Remarkable2
-            && firmware
-                .next()
-                .is_some_and(|version| version.trim().trim_matches('"') == "3.29.2.1")
-            && firmware.next().is_none(),
+        matches_firmware()?,
         "stock append requires RM2 firmware 3.29.2.1"
     );
-    let plan: Plan = files::json(plan_path, 4096)?;
+    let page = source.page();
     ensure!(
-        !plan.document.is_nil()
-            && !plan.source_page.is_nil()
-            && plan.source_scene_sha256.len() == 64
-            && plan
-                .source_scene_sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        "invalid stock notebook append plan"
+        source.order() == [page.page],
+        "stock append requires a one-page notebook"
     );
+    let root = Path::new(NOTEBOOKS);
+    let settings = Path::new(SETTINGS);
+    let document = Uuid::from_bytes(*page.document.as_bytes());
+    let source_page = Uuid::from_bytes(*page.page.as_bytes());
+    pulse()?;
+    input.require_quiet()?;
+    let ink = stock_file(&scene_path(root, document, source_page), SCENE_LIMIT)?;
+    ensure!(
+        native_text::recognizes_ink_only(&ink)?,
+        "source handwriting is not a verified saved scene"
+    );
+    let plan = SavedSource {
+        document,
+        source_page,
+        source_scene_sha256: digest(&ink),
+    };
+    drop(ink);
 
-    let journal = StorePaths::default().data.join("stock-notebook-append");
+    let journal = data.join("stock-notebook-append");
     let intent = journal.join(format!(
         "{}-{}.attempt.json",
         plan.document, plan.source_page
@@ -107,72 +129,56 @@ pub fn run(plan_path: &Path) -> Result<StockNotebookAppend> {
         !intent.try_exists()?,
         "stock append already attempted for this source"
     );
-    let root = Path::new(NOTEBOOKS);
-    let settings = Path::new(SETTINGS);
-    let corner = TriggerCorner::LowerRight;
+    let events = SaveEvents::new(root, settings, plan.document)?;
     let before = observe(root, settings, &plan)?;
     ensure_start(&before, &plan)?;
-    let release = RequestInput::wait_released_reader(corner.clone(), false, &mut || Ok(()))?;
-    ensure!(
-        release.gesture == ResidentGesture::Reader,
-        "expected Reader hold"
-    );
-    let mut input = release.input;
-    let mut touch = Touch::try_new(false, corner.clone())?;
-    let mut events = SaveEvents::new(root, settings, plan.document)?;
-    input.require_quiet()?;
-    ensure!(
-        observe(root, settings, &plan)? == before,
-        "source changed before the hold"
-    );
+    pulse()?;
     input.require_quiet()?;
 
     files::directory(&journal)?;
     files::create_identity(&intent, &plan).context("persist the one stock append attempt")?;
     // From here on any failure leaves the durable reservation. No caller
     // retries an unobserved stock effect, including an incomplete swipe.
-    let result = (|| {
+    let result = (|| -> Result<_> {
         let mut swipes = 0;
         for _ in 0..2 {
+            pulse()?;
             input.require_quiet()?;
             match appended(&before, &observe(root, settings, &plan)?)? {
                 ObservedAppend::Selected(page) if swipes != 0 => {
-                    return finish(root, settings, &plan, &before, &mut input, page, swipes);
+                    let result = finish(root, settings, &plan, &before, &mut input, page, swipes)?;
+                    return Ok((input, result));
                 }
                 ObservedAppend::PendingSelection if swipes != 0 => break,
                 ObservedAppend::Unchanged => {}
                 _ => anyhow::bail!("notebook changed before the first swipe"),
             }
-            input.require_quiet()?;
-            // Match normal adjacent navigation: end the old input window for
-            // the deliberate touch, then open a fresh quiet input observer.
-            // This is scoped to the operator's exclusive-input trial.
-            drop(input);
-            XochitlIntegration::swipe_with_orientation(
-                &mut touch,
-                NavigationDirection::Next,
-                Orientation::Portrait,
-            )?;
+            input = next(input, pulse)?;
             swipes += 1;
-            input = RequestInput::new(corner.clone(), None)?;
         }
-        let deadline = Instant::now() + NAVIGATION_SETTLE_LIMIT;
+        let deadline = end.min(Instant::now() + NAVIGATION_SETTLE_LIMIT);
         loop {
+            pulse()?;
             input.require_quiet()?;
             let observed = observe(root, settings, &plan)?;
-            if let ObservedAppend::Selected(page) = appended(&before, &observed, &plan)? {
-                return finish(root, settings, &plan, &before, &mut input, page, swipes);
+            if let ObservedAppend::Selected(page) = appended(&before, &observed)? {
+                let result = finish(root, settings, &plan, &before, &mut input, page, swipes)?;
+                return Ok((input, result));
             }
-            events.wait(deadline, &mut input)?;
+            events.wait(deadline, &mut input, pulse)?;
         }
     })()
     .context("stock append unconfirmed; the retained attempt must not be retried")?;
 
+    let (mut input, result) = result;
     files::create_identity(&completion, &result).context("save verified stock append readback")?;
-    Ok(result)
+    pulse()?;
+    input.require_quiet()?;
+    let selected = SdkUuid::parse(&result.selected_page.to_string()).expect("canonical stock UUID");
+    Ok((input, selected))
 }
 
-fn ensure_start(before: &SavedSelection, plan: &Plan) -> Result<()> {
+fn ensure_start(before: &SavedSelection, plan: &SavedSource) -> Result<()> {
     let navigation = &before.navigation;
     ensure!(
         navigation.owner.page == plan.source_page.to_string()
@@ -215,7 +221,7 @@ fn appended(before: &SavedSelection, current: &SavedSelection) -> Result<Observe
 fn finish(
     root: &Path,
     settings: &Path,
-    plan: &Plan,
+    plan: &SavedSource,
     before: &SavedSelection,
     input: &mut RequestInput,
     page: Uuid,
@@ -252,7 +258,7 @@ fn finish(
     })
 }
 
-fn observe(root: &Path, settings: &Path, plan: &Plan) -> Result<SavedSelection> {
+fn observe(root: &Path, settings: &Path, plan: &SavedSource) -> Result<SavedSelection> {
     let document = plan.document.to_string();
     let source = plan.source_page.to_string();
     let settings_before = read_last_open(settings)?;
@@ -401,8 +407,14 @@ impl SaveEvents {
         })
     }
 
-    fn wait(&self, deadline: Instant, input: &mut RequestInput) -> Result<()> {
+    fn wait(
+        &self,
+        deadline: Instant,
+        input: &mut RequestInput,
+        pulse: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
         loop {
+            pulse()?;
             input.require_quiet()?;
             let remaining = deadline
                 .checked_duration_since(Instant::now())

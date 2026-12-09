@@ -276,6 +276,24 @@ pub trait ResidentOutputBackend {
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PageUse>;
+    #[cfg(feature = "installed-resident-output")]
+    fn uses_stock_notebook_navigation(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn append_stock_notebook(
+        &mut self,
+        _input: RequestInput,
+        _source: &ReaderFacts,
+        _data: &std::path::Path,
+        _runtime: &RuntimeIdentity,
+        _deadline: Instant,
+        _pulse: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(RequestInput, remarkable_open_sdk::Uuid)> {
+        anyhow::bail!("stock notebook append unavailable")
+    }
+
     /// Exactly one supported relative gesture. Consume the old input guard and
     /// return a fresh guard only after release; pulse checks remain active during
     /// the explicitly owned physical window. No direct page-open/Select fallback.

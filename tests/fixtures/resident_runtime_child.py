@@ -128,6 +128,10 @@ def current_source_facts():
     if mode == "reconnect-source-handoff-open-first" and notebook_switch.is_file():
         other_document, other_page = [uuid.UUID(value).bytes for value in json.loads(notebook_switch.read_text())]
         return other_document + other_page + struct.pack(">H", 1) + other_page
+    stock_assigned = root.parent / "stock-assigned-page"
+    if stock_notebook and stock_assigned.is_file():
+        successor = uuid.UUID(stock_assigned.read_text()).bytes
+        return source_document + successor + struct.pack(">H", 2) + source_page + successor
     if inserted_target is not None:
         successor_index = source_order.index(source_page) + 1
         order = source_order[:successor_index] + [inserted_target] + source_order[successor_index:]

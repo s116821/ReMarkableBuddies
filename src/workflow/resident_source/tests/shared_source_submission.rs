@@ -2435,6 +2435,7 @@ enum SubmissionFailure {
     AnswerWriteUncertain,
     OpeningRefused,
     NotebookHeading(NotebookHeading),
+    StockAssignedPage { observed: bool },
     InterruptBeforeBinding { edited: bool },
     DepartAfterOpening,
     Provider(usize),
@@ -2620,6 +2621,24 @@ fn installed_reader_opens_from_saved_ink_near_the_top_of_a_notebook() -> Result<
                 false,
                 false,
                 Some(SubmissionFailure::NotebookHeading(heading)),
+                None,
+            )
+        }),
+        false,
+        None,
+    )
+}
+
+#[test]
+fn installed_reader_checks_the_stock_assigned_page_before_the_model() -> Result<()> {
+    check_ordinary_submissions(
+        [true, false].map(|observed| {
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::StockAssignedPage { observed }),
                 None,
             )
         }),
@@ -3002,6 +3021,11 @@ fn check_ordinary_submissions(
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
         let notebook_heading = match failure {
             Some(SubmissionFailure::NotebookHeading(heading)) => Some(heading),
+            Some(SubmissionFailure::StockAssignedPage { .. }) => Some(NotebookHeading::SavedInk),
+            _ => None,
+        };
+        let stock_assigned = match failure {
+            Some(SubmissionFailure::StockAssignedPage { observed }) => Some(observed),
             _ => None,
         };
         let interrupted_binding = matches!(
@@ -3195,6 +3219,13 @@ fn check_ordinary_submissions(
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
             ordinary_source_fixture,
+            stock_notebook_page: stock_assigned.map(|observed| {
+                (
+                    observed_open_page.with_file_name("stock-assigned-page"),
+                    buddy_key,
+                    observed,
+                )
+            }),
             unwritten_scene_root: matches!(saved_readback, Some(SavedReadback::FirstScene(_)))
                 .then(|| base.join("stock-notebook")),
             first_scene_save: saved_readback.and_then(|readback| match readback {
@@ -3317,6 +3348,25 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if stock_assigned == Some(false) {
+            let error = result.expect_err("saved stock selection alone must not open a page");
+            assert!(
+                format!("{error:#}").contains("resident output source/order changed"),
+                "{error:#}"
+            );
+            assert_eq!(steps.get(), 0);
+            assert!(!observed_open_page.exists());
+            assert!(written.borrow().is_empty());
+            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            let conversation = was_classified.get().context("source was not classified")?;
+            assert!(matches!(
+                ledger.inspect_page_association(conversation, document, buddy)?,
+                HistoricalPageAssociationInspection::Unresolved(_)
+            ));
+            drop((service, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         let result = if matches!(notebook_heading, Some(NotebookHeading::SavedInk)) {
             result.context("saved top ink should open the conversation before the model")?;
             Ok(())
@@ -4116,15 +4166,19 @@ fn check_ordinary_submissions(
                     && source_digest.borrow().as_deref() == Some(capture.original_png.sha256.as_str()))));
         }
         let attempts = super::super::super::resident_client::attempts(&store)?;
-        assert_eq!(attempts.len(), usize::from(!reuse));
+        let expected_resident_insertions = usize::from(!reuse && stock_assigned.is_none());
+        assert_eq!(attempts.len(), expected_resident_insertions);
         assert_eq!(
             events
                 .borrow()
                 .iter()
                 .filter(|event| **event == "insert")
                 .count(),
-            usize::from(!reuse)
+            expected_resident_insertions
         );
+        if stock_assigned == Some(true) {
+            assert_eq!(opened, buddy);
+        }
         if let Some(attempt) = attempts.first() {
             assert_eq!(attempt.conversation, conversation);
             assert!(
