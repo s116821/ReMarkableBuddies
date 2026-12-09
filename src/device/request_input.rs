@@ -250,24 +250,52 @@ impl RequestInput {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn integrity_lost(&self) -> bool {
+        self.lost
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn with_owned_swipe(
         &mut self,
         writer: super::input_observer::DescriptorIdentity,
         points: &[(i32, i32)],
         tracking: i32,
+        first_swipe: bool,
         effect: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        self.require_quiet()?;
+        use super::stock_notebook::StockAppendBeforeDispatch;
+
+        self.require_quiet().map_err(|error| {
+            if first_swipe && !self.lost {
+                error.context(StockAppendBeforeDispatch)
+            } else {
+                error
+            }
+        })?;
+
         let result = (|| {
             let &start = points
                 .first()
                 .ok_or_else(|| anyhow::anyhow!("Missing owned swipe path"))?;
             self.observer.begin_owned_swipe(writer, start)?;
             let sent = effect();
+            if sent
+                .as_ref()
+                .is_err_and(|error| error.is::<StockAppendBeforeDispatch>())
+            {
+                self.observer.abandon_unstarted_swipe()?;
+                // The original observer must still detect dropped or foreign
+                // events. There is no owned contact to account for.
+                self.poll()?;
+                return sent;
+            }
             let observed = self.observer.finish_owned_swipe(points, tracking);
             sent.and(observed)
         })();
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error| !error.is::<StockAppendBeforeDispatch>())
+        {
             self.record_interruption(Interruption::InputLost);
             self.lost = true;
         }
