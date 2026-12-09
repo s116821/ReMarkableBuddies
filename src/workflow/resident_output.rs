@@ -302,6 +302,21 @@ pub trait ResidentOutputBackend {
         anyhow::bail!("stock notebook append unavailable")
     }
 
+    /// Move once to a known adjacent stock notebook page, retaining the
+    /// accepted input observer. The caller verifies the exact live selections.
+    #[cfg(feature = "installed-resident-output")]
+    fn navigate_stock_adjacent(
+        &mut self,
+        _input: RequestInput,
+        _source: &ReaderFacts,
+        _direction: LogicalDirection,
+        _runtime: &RuntimeIdentity,
+        _deadline: Instant,
+        _pulse: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<RequestInput> {
+        anyhow::bail!("stock adjacent navigation unavailable")
+    }
+
     /// Exactly one supported relative gesture. Consume the old input guard and
     /// return a fresh guard only after release; pulse checks remain active during
     /// the explicitly owned physical window. No direct page-open/Select fallback.
