@@ -26,7 +26,7 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 - **Question Extraction**: Uses vision AI to read your handwritten question near the selected content
 - **Intelligent Answers**: Queries ChatGPT with the selected content and your question
 - **On-Device Rendering**: Displays question and answer directly on your reMarkable tablet
-- **Answer Page Detection**: Recognizes blank pages or existing answer pages for seamless Q&A flow
+- **Answer Page Detection**: Reopens a conversation by its notebook and page IDs. Standalone Reader uses a prepared blank page.
 
 ## Using Reader on the tablet
 
@@ -51,8 +51,7 @@ passed application tests and awaits verification on the tablet.
 
 The standalone Reader and its handwriting simulator open an existing adjacent
 page before the first model request, then read the original capture. Put a
-blank page or a previous Reader answer page immediately after the source before
-you start. If that page cannot be opened and confirmed, Buddy sends no model request.
+blank notebook page or an empty, inserted PDF note immediately after the source. If that page cannot be opened and confirmed, Buddy sends no model request.
 [Manual answer-page setup](#manual-workflow-cannot-find-an-answer-page)
 
 You can also highlight a passage or draw another closed shape around the subject.
@@ -554,8 +553,8 @@ start in [this boot’s Buddy log](#viewing-logs-with-journalctl).
 
 In the stock reMarkable UI, add a blank notebook page or PDF note page
 immediately after the question page. Return to the question page and trigger
-Reader Buddy. If the next page already contains unrelated content, add the blank
-page between the source and that page. Reader Buddy first checks whether it has
+Reader Buddy. If the next page already has content, including an earlier answer, leave it intact and
+insert a blank page between it and the question. A printed PDF page cannot serve as the blank note. Reader Buddy first checks whether it has
 already returned to the source. If it still needs to return, it tries one swipe.
 
 ### Nothing appears after the hold
@@ -565,7 +564,7 @@ saved a draft answer in its own history. Buddy records failures in its log and
 leaves status marks off the source page.
 
 - **Automatic page insertion.** If Buddy reports an unconfirmed insertion, stop there and keep the original notebook and Buddy history. The saved page order and original request let the operator check what happened. Repeating the hold cannot confirm the earlier insertion.
-- **Manual workflow.** Check how Buddy classified the next page in its log (`Blank` or `Invalid`). Use the manual setup above if the next page contains unrelated content.
+- **Manual workflow.** Check how Buddy classified the next page in its log (`Blank` or `Invalid`). Use the manual setup above if the next page is occupied.
 
 ### Debug Mode
 Enable debug dumps to troubleshoot rendering issues:

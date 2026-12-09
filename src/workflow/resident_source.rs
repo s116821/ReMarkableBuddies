@@ -1756,9 +1756,7 @@ mod tests {
         include_bytes!("../../tests/fixtures/native-history/applied.rm");
 
     #[cfg(feature = "installed-resident-output")]
-    // One RMv6 PageInfo block with zero saved text or lines, as in the preview fixture.
-    const EMPTY_FIRST_SCENE: &[u8] = b"reMarkable .lines file, version=6          \
-        \x19\x00\x00\x00\x00\x00\x01\x0a\x14\x00\x00\x00\x00\x24\x00\x00\x00\x00\x34\x00\x00\x00\x00\x44\x00\x00\x00\x00\x54\x00\x00\x00\x00";
+    use crate::device::native_text::EMPTY_FIRST_SCENE;
 
     #[cfg(feature = "installed-resident-output")]
     fn installed_opening_fixture(
