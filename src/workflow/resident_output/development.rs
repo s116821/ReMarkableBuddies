@@ -124,12 +124,19 @@ pub(in crate::workflow) fn test_recovered_notebook_revision(
 #[cfg(all(test, feature = "installed-resident-output"))]
 pub(in crate::workflow) fn test_live_stock_revision(
     root: &Path,
+    source: &ReaderFacts,
     facts: &ReaderFacts,
     pixels: &[u8],
 ) -> Result<String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = std::fs::metadata(root.join(facts.page().document.to_string()))?;
-    NativeOutputBackend::live_stock_revision(root, facts, (metadata.uid(), metadata.gid()), pixels)
+    NativeOutputBackend::live_stock_revision(
+        root,
+        source,
+        facts,
+        (metadata.uid(), metadata.gid()),
+        pixels,
+    )
 }
 
 #[cfg(all(test, feature = "installed-resident-output"))]
@@ -672,12 +679,37 @@ impl NativeOutputBackend {
     #[cfg(feature = "installed-resident-output")]
     fn live_stock_revision(
         root: &Path,
+        source: &ReaderFacts,
         facts: &ReaderFacts,
         owner: (u32, u32),
         pixels: &[u8],
     ) -> Result<String> {
         Self::require_blank_canvas(pixels)?;
-        Self::empty_notebook_scene_revision(&Self::scene_path(root, facts), owner)
+        let revision = Self::empty_notebook_scene_revision(&Self::scene_path(root, facts), owner)?;
+        ensure!(
+            facts.page().document == source.page().document
+                && source.order() == [source.page().page]
+                && facts.order() == [source.page().page, facts.page().page],
+            "live stock page no longer follows its original source"
+        );
+        // Read the owned source table once at binding. Stock may already have
+        // saved the new order, or still have the original one-page snapshot.
+        let table = Self::saved_page_table(root, source, owner)?;
+        let content = crate::config::inspection::strict_json(&table)?;
+        ensure!(
+            content["fileType"] == "notebook",
+            "stock source no longer qualifies as the original Blank notebook"
+        );
+        let source_after = ReaderFacts::new(source.page(), facts.order().to_vec())
+            .map_err(|error| anyhow::anyhow!("stock source facts: {error:?}"))?;
+        ensure!(
+            source_page::ordinary_page(&content, source, true)?
+                == Some(source_page::OrdinaryPage::Notebook)
+                || source_page::ordinary_page(&content, &source_after, true)?
+                    == Some(source_page::OrdinaryPage::Notebook),
+            "stock source no longer qualifies as the original Blank notebook"
+        );
+        Ok(revision)
     }
 
     fn recognizes_ordinary_page(
@@ -1019,6 +1051,9 @@ impl ResidentOutputBackend for NativeOutputBackend {
             );
             NewPageEvidence::LiveStockBlank(Self::live_stock_revision(
                 Path::new(NATIVE_ROOT),
+                self.original
+                    .as_ref()
+                    .context("stock source unavailable at binding")?,
                 target,
                 (0, 0),
                 pixels,

@@ -4160,6 +4160,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         stock_notebook_page: Option<(PathBuf, Uuid, bool)>,
         #[cfg(feature = "installed-resident-output")]
+        stock_content_after_append: Option<(PathBuf, Vec<u8>)>,
+        #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         first_scene_save: Option<shared_source_submission::FirstSceneSave>,
@@ -4379,7 +4381,7 @@ pub(crate) mod tests {
                     .as_ref()
                     .context("fixture notebook absent")?;
                 super::super::resident_output::development::test_live_stock_revision(
-                    root, target, capture,
+                    root, source, target, capture,
                 )?
             } else {
                 match &self.unwritten_scene_root {
@@ -4716,6 +4718,9 @@ pub(crate) mod tests {
             let (selection, page, observed) = self.stock_notebook_page.as_ref().unwrap();
             assert_eq!(source, &self.early_source.as_ref().unwrap().0);
             if *observed {
+                if let Some((path, content)) = &self.stock_content_after_append {
+                    std::fs::write(path, content)?;
+                }
                 std::fs::write(selection, page.to_string())?;
             }
             Ok((input, *page))
