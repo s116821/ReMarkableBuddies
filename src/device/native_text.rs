@@ -373,11 +373,7 @@ pub(crate) fn recognizes_ink_only(bytes: &[u8]) -> Result<bool> {
     Ok(parse_page(bytes, false)?.is_none())
 }
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "development-resident-bootstrap",
-    feature = "development-input-diagnostics"
-))]
+#[cfg(target_os = "linux")]
 pub(crate) fn recognizes_empty_scene(bytes: &[u8]) -> Result<bool> {
     Ok(parse_page(bytes, true)?.is_none())
 }
@@ -477,6 +473,11 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
     }
     Ok(text)
 }
+
+#[cfg(all(test, target_os = "linux"))]
+// One RMv6 PageInfo block with zero saved text or lines, as in the preview fixture.
+pub(crate) const EMPTY_FIRST_SCENE: &[u8] = b"reMarkable .lines file, version=6          \
+        \x19\x00\x00\x00\x00\x00\x01\x0a\x14\x00\x00\x00\x00\x24\x00\x00\x00\x00\x34\x00\x00\x00\x00\x44\x00\x00\x00\x00\x54\x00\x00\x00\x00";
 
 #[cfg(test)]
 mod tests {

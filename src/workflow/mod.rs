@@ -72,8 +72,6 @@ use crate::device::screenshot::{SCREENSHOT_VIRTUAL_HEIGHT, SCREENSHOT_VIRTUAL_WI
 pub enum AnswerPageType {
     /// Page is blank - needs header to be rendered
     Blank,
-    /// Page already has QA header - just append Q&A content
-    ExistingQA,
     /// Page is not valid for answers
     Invalid,
 }
@@ -1360,12 +1358,7 @@ impl Workflow {
         Ok(())
     }
 
-    /// Check if the current page is valid for rendering answers
-    /// A page is valid if it is either:
-    /// 1. A blank page (very few ink pixels) - returns Blank
-    /// 2. An existing Reader Buddy answer page (has our header pattern) - returns ExistingQA
-    ///
-    /// Returns the page type: Blank, ExistingQA, or Invalid
+    /// Decide whether the standalone workflow can start on this prepared blank page.
     pub fn is_valid_answer_page(&mut self) -> Result<AnswerPageType> {
         self.capture_clean()?;
         let img = match image::load_from_memory(&self.frame.png) {
@@ -1375,10 +1368,19 @@ impl Workflow {
                 return Ok(AnswerPageType::Invalid);
             }
         };
-        let saved = self.device.load_header();
-        let page_type = Self::classify_answer_page(&img, saved.as_ref());
+        let page_type = if Self::classify_answer_page(&img) == AnswerPageType::Blank
+            && self.device.prepared_scene_is_empty()?
+        {
+            AnswerPageType::Blank
+        } else {
+            AnswerPageType::Invalid
+        };
         info!("Answer page classification: {:?}", page_type);
         Ok(page_type)
+    }
+
+    pub(super) fn prepared_scene_is_empty(&mut self) -> Result<bool> {
+        self.device.prepared_scene_is_empty()
     }
 
     pub fn capture_page(&mut self) -> Result<image::DynamicImage> {
@@ -1415,10 +1417,8 @@ impl Workflow {
         ) >= 0.999
     }
 
-    pub fn classify_answer_page(
-        img: &image::DynamicImage,
-        saved: Option<&image::DynamicImage>,
-    ) -> AnswerPageType {
+    /// Screen evidence for a prepared blank successor. Page ownership comes from the ledger.
+    pub fn classify_answer_page(img: &image::DynamicImage) -> AnswerPageType {
         let page = img.to_luma8();
         let page_mask = [
             MASK_LEFT_OFFSET,
@@ -1431,23 +1431,6 @@ impl Workflow {
                 >= 0.998
         {
             return AnswerPageType::Blank;
-        }
-        let Some(saved) = saved.filter(|saved| {
-            saved.width() == page.width() && saved.height() == 150.min(page.height())
-        }) else {
-            return AnswerPageType::Invalid;
-        };
-        let heading = saved.to_luma8();
-        let header_mask = [MASK_LEFT_OFFSET, MASK_RIGHT_OFFSET, MASK_TOP_OFFSET, 0];
-        let score = Self::sampled_similarity(&heading, header_mask, DEFAULT_SAMPLE_RATE, |x, y| {
-            page.get_pixel(x, y)[0]
-        });
-        // White paper alone can meet the absolute threshold for a sparse heading.
-        if score >= 0.998
-            && score
-                > Self::sampled_similarity(&heading, header_mask, DEFAULT_SAMPLE_RATE, |_, _| 255)
-        {
-            return AnswerPageType::ExistingQA;
         }
         AnswerPageType::Invalid
     }
@@ -1465,17 +1448,6 @@ impl Workflow {
             Some(description) => format!("{description}\n{body}"),
             None => body,
         }
-    }
-
-    /// Save the header pattern for future fast detection
-    /// Should be called after successfully detecting an answer page via LLM
-    pub fn save_header_pattern(&mut self, header_img: &image::DynamicImage) -> Result<()> {
-        info!("Saving header pattern");
-
-        self.device.save_header(header_img)?;
-        debug!("Header pattern saved successfully");
-
-        Ok(())
     }
 
     /// Compute similarity between two images with masking (returns 0.0-1.0, where 1.0 is identical)
@@ -1582,44 +1554,21 @@ mod page_tests {
     }
 
     #[test]
-    fn blank_header_and_occupied_pages_have_distinct_decisions() {
+    fn a_heading_does_not_make_an_occupied_page_eligible() {
         let blank = Workflow::create_blank_image();
         assert_eq!(
-            Workflow::classify_answer_page(&blank, None),
+            Workflow::classify_answer_page(&blank),
             AnswerPageType::Blank
         );
-        let headed = ink(blank.clone(), 320, 90, 200, 30);
-        let pattern = headed.crop_imm(0, 0, 768, 150);
-        let answered = ink(headed, 320, 200, 200, 300);
+        let heading = ink(blank, 320, 90, 200, 30);
         assert_eq!(
-            Workflow::classify_answer_page(&answered, Some(&pattern)),
-            AnswerPageType::ExistingQA
-        );
-        assert_eq!(
-            Workflow::classify_answer_page(&answered, None),
-            AnswerPageType::Invalid
-        );
-        let different_header = ink(blank, 320, 70, 200, 70);
-        assert_eq!(
-            Workflow::classify_answer_page(&different_header, Some(&pattern)),
-            AnswerPageType::Invalid
-        );
-    }
-
-    #[test]
-    fn sparse_cached_heading_must_match_better_than_plain_paper() {
-        let blank = Workflow::create_blank_image();
-        let heading = ink(blank.clone(), 320, 90, 5, 5);
-        let pattern = heading.crop_imm(0, 0, 768, 150);
-        let only_body = ink(blank, 320, 200, 200, 300);
-        assert_eq!(
-            Workflow::classify_answer_page(&only_body, Some(&pattern)),
+            Workflow::classify_answer_page(&heading),
             AnswerPageType::Invalid
         );
         let answered = ink(heading, 320, 200, 200, 300);
         assert_eq!(
-            Workflow::classify_answer_page(&answered, Some(&pattern)),
-            AnswerPageType::ExistingQA
+            Workflow::classify_answer_page(&answered),
+            AnswerPageType::Invalid
         );
     }
 

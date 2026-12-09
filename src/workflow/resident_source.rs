@@ -558,7 +558,7 @@ impl ResidentSourceOwner {
         self.selection.has_installed_output()
     }
 
-    /// An unbound final page has no successor to reuse or adopt. The original
+    /// An unbound final page has no successor to reuse. The original
     /// operation can block insertion even when it belongs to another notebook.
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn blocked_unbound_insertion(&self) -> Option<OperationId> {
@@ -1516,7 +1516,6 @@ impl ResidentSourceOwner {
         protect_source: bool,
         retained: Option<&[u8]>,
         end: Instant,
-        before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::resident_output::PageUse> {
         let runtime = self.session.as_ref().unwrap().identity();
         let fresh;
@@ -1526,7 +1525,7 @@ impl ResidentSourceOwner {
             fresh = self.output_capture(health, expected, end)?;
             fresh.png()
         };
-        let mut role = backend.classify(
+        let role = backend.classify(
             ledger,
             conversation,
             &runtime,
@@ -1540,32 +1539,6 @@ impl ResidentSourceOwner {
             ensure!(
                 role == super::resident_output::PageUse::ConfirmedNonBuddy,
                 "Writer source page cannot be used for draft placement"
-            );
-        }
-        if role == super::resident_output::PageUse::LegacyBuddy {
-            admitted_progress(end, || self.progress(health))?;
-            before_effect()?;
-            admitted_progress(end, || self.progress(health))?;
-            if !backend.adopt(ledger, conversation, &runtime, expected, end)? {
-                return Ok(super::resident_output::PageUse::Unresolved);
-            }
-            admitted_progress(end, || self.progress(health))?;
-            let fresh = self.output_observe(health, end)?;
-            super::resident_output::exact(&fresh, expected)?;
-            let image = self.output_capture(health, expected, end)?;
-            role = backend.classify(
-                ledger,
-                conversation,
-                &runtime,
-                expected,
-                image.png(),
-                blank_start_source,
-                end,
-                &mut || admitted_progress(end, || self.progress(health)),
-            )?;
-            ensure!(
-                role == super::resident_output::PageUse::RelevantBuddy,
-                "adoption did not produce qualified relevance"
             );
         }
         Ok(role)
@@ -2019,7 +1992,6 @@ impl ResidentSourceOwner {
                 OutputPurpose::Render(_) => None,
             },
             end,
-            before_effect,
         )?;
         #[cfg(feature = "installed-resident-output")]
         if let Some(attempt) = recovering {
@@ -2103,7 +2075,6 @@ impl ResidentSourceOwner {
                     false,
                     None,
                     end,
-                    before_effect,
                 )?;
                 if role == PageUse::RelevantBuddy {
                     reuse = Some(expected);
@@ -4348,7 +4319,7 @@ pub(crate) mod tests {
                         order_revision: None,
                         capability_revision: crate::storage::digest(b"profile"),
                         evidence_procedure: if self.legacy_answer_binding {
-                            crate::workflow::resident_output::development::ADOPTED_BINDING
+                            "installed-full-admission-fresh-observe-guarded-v1"
                         } else {
                             crate::workflow::resident_output::development::UNIFIED_BINDING_PROCEDURE
                         }
@@ -4611,17 +4582,6 @@ pub(crate) mod tests {
             } else {
                 PageUse::Unresolved
             })
-        }
-
-        fn adopt(
-            &mut self,
-            _: &Ledger,
-            _: ConversationId,
-            _: &RuntimeIdentity,
-            _: &ReaderFacts,
-            _: Instant,
-        ) -> Result<bool> {
-            panic!("unexpected adoption");
         }
 
         fn navigate(

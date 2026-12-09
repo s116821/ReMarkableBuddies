@@ -3,7 +3,6 @@ mod source_page;
 
 use super::*;
 use crate::workflow::resident_supervisor::recovery::activation::InstalledOutput;
-use crate::workflow::resident_supervisor::writer_request::{self, LegacyAdoption};
 use crate::{
     conversation::{
         BindingAcquisition, BindingReceipt, HistoricalPageAssociationInspection, SourceObservation,
@@ -28,7 +27,6 @@ pub(crate) const PROFILE: &str = "91ba3d8c200f8bfa3898ef7410595bf4ddff62f25fba31
 pub(crate) const ADAPTER: &str = "fe52512fd08f26bc727357106a7e9e5e0bdacdd0f93c8b3a6ba1e0ee63b843fc";
 const LEGACY_TITLE: &str = "=== Reader Buddy Answers ===";
 const LEGACY_INSTALLED_BINDING: &str = "installed-full-admission-fresh-observe-guarded-v1";
-pub(in crate::workflow) const ADOPTED_BINDING: &str = "installed-explicit-legacy-adoption-v1";
 pub(in crate::workflow) const UNIFIED_BINDING_PROCEDURE: &str =
     "installed-full-admission-fresh-observe-unified-display-v1";
 pub(in crate::workflow) const UNWRITTEN_SCENE: &str = "installed-unwritten-scene-v1";
@@ -187,7 +185,6 @@ struct Plan {
     order: Vec<Uuid>,
     /// Explicit operator-selected disposable fixture negatives, NOT absence of binding.
     confirmed_non_buddy: Vec<FixturePage>,
-    adopt_legacy: Vec<FixturePage>,
     profile_sha256: String,
     adapter_sha256: String,
     executable_sha256: String,
@@ -268,7 +265,6 @@ pub struct NativeOutputBackend {
     runtime: Option<RuntimeIdentity>,
     original: Option<ReaderFacts>,
     first_notebook: Option<FirstNotebookScene>,
-    adoption: Option<(ReaderFacts, Option<LegacyAdoption>)>,
     admitted: u8,
     rendered: bool,
     reuse_binding: Option<Uuid>,
@@ -295,7 +291,6 @@ impl NativeOutputBackend {
             runtime: None,
             original: None,
             first_notebook: None,
-            adoption: None,
             admitted: 0,
             rendered: false,
             reuse_binding: None,
@@ -344,14 +339,12 @@ impl NativeOutputBackend {
         ensure!(is_digest(&plan.executable_sha256), "executable digest");
         ensure!(valid_order(&plan.order, plan.source), "fixture order");
         ensure!(
-            plan.confirmed_non_buddy.len() <= 2 && plan.adopt_legacy.len() <= 2,
+            plan.confirmed_non_buddy.len() <= 2,
             "only source/immediate successor negatives permitted"
         );
         ensure!(
             !(plan.recognize_plain_notebook || plan.recognize_original_pdf)
-                || (plan.confirmed_non_buddy.is_empty()
-                    && plan.creation_follow_up.is_none()
-                    && plan.adopt_legacy.is_empty()),
+                || (plan.confirmed_non_buddy.is_empty() && plan.creation_follow_up.is_none()),
             "native page recognition requires a plan without fixture image proofs"
         );
         let index = plan.order.iter().position(|p| *p == plan.source).unwrap();
@@ -360,9 +353,8 @@ impl NativeOutputBackend {
                 !conversation.is_nil()
                     && plan.follow_up.is_none()
                     && plan.creation_follow_up.is_none()
-                    && plan.adopt_legacy.is_empty()
                     && plan.writer_refinement.is_none(),
-                "blank start requires one explicit conversation and no follow-up or adoption"
+                "blank start requires one explicit conversation and no follow-up"
             );
         }
         if let Some(refinement) = &plan.writer_refinement {
@@ -370,9 +362,8 @@ impl NativeOutputBackend {
                 matches!(refinement, crate::writer::Request::Refine { .. })
                     && refinement.preflight().is_ok()
                     && plan.follow_up.is_none()
-                    && plan.creation_follow_up.is_none()
-                    && plan.adopt_legacy.is_empty(),
-                "Writer placement requires one valid refinement without follow-up or adoption"
+                    && plan.creation_follow_up.is_none(),
+                "Writer placement requires one valid refinement without follow-up"
             );
         }
         if let Some(follow_up) = &plan.follow_up {
@@ -385,10 +376,6 @@ impl NativeOutputBackend {
                     || plan.order.get(index + 1) == Some(&follow_up.target),
                 "follow-up requires the current or immediately adjacent bound page"
             );
-            ensure!(
-                plan.adopt_legacy.is_empty(),
-                "follow-up plans only reuse existing bindings"
-            );
         }
         if let Some(second) = &plan.creation_follow_up {
             ensure!(
@@ -400,16 +387,11 @@ impl NativeOutputBackend {
                     && plan.order.last() == Some(&plan.source)
                     && second.order.last() == Some(&second.source)
                     && is_digest(&second.png_sha256)
-                    && plan.confirmed_non_buddy.len() == 1
-                    && plan.adopt_legacy.is_empty(),
+                    && plan.confirmed_non_buddy.len() == 1,
                 "creation follow-up requires two separate end-of-document fixtures"
             );
         }
-        for proof in plan
-            .confirmed_non_buddy
-            .iter()
-            .chain(plan.adopt_legacy.iter())
-        {
+        for proof in &plan.confirmed_non_buddy {
             ensure!(
                 (proof.page == plan.source || plan.order.get(index + 1) == Some(&proof.page))
                     && proof.png_sha256.len() == 64
@@ -426,22 +408,8 @@ impl NativeOutputBackend {
                 .map(|p| p.page)
                 .collect::<std::collections::HashSet<_>>()
                 .len()
-                == plan.confirmed_non_buddy.len()
-                && plan
-                    .adopt_legacy
-                    .iter()
-                    .map(|p| p.page)
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    == plan.adopt_legacy.len(),
+                == plan.confirmed_non_buddy.len(),
             "duplicate fixture proofs"
-        );
-        ensure!(
-            !plan
-                .confirmed_non_buddy
-                .iter()
-                .any(|p| plan.adopt_legacy.iter().any(|other| other.page == p.page)),
-            "conflicting fixture proof roles"
         );
         let pin = PinnedPlan {
             path: path.to_path_buf(),
@@ -647,15 +615,6 @@ impl NativeOutputBackend {
         Ok(revision)
     }
 
-    fn legacy_scene_matches(facts: &ReaderFacts, approval: &LegacyAdoption) -> Result<bool> {
-        let raw = Self::page_file(facts)?;
-        if crate::storage::digest(&raw) != approval.scene_sha256 {
-            return Ok(false);
-        }
-        let text = crate::device::native_text::read(&raw)?.text();
-        Ok(text.lines().next() == Some(LEGACY_TITLE))
-    }
-
     fn recognizes_ordinary_page(
         root: &Path,
         owner: (u32, u32),
@@ -790,7 +749,6 @@ impl NativeOutputBackend {
         conversation: Uuid,
         facts: &ReaderFacts,
         new: bool,
-        legacy: Option<&LegacyAdoption>,
         allow_unwritten: bool,
         recovery: Option<(&crate::workflow::resident_client::HistoricalAttempt, String)>,
     ) -> Result<DisplayFormat> {
@@ -813,10 +771,10 @@ impl NativeOutputBackend {
             let receipt = binding.receipt();
             return Ok(installed_display.for_receipt(receipt));
         }
-        let operation = recovery.as_ref().map_or_else(
-            || legacy.map_or_else(Uuid::new_v4, |approval| approval.operation),
-            |(attempt, _)| stored(attempt.request.frame().operation.0),
-        );
+        ensure!(new, "Existing page lacks a matching conversation binding");
+        let operation = recovery.as_ref().map_or_else(Uuid::new_v4, |(attempt, _)| {
+            stored(attempt.request.frame().operation.0)
+        });
         let runtime = self.runtime.as_ref().unwrap();
         let insertion_source = recovery
             .as_ref()
@@ -836,15 +794,6 @@ impl NativeOutputBackend {
             OutputPin::Fixture(pin) => (
                 crate::storage::digest(&pin.bytes),
                 "development-full-admission-fresh-observe-guarded-v1",
-            ),
-            OutputPin::Installed(pin) if legacy.is_some() => (
-                crate::storage::digest(&serde_json::to_vec(&(
-                    pin.digest(),
-                    legacy,
-                    conversation,
-                    &expected_order,
-                ))?),
-                ADOPTED_BINDING,
             ),
             OutputPin::Installed(pin) => (
                 crate::storage::digest(&serde_json::to_vec(&(
@@ -908,13 +857,7 @@ impl NativeOutputBackend {
                 .as_millis()
                 .try_into()?,
             evidence_origin: self.pin.evidence_origin().into(),
-            acquisition: if new {
-                BindingAcquisition::Inserted
-            } else if facts.page() == original.page() {
-                BindingAcquisition::ExistingCurrent
-            } else {
-                BindingAcquisition::ExistingAdjacent
-            },
+            acquisition: BindingAcquisition::Inserted,
         };
         let display = installed_display.for_receipt(&receipt);
         ledger.bind(
@@ -998,7 +941,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         target: &ReaderFacts,
     ) -> Result<()> {
         self.pin.current()?;
-        self.bind(ledger, conversation, target, true, None, true, None)?;
+        self.bind(ledger, conversation, target, true, true, None)?;
         Ok(())
     }
 
@@ -1038,7 +981,6 @@ impl ResidentOutputBackend for NativeOutputBackend {
             attempt.conversation,
             target,
             true,
-            None,
             false,
             Some((attempt, revision)),
         )?;
@@ -1128,7 +1070,6 @@ impl ResidentOutputBackend for NativeOutputBackend {
     ) -> Result<()> {
         self.pin.current()?;
         ensure!(Instant::now() < end, "native output intent expired");
-        self.adoption = None;
         self.first_notebook = None;
         ensure!(
             crate::device::native_page::verified_contract(
@@ -1240,7 +1181,6 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.rendered = false;
         self.runtime = Some(runtime.clone());
         self.original = None;
-        self.adoption = None;
         self.reuse_binding = reuse_binding;
         Ok(())
     }
@@ -1342,64 +1282,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
             _ => {}
         }
         let capture = image::load_from_memory(pixels)?;
-        let header = std::fs::read("/var/cache/reader-buddy/header-pattern.png")
-            .ok()
-            .and_then(|v| image::load_from_memory(&v).ok());
-        let cached_header_matches = header.is_some_and(|header| {
-            let scaled = capture.resize_exact(768, 1024, image::imageops::FilterType::Nearest);
-            crate::workflow::Workflow::classify_answer_page(&scaled, Some(&header))
-                == crate::workflow::AnswerPageType::ExistingQA
-        });
-        // An explicit positive disposable-fixture proof is checked against the
-        // real native capture, after the Ledger conflict/ownership checks above.
-        // The historical framebuffer header cache can differ from native pixels.
-        if plan.is_some_and(|plan| {
-            plan.adopt_legacy.iter().any(|p| {
-                p.page == stored(facts.page().page)
-                    && p.png_sha256 == crate::storage::digest(pixels)
-            })
-        }) {
-            log::info!("Explicit native legacy fixture matched; cached header match={cached_header_matches}");
-            self.adoption = Some((facts.clone(), None));
-            return Ok(PageUse::LegacyBuddy);
-        }
         use crate::conversation::HistoricalPageAssociationUnresolved::BindingMissing;
-        if plan.is_none()
-            && !blank_start_source
-            && matches!(
-                association,
-                HistoricalPageAssociationInspection::Unresolved(BindingMissing)
-            )
-        {
-            let original = self.original.as_ref().context("missing adoption source")?;
-            if original.page().document == facts.page().document
-                && original.order() == facts.order()
-                && facts
-                    .order()
-                    .windows(2)
-                    .any(|pair| pair == [original.page().page, facts.page().page])
-            {
-                if let Some(approval) = writer_request::inspect_legacy(
-                    stored(facts.page().document),
-                    stored(original.page().page),
-                    stored(facts.page().page),
-                )? {
-                    let matches = Self::legacy_scene_matches(facts, &approval)?;
-                    progress()?;
-                    self.pin.current()?;
-                    if matches {
-                        self.adoption = Some((facts.clone(), Some(approval)));
-                        return Ok(PageUse::LegacyBuddy);
-                    }
-                    log::info!("Resident legacy approval did not match the saved answer page");
-                    return Ok(PageUse::Unresolved);
-                }
-            }
-        }
-        if cached_header_matches {
-            log::info!("Resident target unresolved: legacy header without selected adoption");
-            return Ok(PageUse::Unresolved);
-        }
         if plan.is_none_or(|plan| plan.recognize_plain_notebook || plan.recognize_original_pdf) {
             let ordinary = matches!(
                 association,
@@ -1426,7 +1309,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
             return Ok(PageUse::Unresolved);
         }
         // The ONLY negative shortcut is an explicit fixture proof matched to real
-        // fresh native pixels; no binding/cache/header absence proves non-Buddy.
+        // fresh native pixels; an absent binding alone cannot identify an ordinary page.
         let page = stored(facts.page().page);
         let digest = crate::storage::digest(pixels);
         let confirmed = match creation {
@@ -1491,41 +1374,6 @@ impl ResidentOutputBackend for NativeOutputBackend {
         );
         self.rendered = true;
         Ok(())
-    }
-    fn adopt(
-        &mut self,
-        ledger: &Ledger,
-        conversation: Uuid,
-        runtime: &RuntimeIdentity,
-        facts: &ReaderFacts,
-        end: Instant,
-    ) -> Result<bool> {
-        self.pin.current()?;
-        let (selected, approval) = self
-            .adoption
-            .take()
-            .context("legacy adoption not explicitly selected")?;
-        ensure!(
-            &selected == facts && self.runtime.as_ref() == Some(runtime) && Instant::now() < end,
-            "legacy adoption context changed"
-        );
-        if let Some(approval) = &approval {
-            writer_request::claim_legacy(approval)?;
-            ensure!(
-                Self::legacy_scene_matches(facts, approval)? && Instant::now() < end,
-                "legacy target scene changed before binding"
-            );
-        }
-        self.bind(
-            ledger,
-            conversation,
-            facts,
-            false,
-            approval.as_ref(),
-            false,
-            None,
-        )?;
-        Ok(true)
     }
     fn navigate(
         &mut self,
@@ -1601,7 +1449,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         progress()?;
         self.pin.current()?;
         ensure!(Instant::now() < end, "renderer expired");
-        let display = self.bind(ledger, conversation, target, new, None, false, None)?;
+        let display = self.bind(ledger, conversation, target, new, false, None)?;
         let first_notebook = self.first_notebook.as_ref().filter(|_| new);
         if let Some(scene) = first_notebook {
             ensure!(&scene.target == target, "first notebook target changed");
@@ -2524,8 +2372,10 @@ mod tests {
         let older = DisplayFormat::Unified
             .for_binding(BindingAcquisition::Inserted, LEGACY_INSTALLED_BINDING);
         assert_eq!(
-            DisplayFormat::Unified
-                .for_binding(BindingAcquisition::ExistingAdjacent, ADOPTED_BINDING),
+            DisplayFormat::Unified.for_binding(
+                BindingAcquisition::ExistingAdjacent,
+                LEGACY_INSTALLED_BINDING
+            ),
             DisplayFormat::Legacy
         );
         assert_eq!(

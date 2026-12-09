@@ -173,20 +173,18 @@ based; operation call numbers are one based and span the whole scenario.
 | `gestures` | One sequence per trigger wait. Frames contain increasing `at_ms` (within 60 seconds), `contact`, `x`, `y`. Coordinates represent complete slot-zero frames. A final active contact can reach its deadline without further movement. |
 | `replies` | Ordered objects containing exactly one `text` or `error`. Proposal and independent reading consume separate entries. Every declared reply must be consumed. |
 | `faults` | Objects with `operation`, `call`, `effect`. Every fault must be reached. |
-| `header_image` | Optional initial cached header image, useful for a preexisting answer page. Normal blank-page rendering updates the in-memory cache. |
 | `output` | Directory for results. Asset and output paths resolve relative to the scenario file, independently of the launch directory. |
 | `expect` | Optional `active_page`, `model_calls`, exact `text` and `text_contains` substring lists by page, `x_count` by page, `unchanged_pages`, exact operation counts and ordered error substrings. Errors default to none. |
 
-Fault operations are `capture`, `next`, `previous`, `text`, `body`, `line`, `trigger`
-and `header_save`. `error` injects an operation error; `no_move` applies only to
+Fault operations include `capture`, `next`, `previous`, `text`, `body`, `line` and `trigger`. `error` injects an operation error; `no_move` applies only to
 navigation; `stale` returns the preceding capture; `corrupt` returns invalid PNG
 data. Stale/corrupt effects apply only to capture. Recovery/render errors caught by
 the production orchestrator remain caught: their injected effects are in the trace,
 while the top-level `errors` list only contains errors escaping an iteration.
 
-Examples cover blank output, append, absent/illegible question, disagreement,
+Examples cover blank output, a preserved unbound answer, absent/illegible question, disagreement,
 occupied successor, return failures, end page, forward no-motion/staleness, capture
-and model errors, cache failure, corrupt classification/header captures, output
+and model errors, corrupt classification captures, output
 failure, stationary holds, interrupted holds and short taps. Assertions include
 source/other-page preservation and forbidden extra calls, not just successful exit.
 
@@ -198,10 +196,10 @@ technical PDF and handwriting inputs; existing pen-path fixtures can be overlaid
 
 | Behavior | Simulator treatment |
 |---|---|
-| Overview | 768x1024, same production masks and thresholds: source 0.999, blank/header 0.998. |
+| Overview | 768x1024, same production masks and thresholds: source 0.999, prepared blank 0.998. |
 | Hold | Same timer and 68-pixel corner predicate; short/released/out-of-zone contact resets it, stationary hold triggers at two seconds. |
 | Navigation | Ordered pages, no implicit page at document end, 700 ms modeled swipe/transition; legacy completion retains caller waits, while verified completion skips them. |
-| Classification/header | Same pixel comparison and header crop; local in-memory cache substitutes for `/var/cache/reader-buddy`. |
+| Prepared blank | The screen check and empty page contents must agree. An occupied unbound successor is preserved. |
 | Rendering | Deterministic bitmap lettering and line strokes; exact case/text in JSON, uppercase approximate lettering in PNG. Overflow is clipped visually but retained in the report. |
 | Model detail | Three overlapping full-width strips use the supplied image resolution. A portrait RM2 input gives Reader three 1404×748 strips and a 768×1024 overview. |
 | Failures | Explicit deterministic faults; they do not establish physical input failure rates or framebuffer reliability. |

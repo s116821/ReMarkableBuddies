@@ -1,7 +1,6 @@
 //! Device side effects shared by production and local execution.
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use image::DynamicImage;
 use std::time::Duration;
 
 use super::{
@@ -221,8 +220,10 @@ pub trait DeviceBackend {
     }
     fn monotonic(&self) -> Duration;
     fn status_suppressed(&mut self) {}
-    fn load_header(&self) -> Option<DynamicImage>;
-    fn save_header(&mut self, image: &DynamicImage) -> Result<()>;
+    /// Positive saved-content check for an unbound, explicitly prepared successor.
+    fn prepared_scene_is_empty(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn delay(&mut self, duration: Duration);
 }
 
@@ -265,8 +266,6 @@ pub struct RealDevice {
     keyboard: Keyboard,
     touch: Touch,
 }
-
-const HEADER_PATH: &str = "/var/cache/reader-buddy/header-pattern.png";
 
 #[cfg(target_os = "linux")]
 struct NativeNavigation<'a> {
@@ -1204,13 +1203,21 @@ impl DeviceBackend for RealDevice {
     fn status_suppressed(&mut self) {
         log::debug!("Status mark suppressed: occupied, unsupported, or unknown state");
     }
-    fn load_header(&self) -> Option<DynamicImage> {
-        std::fs::read(HEADER_PATH)
-            .ok()
-            .and_then(|data| image::load_from_memory(&data).ok())
-    }
-    fn save_header(&mut self, image: &DynamicImage) -> Result<()> {
-        Ok(image.save(HEADER_PATH)?)
+    #[cfg(target_os = "linux")]
+    fn prepared_scene_is_empty(&mut self) -> Result<bool> {
+        use super::request_guard::RequestIo;
+        let request = self.request.as_mut().context("No guarded Reader page")?;
+        request.check()?;
+        let owner = request.owner()?;
+        let empty = super::native_page::prepared_scene_is_empty(
+            std::path::Path::new("/home/root/.local/share/remarkable/xochitl"),
+            &owner,
+        );
+        request.check()?;
+        Ok(empty.unwrap_or_else(|error| {
+            log::debug!("Prepared blank page unavailable: {error:#}");
+            false
+        }))
     }
     fn delay(&mut self, duration: Duration) {
         std::thread::sleep(duration);

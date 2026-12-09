@@ -159,7 +159,6 @@ pub struct State {
     pub model_calls: usize,
     pub faults: Vec<Fault>,
     pub used_faults: usize,
-    pub header: Option<DynamicImage>,
     pub gestures: VecDeque<Vec<GestureFrame>>,
     pub corner: TriggerCorner,
     pub last: Frame,
@@ -287,11 +286,6 @@ impl State {
             });
         }
         let initial = pages.iter().map(Page::image).collect();
-        let header = scenario
-            .header_image
-            .as_ref()
-            .map(|p| image::open(root.join(p)))
-            .transpose()?;
         Ok(Self {
             #[cfg(test)]
             acquisition_kind: crate::device::backend::AcquisitionKind::LegacyUnqualified,
@@ -319,7 +313,6 @@ impl State {
             model_calls: 0,
             faults: scenario.faults.clone(),
             used_faults: 0,
-            header,
             gestures: scenario.gestures.clone().into(),
             corner: TriggerCorner::from_string(&scenario.trigger_corner)?,
             last: Frame::default(),
@@ -368,7 +361,6 @@ impl State {
                 | Operation::Previous
                 | Operation::Text
                 | Operation::Body
-                | Operation::HeaderSave
                 | Operation::HistorySnapshot
                 | Operation::HistoryMutation
         ) {
@@ -384,7 +376,6 @@ impl State {
                 | Operation::Previous
                 | Operation::Text
                 | Operation::Body
-                | Operation::HeaderSave
                 | Operation::Line
         ) {
             anyhow::ensure!(
@@ -1063,14 +1054,12 @@ impl DeviceBackend for SimDevice {
             .borrow_mut()
             .event("status_suppressed", "occupied or unknown region");
     }
-    fn load_header(&self) -> Option<DynamicImage> {
-        self.0.borrow().header.clone()
-    }
-    fn save_header(&mut self, image: &DynamicImage) -> Result<()> {
-        let mut state = self.0.borrow_mut();
-        state.operation(Operation::HeaderSave)?;
-        state.header = Some(image.clone());
-        Ok(())
+    fn prepared_scene_is_empty(&mut self) -> Result<bool> {
+        let state = self.0.borrow();
+        let page = &state.pages[state.active];
+        Ok(page.text.is_empty()
+            && page.lines.is_empty()
+            && page.background.pixels().all(|pixel| pixel.0 == [255; 4]))
     }
     fn delay(&mut self, duration: Duration) {
         let mut state = self.0.borrow_mut();

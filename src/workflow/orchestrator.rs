@@ -2038,7 +2038,7 @@ impl<M: LLMEngine> Orchestrator<M> {
 
         if page_type == AnswerPageType::Invalid {
             // Page exists but is not suitable - return to original
-            info!("Next page is not valid (not blank and not a QA page) - returning to original");
+            info!("Unbound successor is occupied; returning to the source");
 
             // Navigate back and verify we're on original
             let returned = self.workflow.return_to_original_page(source)?;
@@ -2065,43 +2065,13 @@ impl<M: LLMEngine> Orchestrator<M> {
     ) -> Result<()> {
         // Navigation already handed the request guard to this exact visit.
         self.workflow.check_request_progress()?;
-        match page {
-            AnswerPageType::Invalid => anyhow::bail!("Standalone Reader answer page is invalid"),
-            AnswerPageType::Blank => {
-                // Step 5a: Blank page - render header first, then Q&A
-                info!("Blank page found, rendering header and Q&A");
-
-                // Switch to body text mode once before all rendering
-                self.workflow.set_body_text_mode()?;
-
-                // Header with two blank lines before first Q&A block
-                self.workflow
-                    .render_text("=== Reader Buddy Answers ===\n\n\n")?;
-
-                // Save header pattern for future detection (only on first blank page)
-                self.workflow.delay(std::time::Duration::from_millis(500));
-                let new_png = self.workflow.capture_page_data()?;
-                if let Ok(new_img) = image::load_from_memory(&new_png) {
-                    const HEADER_HEIGHT: u32 = 150; // Capture full header region from top
-                    let header_img = new_img.crop_imm(
-                        0,
-                        0,
-                        new_img.width(),
-                        HEADER_HEIGHT.min(new_img.height()),
-                    );
-                    if let Err(e) = self.workflow.save_header_pattern(&header_img) {
-                        log::warn!("Failed to save header pattern: {}", e);
-                    }
-                }
-            }
-            AnswerPageType::ExistingQA => {
-                // Step 5b: Existing QA page - just append Q&A content (no header)
-                info!("Existing QA page found, appending Q&A (no header needed)");
-
-                // Switch to body text mode
-                self.workflow.set_body_text_mode()?;
-            }
-        }
+        anyhow::ensure!(
+            page == AnswerPageType::Blank && self.workflow.prepared_scene_is_empty()?,
+            "Standalone Reader answer page is no longer blank"
+        );
+        self.workflow.set_body_text_mode()?;
+        self.workflow
+            .render_text("=== Reader Buddy Answers ===\n\n\n")?;
 
         // Render the Q&A
         let formatted_output = Self::compose_result(result);

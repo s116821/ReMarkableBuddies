@@ -237,35 +237,20 @@ fn no_movement_with_conflicting_pixels_never_advances_to_classification_or_outpu
 }
 
 #[test]
-fn an_empty_cached_heading_does_not_open_an_occupied_page_for_answers() {
-    use image::{imageops, GrayImage, Luma};
-
+fn a_short_unbound_heading_is_preserved_even_if_it_looks_blank() {
     let mut scenario = load("occupied-return");
-    let mut page = image::open(root().join(scenario.pages[1].image.as_ref().unwrap()))
-        .unwrap()
-        .into_luma8();
-    let mut heading = GrayImage::from_pixel(page.width(), 150, Luma([255]));
-    // Toolbar ink is outside the area where Buddy looks for its heading.
-    heading.put_pixel(40, 90, Luma([0]));
-    imageops::replace(&mut page, &heading, 0, 0);
-
-    let base = std::env::temp_dir().join(format!("buddy-heading-{}", uuid::Uuid::new_v4()));
-    let page_path = base.with_extension("page.png");
-    let header_path = base.with_extension("header.png");
-    page.save(&page_path).unwrap();
-    heading.save(&header_path).unwrap();
-    scenario.pages[1].image = Some(page_path.clone());
-    scenario.header_image = Some(header_path.clone());
-    let result = execute(&scenario, &root());
-    std::fs::remove_file(page_path).unwrap();
-    std::fs::remove_file(header_path).unwrap();
-    let report = result.unwrap().report;
+    let heading = "Q:";
+    scenario.pages[1].image = None;
+    scenario.pages[1].text = heading.into();
+    scenario.expect.text.insert(1, heading.into());
+    scenario.expect.unchanged_pages = vec![0, 1];
+    let report = execute(&scenario, &root()).unwrap().report;
     assert!(
         report.assertion_failures.is_empty(),
         "{:?}",
         report.assertion_failures
     );
-    assert!(report.pages.iter().all(|page| page.unchanged));
+    assert_eq!(report.model_calls, 0);
 }
 
 #[test]
@@ -466,15 +451,7 @@ scenario_test!(
     classification_corrupt_returns_without_writing,
     "classification-corrupt"
 );
-scenario_test!(
-    header_corrupt_keeps_existing_decode_behavior,
-    "header-corrupt"
-);
-scenario_test!(
-    missing_cache_preserves_previous_answer,
-    "missing-cache-append"
-);
-scenario_test!(append_preserves_previous_answers, "append");
+scenario_test!(unbound_previous_answer_is_preserved, "unbound-answer");
 scenario_test!(no_question, "no-question");
 scenario_test!(illegible_question, "illegible-question");
 scenario_test!(independent_disagreement, "disagreement");
@@ -489,7 +466,6 @@ scenario_test!(forward_no_movement, "forward-no-movement");
 scenario_test!(stale_forward_documents_heuristic_limit, "stale-forward");
 scenario_test!(initial_capture_error, "capture-error");
 scenario_test!(proposal_error, "proposal-error");
-scenario_test!(header_cache_error_still_writes_answer, "header-cache-error");
 scenario_test!(
     render_error_suppresses_x_after_possible_partial_typing,
     "render-error"
@@ -510,7 +486,7 @@ fn stationary_hold_uses_virtual_deadline() {
         .find(|e| e.action == "hold_triggered")
         .unwrap();
     assert_eq!(trigger.at_ms, 2000);
-    assert_eq!(run.report.virtual_ms, 4500); // No source indicator cadence or unconditional dismissal tap.
+    assert_eq!(run.report.virtual_ms, 4000); // No source indicator cadence or unconditional dismissal tap.
     assert!(!run
         .report
         .trace

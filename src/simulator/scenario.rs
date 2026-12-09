@@ -29,7 +29,6 @@ pub struct Scenario {
     pub replies: Vec<Reply>,
     #[serde(default)]
     pub faults: Vec<Fault>,
-    pub header_image: Option<PathBuf>,
     pub output: PathBuf,
     #[serde(default)]
     pub expect: Expected,
@@ -152,7 +151,6 @@ pub enum Operation {
     Line,
     Trigger,
     TriggerDismiss,
-    HeaderSave,
     StatusStroke,
     StatusClear,
     StatusStyleBegin,
