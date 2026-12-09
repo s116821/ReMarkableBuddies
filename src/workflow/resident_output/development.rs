@@ -2535,7 +2535,7 @@ mod tests {
         );
         assert_eq!(
             unified.format(true, reader(None), |_| true),
-            "ReMarkableBuddies\n\nQ: What does <Start of Q-A block> mean?\n\nA: Keep this literal.\n(0.1, 0.2) is part of the answer.\n"
+            format!("ReMarkableBuddies\n\nQ: {question}\n\nA: {answer}\n")
         );
         assert_eq!(
             unified.format(false, reader(None), |_| true),
