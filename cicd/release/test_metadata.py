@@ -30,7 +30,9 @@ vergen-gitcl = { version = "=10.0.3", features = ["emit_and_set"] }
         git(cls.repo, "init", "-b", "main")
         git(cls.repo, "config", "user.name", "Metadata Fixture")
         git(cls.repo, "config", "user.email", "fixture@example.invalid")
-        subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=cls.repo, check=True, capture_output=True)
+        # Exercise build.rs with the dependency versions already fetched for Buddy.
+        shutil.copyfile(ROOT / "Cargo.lock", cls.repo / "Cargo.lock")
+        subprocess.run(["cargo", "update", "--workspace", "--offline", "--quiet"], cwd=cls.repo, check=True)
         git(cls.repo, "add", ".")
         git(cls.repo, "commit", "-m", "feat(REM-30): metadata fixture")
         cls.sha = git(cls.repo, "rev-parse", "HEAD")
