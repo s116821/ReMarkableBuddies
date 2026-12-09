@@ -3089,7 +3089,9 @@ fn check_ordinary_submissions(
         };
         workflow.device = Box::new(
             RefusingBackend::with_resident_releases(
-                (0..1 + usize::from(after_oversized.is_some() || scene.is_some()))
+                (0..1
+                    + usize::from(after_oversized.is_some() || scene.is_some())
+                    + usize::from(resume_unwritten))
                     .map(|_| released(Instant::now()))
                     .collect(),
             )
@@ -3298,7 +3300,7 @@ fn check_ordinary_submissions(
                     .expect_err("a missing scene after confirmed output must refuse");
                 assert!(
                     format!("{error:#}")
-                        .contains("unwritten Reader scene has an earlier output attempt"),
+                        .contains("unwritten Reader scene baseline has already closed"),
                     "{error:#}"
                 );
                 assert_eq!(steps.get(), model_calls);

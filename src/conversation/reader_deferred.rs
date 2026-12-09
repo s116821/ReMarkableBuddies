@@ -21,12 +21,9 @@ impl Ledger {
             .is_empty())
     }
 
-    /// Claim the first input without changing the conversation root revision
-    /// held by the active request. A lost acknowledgment permits no later retry.
-    pub(crate) fn claim_first_scene_output(
-        &self,
-        binding: &HistoricalPageAssociation,
-    ) -> Result<()> {
+    /// Retire the unwritten baseline before first input or when a scene is
+    /// already present. The active conversation root revision stays unchanged.
+    pub(crate) fn close_unwritten_scene(&self, binding: &HistoricalPageAssociation) -> Result<()> {
         let receipt = binding.receipt();
         ensure!(
             receipt.acquisition.is_inserted(),
@@ -79,7 +76,7 @@ impl Ledger {
             vec![],
         )?;
         let (_, fresh) = self.store.commit_captured(&captured, vec![claim], true)?;
-        ensure!(fresh, "first scene output is already claimed");
+        ensure!(fresh, "unwritten scene baseline is already closed");
         Ok(())
     }
 

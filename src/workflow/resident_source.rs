@@ -1614,13 +1614,20 @@ impl ResidentSourceOwner {
         let initial_display = if !placement.newly_created
             && binding.receipt().persisted_revision
                 == super::resident_output::development::UNWRITTEN_SCENE
-            && backend.observes_unwritten_scene(&placement.target)?
         {
-            ensure!(
-                ledger.first_scene_output_available(&binding)?,
-                "unwritten Reader scene has an earlier output attempt"
-            );
-            true
+            let unwritten = backend.observes_unwritten_scene(&placement.target)?;
+            let available = ledger.first_scene_output_available(&binding)?;
+            if unwritten {
+                ensure!(
+                    available,
+                    "unwritten Reader scene baseline has already closed"
+                );
+            } else if available {
+                // An independently materialized scene may contain user edits.
+                // Later absence cannot restore the unwritten baseline.
+                ledger.close_unwritten_scene(&binding)?;
+            }
+            unwritten
         } else {
             placement.newly_created
         };
@@ -2317,7 +2324,7 @@ impl ResidentSourceOwner {
             }
             #[cfg(feature = "installed-resident-output")]
             if let Some(binding) = scene_claim.take() {
-                admitted_progress(end, || ledger.claim_first_scene_output(binding))?;
+                admitted_progress(end, || ledger.close_unwritten_scene(binding))?;
             }
             Ok(())
         };
