@@ -2434,6 +2434,7 @@ enum SubmissionFailure {
     LegacyAnswerTooLong,
     AnswerWriteUncertain,
     OpeningRefused,
+    InterruptBeforeBinding { edited: bool },
     DepartAfterOpening,
     Provider(usize),
     SourceReadback(usize),
@@ -2586,6 +2587,24 @@ fn installed_reader_reuses_an_unwritten_page_after_saving_an_answer_while_away()
             Some(SubmissionFailure::DepartAfterOpening),
             None,
         )],
+        false,
+        Some(SavedReadback::FirstSceneAbsent),
+    )
+}
+
+#[test]
+fn installed_reader_reuses_the_acknowledged_page_after_interrupted_binding() -> Result<()> {
+    check_ordinary_submissions(
+        [false, true].map(|edited| {
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::InterruptBeforeBinding { edited }),
+                None,
+            )
+        }),
         false,
         Some(SavedReadback::FirstSceneAbsent),
     )
@@ -2929,6 +2948,10 @@ fn check_ordinary_submissions(
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
+        let interrupted_binding = matches!(
+            failure,
+            Some(SubmissionFailure::InterruptBeforeBinding { .. })
+        );
         let depart_after_opening = matches!(failure, Some(SubmissionFailure::DepartAfterOpening));
         let resume_unwritten =
             depart_after_opening && saved_readback == Some(SavedReadback::FirstSceneAbsent);
@@ -3040,6 +3063,11 @@ fn check_ordinary_submissions(
             )?;
             events.borrow_mut().push("depart after observing target");
         }
+        if interrupted_binding {
+            events
+                .borrow_mut()
+                .push("interrupt before observing insertion");
+        }
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
         let previous = if reuse {
@@ -3059,7 +3087,7 @@ fn check_ordinary_submissions(
             early_source: Some((source_facts.clone(), source_digest.clone())),
             unwritten_scene_root: (saved_readback == Some(SavedReadback::FirstSceneAbsent))
                 .then(|| base.join("stock-notebook")),
-            successor: (reuse || resume_unwritten).then(|| SuccessorProbe {
+            successor: (reuse || resume_unwritten || interrupted_binding).then(|| SuccessorProbe {
                 position: position.clone(),
                 interrupt_restore: false,
             }),
@@ -3173,6 +3201,118 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if let Some(SubmissionFailure::InterruptBeforeBinding { edited }) = failure {
+            let interruption = result.expect_err("the first submission was interrupted");
+            assert!(
+                format!("{interruption:#}")
+                    .to_ascii_lowercase()
+                    .contains("canceled"),
+                "{interruption:#}"
+            );
+            assert_eq!(steps.get(), 0);
+            assert!(written.borrow().is_empty());
+            let history = super::super::super::resident_client::attempts(&store)?;
+            let [attempt] = history.as_slice() else {
+                anyhow::bail!("expected exactly one insertion");
+            };
+            let Some(Reply::InsertionObserved { target, .. }) = &attempt.reply else {
+                anyhow::bail!("the first insertion acknowledgment was not retained");
+            };
+            let target = ConversationId::from_bytes(*target.page.as_bytes());
+            let conversation = attempt.conversation;
+            let operation =
+                ConversationId::from_bytes(*attempt.request.frame().operation.0.as_bytes());
+            let fingerprint = crate::storage::digest(attempt.request.encoded());
+            assert!(!matches!(
+                ledger.inspect_page_association(conversation, document, target)?,
+                HistoricalPageAssociationInspection::HistoricalCandidate(_)
+            ));
+            std::fs::write(
+                observed_open_page.with_file_name("returned-to-insertion-source"),
+                [],
+            )?;
+            let saved = base.join("stock-notebook");
+            let target_key = Uuid::parse(&target.to_string()).unwrap();
+            let target_facts = ReaderFacts::new(
+                remarkable_open_sdk::PageKey {
+                    document: document_key,
+                    page: target_key,
+                },
+                vec![source_key, target_key],
+            )
+            .unwrap();
+            super::super::super::resident_output::development::test_unwritten_notebook_revision(
+                &saved,
+                &target_facts,
+            )?;
+            let scene_path = saved
+                .join(document.to_string())
+                .join(format!("{target}.rm"));
+            let mut scene = b"reMarkable .lines file, version=6          ".to_vec();
+            // One RMv6 PageInfo block with zero saved text or lines.
+            scene.extend([25, 0, 0, 0, 0, 0, 1, 10]);
+            for index in 1..=5 {
+                scene.extend([(index << 4) | 4, 0, 0, 0, 0]);
+            }
+            if edited {
+                // A saved line block must prevent recovery even if the pixels
+                // used by the controlled backend do not show that layer.
+                scene.extend([0, 0, 0, 0, 0, 2, 2, 5]);
+            }
+            std::fs::write(&scene_path, &scene)?;
+            let reopened = service.run_iteration_with_trigger(true, Some(&dispatch), Some(&config));
+            if edited {
+                let blocked =
+                    reopened.expect_err("a page with existing edits must not be recovered");
+                assert!(
+                    format!("{blocked:#}").contains("scene contains content"),
+                    "{blocked:#}"
+                );
+                assert_eq!(steps.get(), 0);
+                assert!(written.borrow().is_empty());
+                assert_eq!(std::fs::read(scene_path)?, scene);
+                assert!(!matches!(
+                    ledger.inspect_page_association(conversation, document, target)?,
+                    HistoricalPageAssociationInspection::HistoricalCandidate(_)
+                ));
+                assert_eq!(
+                    super::super::super::resident_client::attempts(&store)?.len(),
+                    1
+                );
+                drop((service, ledger, store));
+                std::fs::remove_dir_all(base)?;
+                continue;
+            }
+            reopened.context("fresh submission could not recover the acknowledged neighbor")?;
+            assert_eq!(steps.get(), 2);
+            assert_eq!(
+                std::fs::read_to_string(&observed_open_page)?,
+                target.to_string()
+            );
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|event| **event == "insert")
+                    .count(),
+                1
+            );
+            assert_eq!(
+                super::super::super::resident_client::attempts(&store)?.len(),
+                1
+            );
+            assert!(matches!(
+                ledger.inspect_page_association(conversation, document, target)?,
+                HistoricalPageAssociationInspection::HistoricalCandidate(binding)
+                    if binding.receipt().source.page == page
+                        && binding.receipt().operation == operation
+                        && binding.receipt().request_fingerprint == fingerprint
+            ));
+            assert_eq!(written.borrow().len(), 2);
+            drop((service, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if depart_after_opening {
             assert!(written.borrow().is_empty());
             assert_eq!(

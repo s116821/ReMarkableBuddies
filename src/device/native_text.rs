@@ -348,7 +348,7 @@ fn root(mut reader: Reader<'_>) -> Result<NativeText> {
 }
 
 pub fn read(bytes: &[u8]) -> Result<NativeText> {
-    parse_page(bytes)?.context("No native text root")
+    parse_page(bytes, false)?.context("No native text root")
 }
 
 /// Positive evidence of the observed RMv6 no-text scene format.
@@ -359,10 +359,19 @@ pub fn read(bytes: &[u8]) -> Result<NativeText> {
     feature = "development-input-diagnostics"
 ))]
 pub(crate) fn recognizes_ink_only(bytes: &[u8]) -> Result<bool> {
-    Ok(parse_page(bytes)?.is_none())
+    Ok(parse_page(bytes, false)?.is_none())
 }
 
-fn parse_page(bytes: &[u8]) -> Result<Option<NativeText>> {
+#[cfg(all(
+    target_os = "linux",
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(crate) fn recognizes_empty_scene(bytes: &[u8]) -> Result<bool> {
+    Ok(parse_page(bytes, true)?.is_none())
+}
+
+fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
     ensure!(
         bytes.len() <= MAX_FILE,
         "Native file exceeds diagnostic limit"
@@ -386,6 +395,11 @@ fn parse_page(bytes: &[u8]) -> Result<Option<NativeText>> {
         let version = reader.byte()?;
         let kind = reader.byte()?;
         ensure!(minimum <= version, "Invalid native block version");
+        // An empty notebook may have tree nodes and empty layer references.
+        // Refuse every content block, including hidden ink and deleted items.
+        if require_empty && !matches!(kind, 0 | 1 | 2 | 4 | 9 | 10 | 13) {
+            bail!("Blank notebook scene contains content or an unknown block");
+        }
         known_ink_scene &= matches!(
             (kind, minimum, version),
             (0 | 1 | 3 | 4 | 9, 1, 1) | (2, 1, 2) | (5, 2, 2) | (10 | 13, 0, 1)

@@ -370,20 +370,6 @@ impl Workflow {
             .as_mut()
             .expect("installed health absent");
         let association = ledger.resident_answer_association(capture)?;
-        if association.is_none() {
-            use crate::storage::{Namespace, Uuid};
-            if ledger
-                .expected(Namespace::Conversation, fresh_conversation)?
-                .0
-                .is_empty()
-            {
-                let created_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis()
-                    .try_into()?;
-                ledger.create(fresh_conversation, Uuid::new_v4(), created_ms)?;
-            }
-        }
         let conversation = association
             .as_ref()
             .map_or(fresh_conversation, |binding| binding.receipt().conversation);

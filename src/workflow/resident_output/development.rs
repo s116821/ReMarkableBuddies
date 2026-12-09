@@ -83,6 +83,20 @@ pub(in crate::workflow) fn test_observe_notebook_revision(
     let metadata = std::fs::metadata(root.join(facts.page().document.to_string()))?;
     NativeOutputBackend::inserted_notebook_revision(root, facts, (metadata.uid(), metadata.gid()))
 }
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_recovered_notebook_revision(
+    root: &Path,
+    facts: &ReaderFacts,
+) -> Result<String> {
+    let metadata = std::fs::metadata(root.join(facts.page().document.to_string()))?;
+    NativeOutputBackend::blank_notebook_revision(
+        root,
+        facts,
+        (metadata.uid(), metadata.gid()),
+        true,
+    )
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixturePage {
@@ -505,15 +519,15 @@ impl NativeOutputBackend {
         if let Some(scene) = Self::read_native_asset(&path, SCENE_LIMIT, owner, true)? {
             return Ok(crate::storage::digest(&scene));
         }
-        Self::verify_unwritten_notebook_scene(root, facts, owner)?;
-        Ok(UNWRITTEN_SCENE.to_owned())
+        Self::blank_notebook_revision(root, facts, owner, false)
     }
 
-    fn verify_unwritten_notebook_scene(
+    fn blank_notebook_revision(
         root: &Path,
         facts: &ReaderFacts,
         owner: (u32, u32),
-    ) -> Result<()> {
+        allow_empty_scene: bool,
+    ) -> Result<String> {
         let table = root.join(format!("{}.content", facts.page().document));
         let saved = Self::read_native_asset(&table, 1024 * 1024, owner, false)?
             .context("saved notebook page table absent")?;
@@ -532,14 +546,31 @@ impl NativeOutputBackend {
                     == Some(source_page::OrdinaryPage::Notebook),
             "missing scene is only supported for a new Blank notebook page"
         );
+        let path = Self::scene_path(root, facts);
+        let revision = if allow_empty_scene {
+            match Self::read_native_asset(&path, SCENE_LIMIT, owner, true)? {
+                Some(bytes) => {
+                    ensure!(
+                        crate::device::native_text::recognizes_empty_scene(&bytes)?,
+                        "recovered notebook scene is not empty"
+                    );
+                    crate::storage::digest(&bytes)
+                }
+                None => UNWRITTEN_SCENE.to_owned(),
+            }
+        } else {
+            ensure!(
+                Self::open_native_asset(&path, SCENE_LIMIT, owner, true)?.is_none(),
+                "new notebook scene changed"
+            );
+            UNWRITTEN_SCENE.to_owned()
+        };
         ensure!(
-            Self::open_native_asset(&Self::scene_path(root, facts), SCENE_LIMIT, owner, true)?
-                .is_none()
-                && Self::read_native_asset(&table, 1024 * 1024, owner, false)?.as_deref()
-                    == Some(saved.as_slice()),
-            "new notebook scene or page table changed"
+            Self::read_native_asset(&table, 1024 * 1024, owner, false)?.as_deref()
+                == Some(saved.as_slice()),
+            "new notebook page table changed"
         );
-        Ok(())
+        Ok(revision)
     }
 
     fn legacy_scene_matches(facts: &ReaderFacts, approval: &LegacyAdoption) -> Result<bool> {
@@ -638,6 +669,7 @@ impl NativeOutputBackend {
         }
         Ok(scene == read()?)
     }
+    #[allow(clippy::too_many_arguments)]
     fn bind(
         &mut self,
         ledger: &Ledger,
@@ -646,6 +678,7 @@ impl NativeOutputBackend {
         new: bool,
         legacy: Option<&LegacyAdoption>,
         allow_unwritten: bool,
+        recovery: Option<(&crate::workflow::resident_client::HistoricalAttempt, String)>,
     ) -> Result<DisplayFormat> {
         let original = self
             .original
@@ -659,13 +692,33 @@ impl NativeOutputBackend {
                 stored(facts.page().page),
             )?
         {
+            ensure!(
+                recovery.is_none(),
+                "recovered notebook page was already bound"
+            );
             let receipt = binding.receipt();
             return Ok(installed_display.for_receipt(receipt));
         }
-        let operation = legacy.map_or_else(Uuid::new_v4, |approval| approval.operation);
+        let operation = recovery.as_ref().map_or_else(
+            || legacy.map_or_else(Uuid::new_v4, |approval| approval.operation),
+            |(attempt, _)| stored(attempt.request.frame().operation.0),
+        );
         let runtime = self.runtime.as_ref().unwrap();
-        let expected_order: Vec<Uuid> = original.order().iter().copied().map(stored).collect();
-        let (request_fingerprint, evidence_procedure) = match self.pin.as_ref() {
+        let insertion_source = recovery
+            .as_ref()
+            .map(|(attempt, _)| {
+                attempt
+                    .possible_insertion()
+                    .context("recovered insertion intent absent")
+            })
+            .transpose()?;
+        let expected_order: Vec<Uuid> = insertion_source
+            .map_or(original.order(), |insertion| insertion.source.order())
+            .iter()
+            .copied()
+            .map(stored)
+            .collect();
+        let (mut request_fingerprint, evidence_procedure) = match self.pin.as_ref() {
             OutputPin::Fixture(pin) => (
                 crate::storage::digest(&pin.bytes),
                 "development-full-admission-fresh-observe-guarded-v1",
@@ -696,6 +749,10 @@ impl NativeOutputBackend {
                 },
             ),
         };
+        let observed_revision = recovery.map(|(attempt, revision)| {
+            request_fingerprint = crate::storage::digest(attempt.request.encoded());
+            revision
+        });
         let receipt = BindingReceipt {
             operation,
             conversation,
@@ -716,7 +773,9 @@ impl NativeOutputBackend {
             observed_page: stored(facts.page().page),
             expected_order,
             observed_order: facts.order().iter().copied().map(stored).collect(),
-            persisted_revision: if allow_unwritten
+            persisted_revision: if let Some(revision) = observed_revision {
+                revision
+            } else if allow_unwritten
                 && new
                 && matches!(self.pin.as_ref(), OutputPin::Installed(_))
                 && installed_display == DisplayFormat::Unified
@@ -813,7 +872,61 @@ impl ResidentOutputBackend for NativeOutputBackend {
         target: &ReaderFacts,
     ) -> Result<()> {
         self.pin.current()?;
-        self.bind(ledger, conversation, target, true, None, true)?;
+        self.bind(ledger, conversation, target, true, None, true, None)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn bind_recovered_opened_page(
+        &mut self,
+        ledger: &Ledger,
+        attempt: &crate::workflow::resident_client::HistoricalAttempt,
+        target: &ReaderFacts,
+        pixels: &[u8],
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        self.pin.current()?;
+        ensure!(
+            matches!(self.pin.as_ref(), OutputPin::Installed(_))
+                && self.pin.new_page_display() == DisplayFormat::Unified,
+            "installed unified notebook output required for insertion recovery"
+        );
+        let image = image::load_from_memory(pixels)?.into_rgba8();
+        ensure!(
+            image.dimensions() == (1404, 1872)
+                && (110..1720).all(|y| (150..1254).all(|x| {
+                    let [r, g, b, a] = image.get_pixel(x, y).0;
+                    a == 255 && r >= 245 && g >= 245 && b >= 245
+                })),
+            "recovered notebook canvas is not blank"
+        );
+        let revision = Self::blank_notebook_revision(Path::new(NATIVE_ROOT), target, (0, 0), true)?;
+        progress()?;
+        self.pin.current()?;
+        self.bind(
+            ledger,
+            attempt.conversation,
+            target,
+            true,
+            None,
+            false,
+            Some((attempt, revision)),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn require_recovered_opened_revision(
+        &self,
+        target: &ReaderFacts,
+        revision: &str,
+    ) -> Result<()> {
+        self.pin.current()?;
+        ensure!(
+            Self::blank_notebook_revision(Path::new(NATIVE_ROOT), target, (0, 0), true)?
+                == revision,
+            "recovered notebook scene changed before writing"
+        );
         Ok(())
     }
 
@@ -823,7 +936,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         if Self::open_native_asset(&Self::page_path(facts), SCENE_LIMIT, (0, 0), true)?.is_some() {
             return Ok(false);
         }
-        Self::verify_unwritten_notebook_scene(Path::new(NATIVE_ROOT), facts, (0, 0))?;
+        Self::blank_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0), false)?;
         Ok(true)
     }
 
@@ -1265,7 +1378,15 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 "legacy target scene changed before binding"
             );
         }
-        self.bind(ledger, conversation, facts, false, approval.as_ref(), false)?;
+        self.bind(
+            ledger,
+            conversation,
+            facts,
+            false,
+            approval.as_ref(),
+            false,
+            None,
+        )?;
         Ok(true)
     }
     fn navigate(
@@ -1342,7 +1463,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         progress()?;
         self.pin.current()?;
         ensure!(Instant::now() < end, "renderer expired");
-        let display = self.bind(ledger, conversation, target, new, None, false)?;
+        let display = self.bind(ledger, conversation, target, new, None, false, None)?;
         Ok(Box::new(Renderer {
             keyboard: self.keyboard.clone(),
             pin: self.pin.clone(),

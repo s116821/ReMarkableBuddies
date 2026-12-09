@@ -192,6 +192,27 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn bind_recovered_opened_page(
+        &mut self,
+        _ledger: &Ledger,
+        _attempt: &super::resident_client::HistoricalAttempt,
+        _target: &ReaderFacts,
+        _pixels: &[u8],
+        _progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        anyhow::bail!("confirmed insertion recovery unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn require_recovered_opened_revision(
+        &self,
+        _target: &ReaderFacts,
+        _revision: &str,
+    ) -> Result<()> {
+        anyhow::bail!("confirmed insertion recovery unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn observes_unwritten_scene(&self, _facts: &ReaderFacts) -> Result<bool> {
         Ok(false)
     }
