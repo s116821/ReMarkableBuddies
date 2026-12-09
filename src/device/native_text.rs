@@ -397,6 +397,7 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
     let mut page_counts = None;
     let mut count = 0;
     let mut known_ink_scene = true;
+    let mut contains_content = false;
     while !reader.0.is_empty() {
         count += 1;
         ensure!(count <= MAX_ITEMS, "Native block limit exceeded");
@@ -407,19 +408,24 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
         let kind = reader.byte()?;
         ensure!(minimum <= version, "Invalid native block version");
         let data = reader.take(n)?;
-        // An empty notebook may have tree nodes and empty layer references.
-        // Known content is a positive rejection. Unknown or truncated blocks
-        // still leave the scene unverified.
-        if require_empty && !matches!(kind, 0 | 1 | 2 | 4 | 9 | 10 | 13) {
-            if !data.is_empty() && matches!((kind, minimum, version), (3 | 7, 1, 1) | (5, 2, 2)) {
-                return Err(PageContainsContent.into());
-            }
-            bail!("Unknown native block in blank notebook scene");
-        }
-        known_ink_scene &= matches!(
+        let known_ink_block = matches!(
             (kind, minimum, version),
             (0 | 1 | 3 | 4 | 9, 1, 1) | (2, 1, 2) | (5, 2, 2) | (10 | 13, 0, 1)
         );
+        known_ink_scene &= known_ink_block;
+        if require_empty {
+            ensure!(
+                known_ink_block || (kind, minimum, version) == (7, 1, 1),
+                "Unknown native block in blank notebook scene"
+            );
+            // Tree nodes and empty layer references are compatible with a blank
+            // page. A content block contributes evidence only after the whole
+            // scene, including any text root and counters, has been validated.
+            if matches!(kind, 3 | 5 | 7) {
+                ensure!(!data.is_empty(), "Empty native content block");
+                contains_content = true;
+            }
+        }
         if kind == 7 {
             ensure!(
                 minimum == 1 && version == 1 && text.is_none(),
@@ -451,28 +457,50 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
             scene_records.push(record);
         }
     }
-    let Some(mut text) = text else {
+    if let Some(text) = &mut text {
+        if let Some((characters, lines)) = page_counts {
+            ensure!(
+                characters as usize == text.text().chars().count() + 1
+                    && lines as usize == text.paragraphs.len(),
+                "PageInfo counters disagree with complete native text"
+            );
+        }
+        text.scene_records = scene_records;
+    } else {
         ensure!(
             known_ink_scene && page_counts == Some((0, 0)),
             "Unknown native no-text scene"
         );
-        return Ok(None);
-    };
-    if let Some((characters, lines)) = page_counts {
-        ensure!(
-            characters as usize == text.text().chars().count() + 1
-                && lines as usize == text.paragraphs.len(),
-            "PageInfo counters disagree with complete native text"
-        );
     }
-    text.scene_records = scene_records;
-    Ok(Some(text))
+    if contains_content {
+        return Err(PageContainsContent.into());
+    }
+    Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     const APPLIED: &[u8] = include_bytes!("../../tests/fixtures/native-history/applied.rm");
+    #[test]
+    fn occupied_notebook_requires_a_complete_supported_scene() {
+        let ink = include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm");
+        for scene in [APPLIED, ink.as_slice()] {
+            assert!(parse_page(scene, true)
+                .unwrap_err()
+                .is::<PageContainsContent>());
+            assert!(!parse_page(&scene[..scene.len() - 1], true)
+                .unwrap_err()
+                .is::<PageContainsContent>());
+        }
+
+        let mut invalid_root = HEADER.to_vec();
+        invalid_root.extend_from_slice(&[1, 0, 0, 0, 0, 1, 1, 7, 0]);
+        assert!(!parse_page(&invalid_root, true)
+            .unwrap_err()
+            .is::<PageContainsContent>());
+    }
+
     #[test]
     fn native_short_delete_and_restore_preserve_prior_text_styles_and_ink() {
         let applied = read(APPLIED).unwrap();
