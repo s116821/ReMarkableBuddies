@@ -22,19 +22,22 @@ const LIFETIME_SECS: u64 = 120;
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "command", rename_all = "kebab-case", deny_unknown_fields)]
 pub(crate) enum Submission {
-    RefineOnTablet {
+    #[serde(rename = "refine-on-tablet")]
+    Refine {
         document: Uuid,
         page: Uuid,
         refinement: Request,
     },
-    GenerateRegionOnTablet {
+    #[serde(rename = "generate-region-on-tablet")]
+    GenerateRegion {
         document: Uuid,
         page: Uuid,
         operation: Uuid,
         request: String,
         guidance: Option<String>,
     },
-    GenerateCurrentTargetOnTablet {
+    #[serde(rename = "generate-current-target-on-tablet")]
+    GenerateCurrentTarget {
         document: Uuid,
         page: Uuid,
         operation: Uuid,
@@ -85,7 +88,7 @@ impl Pending {
         // Deposit the complete request at its final path under the submission
         // lock. Only then can the clock witness that this request existed.
         files::atomic_json(path, &self)?;
-        if matches!(self.submission, Submission::RefineOnTablet { .. }) {
+        if matches!(self.submission, Submission::Refine { .. }) {
             let published = clock()?;
             ensure!(
                 published < self.expires,
@@ -102,7 +105,7 @@ impl Pending {
             || now >= self.expires
             || !matches!(
                 &self.submission,
-                Submission::RefineOnTablet {
+                Submission::Refine {
                     refinement: Request::Refine { .. },
                     ..
                 }
@@ -120,11 +123,9 @@ impl Pending {
 impl Submission {
     pub(crate) fn identities(&self) -> (Uuid, Uuid) {
         match self {
-            Self::RefineOnTablet { refinement, .. } => {
-                (refinement.conversation(), refinement.operation())
-            }
-            Self::GenerateRegionOnTablet { operation, .. }
-            | Self::GenerateCurrentTargetOnTablet { operation, .. } => (Uuid::nil(), *operation),
+            Self::Refine { refinement, .. } => (refinement.conversation(), refinement.operation()),
+            Self::GenerateRegion { operation, .. }
+            | Self::GenerateCurrentTarget { operation, .. } => (Uuid::nil(), *operation),
         }
     }
 }
@@ -181,7 +182,7 @@ pub(crate) fn submit(
     submission: Submission,
     config_path: Option<std::path::PathBuf>,
 ) -> Result<()> {
-    if let Submission::RefineOnTablet {
+    if let Submission::Refine {
         document,
         page,
         refinement,
@@ -198,14 +199,14 @@ pub(crate) fn submit(
         );
         refinement.validate()?;
     }
-    if let Submission::GenerateRegionOnTablet {
+    if let Submission::GenerateRegion {
         document,
         page,
         operation,
         request,
         guidance,
     }
-    | Submission::GenerateCurrentTargetOnTablet {
+    | Submission::GenerateCurrentTarget {
         document,
         page,
         operation,
@@ -264,8 +265,7 @@ fn observe_slot(lease: &Lease, released_boot_second: u64) -> Result<WriterAtRele
     let activation = lease.record().activation();
     if matches!(
         pending.submission,
-        Submission::GenerateRegionOnTablet { .. }
-            | Submission::GenerateCurrentTargetOnTablet { .. }
+        Submission::GenerateRegion { .. } | Submission::GenerateCurrentTarget { .. }
     ) {
         // Preserve explicit intent even if expired. The receiver refuses a stale
         // or wrong-mode request instead of reinterpreting the gesture as Reader.
@@ -309,7 +309,7 @@ fn request_locked(
     if pending.refinement(lease.record().activation(), now)? != Some(selected) {
         return Ok(None);
     }
-    let Submission::RefineOnTablet {
+    let Submission::Refine {
         document: expected_document,
         page: expected_page,
         refinement,
@@ -359,19 +359,16 @@ pub(crate) enum InstalledRequest {
 }
 impl Pending {
     fn request(self) -> Result<InstalledRequest> {
-        let current = matches!(
-            self.submission,
-            Submission::GenerateCurrentTargetOnTablet { .. }
-        );
+        let current = matches!(self.submission, Submission::GenerateCurrentTarget { .. });
         match self.submission {
-            Submission::GenerateRegionOnTablet {
+            Submission::GenerateRegion {
                 document,
                 page,
                 operation,
                 request,
                 guidance,
             }
-            | Submission::GenerateCurrentTargetOnTablet {
+            | Submission::GenerateCurrentTarget {
                 document,
                 page,
                 operation,
@@ -395,14 +392,11 @@ impl Pending {
             _ => anyhow::bail!("unexpected command in Writer slot"),
         }
     }
-    fn page(&self) -> Result<(Uuid, Uuid)> {
+    fn page(&self) -> (Uuid, Uuid) {
         match &self.submission {
-            Submission::RefineOnTablet { document, page, .. }
-            | Submission::GenerateRegionOnTablet { document, page, .. }
-            | Submission::GenerateCurrentTargetOnTablet { document, page, .. } => {
-                Ok((*document, *page))
-            }
-            _ => anyhow::bail!("unexpected command in Writer slot"),
+            Submission::Refine { document, page, .. }
+            | Submission::GenerateRegion { document, page, .. }
+            | Submission::GenerateCurrentTarget { document, page, .. } => (*document, *page),
         }
     }
 }
@@ -436,20 +430,14 @@ fn peek_locked(lease: &Lease) -> Result<Option<RegionalPin>> {
     let Some(pending) = read(lease, &name)? else {
         return Ok(None);
     };
-    if matches!(
-        pending.submission,
-        Submission::GenerateCurrentTargetOnTablet { .. }
-    ) {
+    if matches!(pending.submission, Submission::GenerateCurrentTarget { .. }) {
         if boot_seconds()? >= pending.expires {
             discard_locked(lease, &name)?;
         }
         lease.current()?;
         anyhow::bail!("current-target Writer requires the ordinary receiver");
     }
-    if !matches!(
-        pending.submission,
-        Submission::GenerateRegionOnTablet { .. }
-    ) {
+    if !matches!(pending.submission, Submission::GenerateRegion { .. }) {
         return Ok(None);
     }
     // An expired regional request still chooses Writer, then refuses; it cannot
@@ -503,7 +491,7 @@ impl RegionalPin {
             anyhow::bail!("regional Writer slot expired");
         }
         ensure!(
-            pending.page()? == (document, page),
+            pending.page() == (document, page),
             "regional Writer source page differs"
         );
         let InstalledRequest::GenerateRegion(request) = pending.request()? else {
@@ -566,15 +554,12 @@ fn take_locked(
         return Ok(None);
     };
     // Only the request selected at finger release may refine the current draft.
-    if matches!(pending.submission, Submission::RefineOnTablet { .. }) {
+    if matches!(pending.submission, Submission::Refine { .. }) {
         return Ok(None);
     }
     let expired = boot_seconds()? >= pending.expires;
     // A queued region belongs to the selected receiver even if it expired.
-    if matches!(
-        pending.submission,
-        Submission::GenerateRegionOnTablet { .. }
-    ) {
+    if matches!(pending.submission, Submission::GenerateRegion { .. }) {
         if expired {
             discard_locked(lease, &name)?;
         }
@@ -582,17 +567,14 @@ fn take_locked(
         anyhow::bail!("fresh regional Writer requires the selected receiver");
     }
     ensure!(
-        matches!(
-            pending.submission,
-            Submission::GenerateCurrentTargetOnTablet { .. }
-        ),
+        matches!(pending.submission, Submission::GenerateCurrentTarget { .. }),
         "unexpected command in Writer slot"
     );
     if expired {
         discard_locked(lease, &name)?;
     }
     ensure!(
-        !expired && pending.page()? == (document, page),
+        !expired && pending.page() == (document, page),
         "current-target Writer request expired or belongs to another page"
     );
     let request = pending.request()?;
@@ -628,7 +610,7 @@ pub(crate) struct FixtureSlot {
 #[cfg(test)]
 impl FixtureSlot {
     pub(crate) fn new(request: RegionalRequest) -> Self {
-        let submission = Submission::GenerateRegionOnTablet {
+        let submission = Submission::GenerateRegion {
             document: request.document,
             page: request.page,
             operation: request.operation,
@@ -639,7 +621,7 @@ impl FixtureSlot {
     }
 
     pub(crate) fn current_target(request: RegionalRequest) -> Self {
-        let submission = Submission::GenerateCurrentTargetOnTablet {
+        let submission = Submission::GenerateCurrentTarget {
             document: request.document,
             page: request.page,
             operation: request.operation,
@@ -716,7 +698,7 @@ impl RefinementFixtureSlot {
         let lease = Lease::publish_inner(&fixture.lease_dir(), fixture.record())?;
         lock(&lease)?;
         Pending {
-            submission: Submission::RefineOnTablet {
+            submission: Submission::Refine {
                 document,
                 page,
                 refinement,
@@ -903,8 +885,7 @@ mod tests {
             anyhow::bail!("expected current-target Writer");
         };
         let mut replacement = read(&lease, &name)?.unwrap();
-        let Submission::GenerateCurrentTargetOnTablet { operation, .. } =
-            &mut replacement.submission
+        let Submission::GenerateCurrentTarget { operation, .. } = &mut replacement.submission
         else {
             anyhow::bail!("expected queued generation");
         };
@@ -1037,7 +1018,7 @@ mod tests {
 
     fn refinement_slot(document: Uuid, page: Uuid, operation: Uuid, expires: u64) -> Pending {
         Pending {
-            submission: Submission::RefineOnTablet {
+            submission: Submission::Refine {
                 document,
                 page,
                 refinement: Request::Refine {
