@@ -3658,7 +3658,10 @@ fn check_ordinary_submissions(
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
-        let refuse = failure.is_some() || disabled_reader || missing_outline || unclear;
+        let refuse = failure.is_some() && notebook_heading.is_none()
+            || disabled_reader
+            || missing_outline
+            || unclear;
         if long_answer.is_some() || uncertain_answer {
             let error = result.expect_err("the complete answer could not be displayed");
             assert_eq!(steps.get(), 2, "one interpretation and one answer");
