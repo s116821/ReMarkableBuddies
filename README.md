@@ -26,7 +26,7 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 - **Question Extraction**: Uses vision AI to read your handwritten question near the selected content
 - **Intelligent Answers**: Queries ChatGPT with the selected content and your question
 - **On-Device Rendering**: Displays question and answer directly on your reMarkable tablet
-- **Answer Page Detection**: Recognizes blank pages or existing answer pages for seamless Q&A flow
+- **Answer Page Detection**: Reopens a conversation by its notebook and page IDs. Standalone Reader uses a prepared blank page.
 
 ## Using Reader on the tablet
 
@@ -51,8 +51,7 @@ passed application tests and awaits verification on the tablet.
 
 The standalone Reader and its handwriting simulator open an existing adjacent
 page before the first model request, then read the original capture. Put a
-blank page or a previous Reader answer page immediately after the source before
-you start. If that page cannot be opened and confirmed, Buddy sends no model request.
+blank notebook page or an empty, inserted PDF note immediately after the source. If that page cannot be opened and confirmed, Buddy sends no model request.
 [Manual answer-page setup](#manual-workflow-cannot-find-an-answer-page)
 
 You can also highlight a passage or draw another closed shape around the subject.
@@ -554,8 +553,8 @@ start in [this boot’s Buddy log](#viewing-logs-with-journalctl).
 
 In the stock reMarkable UI, add a blank notebook page or PDF note page
 immediately after the question page. Return to the question page and trigger
-Reader Buddy. If the next page already contains unrelated content, add the blank
-page between the source and that page. Reader Buddy first checks whether it has
+Reader Buddy. If the next page already has content, including an earlier answer, leave it intact and
+insert a blank page between it and the question. A printed PDF page cannot serve as the blank note. Reader Buddy first checks whether it has
 already returned to the source. If it still needs to return, it tries one swipe.
 
 ### Nothing appears after the hold
@@ -565,7 +564,7 @@ saved a draft answer in its own history. Buddy records failures in its log and
 leaves status marks off the source page.
 
 - **Automatic page insertion.** If Buddy reports an unconfirmed insertion, stop there and keep the original notebook and Buddy history. The saved page order and original request let the operator check what happened. Repeating the hold cannot confirm the earlier insertion.
-- **Manual workflow.** Check how Buddy classified the next page in its log (`Blank`, `ExistingQA` or `Invalid`). Use the manual setup above if the next page contains unrelated content.
+- **Manual workflow.** Check how Buddy classified the next page in its log (`Blank` or `Invalid`). Use the manual setup above if the next page is occupied.
 
 ### Debug Mode
 Enable debug dumps to troubleshoot rendering issues:
@@ -602,45 +601,6 @@ scp RM2:/tmp/reader-buddy-*.png .
 scp RM2:/tmp/reader-buddy-*.png ~/debug/
 ```
 
-### Downloading Temp and Cache Files for Debugging
-
-For deeper debugging, you can copy all temp files and cache data to your local machine:
-
-**Temp files** (`/tmp/`) contain:
-- `reader-buddy-screenshot-*.png` - Screenshots captured during execution
-- `reader-buddy-erase-mask-*.png` - Erase mask visualizations
-- Other runtime debug files
-
-**Cache files** (`/var/cache/reader-buddy/`) contain:
-- Header pattern used for answer page detection
-- Other cached recognition data
-
-#### Windows (PowerShell)
-
-```powershell
-# Copy all temp files to Downloads folder
-scp RM2:/tmp/reader-buddy-* $env:USERPROFILE\Downloads\
-
-# Copy entire cache directory to Downloads folder
-scp -r RM2:/var/cache/reader-buddy $env:USERPROFILE\Downloads\
-
-# Copy both temp and cache in one session
-scp RM2:/tmp/reader-buddy-* $env:USERPROFILE\Downloads\; scp -r RM2:/var/cache/reader-buddy $env:USERPROFILE\Downloads\
-```
-
-#### Linux/Mac
-
-```bash
-# Copy all temp files to Downloads folder
-scp RM2:/tmp/reader-buddy-* ~/Downloads/
-
-# Copy entire cache directory to Downloads folder
-scp -r RM2:/var/cache/reader-buddy ~/Downloads/
-
-# Copy both temp and cache in one session
-scp RM2:/tmp/reader-buddy-* ~/Downloads/ && scp -r RM2:/var/cache/reader-buddy ~/Downloads/
-```
-
 **Tip**: Enable `READER_BUDDY_DEBUG_DUMP=true` only when collecting local diagnostic images. Default debug logs can include document/model text; review logs before sharing.
 
 ## Cleanup and Uninstall
@@ -661,26 +621,10 @@ ssh RM2
 rm -f /tmp/reader-buddy-*.png
 ```
 
-### Clearing the cache
-
-Reader Buddy stores cached data in `/var/cache/reader-buddy/`, including the header pattern used to recognize existing answer pages across service restarts.
-
-**When to clear the cache:**
-- If answer page detection stops working correctly
-- After changing the "=== Reader Buddy Answers ===" header format
-- To force Reader Buddy to re-learn what an answer page looks like
-
-```bash
-ssh RM2
-rm -rf /var/cache/reader-buddy/
-```
-
-After clearing the cache, the next blank page you use will become the new reference pattern.
-
 ### Complete cleanup (all at once)
 
 ```bash
-ssh RM2 "rm -f /opt/bin/reader-buddy /tmp/reader-buddy-*.png && rm -rf /var/cache/reader-buddy/"
+ssh RM2 "rm -f /opt/bin/reader-buddy /tmp/reader-buddy-*.png"
 ```
 
 ### Stopping a running instance

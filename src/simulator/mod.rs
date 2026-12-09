@@ -529,12 +529,7 @@ fn protect_source_images(scenario: &Scenario, root: &Path, output: &Path) -> Res
         }
     }
     if !destinations.is_empty() {
-        for image in scenario
-            .pages
-            .iter()
-            .filter_map(|page| page.image.as_ref())
-            .chain(&scenario.header_image)
-        {
+        for image in scenario.pages.iter().filter_map(|page| page.image.as_ref()) {
             let input = root.join(image);
             ensure!(
                 !destinations.contains(&same_file::Handle::from_path(&input)?),

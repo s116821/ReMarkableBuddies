@@ -1,5 +1,5 @@
 {
-  "name": "missing-cache-append",
+  "name": "unbound-answer",
   "mode": "reader",
   "expect": {
     "errors": [],
@@ -7,9 +7,11 @@
       "1": 0,
       "0": 0
     },
-    "unchanged_pages": [],
+    "unchanged_pages": [
+      0
+    ],
     "operations": {
-      "capture": 9,
+      "capture": 8,
       "next": 2,
       "text": 2,
       "line": 0,
@@ -43,18 +45,11 @@
       "page": 0
     }
   ],
-  "output": "../../../target/simulator/missing-cache-append",
+  "output": "../../../target/simulator/unbound-answer",
   "pages": [
     {
       "image": "../../validation/images/rem13/final-input.png"
     },
     {}
-  ],
-  "faults": [
-    {
-      "operation": "header_save",
-      "call": 1,
-      "effect": "error"
-    }
   ]
 }

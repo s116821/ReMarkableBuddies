@@ -2,7 +2,6 @@
 use crate::device::backend::{DeviceBackend, Frame, NavigationCompletion};
 use crate::workflow::{indicator::Stroke, xochitl_integration::NavigationDirection};
 use anyhow::Result;
-use image::DynamicImage;
 use std::time::Duration;
 
 #[cfg(test)]
@@ -152,12 +151,6 @@ impl DeviceBackend for RefusingBackend {
     }
     fn monotonic(&self) -> Duration {
         Duration::ZERO
-    }
-    fn load_header(&self) -> Option<DynamicImage> {
-        None
-    }
-    fn save_header(&mut self, _: &DynamicImage) -> Result<()> {
-        anyhow::bail!("Selected header persistence unsupported")
     }
     fn delay(&mut self, _: Duration) {}
 }

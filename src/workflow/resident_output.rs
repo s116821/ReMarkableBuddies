@@ -1,5 +1,5 @@
 //! Resident target acquisition, distinct from historical source pixels.
-//! Only an explicitly qualified backend can supply recognition/adoption and a
+//! Only an explicitly qualified backend can assess page bindings and a
 //! live output lease. Ordinary DeviceBackend implementations expose no backend.
 pub use super::resident_source::DevelopmentTargetLease;
 use crate::{
@@ -25,9 +25,7 @@ pub enum PageUse {
     RelevantBuddy,
     /// Recognition and existing association inspection positively exclude Buddy.
     ConfirmedNonBuddy,
-    /// Legacy Buddy requires explicit qualified adoption in this same backend.
-    LegacyBuddy,
-    /// Includes blank, missing cache/binding, stale/conflicting claims and failure.
+    /// Includes unknown content, stale or conflicting bindings, and failed checks.
     Unresolved,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,7 +88,7 @@ impl ResidentOutputText<'_> {
 
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
 /// minted by ReaderFacts. No production implementation is supplied here.
-/// Implementations must use existing Ledger bindings/adoption, not a second map.
+/// Implementations must resolve page ownership through existing Ledger bindings.
 pub trait ResidentOutputBackend {
     #[cfg(feature = "installed-resident-output")]
     fn bind_opened_page(
@@ -131,7 +129,7 @@ pub trait ResidentOutputBackend {
     fn owned_keyboard(&mut self) -> Result<Option<std::path::PathBuf>> {
         Ok(None)
     }
-    /// Read-only, complete recognition; missing binding/cache/blank is unresolved.
+    /// Read-only, complete recognition; an absent binding alone cannot identify an ordinary page.
     #[allow(clippy::too_many_arguments)]
     fn classify(
         &mut self,
@@ -144,16 +142,6 @@ pub trait ResidentOutputBackend {
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PageUse>;
-    /// Explicit adoption uses existing REM37 binding/CAS contracts. Failure or
-    /// ambiguity remains unresolved; never silently treats a legacy header as bound.
-    fn adopt(
-        &mut self,
-        ledger: &Ledger,
-        conversation: Uuid,
-        runtime: &RuntimeIdentity,
-        facts: &ReaderFacts,
-        deadline: Instant,
-    ) -> Result<bool>;
     /// Exactly one supported relative gesture. Consume the old input guard and
     /// return a fresh guard only after release; pulse checks remain active during
     /// the explicitly owned physical window. No direct page-open/Select fallback.
