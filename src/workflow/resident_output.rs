@@ -126,6 +126,7 @@ pub(super) fn format_question(question: &str) -> String {
 }
 
 pub(super) fn format_answer_after_question(answer: &str) -> String {
+    let answer = crate::conversation_layout::normalize_line_endings(answer);
     format!("\nA: {answer}\n")
 }
 

@@ -3,6 +3,7 @@ use crate::conversation::{ContextView, Role, Turn};
 use crate::conversation_feedback::FeedbackDescription;
 use crate::storage::{Uuid, MAX_ITEMS};
 use anyhow::{ensure, Result};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(target_os = "linux")]
@@ -11,6 +12,15 @@ mod writer_draft;
 pub(crate) use writer_draft::writer_draft_text;
 
 pub(crate) const CONVERSATION_TITLE: &str = "ReMarkableBuddies";
+
+/// A paragraph break on the tablet is one Return, regardless of the provider's line endings.
+pub(crate) fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentationIdentity {

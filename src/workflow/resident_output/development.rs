@@ -1671,8 +1671,11 @@ impl DisplayFormat {
                 center,
                 about,
             } => {
+                let answer = crate::conversation_layout::normalize_line_endings(answer);
                 let body = match self {
-                    Self::Legacy => crate::workflow::Workflow::compose_qa(question, answer, center),
+                    Self::Legacy => {
+                        crate::workflow::Workflow::compose_qa(question, &answer, center)
+                    }
                     Self::Unified => format_exchange(question, answer),
                 };
                 (body, about)
@@ -2500,14 +2503,19 @@ mod tests {
         let center =
             crate::analysis::SelectionCenter::from_pixels(384.0, 256.0, 768, 1024).unwrap();
         let question = "What does <Start of Q-A block> mean?";
-        let answer = "Keep this literal.\n(0.1, 0.2) is part of the answer.";
+        let provider_answer = "Keep this literal.\r\n\r\n(0.1, 0.2) is part of the answer.\rDone.";
+        let answer = "Keep this literal.\n\n(0.1, 0.2) is part of the answer.\nDone.";
+        assert_eq!(
+            format_answer_after_question(provider_answer),
+            format!("\nA: {answer}\n")
+        );
         let subject = crate::analysis::ReaderSubject::Recognized(
             crate::analysis::ReaderSourceSubject::try_from("24 / 6".to_owned()).unwrap(),
         );
         let uncertain = crate::analysis::ReaderSubject::Uncertain;
         let reader = |about| ResidentOutputText::Reader {
             question,
-            answer,
+            answer: provider_answer,
             center,
             about,
         };
