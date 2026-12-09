@@ -2242,7 +2242,8 @@ mod tests {
                 let observed =
                     ConversationId::parse_str(&std::fs::read_to_string(&self.observed)?)?;
                 assert!(self.expected.is_none_or(|page| page == observed));
-                if self.provider.calls.get() == 0 {
+                let first_call = self.provider.calls.get() == 0;
+                if first_call {
                     let captures = self
                         .events
                         .borrow()
@@ -2251,7 +2252,11 @@ mod tests {
                         .count();
                     assert_eq!(captures, 1 + usize::from(self.expected.is_some()));
                 }
-                self.provider.execute()
+                let mut reply = self.provider.execute()?;
+                if first_call {
+                    reply.push_str("\r\n\r\nA second paragraph.\rA third.");
+                }
+                Ok(reply)
             }
         }
 
@@ -2373,7 +2378,11 @@ mod tests {
                     assert_eq!(text.len(), 1, "{case}");
                     assert!(
                         text[0].contains("why?")
-                            && text[0].contains("Because the model fixture says so.")
+                            && text[0].contains(
+                                "A: Because the model fixture says so.\n\nA second paragraph.\nA third."
+                            ),
+                        "{case}: {:?}",
+                        text[0]
                     );
                 }
             }
@@ -2390,6 +2399,15 @@ mod tests {
                 let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
                     panic!("{case}: wrong prepared source kind");
                 };
+                if refusal.is_none() {
+                    let records = ledger.inspect(capture.conversation, false).unwrap();
+                    assert!(records.iter().any(|record| matches!(record, Record::Turn(turn)
+                        if turn.role == crate::conversation::Role::Assistant
+                            && turn.text.as_deref() == Some(
+                                "Because the model fixture says so.\r\n\r\nA second paragraph.\rA third."
+                            )
+                    )), "{case}: original provider paragraphs were not retained");
+                }
                 let target =
                     ConversationId::parse_str(&std::fs::read_to_string(&observed).unwrap())
                         .unwrap();
