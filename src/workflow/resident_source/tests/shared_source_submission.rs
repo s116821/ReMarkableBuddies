@@ -1,7 +1,7 @@
 use super::*;
 use crate::conversation::{
-    BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads, Mode, Outcome, Role,
-    SourceObservation, Turn,
+    BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads,
+    HistoricalPageAssociationInspection, Mode, Outcome, Role, SourceObservation, Turn,
 };
 use crate::workflow::{conversation_dispatch::Dispatch, selected_backend::RefusingBackend};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -2406,6 +2406,7 @@ enum SubmissionFailure {
     LegacyAnswerTooLong,
     AnswerWriteUncertain,
     OpeningRefused,
+    DepartAfterOpening,
     Provider(usize),
     SourceReadback(usize),
     UnclearSelection,
@@ -2770,6 +2771,42 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
 }
 
 #[test]
+fn reader_finishes_the_original_turn_after_departure_at_opening() -> Result<()> {
+    check_ordinary_submissions(
+        [(Some(Mode::Reader), false), (None, false), (None, true)].map(|(mode, reuse)| {
+            (
+                mode,
+                Submission::Reader,
+                reuse,
+                false,
+                Some(SubmissionFailure::DepartAfterOpening),
+                None,
+            )
+        }),
+        false,
+        None,
+    )
+}
+
+#[test]
+fn writer_does_not_act_after_departure_at_opening() -> Result<()> {
+    check_ordinary_submissions(
+        [Some(Mode::Writer), None].map(|mode| {
+            (
+                mode,
+                Submission::CurrentPage,
+                false,
+                false,
+                Some(SubmissionFailure::DepartAfterOpening),
+                None,
+            )
+        }),
+        false,
+        None,
+    )
+}
+
+#[test]
 fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> Result<()> {
     use SubmissionFailure::{ReadableQuestionWithoutSelection, UnclearSelection, UnclearWebIntent};
     check_ordinary_submissions(
@@ -2838,6 +2875,7 @@ fn check_ordinary_submissions(
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
+        let depart_after_opening = matches!(failure, Some(SubmissionFailure::DepartAfterOpening));
         let mode = if opening_refused {
             "reconnect-source-handoff-current-rejected"
         } else if saved_readback.is_some() {
@@ -2939,6 +2977,13 @@ fn check_ordinary_submissions(
             writer_slot_fault: false,
             refinement_slot: None,
         }));
+        if depart_after_opening {
+            std::fs::write(
+                switch.with_file_name("switch-after-observed-target"),
+                serde_json::to_vec(&[other_document, other_page])?,
+            )?;
+            events.borrow_mut().push("depart after observing target");
+        }
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
         let previous = if reuse {
@@ -2967,7 +3012,7 @@ fn check_ordinary_submissions(
             report_binding_session: saved_readback == Some(SavedReadback::PriorSession),
             ..RecognitionProbe::default()
         };
-        if reuse {
+        let existing_conversation = if reuse {
             let conversation = ConversationId::new_v4();
             ledger.create(conversation, ConversationId::new_v4(), 1)?;
             // This page already belonged to the conversation before this session started.
@@ -2980,7 +3025,10 @@ fn check_ordinary_submissions(
                     .collect(),
             )
             .unwrap();
-        }
+            Some(conversation)
+        } else {
+            None
+        };
         workflow.device = Box::new(
             RefusingBackend::with_resident_releases(
                 (0..1 + usize::from(after_oversized.is_some() || scene.is_some()))
@@ -3012,7 +3060,7 @@ fn check_ordinary_submissions(
             switch_notebook: (switch_page
                 && saved_readback != Some(SavedReadback::EditedWhileAnswering))
             .then_some(NotebookSwitch {
-                signal: switch,
+                signal: switch.clone(),
                 step: usize::from(!writer_enabled) + usize::from(saved_readback.is_some()),
                 destination: [other_document, other_page],
                 confirm_question_first: saved_readback
@@ -3064,6 +3112,86 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if depart_after_opening {
+            assert!(written.borrow().is_empty());
+            assert_eq!(
+                serde_json::from_slice::<[ConversationId; 2]>(&std::fs::read(&switch)?)?,
+                [other_document, other_page],
+            );
+            let attempts = super::super::super::resident_client::attempts(&store)?;
+            let (conversation, target) = if let Some(conversation) = existing_conversation {
+                assert!(attempts.is_empty(), "reuse must not start an insertion");
+                assert!(position.exists());
+                (conversation, buddy)
+            } else {
+                let [attempt] = attempts.as_slice() else {
+                    anyhow::bail!("expected exactly one insertion");
+                };
+                let Some(Reply::InsertionObserved { target, .. }) = &attempt.reply else {
+                    anyhow::bail!("insertion acknowledgment was not retained");
+                };
+                (
+                    attempt.conversation,
+                    ConversationId::from_bytes(*target.page.as_bytes()),
+                )
+            };
+            assert_eq!(
+                std::fs::read_to_string(&observed_open_page)?,
+                target.to_string()
+            );
+            assert!(matches!(
+                ledger.inspect_page_association(conversation, document, target)?,
+                HistoricalPageAssociationInspection::HistoricalCandidate(binding)
+                    if binding.receipt().source.page == page
+            ));
+            assert_eq!(was_classified.get(), Some(conversation));
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|&&event| event == "insert")
+                    .count(),
+                usize::from(!reuse)
+            );
+            if submission != Submission::Reader {
+                let error = result.expect_err("Writer must still require the foreground");
+                assert!(
+                    format!("{error:#}").contains("Resident source request canceled"),
+                    "{error:#}"
+                );
+                assert_eq!(steps.get(), usize::from(reader_enabled));
+                drop((service, ledger, store));
+                std::fs::remove_dir_all(base)?;
+                continue;
+            }
+            result.context("the original captured Reader turn did not finish")?;
+            assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
+            let records = ledger.inspect(conversation, false)?;
+            let turns: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .collect();
+            let [question, answer] = turns.as_slice() else {
+                anyhow::bail!("expected one original question and answer");
+            };
+            assert_eq!(
+                (question.role.clone(), answer.role.clone()),
+                (Role::User, Role::Assistant)
+            );
+            assert_eq!(question.text.as_deref(), Some(QUESTION));
+            assert_eq!(answer.text.as_deref(), Some("Four."));
+            assert_eq!(question.exchange, answer.exchange);
+            assert!(
+                matches!(&answer.outcome, Outcome::AwaitingPage { document: saved_doc, page: saved_page, prewrite: None }
+                if *saved_doc == document && *saved_page == target)
+            );
+            drop((service, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if opening_refused {
             use remarkable_open_sdk::native_adapter::Rejection;
 

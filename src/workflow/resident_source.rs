@@ -1565,6 +1565,7 @@ impl ResidentSourceOwner {
         conversation: crate::storage::Uuid,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         retained: &[u8],
+        continue_captured_reader: bool,
     ) -> Result<()> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
 
@@ -1585,11 +1586,22 @@ impl ResidentSourceOwner {
                 end,
             )?
             .map_err(|outcome| anyhow::anyhow!("Buddy page opening: {outcome:?}"))?;
-        admitted_progress(end, || self.progress(health))?;
         if placement.newly_created {
+            // Insertion and selection are already verified. Leaving the page
+            // revokes foreground output, but the confirmed binding must survive.
+            admitted_progress(end, || self.captured_progress(health))?;
             backend.bind_opened_page(ledger, conversation, &placement.target)?;
         }
-        admitted_progress(end, || self.progress(health))?;
+        // Only the retained handwritten source can continue without the foreground.
+        let from_distinct_source = self
+            .captured_source
+            .as_ref()
+            .is_some_and(|source| source.page() != placement.target.page());
+        if continue_captured_reader && from_distinct_source {
+            admitted_progress(end, || self.captured_progress(health))?;
+        } else {
+            admitted_progress(end, || self.progress(health))?;
+        }
         let document =
             crate::storage::Uuid::from_bytes(*placement.target.page().document.as_bytes());
         let page = crate::storage::Uuid::from_bytes(*placement.target.page().page.as_bytes());
@@ -2613,6 +2625,36 @@ pub(crate) mod tests {
                     observe_file_change,
                 },
             );
+            #[cfg(feature = "installed-resident-output")]
+            {
+                let mut events = self.events.borrow_mut();
+                if let Some(index) = events
+                    .iter()
+                    .position(|event| *event == "depart after observing target")
+                    .filter(|_| match &result {
+                        Ok(Reply::Observed(_)) => events.contains(&"insert"),
+                        Ok(Reply::Captured(_)) => self._fixture.successor_position().is_file(),
+                        _ => false,
+                    })
+                {
+                    events.remove(index);
+                    let (_, switch) = self._fixture.opened_page_probe();
+                    std::fs::rename(
+                        switch.with_file_name("switch-after-observed-target"),
+                        switch,
+                    )
+                    .expect("fixture notebook switch");
+                    // Reuse captures the selected neighbor after observing it.
+                    // Allow the final proof read's guard, then leave the page.
+                    use crate::device::interaction::Interaction;
+                    *input = RequestInput::scripted(
+                        [Ok(vec![]), Ok(vec![Interaction::Invalidated])]
+                            .into_iter()
+                            .chain((0..32).map(|_| Ok(vec![])))
+                            .collect(),
+                    );
+                }
+            }
             super::super::resident_request::finish(&mut self.runtime, result)
         }
         fn insert(
