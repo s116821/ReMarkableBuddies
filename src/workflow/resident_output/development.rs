@@ -1362,6 +1362,11 @@ impl DisplayFormat {
                 center,
                 subject,
             } => {
+                // The tablet keyboard enters a paragraph break with one Return.
+                let normalized = answer
+                    .contains('\r')
+                    .then(|| answer.replace("\r\n", "\n").replace('\r', "\n"));
+                let answer = normalized.as_deref().unwrap_or(answer);
                 let body = match self {
                     Self::Legacy => crate::workflow::Workflow::compose_qa(question, answer, center),
                     Self::Unified => format!("Q: {question}\n\nA: {answer}\n"),
