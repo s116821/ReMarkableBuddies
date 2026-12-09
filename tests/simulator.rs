@@ -237,6 +237,38 @@ fn no_movement_with_conflicting_pixels_never_advances_to_classification_or_outpu
 }
 
 #[test]
+fn an_empty_cached_heading_does_not_open_an_occupied_page_for_answers() {
+    use image::{imageops, GrayImage, Luma};
+
+    let mut scenario = load("occupied-return");
+    let mut page = image::open(root().join(scenario.pages[1].image.as_ref().unwrap()))
+        .unwrap()
+        .into_luma8();
+    let mut heading = GrayImage::from_pixel(page.width(), 150, Luma([255]));
+    // Toolbar ink is outside the area where Buddy looks for its heading.
+    heading.put_pixel(40, 90, Luma([0]));
+    imageops::replace(&mut page, &heading, 0, 0);
+
+    let base = std::env::temp_dir().join(format!("buddy-heading-{}", uuid::Uuid::new_v4()));
+    let page_path = base.with_extension("page.png");
+    let header_path = base.with_extension("header.png");
+    page.save(&page_path).unwrap();
+    heading.save(&header_path).unwrap();
+    scenario.pages[1].image = Some(page_path.clone());
+    scenario.header_image = Some(header_path.clone());
+    let result = execute(&scenario, &root());
+    std::fs::remove_file(page_path).unwrap();
+    std::fs::remove_file(header_path).unwrap();
+    let report = result.unwrap().report;
+    assert!(
+        report.assertion_failures.is_empty(),
+        "{:?}",
+        report.assertion_failures
+    );
+    assert!(report.pages.iter().all(|page| page.unchanged));
+}
+
+#[test]
 fn invalid_successor_returns_without_attempting_an_activity_mark() {
     let mut scenario = load("occupied-return");
     // Keep printed content, but make its status corner eligible: the old ordering

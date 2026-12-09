@@ -1419,33 +1419,35 @@ impl Workflow {
         img: &image::DynamicImage,
         saved: Option<&image::DynamicImage>,
     ) -> AnswerPageType {
-        let blank = Self::create_blank_image();
-        if Self::compute_image_similarity_masked(
-            img,
-            &blank,
+        let page = img.to_luma8();
+        let page_mask = [
             MASK_LEFT_OFFSET,
             MASK_RIGHT_OFFSET,
             MASK_TOP_OFFSET,
             MASK_BOTTOM_OFFSET,
-            BLANK_PAGE_SAMPLE_RATE,
-        ) >= 0.998
+        ];
+        if page.dimensions() == (SCREENSHOT_VIRTUAL_WIDTH, SCREENSHOT_VIRTUAL_HEIGHT)
+            && Self::sampled_similarity(&page, page_mask, BLANK_PAGE_SAMPLE_RATE, |_, _| 255)
+                >= 0.998
         {
             return AnswerPageType::Blank;
         }
-        if let Some(saved) = saved {
-            let header = img.crop_imm(0, 0, img.width(), 150.min(img.height()));
-            if Self::compute_image_similarity_masked(
-                &header,
-                saved,
-                MASK_LEFT_OFFSET,
-                MASK_RIGHT_OFFSET,
-                MASK_TOP_OFFSET,
-                0,
-                DEFAULT_SAMPLE_RATE,
-            ) >= 0.998
-            {
-                return AnswerPageType::ExistingQA;
-            }
+        let Some(saved) = saved.filter(|saved| {
+            saved.width() == page.width() && saved.height() == 150.min(page.height())
+        }) else {
+            return AnswerPageType::Invalid;
+        };
+        let heading = saved.to_luma8();
+        let header_mask = [MASK_LEFT_OFFSET, MASK_RIGHT_OFFSET, MASK_TOP_OFFSET, 0];
+        let score = Self::sampled_similarity(&heading, header_mask, DEFAULT_SAMPLE_RATE, |x, y| {
+            page.get_pixel(x, y)[0]
+        });
+        // White paper alone can meet the absolute threshold for a sparse heading.
+        if score >= 0.998
+            && score
+                > Self::sampled_similarity(&heading, header_mask, DEFAULT_SAMPLE_RATE, |_, _| 255)
+        {
+            return AnswerPageType::ExistingQA;
         }
         AnswerPageType::Invalid
     }
@@ -1491,52 +1493,42 @@ impl Workflow {
         bottom_offset: u32,
         sample_rate: u32,
     ) -> f32 {
-        let gray1 = img1.to_luma8();
-        let gray2 = img2.to_luma8();
-
-        if sample_rate == 0 || gray1.dimensions() != gray2.dimensions() {
+        if img1.width() != img2.width() || img1.height() != img2.height() {
             return 0.0;
         }
+        let reference = img2.to_luma8();
+        Self::sampled_similarity(
+            &img1.to_luma8(),
+            [left_offset, right_offset, top_offset, bottom_offset],
+            sample_rate,
+            |x, y| reference.get_pixel(x, y)[0],
+        )
+    }
 
-        // Get dimensions for offset calculations (needed for cropped images)
-        let width = gray1.width();
-        let height = gray1.height();
-        if left_offset.saturating_add(right_offset) >= width
-            || top_offset.saturating_add(bottom_offset) >= height
+    fn sampled_similarity(
+        image: &image::GrayImage,
+        [left, right, top, bottom]: [u32; 4],
+        sample_rate: u32,
+        reference: impl Fn(u32, u32) -> u8,
+    ) -> f32 {
+        let (width, height) = image.dimensions();
+        if sample_rate == 0
+            || left.saturating_add(right) >= width
+            || top.saturating_add(bottom) >= height
         {
             return 0.0;
         }
         let mut total_diff: u64 = 0;
         let mut pixel_count: u64 = 0;
-
-        // Sample every Nth pixel for speed, with masking
-        for (y, row) in gray1.enumerate_rows() {
-            if y % sample_rate != 0 {
-                continue;
-            }
-            for (x, _, pixel1) in row {
-                if x % sample_rate != 0 {
-                    continue;
-                }
-                // Skip left side
-                if x < left_offset {
-                    continue;
-                }
-                // Skip right side
-                if x >= width - right_offset {
-                    continue;
-                }
-                // Skip top area (toolbar can be docked at top)
-                if y < top_offset {
-                    continue;
-                }
-                // Skip bottom HUD area
-                if y >= height - bottom_offset {
-                    continue;
-                }
-
-                let pixel2 = gray2.get_pixel(x, y);
-                let diff = (pixel1[0] as i32 - pixel2[0] as i32).unsigned_abs() as u64;
+        // Both comparisons sample the same grid, aligned to the image origin.
+        let samples = |start, end| {
+            (0..end)
+                .step_by(sample_rate as usize)
+                .skip_while(move |&n| n < start)
+        };
+        for y in samples(top, height - bottom) {
+            for x in samples(left, width - right) {
+                let diff = u64::from(image.get_pixel(x, y)[0].abs_diff(reference(x, y)));
                 total_diff += diff * diff;
                 pixel_count += 1;
             }
@@ -1551,7 +1543,7 @@ impl Workflow {
         1.0 - (mse / max_mse).min(1.0)
     }
 
-    /// Create a synthetic blank (white) image for comparison
+    #[cfg(test)]
     fn create_blank_image() -> image::DynamicImage {
         let white_img = image::GrayImage::from_pixel(
             SCREENSHOT_VIRTUAL_WIDTH,
@@ -1611,6 +1603,23 @@ mod page_tests {
         assert_eq!(
             Workflow::classify_answer_page(&different_header, Some(&pattern)),
             AnswerPageType::Invalid
+        );
+    }
+
+    #[test]
+    fn sparse_cached_heading_must_match_better_than_plain_paper() {
+        let blank = Workflow::create_blank_image();
+        let heading = ink(blank.clone(), 320, 90, 5, 5);
+        let pattern = heading.crop_imm(0, 0, 768, 150);
+        let only_body = ink(blank, 320, 200, 200, 300);
+        assert_eq!(
+            Workflow::classify_answer_page(&only_body, Some(&pattern)),
+            AnswerPageType::Invalid
+        );
+        let answered = ink(heading, 320, 200, 200, 300);
+        assert_eq!(
+            Workflow::classify_answer_page(&answered, Some(&pattern)),
+            AnswerPageType::ExistingQA
         );
     }
 
