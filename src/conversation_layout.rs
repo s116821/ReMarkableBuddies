@@ -220,8 +220,9 @@ pub fn plan<'a>(
         .into_iter()
         .map(|(id, turns)| Exchange { id, turns })
         .collect();
+    // An answer arriving late does not change when its exchange started.
     exchanges.sort_by_key(|exchange| {
-        std::cmp::Reverse(exchange.turns.last().expect("nonempty exchange").sequence)
+        std::cmp::Reverse(exchange.turns.first().expect("nonempty exchange").sequence)
     });
     let about = about_entries(conversation, context)?;
     let region = |start, end| Region {

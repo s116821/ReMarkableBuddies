@@ -566,3 +566,87 @@ fn maintained_exchange_history_scenario() {
     .unwrap();
     run(scenario).unwrap();
 }
+
+#[test]
+fn reopened_exchange_order_follows_requests_even_when_an_older_answer_arrives_late() -> Result<()> {
+    use crate::conversation::Record;
+
+    let fixture = SimulatorLedger::new();
+    let ledger = fixture.open()?;
+    let (conversation, owner, _, _, _) = seed(&ledger, 0)?;
+    let older = Uuid::new_v4();
+    let newer = Uuid::new_v4();
+    let text = "Late answer to the older question.";
+    let mut answer = turn(
+        conversation,
+        older,
+        Role::Assistant,
+        Outcome::Completed,
+        text,
+    );
+    answer.completion = Some(CompletionEvidence {
+        native_operation: Uuid::new_v4(),
+        exact_text: text.into(),
+        observation: SourceObservation {
+            document: owner.document,
+            page: owner.page,
+            session: owner.session.clone(),
+            visit: owner.visit.clone(),
+            content_revision: Some("answer-saved".into()),
+            order_revision: None,
+            capability_revision: "modeled".into(),
+            evidence_procedure: "simulator-observation".into(),
+        },
+        procedure: "modeled-readback".into(),
+    });
+    let older_question = turn(
+        conversation,
+        older,
+        Role::User,
+        Outcome::Interpreted,
+        "Older question",
+    );
+    let newer_question = turn(
+        conversation,
+        newer,
+        Role::User,
+        Outcome::Interpreted,
+        "Newer question",
+    );
+    let expected_turns = [older_question.id, newer_question.id, answer.id];
+    for turn in [older_question, newer_question, answer] {
+        ledger.append(
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, conversation)?,
+            turn,
+            vec![],
+        )?;
+    }
+    drop(ledger);
+
+    let ledger = fixture.open()?;
+    let turns = ledger
+        .inspect(conversation, false)?
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn.id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(turns, expected_turns);
+
+    let view = history::project(&ledger, conversation, &owner, "Unsent draft")?;
+    let [first, second] = view.exchanges.as_slice() else {
+        anyhow::bail!("expected two projected exchanges");
+    };
+    assert_eq!([first.id, second.id], [newer, older]);
+    assert_eq!(
+        first.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(),
+        [expected_turns[1]]
+    );
+    assert_eq!(
+        second.turns.iter().map(|turn| turn.id).collect::<Vec<_>>(),
+        [expected_turns[0], expected_turns[2]]
+    );
+    Ok(())
+}
