@@ -131,7 +131,6 @@ impl Touch {
         tracking: i32,
         emitter: Box<dyn DiagnosticGestureEmitter>,
     ) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
         anyhow::ensure!(
             (1..=65535).contains(&tracking),
             "Invalid diagnostic contact tag"
@@ -145,6 +144,28 @@ impl Touch {
                 ),
             "Unqualified scoped gesture device/firmware"
         );
+        Self::open_scoped_gesture(model, tracking, emitter)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn stock_scoped_gesture(
+        tracking: i32,
+        emitter: Box<dyn DiagnosticGestureEmitter>,
+    ) -> Result<Self> {
+        anyhow::ensure!(
+            (1..=65535).contains(&tracking) && super::stock_notebook::matches_firmware()?,
+            "Unqualified RM2 stock gesture"
+        );
+        Self::open_scoped_gesture(DeviceModel::Remarkable2, tracking, emitter)
+    }
+
+    #[cfg(feature = "development-input-diagnostics")]
+    fn open_scoped_gesture(
+        model: DeviceModel,
+        tracking: i32,
+        emitter: Box<dyn DiagnosticGestureEmitter>,
+    ) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

@@ -296,6 +296,8 @@ struct PlacedOutput {
     conversation: crate::storage::Uuid,
     #[cfg(feature = "installed-resident-output")]
     recovered: bool,
+    #[cfg(feature = "installed-resident-output")]
+    stock_append: bool,
 }
 
 // A request-local binding to the page already opened, never a live write lease.
@@ -363,6 +365,25 @@ pub(super) struct ResidentSourceOwner {
     ))]
     development_diagnostics: Option<std::path::PathBuf>,
 }
+#[cfg(feature = "installed-resident-output")]
+struct StockNotebookRequest<'a> {
+    owner: &'a mut ResidentSourceOwner,
+    health: &'a mut ServiceHealth,
+    end: Instant,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl super::resident_output::StockNotebookObservation for StockNotebookRequest<'_> {
+    fn progress(&mut self) -> Result<()> {
+        admitted_progress(self.end, || self.owner.progress(self.health))
+    }
+
+    fn observe(&mut self, input: &mut RequestInput, end: Instant) -> Result<ReaderFacts> {
+        self.owner
+            .output_observe_with(self.health, self.end.min(end), Some(input))
+    }
+}
+
 impl ResidentSourceOwner {
     pub(super) fn new(selection: InstalledReaderSelection, store: Arc<Store>) -> Self {
         Self {
@@ -1445,21 +1466,34 @@ impl ResidentSourceOwner {
         Ok(())
     }
 
-    fn output_observe(
+    fn output_observe(&mut self, health: &mut ServiceHealth, end: Instant) -> Result<ReaderFacts> {
+        self.output_observe_with(health, end, None)
+    }
+
+    fn output_observe_with(
         &mut self,
         health: &mut ServiceHealth,
         end: Instant,
-    ) -> Result<remarkable_open_sdk::native_adapter::ReaderFacts> {
+        mut external_input: Option<&mut RequestInput>,
+    ) -> Result<ReaderFacts> {
         admitted_progress(end, || self.progress(health))?;
+        let input = match external_input.as_deref_mut() {
+            Some(input) => {
+                input.require_quiet()?;
+                input
+            }
+            None => self
+                .input
+                .as_mut()
+                .context("resident output guard absent")?,
+        };
         let result = self
             .session
             .as_mut()
             .context("resident output Session absent")?
             .request(
                 health,
-                self.input
-                    .as_mut()
-                    .context("resident output guard absent")?,
+                input,
                 operation(),
                 Request::Observe,
                 end.min(Instant::now() + Duration::from_secs(10)),
@@ -1467,6 +1501,9 @@ impl ResidentSourceOwner {
         match result {
             Ok(Reply::Observed(facts)) => {
                 admitted_progress(end, || self.progress(health))?;
+                if let Some(input) = external_input {
+                    input.require_quiet()?;
+                }
                 Ok(facts)
             }
             Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
@@ -1632,10 +1669,20 @@ impl ResidentSourceOwner {
             )?
             .map_err(|outcome| anyhow::anyhow!("Buddy page opening: {outcome:?}"))?;
         if placement.newly_created {
+            let stock_capture = if placement.stock_append {
+                Some(self.output_capture(health, &placement.target, end)?)
+            } else {
+                None
+            };
             // Insertion and selection are already verified. Leaving the page
             // revokes foreground output, but the confirmed binding must survive.
             admitted_progress(end, || self.captured_progress(health))?;
-            backend.bind_opened_page(ledger, conversation, &placement.target)?;
+            backend.bind_opened_page(
+                ledger,
+                conversation,
+                &placement.target,
+                stock_capture.as_ref().map(|capture| capture.png()),
+            )?;
         }
         // Only the retained handwritten source can continue without the foreground.
         let from_distinct_source = self
@@ -2038,6 +2085,7 @@ impl ResidentSourceOwner {
                 newly_created: false,
                 conversation,
                 recovered: true,
+                stock_append: false,
             }));
         }
         let mut newly_created = false;
@@ -2112,6 +2160,55 @@ impl ResidentSourceOwner {
                 ensure!(original.order().len() <= 16, "native insertion order bound");
                 let observed = self.output_observe(health, end)?;
                 exact(&observed, &original)?;
+                #[cfg(feature = "installed-resident-output")]
+                if backend.uses_stock_notebook_navigation()? {
+                    // Stock append can only open the answer page for this
+                    // captured Reader question at the end of a one-page notebook.
+                    // An uncertain result never falls back to resident insertion.
+                    if !recover_confirmed || original.order() != [original.page().page] {
+                        return Ok(Err(Outcome::Unavailable));
+                    }
+                    before_effect()?;
+                    admitted_progress(end, || self.progress(health))?;
+                    let input = self.input.take().context("stock navigation guard absent")?;
+                    let (input, target) = match backend.append_stock_notebook(
+                        input,
+                        &original,
+                        &ledger.store().paths.data,
+                        &runtime,
+                        end,
+                        &mut StockNotebookRequest {
+                            owner: self,
+                            health,
+                            end,
+                        },
+                    ) {
+                        Ok(completion) => completion,
+                        Err(error) => {
+                            self.fatal = true;
+                            health.poison();
+                            return Err(error);
+                        }
+                    };
+                    self.input = Some(input);
+                    let expected = ReaderFacts::new(
+                        PageKey {
+                            document: original.page().document,
+                            page: target,
+                        },
+                        vec![original.page().page, target],
+                    )
+                    .map_err(|error| anyhow::anyhow!("stock target facts: {error:?}"))?;
+                    exact(&self.output_observe(health, end)?, &expected)?;
+                    return Ok(Ok(PlacedOutput {
+                        target: expected,
+                        runtime,
+                        newly_created: true,
+                        conversation,
+                        recovered: false,
+                        stock_append: true,
+                    }));
+                }
                 let target = Uuid::parse(&uuid::Uuid::new_v4().to_string()).expect("OS UUID");
                 let insertion = InsertAfter {
                     source: original.clone(),
@@ -2194,6 +2291,8 @@ impl ResidentSourceOwner {
             conversation,
             #[cfg(feature = "installed-resident-output")]
             recovered: false,
+            #[cfg(feature = "installed-resident-output")]
+            stock_append: false,
         }))
     }
 
@@ -4059,6 +4158,10 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         ordinary_source_fixture: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
+        stock_notebook_page: Option<(PathBuf, Uuid, bool)>,
+        #[cfg(feature = "installed-resident-output")]
+        stock_content_after_append: Option<(PathBuf, Vec<u8>)>,
+        #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         first_scene_save: Option<shared_source_submission::FirstSceneSave>,
@@ -4255,6 +4358,7 @@ pub(crate) mod tests {
             conversation: ConversationId,
             target: &ReaderFacts,
             attempt: Option<&super::super::resident_client::HistoricalAttempt>,
+            stock_capture: Option<&[u8]>,
         ) -> Result<()> {
             use crate::conversation::{
                 BindingAcquisition, BindingReceipt, ExpectedHeads, SourceObservation,
@@ -4271,7 +4375,16 @@ pub(crate) mod tests {
                 || "open-before-model-fixture".into(),
                 |attempt| crate::storage::digest(attempt.request.encoded()),
             );
-            let persisted_revision = match &self.unwritten_scene_root {
+            let persisted_revision = if let Some(capture) = stock_capture {
+                let root = self
+                    .ordinary_source_fixture
+                    .as_ref()
+                    .context("fixture notebook absent")?;
+                super::super::resident_output::development::test_live_stock_revision(
+                    root, source, target, capture,
+                )?
+            } else {
+                match &self.unwritten_scene_root {
                 Some(root) if attempt.is_some() => {
                     super::super::resident_output::development::test_recovered_notebook_revision(
                         root, target,
@@ -4296,6 +4409,7 @@ pub(crate) mod tests {
                     }
                 }
                 None => "fixture-scene".into(),
+            }
             };
             ledger.bind(
                 operation,
@@ -4420,8 +4534,9 @@ pub(crate) mod tests {
             ledger: &Ledger,
             conversation: ConversationId,
             target: &ReaderFacts,
+            stock_capture: Option<&[u8]>,
         ) -> Result<()> {
-            self.bind_fixture_page(ledger, conversation, target, None)
+            self.bind_fixture_page(ledger, conversation, target, None, stock_capture)
         }
 
         #[cfg(feature = "installed-resident-output")]
@@ -4435,7 +4550,7 @@ pub(crate) mod tests {
         ) -> Result<()> {
             progress()?;
             let result =
-                self.bind_fixture_page(ledger, attempt.conversation, target, Some(attempt));
+                self.bind_fixture_page(ledger, attempt.conversation, target, Some(attempt), None);
             if let Some((signal, destination)) =
                 self.leave_on_recovery_rejection.as_ref().filter(|_| {
                     result.as_ref().is_err_and(|error| {
@@ -4582,6 +4697,33 @@ pub(crate) mod tests {
             } else {
                 PageUse::Unresolved
             })
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn uses_stock_notebook_navigation(&self) -> Result<bool> {
+            Ok(self.stock_notebook_page.is_some())
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn append_stock_notebook(
+            &mut self,
+            input: RequestInput,
+            source: &ReaderFacts,
+            _: &std::path::Path,
+            _: &RuntimeIdentity,
+            _: Instant,
+            observation: &mut dyn super::super::resident_output::StockNotebookObservation,
+        ) -> Result<(RequestInput, Uuid)> {
+            observation.progress()?;
+            let (selection, page, observed) = self.stock_notebook_page.as_ref().unwrap();
+            assert_eq!(source, &self.early_source.as_ref().unwrap().0);
+            if *observed {
+                if let Some((path, content)) = &self.stock_content_after_append {
+                    std::fs::write(path, content)?;
+                }
+                std::fs::write(selection, page.to_string())?;
+            }
+            Ok((input, *page))
         }
 
         fn navigate(

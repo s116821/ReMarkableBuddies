@@ -128,6 +128,10 @@ def current_source_facts():
     if mode == "reconnect-source-handoff-open-first" and notebook_switch.is_file():
         other_document, other_page = [uuid.UUID(value).bytes for value in json.loads(notebook_switch.read_text())]
         return other_document + other_page + struct.pack(">H", 1) + other_page
+    stock_assigned = root.parent / "stock-assigned-page"
+    if stock_notebook and stock_assigned.is_file():
+        successor = uuid.UUID(stock_assigned.read_text()).bytes
+        return source_document + successor + struct.pack(">H", 2) + source_page + successor
     if inserted_target is not None:
         successor_index = source_order.index(source_page) + 1
         order = source_order[:successor_index] + [inserted_target] + source_order[successor_index:]
@@ -291,7 +295,14 @@ while True:
                        + chunk(b"IEND", b""))
                 assert len(png) > 65536
                 displayed_writer = root.parent / "displayed-writer.png"
-                if displayed_writer.is_file():
+                if stock_notebook and (root.parent / "stock-assigned-page").is_file() and facts[16:32] != source_page:
+                    width, height = 1404, 1872
+                    row = b"\x00" + b"\xff" * (width * 3)
+                    png = (b"\x89PNG\r\n\x1a\n"
+                           + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+                           + chunk(b"IDAT", zlib.compress(row * height))
+                           + chunk(b"IEND", b""))
+                elif displayed_writer.is_file():
                     png = displayed_writer.read_bytes()
                     width, height = struct.unpack_from(">II", png, 16)
                 image_hash = hashlib.sha256(png).digest()

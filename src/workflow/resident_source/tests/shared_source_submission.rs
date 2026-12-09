@@ -2435,6 +2435,7 @@ enum SubmissionFailure {
     AnswerWriteUncertain,
     OpeningRefused,
     NotebookHeading(NotebookHeading),
+    StockAssignedPage(StockOpening),
     InterruptBeforeBinding { edited: bool },
     DepartAfterOpening,
     Provider(usize),
@@ -2442,6 +2443,15 @@ enum SubmissionFailure {
     UnclearSelection,
     UnclearWebIntent,
     ReadableQuestionWithoutSelection,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StockOpening {
+    LaggedTable,
+    SavedTable,
+    Unobserved,
+    Occupied,
+    ChangedBacking,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2620,6 +2630,31 @@ fn installed_reader_opens_from_saved_ink_near_the_top_of_a_notebook() -> Result<
                 false,
                 false,
                 Some(SubmissionFailure::NotebookHeading(heading)),
+                None,
+            )
+        }),
+        false,
+        None,
+    )
+}
+
+#[test]
+fn installed_reader_checks_the_stock_assigned_page_before_the_model() -> Result<()> {
+    check_ordinary_submissions(
+        [
+            StockOpening::LaggedTable,
+            StockOpening::SavedTable,
+            StockOpening::Unobserved,
+            StockOpening::Occupied,
+            StockOpening::ChangedBacking,
+        ]
+        .map(|opening| {
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::StockAssignedPage(opening)),
                 None,
             )
         }),
@@ -3002,6 +3037,11 @@ fn check_ordinary_submissions(
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
         let notebook_heading = match failure {
             Some(SubmissionFailure::NotebookHeading(heading)) => Some(heading),
+            Some(SubmissionFailure::StockAssignedPage(_)) => Some(NotebookHeading::SavedInk),
+            _ => None,
+        };
+        let stock_assigned = match failure {
+            Some(SubmissionFailure::StockAssignedPage(opening)) => Some(opening),
             _ => None,
         };
         let interrupted_binding = matches!(
@@ -3126,6 +3166,42 @@ fn check_ordinary_submissions(
                 Ok(root)
             })
             .transpose()?;
+        if stock_assigned == Some(StockOpening::Occupied) {
+            let root = ordinary_source_fixture
+                .as_ref()
+                .context("stock fixture missing")?;
+            let path = root.join(document.to_string()).join(format!("{buddy}.rm"));
+            // Stock saved unrelated ink before this processing path can bind.
+            // Leave the page table at its original single-page snapshot.
+            std::fs::write(
+                path,
+                include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm"),
+            )?;
+        }
+        let stock_content_after_append =
+            if let Some(opening @ (StockOpening::SavedTable | StockOpening::ChangedBacking)) =
+                stock_assigned
+            {
+                let root = ordinary_source_fixture
+                    .as_ref()
+                    .context("stock fixture missing")?;
+                let path = root.join(format!("{document}.content"));
+                let mut content: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path)?)?;
+                if opening == StockOpening::ChangedBacking {
+                    content["fileType"] = serde_json::json!("pdf");
+                } else {
+                    content["cPages"]["pages"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({"id": buddy, "template": {"value": "Blank"}}));
+                    content["cPages"]["lastOpened"] =
+                        serde_json::json!({"value": buddy, "timestamp": "1:2"});
+                }
+                Some((path, serde_json::to_vec(&content)?))
+            } else {
+                None
+            };
         let (observed_open_page, switch) = native.opened_page_probe();
         let removed = saved_readback == Some(SavedReadback::DestinationDeleted);
         let observed_removal = switch.with_file_name("observed-source-after-removal");
@@ -3195,6 +3271,14 @@ fn check_ordinary_submissions(
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
             ordinary_source_fixture,
+            stock_notebook_page: stock_assigned.map(|opening| {
+                (
+                    observed_open_page.with_file_name("stock-assigned-page"),
+                    buddy_key,
+                    opening != StockOpening::Unobserved,
+                )
+            }),
+            stock_content_after_append,
             unwritten_scene_root: matches!(saved_readback, Some(SavedReadback::FirstScene(_)))
                 .then(|| base.join("stock-notebook")),
             first_scene_save: saved_readback.and_then(|readback| match readback {
@@ -3218,7 +3302,7 @@ fn check_ordinary_submissions(
             let conversation = ConversationId::new_v4();
             ledger.create(conversation, ConversationId::new_v4(), 1)?;
             // This page already belonged to the conversation before this session started.
-            backend.bind_opened_page(&ledger, conversation, &existing_facts)?;
+            backend.bind_opened_page(&ledger, conversation, &existing_facts, None)?;
             backend.early_source.as_mut().unwrap().0 = ReaderFacts::new(
                 source_facts.page(),
                 revisited_order
@@ -3317,6 +3401,42 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if let Some(
+            opening @ (StockOpening::Unobserved
+            | StockOpening::Occupied
+            | StockOpening::ChangedBacking),
+        ) = stock_assigned
+        {
+            let error = result.expect_err("unsafe stock page must stop before binding");
+            assert!(
+                match opening {
+                    StockOpening::Occupied =>
+                        error.is::<crate::device::native_text::PageContainsContent>(),
+                    StockOpening::Unobserved =>
+                        format!("{error:#}").contains("resident output source/order changed"),
+                    StockOpening::ChangedBacking => format!("{error:#}").contains(
+                        "stock source no longer qualifies as the original Blank notebook"
+                    ),
+                    _ => unreachable!(),
+                },
+                "{error:#}"
+            );
+            assert_eq!(steps.get(), 0);
+            assert_eq!(
+                observed_open_page.exists(),
+                opening != StockOpening::Unobserved
+            );
+            assert!(written.borrow().is_empty());
+            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            let conversation = was_classified.get().context("source was not classified")?;
+            assert!(matches!(
+                ledger.inspect_page_association(conversation, document, buddy)?,
+                HistoricalPageAssociationInspection::Unresolved(_)
+            ));
+            drop((service, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         let result = if matches!(notebook_heading, Some(NotebookHeading::SavedInk)) {
             result.context("saved top ink should open the conversation before the model")?;
             Ok(())
@@ -4116,15 +4236,37 @@ fn check_ordinary_submissions(
                     && source_digest.borrow().as_deref() == Some(capture.original_png.sha256.as_str()))));
         }
         let attempts = super::super::super::resident_client::attempts(&store)?;
-        assert_eq!(attempts.len(), usize::from(!reuse));
+        let expected_resident_insertions = usize::from(!reuse && stock_assigned.is_none());
+        assert_eq!(attempts.len(), expected_resident_insertions);
         assert_eq!(
             events
                 .borrow()
                 .iter()
                 .filter(|event| **event == "insert")
                 .count(),
-            usize::from(!reuse)
+            expected_resident_insertions
         );
+        if let Some(opening @ (StockOpening::LaggedTable | StockOpening::SavedTable)) =
+            stock_assigned
+        {
+            assert_eq!(opened, buddy);
+            let table = base
+                .join("stock-source")
+                .join(format!("{document}.content"));
+            assert_eq!(
+                std::fs::read_to_string(table)?.contains(&buddy.to_string()),
+                opening == StockOpening::SavedTable
+            );
+            let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                ledger.inspect_page_association(conversation, document, opened)?
+            else {
+                anyhow::bail!("the live stock opening lost its binding");
+            };
+            assert_eq!(
+                binding.receipt().persisted_revision,
+                super::super::super::resident_output::development::UNWRITTEN_SCENE,
+            );
+        }
         if let Some(attempt) = attempts.first() {
             assert_eq!(attempt.conversation, conversation);
             assert!(

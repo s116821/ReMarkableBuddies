@@ -150,6 +150,13 @@ impl ResidentOutputText<'_> {
     }
 }
 
+/// Read-only service checks during guarded stock navigation.
+#[cfg(feature = "installed-resident-output")]
+pub trait StockNotebookObservation {
+    fn progress(&mut self) -> Result<()>;
+    fn observe(&mut self, input: &mut RequestInput, end: Instant) -> Result<ReaderFacts>;
+}
+
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must resolve page ownership through existing Ledger bindings.
@@ -186,6 +193,7 @@ pub trait ResidentOutputBackend {
         _ledger: &Ledger,
         _conversation: Uuid,
         _target: &ReaderFacts,
+        _stock_capture: Option<&[u8]>,
     ) -> Result<()> {
         anyhow::bail!("early Buddy page binding unavailable")
     }
@@ -276,6 +284,24 @@ pub trait ResidentOutputBackend {
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PageUse>;
+    #[cfg(feature = "installed-resident-output")]
+    fn uses_stock_notebook_navigation(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn append_stock_notebook(
+        &mut self,
+        _input: RequestInput,
+        _source: &ReaderFacts,
+        _data: &std::path::Path,
+        _runtime: &RuntimeIdentity,
+        _deadline: Instant,
+        _observation: &mut dyn StockNotebookObservation,
+    ) -> Result<(RequestInput, remarkable_open_sdk::Uuid)> {
+        anyhow::bail!("stock notebook append unavailable")
+    }
+
     /// Exactly one supported relative gesture. Consume the old input guard and
     /// return a fresh guard only after release; pulse checks remain active during
     /// the explicitly owned physical window. No direct page-open/Select fallback.
