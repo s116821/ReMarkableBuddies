@@ -191,6 +191,11 @@ pub trait ResidentOutputBackend {
         anyhow::bail!("early Buddy page binding unavailable")
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    fn observes_unwritten_scene(&self, _facts: &ReaderFacts) -> Result<bool> {
+        Ok(false)
+    }
+
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
         Ok(None)
     }

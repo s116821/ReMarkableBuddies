@@ -72,7 +72,15 @@ pub(in crate::workflow) fn test_unwritten_notebook_revision(
         root.join(format!("{document}.metadata")),
         br#"{"type":"DocumentType","deleted":false}"#,
     )?;
-    let metadata = std::fs::metadata(directory)?;
+    test_observe_notebook_revision(root, facts)
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_observe_notebook_revision(
+    root: &Path,
+    facts: &ReaderFacts,
+) -> Result<String> {
+    let metadata = std::fs::metadata(root.join(facts.page().document.to_string()))?;
     NativeOutputBackend::inserted_notebook_revision(root, facts, (metadata.uid(), metadata.gid()))
 }
 #[derive(Deserialize)]
@@ -614,6 +622,7 @@ impl NativeOutputBackend {
         facts: &ReaderFacts,
         new: bool,
         legacy: Option<&LegacyAdoption>,
+        allow_unwritten: bool,
     ) -> Result<DisplayFormat> {
         let original = self
             .original
@@ -684,7 +693,8 @@ impl NativeOutputBackend {
             observed_page: stored(facts.page().page),
             expected_order,
             observed_order: facts.order().iter().copied().map(stored).collect(),
-            persisted_revision: if new
+            persisted_revision: if allow_unwritten
+                && new
                 && matches!(self.pin.as_ref(), OutputPin::Installed(_))
                 && installed_display == DisplayFormat::Unified
             {
@@ -780,8 +790,17 @@ impl ResidentOutputBackend for NativeOutputBackend {
         target: &ReaderFacts,
     ) -> Result<()> {
         self.pin.current()?;
-        self.bind(ledger, conversation, target, true, None)?;
+        self.bind(ledger, conversation, target, true, None, true)?;
         Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn observes_unwritten_scene(&self, facts: &ReaderFacts) -> Result<bool> {
+        self.pin.current()?;
+        Ok(
+            Self::inserted_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
+                == UNWRITTEN_SCENE,
+        )
     }
 
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
@@ -1222,7 +1241,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 "legacy target scene changed before binding"
             );
         }
-        self.bind(ledger, conversation, facts, false, approval.as_ref())?;
+        self.bind(ledger, conversation, facts, false, approval.as_ref(), false)?;
         Ok(true)
     }
     fn navigate(
@@ -1299,7 +1318,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         progress()?;
         self.pin.current()?;
         ensure!(Instant::now() < end, "renderer expired");
-        let display = self.bind(ledger, conversation, target, new, None)?;
+        let display = self.bind(ledger, conversation, target, new, None, false)?;
         Ok(Box::new(Renderer {
             keyboard: self.keyboard.clone(),
             pin: self.pin.clone(),

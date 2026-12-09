@@ -3,6 +3,86 @@ use super::*;
 use crate::storage::{captured::Captured, conditional::Refused};
 
 impl Ledger {
+    fn first_scene_operation(binding: &HistoricalPageAssociation) -> Uuid {
+        crate::writer::stage(binding.receipt().operation, "resident-first-scene-output")
+    }
+
+    pub(crate) fn first_scene_output_available(
+        &self,
+        binding: &HistoricalPageAssociation,
+    ) -> Result<bool> {
+        self.complete_store()?;
+        Ok(self
+            .store
+            .heads(
+                Namespace::Conversation,
+                Self::receipt_id(Self::first_scene_operation(binding)),
+            )?
+            .is_empty())
+    }
+
+    /// Claim the first input without changing the conversation root revision
+    /// held by the active request. A lost acknowledgment permits no later retry.
+    pub(crate) fn claim_first_scene_output(
+        &self,
+        binding: &HistoricalPageAssociation,
+    ) -> Result<()> {
+        let receipt = binding.receipt();
+        ensure!(
+            receipt.acquisition.is_inserted(),
+            "first output requires an inserted page"
+        );
+        let id = Self::binding_id(receipt.observed_document, receipt.observed_page);
+        let captured = self.store.capture_values(
+            [id, receipt.conversation]
+                .map(|id| (Namespace::Conversation, id))
+                .into(),
+        )?;
+        let current = |id| {
+            captured
+                .records
+                .iter()
+                .find(|(_, reference)| reference.record == id)
+                .map(|(envelope, _)| envelope)
+                .context("first scene binding or conversation absent")
+        };
+        let current_binding = current(id)?;
+        let root = current(receipt.conversation)?;
+        ensure!(
+            current_binding.revision_id == binding.binding_revision()
+                && matches!(Self::decode(current_binding)?, Record::Binding(current)
+                    if current.receipt == *receipt)
+                && matches!(Self::decode(root)?, Record::Root(current) if current.binding == Some(id)),
+            "first scene binding changed"
+        );
+        let operation = Self::first_scene_operation(binding);
+        let claim = self.envelope(
+            Namespace::Conversation,
+            Self::receipt_id(operation),
+            ExpectedHeads::default(),
+            Record::Receipt(Receipt {
+                fingerprint: Self::fingerprint(&(
+                    "resident-first-scene-output",
+                    id,
+                    binding.binding_revision(),
+                ))?,
+                acknowledgment: Acknowledgment {
+                    operation,
+                    conversation: receipt.conversation,
+                    records: vec![],
+                    applied_root_revision: root.revision_id,
+                    binding: Some(id),
+                },
+                admitted_intent: None,
+                marked_question: None,
+            }),
+            vec![],
+        )?;
+        let (_, fresh) = self.store.commit_captured(&captured, vec![claim], true)?;
+        ensure!(fresh, "first scene output is already claimed");
+        Ok(())
+    }
+
     pub(crate) fn defer_resident_reader_answer(
         &self,
         draft: Turn,
