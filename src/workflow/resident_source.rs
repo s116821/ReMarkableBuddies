@@ -280,7 +280,10 @@ impl Factory for InstalledFactory {
 #[derive(Clone, Copy)]
 enum OutputPurpose<'a> {
     #[cfg(feature = "installed-resident-output")]
-    Open(&'a [u8]),
+    Open {
+        retained: &'a [u8],
+        recover_confirmed: bool,
+    },
     Render(super::resident_output::ResidentOutputText<'a>),
 }
 
@@ -289,6 +292,10 @@ struct PlacedOutput {
     target: ReaderFacts,
     runtime: RuntimeIdentity,
     newly_created: bool,
+    #[cfg(feature = "installed-resident-output")]
+    conversation: crate::storage::Uuid,
+    #[cfg(feature = "installed-resident-output")]
+    recovered: bool,
 }
 
 // A request-local binding to the page already opened, never a live write lease.
@@ -1261,17 +1268,26 @@ impl ResidentSourceOwner {
     }
 }
 
+enum InsertionFence {
+    Blocked(Uuid),
+    #[cfg(feature = "installed-resident-output")]
+    Recover(Box<super::resident_client::HistoricalAttempt>),
+}
+
 fn unsettled_output_insertion(
     ledger: &crate::conversation::Ledger,
     facts: &remarkable_open_sdk::native_adapter::ReaderFacts,
     conversation: crate::storage::Uuid,
     reader_boot: Option<Uuid>,
-) -> Result<Option<Uuid>> {
+    _opening_runtime: Option<&RuntimeIdentity>,
+) -> Result<Option<InsertionFence>> {
     use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
     use crate::storage::Uuid as StoredUuid;
 
     let page = facts.page();
     let document = StoredUuid::from_bytes(*page.document.as_bytes());
+    #[cfg(feature = "installed-resident-output")]
+    let mut recover = None;
     for attempt in super::resident_client::attempts(ledger.store())? {
         let Some(insertion) = attempt.possible_insertion() else {
             continue;
@@ -1292,25 +1308,52 @@ fn unsettled_output_insertion(
         {
             continue;
         }
-        // A request can select a new conversation after an interrupted binding.
-        // The historical target must already be bound and still next to its source.
+        // An acknowledged operation still owns this adjacency. An unbound
+        // target requires a fresh ordinary opening and separate blank-page proof.
         let adjacent = facts
             .order()
             .windows(2)
             .any(|pair| pair == [source.page, insertion.target]);
-        if !adjacent || !matches!(attempt.reply, Some(Reply::InsertionObserved { .. })) {
-            return Ok(Some(insertion.target));
+        let Some(Reply::InsertionObserved { after_order, .. }) = &attempt.reply else {
+            return Ok(Some(InsertionFence::Blocked(insertion.target)));
+        };
+        if !adjacent {
+            return Ok(Some(InsertionFence::Blocked(insertion.target)));
         }
         let target = StoredUuid::from_bytes(*insertion.target.as_bytes());
         let binding = ledger.inspect_page_association(attempt.conversation, document, target)?;
-        if !matches!(binding, HistoricalCandidate(association)
+        if matches!(&binding, HistoricalCandidate(association)
             if association.receipt().source.document == document
                 && association.receipt().source.page.as_bytes() == source.page.as_bytes())
         {
-            return Ok(Some(insertion.target));
+            continue;
         }
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(runtime) = _opening_runtime {
+            let previous = &attempt.request.frame().scope.runtime;
+            if recover.is_none()
+                && source == page
+                && after_order == facts.order()
+                && runtime.profile_sha256 == previous.profile_sha256
+                && runtime.adapter_sha256 == previous.adapter_sha256
+                && matches!(
+                    binding,
+                    crate::conversation::HistoricalPageAssociationInspection::Unresolved(
+                        crate::conversation::HistoricalPageAssociationUnresolved::BindingMissing
+                    )
+                )
+            {
+                recover = Some(InsertionFence::Recover(Box::new(attempt)));
+                continue;
+            }
+        }
+        #[cfg(not(feature = "installed-resident-output"))]
+        let _ = after_order;
+        return Ok(Some(InsertionFence::Blocked(insertion.target)));
     }
-    Ok(None)
+    #[cfg(not(feature = "installed-resident-output"))]
+    let recover = None;
+    Ok(recover)
 }
 
 impl ResidentSourceOwner {
@@ -1581,7 +1624,10 @@ impl ResidentSourceOwner {
                 backend,
                 ledger,
                 conversation,
-                OutputPurpose::Open(retained),
+                OutputPurpose::Open {
+                    retained,
+                    recover_confirmed: continue_captured_reader,
+                },
                 association,
                 &mut || Ok(()),
                 end,
@@ -1607,7 +1653,7 @@ impl ResidentSourceOwner {
             crate::storage::Uuid::from_bytes(*placement.target.page().document.as_bytes());
         let page = crate::storage::Uuid::from_bytes(*placement.target.page().page.as_bytes());
         let HistoricalCandidate(binding) =
-            ledger.inspect_page_association(conversation, document, page)?
+            ledger.inspect_page_association(placement.conversation, document, page)?
         else {
             anyhow::bail!("opened Buddy page binding unavailable");
         };
@@ -1629,7 +1675,7 @@ impl ResidentSourceOwner {
             }
             unwritten
         } else {
-            placement.newly_created
+            placement.newly_created || placement.recovered
         };
         self.opened_output = Some(OpenedOutput {
             placement,
@@ -1855,9 +1901,19 @@ impl ResidentSourceOwner {
         // The capture before opening already bracketed these same source facts.
         // An actual navigation or insertion still gets its own fresh observation.
         #[cfg(feature = "installed-resident-output")]
-        let opening = matches!(purpose, OutputPurpose::Open(_));
+        let opening = matches!(purpose, OutputPurpose::Open { .. });
         #[cfg(not(feature = "installed-resident-output"))]
         let opening = false;
+        #[cfg(feature = "installed-resident-output")]
+        let recover_confirmed = matches!(
+            purpose,
+            OutputPurpose::Open {
+                recover_confirmed: true,
+                ..
+            }
+        );
+        #[cfg(not(feature = "installed-resident-output"))]
+        let recover_confirmed = false;
         let reader_boot = (opening
             || matches!(
                 purpose,
@@ -1866,11 +1922,46 @@ impl ResidentSourceOwner {
                 )
             ))
         .then_some(runtime.boot);
-        if let Some(target) = unsettled_output_insertion(ledger, &fresh, conversation, reader_boot)?
-        {
-            log::info!("Resident output requires reconciliation for historical insertion {target}");
-            return Ok(Err(Outcome::Unresolved));
-        }
+        let fence = unsettled_output_insertion(
+            ledger,
+            &fresh,
+            conversation,
+            reader_boot,
+            (recover_confirmed && association.is_none()).then_some(&runtime),
+        )?;
+        let recovering = match fence {
+            Some(InsertionFence::Blocked(target)) => {
+                log::info!(
+                    "Resident output requires reconciliation for historical insertion {target}"
+                );
+                return Ok(Err(Outcome::Unresolved));
+            }
+            #[cfg(feature = "installed-resident-output")]
+            Some(InsertionFence::Recover(attempt)) => Some(attempt),
+            None => None,
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
+        let _: Option<()> = recovering;
+        #[cfg(feature = "installed-resident-output")]
+        let conversation = if let Some(attempt) = &recovering {
+            attempt.conversation
+        } else {
+            use crate::storage::Namespace;
+            if opening
+                && association.is_none()
+                && ledger
+                    .expected(Namespace::Conversation, conversation)?
+                    .0
+                    .is_empty()
+            {
+                let created_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?;
+                ledger.create(conversation, crate::storage::Uuid::new_v4(), created_ms)?;
+            }
+            conversation
+        };
         let association_current = || -> Result<bool> {
             let Some(expected) = association else {
                 return Ok(true);
@@ -1899,12 +1990,46 @@ impl ResidentSourceOwner {
             ),
             match purpose {
                 #[cfg(feature = "installed-resident-output")]
-                OutputPurpose::Open(retained) => Some(retained),
+                OutputPurpose::Open { retained, .. } => Some(retained),
                 OutputPurpose::Render(_) => None,
             },
             end,
             before_effect,
         )?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(attempt) = recovering {
+            if current != PageUse::ConfirmedNonBuddy {
+                return Ok(Err(Outcome::Unresolved));
+            }
+            let insertion = attempt
+                .possible_insertion()
+                .context("missing acknowledged insertion")?;
+            let expected = ReaderFacts::new(
+                PageKey {
+                    document: original.page().document,
+                    page: insertion.target,
+                },
+                original.order().to_vec(),
+            )
+            .map_err(|error| anyhow::anyhow!("recovered target facts: {error:?}"))?;
+            self.output_navigate(health, backend, LogicalDirection::Next, end, before_effect)?;
+            exact(&self.output_observe(health, end)?, &expected)?;
+            let capture = self.output_capture(health, &expected, end)?;
+            backend.bind_recovered_opened_page(
+                ledger,
+                &attempt,
+                &expected,
+                capture.png(),
+                &mut || exact(&self.output_observe(health, end)?, &expected),
+            )?;
+            return Ok(Ok(PlacedOutput {
+                target: expected,
+                runtime,
+                newly_created: false,
+                conversation,
+                recovered: true,
+            }));
+        }
         let mut newly_created = false;
         let target = if current == PageUse::RelevantBuddy {
             original.clone() // current-first reuse: do not inspect a successor
@@ -1975,7 +2100,7 @@ impl ResidentSourceOwner {
                 }
                 if match purpose {
                     #[cfg(feature = "installed-resident-output")]
-                    OutputPurpose::Open(_) => false,
+                    OutputPurpose::Open { .. } => false,
                     OutputPurpose::Render(text) => !backend.supports_page_text(text, true)?,
                 } {
                     return Ok(Err(Outcome::Unavailable));
@@ -2061,6 +2186,10 @@ impl ResidentSourceOwner {
             target,
             runtime,
             newly_created,
+            #[cfg(feature = "installed-resident-output")]
+            conversation,
+            #[cfg(feature = "installed-resident-output")]
+            recovered: false,
         }))
     }
 
@@ -2128,6 +2257,9 @@ impl ResidentSourceOwner {
             target,
             runtime,
             newly_created,
+            #[cfg(feature = "installed-resident-output")]
+            recovered,
+            ..
         } = if let Some((placement, binding)) = opened {
             ensure!(
                 binding.receipt().conversation == conversation
@@ -2208,6 +2340,14 @@ impl ResidentSourceOwner {
             before_effect()?;
         }
         admitted_progress(end, || self.progress(health))?;
+        #[cfg(feature = "installed-resident-output")]
+        if recovered && !append {
+            let binding = association.context("recovered output binding absent")?;
+            backend.require_recovered_opened_revision(
+                &target,
+                &binding.receipt().persisted_revision,
+            )?;
+        }
         #[cfg(feature = "installed-resident-output")]
         let mut watch = match (text, association) {
             (
@@ -2753,6 +2893,24 @@ pub(crate) mod tests {
                     observe_file_change: None,
                 },
             );
+            #[cfg(feature = "installed-resident-output")]
+            if matches!(result, Ok(Reply::InsertionObserved { .. })) {
+                let mut events = self.events.borrow_mut();
+                if let Some(index) = events
+                    .iter()
+                    .position(|event| *event == "interrupt before observing insertion")
+                {
+                    events.remove(index);
+                    *input = RequestInput::scripted(
+                        [Ok(vec![
+                            crate::device::interaction::Interaction::Invalidated,
+                        ])]
+                        .into_iter()
+                        .chain((0..32).map(|_| Ok(vec![])))
+                        .collect(),
+                    );
+                }
+            }
             super::super::resident_request::finish(&mut self.runtime, result)
         }
         fn finish(&mut self) {
@@ -4079,6 +4237,90 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    impl RecognitionProbe {
+        fn bind_fixture_page(
+            &self,
+            ledger: &Ledger,
+            conversation: ConversationId,
+            target: &ReaderFacts,
+            attempt: Option<&super::super::resident_client::HistoricalAttempt>,
+        ) -> Result<()> {
+            use crate::conversation::{
+                BindingAcquisition, BindingReceipt, ExpectedHeads, SourceObservation,
+            };
+            let (source, _) = self
+                .early_source
+                .as_ref()
+                .context("fixture source absent")?;
+            let stored = |uuid: Uuid| ConversationId::from_bytes(*uuid.as_bytes());
+            let operation = attempt.map_or_else(ConversationId::new_v4, |attempt| {
+                stored(attempt.request.frame().operation.0)
+            });
+            let fingerprint = attempt.map_or_else(
+                || "open-before-model-fixture".into(),
+                |attempt| crate::storage::digest(attempt.request.encoded()),
+            );
+            let persisted_revision = match &self.unwritten_scene_root {
+                Some(root) if attempt.is_some() => {
+                    super::super::resident_output::development::test_recovered_notebook_revision(
+                        root, target,
+                    )?
+                }
+                Some(root) => {
+                    super::super::resident_output::development::test_unwritten_notebook_revision(
+                        root, target,
+                    )?
+                }
+                None => "fixture-scene".into(),
+            };
+            ledger.bind(
+                operation,
+                ledger.expected(Namespace::Conversation, conversation)?,
+                ExpectedHeads::default(),
+                BindingReceipt {
+                    operation,
+                    conversation,
+                    request_fingerprint: fingerprint,
+                    adapter_fingerprint: crate::storage::digest(b"adapter"),
+                    source: SourceObservation {
+                        document: stored(source.page().document),
+                        page: stored(source.page().page),
+                        session: self
+                            .admitted_session
+                            .as_deref()
+                            .unwrap_or("prior-tablet-session")
+                            .into(),
+                        visit: operation.to_string(),
+                        content_revision: None,
+                        order_revision: None,
+                        capability_revision: crate::storage::digest(b"profile"),
+                        evidence_procedure: if self.legacy_answer_binding {
+                            crate::workflow::resident_output::development::ADOPTED_BINDING
+                        } else {
+                            crate::workflow::resident_output::development::UNIFIED_BINDING_PROCEDURE
+                        }
+                        .into(),
+                    },
+                    intended_target: Some(stored(target.page().page)),
+                    observed_document: stored(target.page().document),
+                    observed_page: stored(target.page().page),
+                    expected_order: source.order().iter().copied().map(stored).collect(),
+                    observed_order: target.order().iter().copied().map(stored).collect(),
+                    persisted_revision,
+                    observed_ms: 3,
+                    evidence_origin: "installed-native-guarded-v1".into(),
+                    acquisition: if self.legacy_answer_binding {
+                        BindingAcquisition::ExistingAdjacent
+                    } else {
+                        BindingAcquisition::Inserted
+                    },
+                },
+            )?;
+            Ok(())
+        }
+    }
+
     impl ResidentOutputBackend for RecognitionProbe {
         #[cfg(feature = "installed-resident-output")]
         fn watch_reader_save(
@@ -4137,66 +4379,37 @@ pub(crate) mod tests {
             conversation: ConversationId,
             target: &ReaderFacts,
         ) -> Result<()> {
-            use crate::conversation::{
-                BindingAcquisition, BindingReceipt, ExpectedHeads, SourceObservation,
-            };
-            let (source, _) = self
-                .early_source
+            self.bind_fixture_page(ledger, conversation, target, None)
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn bind_recovered_opened_page(
+            &mut self,
+            ledger: &Ledger,
+            attempt: &super::super::resident_client::HistoricalAttempt,
+            target: &ReaderFacts,
+            _: &[u8],
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            progress()?;
+            self.bind_fixture_page(ledger, attempt.conversation, target, Some(attempt))
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn require_recovered_opened_revision(
+            &self,
+            facts: &ReaderFacts,
+            revision: &str,
+        ) -> Result<()> {
+            use super::super::resident_output::development::test_recovered_notebook_revision;
+            let root = self
+                .unwritten_scene_root
                 .as_ref()
-                .context("fixture source absent")?;
-            let stored = |uuid: Uuid| ConversationId::from_bytes(*uuid.as_bytes());
-            let operation = ConversationId::new_v4();
-            let persisted_revision = match &self.unwritten_scene_root {
-                Some(root) => {
-                    super::super::resident_output::development::test_unwritten_notebook_revision(
-                        root, target,
-                    )?
-                }
-                None => "fixture-scene".into(),
-            };
-            ledger.bind(
-                operation,
-                ledger.expected(Namespace::Conversation, conversation)?,
-                ExpectedHeads::default(),
-                BindingReceipt {
-                    operation,
-                    conversation,
-                    request_fingerprint: "open-before-model-fixture".into(),
-                    adapter_fingerprint: crate::storage::digest(b"adapter"),
-                    source: SourceObservation {
-                        document: stored(source.page().document),
-                        page: stored(source.page().page),
-                        session: self
-                            .admitted_session
-                            .as_deref()
-                            .unwrap_or("prior-tablet-session")
-                            .into(),
-                        visit: operation.to_string(),
-                        content_revision: None,
-                        order_revision: None,
-                        capability_revision: crate::storage::digest(b"profile"),
-                        evidence_procedure: if self.legacy_answer_binding {
-                            crate::workflow::resident_output::development::ADOPTED_BINDING
-                        } else {
-                            crate::workflow::resident_output::development::UNIFIED_BINDING_PROCEDURE
-                        }
-                        .into(),
-                    },
-                    intended_target: Some(stored(target.page().page)),
-                    observed_document: stored(target.page().document),
-                    observed_page: stored(target.page().page),
-                    expected_order: source.order().iter().copied().map(stored).collect(),
-                    observed_order: target.order().iter().copied().map(stored).collect(),
-                    persisted_revision,
-                    observed_ms: 3,
-                    evidence_origin: "installed-native-guarded-v1".into(),
-                    acquisition: if self.legacy_answer_binding {
-                        BindingAcquisition::ExistingAdjacent
-                    } else {
-                        BindingAcquisition::Inserted
-                    },
-                },
-            )?;
+                .context("fixture notebook absent")?;
+            ensure!(
+                test_recovered_notebook_revision(root, facts)? == revision,
+                "fixture scene changed"
+            );
             Ok(())
         }
 
@@ -4236,7 +4449,6 @@ pub(crate) mod tests {
             );
             Ok(!self.refuse_new_reader_text)
         }
-
         #[cfg(feature = "installed-resident-output")]
         fn supports_bound_reader_text(
             &self,
