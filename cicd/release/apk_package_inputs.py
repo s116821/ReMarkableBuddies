@@ -13,7 +13,7 @@ from apk_build_inputs import (COMPLETION, MAX_EVIDENCE, producer_identity,
                               read_regular, verify)
 from apk_builder import (IMAGE, MODULES, admit_apk_tool, copy_verified,
                          generate_and_observe)
-from apk_contract import HEX40, HEX64, RM2_BUNDLE_SHA, integer, parse_build, require
+from apk_contract import HEX40, HEX64, integer, parse_build, require, rm2_policy, rm2_tools
 from apk_payload import BUNDLE_FILE, TOOL_FILES
 from apk_source_build import (run, sdk_release_source, sha, source_license,
                               source_snapshot)
@@ -141,8 +141,9 @@ def produce(args):
     correspondence = sdk_correspondence(historical, proof)
 
     bundle, tool = args.rm2_native_bundle, args.apk_tool
+    bundle_sha256 = rm2_policy()['sdk_bundle_sha256']
     require(bundle.is_file() and not bundle.is_symlink() and
-            0 < bundle.stat().st_size <= 8 * 1024 * 1024 and sha(bundle) == RM2_BUNDLE_SHA,
+            0 < bundle.stat().st_size <= 8 * 1024 * 1024 and sha(bundle) == bundle_sha256,
             'approved required RM2 native bundle')
     tool = admit_apk_tool(tool)
     bundle = bundle.resolve()
@@ -166,9 +167,10 @@ def produce(args):
         shutil.copyfile(helper_root / name, modules / name)
     resident_tools = modules / 'rm2-resident'
     resident_tools.mkdir()
+    source_tools = rm2_tools()
     for name in TOOL_FILES:
-        shutil.copyfile(helper_root.parent / 'deploy/rm2-resident' / name, resident_tools / name)
-    copy_verified(bundle, inputs / BUNDLE_FILE, bundle.stat().st_size, RM2_BUNDLE_SHA)
+        shutil.copyfile(source_tools / name, resident_tools / name)
+    copy_verified(bundle, inputs / BUNDLE_FILE, bundle.stat().st_size, bundle_sha256)
     for arch in ('armv7', 'aarch64'):
         directory = inputs / arch
         directory.mkdir()
@@ -199,7 +201,7 @@ def produce(args):
         require(read_regular(correspondence_path, MAX_EVIDENCE) == correspondence_bytes,
                 'SDK correspondence evidence changed')
         require(not bundle.is_symlink() and bundle.is_file() and
-                sha(bundle) == RM2_BUNDLE_SHA, 'packaging bundle changed')
+                sha(bundle) == bundle_sha256, 'packaging bundle changed')
         admit_apk_tool(tool)
         for directory, expected in ((inputs, staged_inputs), (modules, staged_modules)):
             require(staged_inventory(directory) == expected,

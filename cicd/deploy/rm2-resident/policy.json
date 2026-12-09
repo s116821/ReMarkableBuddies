@@ -2,6 +2,7 @@
   "companion": "rm2-3.28.0.172-v1",
   "source_mode": "resident-installed-output-v1",
   "firmware": "3.28.0.172",
+  "sdk_bundle_sha256": "f9c4b44b9baf281bc47c74470ddd8d098853e79383e9323e5ff02ef2846fb477",
   "kernel": "5.4.70-v1.6.3-rm11x",
   "stock_executable_sha256": "071d85beef3ef2d4cc0e11002140b27b82a2cc04a2ed740a5669f591069b77df",
   "stock_unit_sha256": "adb0a2654ce9ec884f67c0627c22d539d6475dd0af80816819ee80bf13c0e6d6",
