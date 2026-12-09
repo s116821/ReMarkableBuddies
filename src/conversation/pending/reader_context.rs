@@ -305,14 +305,6 @@ mod tests {
         fn monotonic(&self) -> std::time::Duration {
             std::time::Duration::ZERO
         }
-        fn load_header(&self) -> Option<image::DynamicImage> {
-            self.record("loadheader".into());
-            None
-        }
-        fn save_header(&mut self, _: &image::DynamicImage) -> Result<()> {
-            self.record("saveheader".into());
-            Ok(())
-        }
         fn delay(&mut self, _: std::time::Duration) {
             self.record("delay".into());
         }

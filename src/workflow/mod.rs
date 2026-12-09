@@ -41,8 +41,6 @@ use crate::device::screenshot::{SCREENSHOT_VIRTUAL_HEIGHT, SCREENSHOT_VIRTUAL_WI
 pub enum AnswerPageType {
     /// Page is blank - needs header to be rendered
     Blank,
-    /// Page already has QA header - just append Q&A content
-    ExistingQA,
     /// Page is not valid for answers
     Invalid,
 }
@@ -976,12 +974,7 @@ impl Workflow {
         Ok(())
     }
 
-    /// Check if the current page is valid for rendering answers
-    /// A page is valid if it is either:
-    /// 1. A blank page (very few ink pixels) - returns Blank
-    /// 2. An existing Reader Buddy answer page (has our header pattern) - returns ExistingQA
-    ///
-    /// Returns the page type: Blank, ExistingQA, or Invalid
+    /// Decide whether the standalone workflow can start on this prepared blank page.
     pub fn is_valid_answer_page(&mut self) -> Result<AnswerPageType> {
         self.capture_clean()?;
         let img = match image::load_from_memory(&self.frame.png) {
@@ -991,10 +984,19 @@ impl Workflow {
                 return Ok(AnswerPageType::Invalid);
             }
         };
-        let saved = self.device.load_header();
-        let page_type = Self::classify_answer_page(&img, saved.as_ref());
+        let page_type = if Self::classify_answer_page(&img) == AnswerPageType::Blank
+            && self.device.prepared_scene_is_empty()?
+        {
+            AnswerPageType::Blank
+        } else {
+            AnswerPageType::Invalid
+        };
         info!("Answer page classification: {:?}", page_type);
         Ok(page_type)
+    }
+
+    pub(super) fn prepared_scene_is_empty(&mut self) -> Result<bool> {
+        self.device.prepared_scene_is_empty()
     }
 
     pub fn capture_page(&mut self) -> Result<image::DynamicImage> {
@@ -1031,37 +1033,20 @@ impl Workflow {
         ) >= 0.999
     }
 
-    pub fn classify_answer_page(
-        img: &image::DynamicImage,
-        saved: Option<&image::DynamicImage>,
-    ) -> AnswerPageType {
-        let blank = Self::create_blank_image();
-        if Self::compute_image_similarity_masked(
-            img,
-            &blank,
+    /// Screen evidence for a prepared blank successor. Page ownership comes from the ledger.
+    pub fn classify_answer_page(img: &image::DynamicImage) -> AnswerPageType {
+        let page = img.to_luma8();
+        let page_mask = [
             MASK_LEFT_OFFSET,
             MASK_RIGHT_OFFSET,
             MASK_TOP_OFFSET,
             MASK_BOTTOM_OFFSET,
-            BLANK_PAGE_SAMPLE_RATE,
-        ) >= 0.998
+        ];
+        if page.dimensions() == (SCREENSHOT_VIRTUAL_WIDTH, SCREENSHOT_VIRTUAL_HEIGHT)
+            && Self::sampled_similarity(&page, page_mask, BLANK_PAGE_SAMPLE_RATE, |_, _| 255)
+                >= 0.998
         {
             return AnswerPageType::Blank;
-        }
-        if let Some(saved) = saved {
-            let header = img.crop_imm(0, 0, img.width(), 150.min(img.height()));
-            if Self::compute_image_similarity_masked(
-                &header,
-                saved,
-                MASK_LEFT_OFFSET,
-                MASK_RIGHT_OFFSET,
-                MASK_TOP_OFFSET,
-                0,
-                DEFAULT_SAMPLE_RATE,
-            ) >= 0.998
-            {
-                return AnswerPageType::ExistingQA;
-            }
         }
         AnswerPageType::Invalid
     }
@@ -1072,17 +1057,6 @@ impl Workflow {
         center: crate::analysis::SelectionCenter,
     ) -> String {
         format!("<Start of Q-A block for Q @ {center}>\nQ: {question}\n\nA: {answer}\n<End of Q-A block for Q @ {center}>\n")
-    }
-
-    /// Save the header pattern for future fast detection
-    /// Should be called after successfully detecting an answer page via LLM
-    pub fn save_header_pattern(&mut self, header_img: &image::DynamicImage) -> Result<()> {
-        info!("Saving header pattern");
-
-        self.device.save_header(header_img)?;
-        debug!("Header pattern saved successfully");
-
-        Ok(())
     }
 
     /// Compute similarity between two images with masking (returns 0.0-1.0, where 1.0 is identical)
@@ -1100,52 +1074,42 @@ impl Workflow {
         bottom_offset: u32,
         sample_rate: u32,
     ) -> f32 {
-        let gray1 = img1.to_luma8();
-        let gray2 = img2.to_luma8();
-
-        if sample_rate == 0 || gray1.dimensions() != gray2.dimensions() {
+        if img1.width() != img2.width() || img1.height() != img2.height() {
             return 0.0;
         }
+        let reference = img2.to_luma8();
+        Self::sampled_similarity(
+            &img1.to_luma8(),
+            [left_offset, right_offset, top_offset, bottom_offset],
+            sample_rate,
+            |x, y| reference.get_pixel(x, y)[0],
+        )
+    }
 
-        // Get dimensions for offset calculations (needed for cropped images)
-        let width = gray1.width();
-        let height = gray1.height();
-        if left_offset.saturating_add(right_offset) >= width
-            || top_offset.saturating_add(bottom_offset) >= height
+    fn sampled_similarity(
+        image: &image::GrayImage,
+        [left, right, top, bottom]: [u32; 4],
+        sample_rate: u32,
+        reference: impl Fn(u32, u32) -> u8,
+    ) -> f32 {
+        let (width, height) = image.dimensions();
+        if sample_rate == 0
+            || left.saturating_add(right) >= width
+            || top.saturating_add(bottom) >= height
         {
             return 0.0;
         }
         let mut total_diff: u64 = 0;
         let mut pixel_count: u64 = 0;
-
-        // Sample every Nth pixel for speed, with masking
-        for (y, row) in gray1.enumerate_rows() {
-            if y % sample_rate != 0 {
-                continue;
-            }
-            for (x, _, pixel1) in row {
-                if x % sample_rate != 0 {
-                    continue;
-                }
-                // Skip left side
-                if x < left_offset {
-                    continue;
-                }
-                // Skip right side
-                if x >= width - right_offset {
-                    continue;
-                }
-                // Skip top area (toolbar can be docked at top)
-                if y < top_offset {
-                    continue;
-                }
-                // Skip bottom HUD area
-                if y >= height - bottom_offset {
-                    continue;
-                }
-
-                let pixel2 = gray2.get_pixel(x, y);
-                let diff = (pixel1[0] as i32 - pixel2[0] as i32).unsigned_abs() as u64;
+        // Both comparisons sample the same grid, aligned to the image origin.
+        let samples = |start, end| {
+            (0..end)
+                .step_by(sample_rate as usize)
+                .skip_while(move |&n| n < start)
+        };
+        for y in samples(top, height - bottom) {
+            for x in samples(left, width - right) {
+                let diff = u64::from(image.get_pixel(x, y)[0].abs_diff(reference(x, y)));
                 total_diff += diff * diff;
                 pixel_count += 1;
             }
@@ -1160,7 +1124,7 @@ impl Workflow {
         1.0 - (mse / max_mse).min(1.0)
     }
 
-    /// Create a synthetic blank (white) image for comparison
+    #[cfg(test)]
     fn create_blank_image() -> image::DynamicImage {
         let white_img = image::GrayImage::from_pixel(
             SCREENSHOT_VIRTUAL_WIDTH,
@@ -1199,26 +1163,20 @@ mod page_tests {
     }
 
     #[test]
-    fn blank_header_and_occupied_pages_have_distinct_decisions() {
+    fn a_heading_does_not_make_an_occupied_page_eligible() {
         let blank = Workflow::create_blank_image();
         assert_eq!(
-            Workflow::classify_answer_page(&blank, None),
+            Workflow::classify_answer_page(&blank),
             AnswerPageType::Blank
         );
-        let headed = ink(blank.clone(), 320, 90, 200, 30);
-        let pattern = headed.crop_imm(0, 0, 768, 150);
-        let answered = ink(headed, 320, 200, 200, 300);
+        let heading = ink(blank, 320, 90, 200, 30);
         assert_eq!(
-            Workflow::classify_answer_page(&answered, Some(&pattern)),
-            AnswerPageType::ExistingQA
-        );
-        assert_eq!(
-            Workflow::classify_answer_page(&answered, None),
+            Workflow::classify_answer_page(&heading),
             AnswerPageType::Invalid
         );
-        let different_header = ink(blank, 320, 70, 200, 70);
+        let answered = ink(heading, 320, 200, 200, 300);
         assert_eq!(
-            Workflow::classify_answer_page(&different_header, Some(&pattern)),
+            Workflow::classify_answer_page(&answered),
             AnswerPageType::Invalid
         );
     }

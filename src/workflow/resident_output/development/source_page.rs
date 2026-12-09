@@ -2,12 +2,9 @@ use anyhow::{ensure, Context, Result};
 use remarkable_open_sdk::native_adapter::ReaderFacts;
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum OrdinaryPage {
-    Notebook,
-    OriginalPdf,
-    InsertedPdfNote,
-}
+#[cfg(test)]
+use crate::device::native_page::eligible_page as eligible;
+pub(super) use crate::device::native_page::OrdinaryPage;
 
 pub(super) fn ordinary_page(
     content: &Value,
@@ -34,44 +31,7 @@ pub(super) fn ordinary_page(
         .iter()
         .find(|p| p["id"] == page_id)
         .context("native page absent")?;
-    if !eligible(content, page, installed) {
-        return Ok(None);
-    }
-    match content["fileType"].as_str() {
-        Some("notebook") => Ok(Some(OrdinaryPage::Notebook)),
-        Some("pdf") => {
-            let count = content["cPages"]["original"]["value"]
-                .as_u64()
-                .context("original PDF page count absent")?;
-            let mut redirects = std::collections::HashSet::new();
-            for candidate in pages {
-                let Some(redirect) = candidate.get("redir") else {
-                    continue;
-                };
-                if installed && redirect.is_null() {
-                    continue;
-                }
-                let index = redirect["value"].as_u64().context("invalid PDF redirect")?;
-                if index >= count {
-                    return Ok(None);
-                }
-                if installed && candidate["deleted"]["value"] == true {
-                    continue;
-                }
-                if !redirects.insert(index) {
-                    return Ok(None);
-                }
-            }
-            if !page["redir"].is_null() {
-                Ok(Some(OrdinaryPage::OriginalPdf))
-            } else if installed && page.get("template").is_none() && !redirects.is_empty() {
-                Ok(Some(OrdinaryPage::InsertedPdfNote))
-            } else {
-                Ok(None)
-            }
-        }
-        _ => Ok(None),
-    }
+    crate::device::native_page::backing_page(content, pages, page, installed)
 }
 
 fn order_matches(
@@ -123,12 +83,6 @@ fn order_matches(
             .iter()
             .zip(facts.order())
             .all(|(page, id)| page["id"] == id.to_string()))
-}
-
-fn eligible(content: &Value, page: &Value, installed: bool) -> bool {
-    let notebook = content["fileType"] == "notebook";
-    let live = page.get("deleted").is_none() || (installed && page["deleted"]["value"] == false);
-    live && (!notebook || (page["template"]["value"] == "Blank" && page.get("redir").is_none()))
 }
 
 #[cfg(test)]

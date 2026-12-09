@@ -103,12 +103,7 @@ fn main() -> Result<()> {
         "Diagnostic owner changed after navigation"
     );
     fs::write(output.join("classifier.png"), &classified.png)?;
-    let header = device.load_header();
-    if let Some(header) = &header {
-        header.save(output.join("reference.png"))?;
-    }
-    let classification =
-        Workflow::classify_answer_page(&image::load_from_memory(&classified.png)?, header.as_ref());
+    let classification = Workflow::classify_answer_page(&image::load_from_memory(&classified.png)?);
     // Same production readiness function; no lease acquisition even on success.
     let result = device.ready_status_observation();
     let owner_matches = result
