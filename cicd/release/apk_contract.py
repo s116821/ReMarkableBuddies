@@ -40,8 +40,9 @@ def digest(value,pattern=HEX64): return isinstance(value,str) and pattern.fullma
 
 def rm2_tools():
     release = Path(__file__).resolve().parent
-    staged = release / 'rm2-resident'
-    return staged if staged.is_dir() else release.parent / 'deploy' / 'rm2-resident'
+    if release.name == 'release' and release.parent.name == 'cicd':
+        return release.parent / 'deploy' / 'rm2-resident'
+    return release / 'rm2-resident'
 
 def rm2_policy():
     policy = json.loads((rm2_tools() / 'policy.json').read_bytes())

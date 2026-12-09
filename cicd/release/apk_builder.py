@@ -1,7 +1,7 @@
 """Build both actual tagged targets, then generate offline test-key APK artifacts."""
 import argparse,hashlib,json,os,shutil,stat,tempfile
 from pathlib import Path
-from apk_contract import canonical,require,integer,rm2_policy
+from apk_contract import canonical,require,integer,rm2_policy,rm2_tools
 from apk_payload import BUNDLE_FILE,TOOL_FILES
 from apk_source_build import build,run,sha,source_identity,source_license,sdk_release_source
 from docker_owned import phase
@@ -77,9 +77,10 @@ def produce(args):
  for name in MODULES:shutil.copyfile(Path(__file__).with_name(name),modules/name)
  private={};input_hashes={}
  if bundle is not None:
+  source_tools=rm2_tools()
   resident_tools=modules/'rm2-resident';resident_tools.mkdir()
   for name in TOOL_FILES:
-   shutil.copyfile(Path(__file__).resolve().parent.parent/'deploy/rm2-resident'/name,resident_tools/name)
+   shutil.copyfile(source_tools/name,resident_tools/name)
   copy_verified(bundle,inputs/BUNDLE_FILE,bundle.stat().st_size,bundle_sha256)
   input_hashes[BUNDLE_FILE]=bundle_sha256
  for arch,target in targets:

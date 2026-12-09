@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from apk_contract import (DRIVE_CLIENT_ID_ENV,RM1_BINARY,RM1_PROFILE,RM2_BINARY,RM2_FEATURE,RM2_PROFILE,RM2_SDK_SHA,
-                          SDK_REPOSITORY,canonical,dependencies,parse_build,tags,verify_tags,
+                          SDK_REPOSITORY,canonical,dependencies,parse_build,rm2_tools,tags,verify_tags,
                           Refusal,REPOSITORY)
 
 PUBLIC_TEST_ID='synthetic-release-check.apps.googleusercontent.com'
@@ -111,5 +111,13 @@ class Serialization(unittest.TestCase):
      with self.subTest(firmware=firmware,digest=digest):
       policy.write_text(json.dumps(dict(firmware=firmware,sdk_bundle_sha256=digest)))
       with self.assertRaises(Refusal):dependencies(data)
+
+ def test_checkout_uses_deployment_policy_even_with_sibling_staging_directory(self):
+  with TemporaryDirectory() as directory:
+   cicd=Path(directory).resolve()/'cicd'
+   release=cicd/'release'
+   (release/'rm2-resident').mkdir(parents=True)
+   with patch('apk_contract.__file__',str(release/'apk_contract.py')):
+    self.assertEqual(rm2_tools(),cicd/'deploy'/'rm2-resident')
 
 if __name__=='__main__':unittest.main()
