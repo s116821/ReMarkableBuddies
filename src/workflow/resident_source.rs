@@ -2626,13 +2626,15 @@ pub(crate) mod tests {
                 },
             );
             #[cfg(feature = "installed-resident-output")]
-            if matches!(&result, Ok(Reply::Observed(_))) {
+            {
                 let mut events = self.events.borrow_mut();
                 if let Some(index) = events
                     .iter()
                     .position(|event| *event == "depart after observing target")
-                    .filter(|_| {
-                        events.contains(&"insert") || self._fixture.successor_position().is_file()
+                    .filter(|_| match &result {
+                        Ok(Reply::Observed(_)) => events.contains(&"insert"),
+                        Ok(Reply::Captured(_)) => self._fixture.successor_position().is_file(),
+                        _ => false,
                     })
                 {
                     events.remove(index);
@@ -2642,8 +2644,8 @@ pub(crate) mod tests {
                         switch,
                     )
                     .expect("fixture notebook switch");
-                    // Allow output_observe's final guard, then interrupt the
-                    // request before open_submission_page saves the binding.
+                    // Reuse captures the selected neighbor after observing it.
+                    // Allow the final proof read's guard, then leave the page.
                     use crate::device::interaction::Interaction;
                     *input = RequestInput::scripted(
                         [Ok(vec![]), Ok(vec![Interaction::Invalidated])]
