@@ -31,6 +31,8 @@ const LEGACY_INSTALLED_BINDING: &str = "installed-full-admission-fresh-observe-g
 pub(in crate::workflow) const ADOPTED_BINDING: &str = "installed-explicit-legacy-adoption-v1";
 pub(in crate::workflow) const UNIFIED_BINDING_PROCEDURE: &str =
     "installed-full-admission-fresh-observe-unified-display-v1";
+pub(in crate::workflow) const UNWRITTEN_SCENE: &str = "installed-unwritten-scene-v1";
+const SCENE_LIMIT: u64 = 16 * 1024 * 1024;
 const KEYBOARD_MAX_CHARACTERS: usize = 512;
 const NATIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 pub(crate) const REPEAT_PROFILE: &str =
@@ -42,6 +44,44 @@ fn hex(bytes: &[u8]) -> String {
 }
 fn stored(id: remarkable_open_sdk::Uuid) -> Uuid {
     Uuid::from_bytes(*id.as_bytes())
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_unwritten_notebook_revision(
+    root: &Path,
+    facts: &ReaderFacts,
+) -> Result<String> {
+    let document = facts.page().document.to_string();
+    let directory = root.join(&document);
+    std::fs::create_dir_all(&directory)?;
+    let pages = facts
+        .order()
+        .iter()
+        .map(|page| serde_json::json!({"id": page.to_string(), "template": {"value": "Blank"}}))
+        .collect::<Vec<_>>();
+    std::fs::write(
+        root.join(format!("{document}.content")),
+        serde_json::to_vec(&serde_json::json!({
+            "fileType": "notebook",
+            "orientation": "portrait",
+            "zoomMode": "bestFit",
+            "cPages": {"pages": pages}
+        }))?,
+    )?;
+    std::fs::write(
+        root.join(format!("{document}.metadata")),
+        br#"{"type":"DocumentType","deleted":false}"#,
+    )?;
+    test_observe_notebook_revision(root, facts)
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_observe_notebook_revision(
+    root: &Path,
+    facts: &ReaderFacts,
+) -> Result<String> {
+    let metadata = std::fs::metadata(root.join(facts.page().document.to_string()))?;
+    NativeOutputBackend::inserted_notebook_revision(root, facts, (metadata.uid(), metadata.gid()))
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -353,35 +393,32 @@ impl NativeOutputBackend {
         Ok(Self::new(Some(plan), OutputPin::Fixture(pin), corner))
     }
     fn page_path(facts: &ReaderFacts) -> PathBuf {
-        PathBuf::from(NATIVE_ROOT)
-            .join(facts.page().document.to_string())
+        Self::scene_path(Path::new(NATIVE_ROOT), facts)
+    }
+
+    fn scene_path(root: &Path, facts: &ReaderFacts) -> PathBuf {
+        root.join(facts.page().document.to_string())
             .join(format!("{}.rm", facts.page().page))
     }
 
     fn page_file(facts: &ReaderFacts) -> Result<Vec<u8>> {
-        Self::read_native_file(&Self::page_path(facts), 16 * 1024 * 1024)
+        Self::read_native_file(&Self::page_path(facts), SCENE_LIMIT)
     }
 
     fn read_native_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
-        let parent = std::fs::symlink_metadata(path.parent().unwrap())?;
-        ensure!(
-            parent.is_dir() && parent.uid() == 0 && parent.mode() & 0o022 == 0,
-            "native document directory changed"
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        let before = file.metadata()?;
-        ensure!(
-            before.is_file()
-                && before.uid() == 0
-                && before.gid() == 0
-                && before.nlink() == 1
-                && before.mode() & 0o022 == 0
-                && before.len() <= limit,
-            "native asset outside supported file bounds"
-        );
+        Self::read_native_asset(path, limit, (0, 0), false)?.context("native asset missing")
+    }
+
+    fn read_native_asset(
+        path: &Path,
+        limit: u64,
+        owner: (u32, u32),
+        allow_missing: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((file, before)) = Self::open_native_asset(path, limit, owner, allow_missing)?
+        else {
+            return Ok(None);
+        };
         let identity = |m: &std::fs::Metadata| {
             (
                 m.dev(),
@@ -400,11 +437,109 @@ impl NativeOutputBackend {
                 && identity(&before) == identity(&std::fs::symlink_metadata(path)?),
             "native asset changed during read"
         );
-        Ok(raw)
+        Ok(Some(raw))
+    }
+
+    fn open_native_asset(
+        path: &Path,
+        limit: u64,
+        (uid, gid): (u32, u32),
+        allow_missing: bool,
+    ) -> Result<Option<(File, std::fs::Metadata)>> {
+        let directory = path.parent().context("native document directory absent")?;
+        let parent = std::fs::symlink_metadata(directory)?;
+        let directory_identity = |m: &std::fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.uid(),
+                m.mode(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        ensure!(
+            parent.is_dir() && parent.uid() == uid && parent.mode() & 0o022 == 0,
+            "native document directory changed"
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+            .open(path);
+        let file = match file {
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(
+                    matches!(std::fs::symlink_metadata(path), Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound)
+                        && directory_identity(&std::fs::symlink_metadata(directory)?)
+                            == directory_identity(&parent),
+                    "native scene or document directory changed"
+                );
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let before = file.metadata()?;
+        ensure!(
+            before.is_file()
+                && before.uid() == uid
+                && before.gid() == gid
+                && before.nlink() == 1
+                && before.mode() & 0o022 == 0
+                && before.len() <= limit,
+            "native asset outside supported file bounds"
+        );
+        Ok(Some((file, before)))
     }
 
     fn target_revision(facts: &ReaderFacts) -> Result<String> {
         Ok(crate::storage::digest(&Self::page_file(facts)?))
+    }
+
+    fn inserted_notebook_revision(
+        root: &Path,
+        facts: &ReaderFacts,
+        owner: (u32, u32),
+    ) -> Result<String> {
+        let path = Self::scene_path(root, facts);
+        if let Some(scene) = Self::read_native_asset(&path, SCENE_LIMIT, owner, true)? {
+            return Ok(crate::storage::digest(&scene));
+        }
+        Self::verify_unwritten_notebook_scene(root, facts, owner)?;
+        Ok(UNWRITTEN_SCENE.to_owned())
+    }
+
+    fn verify_unwritten_notebook_scene(
+        root: &Path,
+        facts: &ReaderFacts,
+        owner: (u32, u32),
+    ) -> Result<()> {
+        let table = root.join(format!("{}.content", facts.page().document));
+        let saved = Self::read_native_asset(&table, 1024 * 1024, owner, false)?
+            .context("saved notebook page table absent")?;
+        let content = crate::config::inspection::strict_json(&saved)?;
+        let metadata = root.join(format!("{}.metadata", facts.page().document));
+        let metadata = Self::read_native_asset(&metadata, 1024 * 1024, owner, false)?
+            .context("saved notebook metadata absent")?;
+        let metadata = crate::config::inspection::strict_json(&metadata)?;
+        ensure!(
+            metadata["type"] == "DocumentType"
+                && matches!(
+                    metadata.get("deleted"),
+                    None | Some(serde_json::Value::Bool(false))
+                )
+                && source_page::ordinary_page(&content, facts, true)?
+                    == Some(source_page::OrdinaryPage::Notebook),
+            "missing scene is only supported for a new Blank notebook page"
+        );
+        ensure!(
+            Self::open_native_asset(&Self::scene_path(root, facts), SCENE_LIMIT, owner, true)?
+                .is_none()
+                && Self::read_native_asset(&table, 1024 * 1024, owner, false)?.as_deref()
+                    == Some(saved.as_slice()),
+            "new notebook scene or page table changed"
+        );
+        Ok(())
     }
 
     fn legacy_scene_matches(facts: &ReaderFacts, approval: &LegacyAdoption) -> Result<bool> {
@@ -510,6 +645,7 @@ impl NativeOutputBackend {
         facts: &ReaderFacts,
         new: bool,
         legacy: Option<&LegacyAdoption>,
+        allow_unwritten: bool,
     ) -> Result<DisplayFormat> {
         let original = self
             .original
@@ -580,7 +716,15 @@ impl NativeOutputBackend {
             observed_page: stored(facts.page().page),
             expected_order,
             observed_order: facts.order().iter().copied().map(stored).collect(),
-            persisted_revision: Self::target_revision(facts)?,
+            persisted_revision: if allow_unwritten
+                && new
+                && matches!(self.pin.as_ref(), OutputPin::Installed(_))
+                && installed_display == DisplayFormat::Unified
+            {
+                Self::inserted_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
+            } else {
+                Self::target_revision(facts)?
+            },
             observed_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis()
@@ -669,8 +813,18 @@ impl ResidentOutputBackend for NativeOutputBackend {
         target: &ReaderFacts,
     ) -> Result<()> {
         self.pin.current()?;
-        self.bind(ledger, conversation, target, true, None)?;
+        self.bind(ledger, conversation, target, true, None, true)?;
         Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn observes_unwritten_scene(&self, facts: &ReaderFacts) -> Result<bool> {
+        self.pin.current()?;
+        if Self::open_native_asset(&Self::page_path(facts), SCENE_LIMIT, (0, 0), true)?.is_some() {
+            return Ok(false);
+        }
+        Self::verify_unwritten_notebook_scene(Path::new(NATIVE_ROOT), facts, (0, 0))?;
+        Ok(true)
     }
 
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
@@ -1111,7 +1265,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 "legacy target scene changed before binding"
             );
         }
-        self.bind(ledger, conversation, facts, false, approval.as_ref())?;
+        self.bind(ledger, conversation, facts, false, approval.as_ref(), false)?;
         Ok(true)
     }
     fn navigate(
@@ -1188,7 +1342,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         progress()?;
         self.pin.current()?;
         ensure!(Instant::now() < end, "renderer expired");
-        let display = self.bind(ledger, conversation, target, new, None)?;
+        let display = self.bind(ledger, conversation, target, new, None, false)?;
         Ok(Box::new(Renderer {
             keyboard: self.keyboard.clone(),
             pin: self.pin.clone(),
@@ -1416,7 +1570,7 @@ mod saved_reader {
         scene: SceneEvents,
         owner: crate::workflow::history::Owner,
         runtime: RuntimeIdentity,
-        baseline: String,
+        baseline: Option<String>,
         previous: Option<NativeText>,
     }
 
@@ -1561,29 +1715,10 @@ mod saved_reader {
                 "Reader save target is not the open page"
             );
             let mut scene = SceneEvents::new(NativeOutputBackend::page_path(target))?;
-            let before = NativeOutputBackend::page_file(target)?;
-            let baseline = crate::storage::digest(&before);
-            let previous = if let Some(revision) = fresh_revision {
-                ensure!(
-                    baseline == revision && native_text::recognizes_ink_only(&before)?,
-                    "Reader save baseline differs from the new page binding"
-                );
-                None
-            } else {
-                let previous = native_text::read(&before)?;
-                ensure!(
-                    previous
-                        .text()
-                        .split_once("\n\n")
-                        .is_some_and(|(title, history)| title
-                            == crate::conversation_layout::CONVERSATION_TITLE
-                            && !history.is_empty()),
-                    "Reader save baseline has no unified conversation history"
-                );
-                Some(previous)
-            };
+            let (baseline, previous) = baseline(&scene.path, (0, 0), fresh_revision)?;
             ensure!(
-                (previous.is_none() || !scene.drain()?) && current_owner(runtime)? == owner,
+                ((baseline.is_some() && previous.is_none()) || !scene.drain()?)
+                    && current_owner(runtime)? == owner,
                 "Reader save baseline or visit changed before typing"
             );
             Ok(Self {
@@ -1600,19 +1735,72 @@ mod saved_reader {
                 current_owner(&self.runtime)? == self.owner,
                 "Reader save visit changed"
             );
-            let bytes = NativeOutputBackend::read_native_file(&self.scene.path, 16 * 1024 * 1024)?;
-            let revision = crate::storage::digest(&bytes);
-            if revision == self.baseline {
-                return Ok(None);
-            }
-            let saved = native_text::read(&bytes)?;
-            let complete = matches_saved_exchange(self.previous.as_ref(), &saved, expected)?;
+            let observed = read_revision(
+                &self.scene.path,
+                (0, 0),
+                self.baseline.as_deref(),
+                self.previous.as_ref(),
+                expected,
+            )?;
             ensure!(
                 current_owner(&self.runtime)? == self.owner,
                 "Reader save visit changed"
             );
-            Ok(complete.then_some(revision))
+            Ok(observed)
         }
+    }
+
+    fn baseline(
+        path: &Path,
+        owner: (u32, u32),
+        fresh_revision: Option<&str>,
+    ) -> Result<(Option<String>, Option<NativeText>)> {
+        let unwritten = fresh_revision == Some(UNWRITTEN_SCENE);
+        let scene = NativeOutputBackend::read_native_asset(path, SCENE_LIMIT, owner, unwritten)?;
+        if unwritten {
+            ensure!(scene.is_none(), "new Reader scene appeared before typing");
+            return Ok((None, None));
+        }
+        let scene = scene.context("Reader scene baseline missing")?;
+        let revision = crate::storage::digest(&scene);
+        if let Some(expected) = fresh_revision {
+            ensure!(
+                revision == expected && native_text::recognizes_ink_only(&scene)?,
+                "Reader save baseline differs from the new page binding"
+            );
+            return Ok((Some(revision), None));
+        }
+        let previous = native_text::read(&scene)?;
+        ensure!(
+            previous
+                .text()
+                .split_once("\n\n")
+                .is_some_and(|(title, history)| {
+                    title == crate::conversation_layout::CONVERSATION_TITLE && !history.is_empty()
+                }),
+            "Reader save baseline has no unified conversation history"
+        );
+        Ok((Some(revision), Some(previous)))
+    }
+
+    fn read_revision(
+        path: &Path,
+        owner: (u32, u32),
+        baseline: Option<&str>,
+        previous: Option<&NativeText>,
+        expected: &str,
+    ) -> Result<Option<String>> {
+        let Some(bytes) =
+            NativeOutputBackend::read_native_asset(path, SCENE_LIMIT, owner, baseline.is_none())?
+        else {
+            return Ok(None);
+        };
+        let revision = crate::storage::digest(&bytes);
+        if baseline == Some(revision.as_str()) {
+            return Ok(None);
+        }
+        let saved = native_text::read(&bytes)?;
+        Ok(matches_saved_exchange(previous, &saved, expected)?.then_some(revision))
     }
 
     // Compare the complete saved page with its pre-render state. A matching
@@ -1754,6 +1942,54 @@ mod saved_reader {
         moved.root_layout.push(1);
         assert!(matches_saved_exchange(Some(&before), &moved, added).is_err());
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn reader_first_scene_save_requires_exact_text_and_cannot_turn_a_deletion_into_a_blank(
+    ) -> Result<()> {
+        let root = std::env::temp_dir().join(format!("reader-first-scene-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let path = root.join("page.rm");
+        let root_metadata = std::fs::metadata(&root)?;
+        let owner = (root_metadata.uid(), root_metadata.gid());
+        let run = (|| {
+            let mut events = SceneEvents::new(path.clone())?;
+            let (revision, previous) = baseline(&path, owner, Some(UNWRITTEN_SCENE))?;
+            assert!(revision.is_none() && previous.is_none());
+            assert!(read_revision(&path, owner, None, None, "Saved Reader text")?.is_none());
+            assert!(baseline(&path, owner, None).is_err());
+
+            let saved = include_bytes!("../../../tests/fixtures/native-history/applied.rm");
+            let expected = native_text::read(saved)?.text();
+            std::fs::write(&path, saved)?;
+            assert!(events.ready()?);
+            assert!(baseline(&path, owner, Some(UNWRITTEN_SCENE)).is_err());
+            assert_eq!(
+                read_revision(&path, owner, None, None, &expected)?,
+                Some(crate::storage::digest(saved))
+            );
+            assert!(read_revision(&path, owner, None, None, "Different text").is_err());
+            assert!(events.stable()?);
+
+            std::fs::remove_file(&path)?;
+            assert!(events.ready().is_err());
+            assert!(read_revision(
+                &path,
+                owner,
+                Some(&crate::storage::digest(saved)),
+                None,
+                &expected
+            )
+            .is_err());
+            assert!(baseline(&path, owner, None).is_err());
+            std::os::unix::fs::symlink(root.join("missing.rm"), &path)?;
+            assert!(baseline(&path, owner, Some(UNWRITTEN_SCENE)).is_err());
+            assert!(baseline(&root.join("missing/page.rm"), owner, Some(UNWRITTEN_SCENE)).is_err());
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root)?;
+        run
     }
 
     #[cfg(test)]

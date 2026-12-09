@@ -296,6 +296,7 @@ struct PlacedOutput {
 struct OpenedOutput {
     placement: PlacedOutput,
     association: crate::conversation::HistoricalPageAssociation,
+    initial_display: bool,
     request_deadline: Instant,
     render_started: bool,
     answer_retained: bool,
@@ -1610,9 +1611,30 @@ impl ResidentSourceOwner {
         else {
             anyhow::bail!("opened Buddy page binding unavailable");
         };
+        let initial_display = if !placement.newly_created
+            && binding.receipt().persisted_revision
+                == super::resident_output::development::UNWRITTEN_SCENE
+        {
+            let unwritten = backend.observes_unwritten_scene(&placement.target)?;
+            let available = ledger.first_scene_output_available(&binding)?;
+            if unwritten {
+                ensure!(
+                    available,
+                    "unwritten Reader scene baseline has already closed"
+                );
+            } else if available {
+                // An independently materialized scene may contain user edits.
+                // Later absence cannot restore the unwritten baseline.
+                ledger.close_unwritten_scene(&binding)?;
+            }
+            unwritten
+        } else {
+            placement.newly_created
+        };
         self.opened_output = Some(OpenedOutput {
             placement,
             association: *binding,
+            initial_display,
             // Source delivery consumes the acquisition deadline before the model runs.
             request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
@@ -1755,7 +1777,7 @@ impl ResidentSourceOwner {
     pub(super) fn opened_page_is_new(&self) -> bool {
         self.opened_output
             .as_ref()
-            .is_some_and(|output| output.placement.newly_created)
+            .is_some_and(|output| output.initial_display)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -2128,6 +2150,9 @@ impl ResidentSourceOwner {
                 self.session.as_ref().unwrap().identity() == placement.runtime,
                 "opened Buddy runtime changed"
             );
+            #[cfg(feature = "installed-resident-output")]
+            let new_page = self.opened_page_is_new() && !append;
+            #[cfg(not(feature = "installed-resident-output"))]
             let new_page = placement.newly_created && !append;
             if bound_answer {
                 if !backend.supports_bound_reader_text(binding.receipt(), output, new_page)? {
@@ -2152,6 +2177,14 @@ impl ResidentSourceOwner {
                 Err(outcome) => return Ok(outcome),
             }
         };
+        #[cfg(feature = "installed-resident-output")]
+        let initial_display = if already_open {
+            self.opened_page_is_new()
+        } else {
+            newly_created
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
+        let initial_display = newly_created;
         if text.is_empty() && !newly_created {
             return Ok(Outcome::ReusedWithoutWrite);
         }
@@ -2185,13 +2218,22 @@ impl ResidentSourceOwner {
                 && self.installed_output_selected()
                 && binding.receipt().acquisition.is_inserted() =>
             {
-                let watch = if newly_created {
+                let watch = if initial_display {
                     backend.watch_reader_save(&runtime, &target, binding)
                 } else {
                     backend.watch_reused_reader_save(&runtime, &target, binding)
                 };
                 match watch {
                     Ok(watch) => watch,
+                    Err(error)
+                        if binding.receipt().persisted_revision
+                            == super::resident_output::development::UNWRITTEN_SCENE
+                            || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                                error.kind() == std::io::ErrorKind::NotFound
+                            }) =>
+                    {
+                        return Err(error);
+                    }
                     Err(_) => {
                         log::debug!("Resident Reader save witness could not be armed");
                         None
@@ -2210,7 +2252,7 @@ impl ResidentSourceOwner {
             conversation,
             &runtime,
             &target,
-            newly_created && !append,
+            initial_display && !append,
             end,
             &mut || admitted_progress(end, || self.progress(health)),
         )?;
@@ -2253,7 +2295,39 @@ impl ResidentSourceOwner {
         if let Some(opened) = &mut self.opened_output {
             opened.render_started = true;
         }
-        let mut check_input = || admitted_progress(end, &mut *before_effect);
+        #[cfg(feature = "installed-resident-output")]
+        let mut scene_claim = if let Some(binding) = association.filter(|binding| {
+            !append
+                && binding.receipt().persisted_revision
+                    == super::resident_output::development::UNWRITTEN_SCENE
+        }) {
+            if ledger.first_scene_output_available(binding)? {
+                Some(binding)
+            } else {
+                ensure!(
+                    !initial_display,
+                    "first scene output has already been attempted"
+                );
+                None
+            }
+        } else {
+            None
+        };
+        let bound_input = showing_question || bound_answer;
+        #[cfg(feature = "installed-resident-output")]
+        let check_before_input = bound_input || scene_claim.is_some();
+        #[cfg(not(feature = "installed-resident-output"))]
+        let check_before_input = bound_input;
+        let mut check_input = || {
+            if bound_input {
+                admitted_progress(end, &mut *before_effect)?;
+            }
+            #[cfg(feature = "installed-resident-output")]
+            if let Some(binding) = scene_claim.take() {
+                admitted_progress(end, || ledger.close_unwritten_scene(binding))?;
+            }
+            Ok(())
+        };
         let mut lease = DevelopmentTargetLease {
             owner: self,
             health,
@@ -2261,7 +2335,7 @@ impl ResidentSourceOwner {
             runtime,
             end,
             steps: 0,
-            before_input: (showing_question || bound_answer).then_some(&mut check_input),
+            before_input: check_before_input.then_some(&mut check_input),
         };
         let render_started = Instant::now();
         let _typed = renderer.render_output(output, &mut lease)?;
@@ -3820,6 +3894,8 @@ pub(crate) mod tests {
         book_edit_on_navigation: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         early_source: Option<(ReaderFacts, Rc<RefCell<Option<String>>>)>,
+        #[cfg(feature = "installed-resident-output")]
+        unwritten_scene_root: Option<PathBuf>,
     }
 
     struct SuccessorProbe {
@@ -4070,6 +4146,14 @@ pub(crate) mod tests {
                 .context("fixture source absent")?;
             let stored = |uuid: Uuid| ConversationId::from_bytes(*uuid.as_bytes());
             let operation = ConversationId::new_v4();
+            let persisted_revision = match &self.unwritten_scene_root {
+                Some(root) => {
+                    super::super::resident_output::development::test_unwritten_notebook_revision(
+                        root, target,
+                    )?
+                }
+                None => "fixture-scene".into(),
+            };
             ledger.bind(
                 operation,
                 ledger.expected(Namespace::Conversation, conversation)?,
@@ -4103,7 +4187,7 @@ pub(crate) mod tests {
                     observed_page: stored(target.page().page),
                     expected_order: source.order().iter().copied().map(stored).collect(),
                     observed_order: target.order().iter().copied().map(stored).collect(),
-                    persisted_revision: "fixture-scene".into(),
+                    persisted_revision,
                     observed_ms: 3,
                     evidence_origin: "installed-native-guarded-v1".into(),
                     acquisition: if self.legacy_answer_binding {
@@ -4114,6 +4198,17 @@ pub(crate) mod tests {
                 },
             )?;
             Ok(())
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn observes_unwritten_scene(&self, facts: &ReaderFacts) -> Result<bool> {
+            let Some(root) = &self.unwritten_scene_root else {
+                return Ok(false);
+            };
+            use super::super::resident_output::development::{
+                test_observe_notebook_revision, UNWRITTEN_SCENE,
+            };
+            Ok(test_observe_notebook_revision(root, facts)? == UNWRITTEN_SCENE)
         }
 
         fn supports_page_text(&self, text: ResidentOutputText<'_>, new_page: bool) -> Result<bool> {
@@ -4187,7 +4282,9 @@ pub(crate) mod tests {
             #[cfg(feature = "installed-resident-output")]
             if let Some((source, captured)) = &self.early_source {
                 self.conversation.set(Some(conversation));
-                if source == _facts {
+                if source == _facts
+                    || (self.unwritten_scene_root.is_some() && source.page() == _facts.page())
+                {
                     *captured.borrow_mut() = Some(crate::storage::digest(_pixels));
                     return Ok(PageUse::ConfirmedNonBuddy);
                 }

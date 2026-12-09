@@ -2143,6 +2143,7 @@ struct PageFirstModel {
     reader_proposal: Option<&'static str>,
     fresh_page: bool,
     preference_file: Option<std::path::PathBuf>,
+    skip_question_display_while_away: Option<std::path::PathBuf>,
 }
 
 const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
@@ -2256,7 +2257,12 @@ impl crate::LLMEngine for PageFirstModel {
         let reader_first = usize::from(!self.writer_enabled);
         let interpreting = reader && step == reader_first;
         let answering = reader && step == reader_first + 1;
-        if let Some(display) = &self.question_display {
+        let question_display = self.question_display.as_ref().filter(|_| {
+            self.skip_question_display_while_away
+                .as_ref()
+                .is_none_or(|switch| !switch.exists())
+        });
+        if let Some(display) = question_display {
             let writes = display.writes.borrow();
             if interpreting {
                 assert!(
@@ -2320,7 +2326,7 @@ impl crate::LLMEngine for PageFirstModel {
             } else {
                 ""
             };
-            let question_was_written = self.question_display.is_some();
+            let question_was_written = question_display.is_some();
             let body = if question_was_written {
                 "\nA: \n".to_owned()
             } else {
@@ -2358,11 +2364,33 @@ impl crate::LLMEngine for PageFirstModel {
             assert!(!fits_answer(&oversized));
         }
         if interpreting {
-            let prompt = self.inner.text.join("\n");
+            let prompt = &self.inner.text[0];
             assert!(prompt.contains("When a separate question is written nearby"));
             assert!(prompt.contains("A marked equation, label, or passage is source material"));
             assert!(prompt.contains("Describe the selected subject"));
             assert!(!prompt.contains(QUESTION));
+            if self.writer_enabled
+                && self
+                    .skip_question_display_while_away
+                    .as_ref()
+                    .is_some_and(|switch| !switch.exists())
+            {
+                let [_, history] = self.inner.text.as_slice() else {
+                    anyhow::bail!("expected the prior exchange from the same bound page");
+                };
+                let turns: Vec<(u64, Role, Mode, Option<String>)> = serde_json::from_str(history)?;
+                assert_eq!(
+                    turns
+                        .iter()
+                        .map(|(_, role, mode, text)| (role, mode, text.as_deref()))
+                        .collect::<Vec<_>>(),
+                    [
+                        (&Role::User, &Mode::Reader, Some(QUESTION)),
+                        (&Role::Assistant, &Mode::Reader, Some("Four.")),
+                    ]
+                );
+                self.inner.text.pop();
+            }
             let reply = self.inner.execute()?;
             if self.writer_enabled {
                 let reading = self.reader_proposal.map(str::to_owned).unwrap_or_else(|| {
@@ -2526,6 +2554,7 @@ impl ResidentRenderer for SavedSceneOutput {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SavedReadback {
     DuringRender,
+    FirstSceneAbsent,
     ConfirmedBeforeLeaving,
     EditedWhileAnswering,
     DestinationDeleted,
@@ -2535,6 +2564,31 @@ enum SavedReadback {
     ReplyOnly,
     StalePending,
     PriorSession,
+}
+
+#[test]
+fn installed_reader_binds_and_saves_a_new_page_before_its_scene_exists() -> Result<()> {
+    check_ordinary_submissions(
+        [(None, Submission::Reader, false, false, None, None)],
+        false,
+        Some(SavedReadback::FirstSceneAbsent),
+    )
+}
+
+#[test]
+fn installed_reader_reuses_an_unwritten_page_after_saving_an_answer_while_away() -> Result<()> {
+    check_ordinary_submissions(
+        [(
+            None,
+            Submission::Reader,
+            false,
+            false,
+            Some(SubmissionFailure::DepartAfterOpening),
+            None,
+        )],
+        false,
+        Some(SavedReadback::FirstSceneAbsent),
+    )
 }
 
 #[test]
@@ -2876,6 +2930,8 @@ fn check_ordinary_submissions(
         let writer_enabled = only_mode != Some(Mode::Reader);
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
         let depart_after_opening = matches!(failure, Some(SubmissionFailure::DepartAfterOpening));
+        let resume_unwritten =
+            depart_after_opening && saved_readback == Some(SavedReadback::FirstSceneAbsent);
         let mode = if opening_refused {
             "reconnect-source-handoff-current-rejected"
         } else if saved_readback.is_some() {
@@ -2992,7 +3048,7 @@ fn check_ordinary_submissions(
             ""
         };
         let scene = saved_readback.map(|readback| match readback {
-            SavedReadback::DuringRender => written.clone(),
+            SavedReadback::DuringRender | SavedReadback::FirstSceneAbsent => written.clone(),
             _ if reuse => Rc::new(RefCell::new(vec![previous.to_owned()])),
             _ => Rc::new(RefCell::new(Vec::new())),
         });
@@ -3001,7 +3057,9 @@ fn check_ordinary_submissions(
             conversation: was_classified.clone(),
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
-            successor: reuse.then(|| SuccessorProbe {
+            unwritten_scene_root: (saved_readback == Some(SavedReadback::FirstSceneAbsent))
+                .then(|| base.join("stock-notebook")),
+            successor: (reuse || resume_unwritten).then(|| SuccessorProbe {
                 position: position.clone(),
                 interrupt_restore: false,
             }),
@@ -3031,7 +3089,9 @@ fn check_ordinary_submissions(
         };
         workflow.device = Box::new(
             RefusingBackend::with_resident_releases(
-                (0..1 + usize::from(after_oversized.is_some() || scene.is_some()))
+                (0..1
+                    + usize::from(after_oversized.is_some() || scene.is_some())
+                    + usize::from(resume_unwritten))
                     .map(|_| released(Instant::now()))
                     .collect(),
             )
@@ -3077,6 +3137,7 @@ fn check_ordinary_submissions(
             reader_proposal,
             fresh_page: !reuse,
             preference_file: edit_preference.then(|| config_path.clone()),
+            skip_question_display_while_away: resume_unwritten.then(|| switch.clone()),
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
@@ -3188,6 +3249,63 @@ fn check_ordinary_submissions(
                 matches!(&answer.outcome, Outcome::AwaitingPage { document: saved_doc, page: saved_page, prewrite: None }
                 if *saved_doc == document && *saved_page == target)
             );
+            if resume_unwritten {
+                let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                    ledger.inspect_page_association(conversation, document, target)?
+                else {
+                    anyhow::bail!("the unwritten page lost its original binding");
+                };
+                assert!(ledger.first_scene_output_available(&binding)?);
+                std::fs::write(
+                    observed_open_page.with_file_name("returned-to-insertion-source"),
+                    [],
+                )?;
+                std::fs::remove_file(&switch)?;
+                std::fs::remove_file(&observed_open_page)?;
+                steps.set(usize::from(!writer_enabled));
+                service.run_iteration_with_trigger(true, Some(&dispatch), Some(&config))?;
+                assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
+                assert_eq!(
+                    std::fs::read_to_string(&observed_open_page)?,
+                    target.to_string()
+                );
+                assert_eq!(
+                    super::super::super::resident_client::attempts(&store)?.len(),
+                    1
+                );
+                assert_eq!(
+                    written
+                        .borrow()
+                        .concat()
+                        .matches("ReMarkableBuddies\n\n")
+                        .count(),
+                    1
+                );
+                assert_eq!(written.borrow().len(), 2);
+                assert!(!ledger.first_scene_output_available(&binding)?);
+                let after = ledger.inspect(conversation, false)?;
+                assert!(after
+                    .iter()
+                    .any(|record| matches!(record, Record::Turn(turn) if turn == *answer)));
+                assert!(after
+                    .iter()
+                    .any(|record| matches!(record, Record::Turn(turn)
+                    if turn.exchange != answer.exchange && turn.outcome == Outcome::Completed
+                        && turn.text.as_deref() == Some("Four."))));
+                std::fs::remove_file(&position)?;
+                std::fs::remove_file(&observed_open_page)?;
+                let model_calls = steps.get();
+                let error = service
+                    .run_iteration_with_trigger(true, Some(&dispatch), Some(&config))
+                    .expect_err("a missing scene after confirmed output must refuse");
+                assert!(
+                    format!("{error:#}")
+                        .contains("unwritten Reader scene baseline has already closed"),
+                    "{error:#}"
+                );
+                assert_eq!(steps.get(), model_calls);
+                assert_eq!(written.borrow().len(), 2);
+            }
             drop((service, ledger, store));
             std::fs::remove_dir_all(base)?;
             continue;
@@ -3725,7 +3843,10 @@ fn check_ordinary_submissions(
                 })
                 .context("Expected the Reader answer")?;
             assert_eq!(answer.text.as_deref(), Some("Four."));
-            if readback == SavedReadback::DuringRender {
+            if matches!(
+                readback,
+                SavedReadback::DuringRender | SavedReadback::FirstSceneAbsent
+            ) {
                 assert_eq!(answer.outcome, Outcome::Completed);
                 assert!(answer.completion.is_some());
                 assert!(workflow
@@ -3734,6 +3855,17 @@ fn check_ordinary_submissions(
                     .unwrap()
                     .reader_save
                     .is_none());
+                if readback == SavedReadback::FirstSceneAbsent {
+                    let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                        ledger.inspect_page_association(conversation, document, opened)?
+                    else {
+                        anyhow::bail!("the initial scene was not bound");
+                    };
+                    assert_eq!(
+                        binding.receipt().persisted_revision,
+                        super::super::super::resident_output::development::UNWRITTEN_SCENE,
+                    );
+                }
             } else {
                 assert_eq!(answer.outcome, Outcome::ReconcileRequired);
                 assert!(answer.completion.is_none());
@@ -3777,6 +3909,7 @@ fn check_ordinary_submissions(
                             .push(format!("{previous}{}", written.borrow().last().unwrap()));
                     }
                     SavedReadback::DuringRender
+                    | SavedReadback::FirstSceneAbsent
                     | SavedReadback::ConfirmedBeforeLeaving
                     | SavedReadback::EditedWhileAnswering
                     | SavedReadback::DestinationDeleted => {
@@ -3797,7 +3930,12 @@ fn check_ordinary_submissions(
                 assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
                 workflow.finish_request()?;
             }
-            let complete = matches!(readback, SavedReadback::DuringRender | SavedReadback::Exact);
+            let complete = matches!(
+                readback,
+                SavedReadback::DuringRender
+                    | SavedReadback::FirstSceneAbsent
+                    | SavedReadback::Exact
+            );
             super::installed_reader_memory::check_typed_reader_on_bound_page(
                 &ledger,
                 &config,
