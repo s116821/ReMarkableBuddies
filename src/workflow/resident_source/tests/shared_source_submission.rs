@@ -2434,6 +2434,7 @@ enum SubmissionFailure {
     LegacyAnswerTooLong,
     AnswerWriteUncertain,
     OpeningRefused,
+    NotebookHeading(NotebookHeading),
     InterruptBeforeBinding { edited: bool },
     DepartAfterOpening,
     Provider(usize),
@@ -2441,6 +2442,13 @@ enum SubmissionFailure {
     UnclearSelection,
     UnclearWebIntent,
     ReadableQuestionWithoutSelection,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NotebookHeading {
+    SavedInk,
+    UnsavedOverlay,
+    SavedLegacyText,
 }
 
 pub(super) struct SavedScene {
@@ -2573,6 +2581,29 @@ fn installed_reader_binds_and_saves_a_new_page_before_its_scene_exists() -> Resu
         [(None, Submission::Reader, false, false, None, None)],
         false,
         Some(SavedReadback::FirstSceneAbsent),
+    )
+}
+
+#[test]
+fn installed_reader_opens_from_saved_ink_near_the_top_of_a_notebook() -> Result<()> {
+    check_ordinary_submissions(
+        [
+            NotebookHeading::SavedInk,
+            NotebookHeading::UnsavedOverlay,
+            NotebookHeading::SavedLegacyText,
+        ]
+        .map(|heading| {
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::NotebookHeading(heading)),
+                None,
+            )
+        }),
+        false,
+        None,
     )
 }
 
@@ -2948,6 +2979,10 @@ fn check_ordinary_submissions(
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
+        let notebook_heading = match failure {
+            Some(SubmissionFailure::NotebookHeading(heading)) => Some(heading),
+            _ => None,
+        };
         let interrupted_binding = matches!(
             failure,
             Some(SubmissionFailure::InterruptBeforeBinding { .. })
@@ -3017,6 +3052,50 @@ fn check_ordinary_submissions(
             vec![source_key, buddy_key],
         )
         .unwrap();
+        let ordinary_source_fixture = notebook_heading
+            .map(|heading| -> Result<_> {
+                use super::super::super::resident_output::development::{
+                    test_recognizes_ordinary_page, test_unwritten_notebook_revision,
+                };
+                use crate::retrieval::notebook::saved_render::render_saved_blank_page;
+
+                let root = base.join("stock-source");
+                test_unwritten_notebook_revision(&root, &source_facts)?;
+                let ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
+                let mut capture = render_saved_blank_page(ink)?;
+                assert!((110..330)
+                    .any(|y| { (200..1240).any(|x| capture.get_pixel(x, y).0[..3] != [255; 3]) }));
+                if matches!(heading, NotebookHeading::UnsavedOverlay) {
+                    for y in 145..185 {
+                        for x in 850..1000 {
+                            capture.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+                        }
+                    }
+                }
+                let saved = match heading {
+                    NotebookHeading::SavedLegacyText => {
+                        include_bytes!("../../../../tests/fixtures/native-history/applied.rm")
+                            .as_slice()
+                    }
+                    _ => ink.as_slice(),
+                };
+                std::fs::write(
+                    root.join(document.to_string()).join(format!("{page}.rm")),
+                    saved,
+                )?;
+                let mut png = std::io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgba8(capture)
+                    .write_to(&mut png, image::ImageFormat::Png)?;
+                if matches!(heading, NotebookHeading::SavedInk) {
+                    assert!(
+                        !test_recognizes_ordinary_page(&root, &source_facts, png.get_ref(), false)?,
+                        "the same heading ink cannot relax successor classification"
+                    );
+                }
+                native.declare_displayed_writer_png(png.get_ref());
+                Ok(root)
+            })
+            .transpose()?;
         let (observed_open_page, switch) = native.opened_page_probe();
         let removed = saved_readback == Some(SavedReadback::DestinationDeleted);
         let observed_removal = switch.with_file_name("observed-source-after-removal");
@@ -3085,6 +3164,7 @@ fn check_ordinary_submissions(
             conversation: was_classified.clone(),
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
+            ordinary_source_fixture,
             unwritten_scene_root: (saved_readback == Some(SavedReadback::FirstSceneAbsent))
                 .then(|| base.join("stock-notebook")),
             leave_on_recovery_rejection: (interrupted_binding && switch_page)
@@ -3203,6 +3283,29 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        let result = if matches!(notebook_heading, Some(NotebookHeading::SavedInk)) {
+            result.context("saved top ink should open the conversation before the model")?;
+            Ok(())
+        } else {
+            result
+        };
+        if matches!(
+            notebook_heading,
+            Some(NotebookHeading::UnsavedOverlay | NotebookHeading::SavedLegacyText)
+        ) {
+            let error = result.expect_err("ambiguous notebook heading must refuse placement");
+            assert!(
+                format!("{error:#}").contains("Buddy page opening: Unresolved"),
+                "{error:#}"
+            );
+            assert_eq!(steps.get(), 0);
+            assert!(!observed_open_page.exists());
+            assert!(written.borrow().is_empty());
+            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            drop((service, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if let Some(SubmissionFailure::InterruptBeforeBinding { edited }) = failure {
             let interruption = result.expect_err("the first submission was interrupted");
             assert!(

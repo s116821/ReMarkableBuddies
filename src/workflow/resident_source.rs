@@ -4086,6 +4086,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         early_source: Option<(ReaderFacts, Rc<RefCell<Option<String>>>)>,
         #[cfg(feature = "installed-resident-output")]
+        ordinary_source_fixture: Option<PathBuf>,
+        #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         leave_on_recovery_rejection: Option<(PathBuf, [ConversationId; 2])>,
@@ -4544,6 +4546,14 @@ pub(crate) mod tests {
                     || (self.unwritten_scene_root.is_some() && source.page() == _facts.page())
                 {
                     *captured.borrow_mut() = Some(crate::storage::digest(_pixels));
+                    if let Some(root) = &self.ordinary_source_fixture {
+                        use super::super::resident_output::development::test_recognizes_ordinary_page;
+                        if !test_recognizes_ordinary_page(root, _facts, _pixels, true)
+                            .unwrap_or(false)
+                        {
+                            return Ok(PageUse::Unresolved);
+                        }
+                    }
                     return Ok(PageUse::ConfirmedNonBuddy);
                 }
                 return Ok(PageUse::RelevantBuddy);

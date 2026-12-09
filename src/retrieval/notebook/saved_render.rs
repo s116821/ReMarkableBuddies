@@ -35,6 +35,24 @@ pub(crate) struct SavedPage<'a> {
     pub template_png: Option<&'a [u8]>,
 }
 
+#[cfg(feature = "installed-resident-output")]
+pub(crate) fn render_saved_blank_page(bytes: &[u8]) -> Result<image::RgbaImage> {
+    let (scene, height) = saved_scene(bytes)?;
+    ensure!(
+        height == DEFAULT_HEIGHT,
+        "saved scene extends outside the portrait page"
+    );
+    let png = remarkable_rm::render_page(
+        &scene,
+        RenderOptions {
+            width: DEFAULT_WIDTH,
+            height,
+        },
+    )?;
+    ensure!(png.len() <= MAX_PNG, "saved notebook PNG budget exceeded");
+    Ok(image::load_from_memory(&png)?.into_rgba8())
+}
+
 #[derive(Default)]
 pub(crate) struct NotebookRaster {
     originals: Vec<(Uuid, Vec<u8>)>,

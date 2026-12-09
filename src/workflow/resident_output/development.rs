@@ -35,6 +35,8 @@ pub(in crate::workflow) const UNWRITTEN_SCENE: &str = "installed-unwritten-scene
 const SCENE_LIMIT: u64 = 16 * 1024 * 1024;
 const KEYBOARD_MAX_CHARACTERS: usize = 512;
 const NATIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
+const HEADING_ROWS: std::ops::Range<u32> = 110..330;
+const HEADING_COLUMNS: std::ops::Range<u32> = 200..1240;
 pub(crate) const REPEAT_PROFILE: &str =
     "40b1ddfc7a85d856e8c0091f136196f57dbdef99df29886bcca0947911d68070";
 pub(crate) const REPEAT_ADAPTER: &str =
@@ -44,6 +46,11 @@ fn hex(bytes: &[u8]) -> String {
 }
 fn stored(id: remarkable_open_sdk::Uuid) -> Uuid {
     Uuid::from_bytes(*id.as_bytes())
+}
+
+fn blank_pixel(pixel: &image::Rgba<u8>) -> bool {
+    let [red, green, blue, alpha] = pixel.0;
+    alpha == 255 && red >= 245 && green >= 245 && blue >= 245
 }
 
 #[cfg(all(test, feature = "installed-resident-output"))]
@@ -95,6 +102,25 @@ pub(in crate::workflow) fn test_recovered_notebook_revision(
         facts,
         (metadata.uid(), metadata.gid()),
         true,
+    )
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_recognizes_ordinary_page(
+    root: &Path,
+    facts: &ReaderFacts,
+    pixels: &[u8],
+    acquired_source: bool,
+) -> Result<bool> {
+    let metadata = std::fs::metadata(root)?;
+    NativeOutputBackend::recognizes_ordinary_page(
+        root,
+        (metadata.uid(), metadata.gid()),
+        None,
+        acquired_source,
+        facts,
+        image::load_from_memory(pixels)?,
+        false,
     )
 }
 #[derive(Deserialize)]
@@ -583,16 +609,21 @@ impl NativeOutputBackend {
     }
 
     fn recognizes_ordinary_page(
-        &self,
+        root: &Path,
+        owner: (u32, u32),
+        plan: Option<&Plan>,
+        acquired_source: bool,
         facts: &ReaderFacts,
         capture: image::DynamicImage,
         blank_start_source: bool,
     ) -> Result<bool> {
-        let root = Path::new("/home/root/.local/share/remarkable/xochitl");
         let content_path = root.join(format!("{}.content", facts.page().document));
-        let raw = Self::read_native_file(&content_path, 1024 * 1024)?;
+        let read = |path: &Path, limit| {
+            Self::read_native_asset(path, limit, owner, false)?.context("native asset missing")
+        };
+        let raw = read(&content_path, 1024 * 1024)?;
         let content = crate::config::inspection::strict_json(&raw)?;
-        let Some(page) = source_page::ordinary_page(&content, facts, self.plan.is_none())? else {
+        let Some(page) = source_page::ordinary_page(&content, facts, plan.is_none())? else {
             return Ok(false);
         };
         if (capture.width(), capture.height()) != (1404, 1872) {
@@ -601,56 +632,88 @@ impl NativeOutputBackend {
         let image = capture.into_rgba8();
         // Cover both observed heading positions independently of the toolbar/footer.
         let clear = |top, bottom| {
-            (top..bottom).all(|y| {
-                (200..1240).all(|x| {
-                    let [r, g, b, a] = image.get_pixel(x, y).0;
-                    a == 255 && r >= 245 && g >= 245 && b >= 245
-                })
-            })
+            (top..bottom).all(|y| HEADING_COLUMNS.all(|x| blank_pixel(image.get_pixel(x, y))))
         };
+        let heading_clear = clear(HEADING_ROWS.start, HEADING_ROWS.end);
+        let allow_saved_heading = cfg!(feature = "installed-resident-output")
+            && plan.is_none()
+            && acquired_source
+            && !blank_start_source;
         use source_page::OrdinaryPage;
+        let scene = Self::scene_path(root, facts);
         let ordinary = match page {
-            OrdinaryPage::Notebook
-                if self
-                    .plan
-                    .as_ref()
-                    .is_none_or(|plan| plan.recognize_plain_notebook) =>
-            {
-                let allow_missing_ink = blank_start_source && clear(110, 1720);
-                clear(110, 330) && Self::stable_ink_only(facts, allow_missing_ink)?
+            OrdinaryPage::Notebook if plan.is_none_or(|plan| plan.recognize_plain_notebook) => {
+                match (heading_clear, allow_saved_heading) {
+                    (true, _) => {
+                        let allow_missing_ink = blank_start_source && clear(110, 1720);
+                        Self::stable_ink_only(&scene, owner, allow_missing_ink, |_| Ok(true))?
+                    }
+                    #[cfg(feature = "installed-resident-output")]
+                    (false, true) => Self::stable_ink_only(&scene, owner, false, |saved| {
+                        Self::heading_matches_saved_ink(&image, saved)
+                    })?,
+                    (false, _) => false,
+                }
             }
             OrdinaryPage::OriginalPdf | OrdinaryPage::InsertedPdfNote
-                if self
-                    .plan
-                    .as_ref()
-                    .is_none_or(|plan| plan.recognize_original_pdf) =>
+                if plan.is_none_or(|plan| plan.recognize_original_pdf) =>
             {
                 let allow_missing_ink = page == OrdinaryPage::OriginalPdf;
                 // A stock inserted note also needs a clear header, visible body marks and saved ink.
-                if !allow_missing_ink && (!clear(110, 330) || clear(330, 1720)) {
+                if !allow_missing_ink && (!heading_clear || clear(330, 1720)) {
                     return Ok(false);
                 }
-                let check_ink = || Self::stable_ink_only(facts, allow_missing_ink);
-                if self.plan.is_none() {
+                let check_ink =
+                    || Self::stable_ink_only(&scene, owner, allow_missing_ink, |_| Ok(true));
+                if plan.is_none() {
                     crate::workflow::resident_source::original_pdf::confirms_installed_pdf_page(
                         facts, check_ink,
                     )?
                 } else {
                     let path = root.join(format!("{}.pdf", facts.page().document));
-                    let pdf = Self::read_native_file(&path, 16 * 1024 * 1024)?;
+                    let pdf = read(&path, 16 * 1024 * 1024)?;
                     pdf.starts_with(b"%PDF-")
                         && check_ink()?
-                        && pdf == Self::read_native_file(&path, 16 * 1024 * 1024)?
+                        && pdf == read(&path, 16 * 1024 * 1024)?
                 }
             }
             _ => false,
         };
-        Ok(ordinary && raw == Self::read_native_file(&content_path, 1024 * 1024)?)
+        Ok(ordinary && raw == read(&content_path, 1024 * 1024)?)
     }
 
-    fn stable_ink_only(facts: &ReaderFacts, allow_missing: bool) -> Result<bool> {
-        let read = || match Self::page_file(facts) {
-            Ok(bytes) => Ok(Some(bytes)),
+    #[cfg(feature = "installed-resident-output")]
+    fn heading_matches_saved_ink(image: &image::RgbaImage, scene: &[u8]) -> Result<bool> {
+        use crate::retrieval::notebook::saved_render::render_saved_blank_page;
+
+        let saved = render_saved_blank_page(scene)?;
+        // Corroborate both masks in the same portrait coordinates. A one-pixel
+        // edge allowance covers raster antialiasing without translating ink.
+        let nearby_ink = |raster: &image::RgbaImage, x, y| {
+            (y - 1..=y + 1)
+                .any(|row| (x - 1..=x + 1).any(|col| !blank_pixel(raster.get_pixel(col, row))))
+        };
+        Ok(HEADING_ROWS.all(|y| {
+            HEADING_COLUMNS.all(|x| {
+                let live = image.get_pixel(x, y);
+                let saved_ink = !blank_pixel(saved.get_pixel(x, y));
+                live[3] == 255
+                    && match (!blank_pixel(live), saved_ink) {
+                        (true, false) => nearby_ink(&saved, x, y),
+                        (false, true) => nearby_ink(image, x, y),
+                        _ => true,
+                    }
+            })
+        }))
+    }
+
+    fn stable_ink_only(
+        path: &Path,
+        owner: (u32, u32),
+        allow_missing: bool,
+        corroborate: impl FnOnce(&[u8]) -> Result<bool>,
+    ) -> Result<bool> {
+        let read = || match Self::read_native_asset(path, SCENE_LIMIT, owner, false) {
             Err(error)
                 if allow_missing
                     && error
@@ -659,11 +722,11 @@ impl NativeOutputBackend {
             {
                 Ok(None)
             }
-            Err(error) => Err(error),
+            other => other,
         };
         let scene = read()?;
         if let Some(bytes) = &scene {
-            if !crate::device::native_text::recognizes_ink_only(bytes)? {
+            if !crate::device::native_text::recognizes_ink_only(bytes)? || !corroborate(bytes)? {
                 return Ok(false);
             }
         }
@@ -1277,12 +1340,19 @@ impl ResidentOutputBackend for NativeOutputBackend {
             let ordinary = matches!(
                 association,
                 HistoricalPageAssociationInspection::Unresolved(BindingMissing)
-            ) && self
-                .recognizes_ordinary_page(facts, capture, blank_start_source)
-                .unwrap_or_else(|error| {
-                    log::info!("Native page recognition refused: {error:#}");
-                    false
-                });
+            ) && Self::recognizes_ordinary_page(
+                Path::new(NATIVE_ROOT),
+                (0, 0),
+                plan,
+                self.original.as_ref() == Some(facts),
+                facts,
+                capture,
+                blank_start_source,
+            )
+            .unwrap_or_else(|error| {
+                log::info!("Native page recognition refused: {error:#}");
+                false
+            });
             progress()?;
             self.pin.current()?;
             if ordinary {
