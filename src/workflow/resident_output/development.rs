@@ -634,7 +634,7 @@ impl NativeOutputBackend {
         let clear = |top, bottom| {
             (top..bottom).all(|y| HEADING_COLUMNS.all(|x| blank_pixel(image.get_pixel(x, y))))
         };
-        let heading_clear = clear(HEADING_ROWS.start, HEADING_ROWS.end);
+        let heading_clear = || clear(HEADING_ROWS.start, HEADING_ROWS.end);
         let allow_saved_heading = cfg!(feature = "installed-resident-output")
             && plan.is_none()
             && acquired_source
@@ -643,7 +643,7 @@ impl NativeOutputBackend {
         let scene = Self::scene_path(root, facts);
         let ordinary = match page {
             OrdinaryPage::Notebook if plan.is_none_or(|plan| plan.recognize_plain_notebook) => {
-                match (heading_clear, allow_saved_heading) {
+                match (heading_clear(), allow_saved_heading) {
                     (true, _) => {
                         let allow_missing_ink = blank_start_source && clear(110, 1720);
                         Self::stable_ink_only(&scene, owner, allow_missing_ink, |_| Ok(true))?
@@ -660,7 +660,7 @@ impl NativeOutputBackend {
             {
                 let allow_missing_ink = page == OrdinaryPage::OriginalPdf;
                 // A stock inserted note also needs a clear header, visible body marks and saved ink.
-                if !allow_missing_ink && (!heading_clear || clear(330, 1720)) {
+                if !allow_missing_ink && (!heading_clear() || clear(330, 1720)) {
                     return Ok(false);
                 }
                 let check_ink =
