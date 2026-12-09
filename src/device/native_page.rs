@@ -472,6 +472,50 @@ pub fn observed_candidate(root: &Path, settings: &Path, session: String) -> Resu
     Ok(result)
 }
 
+/// The request guard identifies this exact visit. A sparse or scrolled screenshot
+/// alone cannot establish that the unbound successor has no handwriting or text.
+#[cfg(target_os = "linux")]
+pub(super) fn prepared_scene_is_empty(root: &Path, owner: &Owner) -> Result<bool> {
+    ensure!(
+        uuid(&owner.document) && uuid(&owner.page),
+        "Invalid page identity"
+    );
+    let path = root
+        .join(&owner.document)
+        .join(format!("{}.rm", owner.page));
+    match bounded(&path, 16 * 1024 * 1024) {
+        Ok(scene) => super::native_text::recognizes_empty_scene(&scene),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            let table: Value = serde_json::from_slice(&bounded(
+                &root.join(format!("{}.content", owner.document)),
+                META_LIMIT,
+            )?)?;
+            if table["fileType"] != "notebook" {
+                return Ok(false);
+            }
+            let rows = table["cPages"]["pages"]
+                .as_array()
+                .context("Missing page table")?;
+            let mut matching = rows
+                .iter()
+                .filter(|row| row["id"].as_str() == Some(owner.page.as_str()));
+            let Some(row) = matching.next() else {
+                return Ok(false);
+            };
+            Ok(matching.next().is_none()
+                && row["template"]["value"] == "Blank"
+                && row.get("redir").is_none()
+                && row.get("deleted").is_none_or(|v| v["value"] == false)
+                && !path.try_exists()?)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn load_selected(root: &Path, session: String, selected: &(String, usize)) -> Result<PageState> {
     ensure!(!session.is_empty(), "Missing native process identity");
     let meta_path = root.join(format!("{}.metadata", selected.0));

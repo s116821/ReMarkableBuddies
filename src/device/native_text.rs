@@ -362,11 +362,7 @@ pub(crate) fn recognizes_ink_only(bytes: &[u8]) -> Result<bool> {
     Ok(parse_page(bytes, false)?.is_none())
 }
 
-#[cfg(all(
-    target_os = "linux",
-    feature = "development-resident-bootstrap",
-    feature = "development-input-diagnostics"
-))]
+#[cfg(target_os = "linux")]
 pub(crate) fn recognizes_empty_scene(bytes: &[u8]) -> Result<bool> {
     Ok(parse_page(bytes, true)?.is_none())
 }

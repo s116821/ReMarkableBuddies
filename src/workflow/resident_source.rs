@@ -340,7 +340,7 @@ impl ResidentSourceOwner {
         self.selection.has_installed_output()
     }
 
-    /// An unbound final page has no successor to reuse or adopt. The original
+    /// An unbound final page has no successor to reuse. The original
     /// operation can block insertion even when it belongs to another notebook.
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn blocked_unbound_insertion(&self) -> Option<OperationId> {
@@ -717,7 +717,6 @@ impl ResidentSourceOwner {
         blank_start_source: bool,
         retained: Option<&remarkable_open_sdk::native_adapter::HistoricalCapture>,
         end: Instant,
-        before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::resident_output::PageUse> {
         let runtime = self.session.as_ref().unwrap().identity();
         let fresh;
@@ -731,7 +730,7 @@ impl ResidentSourceOwner {
             fresh = self.output_capture(health, expected, end)?;
             &fresh
         };
-        let mut role = backend.classify(
+        backend.classify(
             ledger,
             conversation,
             &runtime,
@@ -740,34 +739,7 @@ impl ResidentSourceOwner {
             blank_start_source,
             end,
             &mut || admitted_progress(end, || self.progress(health)),
-        )?;
-        if role == super::resident_output::PageUse::LegacyBuddy {
-            admitted_progress(end, || self.progress(health))?;
-            before_effect()?;
-            admitted_progress(end, || self.progress(health))?;
-            if !backend.adopt(ledger, conversation, &runtime, expected, end)? {
-                return Ok(super::resident_output::PageUse::Unresolved);
-            }
-            admitted_progress(end, || self.progress(health))?;
-            let fresh = self.output_observe(health, end)?;
-            super::resident_output::exact(&fresh, expected)?;
-            let image = self.output_capture(health, expected, end)?;
-            role = backend.classify(
-                ledger,
-                conversation,
-                &runtime,
-                expected,
-                &image,
-                blank_start_source,
-                end,
-                &mut || admitted_progress(end, || self.progress(health)),
-            )?;
-            ensure!(
-                role == super::resident_output::PageUse::RelevantBuddy,
-                "adoption did not produce qualified relevance"
-            );
-        }
-        Ok(role)
+        )
     }
     fn output_navigate(
         &mut self,
@@ -884,7 +856,6 @@ impl ResidentSourceOwner {
             blank_start_source,
             retained,
             end,
-            before_effect,
         )?;
         let mut newly_created = false;
         let target = if current == PageUse::RelevantBuddy {
@@ -920,7 +891,6 @@ impl ResidentSourceOwner {
                     false,
                     None,
                     end,
-                    before_effect,
                 )?;
                 if role == PageUse::RelevantBuddy {
                     reuse = Some(expected);
@@ -2109,17 +2079,6 @@ mod tests {
             } else {
                 PageUse::Unresolved
             })
-        }
-
-        fn adopt(
-            &mut self,
-            _: &Ledger,
-            _: ConversationId,
-            _: &RuntimeIdentity,
-            _: &ReaderFacts,
-            _: Instant,
-        ) -> Result<bool> {
-            panic!("unexpected adoption");
         }
 
         fn navigate(

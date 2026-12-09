@@ -565,7 +565,7 @@ saved a draft answer in its own history. Buddy records failures in its log and
 leaves status marks off the source page.
 
 - **Automatic page insertion.** If Buddy reports an unconfirmed insertion, stop there and keep the original notebook and Buddy history. The saved page order and original request let the operator check what happened. Repeating the hold cannot confirm the earlier insertion.
-- **Manual workflow.** Check how Buddy classified the next page in its log (`Blank`, `ExistingQA` or `Invalid`). Use the manual setup above if the next page contains unrelated content.
+- **Manual workflow.** Check how Buddy classified the next page in its log (`Blank` or `Invalid`). Use the manual setup above if the next page contains unrelated content.
 
 ### Debug Mode
 Enable debug dumps to troubleshoot rendering issues:
@@ -602,45 +602,6 @@ scp RM2:/tmp/reader-buddy-*.png .
 scp RM2:/tmp/reader-buddy-*.png ~/debug/
 ```
 
-### Downloading Temp and Cache Files for Debugging
-
-For deeper debugging, you can copy all temp files and cache data to your local machine:
-
-**Temp files** (`/tmp/`) contain:
-- `reader-buddy-screenshot-*.png` - Screenshots captured during execution
-- `reader-buddy-erase-mask-*.png` - Erase mask visualizations
-- Other runtime debug files
-
-**Cache files** (`/var/cache/reader-buddy/`) contain:
-- Header pattern used for answer page detection
-- Other cached recognition data
-
-#### Windows (PowerShell)
-
-```powershell
-# Copy all temp files to Downloads folder
-scp RM2:/tmp/reader-buddy-* $env:USERPROFILE\Downloads\
-
-# Copy entire cache directory to Downloads folder
-scp -r RM2:/var/cache/reader-buddy $env:USERPROFILE\Downloads\
-
-# Copy both temp and cache in one session
-scp RM2:/tmp/reader-buddy-* $env:USERPROFILE\Downloads\; scp -r RM2:/var/cache/reader-buddy $env:USERPROFILE\Downloads\
-```
-
-#### Linux/Mac
-
-```bash
-# Copy all temp files to Downloads folder
-scp RM2:/tmp/reader-buddy-* ~/Downloads/
-
-# Copy entire cache directory to Downloads folder
-scp -r RM2:/var/cache/reader-buddy ~/Downloads/
-
-# Copy both temp and cache in one session
-scp RM2:/tmp/reader-buddy-* ~/Downloads/ && scp -r RM2:/var/cache/reader-buddy ~/Downloads/
-```
-
 **Tip**: Enable `READER_BUDDY_DEBUG_DUMP=true` only when collecting local diagnostic images. Default debug logs can include document/model text; review logs before sharing.
 
 ## Cleanup and Uninstall
@@ -661,26 +622,10 @@ ssh RM2
 rm -f /tmp/reader-buddy-*.png
 ```
 
-### Clearing the cache
-
-Reader Buddy stores cached data in `/var/cache/reader-buddy/`, including the header pattern used to recognize existing answer pages across service restarts.
-
-**When to clear the cache:**
-- If answer page detection stops working correctly
-- After changing the "=== Reader Buddy Answers ===" header format
-- To force Reader Buddy to re-learn what an answer page looks like
-
-```bash
-ssh RM2
-rm -rf /var/cache/reader-buddy/
-```
-
-After clearing the cache, the next blank page you use will become the new reference pattern.
-
 ### Complete cleanup (all at once)
 
 ```bash
-ssh RM2 "rm -f /opt/bin/reader-buddy /tmp/reader-buddy-*.png && rm -rf /var/cache/reader-buddy/"
+ssh RM2 "rm -f /opt/bin/reader-buddy /tmp/reader-buddy-*.png"
 ```
 
 ### Stopping a running instance
