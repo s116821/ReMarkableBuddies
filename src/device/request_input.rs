@@ -263,11 +263,11 @@ impl RequestInput {
         first_swipe: bool,
         effect: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        use super::stock_notebook::StockAppendBeforeDispatch;
+        use super::stock_notebook::StockSwipeBeforeDispatch;
 
         self.require_quiet().map_err(|error| {
             if first_swipe && !self.lost {
-                error.context(StockAppendBeforeDispatch)
+                error.context(StockSwipeBeforeDispatch)
             } else {
                 error
             }
@@ -281,7 +281,7 @@ impl RequestInput {
             let sent = effect();
             if sent
                 .as_ref()
-                .is_err_and(|error| error.is::<StockAppendBeforeDispatch>())
+                .is_err_and(|error| error.is::<StockSwipeBeforeDispatch>())
             {
                 self.observer.abandon_unstarted_swipe()?;
                 // The original observer must still detect dropped or foreign
@@ -294,7 +294,7 @@ impl RequestInput {
         })();
         if result
             .as_ref()
-            .is_err_and(|error| !error.is::<StockAppendBeforeDispatch>())
+            .is_err_and(|error| !error.is::<StockSwipeBeforeDispatch>())
         {
             self.record_interruption(Interruption::InputLost);
             self.lost = true;

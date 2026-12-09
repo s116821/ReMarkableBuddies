@@ -2436,6 +2436,7 @@ enum SubmissionFailure {
     OpeningRefused,
     NotebookHeading(NotebookHeading),
     StockAssignedPage(StockOpening),
+    StockAdjacentPage { reject_after_visit: bool },
     InterruptBeforeBinding { edited: bool },
     DepartAfterOpening,
     Provider(usize),
@@ -2655,6 +2656,25 @@ fn installed_reader_checks_the_stock_assigned_page_before_the_model() -> Result<
                 false,
                 false,
                 Some(SubmissionFailure::StockAssignedPage(opening)),
+                None,
+            )
+        }),
+        false,
+        None,
+    )
+}
+
+#[test]
+fn installed_reader_stock_adjacent_navigation_requires_a_binding_and_waits_for_selection(
+) -> Result<()> {
+    check_ordinary_submissions(
+        [(true, false), (false, false), (true, true)].map(|(reuse, reject_after_visit)| {
+            (
+                None,
+                Submission::Reader,
+                reuse,
+                false,
+                Some(SubmissionFailure::StockAdjacentPage { reject_after_visit }),
                 None,
             )
         }),
@@ -3040,6 +3060,13 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::StockAssignedPage(_)) => Some(NotebookHeading::SavedInk),
             _ => None,
         };
+        let stock_adjacent = matches!(failure, Some(SubmissionFailure::StockAdjacentPage { .. }));
+        let reject_stock_neighbor = matches!(
+            failure,
+            Some(SubmissionFailure::StockAdjacentPage {
+                reject_after_visit: true
+            })
+        );
         let stock_assigned = match failure {
             Some(SubmissionFailure::StockAssignedPage(opening)) => Some(opening),
             _ => None,
@@ -3100,7 +3127,7 @@ fn check_ordinary_submissions(
                 document: document_key,
                 page: source_key,
             },
-            if legacy_answer_binding {
+            if legacy_answer_binding || stock_adjacent {
                 vec![source_key, buddy_key]
             } else {
                 vec![source_key]
@@ -3219,6 +3246,8 @@ fn check_ordinary_submissions(
                 revisited_order.push(ConversationId::new_v4());
             }
             native.declare_source_order(&revisited_order);
+        } else if stock_adjacent {
+            native.declare_source_order(&[page, buddy]);
         }
         let case = format!(
             "only mode={only_mode:?}, reuse={reuse}, switch={switch_page}, failure={failure:?}, after oversized={after_oversized:?}, saved readback={saved_readback:?}"
@@ -3266,6 +3295,7 @@ fn check_ordinary_submissions(
             _ => Rc::new(RefCell::new(Vec::new())),
         });
         let source_digest = Rc::new(RefCell::new(None));
+        let stock_navigation = stock_adjacent.then(|| Rc::new(RefCell::new(Vec::new())));
         let mut backend = RecognitionProbe {
             conversation: was_classified.clone(),
             confirmed_source: true,
@@ -3279,6 +3309,8 @@ fn check_ordinary_submissions(
                 )
             }),
             stock_content_after_append,
+            stock_navigation: stock_navigation.clone(),
+            reject_stock_neighbor,
             unwritten_scene_root: matches!(saved_readback, Some(SavedReadback::FirstScene(_)))
                 .then(|| base.join("stock-notebook")),
             first_scene_save: saved_readback.and_then(|readback| match readback {
@@ -3287,10 +3319,12 @@ fn check_ordinary_submissions(
             }),
             leave_on_recovery_rejection: (interrupted_binding && switch_page)
                 .then(|| (switch.clone(), [other_document, other_page])),
-            successor: (reuse || resume_unwritten || interrupted_binding).then(|| SuccessorProbe {
-                position: position.clone(),
-                interrupt_restore: false,
-            }),
+            successor: (reuse || stock_adjacent || resume_unwritten || interrupted_binding).then(
+                || SuccessorProbe {
+                    position: position.clone(),
+                    interrupt_restore: false,
+                },
+            ),
             rendered_text: Some(written.clone()),
             saved_reader_scene: scene.clone(),
             fail_after_answer_input: uncertain_answer,
@@ -3401,6 +3435,40 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if let Some(navigation) = stock_navigation {
+            use remarkable_open_sdk::navigation::LogicalDirection::{Next, Previous};
+            assert!(!store.paths.data.join("stock-notebook-append").exists());
+            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            let lag_log = position.with_file_name("stock-selection-lagged");
+            if !reuse || reject_stock_neighbor {
+                let error = result.expect_err("a rejected successor cannot open a conversation");
+                let outcome = if reject_stock_neighbor {
+                    assert_eq!(navigation.borrow().as_slice(), &[Next, Previous]);
+                    assert_eq!(
+                        std::fs::read_to_string(lag_log)?,
+                        format!("{page}\n{buddy}\n")
+                    );
+                    "Unresolved"
+                } else {
+                    assert!(navigation.borrow().is_empty());
+                    assert!(!lag_log.exists());
+                    "Unavailable"
+                };
+                assert!(
+                    format!("{error:#}").contains(&format!("Buddy page opening: {outcome}")),
+                    "{error:#}"
+                );
+                assert!(!position.exists(), "the source must remain selected");
+                assert_eq!(steps.get(), 0);
+                assert!(written.borrow().is_empty());
+                drop((service, ledger, store));
+                std::fs::remove_dir_all(base)?;
+                continue;
+            }
+            assert_eq!(navigation.borrow().as_slice(), &[Next]);
+            assert_eq!(std::fs::read_to_string(lag_log)?, format!("{page}\n"));
+            assert!(position.exists());
+        }
         if let Some(
             opening @ (StockOpening::Unobserved
             | StockOpening::Occupied

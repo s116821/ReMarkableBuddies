@@ -23,7 +23,7 @@ use super::{
     },
 };
 #[cfg(feature = "installed-resident-output")]
-use crate::device::stock_notebook::StockAppendBeforeDispatch;
+use crate::device::stock_notebook::StockSwipeBeforeDispatch;
 use crate::{
     conversation::ResidentSourceCapture,
     device::request_input::{InputProgress, ReleasedReaderInput, RequestInput, ResidentGesture},
@@ -1586,30 +1586,90 @@ impl ResidentSourceOwner {
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        source: &ReaderFacts,
         direction: remarkable_open_sdk::navigation::LogicalDirection,
         end: Instant,
         before_effect: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<ReaderFacts> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::navigation::LogicalDirection;
+
+        // Never navigate backward from a page the user reached independently.
+        if direction == LogicalDirection::Previous {
+            exact(&self.output_observe(health, end)?, source)?;
+        }
         admitted_progress(end, || self.progress(health))?;
         before_effect()?;
         admitted_progress(end, || self.progress(health))?;
+        #[cfg(feature = "installed-resident-output")]
+        let stock_target = if backend.uses_stock_notebook_navigation()? {
+            let index = source
+                .order()
+                .iter()
+                .position(|page| *page == source.page().page)
+                .context("stock navigation source missing from order")?;
+            let page = match direction {
+                LogicalDirection::Next => source.order().get(index + 1),
+                LogicalDirection::Previous => {
+                    index.checked_sub(1).and_then(|i| source.order().get(i))
+                }
+            }
+            .copied()
+            .context("stock navigation requires an existing adjacent page")?;
+            if direction == LogicalDirection::Next {
+                // Classification may have taken time since the original Observe.
+                exact(&self.output_observe(health, end)?, source)?;
+            }
+            Some(
+                ReaderFacts::new(
+                    remarkable_open_sdk::PageKey {
+                        document: source.page().document,
+                        page,
+                    },
+                    source.order().to_vec(),
+                )
+                .map_err(|error| anyhow::anyhow!("adjacent stock target facts: {error:?}"))?,
+            )
+        } else {
+            None
+        };
         let runtime = self.session.as_ref().unwrap().identity();
         let old = self
             .input
             .take()
             .context("resident navigation guard absent")?;
-        let result = backend.navigate(old, direction, &runtime, end, &mut || {
-            admitted_progress(end, || self.progress(health))
-        });
+        let mut pulse = || admitted_progress(end, || self.progress(health));
+        #[cfg(feature = "installed-resident-output")]
+        let result = if stock_target.is_some() {
+            backend.navigate_stock_adjacent(old, source, direction, &runtime, end, &mut pulse)
+        } else {
+            backend.navigate(old, direction, &runtime, end, &mut pulse)
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
+        let result = backend.navigate(old, direction, &runtime, end, &mut pulse);
         match result {
             Ok(input) => self.input = Some(input),
+            #[cfg(feature = "installed-resident-output")]
+            Err(error) if stock_target.is_some() && error.is::<StockSwipeBeforeDispatch>() => {
+                return Err(error)
+            }
             Err(error) => {
                 self.fatal = true;
                 health.poison();
                 return Err(error);
             }
         }
-        admitted_progress(end, || self.progress(health))
+        admitted_progress(end, || self.progress(health))?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(target) = stock_target {
+            return crate::device::stock_notebook::wait_for_adjacent_selection(
+                source,
+                &target,
+                end,
+                |deadline| self.output_observe(health, deadline),
+            );
+        }
+        self.output_observe(health, end)
     }
     #[allow(clippy::too_many_arguments)]
     fn return_from_neighbor(
@@ -1624,16 +1684,15 @@ impl ResidentSourceOwner {
         use super::resident_output::exact;
         use remarkable_open_sdk::navigation::LogicalDirection;
 
-        // Never navigate backward from a page the user reached independently.
-        exact(&self.output_observe(health, end)?, neighbor)?;
-        self.output_navigate(
+        let observed = self.output_navigate(
             health,
             backend,
+            neighbor,
             LogicalDirection::Previous,
             end,
             before_effect,
         )?;
-        exact(&self.output_observe(health, end)?, source)
+        exact(&observed, source)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -2058,8 +2117,15 @@ impl ResidentSourceOwner {
                 original.order().to_vec(),
             )
             .map_err(|error| anyhow::anyhow!("recovered target facts: {error:?}"))?;
-            self.output_navigate(health, backend, LogicalDirection::Next, end, before_effect)?;
-            exact(&self.output_observe(health, end)?, &expected)?;
+            let observed = self.output_navigate(
+                health,
+                backend,
+                &original,
+                LogicalDirection::Next,
+                end,
+                before_effect,
+            )?;
+            exact(&observed, &expected)?;
             let capture = self.output_capture(health, &expected, end)?;
             let binding = backend.bind_recovered_opened_page(
                 ledger,
@@ -2104,7 +2170,34 @@ impl ResidentSourceOwner {
                 .unwrap();
             let mut reuse = None;
             if let Some(next) = original.order().get(source_index + 1).copied() {
-                self.output_navigate(health, backend, LogicalDirection::Next, end, before_effect)?;
+                #[cfg(feature = "installed-resident-output")]
+                if recover_confirmed && backend.uses_stock_notebook_navigation()? {
+                    use crate::conversation::{
+                        HistoricalPageAssociationInspection::{HistoricalCandidate, Unresolved},
+                        HistoricalPageAssociationUnresolved::BindingMissing,
+                    };
+                    use crate::storage::Uuid as StoredUuid;
+
+                    // The recovery branch has already handled acknowledged insertions.
+                    // Stock cannot insert here, so only an existing binding warrants a turn.
+                    match ledger.inspect_page_association(
+                        conversation,
+                        StoredUuid::from_bytes(*original.page().document.as_bytes()),
+                        StoredUuid::from_bytes(*next.as_bytes()),
+                    )? {
+                        HistoricalCandidate(_) => {}
+                        Unresolved(BindingMissing) => return Ok(Err(Outcome::Unavailable)),
+                        Unresolved(_) => return Ok(Err(Outcome::Unresolved)),
+                    }
+                }
+                let observed = self.output_navigate(
+                    health,
+                    backend,
+                    &original,
+                    LogicalDirection::Next,
+                    end,
+                    before_effect,
+                )?;
                 let expected = ReaderFacts::new(
                     PageKey {
                         document: original.page().document,
@@ -2113,7 +2206,6 @@ impl ResidentSourceOwner {
                     original.order().to_vec(),
                 )
                 .map_err(|error| anyhow::anyhow!("target facts: {error:?}"))?;
-                let observed = self.output_observe(health, end)?;
                 exact(&observed, &expected)?;
                 let role = self.output_role(
                     health,
@@ -2186,7 +2278,7 @@ impl ResidentSourceOwner {
                         },
                     ) {
                         Ok(completion) => completion,
-                        Err(error) if error.is::<StockAppendBeforeDispatch>() => {
+                        Err(error) if error.is::<StockSwipeBeforeDispatch>() => {
                             // The normal iteration teardown releases this request.
                             // A distinct hold may use a fresh input observer.
                             return Err(error);
@@ -2270,14 +2362,14 @@ impl ResidentSourceOwner {
                             anyhow::anyhow!("source facts after insertion: {error:?}")
                         })?;
                     exact(&observed, &source_after)?;
-                    self.output_navigate(
+                    let observed = self.output_navigate(
                         health,
                         backend,
+                        &source_after,
                         LogicalDirection::Next,
                         end,
                         before_effect,
                     )?;
-                    let observed = self.output_observe(health, end)?;
                     exact(&observed, &expected)?;
                 }
                 expected
@@ -4167,6 +4259,10 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         stock_notebook_page: Option<(PathBuf, Uuid, bool)>,
         #[cfg(feature = "installed-resident-output")]
+        stock_navigation: Option<Rc<RefCell<Vec<LogicalDirection>>>>,
+        #[cfg(feature = "installed-resident-output")]
+        reject_stock_neighbor: bool,
+        #[cfg(feature = "installed-resident-output")]
         stock_content_after_append: Option<(PathBuf, Vec<u8>)>,
         #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
@@ -4657,7 +4753,7 @@ pub(crate) mod tests {
 
         fn classify(
             &mut self,
-            _: &Ledger,
+            _ledger: &Ledger,
             conversation: ConversationId,
             _: &RuntimeIdentity,
             _facts: &ReaderFacts,
@@ -4681,6 +4777,21 @@ pub(crate) mod tests {
                             return Ok(PageUse::Unresolved);
                         }
                     }
+                    return Ok(PageUse::ConfirmedNonBuddy);
+                }
+                if self.reject_stock_neighbor {
+                    return Ok(PageUse::Unresolved);
+                }
+                if self.stock_navigation.is_some()
+                    && !matches!(
+                        _ledger.inspect_page_association(
+                            conversation,
+                            ConversationId::from_bytes(*_facts.page().document.as_bytes()),
+                            ConversationId::from_bytes(*_facts.page().page.as_bytes()),
+                        )?,
+                        crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(_)
+                    )
+                {
                     return Ok(PageUse::ConfirmedNonBuddy);
                 }
                 return Ok(PageUse::RelevantBuddy);
@@ -4708,7 +4819,7 @@ pub(crate) mod tests {
 
         #[cfg(feature = "installed-resident-output")]
         fn uses_stock_notebook_navigation(&self) -> Result<bool> {
-            Ok(self.stock_notebook_page.is_some())
+            Ok(self.stock_notebook_page.is_some() || self.stock_navigation.is_some())
         }
 
         #[cfg(feature = "installed-resident-output")]
@@ -4731,6 +4842,33 @@ pub(crate) mod tests {
                 std::fs::write(selection, page.to_string())?;
             }
             Ok((input, *page))
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn navigate_stock_adjacent(
+            &mut self,
+            input: RequestInput,
+            source: &ReaderFacts,
+            direction: LogicalDirection,
+            runtime: &RuntimeIdentity,
+            end: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<RequestInput> {
+            self.stock_navigation
+                .as_ref()
+                .context("unexpected stock swipe")?
+                .borrow_mut()
+                .push(direction);
+            let input = self.navigate(input, direction, runtime, end, progress)?;
+            let probe = self
+                .successor
+                .as_ref()
+                .context("stock navigation fixture absent")?;
+            std::fs::write(
+                probe.position.with_file_name("stock-selection-lag"),
+                source.page().page.to_string(),
+            )?;
+            Ok(input)
         }
 
         fn navigate(

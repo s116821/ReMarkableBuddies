@@ -3,7 +3,7 @@ mod source_page;
 
 use super::*;
 #[cfg(feature = "installed-resident-output")]
-use crate::device::stock_notebook::StockAppendBeforeDispatch;
+use crate::device::stock_notebook::StockSwipeBeforeDispatch;
 use crate::workflow::resident_supervisor::recovery::activation::InstalledOutput;
 use crate::{
     conversation::{
@@ -603,20 +603,20 @@ impl NativeOutputBackend {
         {
             return Err(
                 anyhow::anyhow!("stock append requires the original Blank notebook")
-                    .context(StockAppendBeforeDispatch),
+                    .context(StockSwipeBeforeDispatch),
             );
         }
 
         let path = Self::scene_path(root, source);
         let Some((file, before)) = Self::open_native_asset(&path, SCENE_LIMIT, owner, true)? else {
             return Err(anyhow::anyhow!("saved stock source scene missing")
-                .context(StockAppendBeforeDispatch));
+                .context(StockSwipeBeforeDispatch));
         };
         let bytes = Self::read_open_native_asset(&path, SCENE_LIMIT, &file, &before)?;
         if !crate::device::native_text::recognizes_ink_only(&bytes)? {
             return Err(
                 anyhow::anyhow!("stock source scene is not recognized saved ink")
-                    .context(StockAppendBeforeDispatch),
+                    .context(StockSwipeBeforeDispatch),
             );
         }
         Ok((path, before, crate::storage::digest(&bytes)))
@@ -1561,10 +1561,16 @@ impl ResidentOutputBackend for NativeOutputBackend {
             end,
             observation,
             |input, observation, claim| {
-                crate::device::stock_notebook::swipe_next(input, end, claim, &mut || {
-                    observation.progress()?;
-                    self.pin.current()
-                })
+                crate::device::stock_notebook::swipe(
+                    input,
+                    LogicalDirection::Next,
+                    end,
+                    Some(claim),
+                    &mut || {
+                        observation.progress()?;
+                        self.pin.current()
+                    },
+                )
             },
         )?;
         ensure!(
@@ -1573,6 +1579,40 @@ impl ResidentOutputBackend for NativeOutputBackend {
             "stock source scene changed during append"
         );
         Ok(selected)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn navigate_stock_adjacent(
+        &mut self,
+        mut input: RequestInput,
+        source: &ReaderFacts,
+        direction: LogicalDirection,
+        runtime: &RuntimeIdentity,
+        end: Instant,
+        pulse: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<RequestInput> {
+        ensure!(
+            matches!(self.pin.as_ref(), OutputPin::Installed(_))
+                && self.runtime.as_ref() == Some(runtime),
+            "stock navigation requires an admitted installed Reader runtime"
+        );
+        self.pin.current()?;
+        let saved = Self::saved_page_table(Path::new(NATIVE_ROOT), source, (0, 0))?;
+        let content = crate::config::inspection::strict_json(&saved)?;
+        if content["fileType"] != "notebook"
+            || content["orientation"] != "portrait"
+            || content["zoomMode"] != "bestFit"
+        {
+            return Err(
+                anyhow::anyhow!("stock navigation requires a portrait best-fit notebook")
+                    .context(StockSwipeBeforeDispatch),
+            );
+        }
+        crate::device::stock_notebook::swipe(&mut input, direction, end, None, &mut || {
+            pulse()?;
+            self.pin.current()
+        })?;
+        Ok(input)
     }
 
     fn navigate(
@@ -2512,19 +2552,19 @@ mod tests {
             let metadata = std::fs::metadata(&root)?;
             let owner = (metadata.uid(), metadata.gid());
             let read = || NativeOutputBackend::stock_source_scene(&root, &source, owner);
-            assert!(read().unwrap_err().is::<StockAppendBeforeDispatch>());
+            assert!(read().unwrap_err().is::<StockSwipeBeforeDispatch>());
 
             let table = root.join(format!("{document}.content"));
             let saved = std::fs::read(&table)?;
             let mut unsupported: serde_json::Value = serde_json::from_slice(&saved)?;
             unsupported["orientation"] = serde_json::json!("landscape");
             std::fs::write(&table, serde_json::to_vec(&unsupported)?)?;
-            assert!(read().unwrap_err().is::<StockAppendBeforeDispatch>());
+            assert!(read().unwrap_err().is::<StockSwipeBeforeDispatch>());
             std::fs::write(&table, saved)?;
 
             let scene = NativeOutputBackend::scene_path(&root, &source);
             symlink("another-file", &scene)?;
-            assert!(!read().unwrap_err().is::<StockAppendBeforeDispatch>());
+            assert!(!read().unwrap_err().is::<StockSwipeBeforeDispatch>());
             std::fs::remove_file(&scene)?;
             let ink = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
             std::fs::write(&scene, ink)?;

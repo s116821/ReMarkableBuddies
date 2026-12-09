@@ -96,7 +96,7 @@ impl AppendClaim {
                 );
                 return Err(error
                     .context("stock append was already attempted")
-                    .context(StockAppendBeforeDispatch));
+                    .context(StockSwipeBeforeDispatch));
             }
             Err(error) => return Err(error.context("persist the one stock append attempt")),
         }
@@ -106,7 +106,7 @@ impl AppendClaim {
             fs::remove_file(&self.path).context("remove unstarted stock append claim")?;
             files::sync_dir(journal).context("retire unstarted stock append claim")?;
             self.state.set(ClaimState::Unattempted);
-            return Err(expired.context(StockAppendBeforeDispatch));
+            return Err(expired.context(StockSwipeBeforeDispatch));
         }
         self.state.set(ClaimState::Dispatched);
         Ok(())
@@ -114,15 +114,15 @@ impl AppendClaim {
 }
 
 #[derive(Debug)]
-pub(crate) struct StockAppendBeforeDispatch;
+pub(crate) struct StockSwipeBeforeDispatch;
 
-impl std::fmt::Display for StockAppendBeforeDispatch {
+impl std::fmt::Display for StockSwipeBeforeDispatch {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("stock append refused before dispatch")
+        formatter.write_str("stock swipe refused before dispatch")
     }
 }
 
-impl std::error::Error for StockAppendBeforeDispatch {}
+impl std::error::Error for StockSwipeBeforeDispatch {}
 
 pub(crate) fn matches_firmware() -> Result<bool> {
     if DeviceModel::detect() != DeviceModel::Remarkable2 {
@@ -220,7 +220,7 @@ fn open_adjacent(
         if input.integrity_lost() {
             error
         } else {
-            error.context(StockAppendBeforeDispatch)
+            error.context(StockSwipeBeforeDispatch)
         }
     })?;
 
@@ -240,8 +240,7 @@ fn open_adjacent(
         // Only the exact original live page and order permit the second swipe.
     }
 
-    let deadline = end.min(Instant::now() + NAVIGATION_SETTLE_LIMIT);
-    loop {
+    wait_for_selection(end, |deadline| {
         observation.progress()?;
         input.require_quiet()?;
         let current = observation.observe(input, deadline)?;
@@ -252,11 +251,40 @@ fn open_adjacent(
                     "live stock successor changed"
                 );
                 if selected {
-                    return Ok(page);
+                    return Ok(Some(page));
                 }
                 successor = Some(page);
             }
             None => ensure!(successor.is_none(), "live stock successor disappeared"),
+        }
+        Ok(None)
+    })
+}
+
+pub(crate) fn wait_for_adjacent_selection(
+    source: &ReaderFacts,
+    target: &ReaderFacts,
+    end: Instant,
+    mut observe: impl FnMut(Instant) -> Result<ReaderFacts>,
+) -> Result<ReaderFacts> {
+    wait_for_selection(end, |deadline| {
+        let current = observe(deadline)?;
+        if &current == target {
+            return Ok(Some(current));
+        }
+        ensure!(&current == source, "resident output source/order changed");
+        Ok(None)
+    })
+}
+
+fn wait_for_selection<T>(
+    end: Instant,
+    mut observe: impl FnMut(Instant) -> Result<Option<T>>,
+) -> Result<T> {
+    let deadline = end.min(Instant::now() + NAVIGATION_SETTLE_LIMIT);
+    loop {
+        if let Some(selected) = observe(deadline)? {
+            return Ok(selected);
         }
         let remaining = deadline
             .checked_duration_since(Instant::now())
@@ -287,17 +315,25 @@ fn live_successor(source: &ReaderFacts, current: &ReaderFacts) -> Result<Option<
 
 struct Swipe {
     end: Instant,
-    claim: Rc<AppendClaim>,
+    claim: Option<Rc<AppendClaim>>,
     started: bool,
 }
 
 impl Swipe {
-    fn new(end: Instant, claim: Rc<AppendClaim>) -> Self {
+    fn new(end: Instant, claim: Option<Rc<AppendClaim>>) -> Self {
         Self {
             end,
             claim,
             started: false,
         }
+    }
+
+    fn before_first_effect(&self) -> bool {
+        !self.started
+            && self
+                .claim
+                .as_ref()
+                .is_none_or(|claim| claim.state.get() == ClaimState::Unattempted)
     }
 
     fn write(&mut self, release: bool, send: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -311,14 +347,16 @@ impl Swipe {
             Ok(())
         };
         if let Err(error) = deadline() {
-            return Err(if self.claim.state.get() == ClaimState::Unattempted {
-                error.context(StockAppendBeforeDispatch)
+            return Err(if self.before_first_effect() {
+                error.context(StockSwipeBeforeDispatch)
             } else {
                 error
             });
         }
         if !self.started {
-            self.claim.before_first_dispatch(deadline)?;
+            if let Some(claim) = &self.claim {
+                claim.before_first_dispatch(deadline)?;
+            }
             self.started = true;
         }
         send()
@@ -332,21 +370,19 @@ impl DiagnosticGestureEmitter for Swipe {
     }
 }
 
-pub(crate) fn swipe_next(
+pub(crate) fn swipe(
     input: &mut RequestInput,
+    direction: LogicalDirection,
     end: Instant,
-    claim: Rc<AppendClaim>,
+    claim: Option<Rc<AppendClaim>>,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     const TRACKING: i32 = 32760;
-    let plan = plan_gesture(
-        TabletModel::Remarkable2,
-        Orientation::Portrait,
-        LogicalDirection::Next,
-    )
-    .map_err(|error| anyhow::anyhow!("Stock swipe plan: {error:?}"))?;
-    let first_swipe = claim.state.get() == ClaimState::Unattempted;
-    let mut touch = Touch::stock_scoped_gesture(TRACKING, Box::new(Swipe::new(end, claim)))?;
+    let plan = plan_gesture(TabletModel::Remarkable2, Orientation::Portrait, direction)
+        .map_err(|error| anyhow::anyhow!("Stock swipe plan: {error:?}"))?;
+    let emitter = Swipe::new(end, claim);
+    let first_swipe = emitter.before_first_effect();
+    let mut touch = Touch::stock_scoped_gesture(TRACKING, Box::new(emitter))?;
     let points: Vec<_> = std::iter::once(plan.start())
         .chain(plan.movements().iter().copied())
         .map(|point| touch.native_point(point))
@@ -436,7 +472,7 @@ mod tests {
         let (source, target) = source_and_target();
         let path = AppendClaim::new(&root.0, &source, SAVED_INK).path;
         let (refused, downs, releases) = attempt(&root.0, &source, vec![target.clone()], None);
-        assert!(refused.unwrap_err().is::<StockAppendBeforeDispatch>());
+        assert!(refused.unwrap_err().is::<StockSwipeBeforeDispatch>());
         assert_eq!((downs, releases), (0, 0));
         assert!(!path.exists());
 
@@ -444,7 +480,7 @@ mod tests {
         assert!(unstarted
             .before_first_dispatch(|| anyhow::bail!("expired at dispatch boundary"))
             .unwrap_err()
-            .is::<StockAppendBeforeDispatch>());
+            .is::<StockSwipeBeforeDispatch>());
         assert!(!path.exists());
 
         let (opened, downs, releases) =
@@ -469,7 +505,7 @@ mod tests {
             let original = fs::read(&path)?;
 
             let (refused, downs, releases) = attempt(&data, &source, vec![source.clone()], None);
-            assert!(refused.unwrap_err().is::<StockAppendBeforeDispatch>());
+            assert!(refused.unwrap_err().is::<StockSwipeBeforeDispatch>());
             assert_eq!(
                 (downs, releases),
                 (0, 0),
@@ -484,7 +520,7 @@ mod tests {
         fs::write(&path, b"incomplete claim")?;
         let (refused, downs, releases) = attempt(&data, &source, vec![source.clone()], None);
         let error = refused.unwrap_err();
-        assert!(!error.is::<StockAppendBeforeDispatch>());
+        assert!(!error.is::<StockSwipeBeforeDispatch>());
         assert!(error
             .to_string()
             .contains("read existing stock append claim"));
@@ -511,7 +547,7 @@ mod tests {
             &mut live,
             Rc::new(AppendClaim::new(data, source, SAVED_INK)),
             |_, _, claim| {
-                let mut swipe = Swipe::new(end, Rc::clone(&claim));
+                let mut swipe = Swipe::new(end, Some(Rc::clone(&claim)));
                 let down = swipe.write(false, || {
                     assert!(claim.path.is_file(), "reservation must precede input");
                     downs += 1;

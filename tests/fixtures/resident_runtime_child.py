@@ -253,6 +253,14 @@ while True:
                     send(request[:202] + b"\x03" + digest + reply)
                     continue
                 facts = current_source_facts()
+                stock_lag = root.parent / "stock-selection-lag"
+                if stock_lag.is_file():
+                    previous = stock_lag.read_text()
+                    stock_lag.unlink()
+                    assert facts[16:32] != uuid.UUID(previous).bytes
+                    with (root.parent / "stock-selection-lagged").open("a") as log:
+                        log.write(previous + "\n")
+                    facts = facts[:16] + uuid.UUID(previous).bytes + facts[32:]
                 if (root.parent / "returned-to-insertion-source").is_file():
                     (root.parent / "last-observed-selection").write_text(
                         str(uuid.UUID(bytes=facts[16:32]))
