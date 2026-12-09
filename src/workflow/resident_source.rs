@@ -1599,6 +1599,31 @@ impl ResidentSourceOwner {
         }
         admitted_progress(end, || self.progress(health))
     }
+    #[allow(clippy::too_many_arguments)]
+    fn return_from_neighbor(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        neighbor: &ReaderFacts,
+        source: &ReaderFacts,
+        end: Instant,
+        before_effect: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::navigation::LogicalDirection;
+
+        // Never navigate backward from a page the user reached independently.
+        exact(&self.output_observe(health, end)?, neighbor)?;
+        self.output_navigate(
+            health,
+            backend,
+            LogicalDirection::Previous,
+            end,
+            before_effect,
+        )?;
+        exact(&self.output_observe(health, end)?, source)
+    }
+
     #[cfg(feature = "installed-resident-output")]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_submission_page(
@@ -2015,13 +2040,26 @@ impl ResidentSourceOwner {
             self.output_navigate(health, backend, LogicalDirection::Next, end, before_effect)?;
             exact(&self.output_observe(health, end)?, &expected)?;
             let capture = self.output_capture(health, &expected, end)?;
-            backend.bind_recovered_opened_page(
+            let binding = backend.bind_recovered_opened_page(
                 ledger,
                 &attempt,
                 &expected,
                 capture.png(),
                 &mut || exact(&self.output_observe(health, end)?, &expected),
-            )?;
+            );
+            if let Err(error) = binding {
+                if error.is::<crate::device::native_text::PageContainsContent>() {
+                    self.return_from_neighbor(
+                        health,
+                        backend,
+                        &expected,
+                        &original,
+                        end,
+                        before_effect,
+                    )?;
+                }
+                return Err(error);
+            }
             return Ok(Ok(PlacedOutput {
                 target: expected,
                 runtime,
@@ -2070,19 +2108,14 @@ impl ResidentSourceOwner {
                 if role == PageUse::RelevantBuddy {
                     reuse = Some(expected);
                 } else {
-                    // The inspected neighbor may be unrelated or unresolved.
-                    // Restore the original only from the exact observed neighbor.
-                    let observed = self.output_observe(health, end)?;
-                    exact(&observed, &expected)?;
-                    self.output_navigate(
+                    self.return_from_neighbor(
                         health,
                         backend,
-                        LogicalDirection::Previous,
+                        &expected,
+                        &original,
                         end,
                         before_effect,
                     )?;
-                    let observed = self.output_observe(health, end)?;
-                    exact(&observed, &original)?;
                     if role != PageUse::ConfirmedNonBuddy || association.is_some() {
                         log::info!(
                             "Resident output refused after restoring source {}",
@@ -4054,6 +4087,8 @@ pub(crate) mod tests {
         early_source: Option<(ReaderFacts, Rc<RefCell<Option<String>>>)>,
         #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
+        #[cfg(feature = "installed-resident-output")]
+        leave_on_recovery_rejection: Option<(PathBuf, [ConversationId; 2])>,
     }
 
     struct SuccessorProbe {
@@ -4392,7 +4427,18 @@ pub(crate) mod tests {
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> Result<()> {
             progress()?;
-            self.bind_fixture_page(ledger, attempt.conversation, target, Some(attempt))
+            let result =
+                self.bind_fixture_page(ledger, attempt.conversation, target, Some(attempt));
+            if let Some((signal, destination)) =
+                self.leave_on_recovery_rejection.as_ref().filter(|_| {
+                    result.as_ref().is_err_and(|error| {
+                        error.is::<crate::device::native_text::PageContainsContent>()
+                    })
+                })
+            {
+                std::fs::write(signal, serde_json::to_vec(destination)?)?;
+            }
+            result
         }
 
         #[cfg(feature = "installed-resident-output")]

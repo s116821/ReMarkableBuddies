@@ -12,6 +12,10 @@ const MAX_FILE: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
 type Id = (u8, u64);
 
+#[derive(Debug, thiserror::Error)]
+#[error("Reader recovery target contains content")]
+pub(crate) struct PageContainsContent;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Character {
     pub value: char,
@@ -395,16 +399,20 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
         let version = reader.byte()?;
         let kind = reader.byte()?;
         ensure!(minimum <= version, "Invalid native block version");
+        let data = reader.take(n)?;
         // An empty notebook may have tree nodes and empty layer references.
-        // Refuse every content block, including hidden ink and deleted items.
+        // Known content is a positive rejection. Unknown or truncated blocks
+        // still leave the scene unverified.
         if require_empty && !matches!(kind, 0 | 1 | 2 | 4 | 9 | 10 | 13) {
-            bail!("Blank notebook scene contains content or an unknown block");
+            if !data.is_empty() && matches!((kind, minimum, version), (3 | 7, 1, 1) | (5, 2, 2)) {
+                return Err(PageContainsContent.into());
+            }
+            bail!("Unknown native block in blank notebook scene");
         }
         known_ink_scene &= matches!(
             (kind, minimum, version),
             (0 | 1 | 3 | 4 | 9, 1, 1) | (2, 1, 2) | (5, 2, 2) | (10 | 13, 0, 1)
         );
-        let data = reader.take(n)?;
         if kind == 7 {
             ensure!(
                 minimum == 1 && version == 1 && text.is_none(),
