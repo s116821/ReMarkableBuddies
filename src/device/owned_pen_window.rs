@@ -4,8 +4,8 @@ use anyhow::{ensure, Result};
 use std::time::Duration;
 
 pub(super) const MAX_EVENTS: usize = 8192;
-const WINDOW: Duration = Duration::from_secs(1);
-const DRAIN: Duration = Duration::from_millis(50);
+pub(super) const WINDOW: Duration = Duration::from_secs(1);
+pub(super) const DRAIN: Duration = Duration::from_millis(50);
 pub(super) type Event = (u16, u16, i32);
 
 pub(super) trait WindowIo {

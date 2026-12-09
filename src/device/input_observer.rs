@@ -510,6 +510,31 @@ impl InputObserver {
         result
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn finish_owned_swipe(
+        &mut self,
+        points: &[(i32, i32)],
+        tracking: i32,
+    ) -> Result<()> {
+        let mut owned = self.owned_touch.take().context("No owned swipe window")?;
+        let result = super::owned_touch_window::finish_swipe(
+            &mut WindowAdapter {
+                observer: self,
+                window: owned.window,
+                touch: true,
+            },
+            owned.window.started,
+            points,
+            tracking,
+            &mut owned.decoder,
+        );
+        if result.is_err() {
+            self.lost = true;
+            self.reducer.cancel();
+        }
+        result
+    }
+
     fn poll_inner(&mut self, resident_request: bool) -> Result<Vec<Interaction>> {
         #[cfg(test)]
         if let Some(polls) = self.scripted_polls.as_mut() {

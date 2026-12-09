@@ -249,6 +249,32 @@ impl RequestInput {
         Ok(())
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn with_owned_swipe(
+        &mut self,
+        writer: super::input_observer::DescriptorIdentity,
+        points: &[(i32, i32)],
+        tracking: i32,
+        effect: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        self.require_quiet()?;
+        let result = (|| {
+            let &start = points
+                .first()
+                .ok_or_else(|| anyhow::anyhow!("Missing owned swipe path"))?;
+            self.observer.begin_owned_touch(writer, start)?;
+            let sent = effect();
+            let observed = self.observer.finish_owned_swipe(points, tracking);
+            sent.and(observed)
+        })();
+        if result.is_err() {
+            self.record_interruption(Interruption::InputLost);
+            self.lost = true;
+        }
+        result?;
+        self.require_quiet()
+    }
+
     /// Renew descriptors after activation without an unobserved input gap.
     /// The request's cancellation and integrity state cannot be reset here.
     pub(crate) fn reacquire(&mut self) -> Result<InputProgress> {

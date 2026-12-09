@@ -1392,7 +1392,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         data: &std::path::Path,
         runtime: &RuntimeIdentity,
         end: Instant,
-        pulse: &mut dyn FnMut() -> Result<()>,
+        observation: &mut dyn StockNotebookObservation,
     ) -> Result<(RequestInput, remarkable_open_sdk::Uuid)> {
         ensure!(
             matches!(self.pin.as_ref(), OutputPin::Installed(_))
@@ -1400,9 +1400,19 @@ impl ResidentOutputBackend for NativeOutputBackend {
             "stock append requires an admitted installed Reader runtime"
         );
         self.pin.current()?;
-        crate::device::stock_notebook::append(input, source, data, end, pulse, |input, pulse| {
-            self.navigate(input, LogicalDirection::Next, runtime, end, pulse)
-        })
+        crate::device::stock_notebook::append(
+            input,
+            source,
+            data,
+            end,
+            observation,
+            |input, observation| {
+                crate::device::stock_notebook::swipe_next(input, end, &mut || {
+                    observation.progress()?;
+                    self.pin.current()
+                })
+            },
+        )
     }
 
     fn navigate(

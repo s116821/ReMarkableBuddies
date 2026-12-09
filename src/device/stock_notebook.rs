@@ -3,11 +3,13 @@ use super::{
     native_text,
     navigation_completion::NAVIGATION_SETTLE_LIMIT,
     request_input::{RequestInput, INPUT_POLL_INTERVAL},
+    touch::{DiagnosticGestureEmitter, Touch},
     DeviceModel,
 };
 use crate::{
     config::inspection::strict_json,
     storage::{digest, files, Uuid},
+    workflow::resident_output::StockNotebookObservation,
 };
 use anyhow::{ensure, Context, Result};
 use nix::{
@@ -15,7 +17,14 @@ use nix::{
     poll::{poll, PollFd, PollTimeout},
     sys::inotify::{AddWatchFlags as Event, InitFlags, Inotify},
 };
-use remarkable_open_sdk::{native_adapter::ReaderFacts, Uuid as SdkUuid};
+use remarkable_open_sdk::{
+    native_adapter::ReaderFacts,
+    navigation::{
+        gesture::{plan_gesture, Orientation, TabletModel},
+        LogicalDirection,
+    },
+    Uuid as SdkUuid,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -57,10 +66,20 @@ struct SavedSelection {
     selected_is_blank_template: bool,
 }
 
+#[derive(Clone, Copy)]
 enum ObservedAppend {
     Unchanged,
-    PendingSelection,
-    Selected(Uuid),
+    PendingSelection(SdkUuid),
+    Selected(SdkUuid),
+}
+
+impl ObservedAppend {
+    fn successor(self) -> Option<SdkUuid> {
+        match self {
+            Self::Unchanged => None,
+            Self::PendingSelection(page) | Self::Selected(page) => Some(page),
+        }
+    }
 }
 
 pub(crate) fn matches_firmware() -> Result<bool> {
@@ -85,8 +104,8 @@ pub(crate) fn append(
     source: &ReaderFacts,
     data: &Path,
     end: Instant,
-    pulse: &mut dyn FnMut() -> Result<()>,
-    mut next: impl FnMut(RequestInput, &mut dyn FnMut() -> Result<()>) -> Result<RequestInput>,
+    observation: &mut dyn StockNotebookObservation,
+    mut next: impl FnMut(&mut RequestInput, &mut dyn StockNotebookObservation) -> Result<()>,
 ) -> Result<(RequestInput, SdkUuid)> {
     ensure!(
         matches_firmware()?,
@@ -101,7 +120,7 @@ pub(crate) fn append(
     let settings = Path::new(SETTINGS);
     let document = Uuid::from_bytes(*page.document.as_bytes());
     let source_page = Uuid::from_bytes(*page.page.as_bytes());
-    pulse()?;
+    observation.progress()?;
     input.require_quiet()?;
     let ink = stock_file(&scene_path(root, document, source_page), SCENE_LIMIT)?;
     ensure!(
@@ -132,50 +151,136 @@ pub(crate) fn append(
     let events = SaveEvents::new(root, settings, plan.document)?;
     let before = observe(root, settings, &plan)?;
     ensure_start(&before, &plan)?;
-    pulse()?;
+    observation.progress()?;
     input.require_quiet()?;
 
     files::directory(&journal)?;
     files::create_identity(&intent, &plan).context("persist the one stock append attempt")?;
     // From here on any failure leaves the durable reservation. No caller
     // retries an unobserved stock effect, including an incomplete swipe.
-    let result = (|| -> Result<_> {
-        let mut swipes = 0;
-        for _ in 0..2 {
-            pulse()?;
-            input.require_quiet()?;
-            match appended(&before, &observe(root, settings, &plan)?)? {
-                ObservedAppend::Selected(page) if swipes != 0 => {
-                    let result = finish(root, settings, &plan, &before, &mut input, page, swipes)?;
-                    return Ok((input, result));
-                }
-                ObservedAppend::PendingSelection if swipes != 0 => break,
-                ObservedAppend::Unchanged => {}
-                _ => anyhow::bail!("notebook changed before the first swipe"),
-            }
-            input = next(input, pulse)?;
-            swipes += 1;
-        }
+    let (selected, receipt) = (|| -> Result<_> {
+        let (swipes, mut expected) = dispatch_swipes(
+            &mut input,
+            source,
+            observation,
+            || appended(&before, &observe(root, settings, &plan)?),
+            &mut next,
+        )?;
         let deadline = end.min(Instant::now() + NAVIGATION_SETTLE_LIMIT);
         loop {
-            pulse()?;
+            observation.progress()?;
             input.require_quiet()?;
-            let observed = observe(root, settings, &plan)?;
-            if let ObservedAppend::Selected(page) = appended(&before, &observed)? {
-                let result = finish(root, settings, &plan, &before, &mut input, page, swipes)?;
-                return Ok((input, result));
+            let saved = appended(&before, &observe(root, settings, &plan)?)?;
+            expected = combine_successors(expected, saved.successor())?;
+            if let ObservedAppend::Selected(page) = saved {
+                let receipt = finish(root, settings, &plan, &before, &mut input, page, swipes)?;
+                return Ok((page, receipt));
             }
-            events.wait(deadline, &mut input, pulse)?;
+            events.wait(deadline, &mut input, observation)?;
         }
     })()
     .context("stock append unconfirmed; the retained attempt must not be retried")?;
 
-    let (mut input, result) = result;
-    files::create_identity(&completion, &result).context("save verified stock append readback")?;
-    pulse()?;
+    observation.progress()?;
     input.require_quiet()?;
-    let selected = SdkUuid::parse(&result.selected_page.to_string()).expect("canonical stock UUID");
+    files::create_identity(&completion, &receipt).context("save verified stock append readback")?;
     Ok((input, selected))
+}
+
+fn dispatch_swipes(
+    input: &mut RequestInput,
+    source: &ReaderFacts,
+    observation: &mut dyn StockNotebookObservation,
+    mut saved: impl FnMut() -> Result<ObservedAppend>,
+    mut next: impl FnMut(&mut RequestInput, &mut dyn StockNotebookObservation) -> Result<()>,
+) -> Result<(u8, Option<SdkUuid>)> {
+    for sent in 0..2 {
+        observation.progress()?;
+        input.require_quiet()?;
+        let saved = saved()?;
+        let live = observation.observe(input)?;
+        let observed = combine_successors(saved.successor(), live_successor(source, &live)?)?;
+        if let Some(page) = observed {
+            ensure!(sent != 0, "notebook changed before the first swipe");
+            return Ok((sent, Some(page)));
+        }
+        // Sample live selection and order last. Saved metadata may still
+        // show one page even after stock assigned and selected a new one.
+        next(input, observation)?;
+    }
+    Ok((2, None))
+}
+
+fn live_successor(source: &ReaderFacts, current: &ReaderFacts) -> Result<Option<SdkUuid>> {
+    if current == source {
+        return Ok(None);
+    }
+    let [original, added] = current.order() else {
+        anyhow::bail!("live notebook order changed ambiguously");
+    };
+    ensure!(
+        current.page().document == source.page().document
+            && *original == source.page().page
+            && original != added
+            && [*original, *added].contains(&current.page().page),
+        "live source or adjacent page changed"
+    );
+    Ok(Some(*added))
+}
+
+fn combine_successors(a: Option<SdkUuid>, b: Option<SdkUuid>) -> Result<Option<SdkUuid>> {
+    ensure!(
+        a.zip(b).is_none_or(|(a, b)| a == b),
+        "live and saved stock successor disagree"
+    );
+    Ok(a.or(b))
+}
+
+pub(crate) fn swipe_next(
+    input: &mut RequestInput,
+    end: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    struct Emit(Instant);
+    impl DiagnosticGestureEmitter for Emit {
+        fn emit(&mut self, device: &mut evdev::Device, events: &[evdev::InputEvent]) -> Result<()> {
+            // Allow the terminating release if the request expired in flight.
+            if !(events.len() == 3 && events[1].code() == 57 && events[1].value() == -1) {
+                ensure!(Instant::now() < self.0, "Stock swipe expired");
+            }
+            device.send_events(events)?;
+            Ok(())
+        }
+    }
+
+    const TRACKING: i32 = 32760;
+    let plan = plan_gesture(
+        TabletModel::Remarkable2,
+        Orientation::Portrait,
+        LogicalDirection::Next,
+    )
+    .map_err(|error| anyhow::anyhow!("Stock swipe plan: {error:?}"))?;
+    let mut touch = Touch::stock_scoped_gesture(TRACKING, Box::new(Emit(end)))?;
+    let points: Vec<_> = std::iter::once(plan.start())
+        .chain(plan.movements().iter().copied())
+        .map(|point| touch.native_point(point))
+        .collect();
+    progress()?;
+    input.with_owned_swipe(touch.input_identity()?, &points, TRACKING, || {
+        let sent = (|| -> Result<()> {
+            touch.touch_start(plan.start())?;
+            std::thread::sleep(plan.hold_duration());
+            for &point in plan.movements() {
+                progress()?;
+                touch.goto_xy(point)?;
+                std::thread::sleep(plan.movement_interval());
+            }
+            Ok(())
+        })();
+        let released = touch.touch_stop();
+        sent.and(released)
+    })?;
+    progress()
 }
 
 fn ensure_start(before: &SavedSelection, plan: &SavedSource) -> Result<()> {
@@ -207,15 +312,16 @@ fn appended(before: &SavedSelection, current: &SavedSelection) -> Result<Observe
             && source.id != added.id,
         "original notebook order or page record changed"
     );
+    let added_id = SdkUuid::parse(&added.id).context("invalid stock successor ID")?;
     let owner = &current.navigation.owner;
     if owner.page == source.id || (owner.page == added.id && !current.navigation.index_matches) {
-        return Ok(ObservedAppend::PendingSelection);
+        return Ok(ObservedAppend::PendingSelection(added_id));
     }
     ensure!(
         owner.page == added.id && current.selected_is_blank_template,
         "the added Blank page is not the saved selection"
     );
-    Ok(ObservedAppend::Selected(added.id.parse()?))
+    Ok(ObservedAppend::Selected(added_id))
 }
 
 fn finish(
@@ -224,11 +330,11 @@ fn finish(
     plan: &SavedSource,
     before: &SavedSelection,
     input: &mut RequestInput,
-    page: Uuid,
+    page: SdkUuid,
     swipes: u8,
 ) -> Result<StockNotebookAppend> {
     input.require_quiet()?;
-    let scene = scene_path(root, plan.document, page);
+    let scene = scene_path(root, plan.document, Uuid::from_bytes(*page.as_bytes()));
     match stock_file(&scene, SCENE_LIMIT) {
         Ok(bytes) => ensure!(
             native_text::recognizes_empty_scene(&bytes)?
@@ -252,7 +358,7 @@ fn finish(
     Ok(StockNotebookAppend {
         document: plan.document,
         source_page: plan.source_page,
-        selected_page: page,
+        selected_page: Uuid::from_bytes(*page.as_bytes()),
         source_scene_sha256: plan.source_scene_sha256.clone(),
         swipes,
     })
@@ -411,10 +517,10 @@ impl SaveEvents {
         &self,
         deadline: Instant,
         input: &mut RequestInput,
-        pulse: &mut dyn FnMut() -> Result<()>,
+        observation: &mut dyn StockNotebookObservation,
     ) -> Result<()> {
         loop {
-            pulse()?;
+            observation.progress()?;
             input.require_quiet()?;
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -507,15 +613,15 @@ mod tests {
         ));
         assert!(matches!(
             appended(&before, &snapshot(&two, original, 0)?)?,
-            ObservedAppend::PendingSelection
+            ObservedAppend::PendingSelection(_)
         ));
         assert!(matches!(
             appended(&before, &snapshot(&two, added, 0)?)?,
-            ObservedAppend::PendingSelection
+            ObservedAppend::PendingSelection(_)
         ));
         assert!(matches!(
             appended(&before, &snapshot(&two, added, 1)?)?,
-            ObservedAppend::Selected(page) if page == added
+            ObservedAppend::Selected(page) if page.as_bytes() == added.as_bytes()
         ));
 
         assert!(appended(&before, &snapshot(&[added, original], added, 0)?).is_err());
@@ -524,9 +630,62 @@ mod tests {
             &snapshot(&[original, added, Uuid::from_u128(4)], added, 1)?
         )
         .is_err());
+        for invalid in ["00000000-0000-0000-0000-000000000000", "bad page ID"] {
+            let mut invalid_target = snapshot(&two, added, 1)?;
+            invalid_target.navigation.order[1].id = invalid.to_owned();
+            invalid_target.navigation.owner.page = invalid.to_owned();
+            assert!(appended(&before, &invalid_target).is_err());
+        }
         let mut edited = snapshot(&two, added, 1)?;
         edited.selected_is_blank_template = false;
         assert!(appended(&before, &edited).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_append_before_stock_save_cannot_dispatch_a_second_swipe() -> Result<()> {
+        use remarkable_open_sdk::PageKey;
+        use std::collections::VecDeque;
+
+        struct Live(VecDeque<ReaderFacts>);
+        impl StockNotebookObservation for Live {
+            fn progress(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn observe(&mut self, _: &mut RequestInput) -> Result<ReaderFacts> {
+                self.0.pop_front().context("unexpected live sample")
+            }
+        }
+
+        let id = |n| SdkUuid::parse(&Uuid::from_u128(n).to_string()).unwrap();
+        let (document, source, target, other) = (id(1), id(2), id(3), id(4));
+        let facts = |page, order| ReaderFacts::new(PageKey { document, page }, order).unwrap();
+        let original = facts(source, vec![source]);
+        let cases = [
+            (facts(target, vec![source, target]), Ok((1, Some(target)))),
+            (facts(source, vec![source, target]), Ok((1, Some(target)))),
+            (original.clone(), Ok((2, None))),
+            (facts(other, vec![source, target, other]), Err(())),
+        ];
+        for (second, expected) in cases {
+            let mut live = Live([original.clone(), second].into());
+            let mut input = RequestInput::scripted(vec![Ok(vec![]), Ok(vec![])]);
+            let mut calls = 0;
+            let result = dispatch_swipes(
+                &mut input,
+                &original,
+                &mut live,
+                || Ok(ObservedAppend::Unchanged),
+                |_, _| {
+                    calls += 1;
+                    Ok(())
+                },
+            );
+            assert_eq!(result.map_err(|_| ()), expected);
+            assert_eq!(calls, expected.map_or(1, |(calls, _)| calls));
+            assert!(live.0.is_empty());
+        }
+        assert!(combine_successors(Some(target), Some(other)).is_err());
         Ok(())
     }
 }

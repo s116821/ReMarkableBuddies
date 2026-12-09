@@ -150,6 +150,13 @@ impl ResidentOutputText<'_> {
     }
 }
 
+/// Read-only service checks during guarded stock navigation.
+#[cfg(feature = "installed-resident-output")]
+pub trait StockNotebookObservation {
+    fn progress(&mut self) -> Result<()>;
+    fn observe(&mut self, input: &mut RequestInput) -> Result<ReaderFacts>;
+}
+
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must resolve page ownership through existing Ledger bindings.
@@ -289,7 +296,7 @@ pub trait ResidentOutputBackend {
         _data: &std::path::Path,
         _runtime: &RuntimeIdentity,
         _deadline: Instant,
-        _pulse: &mut dyn FnMut() -> Result<()>,
+        _observation: &mut dyn StockNotebookObservation,
     ) -> Result<(RequestInput, remarkable_open_sdk::Uuid)> {
         anyhow::bail!("stock notebook append unavailable")
     }

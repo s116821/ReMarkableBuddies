@@ -363,6 +363,25 @@ pub(super) struct ResidentSourceOwner {
     ))]
     development_diagnostics: Option<std::path::PathBuf>,
 }
+#[cfg(feature = "installed-resident-output")]
+struct StockNotebookRequest<'a> {
+    owner: &'a mut ResidentSourceOwner,
+    health: &'a mut ServiceHealth,
+    end: Instant,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl super::resident_output::StockNotebookObservation for StockNotebookRequest<'_> {
+    fn progress(&mut self) -> Result<()> {
+        admitted_progress(self.end, || self.owner.progress(self.health))
+    }
+
+    fn observe(&mut self, input: &mut RequestInput) -> Result<ReaderFacts> {
+        self.owner
+            .output_observe_with(self.health, self.end, Some(input))
+    }
+}
+
 impl ResidentSourceOwner {
     pub(super) fn new(selection: InstalledReaderSelection, store: Arc<Store>) -> Self {
         Self {
@@ -1445,21 +1464,34 @@ impl ResidentSourceOwner {
         Ok(())
     }
 
-    fn output_observe(
+    fn output_observe(&mut self, health: &mut ServiceHealth, end: Instant) -> Result<ReaderFacts> {
+        self.output_observe_with(health, end, None)
+    }
+
+    fn output_observe_with(
         &mut self,
         health: &mut ServiceHealth,
         end: Instant,
-    ) -> Result<remarkable_open_sdk::native_adapter::ReaderFacts> {
+        mut external_input: Option<&mut RequestInput>,
+    ) -> Result<ReaderFacts> {
         admitted_progress(end, || self.progress(health))?;
+        let input = match external_input.as_deref_mut() {
+            Some(input) => {
+                input.require_quiet()?;
+                input
+            }
+            None => self
+                .input
+                .as_mut()
+                .context("resident output guard absent")?,
+        };
         let result = self
             .session
             .as_mut()
             .context("resident output Session absent")?
             .request(
                 health,
-                self.input
-                    .as_mut()
-                    .context("resident output guard absent")?,
+                input,
                 operation(),
                 Request::Observe,
                 end.min(Instant::now() + Duration::from_secs(10)),
@@ -1467,6 +1499,9 @@ impl ResidentSourceOwner {
         match result {
             Ok(Reply::Observed(facts)) => {
                 admitted_progress(end, || self.progress(health))?;
+                if let Some(input) = external_input {
+                    input.require_quiet()?;
+                }
                 Ok(facts)
             }
             Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
@@ -2129,7 +2164,11 @@ impl ResidentSourceOwner {
                         &ledger.store().paths.data,
                         &runtime,
                         end,
-                        &mut || admitted_progress(end, || self.progress(health)),
+                        &mut StockNotebookRequest {
+                            owner: self,
+                            health,
+                            end,
+                        },
                     ) {
                         Ok(completion) => completion,
                         Err(error) => {
@@ -4643,9 +4682,9 @@ pub(crate) mod tests {
             _: &std::path::Path,
             _: &RuntimeIdentity,
             _: Instant,
-            progress: &mut dyn FnMut() -> Result<()>,
+            observation: &mut dyn super::super::resident_output::StockNotebookObservation,
         ) -> Result<(RequestInput, Uuid)> {
-            progress()?;
+            observation.progress()?;
             let (selection, page, observed) = self.stock_notebook_page.as_ref().unwrap();
             assert_eq!(source, &self.early_source.as_ref().unwrap().0);
             if *observed {
