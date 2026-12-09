@@ -3127,7 +3127,8 @@ fn check_ordinary_submissions(
                 document: document_key,
                 page: source_key,
             },
-            if legacy_answer_binding || stock_adjacent {
+            // A reused insertion was recorded before its target joined the live order.
+            if legacy_answer_binding || (stock_adjacent && !reuse) {
                 vec![source_key, buddy_key]
             } else {
                 vec![source_key]
