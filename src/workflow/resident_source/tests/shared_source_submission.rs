@@ -3469,6 +3469,7 @@ fn check_ordinary_submissions(
             assert_eq!(navigation.borrow().as_slice(), &[Next]);
             assert_eq!(std::fs::read_to_string(lag_log)?, format!("{page}\n"));
             assert!(position.exists());
+            assert!(result.is_ok(), "{case}: {result:#?}");
         }
         if let Some(
             opening @ (StockOpening::Unobserved
@@ -3881,7 +3882,7 @@ fn check_ordinary_submissions(
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
-        let refuse = failure.is_some() && notebook_heading.is_none()
+        let refuse = failure.is_some() && notebook_heading.is_none() && !stock_adjacent
             || disabled_reader
             || missing_outline
             || unclear;
