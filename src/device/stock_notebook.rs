@@ -17,15 +17,112 @@ use remarkable_open_sdk::{
     },
     Uuid as SdkUuid,
 };
-use serde::Serialize;
-use std::{fs, path::Path, time::Instant};
+use serde::{Deserialize, Serialize};
+use std::{
+    cell::Cell,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Instant,
+};
 
-#[derive(Serialize)]
-struct SavedSource<'a> {
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSource {
     document: Uuid,
     source_page: Uuid,
-    source_scene_sha256: &'a str,
+    source_scene_sha256: String,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClaimState {
+    Unattempted,
+    Reserving,
+    Dispatched,
+}
+
+pub(crate) struct AppendClaim {
+    path: PathBuf,
+    source: SavedSource,
+    state: Cell<ClaimState>,
+}
+
+impl AppendClaim {
+    fn new(data: &Path, source: &ReaderFacts, source_scene_sha256: &str) -> Self {
+        let page = source.page();
+        let document = Uuid::from_bytes(*page.document.as_bytes());
+        let source_page = Uuid::from_bytes(*page.page.as_bytes());
+        Self {
+            path: data
+                .join("stock-notebook-append")
+                .join(format!("{document}-{source_page}.attempt.json")),
+            source: SavedSource {
+                document,
+                source_page,
+                source_scene_sha256: source_scene_sha256.to_owned(),
+            },
+            state: Cell::new(ClaimState::Unattempted),
+        }
+    }
+
+    fn before_first_dispatch(&self, verify_deadline: impl FnOnce() -> Result<()>) -> Result<()> {
+        match self.state.get() {
+            ClaimState::Dispatched => return Ok(()),
+            ClaimState::Reserving => anyhow::bail!("stock append claim outcome unresolved"),
+            ClaimState::Unattempted => self.state.set(ClaimState::Reserving),
+        }
+
+        let journal = self.path.parent().context("stock append journal missing")?;
+        files::directory(journal)?;
+        match files::create_identity(&self.path, &self.source) {
+            Ok(()) => {}
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == ErrorKind::AlreadyExists) =>
+            {
+                let existing: SavedSource =
+                    files::json(&self.path, 4096).context("read existing stock append claim")?;
+                ensure!(
+                    existing.document == self.source.document
+                        && existing.source_page == self.source.source_page
+                        && existing.source_scene_sha256.len() == 64
+                        && existing
+                            .source_scene_sha256
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+                    "invalid existing stock append claim"
+                );
+                return Err(error
+                    .context("stock append was already attempted")
+                    .context(StockAppendBeforeDispatch));
+            }
+            Err(error) => return Err(error.context("persist the one stock append attempt")),
+        }
+        if let Err(expired) = verify_deadline() {
+            // This request just created the claim under the owning Store and
+            // has not invoked a writer. A prior claim never reaches this path.
+            fs::remove_file(&self.path).context("remove unstarted stock append claim")?;
+            files::sync_dir(journal).context("retire unstarted stock append claim")?;
+            self.state.set(ClaimState::Unattempted);
+            return Err(expired.context(StockAppendBeforeDispatch));
+        }
+        self.state.set(ClaimState::Dispatched);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct StockAppendBeforeDispatch;
+
+impl std::fmt::Display for StockAppendBeforeDispatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("stock append refused before dispatch")
+    }
+}
+
+impl std::error::Error for StockAppendBeforeDispatch {}
 
 pub(crate) fn matches_firmware() -> Result<bool> {
     if DeviceModel::detect() != DeviceModel::Remarkable2 {
@@ -44,13 +141,17 @@ pub(crate) fn matches_firmware() -> Result<bool> {
 /// Live selection and order decide when to stop sending swipes. The caller
 /// retains the normal source and target scene checks and binds the live result.
 pub(crate) fn append(
-    mut input: RequestInput,
+    input: RequestInput,
     source: &ReaderFacts,
     data: &Path,
     source_scene_sha256: &str,
     end: Instant,
     observation: &mut dyn StockNotebookObservation,
-    next: impl FnMut(&mut RequestInput, &mut dyn StockNotebookObservation) -> Result<()>,
+    next: impl FnMut(
+        &mut RequestInput,
+        &mut dyn StockNotebookObservation,
+        Rc<AppendClaim>,
+    ) -> Result<()>,
 ) -> Result<(RequestInput, SdkUuid)> {
     ensure!(
         matches_firmware()?,
@@ -61,24 +162,41 @@ pub(crate) fn append(
         source.order() == [page.page],
         "stock append requires one source page"
     );
-    let saved_source = SavedSource {
-        document: Uuid::from_bytes(*page.document.as_bytes()),
-        source_page: Uuid::from_bytes(*page.page.as_bytes()),
-        source_scene_sha256,
-    };
-    observation.progress()?;
-    input.require_quiet()?;
-    let journal = data.join("stock-notebook-append");
-    files::directory(&journal)?;
-    let intent = journal.join(format!(
-        "{}-{}.attempt.json",
-        saved_source.document, saved_source.source_page
-    ));
-    files::create_identity(&intent, &saved_source)
-        .context("persist the one stock append attempt")?;
-    // An unobserved or partial effect retains this reservation and is never replayed.
-    let selected = open_adjacent(&mut input, source, end, observation, next)
-        .context("stock append unconfirmed; the retained attempt must not be retried")?;
+    open_with_claim(
+        input,
+        source,
+        end,
+        observation,
+        Rc::new(AppendClaim::new(data, source, source_scene_sha256)),
+        next,
+    )
+}
+
+fn open_with_claim(
+    mut input: RequestInput,
+    source: &ReaderFacts,
+    end: Instant,
+    observation: &mut dyn StockNotebookObservation,
+    claim: Rc<AppendClaim>,
+    mut next: impl FnMut(
+        &mut RequestInput,
+        &mut dyn StockNotebookObservation,
+        Rc<AppendClaim>,
+    ) -> Result<()>,
+) -> Result<(RequestInput, SdkUuid)> {
+    let selected = open_adjacent(
+        &mut input,
+        source,
+        end,
+        observation,
+        |input, observation| next(input, observation, Rc::clone(&claim)),
+    )
+    .map_err(|error| match claim.state.get() {
+        ClaimState::Dispatched => {
+            error.context("stock append unconfirmed; the retained attempt must not be retried")
+        }
+        _ => error,
+    })?;
     Ok((input, selected))
 }
 
@@ -89,12 +207,22 @@ fn open_adjacent(
     observation: &mut dyn StockNotebookObservation,
     mut next: impl FnMut(&mut RequestInput, &mut dyn StockNotebookObservation) -> Result<()>,
 ) -> Result<SdkUuid> {
-    observation.progress()?;
-    input.require_quiet()?;
-    ensure!(
-        observation.observe(input, end)? == *source,
-        "live source changed before stock append"
-    );
+    (|| -> Result<()> {
+        observation.progress()?;
+        input.require_quiet()?;
+        ensure!(
+            observation.observe(input, end)? == *source,
+            "live source changed before stock append"
+        );
+        Ok(())
+    })()
+    .map_err(|error| {
+        if input.integrity_lost() {
+            error
+        } else {
+            error.context(StockAppendBeforeDispatch)
+        }
+    })?;
 
     let mut successor = None;
     for _ in 0..2 {
@@ -157,23 +285,59 @@ fn live_successor(source: &ReaderFacts, current: &ReaderFacts) -> Result<Option<
     Ok(Some((*added, selected.page == *added)))
 }
 
-pub(crate) fn swipe_next(
-    input: &mut RequestInput,
+struct Swipe {
     end: Instant,
-    progress: &mut dyn FnMut() -> Result<()>,
-) -> Result<()> {
-    struct Emit(Instant);
-    impl DiagnosticGestureEmitter for Emit {
-        fn emit(&mut self, device: &mut evdev::Device, events: &[evdev::InputEvent]) -> Result<()> {
-            // Allow the terminating release if the request expired in flight.
-            if !(events.len() == 3 && events[1].code() == 57 && events[1].value() == -1) {
-                ensure!(Instant::now() < self.0, "Stock swipe expired");
-            }
-            device.send_events(events)?;
-            Ok(())
+    claim: Rc<AppendClaim>,
+    started: bool,
+}
+
+impl Swipe {
+    fn new(end: Instant, claim: Rc<AppendClaim>) -> Self {
+        Self {
+            end,
+            claim,
+            started: false,
         }
     }
 
+    fn write(&mut self, release: bool, send: impl FnOnce() -> Result<()>) -> Result<()> {
+        if release {
+            // A refused down must not send even the terminating release. If
+            // down may have reached stock, release is still required.
+            return if self.started { send() } else { Ok(()) };
+        }
+        let deadline = || {
+            ensure!(Instant::now() < self.end, "stock swipe expired");
+            Ok(())
+        };
+        if let Err(error) = deadline() {
+            return Err(if self.claim.state.get() == ClaimState::Unattempted {
+                error.context(StockAppendBeforeDispatch)
+            } else {
+                error
+            });
+        }
+        if !self.started {
+            self.claim.before_first_dispatch(deadline)?;
+            self.started = true;
+        }
+        send()
+    }
+}
+
+impl DiagnosticGestureEmitter for Swipe {
+    fn emit(&mut self, device: &mut evdev::Device, events: &[evdev::InputEvent]) -> Result<()> {
+        let release = events.len() == 3 && events[1].code() == 57 && events[1].value() == -1;
+        self.write(release, || Ok(device.send_events(events)?))
+    }
+}
+
+pub(crate) fn swipe_next(
+    input: &mut RequestInput,
+    end: Instant,
+    claim: Rc<AppendClaim>,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     const TRACKING: i32 = 32760;
     let plan = plan_gesture(
         TabletModel::Remarkable2,
@@ -181,26 +345,33 @@ pub(crate) fn swipe_next(
         LogicalDirection::Next,
     )
     .map_err(|error| anyhow::anyhow!("Stock swipe plan: {error:?}"))?;
-    let mut touch = Touch::stock_scoped_gesture(TRACKING, Box::new(Emit(end)))?;
+    let first_swipe = claim.state.get() == ClaimState::Unattempted;
+    let mut touch = Touch::stock_scoped_gesture(TRACKING, Box::new(Swipe::new(end, claim)))?;
     let points: Vec<_> = std::iter::once(plan.start())
         .chain(plan.movements().iter().copied())
         .map(|point| touch.native_point(point))
         .collect();
     progress()?;
-    input.with_owned_swipe(touch.input_identity()?, &points, TRACKING, || {
-        let sent = (|| -> Result<()> {
-            touch.touch_start(plan.start())?;
-            std::thread::sleep(plan.hold_duration());
-            for &point in plan.movements() {
-                progress()?;
-                touch.goto_xy(point)?;
-                std::thread::sleep(plan.movement_interval());
-            }
-            Ok(())
-        })();
-        let released = touch.touch_stop();
-        sent.and(released)
-    })?;
+    input.with_owned_swipe(
+        touch.input_identity()?,
+        &points,
+        TRACKING,
+        first_swipe,
+        || {
+            let sent = (|| -> Result<()> {
+                touch.touch_start(plan.start())?;
+                std::thread::sleep(plan.hold_duration());
+                for &point in plan.movements() {
+                    progress()?;
+                    touch.goto_xy(point)?;
+                    std::thread::sleep(plan.movement_interval());
+                }
+                Ok(())
+            })();
+            let released = touch.touch_stop();
+            sent.and(released)
+        },
+    )?;
     progress()
 }
 
@@ -209,6 +380,8 @@ mod tests {
     use super::*;
     use remarkable_open_sdk::PageKey;
     use std::collections::VecDeque;
+
+    const SAVED_INK: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
     struct Live(VecDeque<ReaderFacts>);
     impl StockNotebookObservation for Live {
@@ -254,6 +427,130 @@ mod tests {
             assert_eq!(result.map_err(|_| ()), expected);
             assert_eq!(calls, swipes);
             assert!(live.0.is_empty());
+        }
+    }
+
+    #[test]
+    fn stock_claim_allows_a_fresh_hold_after_a_proven_pre_dispatch_refusal() -> Result<()> {
+        let root = Scratch::new()?;
+        let (source, target) = source_and_target();
+        let path = AppendClaim::new(&root.0, &source, SAVED_INK).path;
+        let (refused, downs, releases) = attempt(&root.0, &source, vec![target.clone()], None);
+        assert!(refused.unwrap_err().is::<StockAppendBeforeDispatch>());
+        assert_eq!((downs, releases), (0, 0));
+        assert!(!path.exists());
+
+        let unstarted = AppendClaim::new(&root.0, &source, SAVED_INK);
+        assert!(unstarted
+            .before_first_dispatch(|| anyhow::bail!("expired at dispatch boundary"))
+            .unwrap_err()
+            .is::<StockAppendBeforeDispatch>());
+        assert!(!path.exists());
+
+        let (opened, downs, releases) =
+            attempt(&root.0, &source, vec![source.clone(), target.clone()], None);
+        assert_eq!(opened?, target.page().page);
+        assert_eq!((downs, releases), (1, 1));
+        assert!(path.is_file());
+        Ok(())
+    }
+
+    #[test]
+    fn stock_claim_refuses_replay_after_uncertain_first_or_second_swipe() -> Result<()> {
+        let root = Scratch::new()?;
+        let (source, _) = source_and_target();
+        for fail_on in [1, 2] {
+            let data = root.0.join(fail_on.to_string());
+            let path = AppendClaim::new(&data, &source, SAVED_INK).path;
+            let (failed, downs, releases) =
+                attempt(&data, &source, vec![source.clone(); fail_on], Some(fail_on));
+            assert!(failed.unwrap_err().to_string().contains("retained attempt"));
+            assert_eq!((downs, releases), (fail_on, fail_on));
+            let original = fs::read(&path)?;
+
+            let (refused, downs, releases) = attempt(&data, &source, vec![source.clone()], None);
+            assert!(refused.unwrap_err().is::<StockAppendBeforeDispatch>());
+            assert_eq!(
+                (downs, releases),
+                (0, 0),
+                "no second down or cleanup release"
+            );
+            assert_eq!(fs::read(&path)?, original);
+        }
+
+        let data = root.0.join("malformed");
+        let path = AppendClaim::new(&data, &source, SAVED_INK).path;
+        files::directory(path.parent().unwrap())?;
+        fs::write(&path, b"incomplete claim")?;
+        let (refused, downs, releases) = attempt(&data, &source, vec![source.clone()], None);
+        let error = refused.unwrap_err();
+        assert!(!error.is::<StockAppendBeforeDispatch>());
+        assert!(error
+            .to_string()
+            .contains("read existing stock append claim"));
+        assert_eq!((downs, releases), (0, 0));
+        assert_eq!(fs::read(&path)?, b"incomplete claim");
+        Ok(())
+    }
+
+    fn attempt(
+        data: &Path,
+        source: &ReaderFacts,
+        observations: Vec<ReaderFacts>,
+        fail_on: Option<usize>,
+    ) -> (Result<SdkUuid>, usize, usize) {
+        let input = RequestInput::scripted((0..observations.len()).map(|_| Ok(vec![])).collect());
+        let mut live = Live(observations.into());
+        let mut downs = 0;
+        let mut releases = 0;
+        let end = Instant::now() + NAVIGATION_SETTLE_LIMIT;
+        let result = open_with_claim(
+            input,
+            source,
+            end,
+            &mut live,
+            Rc::new(AppendClaim::new(data, source, SAVED_INK)),
+            |_, _, claim| {
+                let mut swipe = Swipe::new(end, Rc::clone(&claim));
+                let down = swipe.write(false, || {
+                    assert!(claim.path.is_file(), "reservation must precede input");
+                    downs += 1;
+                    ensure!(Some(downs) != fail_on, "input delivery uncertain");
+                    Ok(())
+                });
+                let release = swipe.write(true, || {
+                    releases += 1;
+                    Ok(())
+                });
+                down.and(release)
+            },
+        );
+        (result.map(|(_, target)| target), downs, releases)
+    }
+
+    fn source_and_target() -> (ReaderFacts, ReaderFacts) {
+        let id = |n| SdkUuid::parse(&Uuid::from_u128(n).to_string()).unwrap();
+        let (document, source, target) = (id(1), id(2), id(3));
+        let facts = |page, order| ReaderFacts::new(PageKey { document, page }, order).unwrap();
+        (
+            facts(source, vec![source]),
+            facts(target, vec![source, target]),
+        )
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Result<Self> {
+            let path = std::env::temp_dir().join(format!("buddy-stock-claim-{}", Uuid::new_v4()));
+            fs::create_dir(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
         }
     }
 }

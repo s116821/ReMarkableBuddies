@@ -538,6 +538,12 @@ impl InputObserver {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn abandon_unstarted_swipe(&mut self) -> Result<()> {
+        self.owned_touch.take().context("No owned swipe window")?;
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn finish_owned_swipe(
         &mut self,
         points: &[(i32, i32)],

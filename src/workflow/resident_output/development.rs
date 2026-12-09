@@ -2,6 +2,8 @@
 mod source_page;
 
 use super::*;
+#[cfg(feature = "installed-resident-output")]
+use crate::device::stock_notebook::StockAppendBeforeDispatch;
 use crate::workflow::resident_supervisor::recovery::activation::InstalledOutput;
 use crate::{
     conversation::{
@@ -582,6 +584,42 @@ impl NativeOutputBackend {
         let scene = Self::read_native_asset(&path, SCENE_LIMIT, owner, false)?
             .context("native scene absent")?;
         Ok((crate::storage::digest(&scene), false))
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn stock_source_scene(
+        root: &Path,
+        source: &ReaderFacts,
+        owner: (u32, u32),
+    ) -> Result<(PathBuf, std::fs::Metadata, String)> {
+        let saved = Self::saved_page_table(root, source, owner)?;
+        let content = crate::config::inspection::strict_json(&saved)?;
+        let backing = content["fileType"]
+            .as_str()
+            .context("stock source backing missing")?;
+        if backing != "notebook"
+            || source_page::ordinary_page(&content, source, true)?
+                != Some(source_page::OrdinaryPage::Notebook)
+        {
+            return Err(
+                anyhow::anyhow!("stock append requires the original Blank notebook")
+                    .context(StockAppendBeforeDispatch),
+            );
+        }
+
+        let path = Self::scene_path(root, source);
+        let Some((file, before)) = Self::open_native_asset(&path, SCENE_LIMIT, owner, true)? else {
+            return Err(anyhow::anyhow!("saved stock source scene missing")
+                .context(StockAppendBeforeDispatch));
+        };
+        let bytes = Self::read_open_native_asset(&path, SCENE_LIMIT, &file, &before)?;
+        if !crate::device::native_text::recognizes_ink_only(&bytes)? {
+            return Err(
+                anyhow::anyhow!("stock source scene is not recognized saved ink")
+                    .context(StockAppendBeforeDispatch),
+            );
+        }
+        Ok((path, before, crate::storage::digest(&bytes)))
     }
 
     fn saved_page_table(root: &Path, facts: &ReaderFacts, owner: (u32, u32)) -> Result<Vec<u8>> {
@@ -1513,24 +1551,8 @@ impl ResidentOutputBackend for NativeOutputBackend {
             self.original.as_ref() == Some(source),
             "stock source differs from captured page"
         );
-        let root = Path::new(NATIVE_ROOT);
-        let saved = Self::saved_page_table(root, source, (0, 0))?;
-        let content = crate::config::inspection::strict_json(&saved)?;
-        ensure!(
-            source_page::ordinary_page(&content, source, true)?
-                == Some(source_page::OrdinaryPage::Notebook),
-            "stock append requires the original Blank notebook"
-        );
-        let path = Self::scene_path(root, source);
-        let (file, before) = Self::open_native_asset(&path, SCENE_LIMIT, (0, 0), false)?
-            .context("saved stock source scene missing")?;
-        let bytes = Self::read_open_native_asset(&path, SCENE_LIMIT, &file, &before)?;
-        ensure!(
-            crate::device::native_text::recognizes_ink_only(&bytes)?,
-            "stock source scene is not recognized saved ink"
-        );
-        let source_digest = crate::storage::digest(&bytes);
-        drop(bytes);
+        let (path, before, source_digest) =
+            Self::stock_source_scene(Path::new(NATIVE_ROOT), source, (0, 0))?;
         let selected = crate::device::stock_notebook::append(
             input,
             source,
@@ -1538,8 +1560,8 @@ impl ResidentOutputBackend for NativeOutputBackend {
             &source_digest,
             end,
             observation,
-            |input, observation| {
-                crate::device::stock_notebook::swipe_next(input, end, &mut || {
+            |input, observation, claim| {
+                crate::device::stock_notebook::swipe_next(input, end, claim, &mut || {
                     observation.progress()?;
                     self.pin.current()
                 })
@@ -2470,6 +2492,48 @@ fn text_characters_with_start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn stock_source_preflight_keeps_ordinary_refusals_request_scoped() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("stock-source-preflight-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let result = (|| {
+            let document =
+                remarkable_open_sdk::Uuid::parse("00000000-0000-0000-0000-000000000001").unwrap();
+            let page =
+                remarkable_open_sdk::Uuid::parse("00000000-0000-0000-0000-000000000002").unwrap();
+            let source =
+                ReaderFacts::new(remarkable_open_sdk::PageKey { document, page }, vec![page])
+                    .unwrap();
+            test_unwritten_notebook_revision(&root, &source)?;
+            let metadata = std::fs::metadata(&root)?;
+            let owner = (metadata.uid(), metadata.gid());
+            let read = || NativeOutputBackend::stock_source_scene(&root, &source, owner);
+            assert!(read().unwrap_err().is::<StockAppendBeforeDispatch>());
+
+            let table = root.join(format!("{document}.content"));
+            let saved = std::fs::read(&table)?;
+            let mut unsupported: serde_json::Value = serde_json::from_slice(&saved)?;
+            unsupported["orientation"] = serde_json::json!("landscape");
+            std::fs::write(&table, serde_json::to_vec(&unsupported)?)?;
+            assert!(read().unwrap_err().is::<StockAppendBeforeDispatch>());
+            std::fs::write(&table, saved)?;
+
+            let scene = NativeOutputBackend::scene_path(&root, &source);
+            symlink("another-file", &scene)?;
+            assert!(!read().unwrap_err().is::<StockAppendBeforeDispatch>());
+            std::fs::remove_file(&scene)?;
+            let ink = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
+            std::fs::write(&scene, ink)?;
+            assert_eq!(read()?.2, crate::storage::digest(ink));
+            Ok(())
+        })();
+        std::fs::remove_dir_all(root)?;
+        result
+    }
 
     #[test]
     fn installed_text_starts_once_while_development_starts_each_character() {

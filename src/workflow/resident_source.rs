@@ -22,6 +22,8 @@ use super::{
         recovery::activation::{InstalledReaderSelection, Session},
     },
 };
+#[cfg(feature = "installed-resident-output")]
+use crate::device::stock_notebook::StockAppendBeforeDispatch;
 use crate::{
     conversation::ResidentSourceCapture,
     device::request_input::{InputProgress, ReleasedReaderInput, RequestInput, ResidentGesture},
@@ -2184,6 +2186,11 @@ impl ResidentSourceOwner {
                         },
                     ) {
                         Ok(completion) => completion,
+                        Err(error) if error.is::<StockAppendBeforeDispatch>() => {
+                            // The normal iteration teardown releases this request.
+                            // A distinct hold may use a fresh input observer.
+                            return Err(error);
+                        }
                         Err(error) => {
                             self.fatal = true;
                             health.poison();
