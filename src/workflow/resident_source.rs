@@ -2613,6 +2613,26 @@ pub(crate) mod tests {
                     observe_file_change,
                 },
             );
+            #[cfg(feature = "installed-resident-output")]
+            if matches!(&result, Ok(Reply::Observed(_))) {
+                let mut events = self.events.borrow_mut();
+                if let Some(index) = events
+                    .iter()
+                    .position(|event| *event == "depart after observing insertion")
+                    .filter(|_| events.contains(&"insert"))
+                {
+                    events.remove(index);
+                    // Allow output_observe's final guard, then interrupt the
+                    // request before open_submission_page saves the binding.
+                    use crate::device::interaction::Interaction;
+                    *input = RequestInput::scripted(
+                        [Ok(vec![]), Ok(vec![Interaction::Invalidated])]
+                            .into_iter()
+                            .chain((0..32).map(|_| Ok(vec![])))
+                            .collect(),
+                    );
+                }
+            }
             super::super::resident_request::finish(&mut self.runtime, result)
         }
         fn insert(

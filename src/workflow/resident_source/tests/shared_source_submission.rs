@@ -1,7 +1,7 @@
 use super::*;
 use crate::conversation::{
-    BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads, Mode, Outcome, Role,
-    SourceObservation, Turn,
+    BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads,
+    HistoricalPageAssociationInspection, Mode, Outcome, Role, SourceObservation, Turn,
 };
 use crate::workflow::{conversation_dispatch::Dispatch, selected_backend::RefusingBackend};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -2406,6 +2406,7 @@ enum SubmissionFailure {
     LegacyAnswerTooLong,
     AnswerWriteUncertain,
     OpeningRefused,
+    DepartAfterOpening,
     Provider(usize),
     SourceReadback(usize),
     UnclearSelection,
@@ -2770,6 +2771,22 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
 }
 
 #[test]
+fn confirmed_insertion_is_reusable_after_departure_before_binding() -> Result<()> {
+    check_ordinary_submissions(
+        [(
+            Some(Mode::Reader),
+            Submission::Reader,
+            false,
+            false,
+            Some(SubmissionFailure::DepartAfterOpening),
+            None,
+        )],
+        false,
+        None,
+    )
+}
+
+#[test]
 fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> Result<()> {
     use SubmissionFailure::{ReadableQuestionWithoutSelection, UnclearSelection, UnclearWebIntent};
     check_ordinary_submissions(
@@ -2838,6 +2855,7 @@ fn check_ordinary_submissions(
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
+        let depart_after_opening = matches!(failure, Some(SubmissionFailure::DepartAfterOpening));
         let mode = if opening_refused {
             "reconnect-source-handoff-current-rejected"
         } else if saved_readback.is_some() {
@@ -2939,6 +2957,9 @@ fn check_ordinary_submissions(
             writer_slot_fault: false,
             refinement_slot: None,
         }));
+        if depart_after_opening {
+            events.borrow_mut().push("depart after observing insertion");
+        }
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
         let previous = if reuse {
@@ -2983,7 +3004,9 @@ fn check_ordinary_submissions(
         }
         workflow.device = Box::new(
             RefusingBackend::with_resident_releases(
-                (0..1 + usize::from(after_oversized.is_some() || scene.is_some()))
+                (0..1 + usize::from(
+                    after_oversized.is_some() || scene.is_some() || depart_after_opening,
+                ))
                     .map(|_| released(Instant::now()))
                     .collect(),
             )
@@ -3027,7 +3050,7 @@ fn check_ordinary_submissions(
             reader_enabled,
             writer_enabled,
             reader_proposal,
-            fresh_page: !reuse,
+            fresh_page: !reuse && !depart_after_opening,
             preference_file: edit_preference.then(|| config_path.clone()),
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
@@ -3064,6 +3087,64 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if depart_after_opening {
+            let error = result.expect_err("the original foreground request must stop");
+            assert!(
+                error
+                    .to_string()
+                    .contains("Resident source request canceled"),
+                "{error:#}"
+            );
+            assert_eq!(steps.get(), 1, "Reader-only fixture made a model call");
+            assert!(written.borrow().is_empty());
+            let attempts = super::super::super::resident_client::attempts(&store)?;
+            let [attempt] = attempts.as_slice() else {
+                anyhow::bail!("expected exactly one insertion");
+            };
+            let Some(Reply::InsertionObserved { target, .. }) = &attempt.reply else {
+                anyhow::bail!("insertion acknowledgment was not retained");
+            };
+            let target = ConversationId::from_bytes(*target.page.as_bytes());
+            assert_eq!(
+                std::fs::read_to_string(&observed_open_page)?,
+                target.to_string()
+            );
+            let initial_binding =
+                ledger.inspect_page_association(attempt.conversation, document, target)?;
+            assert!(ledger
+                .inspect(attempt.conversation, false)?
+                .iter()
+                .all(|record| !matches!(record, Record::Turn(_))));
+
+            // A distinct lower-right release after returning to the same page.
+            service
+                .run_iteration_with_trigger(true, Some(&dispatch), Some(&config))
+                .context("the original confirmed page could not be reused")?;
+            let HistoricalPageAssociationInspection::HistoricalCandidate(before) = initial_binding
+            else {
+                anyhow::bail!("the original confirmed insertion did not save its binding");
+            };
+            let HistoricalPageAssociationInspection::HistoricalCandidate(after) =
+                ledger.inspect_page_association(attempt.conversation, document, target)?
+            else {
+                anyhow::bail!("the reused page lost its original binding");
+            };
+            assert_eq!(before.binding_revision(), after.binding_revision());
+            assert_eq!(was_classified.get(), Some(attempt.conversation));
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|&&event| event == "insert")
+                    .count(),
+                1
+            );
+            assert_eq!(written.borrow().len(), 1);
+            assert!(written.borrow()[0].contains("A: Four."));
+            drop((service, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if opening_refused {
             use remarkable_open_sdk::native_adapter::Rejection;
 
