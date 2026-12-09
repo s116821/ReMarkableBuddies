@@ -6,7 +6,7 @@ fn offline_entrypoint_ignores_normal_environment_and_preserves_scenario_assertio
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/simulator/scenarios");
     for name in [
         "blank-answer",
-        "append",
+        "unbound-answer",
         "disagreement",
         "end-page",
         "occupied-return",

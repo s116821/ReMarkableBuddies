@@ -472,6 +472,122 @@ pub fn observed_candidate(root: &Path, settings: &Path, session: String) -> Resu
     Ok(result)
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OrdinaryPage {
+    Notebook,
+    OriginalPdf,
+    InsertedPdfNote,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn eligible_page(content: &Value, page: &Value, installed: bool) -> bool {
+    let notebook = content["fileType"] == "notebook";
+    let live = page.get("deleted").is_none() || (installed && page["deleted"]["value"] == false);
+    live && (!notebook || (page["template"]["value"] == "Blank" && page.get("redir").is_none()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn backing_page(
+    content: &Value,
+    pages: &[Value],
+    page: &Value,
+    installed: bool,
+) -> Result<Option<OrdinaryPage>> {
+    if !eligible_page(content, page, installed) {
+        return Ok(None);
+    }
+    match content["fileType"].as_str() {
+        Some("notebook") => Ok(Some(OrdinaryPage::Notebook)),
+        Some("pdf") => {
+            let count = content["cPages"]["original"]["value"]
+                .as_u64()
+                .context("original PDF page count absent")?;
+            let mut redirects = std::collections::HashSet::new();
+            for candidate in pages {
+                let Some(redirect) = candidate.get("redir") else {
+                    continue;
+                };
+                if installed && redirect.is_null() {
+                    continue;
+                }
+                let index = redirect["value"].as_u64().context("invalid PDF redirect")?;
+                if index >= count {
+                    return Ok(None);
+                }
+                if installed && candidate["deleted"]["value"] == true {
+                    continue;
+                }
+                if !redirects.insert(index) {
+                    return Ok(None);
+                }
+            }
+            if !page["redir"].is_null() {
+                Ok(Some(OrdinaryPage::OriginalPdf))
+            } else if installed && page.get("template").is_none() && !redirects.is_empty() {
+                Ok(Some(OrdinaryPage::InsertedPdfNote))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The current request guard brackets this read. A blank-looking viewport
+/// cannot tell an empty note from an annotation layer over a printed PDF page.
+#[cfg(target_os = "linux")]
+pub(super) fn prepared_scene_is_empty(root: &Path, owner: &Owner) -> Result<bool> {
+    ensure!(
+        uuid(&owner.document) && uuid(&owner.page),
+        "Invalid page identity"
+    );
+    let table_path = root.join(format!("{}.content", owner.document));
+    let table = bounded(&table_path, META_LIMIT)?;
+    let content: Value = serde_json::from_slice(&table)?;
+    if last_opened_identity(&content)? != (owner.page.as_str(), owner.visit.as_str()) {
+        return Ok(false);
+    }
+    let rows = content["cPages"]["pages"]
+        .as_array()
+        .context("Missing page table")?;
+    let mut selected = rows.iter().filter(|row| {
+        row["id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&owner.page))
+    });
+    let Some(row) = selected.next() else {
+        return Ok(false);
+    };
+    if selected.next().is_some()
+        || !matches!(
+            backing_page(&content, rows, row, true)?,
+            Some(OrdinaryPage::Notebook | OrdinaryPage::InsertedPdfNote)
+        )
+    {
+        return Ok(false);
+    }
+
+    let path = root
+        .join(&owner.document)
+        .join(format!("{}.rm", owner.page));
+    let empty = match bounded(&path, 16 * 1024 * 1024) {
+        Ok(scene) => {
+            super::native_text::recognizes_empty_scene(&scene)?
+                && scene == bounded(&path, 16 * 1024 * 1024)?
+        }
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            !path.try_exists()?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(empty && table == bounded(&table_path, META_LIMIT)?)
+}
+
 fn load_selected(root: &Path, session: String, selected: &(String, usize)) -> Result<PageState> {
     ensure!(!session.is_empty(), "Missing native process identity");
     let meta_path = root.join(format!("{}.metadata", selected.0));
@@ -650,6 +766,63 @@ mod tests {
         }
         fs::remove_dir(root).unwrap();
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prepared_scene_requires_a_blank_backing_and_no_user_content() {
+        let scratch = std::env::temp_dir().join(format!("buddy-blank-{}", uuid::Uuid::new_v4()));
+        let root = scratch.as_path();
+        fs::create_dir(root).unwrap();
+        fs::create_dir(root.join(DOC)).unwrap();
+        let scene = root.join(DOC).join(format!("{PAGE}.rm"));
+        let table = root.join(format!("{DOC}.content"));
+        let owner = Owner {
+            document: DOC.into(),
+            page: PAGE.into(),
+            visit: "1:4".into(),
+            session: "boot".into(),
+        };
+        let cases = [
+            (
+                "notebook",
+                json!({"id":PAGE,"template":{"value":"Blank"}}),
+                true,
+            ),
+            (
+                "notebook",
+                json!({"id":PAGE,"template":{"value":"Grid"}}),
+                false,
+            ),
+            (
+                "notebook",
+                json!({"id":PAGE,"template":{"value":"Blank"},"deleted":{"value":true}}),
+                false,
+            ),
+            ("pdf", json!({"id":PAGE,"redir":{"value":1}}), false),
+            ("pdf", json!({"id":PAGE}), true),
+            ("epub", json!({"id":PAGE}), false),
+        ];
+        for (kind, selected, eligible) in cases {
+            let content = json!({"fileType":kind,"cPages":{
+                "lastOpened":{"value":PAGE,"timestamp":"1:4"},
+                "original":{"value":2},"pages":[{"id":DOC,"redir":{"value":0}},selected]
+            }});
+            fs::write(&table, serde_json::to_vec(&content).unwrap()).unwrap();
+            assert_eq!(prepared_scene_is_empty(root, &owner).unwrap(), eligible);
+            fs::write(&scene, super::super::native_text::EMPTY_FIRST_SCENE).unwrap();
+            assert_eq!(prepared_scene_is_empty(root, &owner).unwrap(), eligible);
+            fs::write(
+                &scene,
+                include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm"),
+            )
+            .unwrap();
+            assert!(!prepared_scene_is_empty(root, &owner).unwrap_or(false));
+            fs::remove_file(&scene).unwrap();
+        }
+        fs::remove_file(table).unwrap();
+        fs::remove_dir(root.join(DOC)).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn metadata_ties_and_unsafe_paths_are_not_guessed() {
         let meta = json!({"type":"DocumentType", "lastOpened":"123", "lastOpenedPage":0});

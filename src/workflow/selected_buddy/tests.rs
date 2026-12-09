@@ -390,13 +390,6 @@ impl DeviceBackend for Recorder {
     fn status_suppressed(&mut self) {
         self.record("status suppressed");
     }
-    fn load_header(&self) -> Option<image::DynamicImage> {
-        self.record("load header");
-        None
-    }
-    fn save_header(&mut self, _: &image::DynamicImage) -> Result<()> {
-        self.unexpected("save header")
-    }
     fn delay(&mut self, _: Duration) {
         self.record("delay");
     }
