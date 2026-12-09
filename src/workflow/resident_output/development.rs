@@ -893,13 +893,17 @@ impl ResidentOutputBackend for NativeOutputBackend {
         );
         let image = image::load_from_memory(pixels)?.into_rgba8();
         ensure!(
-            image.dimensions() == (1404, 1872)
-                && (110..1720).all(|y| (150..1254).all(|x| {
-                    let [r, g, b, a] = image.get_pixel(x, y).0;
-                    a == 255 && r >= 245 && g >= 245 && b >= 245
-                })),
-            "recovered notebook canvas is not blank"
+            image.dimensions() == (1404, 1872),
+            "unknown recovered notebook canvas dimensions"
         );
+        if !(110..1720).all(|y| {
+            (150..1254).all(|x| {
+                let [r, g, b, a] = image.get_pixel(x, y).0;
+                a == 255 && r >= 245 && g >= 245 && b >= 245
+            })
+        }) {
+            return Err(crate::device::native_text::PageContainsContent.into());
+        }
         let revision = Self::blank_notebook_revision(Path::new(NATIVE_ROOT), target, (0, 0), true)?;
         progress()?;
         self.pin.current()?;

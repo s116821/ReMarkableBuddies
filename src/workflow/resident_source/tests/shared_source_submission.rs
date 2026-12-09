@@ -2595,12 +2595,12 @@ fn installed_reader_reuses_an_unwritten_page_after_saving_an_answer_while_away()
 #[test]
 fn installed_reader_reuses_the_acknowledged_page_after_interrupted_binding() -> Result<()> {
     check_ordinary_submissions(
-        [false, true].map(|edited| {
+        [(false, false), (true, false), (true, true)].map(|(edited, switch_page)| {
             (
                 None,
                 Submission::Reader,
                 false,
-                false,
+                switch_page,
                 Some(SubmissionFailure::InterruptBeforeBinding { edited }),
                 None,
             )
@@ -3087,6 +3087,8 @@ fn check_ordinary_submissions(
             early_source: Some((source_facts.clone(), source_digest.clone())),
             unwritten_scene_root: (saved_readback == Some(SavedReadback::FirstSceneAbsent))
                 .then(|| base.join("stock-notebook")),
+            leave_on_recovery_rejection: (interrupted_binding && switch_page)
+                .then(|| (switch.clone(), [other_document, other_page])),
             successor: (reuse || resume_unwritten || interrupted_binding).then(|| SuccessorProbe {
                 position: position.clone(),
                 interrupt_restore: false,
@@ -3220,6 +3222,7 @@ fn check_ordinary_submissions(
             };
             let target = ConversationId::from_bytes(*target.page.as_bytes());
             let conversation = attempt.conversation;
+            let original_root = ledger.expected(Namespace::Conversation, conversation)?;
             let operation =
                 ConversationId::from_bytes(*attempt.request.frame().operation.0.as_bytes());
             let fingerprint = crate::storage::digest(attempt.request.encoded());
@@ -3255,22 +3258,32 @@ fn check_ordinary_submissions(
                 scene.extend([(index << 4) | 4, 0, 0, 0, 0]);
             }
             if edited {
-                // A saved line block must prevent recovery even if the pixels
-                // used by the controlled backend do not show that layer.
-                scene.extend([0, 0, 0, 0, 0, 2, 2, 5]);
+                scene = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm")
+                    .to_vec();
             }
             std::fs::write(&scene_path, &scene)?;
             let reopened = service.run_iteration_with_trigger(true, Some(&dispatch), Some(&config));
             if edited {
                 let blocked =
                     reopened.expect_err("a page with existing edits must not be recovered");
-                assert!(
-                    format!("{blocked:#}").contains("scene contains content"),
-                    "{blocked:#}"
-                );
+                if switch_page {
+                    assert!(
+                        format!("{blocked:#}").contains("resident output source/order changed"),
+                        "{blocked:#}"
+                    );
+                } else {
+                    assert!(
+                        blocked.is::<crate::device::native_text::PageContainsContent>(),
+                        "{blocked:#}"
+                    );
+                }
                 assert_eq!(steps.get(), 0);
                 assert!(written.borrow().is_empty());
                 assert_eq!(std::fs::read(scene_path)?, scene);
+                assert_eq!(
+                    ledger.expected(Namespace::Conversation, conversation)?,
+                    original_root
+                );
                 assert!(!matches!(
                     ledger.inspect_page_association(conversation, document, target)?,
                     HistoricalPageAssociationInspection::HistoricalCandidate(_)
@@ -3279,6 +3292,14 @@ fn check_ordinary_submissions(
                     super::super::super::resident_client::attempts(&store)?.len(),
                     1
                 );
+                assert_eq!(
+                    std::fs::read_to_string(
+                        observed_open_page.with_file_name("last-observed-selection")
+                    )?,
+                    if switch_page { other_page } else { page }.to_string(),
+                    "return only while the rejected neighbor is still selected"
+                );
+                assert_eq!(position.exists(), switch_page);
                 drop((service, ledger, store));
                 std::fs::remove_dir_all(base)?;
                 continue;

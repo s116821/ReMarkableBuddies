@@ -235,6 +235,10 @@ while True:
                     send(request[:202] + b"\x03" + digest + reply)
                     continue
                 facts = current_source_facts()
+                if (root.parent / "returned-to-insertion-source").is_file():
+                    (root.parent / "last-observed-selection").write_text(
+                        str(uuid.UUID(bytes=facts[16:32]))
+                    )
                 if mode == "reconnect-source-handoff-open-first" and facts[:16] == source_document and facts[16:32] != source_page:
                     (root.parent / "observed-open-page").write_text(str(uuid.UUID(bytes=facts[16:32])))
                 if inserted_target is not None and facts == source_facts and len(source_order) == 1:
