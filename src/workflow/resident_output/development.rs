@@ -632,7 +632,10 @@ impl NativeOutputBackend {
         let image = capture.into_rgba8();
         // Cover both observed heading positions independently of the toolbar/footer.
         let clear = |top, bottom| {
-            (top..bottom).all(|y| HEADING_COLUMNS.all(|x| blank_pixel(image.get_pixel(x, y))))
+            (top..bottom).all(|y| {
+                (HEADING_COLUMNS.start..HEADING_COLUMNS.end)
+                    .all(|x| blank_pixel(image.get_pixel(x, y)))
+            })
         };
         let heading_clear = || clear(HEADING_ROWS.start, HEADING_ROWS.end);
         let allow_saved_heading = cfg!(feature = "installed-resident-output")
@@ -693,8 +696,8 @@ impl NativeOutputBackend {
             (y - 1..=y + 1)
                 .any(|row| (x - 1..=x + 1).any(|col| !blank_pixel(raster.get_pixel(col, row))))
         };
-        Ok(HEADING_ROWS.all(|y| {
-            HEADING_COLUMNS.all(|x| {
+        Ok((HEADING_ROWS.start..HEADING_ROWS.end).all(|y| {
+            (HEADING_COLUMNS.start..HEADING_COLUMNS.end).all(|x| {
                 let live = image.get_pixel(x, y);
                 let saved_ink = !blank_pixel(saved.get_pixel(x, y));
                 live[3] == 255
