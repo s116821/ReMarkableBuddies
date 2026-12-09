@@ -156,7 +156,7 @@ pub fn candidate(root: &Path, session: String) -> Result<PageState> {
     Ok(result)
 }
 
-fn parse_last_open(settings: &str) -> Result<Option<String>> {
+pub(super) fn parse_last_open(settings: &str) -> Result<Option<String>> {
     let mut section = "";
     let mut found = None;
     for line in settings.lines().map(str::trim) {
@@ -517,7 +517,7 @@ fn rendered_mapping(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn navigation_metadata(
+pub(super) fn navigation_metadata(
     document: String,
     session: String,
     metadata: &Value,
