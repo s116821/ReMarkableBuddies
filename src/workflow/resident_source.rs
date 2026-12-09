@@ -1561,7 +1561,7 @@ impl ResidentSourceOwner {
                 image.png(),
                 blank_start_source,
                 end,
-                &mut || exact(&self.output_observe(health, end)?, &expected),
+                &mut || admitted_progress(end, || self.progress(health)),
             )?;
             ensure!(
                 role == super::resident_output::PageUse::RelevantBuddy,
@@ -2020,7 +2020,7 @@ impl ResidentSourceOwner {
                 &attempt,
                 &expected,
                 capture.png(),
-                &mut || admitted_progress(end, || self.progress(health)),
+                &mut || exact(&self.output_observe(health, end)?, &expected),
             )?;
             return Ok(Ok(PlacedOutput {
                 target: expected,
