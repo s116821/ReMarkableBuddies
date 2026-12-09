@@ -1653,6 +1653,8 @@ mod tests {
         position: PathBuf,
         written: Rc<RefCell<Vec<String>>>,
         render_uncertain: Rc<Cell<bool>>,
+        native_root: Option<PathBuf>,
+        edit_before_write: bool,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1666,6 +1668,42 @@ mod tests {
         ) -> Result<()> {
             let operation = ConversationId::new_v4();
             let order = vec![self.source, target];
+            let revision = if let Some(root) = &self.native_root {
+                use remarkable_open_sdk::{PageKey, Uuid};
+
+                ensure!(
+                    acquisition.is_inserted(),
+                    "scene fixture requires a newly inserted page"
+                );
+                let facts = ReaderFacts::new(
+                    PageKey {
+                        document: Uuid::parse(&self.document.to_string()).unwrap(),
+                        page: Uuid::parse(&target.to_string()).unwrap(),
+                    },
+                    order
+                        .iter()
+                        .map(|id| Uuid::parse(&id.to_string()).unwrap())
+                        .collect(),
+                )
+                .map_err(|error| anyhow::anyhow!("fixture target facts: {error:?}"))?;
+                std::fs::write(
+                    root.join(format!("{}.content", self.document)),
+                    serde_json::to_vec(&serde_json::json!({
+                        "fileType": "notebook",
+                        "orientation": "portrait",
+                        "zoomMode": "bestFit",
+                        "cPages": { "pages": [
+                            { "id": self.source, "template": { "value": "Blank" } },
+                            { "id": target, "template": { "value": "Blank" } }
+                        ] },
+                    }))?,
+                )?;
+                super::super::resident_output::development::test_opened_target_revision(
+                    root, &facts,
+                )?
+            } else {
+                "modeled-target-revision".into()
+            };
             let receipt = crate::conversation::BindingReceipt {
                 operation,
                 conversation,
@@ -1690,7 +1728,7 @@ mod tests {
                     order.clone()
                 },
                 observed_order: order,
-                persisted_revision: "modeled-target-revision".into(),
+                persisted_revision: revision,
                 observed_ms: 2,
                 evidence_origin: "installed-native-guarded-v1".into(),
                 acquisition,
@@ -1719,12 +1757,23 @@ mod tests {
         position: PathBuf,
         written: Rc<RefCell<Vec<String>>>,
         render_uncertain: Rc<Cell<bool>>,
+        native_root: Option<PathBuf>,
     }
+
+    #[cfg(feature = "installed-resident-output")]
+    const FIRST_SCENE_SOURCE_INK: &[u8] =
+        include_bytes!("../../tests/fixtures/native-history/ink-before.rm");
+
+    #[cfg(feature = "installed-resident-output")]
+    const INDEPENDENT_SCENE_EDIT: &[u8] =
+        include_bytes!("../../tests/fixtures/native-history/applied.rm");
 
     #[cfg(feature = "installed-resident-output")]
     fn installed_opening_fixture(
         mode: &'static str,
         existing: Option<ConversationId>,
+        check_scene: bool,
+        edit_before_write: bool,
     ) -> ReaderOpeningFixture {
         let (mut workflow, store, base, events, notify) = workflow(mode, vec![], Duration::ZERO);
         let fixture = Fixture::new();
@@ -1734,12 +1783,29 @@ mod tests {
         let runtime = fixture
             .start_with_store(store.clone(), mode, Duration::from_secs(5))
             .unwrap();
+        let native_root = check_scene.then(|| {
+            let root = base.join("first-save-notebook");
+            std::fs::create_dir_all(root.join(document.to_string())).unwrap();
+            std::fs::write(
+                root.join(format!("{document}.metadata")),
+                br#"{"type":"DocumentType","deleted":false}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join(document.to_string()).join(format!("{source}.rm")),
+                FIRST_SCENE_SOURCE_INK,
+            )
+            .unwrap();
+            root
+        });
         let opening = ReaderOpeningProbe {
             document,
             source,
             position: position.clone(),
             written: Rc::new(RefCell::new(vec![])),
             render_uncertain: Rc::new(Cell::new(false)),
+            native_root: native_root.clone(),
+            edit_before_write,
         };
         let written = opening.written.clone();
         let render_uncertain = opening.render_uncertain.clone();
@@ -1789,6 +1855,7 @@ mod tests {
             position,
             written,
             render_uncertain,
+            native_root,
         }
     }
 
@@ -1842,7 +1909,7 @@ mod tests {
             base,
             _notify,
             ..
-        } = installed_opening_fixture("reconnect-source-handoff-open-first", None);
+        } = installed_opening_fixture("reconnect-source-handoff-open-first", None, false, false);
         let batches = Rc::new(RefCell::new(vec![]));
         let calls = Rc::new(Cell::new(0));
         let provider = Provider {
@@ -2056,7 +2123,7 @@ mod tests {
             _: &Ledger,
             _: ConversationId,
             _: &RuntimeIdentity,
-            _: &ReaderFacts,
+            _target: &ReaderFacts,
             _new_page: bool,
             _: Instant,
             _: &mut dyn FnMut() -> Result<()>,
@@ -2067,6 +2134,7 @@ mod tests {
                     writes: Rc<RefCell<Vec<String>>>,
                     uncertain: Rc<Cell<bool>>,
                     new_page: bool,
+                    first_scene: Option<(PathBuf, ReaderFacts)>,
                 }
                 impl ResidentRenderer for RecordAnswer {
                     fn render_output(
@@ -2087,6 +2155,9 @@ mod tests {
                         lease: &mut DevelopmentTargetLease<'_>,
                     ) -> Result<()> {
                         lease.step(|_| {
+                            if let Some((root, target)) = &self.first_scene {
+                                super::super::resident_output::development::test_require_unwritten_scene(root, target)?;
+                            }
                             self.writes.borrow_mut().push(text.to_owned());
                             ensure!(
                                 !self.uncertain.get(),
@@ -2096,10 +2167,26 @@ mod tests {
                         })
                     }
                 }
+                if opening.edit_before_write {
+                    let root = opening
+                        .native_root
+                        .as_ref()
+                        .context("no notebook scene fixture")?;
+                    let page = _target.page();
+                    std::fs::write(
+                        root.join(page.document.to_string())
+                            .join(format!("{}.rm", page.page)),
+                        INDEPENDENT_SCENE_EDIT,
+                    )?;
+                }
                 return Ok(Box::new(RecordAnswer {
                     writes: opening.written.clone(),
                     uncertain: opening.render_uncertain.clone(),
                     new_page: _new_page,
+                    first_scene: opening
+                        .native_root
+                        .clone()
+                        .map(|root| (root, _target.clone())),
                 }));
             }
             panic!("unexpected renderer request");
@@ -2142,15 +2229,23 @@ mod tests {
             }
         }
 
-        for (mode, existing, expected_calls, expected_inserts) in [
-            ("reconnect-source-handoff-open-first", None, 2, 1),
+        for (mode, existing, expected_calls, expected_inserts, edited) in [
+            ("reconnect-source-handoff-open-first", None, 2, 1, false),
+            ("reconnect-source-handoff-open-first", None, 2, 1, true),
             (
                 "reconnect-source-handoff-open-first",
                 Some(ConversationId::new_v4()),
                 2,
                 0,
+                false,
             ),
-            ("reconnect-source-handoff-current-rejected", None, 0, 1),
+            (
+                "reconnect-source-handoff-current-rejected",
+                None,
+                0,
+                1,
+                false,
+            ),
         ] {
             let ReaderOpeningFixture {
                 workflow,
@@ -2160,8 +2255,14 @@ mod tests {
                 observed,
                 written,
                 _notify,
+                native_root,
                 ..
-            } = installed_opening_fixture(mode, existing);
+            } = installed_opening_fixture(
+                mode,
+                existing,
+                existing.is_none() && expected_calls != 0,
+                edited,
+            );
             let calls = Rc::new(Cell::new(0));
             let model = PageFirst {
                 provider: Provider {
@@ -2197,7 +2298,14 @@ mod tests {
                 assert!(!observed.exists());
                 assert!(written.borrow().is_empty());
             } else {
-                result.unwrap();
+                if edited {
+                    let error = result.expect_err("an independently saved scene must stop output");
+                    assert!(
+                        format!("{error:#}").contains("new notebook scene or page table changed")
+                    );
+                } else {
+                    result.unwrap();
+                }
                 let [entry] = staged.as_slice() else {
                     panic!("expected exactly one prepared source capture");
                 };
@@ -2208,6 +2316,20 @@ mod tests {
                     ConversationId::parse_str(&std::fs::read_to_string(&observed).unwrap())
                         .unwrap();
                 assert_ne!(capture.before.page, target);
+                if let Some(root) = native_root {
+                    let document = root.join(capture.before.document.to_string());
+                    assert_eq!(
+                        std::fs::read(document.join(format!("{}.rm", capture.before.page)))
+                            .unwrap(),
+                        FIRST_SCENE_SOURCE_INK,
+                    );
+                    let target_scene = document.join(format!("{target}.rm"));
+                    if edited {
+                        assert_eq!(std::fs::read(target_scene).unwrap(), INDEPENDENT_SCENE_EDIT);
+                    } else {
+                        assert!(!target_scene.exists());
+                    }
+                }
                 assert!(matches!(
                     ledger
                         .inspect_page_association(
@@ -2221,11 +2343,15 @@ mod tests {
                     )
                 ));
                 let text = written.borrow();
-                assert_eq!(text.len(), 1);
-                assert!(
-                    text[0].contains("why?")
-                        && text[0].contains("Because the model fixture says so.")
-                );
+                if edited {
+                    assert!(text.is_empty());
+                } else {
+                    assert_eq!(text.len(), 1);
+                    assert!(
+                        text[0].contains("why?")
+                            && text[0].contains("Because the model fixture says so.")
+                    );
+                }
             }
             drop(reader);
             drop(ledger);
@@ -2370,7 +2496,13 @@ mod tests {
                 written,
                 render_uncertain,
                 _notify,
-            } = installed_opening_fixture("reconnect-source-handoff-open-first", existing);
+                ..
+            } = installed_opening_fixture(
+                "reconnect-source-handoff-open-first",
+                existing,
+                false,
+                false,
+            );
             render_uncertain.set(uncertain);
             let calls = Rc::new(Cell::new(0));
             let expected_calls = replies.len();
