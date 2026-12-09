@@ -237,6 +237,23 @@ fn no_movement_with_conflicting_pixels_never_advances_to_classification_or_outpu
 }
 
 #[test]
+fn a_short_unbound_heading_is_preserved_even_if_it_looks_blank() {
+    let mut scenario = load("occupied-return");
+    let heading = "Q:";
+    scenario.pages[1].image = None;
+    scenario.pages[1].text = heading.into();
+    scenario.expect.text.insert(1, heading.into());
+    scenario.expect.unchanged_pages = vec![0, 1];
+    let report = execute(&scenario, &root()).unwrap().report;
+    assert!(
+        report.assertion_failures.is_empty(),
+        "{:?}",
+        report.assertion_failures
+    );
+    assert_eq!(report.model_calls, 0);
+}
+
+#[test]
 fn invalid_successor_returns_without_attempting_an_activity_mark() {
     let mut scenario = load("occupied-return");
     // Keep printed content, but make its status corner eligible: the old ordering
@@ -426,15 +443,7 @@ scenario_test!(
     classification_corrupt_returns_without_writing,
     "classification-corrupt"
 );
-scenario_test!(
-    header_corrupt_keeps_existing_decode_behavior,
-    "header-corrupt"
-);
-scenario_test!(
-    missing_cache_preserves_previous_answer,
-    "missing-cache-append"
-);
-scenario_test!(append_preserves_previous_answers, "append");
+scenario_test!(unbound_previous_answer_is_preserved, "unbound-answer");
 scenario_test!(no_question, "no-question");
 scenario_test!(illegible_question, "illegible-question");
 scenario_test!(independent_disagreement, "disagreement");
@@ -449,7 +458,6 @@ scenario_test!(forward_no_movement, "forward-no-movement");
 scenario_test!(stale_forward_documents_heuristic_limit, "stale-forward");
 scenario_test!(initial_capture_error, "capture-error");
 scenario_test!(proposal_error, "proposal-error");
-scenario_test!(header_cache_error_still_writes_answer, "header-cache-error");
 scenario_test!(
     render_error_suppresses_x_after_possible_partial_typing,
     "render-error"
@@ -470,7 +478,7 @@ fn stationary_hold_uses_virtual_deadline() {
         .find(|e| e.action == "hold_triggered")
         .unwrap();
     assert_eq!(trigger.at_ms, 2000);
-    assert_eq!(run.report.virtual_ms, 4500); // No source indicator cadence or unconditional dismissal tap.
+    assert_eq!(run.report.virtual_ms, 4000); // No source indicator cadence or unconditional dismissal tap.
     assert!(!run
         .report
         .trace
