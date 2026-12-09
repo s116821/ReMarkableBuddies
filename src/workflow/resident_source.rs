@@ -1653,6 +1653,16 @@ mod tests {
         position: PathBuf,
         written: Rc<RefCell<Vec<String>>>,
         render_uncertain: Rc<Cell<bool>>,
+        native_root: Option<PathBuf>,
+        scene_save: Option<SceneSave>,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[derive(Clone, Copy, Debug)]
+    enum SceneSave {
+        Absent,
+        BeforeBinding(&'static [u8]),
+        BeforeInput(&'static [u8]),
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -1666,6 +1676,49 @@ mod tests {
         ) -> Result<()> {
             let operation = ConversationId::new_v4();
             let order = vec![self.source, target];
+            let revision = if let Some(root) = &self.native_root {
+                use remarkable_open_sdk::{PageKey, Uuid};
+
+                ensure!(
+                    acquisition.is_inserted(),
+                    "scene fixture requires a newly inserted page"
+                );
+                let facts = ReaderFacts::new(
+                    PageKey {
+                        document: Uuid::parse(&self.document.to_string()).unwrap(),
+                        page: Uuid::parse(&target.to_string()).unwrap(),
+                    },
+                    order
+                        .iter()
+                        .map(|id| Uuid::parse(&id.to_string()).unwrap())
+                        .collect(),
+                )
+                .map_err(|error| anyhow::anyhow!("fixture target facts: {error:?}"))?;
+                std::fs::write(
+                    root.join(format!("{}.content", self.document)),
+                    serde_json::to_vec(&serde_json::json!({
+                        "fileType": "notebook",
+                        "orientation": "portrait",
+                        "zoomMode": "bestFit",
+                        "cPages": { "pages": [
+                            { "id": self.source, "template": { "value": "Blank" } },
+                            { "id": target, "template": { "value": "Blank" } }
+                        ] },
+                    }))?,
+                )?;
+                if let Some(SceneSave::BeforeBinding(bytes)) = self.scene_save {
+                    std::fs::write(
+                        root.join(self.document.to_string())
+                            .join(format!("{target}.rm")),
+                        bytes,
+                    )?;
+                }
+                super::super::resident_output::development::test_opened_target_revision(
+                    root, &facts,
+                )?
+            } else {
+                "modeled-target-revision".into()
+            };
             let receipt = crate::conversation::BindingReceipt {
                 operation,
                 conversation,
@@ -1690,7 +1743,7 @@ mod tests {
                     order.clone()
                 },
                 observed_order: order,
-                persisted_revision: "modeled-target-revision".into(),
+                persisted_revision: revision,
                 observed_ms: 2,
                 evidence_origin: "installed-native-guarded-v1".into(),
                 acquisition,
@@ -1719,12 +1772,29 @@ mod tests {
         position: PathBuf,
         written: Rc<RefCell<Vec<String>>>,
         render_uncertain: Rc<Cell<bool>>,
+        native_root: Option<PathBuf>,
+        document: ConversationId,
+        source: ConversationId,
     }
+
+    #[cfg(feature = "installed-resident-output")]
+    const FIRST_SCENE_SOURCE_INK: &[u8] =
+        include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm");
+
+    #[cfg(feature = "installed-resident-output")]
+    const INDEPENDENT_SCENE_EDIT: &[u8] =
+        include_bytes!("../../tests/fixtures/native-history/applied.rm");
+
+    #[cfg(feature = "installed-resident-output")]
+    // One RMv6 PageInfo block with zero saved text or lines, as in the preview fixture.
+    const EMPTY_FIRST_SCENE: &[u8] = b"reMarkable .lines file, version=6          \
+        \x19\x00\x00\x00\x00\x00\x01\x0a\x14\x00\x00\x00\x00\x24\x00\x00\x00\x00\x34\x00\x00\x00\x00\x44\x00\x00\x00\x00\x54\x00\x00\x00\x00";
 
     #[cfg(feature = "installed-resident-output")]
     fn installed_opening_fixture(
         mode: &'static str,
         existing: Option<ConversationId>,
+        scene_save: Option<SceneSave>,
     ) -> ReaderOpeningFixture {
         let (mut workflow, store, base, events, notify) = workflow(mode, vec![], Duration::ZERO);
         let fixture = Fixture::new();
@@ -1734,12 +1804,29 @@ mod tests {
         let runtime = fixture
             .start_with_store(store.clone(), mode, Duration::from_secs(5))
             .unwrap();
+        let native_root = scene_save.map(|_| {
+            let root = base.join("first-save-notebook");
+            std::fs::create_dir_all(root.join(document.to_string())).unwrap();
+            std::fs::write(
+                root.join(format!("{document}.metadata")),
+                br#"{"type":"DocumentType","deleted":false}"#,
+            )
+            .unwrap();
+            std::fs::write(
+                root.join(document.to_string()).join(format!("{source}.rm")),
+                FIRST_SCENE_SOURCE_INK,
+            )
+            .unwrap();
+            root
+        });
         let opening = ReaderOpeningProbe {
             document,
             source,
             position: position.clone(),
             written: Rc::new(RefCell::new(vec![])),
             render_uncertain: Rc::new(Cell::new(false)),
+            native_root: native_root.clone(),
+            scene_save,
         };
         let written = opening.written.clone();
         let render_uncertain = opening.render_uncertain.clone();
@@ -1789,6 +1876,9 @@ mod tests {
             position,
             written,
             render_uncertain,
+            native_root,
+            document,
+            source,
         }
     }
 
@@ -1842,7 +1932,7 @@ mod tests {
             base,
             _notify,
             ..
-        } = installed_opening_fixture("reconnect-source-handoff-open-first", None);
+        } = installed_opening_fixture("reconnect-source-handoff-open-first", None, None);
         let batches = Rc::new(RefCell::new(vec![]));
         let calls = Rc::new(Cell::new(0));
         let provider = Provider {
@@ -2056,7 +2146,7 @@ mod tests {
             _: &Ledger,
             _: ConversationId,
             _: &RuntimeIdentity,
-            _: &ReaderFacts,
+            _target: &ReaderFacts,
             _new_page: bool,
             _: Instant,
             _: &mut dyn FnMut() -> Result<()>,
@@ -2067,6 +2157,7 @@ mod tests {
                     writes: Rc<RefCell<Vec<String>>>,
                     uncertain: Rc<Cell<bool>>,
                     new_page: bool,
+                    first_scene: Option<(PathBuf, ReaderFacts, bool)>,
                 }
                 impl ResidentRenderer for RecordAnswer {
                     fn render_output(
@@ -2087,6 +2178,11 @@ mod tests {
                         lease: &mut DevelopmentTargetLease<'_>,
                     ) -> Result<()> {
                         lease.step(|_| {
+                            if let Some((root, target, saved_at_binding)) = &self.first_scene {
+                                super::super::resident_output::development::test_require_blank_scene(
+                                    root, target, *saved_at_binding,
+                                )?;
+                            }
                             self.writes.borrow_mut().push(text.to_owned());
                             ensure!(
                                 !self.uncertain.get(),
@@ -2096,10 +2192,27 @@ mod tests {
                         })
                     }
                 }
+                if let Some(SceneSave::BeforeInput(bytes)) = opening.scene_save {
+                    let root = opening
+                        .native_root
+                        .as_ref()
+                        .context("no notebook scene fixture")?;
+                    let page = _target.page();
+                    std::fs::write(
+                        root.join(page.document.to_string())
+                            .join(format!("{}.rm", page.page)),
+                        bytes,
+                    )?;
+                }
                 return Ok(Box::new(RecordAnswer {
                     writes: opening.written.clone(),
                     uncertain: opening.render_uncertain.clone(),
                     new_page: _new_page,
+                    first_scene: opening.native_root.clone().map(|root| {
+                        let saved_at_binding =
+                            matches!(opening.scene_save, Some(SceneSave::BeforeBinding(_)));
+                        (root, _target.clone(), saved_at_binding)
+                    }),
                 }));
             }
             panic!("unexpected renderer request");
@@ -2142,16 +2255,72 @@ mod tests {
             }
         }
 
-        for (mode, existing, expected_calls, expected_inserts) in [
-            ("reconnect-source-handoff-open-first", None, 2, 1),
+        use SceneSave::{Absent, BeforeBinding, BeforeInput};
+
+        for (case, existing, scene_save, expected_calls, refusal) in [
+            ("no scene", None, Some(Absent), 2, None),
             (
-                "reconnect-source-handoff-open-first",
-                Some(ConversationId::new_v4()),
+                "empty scene before input",
+                None,
+                Some(BeforeInput(EMPTY_FIRST_SCENE)),
                 2,
-                0,
+                None,
             ),
-            ("reconnect-source-handoff-current-rejected", None, 0, 1),
+            (
+                "empty scene before binding",
+                None,
+                Some(BeforeBinding(EMPTY_FIRST_SCENE)),
+                2,
+                None,
+            ),
+            (
+                "ink before binding",
+                None,
+                Some(BeforeBinding(FIRST_SCENE_SOURCE_INK)),
+                0,
+                Some("contains content"),
+            ),
+            (
+                "text before binding",
+                None,
+                Some(BeforeBinding(INDEPENDENT_SCENE_EDIT)),
+                0,
+                Some("contains content"),
+            ),
+            (
+                "ink before input",
+                None,
+                Some(BeforeInput(FIRST_SCENE_SOURCE_INK)),
+                2,
+                Some("contains content"),
+            ),
+            (
+                "text before input",
+                None,
+                Some(BeforeInput(INDEPENDENT_SCENE_EDIT)),
+                2,
+                Some("contains content"),
+            ),
+            (
+                "existing neighbor",
+                Some(ConversationId::new_v4()),
+                None,
+                2,
+                None,
+            ),
+            (
+                "rejected insertion",
+                None,
+                None,
+                0,
+                Some("InsertionRefused"),
+            ),
         ] {
+            let mode = if refusal == Some("InsertionRefused") {
+                "reconnect-source-handoff-current-rejected"
+            } else {
+                "reconnect-source-handoff-open-first"
+            };
             let ReaderOpeningFixture {
                 workflow,
                 store,
@@ -2160,8 +2329,11 @@ mod tests {
                 observed,
                 written,
                 _notify,
+                native_root,
+                document,
+                source,
                 ..
-            } = installed_opening_fixture(mode, existing);
+            } = installed_opening_fixture(mode, existing, scene_save);
             let calls = Rc::new(Cell::new(0));
             let model = PageFirst {
                 provider: Provider {
@@ -2179,30 +2351,44 @@ mod tests {
             let ledger = Ledger::new(store.clone());
             let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
             let result = reader.run_iteration();
-            assert_eq!(calls.get(), expected_calls, "{result:?}");
+            assert_eq!(calls.get(), expected_calls, "{case}: {result:?}");
             assert_eq!(
                 events
                     .borrow()
                     .iter()
                     .filter(|&&event| event == "insert")
                     .count(),
-                expected_inserts
+                usize::from(existing.is_none()),
+                "{case}"
             );
-            let staged = store
+            match refusal {
+                Some(reason) => {
+                    let error = result.expect_err("the page or operation must be refused");
+                    assert!(format!("{error:#}").contains(reason), "{case}: {error:#}");
+                    assert!(written.borrow().is_empty(), "{case}");
+                }
+                None => {
+                    result.unwrap();
+                    let text = written.borrow();
+                    assert_eq!(text.len(), 1, "{case}");
+                    assert!(
+                        text[0].contains("why?")
+                            && text[0].contains("Because the model fixture says so.")
+                    );
+                }
+            }
+
+            let captures = store
                 .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
                 .unwrap();
             if expected_calls == 0 {
-                assert!(staged.is_empty());
-                assert!(result.unwrap_err().to_string().contains("InsertionRefused"));
-                assert!(!observed.exists());
-                assert!(written.borrow().is_empty());
+                assert!(captures.is_empty(), "{case}");
             } else {
-                result.unwrap();
-                let [entry] = staged.as_slice() else {
-                    panic!("expected exactly one prepared source capture");
+                let [entry] = captures.as_slice() else {
+                    panic!("{case}: expected exactly one prepared source capture");
                 };
                 let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
-                    panic!("wrong prepared source kind");
+                    panic!("{case}: wrong prepared source kind");
                 };
                 let target =
                     ConversationId::parse_str(&std::fs::read_to_string(&observed).unwrap())
@@ -2220,12 +2406,34 @@ mod tests {
                         _
                     )
                 ));
-                let text = written.borrow();
-                assert_eq!(text.len(), 1);
-                assert!(
-                    text[0].contains("why?")
-                        && text[0].contains("Because the model fixture says so.")
+            }
+            if let Some(root) = native_root {
+                let target =
+                    ConversationId::parse_str(&std::fs::read_to_string(&observed).unwrap())
+                        .unwrap();
+                let document_dir = root.join(document.to_string());
+                assert_eq!(
+                    std::fs::read(document_dir.join(format!("{source}.rm"))).unwrap(),
+                    FIRST_SCENE_SOURCE_INK,
+                    "{case}"
                 );
+                let target_scene = document_dir.join(format!("{target}.rm"));
+                match scene_save.unwrap() {
+                    BeforeBinding(bytes) | BeforeInput(bytes) => {
+                        assert_eq!(std::fs::read(target_scene).unwrap(), bytes, "{case}");
+                    }
+                    Absent => assert!(!target_scene.exists(), "{case}"),
+                }
+                if expected_calls == 0 {
+                    let bindings = store
+                        .snapshot_heads_matching(&[Namespace::Conversation], 10, |entry| {
+                            entry.record_id == Ledger::binding_id(document, target)
+                        })
+                        .unwrap();
+                    assert!(bindings.is_empty(), "{case}");
+                }
+            } else if expected_calls == 0 {
+                assert!(!observed.exists(), "{case}");
             }
             drop(reader);
             drop(ledger);
@@ -2370,7 +2578,8 @@ mod tests {
                 written,
                 render_uncertain,
                 _notify,
-            } = installed_opening_fixture("reconnect-source-handoff-open-first", existing);
+                ..
+            } = installed_opening_fixture("reconnect-source-handoff-open-first", existing, None);
             render_uncertain.set(uncertain);
             let calls = Rc::new(Cell::new(0));
             let expected_calls = replies.len();

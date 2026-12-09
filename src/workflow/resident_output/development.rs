@@ -26,6 +26,9 @@ use std::{
 };
 pub(crate) const PROFILE: &str = "91ba3d8c200f8bfa3898ef7410595bf4ddff62f25fba3106c7f4ed442938eb5b";
 pub(crate) const ADAPTER: &str = "fe52512fd08f26bc727357106a7e9e5e0bdacdd0f93c8b3a6ba1e0ee63b843fc";
+const NATIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
+const UNWRITTEN_SCENE: &str = "installed-unwritten-scene-v1";
+const SCENE_LIMIT: u64 = 16 * 1024 * 1024;
 const LEGACY_TITLE: &str = "=== Reader Buddy Answers ===";
 const LEGACY_INSTALLED_BINDING: &str = "installed-full-admission-fresh-observe-guarded-v1";
 const ADOPTED_BINDING: &str = "installed-explicit-legacy-adoption-v1";
@@ -40,6 +43,32 @@ fn hex(bytes: &[u8]) -> String {
 fn stored(id: remarkable_open_sdk::Uuid) -> Uuid {
     Uuid::from_bytes(*id.as_bytes())
 }
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_opened_target_revision(
+    root: &Path,
+    facts: &ReaderFacts,
+) -> Result<String> {
+    let metadata = std::fs::metadata(root)?;
+    let (revision, _) =
+        NativeOutputBackend::opened_reader_revision(root, facts, (metadata.uid(), metadata.gid()))?;
+    Ok(revision)
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_require_blank_scene(
+    root: &Path,
+    facts: &ReaderFacts,
+    saved_at_binding: bool,
+) -> Result<()> {
+    let metadata = std::fs::metadata(root)?;
+    NativeOutputBackend::require_first_reader_notebook(
+        root,
+        facts,
+        (metadata.uid(), metadata.gid()),
+        saved_at_binding,
+    )
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FixturePage {
@@ -166,6 +195,7 @@ pub struct NativeOutputBackend {
     corner: TriggerCorner,
     runtime: Option<RuntimeIdentity>,
     original: Option<ReaderFacts>,
+    first_reader_notebook: Option<FirstReaderNotebook>,
     adoption: Option<(ReaderFacts, Option<LegacyAdoption>)>,
     admitted: u8,
     rendered: bool,
@@ -192,6 +222,7 @@ impl NativeOutputBackend {
             corner,
             runtime: None,
             original: None,
+            first_reader_notebook: None,
             adoption: None,
             admitted: 0,
             rendered: false,
@@ -350,32 +381,31 @@ impl NativeOutputBackend {
         Ok(Self::new(Some(plan), OutputPin::Fixture(pin), corner))
     }
     fn page_file(facts: &ReaderFacts) -> Result<Vec<u8>> {
-        let path = PathBuf::from("/home/root/.local/share/remarkable/xochitl")
-            .join(facts.page().document.to_string())
-            .join(format!("{}.rm", facts.page().page));
-        Self::read_native_file(&path, 16 * 1024 * 1024)
+        Self::read_native_file(
+            &Self::scene_path(Path::new(NATIVE_ROOT), facts),
+            SCENE_LIMIT,
+        )
+    }
+
+    fn scene_path(root: &Path, facts: &ReaderFacts) -> PathBuf {
+        root.join(facts.page().document.to_string())
+            .join(format!("{}.rm", facts.page().page))
     }
 
     fn read_native_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
-        let parent = std::fs::symlink_metadata(path.parent().unwrap())?;
-        ensure!(
-            parent.is_dir() && parent.uid() == 0 && parent.mode() & 0o022 == 0,
-            "native document directory changed"
-        );
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
-            .open(path)?;
-        let before = file.metadata()?;
-        ensure!(
-            before.is_file()
-                && before.uid() == 0
-                && before.gid() == 0
-                && before.nlink() == 1
-                && before.mode() & 0o022 == 0
-                && before.len() <= limit,
-            "native asset outside supported file bounds"
-        );
+        Self::read_native_asset(path, limit, (0, 0), false)?.context("native asset missing")
+    }
+
+    fn read_native_asset(
+        path: &Path,
+        limit: u64,
+        owner: (u32, u32),
+        allow_missing: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((file, before)) = Self::open_native_asset(path, limit, owner, allow_missing)?
+        else {
+            return Ok(None);
+        };
         let identity = |m: &std::fs::Metadata| {
             (
                 m.dev(),
@@ -394,11 +424,125 @@ impl NativeOutputBackend {
                 && identity(&before) == identity(&std::fs::symlink_metadata(path)?),
             "native asset changed during read"
         );
-        Ok(raw)
+        Ok(Some(raw))
+    }
+
+    fn open_native_asset(
+        path: &Path,
+        limit: u64,
+        (uid, gid): (u32, u32),
+        allow_missing: bool,
+    ) -> Result<Option<(File, std::fs::Metadata)>> {
+        let directory = path.parent().context("native document directory absent")?;
+        let parent = std::fs::symlink_metadata(directory)?;
+        let directory_identity = |m: &std::fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.uid(),
+                m.mode(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        ensure!(
+            parent.is_dir() && parent.uid() == uid && parent.mode() & 0o022 == 0,
+            "native document directory changed"
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC | nix::libc::O_NONBLOCK)
+            .open(path);
+        let file = match file {
+            Err(error) if allow_missing && error.kind() == std::io::ErrorKind::NotFound => {
+                ensure!(
+                    matches!(std::fs::symlink_metadata(path), Err(error)
+                        if error.kind() == std::io::ErrorKind::NotFound)
+                        && directory_identity(&std::fs::symlink_metadata(directory)?)
+                            == directory_identity(&parent),
+                    "native scene or document directory changed"
+                );
+                return Ok(None);
+            }
+            result => result?,
+        };
+        let before = file.metadata()?;
+        ensure!(
+            before.is_file()
+                && before.uid() == uid
+                && before.gid() == gid
+                && before.nlink() == 1
+                && before.mode() & 0o022 == 0
+                && before.len() <= limit,
+            "native asset outside supported file bounds"
+        );
+        Ok(Some((file, before)))
     }
 
     fn target_revision(facts: &ReaderFacts) -> Result<String> {
         Ok(crate::storage::digest(&Self::page_file(facts)?))
+    }
+
+    fn opened_reader_revision(
+        root: &Path,
+        facts: &ReaderFacts,
+        owner: (u32, u32),
+    ) -> Result<(String, bool)> {
+        let table = root.join(format!("{}.content", facts.page().document));
+        let saved = Self::read_native_asset(&table, 1024 * 1024, owner, false)?
+            .context("saved notebook page table absent")?;
+        let content = crate::config::inspection::strict_json(&saved)?;
+        let scene_path = Self::scene_path(root, facts);
+        if matches!(content["fileType"].as_str(), Some("pdf" | "epub")) {
+            let bytes = Self::read_native_asset(&scene_path, SCENE_LIMIT, owner, false)?
+                .context("native scene absent")?;
+            return Ok((crate::storage::digest(&bytes), false));
+        }
+        let metadata = root.join(format!("{}.metadata", facts.page().document));
+        let metadata = Self::read_native_asset(&metadata, 1024 * 1024, owner, false)?
+            .context("saved notebook metadata absent")?;
+        let metadata = crate::config::inspection::strict_json(&metadata)?;
+        ensure!(
+            metadata["type"] == "DocumentType"
+                && matches!(
+                    metadata.get("deleted"),
+                    None | Some(serde_json::Value::Bool(false))
+                )
+                && source_page::ordinary_page(&content, facts, true)?
+                    == Some(source_page::OrdinaryPage::Notebook),
+            "first scene requires the confirmed Blank notebook page"
+        );
+        let revision = match Self::read_native_asset(&scene_path, SCENE_LIMIT, owner, true)? {
+            Some(bytes) => {
+                ensure!(
+                    crate::device::native_text::recognizes_empty_scene(&bytes)?,
+                    "new notebook scene contains content"
+                );
+                crate::storage::digest(&bytes)
+            }
+            None => UNWRITTEN_SCENE.to_owned(),
+        };
+        ensure!(
+            Self::read_native_asset(&table, 1024 * 1024, owner, false)?.as_deref()
+                == Some(saved.as_slice()),
+            "new notebook page table changed"
+        );
+        Ok((revision, true))
+    }
+
+    fn require_first_reader_notebook(
+        root: &Path,
+        facts: &ReaderFacts,
+        owner: (u32, u32),
+        saved_at_binding: bool,
+    ) -> Result<()> {
+        let (revision, notebook) = Self::opened_reader_revision(root, facts, owner)?;
+        ensure!(notebook, "first Reader notebook type changed");
+        ensure!(
+            !saved_at_binding || revision != UNWRITTEN_SCENE,
+            "saved first Reader scene disappeared"
+        );
+        Ok(())
     }
 
     fn legacy_scene_matches(facts: &ReaderFacts, approval: &LegacyAdoption) -> Result<bool> {
@@ -501,7 +645,8 @@ impl NativeOutputBackend {
         facts: &ReaderFacts,
         new: bool,
         legacy: Option<&LegacyAdoption>,
-    ) -> Result<DisplayFormat> {
+        opened_reader: bool,
+    ) -> Result<(DisplayFormat, bool)> {
         let original = self
             .original
             .as_ref()
@@ -515,8 +660,11 @@ impl NativeOutputBackend {
             )?
         {
             let receipt = binding.receipt();
-            return Ok(installed_display
-                .for_binding(receipt.acquisition, &receipt.source.evidence_procedure));
+            return Ok((
+                installed_display
+                    .for_binding(receipt.acquisition, &receipt.source.evidence_procedure),
+                receipt.persisted_revision == UNWRITTEN_SCENE,
+            ));
         }
         let operation = legacy.map_or_else(Uuid::new_v4, |approval| approval.operation);
         let runtime = self.runtime.as_ref().unwrap();
@@ -552,6 +700,13 @@ impl NativeOutputBackend {
                 },
             ),
         };
+        let (persisted_revision, first_reader_notebook) =
+            if opened_reader && new && installed_display == DisplayFormat::Unified {
+                Self::opened_reader_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
+            } else {
+                (Self::target_revision(facts)?, false)
+            };
+        let unwritten = persisted_revision == UNWRITTEN_SCENE;
         let receipt = BindingReceipt {
             operation,
             conversation,
@@ -572,7 +727,7 @@ impl NativeOutputBackend {
             observed_page: stored(facts.page().page),
             expected_order,
             observed_order: facts.order().iter().copied().map(stored).collect(),
-            persisted_revision: Self::target_revision(facts)?,
+            persisted_revision,
             observed_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis()
@@ -596,7 +751,13 @@ impl NativeOutputBackend {
             )?,
             receipt,
         )?;
-        Ok(display)
+        if first_reader_notebook {
+            self.first_reader_notebook = Some(FirstReaderNotebook {
+                target: facts.clone(),
+                saved_at_binding: !unwritten,
+            });
+        }
+        Ok((display, unwritten))
     }
 }
 impl NativeOutputBackend {
@@ -614,7 +775,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         target: &ReaderFacts,
     ) -> Result<()> {
         self.pin.current()?;
-        self.bind(ledger, conversation, target, true, None)?;
+        self.bind(ledger, conversation, target, true, None, true)?;
         Ok(())
     }
 
@@ -653,6 +814,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.pin.current()?;
         ensure!(Instant::now() < end, "native output intent expired");
         self.adoption = None;
+        self.first_reader_notebook = None;
         ensure!(
             crate::device::native_page::verified_contract(
                 crate::device::DeviceModel::detect(),
@@ -1033,7 +1195,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 "legacy target scene changed before binding"
             );
         }
-        self.bind(ledger, conversation, facts, false, approval.as_ref())?;
+        self.bind(ledger, conversation, facts, false, approval.as_ref(), false)?;
         Ok(true)
     }
     fn navigate(
@@ -1110,20 +1272,39 @@ impl ResidentOutputBackend for NativeOutputBackend {
         progress()?;
         self.pin.current()?;
         ensure!(Instant::now() < end, "renderer expired");
-        let display = self.bind(ledger, conversation, target, new, None)?;
+        let (display, unwritten) = self.bind(ledger, conversation, target, new, None, false)?;
+        // Only the request that confirmed insertion may start from an absent
+        // scene. A later visit must find an actual file and uses ordinary reuse.
+        if unwritten && !new {
+            Self::page_file(target)?;
+        }
+        if let Some(first) = &self.first_reader_notebook {
+            ensure!(
+                new && &first.target == target,
+                "first Reader target changed"
+            );
+        }
         Ok(Box::new(Renderer {
             keyboard: self.keyboard.clone(),
             pin: self.pin.clone(),
             new,
             display,
+            first_scene: self.first_reader_notebook.clone(),
         }))
     }
 }
+#[derive(Clone)]
+struct FirstReaderNotebook {
+    target: ReaderFacts,
+    saved_at_binding: bool,
+}
+
 struct Renderer {
     keyboard: Rc<RefCell<Keyboard>>,
     pin: Rc<OutputPin>,
     new: bool,
     display: DisplayFormat,
+    first_scene: Option<FirstReaderNotebook>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1246,6 +1427,15 @@ impl ResidentRenderer for Renderer {
         lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
             pulse()?;
             self.pin.current()?;
+            if let Some(first) = &self.first_scene {
+                NativeOutputBackend::require_first_reader_notebook(
+                    Path::new(NATIVE_ROOT),
+                    &first.target,
+                    (0, 0),
+                    first.saved_at_binding,
+                )?;
+                pulse()?;
+            }
             let primary = self.keyboard.borrow_mut().key_cmd_body();
             let release = self.keyboard.borrow_mut().release_all();
             primary?;

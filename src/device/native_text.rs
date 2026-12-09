@@ -348,7 +348,7 @@ fn root(mut reader: Reader<'_>) -> Result<NativeText> {
 }
 
 pub fn read(bytes: &[u8]) -> Result<NativeText> {
-    parse_page(bytes)?.context("No native text root")
+    parse_page(bytes, false)?.context("No native text root")
 }
 
 /// Positive evidence of the observed RMv6 no-text scene format.
@@ -359,10 +359,19 @@ pub fn read(bytes: &[u8]) -> Result<NativeText> {
     feature = "development-input-diagnostics"
 ))]
 pub(crate) fn recognizes_ink_only(bytes: &[u8]) -> Result<bool> {
-    Ok(parse_page(bytes)?.is_none())
+    Ok(parse_page(bytes, false)?.is_none())
 }
 
-fn parse_page(bytes: &[u8]) -> Result<Option<NativeText>> {
+#[cfg(all(
+    target_os = "linux",
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(crate) fn recognizes_empty_scene(bytes: &[u8]) -> Result<bool> {
+    Ok(parse_page(bytes, true)?.is_none())
+}
+
+fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
     ensure!(
         bytes.len() <= MAX_FILE,
         "Native file exceeds diagnostic limit"
@@ -377,6 +386,7 @@ fn parse_page(bytes: &[u8]) -> Result<Option<NativeText>> {
     let mut page_counts = None;
     let mut count = 0;
     let mut known_ink_scene = true;
+    let mut contains_content = false;
     while !reader.0.is_empty() {
         count += 1;
         ensure!(count <= MAX_ITEMS, "Native block limit exceeded");
@@ -386,11 +396,25 @@ fn parse_page(bytes: &[u8]) -> Result<Option<NativeText>> {
         let version = reader.byte()?;
         let kind = reader.byte()?;
         ensure!(minimum <= version, "Invalid native block version");
-        known_ink_scene &= matches!(
+        let data = reader.take(n)?;
+        let known_ink_block = matches!(
             (kind, minimum, version),
             (0 | 1 | 3 | 4 | 9, 1, 1) | (2, 1, 2) | (5, 2, 2) | (10 | 13, 0, 1)
         );
-        let data = reader.take(n)?;
+        known_ink_scene &= known_ink_block;
+        if require_empty {
+            ensure!(
+                known_ink_block || (kind, minimum, version) == (7, 1, 1),
+                "Unknown native block in blank notebook scene"
+            );
+            // Tree nodes and empty layer references are compatible with a blank
+            // page. A content block contributes evidence only after the whole
+            // scene, including any text root and counters, has been validated.
+            if matches!(kind, 3 | 5 | 7) {
+                ensure!(!data.is_empty(), "Empty native content block");
+                contains_content = true;
+            }
+        }
         if kind == 7 {
             ensure!(
                 minimum == 1 && version == 1 && text.is_none(),
@@ -422,22 +446,23 @@ fn parse_page(bytes: &[u8]) -> Result<Option<NativeText>> {
             scene_records.push(record);
         }
     }
-    let Some(mut text) = text else {
+    if let Some(text) = &mut text {
+        if let Some((characters, lines)) = page_counts {
+            ensure!(
+                characters as usize == text.text().chars().count() + 1
+                    && lines as usize == text.paragraphs.len(),
+                "PageInfo counters disagree with complete native text"
+            );
+        }
+        text.scene_records = scene_records;
+    } else {
         ensure!(
             known_ink_scene && page_counts == Some((0, 0)),
             "Unknown native no-text scene"
         );
-        return Ok(None);
-    };
-    if let Some((characters, lines)) = page_counts {
-        ensure!(
-            characters as usize == text.text().chars().count() + 1
-                && lines as usize == text.paragraphs.len(),
-            "PageInfo counters disagree with complete native text"
-        );
     }
-    text.scene_records = scene_records;
-    Ok(Some(text))
+    ensure!(!contains_content, "native notebook scene contains content");
+    Ok(text)
 }
 
 #[cfg(test)]
