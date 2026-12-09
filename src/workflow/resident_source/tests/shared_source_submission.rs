@@ -2977,7 +2977,7 @@ fn check_ordinary_submissions(
             conversation: was_classified.clone(),
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
-            successor: reuse.then(|| SuccessorProbe {
+            successor: (reuse || depart_after_opening).then(|| SuccessorProbe {
                 position: position.clone(),
                 interrupt_restore: false,
             }),
@@ -3116,7 +3116,12 @@ fn check_ordinary_submissions(
                 .iter()
                 .all(|record| !matches!(record, Record::Turn(_))));
 
-            // A distinct lower-right release after returning to the same page.
+            // Return to the original handwriting, then make a distinct release.
+            std::fs::write(
+                observed_open_page.with_file_name("returned-to-insertion-source"),
+                [],
+            )?;
+            std::fs::remove_file(&observed_open_page)?;
             service
                 .run_iteration_with_trigger(true, Some(&dispatch), Some(&config))
                 .context("the original confirmed page could not be reused")?;
@@ -3131,6 +3136,11 @@ fn check_ordinary_submissions(
             };
             assert_eq!(before.binding_revision(), after.binding_revision());
             assert_eq!(was_classified.get(), Some(attempt.conversation));
+            assert!(position.exists());
+            assert_eq!(
+                std::fs::read_to_string(observed_open_page)?,
+                target.to_string()
+            );
             assert_eq!(
                 events
                     .borrow()

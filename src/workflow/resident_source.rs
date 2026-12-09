@@ -4167,7 +4167,7 @@ pub(crate) mod tests {
             #[cfg(feature = "installed-resident-output")]
             if let Some((source, captured)) = &self.early_source {
                 self.conversation.set(Some(conversation));
-                if source == _facts {
+                if source.page() == _facts.page() {
                     *captured.borrow_mut() = Some(crate::storage::digest(_pixels));
                     return Ok(PageUse::ConfirmedNonBuddy);
                 }
