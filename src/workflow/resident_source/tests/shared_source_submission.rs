@@ -2771,13 +2771,13 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
 }
 
 #[test]
-fn reader_finishes_the_original_turn_after_departure_before_binding() -> Result<()> {
+fn reader_finishes_the_original_turn_after_departure_at_opening() -> Result<()> {
     check_ordinary_submissions(
-        [Some(Mode::Reader), None].map(|mode| {
+        [(Some(Mode::Reader), false), (None, false), (None, true)].map(|(mode, reuse)| {
             (
                 mode,
                 Submission::Reader,
-                false,
+                reuse,
                 false,
                 Some(SubmissionFailure::DepartAfterOpening),
                 None,
@@ -2789,7 +2789,7 @@ fn reader_finishes_the_original_turn_after_departure_before_binding() -> Result<
 }
 
 #[test]
-fn writer_does_not_act_after_departure_before_binding() -> Result<()> {
+fn writer_does_not_act_after_departure_at_opening() -> Result<()> {
     check_ordinary_submissions(
         [Some(Mode::Writer), None].map(|mode| {
             (
@@ -2979,10 +2979,10 @@ fn check_ordinary_submissions(
         }));
         if depart_after_opening {
             std::fs::write(
-                switch.with_file_name("switch-after-observed-insertion"),
+                switch.with_file_name("switch-after-observed-target"),
                 serde_json::to_vec(&[other_document, other_page])?,
             )?;
-            events.borrow_mut().push("depart after observing insertion");
+            events.borrow_mut().push("depart after observing target");
         }
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
@@ -3012,7 +3012,7 @@ fn check_ordinary_submissions(
             report_binding_session: saved_readback == Some(SavedReadback::PriorSession),
             ..RecognitionProbe::default()
         };
-        if reuse {
+        let existing_conversation = if reuse {
             let conversation = ConversationId::new_v4();
             ledger.create(conversation, ConversationId::new_v4(), 1)?;
             // This page already belonged to the conversation before this session started.
@@ -3025,7 +3025,10 @@ fn check_ordinary_submissions(
                     .collect(),
             )
             .unwrap();
-        }
+            Some(conversation)
+        } else {
+            None
+        };
         workflow.device = Box::new(
             RefusingBackend::with_resident_releases(
                 (0..1 + usize::from(after_oversized.is_some() || scene.is_some()))
@@ -3116,30 +3119,39 @@ fn check_ordinary_submissions(
                 [other_document, other_page],
             );
             let attempts = super::super::super::resident_client::attempts(&store)?;
-            let [attempt] = attempts.as_slice() else {
-                anyhow::bail!("expected exactly one insertion");
+            let (conversation, target) = if let Some(conversation) = existing_conversation {
+                assert!(attempts.is_empty(), "reuse must not start an insertion");
+                assert!(position.exists());
+                (conversation, buddy)
+            } else {
+                let [attempt] = attempts.as_slice() else {
+                    anyhow::bail!("expected exactly one insertion");
+                };
+                let Some(Reply::InsertionObserved { target, .. }) = &attempt.reply else {
+                    anyhow::bail!("insertion acknowledgment was not retained");
+                };
+                (
+                    attempt.conversation,
+                    ConversationId::from_bytes(*target.page.as_bytes()),
+                )
             };
-            let Some(Reply::InsertionObserved { target, .. }) = &attempt.reply else {
-                anyhow::bail!("insertion acknowledgment was not retained");
-            };
-            let target = ConversationId::from_bytes(*target.page.as_bytes());
             assert_eq!(
                 std::fs::read_to_string(&observed_open_page)?,
                 target.to_string()
             );
             assert!(matches!(
-                ledger.inspect_page_association(attempt.conversation, document, target)?,
+                ledger.inspect_page_association(conversation, document, target)?,
                 HistoricalPageAssociationInspection::HistoricalCandidate(binding)
                     if binding.receipt().source.page == page
             ));
-            assert_eq!(was_classified.get(), Some(attempt.conversation));
+            assert_eq!(was_classified.get(), Some(conversation));
             assert_eq!(
                 events
                     .borrow()
                     .iter()
                     .filter(|&&event| event == "insert")
                     .count(),
-                1
+                usize::from(!reuse)
             );
             if submission != Submission::Reader {
                 let error = result.expect_err("Writer must still require the foreground");
@@ -3154,7 +3166,7 @@ fn check_ordinary_submissions(
             }
             result.context("the original captured Reader turn did not finish")?;
             assert_eq!(steps.get() - usize::from(!writer_enabled), 2);
-            let records = ledger.inspect(attempt.conversation, false)?;
+            let records = ledger.inspect(conversation, false)?;
             let turns: Vec<_> = records
                 .iter()
                 .filter_map(|record| match record {

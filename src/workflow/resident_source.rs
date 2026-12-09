@@ -1592,7 +1592,12 @@ impl ResidentSourceOwner {
             admitted_progress(end, || self.captured_progress(health))?;
             backend.bind_opened_page(ledger, conversation, &placement.target)?;
         }
-        if placement.newly_created && continue_captured_reader {
+        // Only the retained handwritten source can continue without the foreground.
+        let from_distinct_source = self
+            .captured_source
+            .as_ref()
+            .is_some_and(|source| source.page() != placement.target.page());
+        if continue_captured_reader && from_distinct_source {
             admitted_progress(end, || self.captured_progress(health))?;
         } else {
             admitted_progress(end, || self.progress(health))?;
@@ -2625,13 +2630,15 @@ pub(crate) mod tests {
                 let mut events = self.events.borrow_mut();
                 if let Some(index) = events
                     .iter()
-                    .position(|event| *event == "depart after observing insertion")
-                    .filter(|_| events.contains(&"insert"))
+                    .position(|event| *event == "depart after observing target")
+                    .filter(|_| {
+                        events.contains(&"insert") || self._fixture.successor_position().is_file()
+                    })
                 {
                     events.remove(index);
                     let (_, switch) = self._fixture.opened_page_probe();
                     std::fs::rename(
-                        switch.with_file_name("switch-after-observed-insertion"),
+                        switch.with_file_name("switch-after-observed-target"),
                         switch,
                     )
                     .expect("fixture notebook switch");
