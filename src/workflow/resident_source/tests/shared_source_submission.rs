@@ -2563,7 +2563,7 @@ impl ResidentRenderer for SavedSceneOutput {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SavedReadback {
     DuringRender,
-    FirstSceneAbsent,
+    FirstScene(FirstSceneSave),
     ConfirmedBeforeLeaving,
     EditedWhileAnswering,
     DestinationDeleted,
@@ -2575,12 +2575,33 @@ enum SavedReadback {
     PriorSession,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum FirstSceneSave {
+    Absent,
+    BeforeBinding,
+    BeforeInput,
+}
+
+pub(super) use super::super::super::resident_output::development::EMPTY_FIRST_SCENE;
+
+#[test]
+fn installed_reader_accepts_a_blank_scene_saved_on_either_side_of_binding() -> Result<()> {
+    for timing in [FirstSceneSave::BeforeBinding, FirstSceneSave::BeforeInput] {
+        check_ordinary_submissions(
+            [(None, Submission::Reader, false, false, None, None)],
+            false,
+            Some(SavedReadback::FirstScene(timing)),
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn installed_reader_binds_and_saves_a_new_page_before_its_scene_exists() -> Result<()> {
     check_ordinary_submissions(
         [(None, Submission::Reader, false, false, None, None)],
         false,
-        Some(SavedReadback::FirstSceneAbsent),
+        Some(SavedReadback::FirstScene(FirstSceneSave::Absent)),
     )
 }
 
@@ -2619,7 +2640,7 @@ fn installed_reader_reuses_an_unwritten_page_after_saving_an_answer_while_away()
             None,
         )],
         false,
-        Some(SavedReadback::FirstSceneAbsent),
+        Some(SavedReadback::FirstScene(FirstSceneSave::Absent)),
     )
 }
 
@@ -2637,7 +2658,7 @@ fn installed_reader_reuses_the_acknowledged_page_after_interrupted_binding() -> 
             )
         }),
         false,
-        Some(SavedReadback::FirstSceneAbsent),
+        Some(SavedReadback::FirstScene(FirstSceneSave::Absent)),
     )
 }
 
@@ -2989,7 +3010,7 @@ fn check_ordinary_submissions(
         );
         let depart_after_opening = matches!(failure, Some(SubmissionFailure::DepartAfterOpening));
         let resume_unwritten =
-            depart_after_opening && saved_readback == Some(SavedReadback::FirstSceneAbsent);
+            depart_after_opening && matches!(saved_readback, Some(SavedReadback::FirstScene(_)));
         let mode = if opening_refused {
             "reconnect-source-handoff-current-rejected"
         } else if saved_readback.is_some() {
@@ -3162,7 +3183,7 @@ fn check_ordinary_submissions(
             ""
         };
         let scene = saved_readback.map(|readback| match readback {
-            SavedReadback::DuringRender | SavedReadback::FirstSceneAbsent => written.clone(),
+            SavedReadback::DuringRender | SavedReadback::FirstScene(_) => written.clone(),
             _ if reuse => Rc::new(RefCell::new(vec![previous.to_owned()])),
             _ => Rc::new(RefCell::new(Vec::new())),
         });
@@ -3172,8 +3193,12 @@ fn check_ordinary_submissions(
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
             ordinary_source_fixture,
-            unwritten_scene_root: (saved_readback == Some(SavedReadback::FirstSceneAbsent))
+            unwritten_scene_root: matches!(saved_readback, Some(SavedReadback::FirstScene(_)))
                 .then(|| base.join("stock-notebook")),
+            first_scene_save: saved_readback.and_then(|readback| match readback {
+                SavedReadback::FirstScene(save) => Some(save),
+                _ => None,
+            }),
             leave_on_recovery_rejection: (interrupted_binding && switch_page)
                 .then(|| (switch.clone(), [other_document, other_page])),
             successor: (reuse || resume_unwritten || interrupted_binding).then(|| SuccessorProbe {
@@ -4119,7 +4144,7 @@ fn check_ordinary_submissions(
             assert_eq!(answer.text.as_deref(), Some("Four."));
             if matches!(
                 readback,
-                SavedReadback::DuringRender | SavedReadback::FirstSceneAbsent
+                SavedReadback::DuringRender | SavedReadback::FirstScene(_)
             ) {
                 assert_eq!(answer.outcome, Outcome::Completed);
                 assert!(answer.completion.is_some());
@@ -4129,16 +4154,19 @@ fn check_ordinary_submissions(
                     .unwrap()
                     .reader_save
                     .is_none());
-                if readback == SavedReadback::FirstSceneAbsent {
+                if let SavedReadback::FirstScene(timing) = readback {
                     let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
                         ledger.inspect_page_association(conversation, document, opened)?
                     else {
                         anyhow::bail!("the initial scene was not bound");
                     };
-                    assert_eq!(
-                        binding.receipt().persisted_revision,
-                        super::super::super::resident_output::development::UNWRITTEN_SCENE,
-                    );
+                    let expected = if timing == FirstSceneSave::BeforeBinding {
+                        crate::storage::digest(EMPTY_FIRST_SCENE)
+                    } else {
+                        super::super::super::resident_output::development::UNWRITTEN_SCENE
+                            .to_owned()
+                    };
+                    assert_eq!(binding.receipt().persisted_revision, expected);
                 }
             } else {
                 assert_eq!(answer.outcome, Outcome::ReconcileRequired);
@@ -4183,7 +4211,7 @@ fn check_ordinary_submissions(
                             .push(format!("{previous}{}", written.borrow().last().unwrap()));
                     }
                     SavedReadback::DuringRender
-                    | SavedReadback::FirstSceneAbsent
+                    | SavedReadback::FirstScene(_)
                     | SavedReadback::ConfirmedBeforeLeaving
                     | SavedReadback::EditedWhileAnswering
                     | SavedReadback::DestinationDeleted => {
@@ -4206,9 +4234,7 @@ fn check_ordinary_submissions(
             }
             let complete = matches!(
                 readback,
-                SavedReadback::DuringRender
-                    | SavedReadback::FirstSceneAbsent
-                    | SavedReadback::Exact
+                SavedReadback::DuringRender | SavedReadback::FirstScene(_) | SavedReadback::Exact
             );
             super::installed_reader_memory::check_typed_reader_on_bound_page(
                 &ledger,
