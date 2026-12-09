@@ -316,10 +316,28 @@ fn blank_credentials_fail_before_device_or_network() {
 
 #[test]
 fn live_cli_delegates_real_content_and_exports_without_credentials() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use image::{imageops::FilterType, Rgba};
+
     let path = directory();
-    let (endpoint, handle) = server(replies(), false);
     let mut value = fixture();
+    let original_page = image::open(value["pages"][0]["image"].as_str().unwrap()).unwrap();
+    let mut native_page = original_page
+        .resize_exact(1404, 1872, FilterType::Nearest)
+        .to_rgba8();
+    // The overview sampler skips x=1. Put a different fine mark in each strip.
+    let strip_marks = [(1, 19), (563, 47), (1125, 83)];
+    for (y, red) in strip_marks {
+        native_page.put_pixel(1, y, Rgba([red, 77, 155, 255]));
+    }
+    let input = path.join("native.png");
+    native_page.save(&input).unwrap();
+    let original_file = std::fs::read(&input).unwrap();
+    std::fs::write(path.join("strokes.json"), "[[[60,900],[64,900]]]").unwrap();
+    value["pages"][0]["image"] = "native.png".into();
+    value["pages"][0]["strokes"] = "strokes.json".into();
     value["expect"]["text_contains"] = json!({"1":["6.674215","0.000092"]});
+    let (endpoint, handle) = server(replies(), false);
     let output = invoke(&path, &value, &endpoint, "local-test-secret-not-real");
     assert!(
         output.status.success(),
@@ -331,13 +349,25 @@ fn live_cli_delegates_real_content_and_exports_without_credentials() {
     for body in bodies {
         assert_eq!(body["model"], "local-fixture");
         let content = body["messages"][0]["content"].as_array().unwrap();
-        assert_eq!(
-            content
-                .iter()
-                .filter(|part| part["type"] == "image_url")
-                .count(),
-            4
-        );
+        let images: Vec<_> = content
+            .iter()
+            .filter_map(|part| part["image_url"]["url"].as_str())
+            .map(|url| {
+                let bytes = STANDARD
+                    .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+                    .unwrap();
+                image::load_from_memory(&bytes).unwrap().into_rgba8()
+            })
+            .collect();
+        assert_eq!(images.len(), 4);
+        assert_eq!(images[0].dimensions(), (768, 1024));
+        assert_eq!(images[0].get_pixel(62, 900), &Rgba([0, 0, 0, 255]));
+        for (tile, (_, red)) in images[1..].iter().zip(strip_marks) {
+            assert_eq!(tile.dimensions(), (1404, 748));
+            assert_eq!(tile.get_pixel(1, 1), &Rgba([red, 77, 155, 255]));
+        }
+        // Overview (62,900) maps to native (114,1646); the last strip starts at 1124.
+        assert_eq!(images[3].get_pixel(114, 522), &Rgba([0, 0, 0, 255]));
         assert!(content.iter().any(|part| part["type"] == "text"));
     }
     let report = std::fs::read_to_string(path.join("result/report.json")).unwrap();
@@ -359,6 +389,55 @@ fn live_cli_delegates_real_content_and_exports_without_credentials() {
     assert_eq!(trace[first_request]["page"], 1);
     assert_eq!(report["pages"][0]["unchanged"], true);
     assert!(path.join("result/page-1.png").exists());
+    assert_eq!(std::fs::read(input).unwrap(), original_file);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn landscape_page_reports_accepted_sizes_before_calling_the_provider() {
+    let path = directory();
+    image::GrayImage::new(1872, 1404)
+        .save(path.join("landscape.png"))
+        .unwrap();
+    let mut value = fixture();
+    value["pages"][0]["image"] = "landscape.png".into();
+    let output = invoke(
+        &path,
+        &value,
+        "http://127.0.0.1:1",
+        "local-test-secret-not-real",
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        error.contains("1872x1404") && error.contains("768x1024 and 1404x1872"),
+        "{error}"
+    );
+    assert!(!path.join("result").exists());
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn report_cannot_replace_a_source_image_even_through_a_hard_link() {
+    let path = directory();
+    let source = path.join("source.png");
+    image::GrayImage::new(1404, 1872).save(&source).unwrap();
+    let before = std::fs::read(&source).unwrap();
+    std::fs::hard_link(&source, path.join("page-1.png")).unwrap();
+    let mut value = fixture();
+    value["pages"][0]["image"] = "source.png".into();
+    value["output"] = ".".into();
+    let output = invoke(
+        &path,
+        &value,
+        "http://127.0.0.1:1",
+        "local-test-secret-not-real",
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.contains("would overwrite source image"), "{error}");
+    assert_eq!(std::fs::read(source).unwrap(), before);
+    assert!(!path.join("report.json").exists());
     std::fs::remove_dir_all(path).unwrap();
 }
 
