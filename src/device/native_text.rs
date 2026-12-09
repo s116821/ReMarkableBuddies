@@ -12,9 +12,16 @@ const MAX_FILE: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
 type Id = (u8, u64);
 
-#[derive(Debug, thiserror::Error)]
-#[error("Reader recovery target contains content")]
+#[derive(Debug)]
 pub(crate) struct PageContainsContent;
+
+impl std::fmt::Display for PageContainsContent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Reader recovery target contains content")
+    }
+}
+
+impl std::error::Error for PageContainsContent {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Character {
