@@ -2170,6 +2170,26 @@ impl ResidentSourceOwner {
                 .unwrap();
             let mut reuse = None;
             if let Some(next) = original.order().get(source_index + 1).copied() {
+                #[cfg(feature = "installed-resident-output")]
+                if recover_confirmed && backend.uses_stock_notebook_navigation()? {
+                    use crate::conversation::{
+                        HistoricalPageAssociationInspection::{HistoricalCandidate, Unresolved},
+                        HistoricalPageAssociationUnresolved::BindingMissing,
+                    };
+                    use crate::storage::Uuid as StoredUuid;
+
+                    // The recovery branch has already handled acknowledged insertions.
+                    // Stock cannot insert here, so only an existing binding warrants a turn.
+                    match ledger.inspect_page_association(
+                        conversation,
+                        StoredUuid::from_bytes(*original.page().document.as_bytes()),
+                        StoredUuid::from_bytes(*next.as_bytes()),
+                    )? {
+                        HistoricalCandidate(_) => {}
+                        Unresolved(BindingMissing) => return Ok(Err(Outcome::Unavailable)),
+                        Unresolved(_) => return Ok(Err(Outcome::Unresolved)),
+                    }
+                }
                 let observed = self.output_navigate(
                     health,
                     backend,
@@ -4241,6 +4261,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         stock_navigation: Option<Rc<RefCell<Vec<LogicalDirection>>>>,
         #[cfg(feature = "installed-resident-output")]
+        reject_stock_neighbor: bool,
+        #[cfg(feature = "installed-resident-output")]
         stock_content_after_append: Option<(PathBuf, Vec<u8>)>,
         #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
@@ -4756,6 +4778,9 @@ pub(crate) mod tests {
                         }
                     }
                     return Ok(PageUse::ConfirmedNonBuddy);
+                }
+                if self.reject_stock_neighbor {
+                    return Ok(PageUse::Unresolved);
                 }
                 if self.stock_navigation.is_some()
                     && !matches!(

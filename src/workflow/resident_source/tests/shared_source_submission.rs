@@ -2436,7 +2436,7 @@ enum SubmissionFailure {
     OpeningRefused,
     NotebookHeading(NotebookHeading),
     StockAssignedPage(StockOpening),
-    StockAdjacentPage,
+    StockAdjacentPage { reject_after_visit: bool },
     InterruptBeforeBinding { edited: bool },
     DepartAfterOpening,
     Provider(usize),
@@ -2665,15 +2665,16 @@ fn installed_reader_checks_the_stock_assigned_page_before_the_model() -> Result<
 }
 
 #[test]
-fn installed_reader_stock_adjacent_navigation_reuses_or_returns_without_appending() -> Result<()> {
+fn installed_reader_stock_adjacent_navigation_requires_a_binding_and_waits_for_selection(
+) -> Result<()> {
     check_ordinary_submissions(
-        [true, false].map(|reuse| {
+        [(true, false), (false, false), (true, true)].map(|(reuse, reject_after_visit)| {
             (
                 None,
                 Submission::Reader,
                 reuse,
                 false,
-                Some(SubmissionFailure::StockAdjacentPage),
+                Some(SubmissionFailure::StockAdjacentPage { reject_after_visit }),
                 None,
             )
         }),
@@ -3059,7 +3060,13 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::StockAssignedPage(_)) => Some(NotebookHeading::SavedInk),
             _ => None,
         };
-        let stock_adjacent = matches!(failure, Some(SubmissionFailure::StockAdjacentPage));
+        let stock_adjacent = matches!(failure, Some(SubmissionFailure::StockAdjacentPage { .. }));
+        let reject_stock_neighbor = matches!(
+            failure,
+            Some(SubmissionFailure::StockAdjacentPage {
+                reject_after_visit: true
+            })
+        );
         let stock_assigned = match failure {
             Some(SubmissionFailure::StockAssignedPage(opening)) => Some(opening),
             _ => None,
@@ -3303,6 +3310,7 @@ fn check_ordinary_submissions(
             }),
             stock_content_after_append,
             stock_navigation: stock_navigation.clone(),
+            reject_stock_neighbor,
             unwritten_scene_root: matches!(saved_readback, Some(SavedReadback::FirstScene(_)))
                 .then(|| base.join("stock-notebook")),
             first_scene_save: saved_readback.and_then(|readback| match readback {
@@ -3431,20 +3439,26 @@ fn check_ordinary_submissions(
             use remarkable_open_sdk::navigation::LogicalDirection::{Next, Previous};
             assert!(!store.paths.data.join("stock-notebook-append").exists());
             assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
-            let lagged =
-                std::fs::read_to_string(position.with_file_name("stock-selection-lagged"))?;
-            if !reuse {
-                let error = result.expect_err("an unrelated successor cannot open a conversation");
+            let lag_log = position.with_file_name("stock-selection-lagged");
+            if !reuse || reject_stock_neighbor {
+                let error = result.expect_err("a rejected successor cannot open a conversation");
+                let outcome = if reject_stock_neighbor {
+                    assert_eq!(navigation.borrow().as_slice(), &[Next, Previous]);
+                    assert_eq!(
+                        std::fs::read_to_string(lag_log)?,
+                        format!("{page}\n{buddy}\n")
+                    );
+                    "Unresolved"
+                } else {
+                    assert!(navigation.borrow().is_empty());
+                    assert!(!lag_log.exists());
+                    "Unavailable"
+                };
                 assert!(
-                    format!("{error:#}").contains("Buddy page opening: Unavailable"),
+                    format!("{error:#}").contains(&format!("Buddy page opening: {outcome}")),
                     "{error:#}"
                 );
-                assert_eq!(navigation.borrow().as_slice(), &[Next, Previous]);
-                assert_eq!(lagged, format!("{page}\n{buddy}\n"));
-                assert!(
-                    !position.exists(),
-                    "the Reader must return to its original source"
-                );
+                assert!(!position.exists(), "the source must remain selected");
                 assert_eq!(steps.get(), 0);
                 assert!(written.borrow().is_empty());
                 drop((service, ledger, store));
@@ -3452,7 +3466,7 @@ fn check_ordinary_submissions(
                 continue;
             }
             assert_eq!(navigation.borrow().as_slice(), &[Next]);
-            assert_eq!(lagged, format!("{page}\n"));
+            assert_eq!(std::fs::read_to_string(lag_log)?, format!("{page}\n"));
             assert!(position.exists());
         }
         if let Some(
