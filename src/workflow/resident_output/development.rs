@@ -412,9 +412,40 @@ impl NativeOutputBackend {
     fn read_native_asset(
         path: &Path,
         limit: u64,
-        (uid, gid): (u32, u32),
+        owner: (u32, u32),
         allow_missing: bool,
     ) -> Result<Option<Vec<u8>>> {
+        let Some((file, before)) = Self::open_native_asset(path, limit, owner, allow_missing)?
+        else {
+            return Ok(None);
+        };
+        let identity = |m: &std::fs::Metadata| {
+            (
+                m.dev(),
+                m.ino(),
+                m.len(),
+                m.mode(),
+                m.ctime(),
+                m.ctime_nsec(),
+            )
+        };
+        let mut raw = Vec::new();
+        (&file).take(limit + 1).read_to_end(&mut raw)?;
+        ensure!(
+            raw.len() as u64 == before.len()
+                && identity(&before) == identity(&file.metadata()?)
+                && identity(&before) == identity(&std::fs::symlink_metadata(path)?),
+            "native asset changed during read"
+        );
+        Ok(Some(raw))
+    }
+
+    fn open_native_asset(
+        path: &Path,
+        limit: u64,
+        (uid, gid): (u32, u32),
+        allow_missing: bool,
+    ) -> Result<Option<(File, std::fs::Metadata)>> {
         let directory = path.parent().context("native document directory absent")?;
         let parent = std::fs::symlink_metadata(directory)?;
         let directory_identity = |m: &std::fs::Metadata| {
@@ -458,25 +489,7 @@ impl NativeOutputBackend {
                 && before.len() <= limit,
             "native asset outside supported file bounds"
         );
-        let identity = |m: &std::fs::Metadata| {
-            (
-                m.dev(),
-                m.ino(),
-                m.len(),
-                m.mode(),
-                m.ctime(),
-                m.ctime_nsec(),
-            )
-        };
-        let mut raw = Vec::new();
-        (&file).take(limit + 1).read_to_end(&mut raw)?;
-        ensure!(
-            raw.len() as u64 == before.len()
-                && identity(&before) == identity(&file.metadata()?)
-                && identity(&before) == identity(&std::fs::symlink_metadata(path)?),
-            "native asset changed during read"
-        );
-        Ok(Some(raw))
+        Ok(Some((file, before)))
     }
 
     fn target_revision(facts: &ReaderFacts) -> Result<String> {
@@ -492,6 +505,15 @@ impl NativeOutputBackend {
         if let Some(scene) = Self::read_native_asset(&path, SCENE_LIMIT, owner, true)? {
             return Ok(crate::storage::digest(&scene));
         }
+        Self::verify_unwritten_notebook_scene(root, facts, owner)?;
+        Ok(UNWRITTEN_SCENE.to_owned())
+    }
+
+    fn verify_unwritten_notebook_scene(
+        root: &Path,
+        facts: &ReaderFacts,
+        owner: (u32, u32),
+    ) -> Result<()> {
         let table = root.join(format!("{}.content", facts.page().document));
         let saved = Self::read_native_asset(&table, 1024 * 1024, owner, false)?
             .context("saved notebook page table absent")?;
@@ -511,12 +533,13 @@ impl NativeOutputBackend {
             "missing scene is only supported for a new Blank notebook page"
         );
         ensure!(
-            Self::read_native_asset(&path, SCENE_LIMIT, owner, true)?.is_none()
+            Self::open_native_asset(&Self::scene_path(root, facts), SCENE_LIMIT, owner, true)?
+                .is_none()
                 && Self::read_native_asset(&table, 1024 * 1024, owner, false)?.as_deref()
                     == Some(saved.as_slice()),
             "new notebook scene or page table changed"
         );
-        Ok(UNWRITTEN_SCENE.to_owned())
+        Ok(())
     }
 
     fn legacy_scene_matches(facts: &ReaderFacts, approval: &LegacyAdoption) -> Result<bool> {
@@ -797,10 +820,11 @@ impl ResidentOutputBackend for NativeOutputBackend {
     #[cfg(feature = "installed-resident-output")]
     fn observes_unwritten_scene(&self, facts: &ReaderFacts) -> Result<bool> {
         self.pin.current()?;
-        Ok(
-            Self::inserted_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
-                == UNWRITTEN_SCENE,
-        )
+        if Self::open_native_asset(&Self::page_path(facts), SCENE_LIMIT, (0, 0), true)?.is_some() {
+            return Ok(false);
+        }
+        Self::verify_unwritten_notebook_scene(Path::new(NATIVE_ROOT), facts, (0, 0))?;
+        Ok(true)
     }
 
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {

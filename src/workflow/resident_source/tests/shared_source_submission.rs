@@ -2369,6 +2369,28 @@ impl crate::LLMEngine for PageFirstModel {
             assert!(prompt.contains("A marked equation, label, or passage is source material"));
             assert!(prompt.contains("Describe the selected subject"));
             assert!(!prompt.contains(QUESTION));
+            if self.writer_enabled
+                && self
+                    .skip_question_display_while_away
+                    .as_ref()
+                    .is_some_and(|switch| !switch.exists())
+            {
+                let [_, history] = self.inner.text.as_slice() else {
+                    anyhow::bail!("expected the prior exchange from the same bound page");
+                };
+                let turns: Vec<(u64, Role, Mode, Option<String>)> = serde_json::from_str(history)?;
+                assert_eq!(
+                    turns
+                        .iter()
+                        .map(|(_, role, mode, text)| (role, mode, text.as_deref()))
+                        .collect::<Vec<_>>(),
+                    [
+                        (&Role::User, &Mode::Reader, Some(QUESTION)),
+                        (&Role::Assistant, &Mode::Reader, Some("Four.")),
+                    ]
+                );
+                self.inner.text.pop();
+            }
             let reply = self.inner.execute()?;
             if self.writer_enabled {
                 let reading = self.reader_proposal.map(str::to_owned).unwrap_or_else(|| {
@@ -3268,6 +3290,19 @@ fn check_ordinary_submissions(
                     .any(|record| matches!(record, Record::Turn(turn)
                     if turn.exchange != answer.exchange && turn.outcome == Outcome::Completed
                         && turn.text.as_deref() == Some("Four."))));
+                std::fs::remove_file(&position)?;
+                std::fs::remove_file(&observed_open_page)?;
+                let model_calls = steps.get();
+                let error = service
+                    .run_iteration_with_trigger(true, Some(&dispatch), Some(&config))
+                    .expect_err("a missing scene after confirmed output must refuse");
+                assert!(
+                    format!("{error:#}")
+                        .contains("unwritten Reader scene has an earlier output attempt"),
+                    "{error:#}"
+                );
+                assert_eq!(steps.get(), model_calls);
+                assert_eq!(written.borrow().len(), 2);
             }
             drop((service, ledger, store));
             std::fs::remove_dir_all(base)?;
