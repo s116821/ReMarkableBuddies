@@ -3431,6 +3431,8 @@ fn check_ordinary_submissions(
             use remarkable_open_sdk::navigation::LogicalDirection::{Next, Previous};
             assert!(!store.paths.data.join("stock-notebook-append").exists());
             assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            let lagged =
+                std::fs::read_to_string(position.with_file_name("stock-selection-lagged"))?;
             if !reuse {
                 let error = result.expect_err("an unrelated successor cannot open a conversation");
                 assert!(
@@ -3438,6 +3440,7 @@ fn check_ordinary_submissions(
                     "{error:#}"
                 );
                 assert_eq!(navigation.borrow().as_slice(), &[Next, Previous]);
+                assert_eq!(lagged, format!("{page}\n{buddy}\n"));
                 assert!(
                     !position.exists(),
                     "the Reader must return to its original source"
@@ -3449,6 +3452,7 @@ fn check_ordinary_submissions(
                 continue;
             }
             assert_eq!(navigation.borrow().as_slice(), &[Next]);
+            assert_eq!(lagged, format!("{page}\n"));
             assert!(position.exists());
         }
         if let Some(

@@ -1590,7 +1590,7 @@ impl ResidentSourceOwner {
         direction: remarkable_open_sdk::navigation::LogicalDirection,
         end: Instant,
         before_effect: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<ReaderFacts> {
         use super::resident_output::exact;
         use remarkable_open_sdk::navigation::LogicalDirection;
 
@@ -1602,26 +1602,37 @@ impl ResidentSourceOwner {
         before_effect()?;
         admitted_progress(end, || self.progress(health))?;
         #[cfg(feature = "installed-resident-output")]
-        let stock = backend.uses_stock_notebook_navigation()?;
-        #[cfg(feature = "installed-resident-output")]
-        if stock {
+        let stock_target = if backend.uses_stock_notebook_navigation()? {
             let index = source
                 .order()
                 .iter()
                 .position(|page| *page == source.page().page)
                 .context("stock navigation source missing from order")?;
-            ensure!(
-                match direction {
-                    LogicalDirection::Next => index + 1 < source.order().len(),
-                    LogicalDirection::Previous => index > 0,
-                },
-                "stock navigation requires an existing adjacent page"
-            );
+            let page = match direction {
+                LogicalDirection::Next => source.order().get(index + 1),
+                LogicalDirection::Previous => {
+                    index.checked_sub(1).and_then(|i| source.order().get(i))
+                }
+            }
+            .copied()
+            .context("stock navigation requires an existing adjacent page")?;
             if direction == LogicalDirection::Next {
                 // Classification may have taken time since the original Observe.
                 exact(&self.output_observe(health, end)?, source)?;
             }
-        }
+            Some(
+                ReaderFacts::new(
+                    remarkable_open_sdk::PageKey {
+                        document: source.page().document,
+                        page,
+                    },
+                    source.order().to_vec(),
+                )
+                .map_err(|error| anyhow::anyhow!("adjacent stock target facts: {error:?}"))?,
+            )
+        } else {
+            None
+        };
         let runtime = self.session.as_ref().unwrap().identity();
         let old = self
             .input
@@ -1629,7 +1640,7 @@ impl ResidentSourceOwner {
             .context("resident navigation guard absent")?;
         let mut pulse = || admitted_progress(end, || self.progress(health));
         #[cfg(feature = "installed-resident-output")]
-        let result = if stock {
+        let result = if stock_target.is_some() {
             backend.navigate_stock_adjacent(old, source, direction, &runtime, end, &mut pulse)
         } else {
             backend.navigate(old, direction, &runtime, end, &mut pulse)
@@ -1639,14 +1650,26 @@ impl ResidentSourceOwner {
         match result {
             Ok(input) => self.input = Some(input),
             #[cfg(feature = "installed-resident-output")]
-            Err(error) if stock && error.is::<StockSwipeBeforeDispatch>() => return Err(error),
+            Err(error) if stock_target.is_some() && error.is::<StockSwipeBeforeDispatch>() => {
+                return Err(error)
+            }
             Err(error) => {
                 self.fatal = true;
                 health.poison();
                 return Err(error);
             }
         }
-        admitted_progress(end, || self.progress(health))
+        admitted_progress(end, || self.progress(health))?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(target) = stock_target {
+            return crate::device::stock_notebook::wait_for_adjacent_selection(
+                source,
+                &target,
+                end,
+                |deadline| self.output_observe(health, deadline),
+            );
+        }
+        self.output_observe(health, end)
     }
     #[allow(clippy::too_many_arguments)]
     fn return_from_neighbor(
@@ -1661,7 +1684,7 @@ impl ResidentSourceOwner {
         use super::resident_output::exact;
         use remarkable_open_sdk::navigation::LogicalDirection;
 
-        self.output_navigate(
+        let observed = self.output_navigate(
             health,
             backend,
             neighbor,
@@ -1669,7 +1692,7 @@ impl ResidentSourceOwner {
             end,
             before_effect,
         )?;
-        exact(&self.output_observe(health, end)?, source)
+        exact(&observed, source)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -2094,7 +2117,7 @@ impl ResidentSourceOwner {
                 original.order().to_vec(),
             )
             .map_err(|error| anyhow::anyhow!("recovered target facts: {error:?}"))?;
-            self.output_navigate(
+            let observed = self.output_navigate(
                 health,
                 backend,
                 &original,
@@ -2102,7 +2125,7 @@ impl ResidentSourceOwner {
                 end,
                 before_effect,
             )?;
-            exact(&self.output_observe(health, end)?, &expected)?;
+            exact(&observed, &expected)?;
             let capture = self.output_capture(health, &expected, end)?;
             let binding = backend.bind_recovered_opened_page(
                 ledger,
@@ -2147,7 +2170,7 @@ impl ResidentSourceOwner {
                 .unwrap();
             let mut reuse = None;
             if let Some(next) = original.order().get(source_index + 1).copied() {
-                self.output_navigate(
+                let observed = self.output_navigate(
                     health,
                     backend,
                     &original,
@@ -2163,7 +2186,6 @@ impl ResidentSourceOwner {
                     original.order().to_vec(),
                 )
                 .map_err(|error| anyhow::anyhow!("target facts: {error:?}"))?;
-                let observed = self.output_observe(health, end)?;
                 exact(&observed, &expected)?;
                 let role = self.output_role(
                     health,
@@ -2320,7 +2342,7 @@ impl ResidentSourceOwner {
                             anyhow::anyhow!("source facts after insertion: {error:?}")
                         })?;
                     exact(&observed, &source_after)?;
-                    self.output_navigate(
+                    let observed = self.output_navigate(
                         health,
                         backend,
                         &source_after,
@@ -2328,7 +2350,6 @@ impl ResidentSourceOwner {
                         end,
                         before_effect,
                     )?;
-                    let observed = self.output_observe(health, end)?;
                     exact(&observed, &expected)?;
                 }
                 expected
@@ -4802,7 +4823,7 @@ pub(crate) mod tests {
         fn navigate_stock_adjacent(
             &mut self,
             input: RequestInput,
-            _: &ReaderFacts,
+            source: &ReaderFacts,
             direction: LogicalDirection,
             runtime: &RuntimeIdentity,
             end: Instant,
@@ -4813,7 +4834,16 @@ pub(crate) mod tests {
                 .context("unexpected stock swipe")?
                 .borrow_mut()
                 .push(direction);
-            self.navigate(input, direction, runtime, end, progress)
+            let input = self.navigate(input, direction, runtime, end, progress)?;
+            let probe = self
+                .successor
+                .as_ref()
+                .context("stock navigation fixture absent")?;
+            std::fs::write(
+                probe.position.with_file_name("stock-selection-lag"),
+                source.page().page.to_string(),
+            )?;
+            Ok(input)
         }
 
         fn navigate(

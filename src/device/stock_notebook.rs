@@ -240,8 +240,7 @@ fn open_adjacent(
         // Only the exact original live page and order permit the second swipe.
     }
 
-    let deadline = end.min(Instant::now() + NAVIGATION_SETTLE_LIMIT);
-    loop {
+    wait_for_selection(end, |deadline| {
         observation.progress()?;
         input.require_quiet()?;
         let current = observation.observe(input, deadline)?;
@@ -252,11 +251,40 @@ fn open_adjacent(
                     "live stock successor changed"
                 );
                 if selected {
-                    return Ok(page);
+                    return Ok(Some(page));
                 }
                 successor = Some(page);
             }
             None => ensure!(successor.is_none(), "live stock successor disappeared"),
+        }
+        Ok(None)
+    })
+}
+
+pub(crate) fn wait_for_adjacent_selection(
+    source: &ReaderFacts,
+    target: &ReaderFacts,
+    end: Instant,
+    mut observe: impl FnMut(Instant) -> Result<ReaderFacts>,
+) -> Result<ReaderFacts> {
+    wait_for_selection(end, |deadline| {
+        let current = observe(deadline)?;
+        if &current == target {
+            return Ok(Some(current));
+        }
+        ensure!(&current == source, "resident output source/order changed");
+        Ok(None)
+    })
+}
+
+fn wait_for_selection<T>(
+    end: Instant,
+    mut observe: impl FnMut(Instant) -> Result<Option<T>>,
+) -> Result<T> {
+    let deadline = end.min(Instant::now() + NAVIGATION_SETTLE_LIMIT);
+    loop {
+        if let Some(selected) = observe(deadline)? {
+            return Ok(selected);
         }
         let remaining = deadline
             .checked_duration_since(Instant::now())
