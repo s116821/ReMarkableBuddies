@@ -2526,6 +2526,7 @@ impl ResidentRenderer for SavedSceneOutput {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SavedReadback {
     DuringRender,
+    FirstSceneAbsent,
     ConfirmedBeforeLeaving,
     EditedWhileAnswering,
     DestinationDeleted,
@@ -2535,6 +2536,15 @@ enum SavedReadback {
     ReplyOnly,
     StalePending,
     PriorSession,
+}
+
+#[test]
+fn installed_reader_binds_and_saves_a_new_page_before_its_scene_exists() -> Result<()> {
+    check_ordinary_submissions(
+        [(None, Submission::Reader, false, false, None, None)],
+        false,
+        Some(SavedReadback::FirstSceneAbsent),
+    )
 }
 
 #[test]
@@ -2992,7 +3002,7 @@ fn check_ordinary_submissions(
             ""
         };
         let scene = saved_readback.map(|readback| match readback {
-            SavedReadback::DuringRender => written.clone(),
+            SavedReadback::DuringRender | SavedReadback::FirstSceneAbsent => written.clone(),
             _ if reuse => Rc::new(RefCell::new(vec![previous.to_owned()])),
             _ => Rc::new(RefCell::new(Vec::new())),
         });
@@ -3001,6 +3011,8 @@ fn check_ordinary_submissions(
             conversation: was_classified.clone(),
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
+            unwritten_scene_root: (saved_readback == Some(SavedReadback::FirstSceneAbsent))
+                .then(|| base.join("stock-notebook")),
             successor: reuse.then(|| SuccessorProbe {
                 position: position.clone(),
                 interrupt_restore: false,
@@ -3725,7 +3737,10 @@ fn check_ordinary_submissions(
                 })
                 .context("Expected the Reader answer")?;
             assert_eq!(answer.text.as_deref(), Some("Four."));
-            if readback == SavedReadback::DuringRender {
+            if matches!(
+                readback,
+                SavedReadback::DuringRender | SavedReadback::FirstSceneAbsent
+            ) {
                 assert_eq!(answer.outcome, Outcome::Completed);
                 assert!(answer.completion.is_some());
                 assert!(workflow
@@ -3734,6 +3749,17 @@ fn check_ordinary_submissions(
                     .unwrap()
                     .reader_save
                     .is_none());
+                if readback == SavedReadback::FirstSceneAbsent {
+                    let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                        ledger.inspect_page_association(conversation, document, opened)?
+                    else {
+                        anyhow::bail!("the initial scene was not bound");
+                    };
+                    assert_eq!(
+                        binding.receipt().persisted_revision,
+                        super::super::super::resident_output::development::UNWRITTEN_SCENE,
+                    );
+                }
             } else {
                 assert_eq!(answer.outcome, Outcome::ReconcileRequired);
                 assert!(answer.completion.is_none());
@@ -3777,6 +3803,7 @@ fn check_ordinary_submissions(
                             .push(format!("{previous}{}", written.borrow().last().unwrap()));
                     }
                     SavedReadback::DuringRender
+                    | SavedReadback::FirstSceneAbsent
                     | SavedReadback::ConfirmedBeforeLeaving
                     | SavedReadback::EditedWhileAnswering
                     | SavedReadback::DestinationDeleted => {
@@ -3797,7 +3824,12 @@ fn check_ordinary_submissions(
                 assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
                 workflow.finish_request()?;
             }
-            let complete = matches!(readback, SavedReadback::DuringRender | SavedReadback::Exact);
+            let complete = matches!(
+                readback,
+                SavedReadback::DuringRender
+                    | SavedReadback::FirstSceneAbsent
+                    | SavedReadback::Exact
+            );
             super::installed_reader_memory::check_typed_reader_on_bound_page(
                 &ledger,
                 &config,

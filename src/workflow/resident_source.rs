@@ -2192,6 +2192,15 @@ impl ResidentSourceOwner {
                 };
                 match watch {
                     Ok(watch) => watch,
+                    Err(error)
+                        if binding.receipt().persisted_revision
+                            == super::resident_output::development::UNWRITTEN_SCENE
+                            || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                                error.kind() == std::io::ErrorKind::NotFound
+                            }) =>
+                    {
+                        return Err(error);
+                    }
                     Err(_) => {
                         log::debug!("Resident Reader save witness could not be armed");
                         None
@@ -3820,6 +3829,8 @@ pub(crate) mod tests {
         book_edit_on_navigation: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
         early_source: Option<(ReaderFacts, Rc<RefCell<Option<String>>>)>,
+        #[cfg(feature = "installed-resident-output")]
+        unwritten_scene_root: Option<PathBuf>,
     }
 
     struct SuccessorProbe {
@@ -4070,6 +4081,14 @@ pub(crate) mod tests {
                 .context("fixture source absent")?;
             let stored = |uuid: Uuid| ConversationId::from_bytes(*uuid.as_bytes());
             let operation = ConversationId::new_v4();
+            let persisted_revision = match &self.unwritten_scene_root {
+                Some(root) => {
+                    super::super::resident_output::development::test_unwritten_notebook_revision(
+                        root, target,
+                    )?
+                }
+                None => "fixture-scene".into(),
+            };
             ledger.bind(
                 operation,
                 ledger.expected(Namespace::Conversation, conversation)?,
@@ -4103,7 +4122,7 @@ pub(crate) mod tests {
                     observed_page: stored(target.page().page),
                     expected_order: source.order().iter().copied().map(stored).collect(),
                     observed_order: target.order().iter().copied().map(stored).collect(),
-                    persisted_revision: "fixture-scene".into(),
+                    persisted_revision,
                     observed_ms: 3,
                     evidence_origin: "installed-native-guarded-v1".into(),
                     acquisition: if self.legacy_answer_binding {
