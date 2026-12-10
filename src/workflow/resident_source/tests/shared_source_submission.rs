@@ -700,12 +700,12 @@ impl SubmissionModel {
                         panic!("expected the previous exchange, found {history:?}");
                     };
                     assert_eq!(
-                        (question.1, question.2, question.3.as_str()),
-                        (Role::User, Mode::Reader, "Earlier question")
+                        (&question.1, &question.2, question.3.as_str()),
+                        (&Role::User, &Mode::Reader, "Earlier question")
                     );
                     assert_eq!(
-                        (answer.1, answer.2, answer.3.as_str()),
-                        (Role::Assistant, Mode::Reader, "Earlier answer")
+                        (&answer.1, &answer.2, answer.3.as_str()),
+                        (&Role::Assistant, &Mode::Reader, "Earlier answer")
                     );
                 } else {
                     assert_eq!(self.text.len(), 1, "fresh notebook has no history part");
