@@ -350,9 +350,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                     question.text.as_deref(),
                     message,
                 );
-        AttemptReason, BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads,
-        HistoricalPageAssociationInspection, ImageUse, Ledger, Mode, Outcome, Record, Role,
-        SourceObservation, Turn,
+                if let Err(error) = delivery {
+                    log::warn!(
+                        "Stock Reader failure reply remains in conversation history: {error:#}"
+                    );
+                }
+                return Ok(());
+            }
+        };
         let mut result = turn(
             conversation,
             question.exchange,
