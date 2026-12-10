@@ -441,6 +441,7 @@ struct SubmissionModel {
     guidance: Option<GuidanceMark>,
     submission: Submission,
     last_visible_text: Option<String>,
+    expect_reopened_history: bool,
     steps: Rc<Cell<usize>>,
     source: Rc<RefCell<Option<String>>>,
     images: Vec<String>,
@@ -691,7 +692,24 @@ impl SubmissionModel {
                     assert!(!history.iter().any(|turn| turn.3 == "Other page's answer"));
                     return Ok(r#"{"intent":"unresolved"}"#.into());
                 }
-                assert_eq!(self.text.len(), 1, "fresh notebook has no history part");
+                if self.expect_reopened_history {
+                    assert_eq!(self.text.len(), 2);
+                    let history: Vec<(u64, Role, Mode, String)> =
+                        serde_json::from_str(&self.text[1])?;
+                    let [question, answer] = history.as_slice() else {
+                        panic!("expected the previous exchange, found {history:?}");
+                    };
+                    assert_eq!(
+                        (question.1, question.2, question.3.as_str()),
+                        (Role::User, Mode::Reader, "Earlier question")
+                    );
+                    assert_eq!(
+                        (answer.1, answer.2, answer.3.as_str()),
+                        (Role::Assistant, Mode::Reader, "Earlier answer")
+                    );
+                } else {
+                    assert_eq!(self.text.len(), 1, "fresh notebook has no history part");
+                }
                 if self.submission == Submission::Unclear {
                     return Ok(r#"{"intent":"unresolved"}"#.into());
                 }
@@ -1059,6 +1077,7 @@ fn installed_circled_save_keeps_an_exact_region_association() -> Result<()> {
             guidance: None,
             submission: Submission::SaveRegion(action, shape, index),
             last_visible_text: None,
+            expect_reopened_history: false,
             steps: steps.clone(),
             source: Rc::new(RefCell::new(None)),
             images: vec![],
@@ -1353,6 +1372,7 @@ fn check_installed_notebook_save(
             guidance,
             submission: Submission::SaveNotebook(save),
             last_visible_text: Some(revision),
+            expect_reopened_history: false,
             steps: steps.clone(),
             source: Rc::new(RefCell::new(None)),
             images: vec![],
@@ -1516,6 +1536,7 @@ fn installed_source_page_saves_reuse_the_note_after_placement_refusal() -> Resul
             guidance: None,
             submission: Submission::Save(save),
             last_visible_text: None,
+            expect_reopened_history: false,
             steps: steps.clone(),
             source: Rc::new(RefCell::new(None)),
             images: vec![],
@@ -2128,7 +2149,6 @@ struct NotebookSwitch {
 }
 
 struct PageFirstModel {
-    expect_earlier_reply: bool,
     inner: SubmissionModel,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
@@ -2237,15 +2257,6 @@ impl crate::LLMEngine for PageFirstModel {
     fn execute(&mut self) -> Result<String> {
         if self.first {
             self.first = false;
-            if self.expect_earlier_reply {
-                assert!(
-                    self.inner
-                        .text
-                        .iter()
-                        .any(|part| part.contains("Earlier answer")),
-                    "prior reply was omitted from model history"
-                );
-            }
             if let Some(path) = &self.preference_file {
                 crate::config::personalization::fixture_save_live(path, IN_FLIGHT_WRITER_EDIT)?;
             }
@@ -3563,7 +3574,6 @@ fn check_ordinary_submissions(
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
         let model = PageFirstModel {
-            expect_earlier_reply: upgraded_binding.is_some(),
             question_display: scene.clone().map(|scene| QuestionDisplay {
                 writes: written.clone(),
                 scene,
@@ -3574,6 +3584,7 @@ fn check_ordinary_submissions(
                 guidance: None,
                 submission,
                 last_visible_text: None,
+                expect_reopened_history: upgraded_binding.is_some(),
                 steps: steps.clone(),
                 source: Rc::new(RefCell::new(None)),
                 images: vec![],
