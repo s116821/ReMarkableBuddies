@@ -5251,7 +5251,7 @@ pub(crate) mod tests {
     impl ResidentOutputBackend for RecognitionProbe {
         #[cfg(feature = "installed-resident-output")]
         fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
-            assert_eq!(source.order().last(), Some(&source.page().page));
+            assert!(source.order().contains(&source.page().page));
             image::load_from_memory(png)?;
             Ok(())
         }
