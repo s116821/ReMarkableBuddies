@@ -4585,7 +4585,7 @@ pub(crate) mod tests {
         model: impl FnOnce(PathBuf) -> E,
     ) -> Result<()> {
         use super::super::selected_resident_reader::{
-            bound, finish_selected_request, first, verify_acquisition,
+            bound, finish_selected_request, first, verify_acquisition, wait_for_release_using,
         };
 
         let (confirm_target, after_navigation) = navigation;
@@ -4716,14 +4716,28 @@ pub(crate) mod tests {
                     .saved
                     .as_ref()
                     .context("successful fixture output lacked a save")?;
-                let owner = workflow.resident_source.as_mut().unwrap();
                 assert!(
-                    owner.reader_save.is_some(),
+                    workflow
+                        .resident_source
+                        .as_ref()
+                        .unwrap()
+                        .reader_save
+                        .is_some(),
                     "finalization claimed an unsaved reply"
                 );
-                saved.replace(fixture.writes.borrow().clone());
-                owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
-                assert!(owner.reader_save.is_none(), "idle save was not consumed");
+                wait_for_release_using(&mut workflow, |progress| {
+                    saved.replace(fixture.writes.borrow().clone());
+                    progress()
+                })?;
+                assert!(
+                    workflow
+                        .resident_source
+                        .as_ref()
+                        .unwrap()
+                        .reader_save
+                        .is_none(),
+                    "idle save was not consumed"
+                );
             }
         }
         if observe_after_navigation {
