@@ -1161,6 +1161,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         selected: std::rc::Rc<std::cell::Cell<Option<Uuid>>>,
         follow_up: bool,
         prior_outcome: Outcome,
+        first_question_output: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
         parts: Vec<String>,
     }
     impl LLMEngine for ReaderModel {
@@ -1191,6 +1192,17 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                     assert_eq!(observed, expected);
                 } else {
                     self.selected.set(Some(observed));
+                }
+                if let Some(output) = &self.first_question_output {
+                    let writes = output.borrow();
+                    if call == 0 {
+                        assert!(writes.is_empty());
+                    } else {
+                        assert_eq!(
+                            writes.as_slice(),
+                            ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n"]
+                        );
+                    }
                 }
                 if self.follow_up {
                     let transcript = self
@@ -1285,6 +1297,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 selected: observed.clone(),
                 follow_up,
                 prior_outcome: Outcome::Completed,
+                first_question_output: (!follow_up).then(|| visible.clone()),
                 parts: Vec::new(),
             },
         )
@@ -1376,7 +1389,10 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             assert_eq!(completion.observation.document, document);
             assert_eq!(
                 visible.borrow().as_slice(),
-                ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n"]
+                [
+                    "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n",
+                    "\nA: 4\n"
+                ]
             );
             original = Some(binding.conversation);
             pages.push(target);
@@ -1443,6 +1459,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             selected: middle_observed.clone(),
             follow_up: false,
             prior_outcome: Outcome::Completed,
+            first_question_output: None,
             parts: Vec::new(),
         },
     )
@@ -1493,6 +1510,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 selected: observed.clone(),
                 follow_up: false,
                 prior_outcome: Outcome::Completed,
+                first_question_output: None,
                 parts: Vec::new(),
             },
         )
@@ -1558,6 +1576,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             selected: selected.clone(),
             follow_up: false,
             prior_outcome: Outcome::Completed,
+            first_question_output: None,
             parts: Vec::new(),
         },
     );
@@ -1605,6 +1624,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             selected: selected.clone(),
             follow_up: false,
             prior_outcome: Outcome::Completed,
+            first_question_output: None,
             parts: Vec::new(),
         },
     )
@@ -1642,6 +1662,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         selected: selected.clone(),
         follow_up: false,
         prior_outcome: Outcome::Completed,
+        first_question_output: None,
         parts: Vec::new(),
     };
     let (policy, token) = ReaderPreferences::from_binding(
@@ -1671,7 +1692,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         "{interrupted:#}"
     );
     assert_eq!(calls.get(), 2);
-    assert_eq!(wrote.borrow().len(), 1);
+    assert_eq!(wrote.borrow().len(), 2);
     let target = selected.get().context("uncertain output target absent")?;
     let paths = store.paths.clone();
     drop(store);
@@ -1766,7 +1787,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     )
     .context("continue from the original source with pending output")?;
     assert_eq!(calls.get(), 2);
-    assert_eq!(wrote.borrow().len(), 1);
+    assert_eq!(wrote.borrow().len(), 2);
     assert!(new_writes.borrow().is_empty());
     let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
     let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
@@ -1814,6 +1835,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         calls: Rc<Cell<usize>>,
         fail_at: usize,
         switch_page: bool,
+        edit_prefix: bool,
+        saved_scene: Rc<std::cell::RefCell<Vec<String>>>,
         local_failure: bool,
         provider_calls: Rc<Cell<usize>>,
     }
@@ -1854,6 +1877,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                         serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
                     )?;
                 }
+                if self.edit_prefix {
+                    self.saved_scene
+                        .replace(vec!["User edited the question".into()]);
+                }
                 return Err(crate::llm::ProviderRefused.into());
             }
             assert_eq!(call, 1);
@@ -1865,11 +1892,12 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         }
     }
 
-    for (fail_at, switch_page, local_failure) in [
-        (1, false, false),
-        (2, false, false),
-        (2, true, false),
-        (1, false, true),
+    for (fail_at, switch_page, edit_prefix, local_failure) in [
+        (1, false, false, false),
+        (2, false, false, false),
+        (2, true, false, false),
+        (2, false, true, false),
+        (1, false, false, true),
     ] {
         let SharedReaderFixture {
             store,
@@ -1910,6 +1938,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 calls: calls.clone(),
                 fail_at,
                 switch_page,
+                edit_prefix,
+                saved_scene: fixture.saved.as_ref().unwrap().clone(),
                 local_failure,
                 provider_calls: provider_calls.clone(),
             },
@@ -1996,15 +2026,25 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             .any(|record| matches!(record, Record::OutcomeFact(fact)
             if fact.turn == user.id && fact.reason == reason)));
         let writes = fixture.writes.borrow();
-        if switch_page {
-            assert!(writes.is_empty());
+        let question = "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n";
+        if switch_page || edit_prefix {
+            assert_eq!(writes.as_slice(), [question]);
+            if edit_prefix {
+                assert_eq!(
+                    fixture.saved.as_ref().unwrap().borrow().as_slice(),
+                    ["User edited the question"]
+                );
+            }
+        } else if fail_at == 1 {
+            assert_eq!(
+                writes.as_slice(),
+                [format!("ReMarkableBuddies\n\nA: {message}\n")]
+            );
         } else {
-            let text = if fail_at == 1 {
-                format!("ReMarkableBuddies\n\nA: {message}\n")
-            } else {
-                format!("ReMarkableBuddies\n\nQ: 24 / 6\n\nA: {message}\n")
-            };
-            assert_eq!(writes.as_slice(), [text]);
+            assert_eq!(
+                writes.as_slice(),
+                [question.to_owned(), format!("\nA: {message}\n")]
+            );
         }
         drop((store, storage));
     }

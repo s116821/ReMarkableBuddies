@@ -1250,6 +1250,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                     });
                 }
                 let preserve_marked_user = fresh.is_some();
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                self.show_selected_first_question(attempt, &result)?;
                 let mut memory_view = None;
                 if shared_interpretation
                     || self.memory.is_some()
@@ -1464,6 +1466,52 @@ impl<M: LLMEngine> Orchestrator<M> {
         self.place_answer(attempt, result, standalone_page, allow_native, &mut |_| {
             Ok(())
         })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn show_selected_first_question(
+        &mut self,
+        attempt: &mut Attempt,
+        result: &AnalysisResult,
+    ) -> Result<()> {
+        use anyhow::Context as _;
+        let Some(page) = self.selected_first_answer.as_mut() else {
+            return Ok(());
+        };
+        let selected = attempt.selected_first_answer()?;
+        let binding = page.binding.clone();
+        let owner = self
+            .workflow
+            .resident_source
+            .as_mut()
+            .context("selected output owner absent")?;
+        let health = self
+            .workflow
+            .service_health
+            .as_mut()
+            .context("selected output service health absent")?;
+        let mut pin = None;
+        let mut claim = None;
+        owner.render_selected_first_output(
+            health,
+            page,
+            super::resident_output::ResidentOutputText::ReaderQuestion {
+                question: &result.question,
+                about: result.resident_about(true),
+            },
+            selected.output_deadline()?,
+            &mut |target| {
+                let (effect, token) = selected.start_first_question(&binding, target)?;
+                pin = Some(effect);
+                claim = Some(token);
+                Ok(None)
+            },
+        )?;
+        drop(pin);
+        if let Some(token) = claim {
+            attempt.accept_selected_first_question(token)?;
+        }
+        Ok(())
     }
 
     fn place_answer(

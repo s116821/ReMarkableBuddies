@@ -345,6 +345,13 @@ struct DisplayedReaderPrefix {
 }
 
 #[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) struct SelectedReaderPrefix {
+    pub(in crate::workflow) question: String,
+    typed: String,
+    output: super::resident_output::SelectedFirstRenderer,
+}
+
+#[cfg(feature = "installed-resident-output")]
 struct ReaderSave {
     watch: Box<dyn super::resident_output::ReaderSaveObservation>,
     expected: String,
@@ -2833,7 +2840,7 @@ impl ResidentSourceOwner {
     pub(super) fn render_selected_first_answer(
         &mut self,
         health: &mut ServiceHealth,
-        page: super::selected_resident_reader::bound::FirstAnswerPage,
+        mut page: super::selected_resident_reader::bound::FirstAnswerPage,
         text: super::resident_output::ResidentOutputText<'_>,
         end: Instant,
         start: &mut dyn FnMut(
@@ -2842,13 +2849,31 @@ impl ResidentSourceOwner {
             Option<crate::conversation::selected_reader_output::Pending>,
         >,
     ) -> Result<()> {
-        use super::resident_output::exact;
+        self.render_selected_first_output(health, &mut page, text, end, start)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn render_selected_first_output(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: &mut super::selected_resident_reader::bound::FirstAnswerPage,
+        text: super::resident_output::ResidentOutputText<'_>,
+        end: Instant,
+        start: &mut dyn FnMut(
+            &SelectedFirstOutputTarget,
+        ) -> Result<
+            Option<crate::conversation::selected_reader_output::Pending>,
+        >,
+    ) -> Result<()> {
+        use super::resident_output::{exact, format_answer_after_question, ResidentOutputText};
 
         let super::selected_resident_reader::bound::FirstAnswerPage {
             target,
             binding,
-            mut backend,
+            backend,
+            prefix,
         } = page;
+        let target = target.clone();
         let receipt = binding.receipt();
         let captured = self
             .captured_source
@@ -2892,12 +2917,43 @@ impl ResidentSourceOwner {
             return self.read_failure(health, error);
         }
         exact(&self.output_observe(health, end)?, &target)?;
-        let Some(super::resident_output::SelectedFirstRenderer {
-            mut renderer,
-            watch,
-        }) = backend.prepare_selected_first_answer(&runtime, &target, receipt, text)?
-        else {
-            return Ok(());
+        let staged_question = match text {
+            ResidentOutputText::ReaderQuestion { question, .. } => Some(question),
+            _ => None,
+        };
+        ensure!(
+            staged_question.is_none() || prefix.is_none(),
+            "selected Reader already showed its question"
+        );
+        let answer_tail;
+        let (mut output, previous, tail) = if let Some(staged) = prefix.take() {
+            let tail = match text {
+                ResidentOutputText::Reader {
+                    question, answer, ..
+                } => {
+                    ensure!(
+                        question == staged.question,
+                        "selected Reader question changed"
+                    );
+                    answer_tail = format_answer_after_question(answer);
+                    answer_tail.as_str()
+                }
+                ResidentOutputText::Plain(tail) => tail,
+                _ => anyhow::bail!("selected Reader tail changed"),
+            };
+            let mut output = staged.output;
+            output.watch.confirm_question(&staged.typed, end, &mut || {
+                admitted_progress(end, || self.progress(health))
+            })?;
+            exact(&self.output_observe(health, end)?, &target)?;
+            (output, Some(staged.typed), Some(tail))
+        } else {
+            let Some(output) =
+                backend.prepare_selected_first_answer(&runtime, &target, receipt, text)?
+            else {
+                return Ok(());
+            };
+            (output, None, None)
         };
         let admission = SelectedFirstOutputTarget {
             conversation: receipt.conversation,
@@ -2906,6 +2962,12 @@ impl ResidentSourceOwner {
         let mut pending = None;
         let mut before_input = || {
             if pending.is_none() {
+                if let Some(previous) = &previous {
+                    ensure!(
+                        output.watch.check_prefix(previous)?,
+                        "selected Reader prefix changed"
+                    );
+                }
                 pending = Some(start(&admission)?);
             }
             Ok(())
@@ -2920,18 +2982,38 @@ impl ResidentSourceOwner {
             before_input: Some(&mut before_input),
             observe_after_first_claim: true,
         };
-        let expected = renderer
-            .render_output(text, &mut lease)?
-            .context("selected Reader output had no exact keyboard text")?;
+        let expected = if let Some(tail) = tail {
+            output.renderer.render_reader_tail(tail, &mut lease)?
+        } else {
+            output.renderer.render_output(text, &mut lease)?
+        }
+        .context("selected Reader output had no exact keyboard text")?;
         lease.current()?;
         let render_session = runtime_session(&lease.runtime);
         let render_profile = runtime_fingerprint(&lease.runtime.profile_sha256);
         drop(lease);
+        let pending = pending.context("selected Reader output lacked admission")?;
+        if let Some(question) = staged_question {
+            ensure!(
+                pending.is_none(),
+                "question acquired answer delivery authority"
+            );
+            *prefix = Some(SelectedReaderPrefix {
+                question: question.to_owned(),
+                typed: expected,
+                output,
+            });
+            return Ok(());
+        }
         // Feedback stays a failed turn. Only a generated answer has a
         // Pending intent that can become a completed model answer.
-        if let Some(pending) = pending.context("selected Reader output lacked admission")? {
+        if let Some(pending) = pending {
+            let expected = match previous {
+                Some(prefix) => prefix + &expected,
+                None => expected,
+            };
             self.reader_save = Some(ReaderSave {
-                watch,
+                watch: output.watch,
                 expected,
                 binding_revision: binding.binding_revision(),
                 render_session,
@@ -5469,6 +5551,7 @@ pub(crate) mod tests {
     struct RecordedFirstAnswer {
         output: RecordedOutput,
         lose_ack: bool,
+        scene: Rc<RefCell<Vec<String>>>,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -5486,8 +5569,22 @@ pub(crate) mod tests {
         ) -> Result<Option<String>> {
             let typed = super::super::resident_output::development::test_keyboard_text(text, true)
                 .context("selected fixture text does not fit")?;
-            self.render(&typed, lease)?;
+            if matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
+                self.output.render(&typed, lease)?;
+                self.scene.borrow_mut().push(typed.clone());
+            } else {
+                self.render(&typed, lease)?;
+            }
             Ok(Some(typed))
+        }
+
+        fn render_reader_tail(
+            &mut self,
+            text: &str,
+            lease: &mut DevelopmentTargetLease<'_>,
+        ) -> Result<Option<String>> {
+            self.render(text, lease)?;
+            Ok(Some(text.to_owned()))
         }
     }
 
@@ -5511,6 +5608,7 @@ pub(crate) mod tests {
                 binding.observed_page.as_bytes(),
                 target.page().page.as_bytes()
             );
+            let scene = fixture.saved.clone().unwrap_or_default();
             Ok(Some(
                 crate::workflow::resident_output::SelectedFirstRenderer {
                     renderer: Box::new(RecordedFirstAnswer {
@@ -5520,9 +5618,10 @@ pub(crate) mod tests {
                             target: target.page(),
                         },
                         lose_ack: fixture.saved.is_none(),
+                        scene: scene.clone(),
                     }),
                     watch: Box::new(shared_source_submission::SavedScene {
-                        scene: fixture.saved.clone().unwrap_or_default(),
+                        scene,
                         immediate_writes: true,
                         previous: String::new(),
                         session: runtime_session(runtime),

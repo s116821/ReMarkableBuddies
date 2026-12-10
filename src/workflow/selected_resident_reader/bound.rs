@@ -32,6 +32,7 @@ pub(in crate::workflow) struct FirstAnswerPage {
     pub binding: SelectedBindingCandidate,
     pub target: ReaderFacts,
     pub backend: Box<dyn super::super::resident_output::ResidentOutputBackend>,
+    pub(in crate::workflow) prefix: Option<resident_source::SelectedReaderPrefix>,
 }
 
 impl BoundReading {
@@ -263,6 +264,7 @@ impl Opened {
             binding: self.binding.clone(),
             target: self.target.clone(),
             backend,
+            prefix: None,
         })
     }
 
