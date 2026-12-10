@@ -90,15 +90,22 @@ pub const MASK_TOP_OFFSET: u32 = 70;     // Top docked toolbar
 pub const MASK_BOTTOM_OFFSET: u32 = 70;  // Bottom HUD
 ```
 
-These are passed to `compute_image_similarity_masked()` which skips pixels in the masked regions during comparison.
+[`Workflow::is_same_page()`](../src/workflow/mod.rs) passes these offsets to
+`compute_image_similarity_masked()`. `Workflow::classify_answer_page()` uses
+the same offsets with the shared sampler and an all-white reference.
 
 ## When Masks Are Applied
 
-Masks are applied during:
-1. **Page navigation detection** - Checking if we moved to a different page
-2. **Return-to-original verification** - Confirming we navigated back to the question page
-3. **Blank page detection** - Checking if a page is empty (compares against synthetic white image)
-4. **QA header detection** - Checking if a page has the Reader Buddy answer header
+1. **Page navigation detection** uses masked similarity as visual evidence.
+   [Native navigation completion](../src/device/navigation_completion.rs)
+   also checks the target page identity and stability.
+2. **Return-to-original verification** compares the current capture against
+   the saved source capture during the [return workflow](../src/workflow/navigation.rs).
+3. **Prepared blank successor checks** compare sampled pixels to white.
+   `Workflow::is_valid_answer_page()` also requires an empty prepared scene.
+
+Reader Buddy removed QA-header bitmap recognition. Reusing a conversation
+page requires a matching [page binding](../src/workflow/sdk_buddy_decision.rs).
 
 ## Tuning Considerations
 
