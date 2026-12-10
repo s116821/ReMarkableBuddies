@@ -1294,6 +1294,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                             standalone_page,
                             false,
                             Some((memory.as_ref(), view)),
+                            shared_interpretation,
                         )
                     } else {
                         memory.with_current(view, &mut || {
@@ -1318,6 +1319,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                                 standalone_page,
                                 !view.selected(),
                                 None,
+                                false,
                             )
                         })
                     };
@@ -1344,7 +1346,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                 } else {
                     prepared = self.prepare_marked_answer(attempt, &result, fresh.take(), true)?;
                     if prepared.is_none() {
-                        self.publish_answer(attempt, &result, standalone_page, true, None)?;
+                        self.publish_answer(
+                            attempt,
+                            &result,
+                            standalone_page,
+                            true,
+                            None,
+                            shared_interpretation,
+                        )?;
                     }
                 }
                 if let Some(prepared) = prepared {
@@ -1407,11 +1416,12 @@ impl<M: LLMEngine> Orchestrator<M> {
         standalone_page: Option<AnswerPageType>,
         allow_native: bool,
         memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
+        bound_reader: bool,
     ) -> Result<()> {
         self.workflow.check_request_progress()?;
         attempt.check_selected()?;
         let installed = self.workflow.uses_installed_reader_history() && attempt.resident_output();
-        let stored_answer = if installed {
+        let stored_answer = if bound_reader || installed {
             result.answer.clone()
         } else {
             Self::compose_result(result)

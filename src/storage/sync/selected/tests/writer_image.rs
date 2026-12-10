@@ -988,9 +988,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
                             && t.mode == Mode::Reader
                             && t.outcome == Outcome::Generated
                             && t.exchange == user.exchange
-                            && t.text
-                                .as_deref()
-                                .is_some_and(|value| value.trim().ends_with(answer)) =>
+                            && t.text.as_deref() == Some(answer) =>
                     {
                         Some(t)
                     }
