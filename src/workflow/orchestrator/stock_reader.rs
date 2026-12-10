@@ -275,12 +275,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             self.workflow.check_request_progress()?;
             let read_question = stock_recognition::<M>(&response)
                 .ok_or(RequestFailure(AttemptReason::UnclearRequest))?;
-            question = Turn {
-                text: Some(read_question),
-                outcome: Outcome::Interpreted,
-                updated_ms: clock_ms()?,
-                ..question
-            };
+            question.text = Some(read_question);
+            question.outcome = Outcome::Interpreted;
+            question.updated_ms = clock_ms()?;
             let interpreted = self.ledger.advance(
                 Uuid::new_v4(),
                 root.clone(),
