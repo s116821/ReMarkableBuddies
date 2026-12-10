@@ -724,3 +724,180 @@ fn selected_handwriting_writer_normalizes_only_current_images_and_never_replays(
         .unwrap()
         .is_none());
 }
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Result<()> {
+    use crate::conversation::{
+        BindingAcquisition, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+    };
+
+    struct InstalledModel {
+        observed: PathBuf,
+        target: Uuid,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+    impl LLMEngine for InstalledModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, _: &str) {}
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {}
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded Writer request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                assert_eq!(
+                    std::fs::read_to_string(&self.observed)?,
+                    self.target.to_string()
+                );
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            Ok(match call {
+                0 => r#"{"intent":"writer-current-page","request":"make a note from this page"}"#,
+                1 => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#,
+                2 => "# Draft\n\nx = 7",
+                _ => panic!("duplicate Writer handoff"),
+            }
+            .into())
+        }
+    }
+
+    for confirm in [false, true] {
+        let f = CorrectionFixture::new();
+        let identity = catalog::Identity {
+            group: f.binding.group,
+            profile: f.owner.profile,
+            binding_sha256: f.binding.digest.clone(),
+        };
+        let owner = catalog::Owner::Document {
+            document: f.document,
+        };
+        let scope = identity.aggregate_scope(&owner)?;
+        let genesis = f
+            .engine(&f.a)
+            .refresh_root_catalog(&mut 32)?
+            .unwrap()
+            .root_sha;
+        let (token, _, _) = fixture_defer_pending_for_worker(
+            f.a.clone(),
+            scope.clone(),
+            f.document,
+            genesis_base(&genesis, &scope.key_sha256),
+        );
+        super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+        let reader = Arc::new(SelectedAdmission::new(f.a.clone(), scope.clone())?);
+        let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        let (mut envelope, mut binding) = snapshot
+            .selected_records
+            .iter()
+            .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                Record::Binding(binding) => Some((entry.clone(), binding)),
+                _ => None,
+            })
+            .unwrap();
+        let original_conversation = binding.conversation;
+        let source = Uuid::new_v4();
+        let target = binding.receipt.observed_page;
+        binding.receipt.acquisition = BindingAcquisition::ExistingAdjacent;
+        binding.receipt.source.page = source;
+        binding.receipt.expected_order = vec![source, target];
+        binding.receipt.observed_order = vec![source, target];
+        envelope.parents = BTreeSet::from([envelope.revision_id]);
+        envelope.revision_id = Uuid::new_v4();
+        envelope.operation_id = Uuid::new_v4();
+        envelope.actor_id = f.a.actor_id;
+        envelope.payload = serde_json::to_value(Record::Binding(binding))?;
+        let binding_revision = envelope.revision_id;
+        SelectedAdmission::with_gates(&[&reader], |store| {
+            store.commit_selected(&token, Uuid::new_v4(), vec![envelope], BTreeMap::new())
+        })?;
+        let path = f.storage.0.join("installed-writer.json");
+        files::atomic_json(
+            &path,
+            &json!({"paths": f.a.paths,
+            "reader":{"selection":scope},
+            "product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+        )?;
+        let (policy, token) = ReaderPreferences::from_binding(
+            f.a.clone(),
+            path,
+            &reader,
+            Instant::now(),
+            f.binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = crate::workflow::bound_writer_fixture(
+            reader.clone(),
+            policy,
+            token.clone(),
+            f.document,
+            [source, target],
+            confirm,
+            |observed| InstalledModel {
+                observed,
+                target,
+                calls: calls.clone(),
+            },
+        );
+        let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        if !confirm {
+            assert!(result.is_err());
+            assert_eq!(calls.get(), 0);
+            assert_eq!(snapshot.token, token);
+            continue;
+        }
+        result?;
+        assert_eq!(calls.get(), 3);
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let records = projection.inspect(original_conversation)?;
+        let owners = projection.document_ownership()?;
+        assert_eq!(owners.len(), 1);
+        let users = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) if t.role == Role::User && t.mode == Mode::Writer => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [user] = users.as_slice() else {
+            panic!("expected one Writer turn")
+        };
+        assert_eq!(user.text.as_deref(), Some("make a note from this page"));
+        let drafts = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) if t.role == Role::Assistant && t.mode == Mode::Writer => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [draft] = drafts.as_slice() else {
+            panic!("expected one Writer draft")
+        };
+        assert_eq!(draft.outcome, Outcome::Generated);
+        assert_eq!(draft.exchange, user.exchange);
+        assert_eq!(draft.text.as_deref(), Some("# Draft\n\nx = 7"));
+        let crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding) = reader
+            .inspect_buddy_binding(
+            &snapshot.token,
+            original_conversation,
+            f.document,
+            target,
+        )?
+        else {
+            panic!("selected binding was lost");
+        };
+        assert_eq!(binding.binding_revision(), binding_revision);
+    }
+    Ok(())
+}

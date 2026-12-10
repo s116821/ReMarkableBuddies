@@ -4160,6 +4160,110 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn bound_writer_fixture<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: [ConversationId; 2],
+        confirm_target: bool,
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        use super::super::selected_resident_reader::{
+            bound, finish_selected_request, verify_acquisition,
+        };
+
+        let store = reader.writer_store().clone();
+        let native = Fixture::new();
+        native.declare_source(document, pages[0]);
+        native.declare_source_order(&pages);
+        let position = native.successor_position();
+        let (observation, _) = native.opened_page_probe();
+        let mode = if confirm_target {
+            "reconnect-source-handoff-open-first"
+        } else {
+            "reconnect-source-handoff"
+        };
+        let runtime = native.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
+        let profile = InstalledReaderSelection::fixture_for_installed_output(
+            &position.with_file_name("selected-output-profile"),
+            runtime.identity(),
+        )?;
+        let mut workflow = Workflow::selected_runtime(reader.clone(), false);
+        let (notify, _receiver) = UnixDatagram::pair()?;
+        workflow.enable_service_health(ServiceHealth::fixture(notify))?;
+        workflow.configure_resident_source(profile, store.clone())?;
+        let owner = workflow.resident_source.as_mut().unwrap();
+        owner.session = Some(Box::new(OwnedSession {
+            runtime,
+            _fixture: native,
+            events: Rc::new(RefCell::new(vec![])),
+            delivery_fault: false,
+            observe_file_change: None,
+            writer_slot: None,
+            writer_slot_fault: false,
+            refinement_slot: None,
+        }));
+        owner.begin_with_check(
+            released(Instant::now()),
+            workflow.service_health.as_mut().unwrap(),
+            || verify_acquisition(&policy, &reader, &token),
+        )?;
+        workflow.begin_iteration()?;
+        let mut engine = model(observation);
+        let result = (|| {
+            let capture = workflow
+                .resident_source
+                .as_mut()
+                .unwrap()
+                .acquire_with_check(workflow.service_health.as_mut().unwrap(), |_| {
+                    verify_acquisition(&policy, &reader, &token)
+                })?;
+            let opened =
+                bound::open_using(&mut workflow, &policy, &reader, &token, &capture, |_| {
+                    Ok(Box::new(RecognitionProbe {
+                        successor: Some(SuccessorProbe {
+                            position: position.clone(),
+                            interrupt_restore: false,
+                        }),
+                        ..RecognitionProbe::default()
+                    }))
+                })?
+                .context("bound Writer fixture did not open")?;
+            let (request, guidance) = opened
+                .writer_intent(&mut workflow, &policy, &reader, &capture, &mut engine)?
+                .context("bound Writer fixture did not route to Writer")?;
+            let operation = ConversationId::new_v4();
+            let prepared = opened.publish(
+                &mut workflow,
+                &policy,
+                &reader,
+                &capture,
+                operation,
+                2,
+                Some(request.clone()),
+            )?;
+            opened.draft(
+                &mut workflow,
+                &reader,
+                policy.into_writer(),
+                &capture,
+                prepared,
+                operation,
+                request,
+                guidance,
+                "installed-fixture".into(),
+                &mut engine,
+            )?;
+            Ok(())
+        })();
+        assert!(position.is_file(), "one swipe should have been dispatched");
+        finish_selected_request(&mut workflow)?;
+        assert!(super::super::resident_client::attempts(&store)?.is_empty());
+        result
+    }
+
     /// Actual installed receiver body with a declared protocol peer, live input
     /// guard/health owner and normal finalization. This is not native authority.
     #[cfg(all(

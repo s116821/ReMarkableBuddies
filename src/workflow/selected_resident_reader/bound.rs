@@ -17,7 +17,7 @@ use crate::{
 use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
 use std::{cell::RefCell, time::Instant};
 
-pub(super) struct Opened {
+pub(in crate::workflow) struct Opened {
     binding: SelectedBindingCandidate,
     target: ReaderFacts,
 }
@@ -29,6 +29,27 @@ pub(super) fn open(
     token: &SelectionToken,
     capture: &ResidentSourceCapture,
     corner: &TriggerCorner,
+) -> Result<Option<Opened>> {
+    open_using(workflow, policy, reader, token, capture, |owner| {
+        let output = owner
+            .installed_output()?
+            .context("selected output profile unavailable")?;
+        Ok(Box::new(NativeOutputBackend::installed(
+            output,
+            corner.clone(),
+        )?))
+    })
+}
+
+pub(in crate::workflow) fn open_using(
+    workflow: &mut Workflow,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+    capture: &ResidentSourceCapture,
+    output: impl FnOnce(
+        &resident_source::ResidentSourceOwner,
+    ) -> Result<Box<dyn super::super::resident_output::ResidentOutputBackend>>,
 ) -> Result<Option<Opened>> {
     let owner = workflow
         .resident_source
@@ -48,15 +69,12 @@ pub(super) fn open(
         else {
             return Ok(None);
         };
-        let output = owner
-            .installed_output()?
-            .context("selected output profile unavailable")?;
-        let mut backend = NativeOutputBackend::installed(output, corner.clone())?;
+        let mut backend = output(owner)?;
         let page = remarkable_open_sdk::Uuid::parse(&binding.receipt().observed_page.to_string())
             .context("invalid bound neighbor ID")?;
         let target = owner.open_selected_neighbor(
             health,
-            &mut backend,
+            backend.as_mut(),
             source,
             PageKey {
                 document: source.page().document,
@@ -82,7 +100,7 @@ impl Opened {
         owner.confirm_selected_neighbor(health, &self.target, deadline)
     }
 
-    pub(super) fn writer_intent(
+    pub(in crate::workflow) fn writer_intent(
         &self,
         workflow: &mut Workflow,
         policy: &ReaderPreferences,
@@ -129,7 +147,7 @@ impl Opened {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn publish(
+    pub(in crate::workflow) fn publish(
         &self,
         workflow: &mut Workflow,
         policy: &ReaderPreferences,
@@ -160,7 +178,7 @@ impl Opened {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn draft(
+    pub(in crate::workflow) fn draft(
         &self,
         workflow: &mut Workflow,
         reader: &SelectedAdmission,

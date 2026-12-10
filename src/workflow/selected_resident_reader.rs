@@ -23,7 +23,7 @@ use std::{
 };
 
 #[cfg(feature = "installed-resident-output")]
-mod bound;
+pub(super) mod bound;
 
 pub(super) fn finish_selected_request(workflow: &mut Workflow) -> Result<()> {
     let result = workflow.finish_request();
@@ -389,6 +389,7 @@ pub(crate) fn run(
                 .with_single_request()
             };
             Ok(Some((
+                policy,
                 token,
                 acknowledgment,
                 engine,
@@ -400,7 +401,16 @@ pub(crate) fn run(
         })();
 
         let result = match result {
-            Ok(Some((token, acknowledgment, engine, memory, personalization, pdf, researched))) => {
+            Ok(Some((
+                policy,
+                token,
+                acknowledgment,
+                engine,
+                memory,
+                personalization,
+                pdf,
+                researched,
+            ))) => {
                 let mut receiver =
                     orchestrator::Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
                 if let Some(memory) = memory {
