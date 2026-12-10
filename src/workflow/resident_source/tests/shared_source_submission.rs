@@ -5488,6 +5488,11 @@ fn check_reopened_replacement(
     let fixture = Fixture::new();
     fixture.declare_source(document, source_page);
     fixture.declare_source_order(&[source_page, target]);
+    let ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    let pixels = crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(ink, 1872)?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(pixels).write_to(&mut png, image::ImageFormat::Png)?;
+    fixture.declare_displayed_writer_png(png.get_ref());
     let position = fixture.successor_position();
     let (observed, _) = fixture.opened_page_probe();
     let runtime = fixture.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
@@ -5587,6 +5592,15 @@ fn check_reopened_replacement(
             Ledger::binding_id(document, target)
         )?,
         before
+    );
+    assert_eq!(
+        ledger
+            .inspect(conversation, false)?
+            .iter()
+            .filter(|record| matches!(record, Record::Turn(turn) if turn.role == Role::User))
+            .count(),
+        2,
+        "the second hold appended an exchange to the replacement conversation",
     );
     assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
     Ok(())
