@@ -147,6 +147,7 @@ struct Inner {
     mode_handles: usize,
     legacy_publisher_handles: usize,
     local_domain_handles: usize,
+    selected_effect_pins: BTreeMap<String, Option<Uuid>>,
 }
 pub struct Store {
     pub paths: StorePaths,
@@ -421,6 +422,7 @@ impl Store {
                 mode_handles: 0,
                 legacy_publisher_handles: 0,
                 local_domain_handles: 0,
+                selected_effect_pins: BTreeMap::new(),
             }),
             wake: Mutex::new(None),
             selected_checkpoint: std::sync::RwLock::new(()),

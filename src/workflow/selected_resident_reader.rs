@@ -25,6 +25,8 @@ use std::{
 #[cfg(feature = "installed-resident-output")]
 pub(super) mod bound;
 #[cfg(feature = "installed-resident-output")]
+pub(super) mod first;
+#[cfg(feature = "installed-resident-output")]
 use bound::BoundReading;
 #[cfg(not(feature = "installed-resident-output"))]
 type BoundReading = ();
@@ -248,24 +250,29 @@ pub(crate) fn run(
             if let Some(source) = &mut pdf {
                 source.pin.check(policy.acquisition_deadline())?;
             }
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .as_millis()
-                .try_into()?;
             #[cfg(feature = "installed-resident-output")]
             let opened = if pdf.is_none()
-                && policy.config().admits_writer(false)
                 && workflow
                     .resident_source
                     .as_ref()
                     .is_some_and(|owner| owner.installed_output_selected())
             {
-                bound::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?
+                let bound =
+                    bound::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?;
+                if bound.is_some() {
+                    bound
+                } else {
+                    first::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?
+                }
             } else {
                 None
             };
             #[cfg(not(feature = "installed-resident-output"))]
             let opened: Option<()> = None;
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?;
 
             let (policy, token, acknowledgment, bound_reading): (_, _, _, Option<BoundReading>) =
                 if let Some(opened) = opened {
