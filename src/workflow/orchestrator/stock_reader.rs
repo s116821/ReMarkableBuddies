@@ -574,7 +574,7 @@ impl StockWrite {
         let keyboard = Keyboard::new(false, true);
         let path = target.notebook.scene_path(target.opened)?;
         let watch = SceneEvents::new(path.clone())?;
-        let output = Self {
+        let mut output = Self {
             keyboard,
             path,
             watch,
@@ -640,10 +640,13 @@ impl StockWrite {
                 expected,
                 previous.is_none(),
             );
-            if self.watch.stable()? {
-                if let Some(revision) = revision? {
-                    return Ok(revision);
-                }
+            let revision = if self.watch.stable()? {
+                revision?
+            } else {
+                None
+            };
+            if let Some(revision) = revision {
+                return Ok(revision);
             }
             self.watch.wait_for_save(end, guard)?;
         }
