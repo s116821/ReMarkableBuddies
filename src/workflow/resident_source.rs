@@ -4184,7 +4184,7 @@ pub(crate) mod tests {
         let position = native.successor_position();
         let (observation, _) = native.opened_page_probe();
         let mode = if confirm_target {
-            "reconnect-source-handoff-open-first"
+            "reconnect-source-handoff-open-first-delayed-save"
         } else {
             "reconnect-source-handoff"
         };
