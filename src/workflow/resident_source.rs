@@ -1741,14 +1741,14 @@ impl ResidentSourceOwner {
         }
         Ok(role)
     }
-    fn output_navigate(
+    fn output_navigate<DispatchGuard>(
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
         source: &ReaderFacts,
         direction: remarkable_open_sdk::navigation::LogicalDirection,
         end: Instant,
-        before_effect: &mut dyn FnMut() -> Result<()>,
+        before_effect: &mut dyn FnMut() -> Result<DispatchGuard>,
     ) -> Result<ReaderFacts> {
         use super::resident_output::exact;
         use remarkable_open_sdk::navigation::LogicalDirection;
@@ -1757,8 +1757,6 @@ impl ResidentSourceOwner {
         if direction == LogicalDirection::Previous {
             exact(&self.output_observe(health, end)?, source)?;
         }
-        admitted_progress(end, || self.progress(health))?;
-        before_effect()?;
         admitted_progress(end, || self.progress(health))?;
         #[cfg(feature = "installed-resident-output")]
         let stock_target = if backend.uses_stock_notebook_navigation()? {
@@ -1792,6 +1790,8 @@ impl ResidentSourceOwner {
         } else {
             None
         };
+        let dispatch_guard = before_effect()?;
+        admitted_progress(end, || self.progress(health))?;
         let runtime = self.session.as_ref().unwrap().identity();
         let old = self
             .input
@@ -1806,6 +1806,7 @@ impl ResidentSourceOwner {
         };
         #[cfg(not(feature = "installed-resident-output"))]
         let result = backend.navigate(old, direction, &runtime, end, &mut pulse);
+        drop(dispatch_guard);
         match result {
             Ok(input) => self.input = Some(input),
             #[cfg(feature = "installed-resident-output")]
@@ -1830,16 +1831,17 @@ impl ResidentSourceOwner {
         }
         self.output_observe(health, end)
     }
-    /// The selected document gate is held across this call, through the actual
-    /// input handoff. The caller owns the single accepted release.
+    /// The caller owns the original release. The returned dispatch guard
+    /// covers the single input handoff and drops before target observation.
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn open_selected_neighbor(
+    pub(super) fn open_selected_neighbor<DispatchGuard>(
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
         source: &ReaderFacts,
         target: remarkable_open_sdk::PageKey,
         end: Instant,
+        before_dispatch: &mut dyn FnMut() -> Result<DispatchGuard>,
     ) -> Result<ReaderFacts> {
         use super::resident_output::exact;
         use remarkable_open_sdk::navigation::LogicalDirection;
@@ -1869,7 +1871,7 @@ impl ResidentSourceOwner {
             source,
             LogicalDirection::Next,
             end,
-            &mut || Ok(()),
+            before_dispatch,
         )?;
         exact(&observed, &expected)?;
         Ok(observed)
@@ -3243,9 +3245,19 @@ pub(crate) mod tests {
     };
     type Events = Rc<RefCell<Vec<&'static str>>>;
 
-    struct ObserveFileChange {
-        pdf: PathBuf,
-        armed: Rc<Cell<bool>>,
+    #[cfg(feature = "installed-resident-output")]
+    type AfterNavigation = Box<dyn FnOnce() -> Result<()>>;
+
+    enum ObserveFileChange {
+        Pdf {
+            pdf: PathBuf,
+            armed: Rc<Cell<bool>>,
+        },
+        #[cfg(feature = "installed-resident-output")]
+        AfterNavigation {
+            position: PathBuf,
+            callback: RefCell<Option<AfterNavigation>>,
+        },
     }
 
     struct OwnedSession {
@@ -3285,13 +3297,19 @@ pub(crate) mod tests {
             Ok(())
         }
         fn reply_observed(&mut self) {
-            if let Some(change) = self
-                .observe_file_change
-                .filter(|change| change.armed.replace(false))
-            {
-                // The SDK returned the original native facts, but the request
-                // still owns the observation boundary until it returns.
-                std::fs::write(&change.pdf, b"changed during native Observe").unwrap();
+            match self.observe_file_change {
+                Some(ObserveFileChange::Pdf { pdf, armed }) if armed.replace(false) => {
+                    std::fs::write(pdf, b"changed during native Observe").unwrap();
+                }
+                #[cfg(feature = "installed-resident-output")]
+                Some(ObserveFileChange::AfterNavigation { position, callback })
+                    if position.is_file() =>
+                {
+                    if let Some(advance_selection) = callback.borrow_mut().take() {
+                        advance_selection().unwrap();
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -4141,7 +4159,7 @@ pub(crate) mod tests {
             _fixture: native,
             events: events.clone(),
             delivery_fault: false,
-            observe_file_change: Some(ObserveFileChange {
+            observe_file_change: Some(ObserveFileChange::Pdf {
                 pdf,
                 armed: change_file_on_observe.clone(),
             }),
@@ -4329,13 +4347,15 @@ pub(crate) mod tests {
         token: crate::storage::selection::SelectionToken,
         document: ConversationId,
         pages: [ConversationId; 2],
-        confirm_target: bool,
+        navigation: (bool, Option<AfterNavigation>),
         model: impl FnOnce(PathBuf) -> E,
     ) -> Result<()> {
         use super::super::selected_resident_reader::{
             bound, finish_selected_request, verify_acquisition,
         };
 
+        let (confirm_target, after_navigation) = navigation;
+        let observe_after_navigation = after_navigation.is_some();
         let store = reader.writer_store().clone();
         let native = Fixture::new();
         native.declare_source(document, pages[0]);
@@ -4362,7 +4382,12 @@ pub(crate) mod tests {
             _fixture: native,
             events: Rc::new(RefCell::new(vec![])),
             delivery_fault: false,
-            observe_file_change: None,
+            observe_file_change: after_navigation.map(|callback| {
+                ObserveFileChange::AfterNavigation {
+                    position: position.clone(),
+                    callback: RefCell::new(Some(callback)),
+                }
+            }),
             writer_slot: None,
             writer_slot_fault: false,
             refinement_slot: None,
@@ -4390,6 +4415,7 @@ pub(crate) mod tests {
                             position: position.clone(),
                             interrupt_restore: false,
                         }),
+
                         ..RecognitionProbe::default()
                     })))
                 })
@@ -4425,6 +4451,12 @@ pub(crate) mod tests {
             Err(error) => Err(error),
         };
         let finish = finish_selected_request(&mut workflow);
+        if observe_after_navigation {
+            assert!(position.is_file(), "one swipe should have been dispatched");
+            assert!(super::super::resident_client::attempts(&store)?.is_empty());
+            finish?;
+            return result;
+        }
         if confirm_target {
             result.with_context(|| {
                 let stderr = position.with_file_name("run").join("stderr.log");
