@@ -243,10 +243,17 @@ impl Attempt {
         token: crate::storage::selection::SelectionToken,
         acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
         policy: crate::storage::sync::selected::ReaderPreferences,
+        phase: crate::storage::sync::selected::ReaderPhase,
     ) -> Result<Self> {
         let capture = acknowledgment.capture.record_id;
-        let (selected, user) =
-            selected::Selected::new_resident(ledger, workflow, token, acknowledgment, policy)?;
+        let (selected, user) = selected::Selected::new_resident(
+            ledger,
+            workflow,
+            token,
+            acknowledgment,
+            policy,
+            phase,
+        )?;
         Ok(Self::selected_input(workflow, selected, user, capture))
     }
 

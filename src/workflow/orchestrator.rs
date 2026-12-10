@@ -173,8 +173,14 @@ impl<M: LLMEngine> Orchestrator<M> {
         acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
         policy: crate::storage::sync::selected::ReaderPreferences,
     ) -> Result<()> {
-        let mut attempt =
-            Attempt::prepare_resident(&self.ledger, &self.workflow, token, acknowledgment, policy)?;
+        let mut attempt = Attempt::prepare_resident(
+            &self.ledger,
+            &self.workflow,
+            token,
+            acknowledgment,
+            policy,
+            crate::storage::sync::selected::ReaderPhase::Acquisition,
+        )?;
         self.run_prepared(&mut attempt)
     }
 
@@ -186,11 +192,16 @@ impl<M: LLMEngine> Orchestrator<M> {
         policy: crate::storage::sync::selected::ReaderPreferences,
         reading: super::selected_resident_reader::bound::BoundReading,
     ) -> Result<()> {
-        let mut attempt =
-            Attempt::prepare_resident(&self.ledger, &self.workflow, token, acknowledgment, policy)?;
+        let mut attempt = Attempt::prepare_resident(
+            &self.ledger,
+            &self.workflow,
+            token,
+            acknowledgment,
+            policy,
+            crate::storage::sync::selected::ReaderPhase::Result,
+        )?;
         let (result, history, context) = reading.into_parts();
         attempt.accept_bound_interpretation(result.question.clone(), context)?;
-        self.workflow.deliver_reader_acquisition()?;
         self.run_prepared_with(&mut attempt, Some((result, history)))
     }
 
