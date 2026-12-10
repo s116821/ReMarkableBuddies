@@ -175,7 +175,7 @@ struct Frozen {
     #[cfg(target_os = "linux")]
     research_intent: Option<String>,
 }
-pub(super) struct Selected {
+pub(in crate::workflow) struct Selected {
     admission: Arc<SelectedAdmission>,
     token: SelectionToken,
     root: IntentRecordRef,
@@ -317,6 +317,55 @@ impl Selected {
         );
         Ok(user.clone())
     }
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn output_deadline(&self) -> Result<Instant> {
+        Ok(self
+            .resident
+            .as_ref()
+            .context("selected Reader policy absent")?
+            .deadline())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn start_first_output<'a>(
+        &'a self,
+        binding: &crate::conversation::SelectedBindingCandidate,
+        target: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+    ) -> Result<(
+        crate::storage::selection::SelectedEffectPin<'a>,
+        crate::conversation::selected_reader_output::Pending,
+    )> {
+        let policy = self
+            .resident
+            .as_ref()
+            .context("selected Reader policy absent")?;
+        let generated = self
+            .generation
+            .as_ref()
+            .and_then(|generation| generation.acknowledged.as_ref())
+            .context("selected Reader generation absent")?;
+        let operation = Uuid::new_v4();
+        self.with_resident(policy, ReaderPhase::Result, |store, reads| {
+            let [catalog, preference] = policy.gates();
+            let pin = self.admission.writer_store().pin_selected_effect(
+                &self.token,
+                operation,
+                &[catalog.scope(), preference.scope()],
+                reads,
+            )?;
+            let pending = self.admission.start_installed_reader_output(
+                store,
+                &self.token,
+                generated,
+                binding,
+                operation,
+                target,
+                reads,
+            )?;
+            Ok((pin, pending))
+        })
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         #[cfg(any(target_os = "linux", test))]
         if let Some(policy) = &self.resident {

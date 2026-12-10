@@ -152,6 +152,8 @@ pub struct Orchestrator<M: LLMEngine = OpenAI> {
     handwriting_operation: Option<crate::handwriting::runtime::Capture>,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     ordinary_book_cache: Option<super::resident_source::original_pdf::OrdinaryBookCache>,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    selected_first_answer: Option<super::selected_resident_reader::bound::FirstAnswerPage>,
 }
 struct ModelContent<'a, M: LLMEngine>(&'a mut M);
 impl<M: LLMEngine> Drop for ModelContent<'_, M> {
@@ -200,9 +202,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             policy,
             crate::storage::sync::selected::ReaderPhase::Result,
         )?;
-        let (result, history, context) = reading.into_parts();
+        let (result, history, context, first_answer) = reading.into_parts();
         attempt.accept_bound_interpretation(result.question.clone(), context)?;
-        self.run_prepared_with(&mut attempt, Some((result, history)))
+        self.selected_first_answer = first_answer;
+        let result = self.run_prepared_with(&mut attempt, Some((result, history)));
+        self.selected_first_answer = None;
+        result
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -266,6 +271,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             handwriting_operation: None,
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             ordinary_book_cache: None,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            selected_first_answer: None,
             personalization: crate::config::Personalization::default()
                 .snapshot()
                 .expect("valid default preference"),
@@ -1303,7 +1310,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                             attempt,
                             &result,
                             standalone_page,
-                            false,
+                            shared_interpretation,
                             Some((memory.as_ref(), view)),
                             shared_interpretation,
                         )
@@ -1457,6 +1464,44 @@ impl<M: LLMEngine> Orchestrator<M> {
         let _ = before_output;
         if attempt.is_selected() {
             if attempt.selected_resident() {
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                if allow_native {
+                    if let Some(page) = self.selected_first_answer.take() {
+                        use anyhow::Context as _;
+
+                        let selected = attempt.selected_first_answer()?;
+                        let binding = page.binding.clone();
+                        let text = super::resident_output::ResidentOutputText::Reader {
+                            question: &result.question,
+                            answer: &result.answer,
+                            center: result.selection.center,
+                            about: result.resident_about(true),
+                        };
+                        let mut _pin = None;
+                        let owner = self
+                            .workflow
+                            .resident_source
+                            .as_mut()
+                            .context("selected output owner absent")?;
+                        let health = self
+                            .workflow
+                            .service_health
+                            .as_mut()
+                            .context("selected output service health absent")?;
+                        return owner.render_selected_first_answer(
+                            health,
+                            page,
+                            text,
+                            selected.output_deadline()?,
+                            &mut |target| {
+                                let (effect, pending) =
+                                    selected.start_first_output(&binding, target)?;
+                                _pin = Some(effect);
+                                Ok(pending)
+                            },
+                        );
+                    }
+                }
                 return Ok(());
             }
             anyhow::bail!("Selected Generated draft acknowledged; qualified Pending/native output unavailable");

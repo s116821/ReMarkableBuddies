@@ -173,10 +173,27 @@ pub struct StockAppendSource<'a> {
     pub after_deleted: Option<Uuid>,
 }
 
+#[cfg(feature = "installed-resident-output")]
+pub struct SelectedFirstRenderer {
+    pub renderer: Box<dyn ResidentRenderer>,
+    pub watch: Box<dyn ReaderSaveObservation>,
+}
+
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must resolve page ownership through existing Ledger bindings.
 pub trait ResidentOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn prepare_selected_first_answer(
+        &mut self,
+        _runtime: &RuntimeIdentity,
+        _target: &ReaderFacts,
+        _binding: &crate::conversation::BindingReceipt,
+        _text: ResidentOutputText<'_>,
+    ) -> Result<Option<SelectedFirstRenderer>> {
+        Ok(None)
+    }
+
     #[cfg(feature = "installed-resident-output")]
     fn watch_reader_save(
         &self,

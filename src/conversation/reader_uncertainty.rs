@@ -242,14 +242,32 @@ pub(crate) fn validate_document_with_reads(
         if own.is_some_and(|own| own.receipt_reference == original.receipt_reference) {
             continue;
         }
-        ensure!(
-            !snapshot
-                .transaction
-                .selected
-                .records
-                .contains(pair.reference),
-            "earlier active pending intent unresolved"
-        );
+        if snapshot
+            .transaction
+            .selected
+            .records
+            .contains(pair.reference)
+        {
+            let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
+            let (head, Some(Record::OutcomeFact(fact))) = projection
+                .head(Namespace::Conversation, pending::pending_id(operation))
+                .context("active selected Reader output fact absent")?
+            else {
+                bail!("active selected Reader output fact deleted");
+            };
+            ensure!(
+                settlement::installed_first_reader_settled(
+                    store,
+                    scope,
+                    &original,
+                    head,
+                    fact,
+                    reads.as_deref_mut(),
+                )?,
+                "earlier active pending intent unresolved"
+            );
+            continue;
+        }
         ensure!(
             settlement::retained_uncertainty_with_reads(
                 store,
