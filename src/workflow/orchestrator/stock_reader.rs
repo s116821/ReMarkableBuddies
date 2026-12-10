@@ -55,6 +55,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         mut input: RequestInput,
         deadline: Instant,
     ) -> Result<()> {
+        let preference = config.request_personalization()?;
         let captured = notebook.capture(&mut input)?;
         let source = &captured.selection;
         let scene = &captured.scene;
@@ -343,7 +344,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                     crate::memory::Status::Complete | crate::memory::Status::Partial
                 ) && !memory.context.facts.is_empty()
             });
-            let preference = config.request_personalization()?;
             crate::memory::context::answer_from_saved_notebook(
                 &mut self.llm,
                 question
