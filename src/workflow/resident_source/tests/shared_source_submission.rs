@@ -2736,11 +2736,11 @@ fn installed_reader_reopens_a_verified_conversation_after_an_adapter_update() ->
                 true,
                 false,
                 Some(SubmissionFailure::UpgradedBinding { edited }),
-                Some(SavedReadback::Exact),
+                None,
             )
         }),
         false,
-        None,
+        Some(SavedReadback::Exact),
     )
 }
 
@@ -3220,7 +3220,8 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::StockAssignedPage { .. }) => Some(NotebookHeading::SavedInk),
             _ => None,
         };
-        let stock_adjacent = matches!(failure, Some(SubmissionFailure::StockAdjacentPage { .. }));
+        let stock_adjacent = upgraded_binding.is_some()
+            || matches!(failure, Some(SubmissionFailure::StockAdjacentPage { .. }));
         let reject_stock_neighbor = matches!(
             failure,
             Some(SubmissionFailure::StockAdjacentPage {
