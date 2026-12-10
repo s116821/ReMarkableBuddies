@@ -346,11 +346,10 @@ struct DisplayedReaderPrefix {
 struct ReaderSave {
     watch: Box<dyn super::resident_output::ReaderSaveObservation>,
     expected: String,
-    answer: String,
     binding_revision: crate::storage::Uuid,
     render_session: String,
     render_profile: String,
-    pending: Option<crate::conversation::PendingResidentReaderOutput>,
+    pending: Option<(crate::conversation::PendingResidentReaderOutput, String)>,
     input: Option<RequestInput>,
 }
 
@@ -851,6 +850,7 @@ impl ResidentSourceOwner {
     pub(super) fn defer_reader_save(
         &mut self,
         pending: &crate::conversation::PendingResidentReaderOutput,
+        stored_answer: &str,
     ) -> bool {
         let Some(save) = self.reader_save.as_mut() else {
             return false;
@@ -858,7 +858,9 @@ impl ResidentSourceOwner {
         if !pending.has_readback_pins() {
             return false;
         }
-        save.pending = Some(pending.clone());
+        // The page witness verifies the typed text. Settlement verifies the
+        // pinned draft body, which can also include the prepared About line.
+        save.pending = Some((pending.clone(), stored_answer.to_owned()));
         true
     }
 
@@ -873,15 +875,17 @@ impl ResidentSourceOwner {
             return Ok(false);
         };
         input.require_quiet()?;
+        let (pending, stored_answer) = save
+            .pending
+            .as_ref()
+            .context("Reader save pending acknowledgment absent")?;
         crate::conversation::Ledger::new(self.store.clone()).complete_saved_reader_output(
-            save.pending
-                .as_ref()
-                .context("Reader save pending acknowledgment absent")?,
+            pending,
             save.binding_revision,
             &save.render_session,
             &save.render_profile,
             observation,
-            &save.answer,
+            stored_answer,
         )?;
         Ok(true)
     }
@@ -3081,7 +3085,7 @@ impl ResidentSourceOwner {
         let rendered = self.output_capture(health, &rendered_target, end)?;
         backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
         #[cfg(feature = "installed-resident-output")]
-        if let (ResidentOutputText::Reader { answer, .. }, Some(binding), Some(mut expected)) =
+        if let (ResidentOutputText::Reader { .. }, Some(binding), Some(mut expected)) =
             (text, association, _typed)
         {
             if let Some(shown) = self
@@ -3095,7 +3099,6 @@ impl ResidentSourceOwner {
             self.reader_save = watch.map(|watch| ReaderSave {
                 watch,
                 expected,
-                answer: answer.to_owned(),
                 binding_revision: binding.binding_revision(),
                 render_session: runtime_session(&rendered_runtime),
                 render_profile: runtime_fingerprint(&rendered_runtime.profile_sha256),

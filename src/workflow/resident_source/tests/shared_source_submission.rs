@@ -4957,6 +4957,11 @@ fn check_ordinary_submissions(
             .get()
             .context("source classification absent")?;
         let records = ledger.inspect(conversation, false)?;
+        let stored_answer = if restored_actor.is_some() {
+            "About: 24 / 6\nFour."
+        } else {
+            "Four."
+        };
         if upgraded_binding.is_some() {
             assert_eq!(Some(conversation), existing_conversation);
             assert!(records.iter().any(|record| matches!(record, Record::Turn(turn) if turn.outcome == Outcome::Completed && turn.text.as_deref() == Some("Earlier answer"))));
@@ -5410,7 +5415,7 @@ fn check_ordinary_submissions(
                 assert_eq!(presented.matches("About: 24 / 6\n").count(), 1);
                 assert!(records.iter().any(|record| matches!(record,
                     Record::Turn(turn) if turn.role == Role::Assistant
-                        && turn.text.as_deref() == Some("About: 24 / 6\nFour.")
+                        && turn.text.as_deref() == Some(stored_answer)
                         && turn.outcome == Outcome::Completed
                 )));
             }
@@ -5524,7 +5529,7 @@ fn check_ordinary_submissions(
                     _ => None,
                 })
                 .context("Expected the Reader answer")?;
-            assert_eq!(answer.text.as_deref(), Some("Four."));
+            assert_eq!(answer.text.as_deref(), Some(stored_answer));
             if matches!(
                 readback,
                 SavedReadback::DuringRender | SavedReadback::FirstScene(_)
@@ -5662,11 +5667,6 @@ fn check_ordinary_submissions(
                     .context("missing original Reader question image")?;
                 check_explicit_question_correction(&ledger, &config, opened, capture)?;
             }
-            let stored_answer = if restored_actor.is_some() {
-                "About: 24 / 6\nFour."
-            } else {
-                "Four."
-            };
             assert!(ledger.inspect(conversation, false)?.iter().any(|record| {
                 matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some(stored_answer)
                     && (turn.outcome == Outcome::Completed) == complete)

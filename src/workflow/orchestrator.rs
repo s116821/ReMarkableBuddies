@@ -1444,10 +1444,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                 ),
                 Ok(super::resident_output::ResidentOutputOutcome::SubmittedUnverified) => {
                     #[cfg(feature = "installed-resident-output")]
-                    if let (Some(pending), Some(owner)) =
-                        (&pending_output, self.workflow.resident_source.as_mut())
-                    {
-                        if owner.defer_reader_save(pending) {
+                    if let (Some(pending), Some(owner), Some(stored_answer)) = (
+                        &pending_output,
+                        self.workflow.resident_source.as_mut(),
+                        attempt
+                            .assistant
+                            .as_ref()
+                            .and_then(|turn| turn.text.as_deref()),
+                    ) {
+                        if owner.defer_reader_save(pending, stored_answer) {
                             return Ok(());
                         }
                     }
