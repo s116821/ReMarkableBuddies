@@ -2140,6 +2140,17 @@ impl ResidentRenderer for Renderer {
             .map(|_| ())
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    fn render_reader_tail(
+        &mut self,
+        text: &str,
+        lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<Option<String>> {
+        self.new = false;
+        self.first_notebook = None;
+        self.render_output(ResidentOutputText::Plain(text), lease)
+    }
+
     fn render_output(
         &mut self,
         text: ResidentOutputText<'_>,

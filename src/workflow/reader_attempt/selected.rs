@@ -367,6 +367,60 @@ impl Selected {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn start_first_question<'a>(
+        &'a self,
+        opening: &crate::conversation::SelectedBindingCandidate,
+        target: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+    ) -> Result<(
+        crate::storage::selection::SelectedEffectPin<'a>,
+        SelectionToken,
+    )> {
+        let policy = self
+            .resident
+            .as_ref()
+            .context("selected Reader policy absent")?;
+        anyhow::ensure!(
+            opening.receipt().conversation == target.conversation()
+                && &opening.receipt().source == target.source(),
+            "selected question target changed"
+        );
+        let operation =
+            crate::conversation::selected_reader_output::first_reader_scene_operation(opening);
+        self.with_resident(policy, ReaderPhase::Result, |store, reads| {
+            let [catalog, preference] = policy.gates();
+            let pin = self.admission.writer_store().pin_selected_effect(
+                &self.token,
+                operation,
+                &[catalog.scope(), preference.scope()],
+                reads,
+            )?;
+            let token = self.admission.claim_first_reader_scene(
+                store,
+                opening,
+                &self.token,
+                (&self.root, &self.user),
+                reads,
+            )?;
+            Ok((pin, token))
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn accept_first_question(&mut self, token: SelectionToken) -> Result<()> {
+        let policy = self
+            .resident
+            .as_ref()
+            .context("selected Reader policy absent")?;
+        let mut reads = policy.reads(ReaderPhase::Result)?;
+        let [catalog, preference] = policy.gates();
+        SelectedAdmission::with_gates(&[self.admission.as_ref(), catalog, preference], |store| {
+            policy.verify_locked(store, &self.admission, &token, &mut reads)
+        })?;
+        self.token = token;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(in crate::workflow) fn first_output_admission(
         &self,
     ) -> Result<(&ReaderPreferences, &SelectedAdmission)> {
