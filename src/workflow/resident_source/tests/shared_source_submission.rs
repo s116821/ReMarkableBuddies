@@ -4375,7 +4375,9 @@ fn check_ordinary_submissions(
             } else {
                 None
             };
-            drop((service, ledger, store));
+            drop((live, dispatch, service, ledger));
+            assert_eq!(Arc::strong_count(&store), 1, "fixture still owns the Store");
+            drop(store);
             if let Some((request, operation, prior_question, prior_answer)) = second_evidence {
                 let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
                 let records = reopened.inspect(conversation, false)?;
