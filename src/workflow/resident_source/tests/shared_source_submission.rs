@@ -2525,10 +2525,11 @@ impl crate::LLMEngine for PageFirstModel {
             assert!(prompt.contains("Describe the selected subject"));
             assert!(!prompt.contains(QUESTION));
             if self.writer_enabled
-                && self
-                    .skip_question_display_while_away
-                    .as_ref()
-                    .is_some_and(|switch| !switch.exists())
+                && (self.replacement_history == Some(true)
+                    || self
+                        .skip_question_display_while_away
+                        .as_ref()
+                        .is_some_and(|switch| !switch.exists()))
             {
                 let [_, history] = self.inner.text.as_slice() else {
                     anyhow::bail!("expected the prior exchange from the same bound page");
@@ -4106,7 +4107,7 @@ fn check_ordinary_submissions(
         }
         let derivations = crate::device::screenshot::Screenshot::reader_image_derivations();
         let result = service.run_iteration_with_trigger(
-            after_oversized.is_some() || deletion_case.is_some(),
+            after_oversized.is_some(),
             Some(&dispatch),
             Some(&config),
         );
@@ -5558,7 +5559,7 @@ fn check_reopened_replacement(
     let dispatch = Dispatch::local(config, &ledger)?;
     assert!(workflow.wait_for_idle_batch(None, Some(config))?);
     Orchestrator::new(workflow, model, Ledger::new(store.clone())).run_iteration_with_trigger(
-        true,
+        false,
         Some(&dispatch),
         Some(config),
     )?;
