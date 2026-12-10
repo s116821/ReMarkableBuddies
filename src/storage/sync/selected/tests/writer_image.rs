@@ -1009,9 +1009,18 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
                 _ => None,
             })
             .collect::<Vec<_>>();
-        assert_eq!(users.len(), 1, "Writer user turns: {users:?}");
-        let user = users[0];
+        let [user, normalization] = users.as_slice() else {
+            panic!("expected the authored request and normalization admission: {users:?}");
+        };
         assert_eq!(user.text.as_deref(), Some("make a note from this page"));
+        let [preparation, _] = crate::writer::selected::normalization_preparations(user.exchange);
+        assert_eq!(normalization.exchange, preparation);
+        assert_eq!(
+            normalization.id,
+            crate::writer::stage(preparation, "source-normalization")
+        );
+        assert_eq!(normalization.outcome, Outcome::Prepared);
+        assert!(normalization.text.is_none() && normalization.sources.is_empty());
         assert!(records
             .iter()
             .any(|record| matches!(record, Record::ResidentCapture(capture)
