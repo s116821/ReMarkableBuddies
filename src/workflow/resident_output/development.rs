@@ -1593,9 +1593,8 @@ impl ResidentOutputBackend for NativeOutputBackend {
     fn append_stock_notebook(
         &mut self,
         input: RequestInput,
-        source: &ReaderFacts,
+        source: StockAppendSource<'_>,
         data: &std::path::Path,
-        after_deleted: Option<Uuid>,
         runtime: &RuntimeIdentity,
         end: Instant,
         observation: &mut dyn StockNotebookObservation,
@@ -1607,13 +1606,13 @@ impl ResidentOutputBackend for NativeOutputBackend {
         );
         self.pin.current()?;
         ensure!(
-            self.original.as_ref() == Some(source),
+            self.original.as_ref() == Some(source.facts),
             "stock source differs from captured page"
         );
         let (path, before, source_digest) =
-            Self::stock_source_scene(Path::new(NATIVE_ROOT), source, (0, 0))?;
-        if let Some(prior) = after_deleted {
-            if !self.confirms_notebook_page_deleted(source, prior)? {
+            Self::stock_source_scene(Path::new(NATIVE_ROOT), source.facts, (0, 0))?;
+        if let Some(prior) = source.after_deleted {
+            if !self.confirms_notebook_page_deleted(source.facts, prior)? {
                 return Err(anyhow::anyhow!("stock predecessor deletion changed")
                     .context(StockSwipeBeforeDispatch));
             }
@@ -1623,7 +1622,6 @@ impl ResidentOutputBackend for NativeOutputBackend {
             source,
             data,
             &source_digest,
-            after_deleted,
             end,
             observation,
             |input, observation, claim| {
