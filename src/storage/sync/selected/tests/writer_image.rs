@@ -1831,7 +1831,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             .context("conversation did not open before provider dispatch")?;
         let paths = store.paths.clone();
         drop(store);
-        let store = Store::open(paths)?;
+        let store = Arc::new(Store::open(paths)?);
         let attempts = crate::workflow::resident_client::attempts(&store)?;
         let [attempt] = attempts.as_slice() else {
             panic!("expected one original insertion");
@@ -1839,6 +1839,21 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let records =
             SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+        let context = SelectedAdmission::new(store.clone(), scope.clone())?.context_range(
+            &snapshot.token,
+            attempt.conversation,
+            None,
+            &crate::conversation::ContextBudget {
+                max_turns: 4,
+                max_text_bytes: 512,
+                provider_token_limit: Some(128),
+            },
+            |_| Ok(0),
+        )?;
+        assert!(
+            context.turns.is_empty(),
+            "failure leaked into provider history"
+        );
         let turns = records
             .iter()
             .filter_map(|record| match record {
