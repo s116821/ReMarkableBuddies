@@ -199,8 +199,8 @@ impl ReaderPreferences {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn into_writer(self) -> RequestPreferences {
-        self.inner
+    pub(crate) fn writer_preferences(&self) -> &RequestPreferences {
+        &self.inner
     }
 
     pub(crate) fn config(&self) -> &Config {

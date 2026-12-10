@@ -270,7 +270,7 @@ pub(crate) fn run_target<E: LLMEngine>(
         selection,
         Input::Regional(input),
         engine,
-        preferences,
+        &preferences,
         memory,
         canceled,
         None,

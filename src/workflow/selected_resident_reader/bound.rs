@@ -15,7 +15,7 @@ use crate::{
         SelectedBindingCandidate, SelectedWriterImage,
     },
     llm::LLMEngine,
-    storage::sync::selected::RequestPreferences,
+    storage::sync::selected::NotebookPhase,
     writer::selected::{Selection, WriterImageRequest},
 };
 use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
@@ -245,7 +245,7 @@ impl Opened {
                 self.draft(
                     workflow,
                     reader,
-                    policy.into_writer(),
+                    &policy,
                     capture,
                     (token, acknowledgment),
                     operation,
@@ -474,10 +474,10 @@ impl Opened {
 
     #[allow(clippy::too_many_arguments)]
     fn draft(
-        &self,
+        &mut self,
         workflow: &mut Workflow,
         reader: &SelectedAdmission,
-        preferences: RequestPreferences,
+        policy: &ReaderPreferences,
         capture: &ResidentSourceCapture,
         (accepted, prepared): (SelectionToken, ResidentPreparedAcknowledgment),
         operation: Uuid,
@@ -487,6 +487,7 @@ impl Opened {
         engine: &mut impl LLMEngine,
     ) -> Result<()> {
         let (_, page) = capture.writer_page_input()?;
+        let preferences = policy.writer_preferences();
         let config = preferences.config();
         let memory = config
             .memory
@@ -511,7 +512,7 @@ impl Opened {
             },
             &WriterImageRequest {
                 operation,
-                request,
+                request: request.clone(),
                 guidance,
                 model_profile,
                 image: SelectedWriterImage {
@@ -531,6 +532,107 @@ impl Opened {
             matches!(report.report.status, crate::writer::Status::Generated),
             "selected Writer ended without a generated draft"
         );
-        Ok(())
+        let Some(page) = self.take_first_page() else {
+            // A returning page may contain earlier exchanges or user edits.
+            return Ok(());
+        };
+        let Some(crate::conversation::SelectedWriterPublication::Published {
+            publication,
+            acknowledgment,
+        }) = report.publication
+        else {
+            return Ok(());
+        };
+        let draft = acknowledgment.written;
+        ensure!(
+            !publication.replayed
+                && draft.conversation == page.binding.receipt().conversation
+                && draft.exchange == operation
+                && draft.mode == crate::conversation::Mode::Writer
+                && draft.role == crate::conversation::Role::Assistant
+                && draft.outcome == crate::conversation::Outcome::Generated,
+            "published Writer draft differs from the opened conversation"
+        );
+        present_first_writer(
+            runtime.into_inner(),
+            policy,
+            reader,
+            page,
+            publication.token,
+            &request,
+            draft
+                .text
+                .as_deref()
+                .context("published Writer draft has no text")?,
+        )
     }
+}
+
+fn present_first_writer(
+    workflow: &mut Workflow,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    page: FirstAnswerPage,
+    token: SelectionToken,
+    request: &str,
+    markdown: &str,
+) -> Result<()> {
+    use crate::workflow::resident_output::{format_exchange, ResidentOutputText};
+
+    let owner = workflow
+        .resident_source
+        .as_mut()
+        .context("selected source owner absent")?;
+    if owner.selected_foreground_interrupted() {
+        return Ok(());
+    }
+    let health = workflow
+        .service_health
+        .as_mut()
+        .context("selected service health absent")?;
+    let receipt = page.binding.receipt().clone();
+    let draft = crate::conversation_layout::writer_draft_text(markdown, None)?;
+    let full = format_exchange(request, draft);
+    let full = ResidentOutputText::WriterSourceDraft(&full);
+    let text = if page
+        .backend
+        .supports_bound_reader_text(&receipt, full, true)?
+    {
+        full
+    } else {
+        ResidentOutputText::WriterSourceDraft("Full draft saved in Buddy history.\n")
+    };
+
+    let [catalog, preference] = policy.gates();
+    let store_owner = reader.writer_store();
+    let operation = crate::writer::stage(receipt.operation, "shared-first-writer-output");
+    let mut pin = None;
+    let result =
+        owner.render_selected_first_answer(health, page, text, policy.deadline(), &mut |target| {
+            ensure!(
+                receipt.conversation == target.conversation() && &receipt.source == target.source(),
+                "selected Writer target differs from the opened request"
+            );
+            pin = Some(policy.writer_preferences().with_document_phase(
+                reader,
+                Some(&token),
+                NotebookPhase::Publication,
+                None,
+                None,
+                |_, reads| {
+                    store_owner.pin_selected_effect(
+                        &token,
+                        operation,
+                        &[catalog.scope(), preference.scope()],
+                        reads,
+                    )
+                },
+            )?);
+            Ok(None)
+        });
+    drop(pin);
+    if !owner.selected_foreground_interrupted() || health.failed() {
+        result?;
+    }
+    Ok(())
 }

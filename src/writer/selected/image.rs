@@ -360,7 +360,7 @@ pub(crate) fn run_image<E: LLMEngine>(
         selection,
         Input::Capture(input),
         engine,
-        preferences,
+        &preferences,
         memory,
         canceled,
         None,
@@ -374,7 +374,7 @@ pub(crate) fn run_fresh_capture<E: LLMEngine>(
     selection: &Selection,
     input: &WriterImageRequest,
     engine: &mut E,
-    preferences: RequestPreferences,
+    preferences: &RequestPreferences,
     memory: Option<&dyn crate::memory::Provider>,
     canceled: &mut dyn FnMut() -> bool,
     progress: &dyn Fn() -> Result<()>,
@@ -397,7 +397,7 @@ fn run_input<E: LLMEngine>(
     selection: &Selection,
     input: Input<'_>,
     engine: &mut E,
-    preferences: RequestPreferences,
+    preferences: &RequestPreferences,
     memory: Option<&dyn crate::memory::Provider>,
     canceled: &mut dyn FnMut() -> bool,
     fresh_capture: Option<FreshCapture<'_>>,
@@ -497,7 +497,7 @@ fn run_input<E: LLMEngine>(
         })
         .transpose()?;
     let receiving = Continuation {
-        preferences: &preferences,
+        preferences,
         original: &selection.accepted,
         operation: fields.operation,
         source: frozen,
