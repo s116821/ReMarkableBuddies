@@ -129,6 +129,28 @@ enum AdvanceReason {
     SavedResidentReaderOutput,
 }
 impl Ledger {
+    pub(crate) fn has_deleted_root(store: &Store, conversation: Uuid) -> Result<bool> {
+        let Some(parent) = store.tombstone_parent(Namespace::Conversation, conversation)? else {
+            return Ok(false);
+        };
+        Ok(matches!(Self::decode(&parent), Ok(Record::Root(root)) if root.id == conversation))
+    }
+
+    pub(crate) fn retained_source_conversation(store: &Store, id: Uuid) -> Result<Option<Uuid>> {
+        let heads = store.heads(Namespace::Source, id)?;
+        let [head] = heads.as_slice() else {
+            return Ok(None);
+        };
+        if head.kind != Kind::Value {
+            return Ok(None);
+        }
+        // Decoding verifies the source record ID, namespace and typed payload.
+        Ok(Self::decode(head)
+            .ok()
+            .as_ref()
+            .map(selected::conversation_id))
+    }
+
     pub(crate) fn complete_store(&self) -> Result<()> {
         let unavailable_commits = self.store.unavailable_commits()?;
         if unavailable_commits != 0 {

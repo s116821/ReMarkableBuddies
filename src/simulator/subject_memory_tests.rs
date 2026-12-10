@@ -473,6 +473,136 @@ fn reader_memory_disabled_empty_and_enriched_preserve_verification_and_source() 
 }
 
 #[test]
+fn reader_answer_excludes_memory_from_a_deliberately_deleted_conversation() -> Result<()> {
+    let fixture = SimulatorLedger::new();
+    let ledger = fixture.open()?;
+    let store = ledger.store().clone();
+    let profile = Uuid::new_v4();
+    let memory = Arc::new(memory::LocalMemory::new_local(store.clone(), profile)?);
+    let ask = |enrich| -> Result<Vec<Request>> {
+        let (_, workflow) = setup();
+        let calls = Rc::new(RefCell::new(vec![]));
+        let model = Model {
+            current: Request::default(),
+            calls: calls.clone(),
+            replies: VecDeque::from([
+                "QUESTION: G unc.?\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\n---\nANSWER: Original proposal.".into(),
+                "TRANSCRIPTION: G unc.?".into(),
+                "ANSWER: Enriched gravity answer.".into(),
+            ]),
+            cancel: None,
+        };
+        let mut reader = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
+        reader.set_trigger_enabled(false);
+        if enrich {
+            reader.set_subject_memory(Some(memory.clone()));
+        }
+        reader.run_iteration()?;
+        let captured = std::mem::take(&mut *calls.borrow_mut());
+        Ok(captured)
+    };
+    ask(false)?;
+    let conversation = store
+        .snapshot_heads_matching(&[Namespace::Conversation], 16, |_| true)?
+        .iter()
+        .find_map(|record| match Ledger::decode(record).ok()? {
+            Record::Root(root) => Some(root),
+            _ => None,
+        })
+        .context("initial Reader conversation missing")?;
+    let source = store
+        .snapshot_heads_matching(&[Namespace::Source], 16, |_| true)?
+        .into_iter()
+        .next()
+        .context("initial Reader source missing")?;
+    let mut keys = Vec::new();
+    for (claim, value, attributed, source) in [
+        (
+            "deleted gravity",
+            "Attributed gravity value",
+            Some(conversation.id),
+            None,
+        ),
+        (
+            "saved gravity source",
+            "Source-only gravity value",
+            None,
+            Some(source.record_id),
+        ),
+        (
+            "gravity convention",
+            "Old gravity convention",
+            Some(conversation.id),
+            None,
+        ),
+        (
+            "gravity convention",
+            "Independent gravity convention",
+            None,
+            None,
+        ),
+    ] {
+        let key = memory::Key {
+            profile,
+            scope: memory::Scope::Global,
+            fact: Uuid::new_v4(),
+        };
+        memory.put(memory::Mutation {
+            operation: Uuid::new_v4(),
+            expected: Default::default(),
+            fact: memory::Fact {
+                key: key.clone(),
+                claim: claim.into(),
+                value: value.into(),
+                subject: "gravity".into(),
+                tags: vec!["unc".into()],
+                provenance: memory::Provenance {
+                    basis: memory::Basis::UserConfirmed,
+                    description: "Synthetic author assertion".into(),
+                    conversation: attributed,
+                    turn: None,
+                    source,
+                },
+                confidence_basis_points: 9000,
+                observed_ms: 1,
+                expires_ms: None,
+            },
+        })?;
+        keys.push(key);
+    }
+
+    // This independent workflow has no old Buddy page on screen.
+    let before = ask(true)?;
+    assert_eq!(before.len(), 3);
+    let payload = before[2].text.join("\n");
+    assert!(payload.contains("Attributed gravity value"));
+    assert!(payload.contains("Source-only gravity value"));
+    assert!(!payload.contains("Independent gravity convention"));
+
+    let binding = conversation
+        .binding
+        .map(|id| ledger.expected(Namespace::Conversation, id))
+        .transpose()?;
+    ledger.delete(
+        conversation.id,
+        Uuid::new_v4(),
+        ledger.expected(Namespace::Conversation, conversation.id)?,
+        binding,
+    )?;
+    let after = ask(true)?;
+    assert_eq!(after.len(), 3);
+    let payload = after[2].text.join("\n");
+    assert!(!payload.contains("Attributed gravity value"));
+    assert!(!payload.contains("Source-only gravity value"));
+    assert!(!payload.contains("Old gravity convention"));
+    assert!(payload.contains("Independent gravity convention"));
+    for key in keys {
+        assert_eq!(memory.inspect(&key)?.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn reader_withheld_only_abstention_provider_failure_and_cancel_never_publish_proposal() {
     for mode in 0..6 {
         let (state, workflow) = setup();

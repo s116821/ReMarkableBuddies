@@ -451,6 +451,10 @@ pub trait Provider: Send + Sync {
     fn forget(&self, mutation: Forget) -> Result<Uuid>;
     fn inspect(&self, key: &Key) -> Result<Vec<Envelope>>;
     fn query(&self, query: &Query) -> Result<QueryResult>;
+    /// Query for an ordinary Reader answer. Selected providers retain their own admission.
+    fn query_for_reader(&self, query: &Query) -> Result<QueryResult> {
+        self.query(query)
+    }
     #[cfg(any(target_os = "linux", test))]
     fn query_selected_reader(
         &self,
@@ -636,6 +640,16 @@ impl Provider for LocalMemory {
             })
     }
     fn query(&self, query: &Query) -> Result<QueryResult> {
+        self.query_context(query, None)
+    }
+
+    fn query_for_reader(&self, query: &Query) -> Result<QueryResult> {
+        self.query_context(query, Some(&self.store))
+    }
+}
+
+impl LocalMemory {
+    fn query_context(&self, query: &Query, reader_store: Option<&Store>) -> Result<QueryResult> {
         self.queries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         query.validate()?;
@@ -658,7 +672,7 @@ impl Provider for LocalMemory {
                     return Ok(result);
                 }
             };
-        query_heads(self.profile, query, heads)
+        query_heads_with_store(self.profile, query, heads, reader_store)
     }
 }
 
@@ -724,6 +738,33 @@ fn fact_envelope(
 }
 
 fn query_heads(profile: Uuid, query: &Query, heads: Vec<Envelope>) -> Result<QueryResult> {
+    query_heads_with_store(profile, query, heads, None)
+}
+
+fn attributed_to_deleted_conversation(store: Option<&Store>, fact: &Fact) -> Result<bool> {
+    let Some(store) = store else {
+        return Ok(false);
+    };
+    use crate::conversation::Ledger;
+    if let Some(conversation) = fact.provenance.conversation {
+        if Ledger::has_deleted_root(store, conversation)? {
+            return Ok(true);
+        }
+    }
+    if let Some(source) = fact.provenance.source {
+        if let Some(conversation) = Ledger::retained_source_conversation(store, source)? {
+            return Ledger::has_deleted_root(store, conversation);
+        }
+    }
+    Ok(false)
+}
+
+fn query_heads_with_store(
+    profile: Uuid,
+    query: &Query,
+    heads: Vec<Envelope>,
+    reader_store: Option<&Store>,
+) -> Result<QueryResult> {
     query.validate()?;
     let mut result = QueryResult::empty(Status::CompleteEmpty);
     let mut by_key: BTreeMap<Uuid, Vec<Envelope>> = BTreeMap::new();
@@ -746,8 +787,9 @@ fn query_heads(profile: Uuid, query: &Query, heads: Vec<Envelope>) -> Result<Que
             result.diagnostics.conflicted_keys += 1;
             for envelope in &envelopes {
                 if let Ok(fact) = decode_fact(profile, envelope) {
-                    if matches!(fact.key.scope, Scope::Global)
-                        || matches!(fact.key.scope, Scope::Document { document } if Some(document) == query.document)
+                    if (matches!(fact.key.scope, Scope::Global)
+                        || matches!(fact.key.scope, Scope::Document { document } if Some(document) == query.document))
+                        && !attributed_to_deleted_conversation(reader_store, &fact)?
                     {
                         blocked_claims.insert(fact.claim);
                     }
@@ -780,6 +822,10 @@ fn query_heads(profile: Uuid, query: &Query, heads: Vec<Envelope>) -> Result<Que
         if !matches!(fact.key.scope, Scope::Global)
             && !matches!(fact.key.scope, Scope::Document { document } if Some(document) == query.document)
         {
+            continue;
+        }
+        if attributed_to_deleted_conversation(reader_store, &fact)? {
+            result.diagnostics.suppressed += 1;
             continue;
         }
         if fact.expires_ms.is_some_and(|expiry| expiry <= query.now_ms) {
