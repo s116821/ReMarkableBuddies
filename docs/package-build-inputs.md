@@ -191,10 +191,12 @@ in a fresh output directory. Use root ownership in the packaging environment.
 ```sh
 set -eu
 package="remarkable-buddies-${version}.armv7.apk"
+source_sha=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["sha"])' \
+    "$new_payload_dir/usr/share/remarkable-buddies/provenance.json")
 apk mkpkg --compat 3.0.0_pre3 --no-xattrs --compression none --files "$new_payload_dir" \
     --info name:remarkable-buddies --info "version:$version" --info arch:armv7 \
     --info 'depends:remarkable-os=3.29.2.1-r0 rm2' --info license:GPL-3.0-only \
-    --info "repo-commit:$(jq -r .sha "$new_payload_dir/usr/share/remarkable-buddies/provenance.json")" \
+    --info "repo-commit:$source_sha" \
     --info 'description:Buddy stock notebook Reader preview' \
     --sign-key "$signing_key" --output "$package"
 apk --keys-dir "$trusted_keys" mkndx --compression none --hash sha256 --pkgname-spec '${name}-${version}.${arch}.apk' \
