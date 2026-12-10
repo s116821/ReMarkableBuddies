@@ -153,18 +153,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         } else {
             let binding = existing_binding.context("Existing stock Reader binding missing")?;
             let prior = self.ledger.inspect(conversation, false)?;
-            ensure!(
-                !prior
-                    .iter()
-                    .any(|record| matches!(record, Record::Turn(turn)
-                    if matches!(turn.outcome, Outcome::Generated | Outcome::ReconcileRequired))),
-                "Previous Reader output must be reconciled"
-            );
             const HISTORY_BYTES: usize = 24 * 1024;
             let turns = Ledger::recent_bound_reader_turns(
                 &prior,
                 binding.receipt(),
-                false,
+                true,
                 &ContextBudget {
                     max_text_bytes: HISTORY_BYTES,
                     max_turns: 6,
@@ -188,7 +181,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     "Stock Reader transcript exceeds bound"
                 );
                 Some(format!(
-                    "Previous turns are conversation context only. Use the current request and source as authority. Give an explicit user correction priority over an earlier reply. Do not assume a reply with unconfirmed delivery was shown.\nPRIOR_CONVERSATION: {transcript}"
+                    "Previous turns are conversation context only. Use the current request and source as authority. Give an explicit user correction priority over an earlier reply. A generated, awaiting-page, or reconcile-required reply has unconfirmed delivery. Use its text without assuming it was shown.\nPRIOR_CONVERSATION: {transcript}"
                 ))
             }
         };
