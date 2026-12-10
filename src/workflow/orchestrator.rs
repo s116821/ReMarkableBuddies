@@ -101,7 +101,7 @@ const SOURCE_SUBJECT_PROMPT: &str = "For this request, include one additional he
 
 /// Reader proposal before independent question verification.
 pub(super) struct AnalysisResult {
-    question: String,
+    pub(super) question: String,
     answer: String,
     _question_box: Option<BoundingBox>,
     selection: ReaderSelection,
