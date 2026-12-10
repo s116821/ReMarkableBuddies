@@ -2064,10 +2064,6 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             },
             |_| Ok(0),
         )?;
-        assert!(
-            context.turns.is_empty(),
-            "failure leaked into provider history"
-        );
         let turns = records
             .iter()
             .filter_map(|record| match record {
@@ -2076,7 +2072,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             })
             .collect::<Vec<_>>();
         let [user, reply] = turns.as_slice() else {
-            panic!("expected one failed exchange");
+            panic!(
+                "expected one failed exchange, found {} turns: {failed:#}",
+                turns.len()
+            );
         };
         assert!(
             format!("{failed:#}").contains("admitted Reader request did not return a reply"),
@@ -2090,6 +2089,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             assert_eq!(turn.outcome, Outcome::Failed);
             assert!(turn.completion.is_none());
         }
+        assert!(
+            context.turns.is_empty(),
+            "failure leaked into provider history"
+        );
         assert_eq!(user.text.as_deref(), (fail_at == 2).then_some("24 / 6"));
         let (reason, message) = if local_failure {
             (
