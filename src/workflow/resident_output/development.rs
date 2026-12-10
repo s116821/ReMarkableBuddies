@@ -1057,6 +1057,13 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn can_stage_title(&self, target: &ReaderFacts) -> bool {
+        self.first_notebook
+            .as_ref()
+            .is_some_and(|scene| &scene.target == target)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn watch_reused_reader_save(
         &self,
         runtime: &RuntimeIdentity,
@@ -2185,10 +2192,8 @@ mod saved_reader {
             previous
                 .text()
                 .split_once("\n\n")
-                .is_some_and(|(title, history)| {
-                    title == crate::conversation_layout::CONVERSATION_TITLE && !history.is_empty()
-                }),
-            "Reader save baseline has no unified conversation history"
+                .is_some_and(|(title, _)| title == crate::conversation_layout::CONVERSATION_TITLE),
+            "Reader save baseline has no unified conversation title"
         );
         Ok((Some(revision), Some(previous)))
     }
@@ -2299,6 +2304,12 @@ mod saved_reader {
                 "upgraded Reader scene changed"
             );
             Ok(())
+        }
+
+        fn check_prefix(&mut self, expected: &str) -> Result<bool> {
+            self.scene.drain()?;
+            let snapshot = self.read_scene(expected);
+            Ok(self.scene.stable()? && snapshot?.is_some())
         }
 
         fn confirm_question(

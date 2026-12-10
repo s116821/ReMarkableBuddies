@@ -691,7 +691,14 @@ impl<M: LLMEngine> Orchestrator<M> {
         let submit = |call: &mut dyn FnMut() -> Result<()>| {
             progress()?;
             source.require_current(&mut workflow.borrow_mut())?;
-            prepared.with_current(store, call)
+            prepared.with_current(store, call)?;
+            // Optional presentation starts after the worker launches and Store admission releases.
+            if !verification {
+                workflow
+                    .borrow_mut()
+                    .show_title_during_recognition(&self.ledger)?;
+            }
+            Ok(())
         };
         let reply = followup_research::once(&submit, |handoff| {
             model

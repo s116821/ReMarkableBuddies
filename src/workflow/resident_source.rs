@@ -308,10 +308,11 @@ struct OpenedOutput {
     placement: PlacedOutput,
     association: crate::conversation::HistoricalPageAssociation,
     initial_display: bool,
+    title_pending: bool,
     request_deadline: Instant,
     render_started: bool,
     answer_retained: bool,
-    question: Option<DisplayedReaderQuestion>,
+    prefix: Option<DisplayedReaderPrefix>,
     reopened_watch: Option<Box<dyn super::resident_output::ReaderSaveObservation>>,
 }
 
@@ -332,10 +333,10 @@ fn matches_runtime(
 }
 
 #[cfg(feature = "installed-resident-output")]
-struct DisplayedReaderQuestion {
-    question: String,
+struct DisplayedReaderPrefix {
+    question: Option<String>,
     typed: String,
-    // The final save must verify both writes against the page as it was before either.
+    // Confirm all staged text and the final answer against the original scene.
     watch: Box<dyn super::resident_output::ReaderSaveObservation>,
     // A missing save event can be retried. A lost or conflicting witness is final.
     prewrite: Result<Option<String>, ()>,
@@ -1826,15 +1827,20 @@ impl ResidentSourceOwner {
         } else {
             placement.newly_created || placement.recovered
         };
+        let stage_title = continue_captured_reader
+            && placement.newly_created
+            && !self.foreground_interrupted
+            && backend.can_stage_title(&placement.target);
         self.opened_output = Some(OpenedOutput {
             placement,
             association: *binding,
             initial_display,
+            title_pending: stage_title,
             // Source delivery consumes the acquisition deadline before the model runs.
             request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
             answer_retained: false,
-            question: None,
+            prefix: None,
             reopened_watch,
         });
         self.session
@@ -1843,6 +1849,40 @@ impl ResidentSourceOwner {
             .finish();
         self.reconnect = true;
         log::info!("Buddy conversation page observed before model submission");
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn show_title_during_recognition(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        ledger: &crate::conversation::Ledger,
+    ) -> Result<()> {
+        let Some(opened) = &mut self.opened_output else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut opened.title_pending) || self.foreground_interrupted {
+            return Ok(());
+        }
+        let binding = opened.association.clone();
+        if let Err(error) = self.render_answer(
+            health,
+            backend,
+            ledger,
+            binding.receipt().conversation,
+            super::resident_output::ResidentOutputText::Plain(""),
+            Some(&binding),
+            &mut || Ok(()),
+        ) {
+            if self.fatal || health.failed() || self.canceled {
+                return Err(error);
+            }
+            // Before the first typing boundary the title is optional. Once we
+            // could have typed, stop subsequent writes for this request.
+            self.foreground_interrupted |= self.opened_render_started();
+            log::debug!("Optional Reader title was not confirmed: {error:#}");
+        }
         Ok(())
     }
 
@@ -1886,10 +1926,13 @@ impl ResidentSourceOwner {
         let Some(opened) = &mut self.opened_output else {
             return;
         };
-        let Some(question) = &mut opened.question else {
+        let Some(question) = &mut opened.prefix else {
             return;
         };
-        if !matches!(question.prewrite, Ok(None)) || opened.render_started {
+        if question.question.is_none()
+            || !matches!(question.prewrite, Ok(None))
+            || opened.render_started
+        {
             return;
         }
         let receipt = opened.association.receipt();
@@ -1923,9 +1966,14 @@ impl ResidentSourceOwner {
             .as_mut()
             .context("opened conversation absent")?;
         let scene_sha256 = opened
-            .question
+            .prefix
             .as_ref()
-            .filter(|shown| attempt.user.text.as_deref() == Some(shown.question.as_str()))
+            .filter(|shown| {
+                shown
+                    .question
+                    .as_deref()
+                    .is_some_and(|text| attempt.user.text.as_deref() == Some(text))
+            })
             .and_then(|shown| shown.prewrite.as_ref().ok())
             .and_then(|revision| revision.as_deref());
         attempt.retain_answer_for_page(ledger, &opened.association, scene_sha256)?;
@@ -1942,31 +1990,45 @@ impl ResidentSourceOwner {
 
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn displayed_reader_question(&self) -> Option<&str> {
-        Some(&self.opened_output.as_ref()?.question.as_ref()?.question)
+        self.opened_output
+            .as_ref()?
+            .prefix
+            .as_ref()?
+            .question
+            .as_deref()
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn confirm_displayed_question(
+    fn confirm_displayed_prefix(
         &mut self,
         health: &mut ServiceHealth,
         end: Instant,
-    ) -> Result<()> {
+        wait: bool,
+    ) -> Result<bool> {
         let opened = self
             .opened_output
             .as_mut()
             .context("Reader page is no longer open")?;
         let mut shown = opened
-            .question
+            .prefix
             .take()
-            .context("Reader question was not submitted")?;
-        let confirmed = shown.watch.confirm_question(&shown.typed, end, &mut || {
+            .context("Reader prefix was not submitted")?;
+        let confirmed = if wait {
+            shown
+                .watch
+                .confirm_question(&shown.typed, end, &mut || {
+                    admitted_progress(end, || self.progress(health))
+                })
+                .map(|()| true)
+        } else {
             admitted_progress(end, || self.progress(health))
-        });
-        self.opened_output.as_mut().unwrap().question = Some(shown);
+                .and_then(|()| shown.watch.check_prefix(&shown.typed))
+        };
+        self.opened_output.as_mut().unwrap().prefix = Some(shown);
         if confirmed.is_err() {
             self.foreground_interrupted = true;
         }
-        confirmed.context("Buddy could not confirm the question on the open page")
+        confirmed.context("Buddy could not confirm the submitted text on the open page")
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -2484,7 +2546,15 @@ impl ResidentSourceOwner {
         let question_on_page = self.displayed_reader_question();
         #[cfg(not(feature = "installed-resident-output"))]
         let question_on_page: Option<&str> = None;
-        let append = question_on_page.is_some();
+        #[cfg(feature = "installed-resident-output")]
+        let append = self
+            .opened_output
+            .as_ref()
+            .is_some_and(|opened| opened.prefix.is_some());
+        #[cfg(not(feature = "installed-resident-output"))]
+        let append = false;
+        #[cfg(feature = "installed-resident-output")]
+        let showing_title = already_open && !append && text.is_empty();
         #[cfg(feature = "installed-resident-output")]
         let reopened = opened
             .as_ref()
@@ -2501,7 +2571,7 @@ impl ResidentSourceOwner {
         let showing_question =
             already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
         #[cfg(feature = "installed-resident-output")]
-        let end = if showing_question || append {
+        let end = if showing_title || showing_question || append {
             end.min(
                 self.opened_output
                     .as_ref()
@@ -2639,6 +2709,12 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         let mut watch = match (reopened_watch, text, association) {
             (Some(watch), _, _) => Some(watch),
+            (None, ResidentOutputText::Plain(""), Some(binding)) if showing_title => {
+                match backend.watch_reader_save(&runtime, &target, binding) {
+                    Ok(Some(watch)) => Some(watch),
+                    _ => return Ok(Outcome::Unavailable),
+                }
+            }
             (
                 None,
                 ResidentOutputText::Reader { .. } | ResidentOutputText::ReaderQuestion { .. },
@@ -2673,7 +2749,7 @@ impl ResidentSourceOwner {
             _ => None,
         };
         #[cfg(feature = "installed-resident-output")]
-        if showing_question && watch.is_none() {
+        if showing_question && watch.is_none() && !append {
             // Without an original baseline, keep the existing single-write exchange.
             return Ok(Outcome::Unavailable);
         }
@@ -2711,7 +2787,10 @@ impl ResidentSourceOwner {
         }
         #[cfg(feature = "installed-resident-output")]
         if append {
-            self.confirm_displayed_question(health, end)?;
+            // A slower title save must not delay dispatch of the answer request.
+            if !self.confirm_displayed_prefix(health, end, !showing_question)? {
+                return Ok(Outcome::Unavailable);
+            }
             self.check_opened_binding(
                 ledger,
                 association.context("opened output binding absent")?,
@@ -2791,17 +2870,32 @@ impl ResidentSourceOwner {
         drop(lease);
         drop(renderer);
         #[cfg(feature = "installed-resident-output")]
-        if let (ResidentOutputText::ReaderQuestion { question, .. }, Some(opened)) =
-            (text, self.opened_output.as_mut())
-        {
-            opened.question = Some(DisplayedReaderQuestion {
-                question: question.to_owned(),
-                typed: _typed.context("Reader question write was not acknowledged")?,
-                watch: watch
-                    .take()
-                    .context("Reader question save baseline absent")?,
+        if showing_title || showing_question {
+            let opened = self
+                .opened_output
+                .as_mut()
+                .context("opened Reader page absent")?;
+            let question = match text {
+                ResidentOutputText::ReaderQuestion { question, .. } => Some(question.to_owned()),
+                _ => None,
+            };
+            let typed = _typed.context("Reader prefix write was not acknowledged")?;
+            let (typed, watch) = match opened.prefix.take() {
+                Some(prefix) => (prefix.typed + &typed, prefix.watch),
+                None => (
+                    typed,
+                    watch.take().context("Reader prefix save baseline absent")?,
+                ),
+            };
+            opened.prefix = Some(DisplayedReaderPrefix {
+                question,
+                typed,
+                watch,
                 prewrite: Ok(None),
             });
+            if showing_title {
+                opened.initial_display = false;
+            }
             opened.render_started = false;
             return Ok(Outcome::SubmittedUnverified);
         }
@@ -2814,7 +2908,7 @@ impl ResidentSourceOwner {
             if let Some(shown) = self
                 .opened_output
                 .as_mut()
-                .and_then(|opened| opened.question.take())
+                .and_then(|opened| opened.prefix.take())
             {
                 expected.insert_str(0, &shown.typed);
                 watch = Some(shown.watch);
@@ -4345,6 +4439,12 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         legacy_answer_binding: bool,
         #[cfg(feature = "installed-resident-output")]
+        stage_early_title: bool,
+        #[cfg(feature = "installed-resident-output")]
+        unavailable_title_watch: Cell<bool>,
+        #[cfg(feature = "installed-resident-output")]
+        fail_title_input: bool,
+        #[cfg(feature = "installed-resident-output")]
         old_binding_producer: bool,
         #[cfg(feature = "installed-resident-output")]
         edit_before_reader_input: bool,
@@ -4680,6 +4780,11 @@ pub(crate) mod tests {
 
     impl ResidentOutputBackend for RecognitionProbe {
         #[cfg(feature = "installed-resident-output")]
+        fn can_stage_title(&self, _: &ReaderFacts) -> bool {
+            self.stage_early_title
+        }
+
+        #[cfg(feature = "installed-resident-output")]
         fn watch_reader_save(
             &self,
             runtime: &RuntimeIdentity,
@@ -4687,6 +4792,9 @@ pub(crate) mod tests {
             binding: &HistoricalPageAssociation,
         ) -> Result<Option<Box<dyn crate::workflow::resident_output::ReaderSaveObservation>>>
         {
+            if self.unavailable_title_watch.replace(false) {
+                return Ok(None);
+            }
             let Some(scene) = &self.saved_reader_scene else {
                 return Ok(None);
             };
@@ -5054,6 +5162,7 @@ pub(crate) mod tests {
                         ledger: Ledger::new(_ledger.store().clone()),
                         conversation: _conversation,
                         fail_after_answer_input: self.fail_after_answer_input,
+                        fail_title_input: self.fail_title_input,
                     }));
                 }
                 return Ok(Box::new(output));
