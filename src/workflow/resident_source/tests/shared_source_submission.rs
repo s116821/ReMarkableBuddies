@@ -2643,6 +2643,7 @@ enum StockOpening {
     DeletedTwice,
     LegacyDeleted,
     RemovedHistory,
+    RestoredDeleted,
     MovedPage,
     NativeDeleted,
     UnprovenDeletion,
@@ -2662,6 +2663,11 @@ fn installed_reader_refuses_an_ambiguous_legacy_stock_claim() -> Result<()> {
 #[test]
 fn installed_reader_can_replace_a_stock_page_after_history_removal() -> Result<()> {
     check_stock_deletion(StockOpening::RemovedHistory)
+}
+
+#[test]
+fn installed_reader_starts_fresh_after_replacement_restore_and_stock_page_deletion() -> Result<()> {
+    check_stock_deletion(StockOpening::RestoredDeleted)
 }
 
 #[test]
@@ -2700,6 +2706,40 @@ fn check_stock_deletion(opening: StockOpening) -> Result<()> {
         false,
         None,
     )
+}
+
+fn restore_bound_reader_profile(config: &std::path::Path, archive: &std::path::Path) -> Result<()> {
+    use crate::restore_maintenance::{run, Operation};
+    let request = |operation, body: serde_json::Value| -> Result<serde_json::Value> {
+        let input = serde_json::to_vec(&body)?;
+        let mut output = Vec::new();
+        run(
+            operation,
+            std::path::Path::new("-"),
+            Some(config.to_owned()),
+            &mut input.as_slice(),
+        )
+        .write_to(&mut output)?;
+        Ok(serde_json::from_slice(&output)?)
+    };
+    let prepare = request(
+        Operation::PrepareReplacement,
+        serde_json::json!({
+            "restore_version": 3, "operation": ConversationId::new_v4(), "source": archive,
+        }),
+    )?;
+    ensure!(
+        prepare["outcome"] == "prepared",
+        "replacement prepare: {prepare}"
+    );
+    let apply = request(
+        Operation::ApplyReplacement,
+        serde_json::json!({
+            "source": archive, "intent": prepare["data"]["intent"],
+        }),
+    )?;
+    ensure!(apply["outcome"] == "restored", "replacement apply: {apply}");
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3650,6 +3690,7 @@ fn check_ordinary_submissions(
                 StockOpening::DeletedTwice
                     | StockOpening::LegacyDeleted
                     | StockOpening::RemovedHistory
+                    | StockOpening::RestoredDeleted
                     | StockOpening::MovedPage
                     | StockOpening::NativeDeleted
                     | StockOpening::UnprovenDeletion
@@ -3658,6 +3699,7 @@ fn check_ordinary_submissions(
         });
         let mut earlier_conversations = Vec::new();
         let mut replacement_conversation = None;
+        let mut restored_actor = None;
         if let Some(deletion) = deletion_case {
             let root = ordinary_source_fixture
                 .as_ref()
@@ -3672,7 +3714,23 @@ fn check_ordinary_submissions(
             {
                 page["idx"] = serde_json::json!({"value": format!("{index:04}")});
             }
-            let store = Arc::new(Store::open(config.paths.clone())?);
+            let store = if deletion == StockOpening::RestoredDeleted {
+                let source = base.join("original-profile");
+                let original = crate::config::Config {
+                    paths: StorePaths {
+                        data: source.join("data"),
+                        cache: source.join("cache"),
+                        credentials: source.join("credentials"),
+                    },
+                    ..Default::default()
+                };
+                let store = crate::reader_runtime::ordinary_store(&original, None)
+                    .map_err(|report| report.into_ordinary_startup_error())?;
+                restored_actor = Some(store.actor_id);
+                store
+            } else {
+                Arc::new(Store::open(config.paths.clone())?)
+            };
             let ledger = Ledger::new(store);
             let seed = RecognitionProbe {
                 early_source: Some((source_facts.clone(), Rc::new(RefCell::new(None)))),
@@ -3814,8 +3872,35 @@ fn check_ordinary_submissions(
             }
             std::fs::write(path, serde_json::to_vec(&saved)?)?;
             replacement_conversation = Some(conversation);
+            if restored_actor.is_some() {
+                let archive = base.join("notebook-data");
+                let exported = ledger.store().export_notebook_backup(&archive)?;
+                assert_eq!(exported.format, 6);
+                assert!(exported.complete_media && !exported.configuration_included);
+                drop(ledger);
+                drop(Store::open(config.paths.clone())?);
+                restore_bound_reader_profile(&config_path, &archive)?;
+            }
         }
-        let store = Arc::new(Store::open(config.paths.clone())?);
+        let store = if restored_actor.is_some() {
+            crate::reader_runtime::ordinary_store(&config, None)
+                .map_err(|report| report.into_ordinary_startup_error())?
+        } else {
+            Arc::new(Store::open(config.paths.clone())?)
+        };
+        if let Some(author) = restored_actor {
+            assert_ne!(store.actor_id, author);
+            let (_, old_page, _) = &earlier_conversations[0];
+            let binding = store
+                .value(
+                    Namespace::Conversation,
+                    Ledger::binding_id(document, *old_page),
+                )?
+                .context("format-6 restore omitted the bound source history")?;
+            assert_eq!(binding.actor_id, author);
+            assert!(!store.paths.data.join("stock-notebook-append").exists());
+            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+        }
         let ledger = Ledger::new(store.clone());
         let (mut workflow, events, _notify) =
             workflow_with_store(mode, vec![], Duration::ZERO, &store);
@@ -5250,7 +5335,11 @@ fn check_ordinary_submissions(
             } else {
                 assert_eq!(
                     std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
-                    earlier_conversations.len() + 1,
+                    if restored_actor.is_some() {
+                        1
+                    } else {
+                        earlier_conversations.len() + 1
+                    },
                 );
             }
             for (prior, prior_page, revision) in earlier_conversations {
