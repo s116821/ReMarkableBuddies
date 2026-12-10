@@ -1067,6 +1067,10 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         parts: Vec<String>,
     }
     impl LLMEngine for ReaderModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
         fn add_text_content(&mut self, text: &str) {
             self.parts.push(text.into());
         }
@@ -1271,9 +1275,55 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             store = Arc::new(Store::open(paths)?);
         }
     }
+    let middle = Uuid::new_v4();
+    let target = observed.get().context("first target absent")?;
+    let prior_order = [middle, source, target];
+    let middle_observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    crate::workflow::bound_writer_fixture(
+        reader,
+        policy,
+        token,
+        document,
+        &prior_order,
+        true,
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: middle_observed.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    )?;
+    assert_eq!(calls.get(), 2);
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let middle_binding = snapshot
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+            Record::Binding(binding) if binding.receipt.source.page == middle => Some(binding),
+            _ => None,
+        })
+        .context("middle insertion binding absent")?;
+    assert_eq!(middle_binding.receipt.expected_order, prior_order);
+    assert_eq!(
+        middle_binding.receipt.observed_order,
+        [middle, middle_observed.get().unwrap(), source, target]
+    );
+
     // The notebook now has an independent ordinary source. An unresolved
     // insertion on it must never publish a binding or be sent a second time.
     let uncertain_source = Uuid::new_v4();
+    let mut uncertain_order = vec![uncertain_source];
     let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
     for _ in 0..2 {
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
@@ -1291,7 +1341,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             policy,
             token,
             document,
-            &[uncertain_source],
+            &uncertain_order,
             false,
             |observation| ReaderModel {
                 observation,
@@ -1306,7 +1356,17 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
             accepted
         );
-        assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 2);
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        assert_eq!(attempts.len(), 3);
+        if uncertain_order.len() == 1 {
+            use remarkable_open_sdk::native_adapter::{Command, Message};
+            let Message::Request(Command::InsertAfter(insertion)) =
+                &attempts.last().unwrap().request.frame().message
+            else {
+                panic!("unknown insertion attempt missing");
+            };
+            uncertain_order.push(Uuid::from_bytes(*insertion.target.as_bytes()));
+        }
     }
     drop((store, storage));
     Ok(())

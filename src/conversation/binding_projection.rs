@@ -166,11 +166,12 @@ impl SelectedAdmission {
         &self,
         store: &crate::storage::Store,
         token: &SelectionToken,
-        document: Uuid,
-        page: Uuid,
+        source: (Uuid, Uuid),
+        neighbor: Option<Uuid>,
         reads: &mut crate::storage::selection::SelectedReadBudget,
     ) -> Result<(SelectedSnapshot, SelectedDomainProjection)> {
         use anyhow::Context;
+        let (document, page) = source;
 
         ensure!(
             self.uses_store_ref(store)
@@ -193,6 +194,17 @@ impl SelectedAdmission {
                 .is_none(),
             "selected first-page source has a binding head"
         );
+        if let Some(neighbor) = neighbor {
+            ensure!(
+                projection
+                    .head(
+                        Namespace::Conversation,
+                        Ledger::binding_id(document, neighbor)
+                    )
+                    .is_none(),
+                "selected first-page neighbor has a binding head"
+            );
+        }
         for envelope in snapshot.selected_records.iter().filter(|record| {
             record.namespace == Namespace::Conversation
                 && record.kind == crate::storage::Kind::Value
@@ -231,15 +243,18 @@ impl SelectedAdmission {
         Ledger::validate_binding_receipt(&receipt)?;
         ensure!(
             receipt.acquisition.is_inserted()
-                && receipt.evidence_origin == "installed-native-guarded-v1"
-                && receipt.expected_order.last() == Some(&receipt.source.page),
-            "selected first page lacks verified final-page insertion evidence"
+                && receipt.evidence_origin == "installed-native-guarded-v1",
+            "selected first page lacks verified insertion evidence"
         );
+        let neighbor = receipt
+            .expected_order
+            .windows(2)
+            .find_map(|pair| (pair[0] == receipt.source.page).then_some(pair[1]));
         let (snapshot, projection) = self.selected_first_page_locked(
             store,
             token,
-            receipt.source.document,
-            receipt.source.page,
+            (receipt.source.document, receipt.source.page),
+            neighbor,
             reads,
         )?;
         let operation = receipt.operation;

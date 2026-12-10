@@ -4371,15 +4371,22 @@ pub(crate) mod tests {
         };
 
         let store = reader.writer_store().clone();
+        let has_prior = super::super::resident_client::attempts(&store)?
+            .iter()
+            .any(|attempt| {
+                attempt.possible_insertion().is_some_and(|insert| {
+                    insert.source.page().page.as_bytes() == pages[0].as_bytes()
+                })
+            });
         let native = Fixture::new();
         native.declare_source(document, pages[0]);
         native.declare_source_order(pages);
         let position = native.successor_position();
         let (observation, _) = native.opened_page_probe();
-        let mode = match (pages.len(), confirm_target) {
-            (1, false) => "reconnect-source-handoff-current-indeterminate",
-            (_, true) => "reconnect-source-handoff-open-first-bound-notebook",
-            (_, false) => "reconnect-source-handoff",
+        let mode = match (pages.len(), confirm_target, has_prior) {
+            (1, false, false) => "reconnect-source-handoff-current-applied-indeterminate",
+            (_, true, _) | (_, _, true) => "reconnect-source-handoff-open-first-bound-notebook",
+            (_, false, false) => "reconnect-source-handoff",
         };
         let runtime = native.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
         let profile = InstalledReaderSelection::fixture_for_installed_output(
@@ -4417,29 +4424,30 @@ pub(crate) mod tests {
                     verify_acquisition(&policy, &reader, &token)
                 })
                 .context("acquire the bound sender source")?;
-            let opened = if pages.len() == 1 {
-                first::open_using(
-                    &mut workflow,
-                    &policy,
-                    &reader,
-                    &token,
-                    &capture,
-                    &mut RecognitionProbe::default(),
-                )
-                .context("open the selected first conversation")?
-            } else {
-                bound::open_using(&mut workflow, &policy, &reader, &token, &capture, |_| {
-                    Ok(Some(Box::new(RecognitionProbe {
-                        successor: Some(SuccessorProbe {
-                            position: position.clone(),
-                            interrupt_restore: false,
-                        }),
-                        ..RecognitionProbe::default()
-                    })))
+            let probe = || RecognitionProbe {
+                successor: Some(SuccessorProbe {
+                    position: position.clone(),
+                    interrupt_restore: false,
+                }),
+                ..RecognitionProbe::default()
+            };
+            let opened =
+                match bound::open_using(&mut workflow, &policy, &reader, &token, &capture, |_| {
+                    Ok(Some(Box::new(probe())))
                 })
                 .context("open the selected adjacent conversation")?
-                .context("bound Writer fixture did not open")?
-            };
+                {
+                    Some(bound) => bound,
+                    None => first::open_using(
+                        &mut workflow,
+                        &policy,
+                        &reader,
+                        &token,
+                        &capture,
+                        &mut probe(),
+                    )
+                    .context("open the selected first conversation")?,
+                };
             opened
                 .receive(
                     &mut workflow,
@@ -4480,7 +4488,7 @@ pub(crate) mod tests {
             })?;
         } else {
             let error = result.expect_err("unconfirmed selection was accepted");
-            if pages.len() > 1 {
+            if pages.len() > 1 && !has_prior {
                 ensure!(
                     format!("{error:#}").contains("resident output source/order changed"),
                     "{error:#}"
@@ -4489,7 +4497,7 @@ pub(crate) mod tests {
                 ensure!(format!("{error:#}").contains("insertion"), "{error:#}");
             }
         }
-        if pages.len() > 1 {
+        if pages.len() > 1 && !confirm_target && !has_prior {
             assert!(position.is_file(), "one swipe should have been dispatched");
         }
         finish
@@ -5193,6 +5201,7 @@ pub(crate) mod tests {
             &self,
             attempt: &super::super::resident_client::HistoricalAttempt,
             target: &ReaderFacts,
+            _recovered_png: Option<&[u8]>,
         ) -> Result<crate::conversation::BindingReceipt> {
             use crate::conversation::{BindingAcquisition, BindingReceipt, SourceObservation};
             let stored = |u: Uuid| ConversationId::from_bytes(*u.as_bytes());
@@ -5238,6 +5247,12 @@ pub(crate) mod tests {
                 evidence_origin: "installed-native-guarded-v1".into(),
                 acquisition: BindingAcquisition::Inserted,
             })
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn selected_neighbor_is_ordinary(&self, _facts: &ReaderFacts, png: &[u8]) -> Result<bool> {
+            image::load_from_memory(png)?;
+            Ok(true)
         }
         #[cfg(feature = "installed-resident-output")]
         fn can_stage_title(&self, _: &ReaderFacts) -> bool {

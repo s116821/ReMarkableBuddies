@@ -226,10 +226,16 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn selected_neighbor_is_ordinary(&self, _facts: &ReaderFacts, _png: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn selected_first_page_receipt(
         &self,
         _attempt: &super::resident_client::HistoricalAttempt,
         _target: &ReaderFacts,
+        _recovered_png: Option<&[u8]>,
     ) -> Result<crate::conversation::BindingReceipt> {
         anyhow::bail!("selected first-page receipt unavailable")
     }

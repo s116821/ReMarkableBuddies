@@ -288,6 +288,7 @@ enum NewPageEvidence<'a> {
     },
     #[cfg(feature = "installed-resident-output")]
     ConfirmedSelectedBlank {
+        original: &'a ReaderFacts,
         revision: String,
         operation: Uuid,
         request_fingerprint: String,
@@ -999,12 +1000,12 @@ impl NativeOutputBackend {
                     .context("recovered insertion intent absent")
             })
             .transpose()?;
-        let expected_order: Vec<Uuid> = insertion_source
-            .map_or(original.order(), |insertion| insertion.source.order())
-            .iter()
-            .copied()
-            .map(stored)
-            .collect();
+        let order = match &evidence {
+            #[cfg(feature = "installed-resident-output")]
+            NewPageEvidence::ConfirmedSelectedBlank { original, .. } => original.order(),
+            _ => insertion_source.map_or(original.order(), |insertion| insertion.source.order()),
+        };
+        let expected_order: Vec<Uuid> = order.iter().copied().map(stored).collect();
         let (mut request_fingerprint, evidence_procedure) = match self.pin.as_ref() {
             OutputPin::Fixture(pin) => (
                 crate::storage::digest(&pin.bytes),
@@ -1143,10 +1144,25 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn selected_neighbor_is_ordinary(&self, facts: &ReaderFacts, png: &[u8]) -> Result<bool> {
+        self.pin.current()?;
+        Self::recognizes_ordinary_page(
+            Path::new(NATIVE_ROOT),
+            (0, 0),
+            None,
+            false,
+            facts,
+            image::load_from_memory(png)?,
+            false,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn selected_first_page_receipt(
         &self,
         attempt: &crate::workflow::resident_client::HistoricalAttempt,
         target: &ReaderFacts,
+        recovered_png: Option<&[u8]>,
     ) -> Result<BindingReceipt> {
         use remarkable_open_sdk::native_adapter::Reply;
 
@@ -1157,16 +1173,29 @@ impl ResidentOutputBackend for NativeOutputBackend {
             .context("first-page insertion missing")?;
         ensure!(
             matches!(self.pin.as_ref(), OutputPin::Installed(_))
-                && self.runtime.as_ref() == Some(&frame.scope.runtime)
-                && self.original.as_ref() == Some(&insertion.source)
+                && self
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|runtime| runtime.adapter_sha256
+                        == frame.scope.runtime.adapter_sha256
+                        && runtime.profile_sha256 == frame.scope.runtime.profile_sha256)
+                && self
+                    .original
+                    .as_ref()
+                    .is_some_and(|source| source.page() == insertion.source.page()
+                        && (source == &insertion.source || recovered_png.is_some()))
                 && matches!(&attempt.reply, Some(Reply::InsertionObserved { target: observed, after_order })
                     if *observed == target.page() && after_order == target.order()),
             "selected first page differs from its admitted insertion"
         );
+        if let Some(pixels) = recovered_png {
+            Self::require_blank_canvas(pixels)?;
+        }
         self.binding_receipt(
             attempt.conversation,
             target,
             NewPageEvidence::ConfirmedSelectedBlank {
+                original: &insertion.source,
                 revision: Self::blank_notebook_revision(
                     Path::new(NATIVE_ROOT),
                     target,

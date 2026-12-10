@@ -257,11 +257,12 @@ pub(crate) fn run(
                     .as_ref()
                     .is_some_and(|owner| owner.installed_output_selected())
             {
-                let source = capture.notebook_source().0;
-                if source.order().last() == Some(&source.page().page) {
-                    first::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?
+                let bound =
+                    bound::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?;
+                if bound.is_some() {
+                    bound
                 } else {
-                    bound::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?
+                    first::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?
                 }
             } else {
                 None
