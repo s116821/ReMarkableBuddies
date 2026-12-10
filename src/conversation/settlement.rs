@@ -42,6 +42,109 @@ pub enum IntentUncertainty {
     VerifiedSubmitted,
     VerifiedNoEffect,
 }
+pub(super) const INSTALLED_FIRST_READER_READBACK: &str =
+    "installed-quiet-fresh-scene-exact-readback-v1";
+
+pub(super) fn matches_installed_first_readback(
+    binding: &BindingReceipt,
+    saved: &SourceObservation,
+) -> bool {
+    binding.acquisition.is_inserted()
+        && binding.evidence_origin == "installed-native-guarded-v1"
+        && saved.evidence_procedure == INSTALLED_FIRST_READER_READBACK
+        && saved.document == binding.observed_document
+        && saved.page == binding.observed_page
+        && saved.session == binding.source.session
+        && saved.capability_revision == binding.source.capability_revision
+        && saved.content_revision.as_ref().is_some_and(|revision| {
+            crate::storage::valid_digest(revision) && revision != &binding.persisted_revision
+        })
+}
+
+// A selected save clears the original fence only with its own local Commit,
+// exact Pending predecessor and verified assistant revision in that closure.
+pub(super) fn installed_first_reader_settled(
+    store: &Store,
+    scope: &crate::storage::selection::SelectionScope,
+    original: &HistoricalIntent,
+    head: &Envelope,
+    outcome: &OutcomeFact,
+    mut reads: Option<&mut SelectedReadBudget>,
+) -> Result<bool> {
+    let Some(settlement) = outcome
+        .settlement
+        .as_ref()
+        .filter(|settlement| settlement.procedure == INSTALLED_FIRST_READER_READBACK)
+    else {
+        return Ok(false);
+    };
+    let intent = original
+        .receipt
+        .admitted_intent
+        .as_ref()
+        .context("original output intent absent")?;
+    let Some([binding_pin, completion_pin]) =
+        <&[IntentRecordRef; 2]>::try_from(settlement.evidence.as_slice()).ok()
+    else {
+        bail!("installed Reader save lacks its binding and completion");
+    };
+    ensure!(
+        head.actor_id == store.actor_id
+            && settlement.state == IntentSettlementState::VerifiedSubmitted
+            && settlement.origin == "installed-native-guarded-v1"
+            && outcome.outcome == Outcome::Completed
+            && outcome.reason == AttemptReason::OutputPending
+            && outcome.id == pending::pending_id(intent.operation)
+            && intent.evidence.contains(binding_pin),
+        "installed Reader save does not settle this local output"
+    );
+    let publication = store
+        .selected_receipt_inner(scope, head.operation_id, reads.as_deref_mut())?
+        .context("installed Reader save publication absent")?;
+    ensure!(
+        publication.mutation == crate::storage::selection::SelectionMutation::Commit
+            && publication.previous_sha256.as_deref()
+                == Some(digest(&serde_json::to_vec(&original.transaction)?).as_str()),
+        "installed Reader save predecessor differs"
+    );
+    let projection = pinned(store, original, &publication.selected.records, reads)?;
+    let settled = projection.current_reference(Namespace::Conversation, outcome.id)?;
+    ensure!(
+        settled == pending::pin(head)?,
+        "installed Reader save fact differs"
+    );
+    let Record::Binding(binding) = projection.exact_reference(binding_pin)? else {
+        bail!("installed Reader save binding variant differs");
+    };
+    let Record::Turn(previous) = projection.exact_reference(&intent.turn_revision)? else {
+        bail!("installed Reader save original turn differs");
+    };
+    let Record::Turn(completed) = projection.exact_reference(completion_pin)? else {
+        bail!("installed Reader save completion variant differs");
+    };
+    let evidence = completed
+        .completion
+        .as_ref()
+        .context("installed Reader save omitted evidence")?;
+    ensure!(
+        projection.current_reference(Namespace::Conversation, intent.turn)? == *completion_pin
+            && previous.outcome == Outcome::ReconcileRequired
+            && completed.outcome == Outcome::Completed
+            && evidence.native_operation == intent.operation
+            && evidence.procedure == INSTALLED_FIRST_READER_READBACK
+            && matches_installed_first_readback(&binding.receipt, &evidence.observation),
+        "installed Reader completion differs from its write"
+    );
+    let mut previous = previous.clone();
+    previous.outcome = Outcome::Completed;
+    previous.completion = completed.completion.clone();
+    ensure!(
+        previous == *completed,
+        "installed Reader saved answer changed"
+    );
+    Ok(true)
+}
+
 fn outcome(state: &IntentSettlementState) -> Outcome {
     match state {
         IntentSettlementState::Unknown => Outcome::ReconcileRequired,
@@ -49,7 +152,10 @@ fn outcome(state: &IntentSettlementState) -> Outcome {
         IntentSettlementState::VerifiedNoEffect => Outcome::Failed,
     }
 }
-fn fact(original: &HistoricalIntent, request: &RetainedSettlementRequest) -> Result<OutcomeFact> {
+pub(super) fn fact(
+    original: &HistoricalIntent,
+    request: &RetainedSettlementRequest,
+) -> Result<OutcomeFact> {
     let intent = original
         .receipt
         .admitted_intent
@@ -179,6 +285,16 @@ fn current_fact(
                 head.actor_id == store.actor_id,
                 "foreign verification cannot release local uncertainty"
             );
+        }
+        if installed_first_reader_settled(
+            store,
+            snapshot.token.scope(),
+            original,
+            head,
+            fact,
+            reads.as_deref_mut(),
+        )? {
+            return Ok((head.clone(), fact.clone(), refs));
         }
         let publication = store
             .selected_receipt_inner(

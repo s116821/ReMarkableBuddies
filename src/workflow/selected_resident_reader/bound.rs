@@ -25,6 +25,13 @@ pub(in crate::workflow) struct BoundReading {
     analysis: AnalysisResult,
     history: Option<String>,
     handwriting: Option<crate::handwriting::ConfirmedContext>,
+    first_answer: Option<FirstAnswerPage>,
+}
+
+pub(in crate::workflow) struct FirstAnswerPage {
+    pub binding: SelectedBindingCandidate,
+    pub target: ReaderFacts,
+    pub backend: Box<dyn super::super::resident_output::ResidentOutputBackend>,
 }
 
 impl BoundReading {
@@ -34,8 +41,14 @@ impl BoundReading {
         AnalysisResult,
         Option<String>,
         Option<crate::handwriting::ConfirmedContext>,
+        Option<FirstAnswerPage>,
     ) {
-        (self.analysis, self.history, self.handwriting)
+        (
+            self.analysis,
+            self.history,
+            self.handwriting,
+            self.first_answer,
+        )
     }
 }
 
@@ -58,6 +71,7 @@ pub(in crate::workflow) struct Opened {
     binding: SelectedBindingCandidate,
     target: ReaderFacts,
     history: Option<String>,
+    first_backend: Option<Box<dyn super::super::resident_output::ResidentOutputBackend>>,
 }
 
 pub(super) fn open(
@@ -152,21 +166,27 @@ pub(in crate::workflow) fn open_using(
         binding,
         target,
         history,
+        first_backend: None,
     }))
 }
 
 impl Opened {
-    pub(super) fn first(binding: SelectedBindingCandidate, target: ReaderFacts) -> Self {
+    pub(super) fn first(
+        binding: SelectedBindingCandidate,
+        target: ReaderFacts,
+        backend: Box<dyn super::super::resident_output::ResidentOutputBackend>,
+    ) -> Self {
         Self {
             binding,
             target,
             history: None,
+            first_backend: Some(backend),
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(in crate::workflow) fn receive(
-        &self,
+        mut self,
         workflow: &mut Workflow,
         policy: ReaderPreferences,
         reader: &SelectedAdmission,
@@ -191,7 +211,14 @@ impl Opened {
             writer_request,
         )?;
         match intent {
-            Intent::Reader(reading) => Ok(Some((policy, token, acknowledgment, Some(*reading)))),
+            Intent::Reader(mut reading) => {
+                reading.first_answer = self.first_backend.take().map(|backend| FirstAnswerPage {
+                    binding: self.binding,
+                    target: self.target,
+                    backend,
+                });
+                Ok(Some((policy, token, acknowledgment, Some(*reading))))
+            }
             Intent::Writer { request, guidance } => {
                 self.draft(
                     workflow,
@@ -319,6 +346,7 @@ impl Opened {
                 analysis: Orchestrator::<M>::validate_bound_reading(&text)?,
                 history: self.history.clone(),
                 handwriting,
+                first_answer: None,
             }))),
             (SourceIntent::Reader { reading: None } | SourceIntent::Unresolved, _) => {
                 anyhow::bail!("selected Reader interpretation absent")

@@ -25,7 +25,7 @@ pub mod resident_request;
 #[cfg(target_os = "linux")]
 pub mod resident_runtime;
 #[cfg(target_os = "linux")]
-mod resident_source;
+pub(crate) mod resident_source;
 #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) use resident_source::original_pdf::assert_ordinary_pdf_reuse;
 #[cfg(all(target_os = "linux", feature = "development-resident-bootstrap"))]
@@ -42,7 +42,8 @@ pub use resident_source::original_pdf::saved_notebook;
 pub(crate) use resident_source::tests::fresh_receiver_fixture;
 #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) use resident_source::tests::{
-    bound_writer_fixture, ordinary_pdf_receiver_fixture, OrdinaryPdfFixtureRounds,
+    bound_writer_fixture, bound_writer_fixture_using, ordinary_pdf_receiver_fixture,
+    OrdinaryPdfFixtureRounds,
 };
 
 #[cfg(target_os = "linux")]

@@ -351,8 +351,31 @@ struct ReaderSave {
     binding_revision: crate::storage::Uuid,
     render_session: String,
     render_profile: String,
-    pending: Option<(crate::conversation::PendingResidentReaderOutput, String)>,
+    pending: Option<ReaderSavePending>,
     input: Option<RequestInput>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+enum ReaderSavePending {
+    Ordinary(Box<(crate::conversation::PendingResidentReaderOutput, String)>),
+    Selected(Box<crate::conversation::selected_reader_output::Pending>),
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(crate) struct SelectedFirstOutputTarget {
+    conversation: crate::storage::Uuid,
+    source: crate::conversation::SourceObservation,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl SelectedFirstOutputTarget {
+    pub(crate) fn conversation(&self) -> crate::storage::Uuid {
+        self.conversation
+    }
+
+    pub(crate) fn source(&self) -> &crate::conversation::SourceObservation {
+        &self.source
+    }
 }
 
 pub(super) struct ResidentSourceOwner {
@@ -862,7 +885,10 @@ impl ResidentSourceOwner {
         }
         // The page witness verifies the typed text. Settlement verifies the
         // pinned draft body, which can also include the prepared About line.
-        save.pending = Some((pending.clone(), stored_answer.to_owned()));
+        save.pending = Some(ReaderSavePending::Ordinary(Box::new((
+            pending.clone(),
+            stored_answer.to_owned(),
+        ))));
         true
     }
 
@@ -877,18 +903,29 @@ impl ResidentSourceOwner {
             return Ok(false);
         };
         input.require_quiet()?;
-        let (pending, stored_answer) = save
+        ensure!(
+            observation.session == save.render_session
+                && observation.capability_revision == save.render_profile,
+            "Reader save differs from its render session"
+        );
+        match save
             .pending
             .as_ref()
-            .context("Reader save pending acknowledgment absent")?;
-        crate::conversation::Ledger::new(self.store.clone()).complete_saved_reader_output(
-            pending,
-            save.binding_revision,
-            &save.render_session,
-            &save.render_profile,
-            observation,
-            stored_answer,
-        )?;
+            .context("Reader save pending acknowledgment absent")?
+        {
+            ReaderSavePending::Ordinary(ordinary) => {
+                let (pending, stored_answer) = ordinary.as_ref();
+                crate::conversation::Ledger::new(self.store.clone()).complete_saved_reader_output(
+                    pending,
+                    save.binding_revision,
+                    &save.render_session,
+                    &save.render_profile,
+                    observation,
+                    stored_answer,
+                )?;
+            }
+            ReaderSavePending::Selected(selected) => selected.complete(observation)?,
+        }
         Ok(true)
     }
     pub(super) fn acquisition_current(&mut self, health: &mut ServiceHealth) -> Result<()> {
@@ -2793,6 +2830,117 @@ impl ResidentSourceOwner {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn render_selected_first_answer(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: super::selected_resident_reader::bound::FirstAnswerPage,
+        text: super::resident_output::ResidentOutputText<'_>,
+        end: Instant,
+        start: &mut dyn FnMut(
+            &SelectedFirstOutputTarget,
+        )
+            -> Result<crate::conversation::selected_reader_output::Pending>,
+    ) -> Result<()> {
+        use super::resident_output::exact;
+
+        let super::selected_resident_reader::bound::FirstAnswerPage {
+            target,
+            binding,
+            mut backend,
+        } = page;
+        let receipt = binding.receipt();
+        let captured = self
+            .captured_source
+            .as_ref()
+            .context("selected source no longer captured")?;
+        ensure!(
+            self.installed_output_selected()
+                && captured.page().document == target.page().document
+                && receipt.source.page.as_bytes() == captured.page().page.as_bytes()
+                && receipt.observed_page.as_bytes() == target.page().page.as_bytes()
+                && receipt.matches_resident_placement(
+                    receipt.source.page,
+                    target
+                        .order()
+                        .iter()
+                        .map(|id| crate::storage::Uuid::from_bytes(*id.as_bytes()))
+                ),
+            "selected output differs from its captured opening"
+        );
+        self.selection.current(end)?;
+        self.reconnect_for_observation(health, end)?;
+        let session = self
+            .session
+            .as_mut()
+            .context("selected output session absent")?;
+        let runtime = session.identity();
+        ensure!(
+            runtime_session(&runtime) == receipt.source.session
+                && runtime_fingerprint(&runtime.profile_sha256)
+                    == receipt.source.capability_revision,
+            "selected output runtime changed"
+        );
+        let delivery = session.delivery(
+            health,
+            self.input
+                .as_mut()
+                .context("selected output input absent")?,
+            end,
+        );
+        if let Err(error) = delivery {
+            return self.read_failure(health, error);
+        }
+        exact(&self.output_observe(health, end)?, &target)?;
+        let Some(super::resident_output::SelectedFirstRenderer {
+            mut renderer,
+            watch,
+        }) = backend.prepare_selected_first_answer(&runtime, &target, receipt, text)?
+        else {
+            return Ok(());
+        };
+        let admission = SelectedFirstOutputTarget {
+            conversation: receipt.conversation,
+            source: receipt.source.clone(),
+        };
+        let mut pending = None;
+        let mut before_input = || {
+            if pending.is_none() {
+                pending = Some(start(&admission)?);
+            }
+            Ok(())
+        };
+        let mut lease = DevelopmentTargetLease {
+            owner: self,
+            health,
+            target,
+            runtime,
+            end,
+            steps: 0,
+            before_input: Some(&mut before_input),
+            observe_after_first_claim: true,
+        };
+        let expected = renderer
+            .render_output(text, &mut lease)?
+            .context("selected Reader output had no exact keyboard text")?;
+        lease.current()?;
+        let render_session = runtime_session(&lease.runtime);
+        let render_profile = runtime_fingerprint(&lease.runtime.profile_sha256);
+        drop(lease);
+        self.reader_save = Some(ReaderSave {
+            watch,
+            expected,
+            binding_revision: binding.binding_revision(),
+            render_session,
+            render_profile,
+            pending: Some(ReaderSavePending::Selected(Box::new(
+                pending.context("selected Reader output lacked pending admission")?,
+            ))),
+            input: None,
+        });
+        Ok(())
+    }
+
     pub(super) fn render_answer(
         &mut self,
         health: &mut ServiceHealth,
@@ -3127,6 +3275,7 @@ impl ResidentSourceOwner {
             end,
             steps: 0,
             before_input: check_before_input.then_some(&mut check_input),
+            observe_after_first_claim: false,
         };
         let render_started = Instant::now();
         let _typed = renderer.render_output(output, &mut lease)?;
@@ -3215,6 +3364,7 @@ pub struct DevelopmentTargetLease<'a> {
     end: Instant,
     steps: usize,
     before_input: Option<&'a mut dyn FnMut() -> Result<()>>,
+    observe_after_first_claim: bool,
 }
 impl DevelopmentTargetLease<'_> {
     pub fn current(&mut self) -> Result<()> {
@@ -3255,6 +3405,10 @@ impl DevelopmentTargetLease<'_> {
         if let Some(check) = self.before_input.as_mut() {
             check()?;
             self.current()?;
+            if std::mem::take(&mut self.observe_after_first_claim) {
+                let observed = self.owner.output_observe(self.health, self.end)?;
+                super::resident_output::exact(&observed, &self.target)?;
+            }
         }
         self.steps += 1;
         let result = action(&mut || self.current());
@@ -4397,6 +4551,9 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(crate) type FirstAnswerFixture = (Rc<RefCell<Vec<String>>>, bool);
+
+    #[cfg(feature = "installed-resident-output")]
     pub(crate) fn bound_writer_fixture<E: crate::LLMEngine>(
         reader: Arc<crate::conversation::SelectedAdmission>,
         policy: crate::storage::sync::selected::ReaderPreferences,
@@ -4404,6 +4561,23 @@ pub(crate) mod tests {
         document: ConversationId,
         pages: &[ConversationId],
         navigation: (bool, Option<AfterNavigation>),
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        bound_writer_fixture_using(
+            reader, policy, token, document, pages, navigation, None, model,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bound_writer_fixture_using<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: &[ConversationId],
+        navigation: (bool, Option<AfterNavigation>),
+        first_answer: Option<FirstAnswerFixture>,
         model: impl FnOnce(PathBuf) -> E,
     ) -> Result<()> {
         use super::super::selected_resident_reader::{
@@ -4479,6 +4653,7 @@ pub(crate) mod tests {
                     position: position.clone(),
                     interrupt_restore: false,
                 }),
+                selected_first_answer: first_answer.clone(),
                 ..RecognitionProbe::default()
             };
             let opened =
@@ -4494,7 +4669,7 @@ pub(crate) mod tests {
                         &reader,
                         &token,
                         &capture,
-                        &mut probe(),
+                        Box::new(probe()),
                     )
                     .context("open the selected first conversation")?,
                 };
@@ -4877,6 +5052,8 @@ pub(crate) mod tests {
     }
     #[derive(Default)]
     struct RecognitionProbe {
+        #[cfg(feature = "installed-resident-output")]
+        selected_first_answer: Option<FirstAnswerFixture>,
         conversation: Rc<Cell<Option<ConversationId>>>,
         confirmed_source: bool,
         refuse_new_reader_text: bool,
@@ -5248,7 +5425,75 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    struct RecordedFirstAnswer {
+        output: RecordedOutput,
+        lose_ack: bool,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    impl ResidentRenderer for RecordedFirstAnswer {
+        fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
+            self.output.render(text, lease)?;
+            ensure!(!self.lose_ack, "fixture lost first output acknowledgment");
+            Ok(())
+        }
+
+        fn render_output(
+            &mut self,
+            text: ResidentOutputText<'_>,
+            lease: &mut DevelopmentTargetLease<'_>,
+        ) -> Result<Option<String>> {
+            let typed = super::super::resident_output::development::test_keyboard_text(text, true)
+                .context("selected fixture text does not fit")?;
+            self.render(&typed, lease)?;
+            Ok(Some(typed))
+        }
+    }
+
     impl ResidentOutputBackend for RecognitionProbe {
+        #[cfg(feature = "installed-resident-output")]
+        fn prepare_selected_first_answer(
+            &mut self,
+            runtime: &RuntimeIdentity,
+            target: &ReaderFacts,
+            binding: &crate::conversation::BindingReceipt,
+            _text: ResidentOutputText<'_>,
+        ) -> Result<Option<crate::workflow::resident_output::SelectedFirstRenderer>> {
+            let Some((writes, lose_ack)) = &self.selected_first_answer else {
+                return Ok(None);
+            };
+            assert!(
+                writes.borrow().is_empty(),
+                "first selected answer already dispatched"
+            );
+            assert_eq!(
+                binding.observed_page.as_bytes(),
+                target.page().page.as_bytes()
+            );
+            Ok(Some(
+                crate::workflow::resident_output::SelectedFirstRenderer {
+                    renderer: Box::new(RecordedFirstAnswer {
+                        output: RecordedOutput {
+                            text: writes.clone(),
+                            pages: None,
+                            target: target.page(),
+                        },
+                        lose_ack: *lose_ack,
+                    }),
+                    watch: Box::new(shared_source_submission::SavedScene {
+                        scene: writes.clone(),
+                        immediate_writes: true,
+                        previous: String::new(),
+                        session: runtime_session(runtime),
+                        document: binding.observed_document,
+                        page: binding.observed_page,
+                        evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1",
+                    }),
+                },
+            ))
+        }
+
         #[cfg(feature = "installed-resident-output")]
         fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
             assert!(source.order().contains(&source.page().page));
@@ -5284,11 +5529,11 @@ pub(crate) mod tests {
                 source: SourceObservation {
                     document,
                     page: stored(insertion.source.page().page),
-                    session: "installed output fixture".into(),
+                    session: runtime_session(&frame.scope.runtime),
                     visit: operation.to_string(),
                     content_revision: None,
                     order_revision: None,
-                    capability_revision: "installed output fixture".into(),
+                    capability_revision: runtime_fingerprint(&frame.scope.runtime.profile_sha256),
                     evidence_procedure: "installed output fixture".into(),
                 },
                 intended_target: Some(page),
@@ -5372,6 +5617,7 @@ pub(crate) mod tests {
                 session,
                 document: ConversationId::from_bytes(*target.document.as_bytes()),
                 page: ConversationId::from_bytes(*target.page.as_bytes()),
+                evidence_procedure: "fixture-quiet-fresh-scene",
             })))
         }
 

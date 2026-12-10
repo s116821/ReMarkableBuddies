@@ -21,7 +21,7 @@ pub(super) fn open(
     let installed = owner
         .installed_output()?
         .context("selected output profile unavailable")?;
-    let mut backend = NativeOutputBackend::installed(installed, corner.clone())?;
+    let backend = NativeOutputBackend::installed(installed, corner.clone())?;
     if !backend.supports_selected_notebook_source(source)? {
         ensure!(
             owner.first_page_attempt(source)?.is_none(),
@@ -29,7 +29,7 @@ pub(super) fn open(
         );
         return Ok(None);
     }
-    open_using(workflow, policy, reader, token, capture, &mut backend).map(Some)
+    open_using(workflow, policy, reader, token, capture, Box::new(backend)).map(Some)
 }
 
 pub(in crate::workflow) fn open_using(
@@ -38,7 +38,7 @@ pub(in crate::workflow) fn open_using(
     reader: &SelectedAdmission,
     token: &SelectionToken,
     capture: &ResidentSourceCapture,
-    backend: &mut dyn ResidentOutputBackend,
+    mut backend: Box<dyn ResidentOutputBackend>,
 ) -> Result<bound::Opened> {
     let owner = workflow
         .resident_source
@@ -64,7 +64,7 @@ pub(in crate::workflow) fn open_using(
     };
     let (target, receipt) = owner.open_selected_first_page(
         health,
-        backend,
+        backend.as_mut(),
         capture,
         end,
         identify,
@@ -102,5 +102,5 @@ pub(in crate::workflow) fn open_using(
         })
     })?;
     drop(pin);
-    Ok(bound::Opened::first(binding, target))
+    Ok(bound::Opened::first(binding, target, backend))
 }

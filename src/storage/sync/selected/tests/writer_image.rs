@@ -1245,6 +1245,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     let observed = std::rc::Rc::new(std::cell::Cell::new(None));
     let mut pages = vec![source];
     let mut original = None;
+    let visible = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     for follow_up in [false, true] {
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
@@ -1256,13 +1257,14 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             |_| panic!("unexpected transport"),
         )?;
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        crate::workflow::bound_writer_fixture(
+        crate::workflow::bound_writer_fixture_using(
             reader,
             policy,
             token,
             document,
             &pages,
             (true, None),
+            Some((visible.clone(), false)),
             |observation| ReaderModel {
                 observation,
                 calls: calls.clone(),
@@ -1310,6 +1312,8 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 panic!("expected two exchanges");
             };
             assert_eq!(first_user.exchange, first_answer.exchange);
+            assert_eq!(first_answer.outcome, Outcome::Completed);
+            assert!(first_answer.completion.is_some());
             assert_eq!(user.exchange, answer.exchange);
             assert_eq!(user.text.as_deref(), Some("double that"));
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
@@ -1319,8 +1323,18 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             };
             assert_eq!(user.role, Role::User);
             assert_eq!(user.text.as_deref(), Some("24 / 6"));
-            assert_eq!(answer.outcome, Outcome::Generated);
+            assert_eq!(answer.outcome, Outcome::Completed);
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            let completion = answer
+                .completion
+                .as_ref()
+                .context("saved first answer evidence absent")?;
+            assert_eq!(completion.observation.page, target);
+            assert_eq!(completion.observation.document, document);
+            assert_eq!(
+                visible.borrow().as_slice(),
+                ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n"]
+            );
             original = Some(binding.conversation);
             pages.push(target);
             let paths = store.paths.clone();
@@ -1561,5 +1575,100 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             if binding.receipt().operation.as_bytes() == acknowledged.request.frame().operation.0.as_bytes())
     );
     drop((reader, store, storage));
+
+    let Setup {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = setup()?;
+    let source = Uuid::new_v4();
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let selected = std::rc::Rc::new(std::cell::Cell::new(None));
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let make_model = |observation| ReaderModel {
+        observation,
+        calls: calls.clone(),
+        selected: selected.clone(),
+        follow_up: false,
+        parts: Vec::new(),
+    };
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let interrupted = crate::workflow::bound_writer_fixture_using(
+        reader,
+        policy,
+        token,
+        document,
+        &[source],
+        (true, None),
+        Some((wrote.clone(), true)),
+        make_model,
+    )
+    .expect_err("lost output acknowledgment was treated as success");
+    assert!(
+        format!("{interrupted:#}").contains("lost first output acknowledgment"),
+        "{interrupted:#}"
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(wrote.borrow().len(), 1);
+    let target = selected.get().context("uncertain output target absent")?;
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+    let attempt = crate::workflow::resident_client::attempts(&store)?
+        .pop()
+        .context("insertion absent")?;
+    let records = projection.inspect(attempt.conversation)?;
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Turn(turn)
+        if turn.role == Role::Assistant
+            && turn.outcome == Outcome::ReconcileRequired
+            && turn.text.as_deref() == Some("About: arithmetic\n4")
+            && turn.completion.is_none())));
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path,
+        &reader,
+        Instant::now(),
+        group_binding,
+        |_| panic!("unexpected transport"),
+    )?;
+    let fenced = crate::workflow::bound_writer_fixture_using(
+        reader,
+        policy,
+        token.clone(),
+        document,
+        &[source, target],
+        (true, None),
+        Some((wrote.clone(), false)),
+        make_model,
+    )
+    .expect_err("later hold passed an unconfirmed selected output");
+    assert!(
+        format!("{fenced:#}").contains("earlier active pending intent unresolved"),
+        "{fenced:#}"
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(wrote.borrow().len(), 1);
+    assert_eq!(
+        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+        token
+    );
+    assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 1);
+    drop((store, storage));
     Ok(())
 }

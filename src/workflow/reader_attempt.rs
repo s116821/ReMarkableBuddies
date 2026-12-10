@@ -1188,6 +1188,13 @@ impl Attempt {
     }
 
     #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn selected_first_answer(&self) -> Result<&selected::Selected> {
+        self.selected
+            .as_ref()
+            .context("selected Reader output admission absent")
+    }
+
     pub(super) fn start_resident_output(
         &mut self,
         ledger: &Ledger,
