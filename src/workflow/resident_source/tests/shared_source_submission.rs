@@ -2291,7 +2291,7 @@ impl crate::LLMEngine for PageFirstModel {
             let opened = std::fs::read_to_string(&self.observed_open_page)
                 .context("provider reached before a Buddy page was observed")?;
             assert!(ConversationId::parse_str(&opened).is_ok());
-            if self.inner.steps.get() == 0 {
+            if self.inner.steps.get() == 0 && self.replacement_history != Some(true) {
                 let digest = crate::storage::digest(&STANDARD.decode(&self.inner.images[0])?);
                 assert_eq!(
                     self.source_digest.borrow().as_deref(),
@@ -5593,9 +5593,25 @@ fn check_reopened_replacement(
         )?,
         before
     );
+    let records = ledger.inspect(conversation, false)?;
+    let source_turns: std::collections::BTreeSet<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::ResidentCapture(capture)
+                if capture.before.document == document && capture.before.page == source_page =>
+            {
+                Some(capture.turn)
+            }
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        ledger
-            .inspect(conversation, false)?
+        source_turns.len(),
+        2,
+        "two distinct requests captured the original handwritten page"
+    );
+    assert_eq!(
+        records
             .iter()
             .filter(|record| matches!(record, Record::Turn(turn) if turn.role == Role::User))
             .count(),
