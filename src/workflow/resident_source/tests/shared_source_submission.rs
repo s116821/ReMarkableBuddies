@@ -1817,6 +1817,7 @@ fn check_shared_lower_right_submissions(
             guidance,
             submission,
             last_visible_text,
+            expect_reopened_history: false,
             steps: steps.clone(),
             source: source.clone(),
             images: vec![],
