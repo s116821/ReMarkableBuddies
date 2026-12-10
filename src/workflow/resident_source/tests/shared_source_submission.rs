@@ -2170,6 +2170,7 @@ struct PageFirstModel {
     preference_file: Option<std::path::PathBuf>,
     skip_question_display_while_away: Option<std::path::PathBuf>,
     replacement_history: Option<bool>,
+    target_geometry: bool,
 }
 
 const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
@@ -2525,7 +2526,11 @@ impl crate::LLMEngine for PageFirstModel {
             let prompt = &self.inner.text[0];
             assert!(prompt.contains("When a separate question is written nearby"));
             assert!(prompt.contains("A marked equation, label, or passage is source material"));
-            assert!(prompt.contains("Describe the selected subject"));
+            if self.target_geometry {
+                assert!(prompt.contains(crate::conversation::target::GEOMETRY_CONTRACT));
+            } else {
+                assert!(prompt.contains("Describe the selected subject"));
+            }
             assert!(!prompt.contains(QUESTION));
             if self.writer_enabled
                 && (self.replacement_history == Some(true)
@@ -2554,7 +2559,19 @@ impl crate::LLMEngine for PageFirstModel {
             if self.writer_enabled {
                 let reading = self.reader_proposal.map(str::to_owned).unwrap_or_else(|| {
                     let intent = serde_json::json!({"version":1,"intent":"no-restriction"});
-                    format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\nSELECTION_SUBJECT: 24 / 6\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred")
+                    let subject = if self.target_geometry {
+                        let target = serde_json::json!({
+                            "subject": "24 / 6",
+                            "geometry": {
+                                "components": [[[450000,180000],[550000,180000],[550000,270000],[450000,270000]]]
+                            },
+                            "understanding": {"status": "interpreted"}
+                        });
+                        format!("TARGET_JSON: {target}")
+                    } else {
+                        "SELECTION_SUBJECT: 24 / 6".to_owned()
+                    };
+                    format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\n{subject}\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred")
                 });
                 assert_eq!(
                     self.inner.images.len(),
@@ -2643,6 +2660,10 @@ enum StockOpening {
     DeletedTwice,
     LegacyDeleted,
     RemovedHistory,
+    RestoredDeleted,
+    RestoredMissing,
+    RestoredMoved,
+    RestoredLocalAttempt,
     MovedPage,
     NativeDeleted,
     UnprovenDeletion,
@@ -2662,6 +2683,26 @@ fn installed_reader_refuses_an_ambiguous_legacy_stock_claim() -> Result<()> {
 #[test]
 fn installed_reader_can_replace_a_stock_page_after_history_removal() -> Result<()> {
     check_stock_deletion(StockOpening::RemovedHistory)
+}
+
+#[test]
+fn installed_reader_starts_fresh_after_replacement_restore_and_stock_page_deletion() -> Result<()> {
+    check_stock_deletion(StockOpening::RestoredDeleted)
+}
+
+#[test]
+fn installed_reader_restore_does_not_infer_stock_deletion_from_absence() -> Result<()> {
+    check_stock_deletion(StockOpening::RestoredMissing)
+}
+
+#[test]
+fn installed_reader_restore_respects_a_moved_stock_page() -> Result<()> {
+    check_stock_deletion(StockOpening::RestoredMoved)
+}
+
+#[test]
+fn installed_reader_restore_preserves_an_unresolved_local_stock_attempt() -> Result<()> {
+    check_stock_deletion(StockOpening::RestoredLocalAttempt)
 }
 
 #[test]
@@ -2700,6 +2741,45 @@ fn check_stock_deletion(opening: StockOpening) -> Result<()> {
         false,
         None,
     )
+}
+
+fn restore_bound_reader_profile(config: &std::path::Path, archive: &std::path::Path) -> Result<()> {
+    use crate::restore_maintenance::{run, Operation};
+    let request = |operation, body: serde_json::Value| -> Result<serde_json::Value> {
+        let input = serde_json::to_vec(&body)?;
+        let mut output = Vec::new();
+        run(
+            operation,
+            std::path::Path::new("-"),
+            Some(config.to_owned()),
+            &mut input.as_slice(),
+        )
+        .write_to(&mut output)?;
+        Ok(serde_json::from_slice(&output)?)
+    };
+    let prepare = request(
+        Operation::PrepareReplacement,
+        serde_json::json!({
+            "restore_version": 3, "operation": ConversationId::new_v4(), "source": archive,
+        }),
+    )?;
+    ensure!(
+        prepare["outcome"] == "prepared",
+        "replacement prepare: {prepare}"
+    );
+    let apply = request(
+        Operation::ApplyReplacement,
+        serde_json::json!({
+            "source": archive, "intent": prepare["data"]["intent"],
+        }),
+    )?;
+    ensure!(
+        apply["outcome"] == "restored"
+            && apply["disk_readback_verified"] == true
+            && apply["data"]["configuration_applied"] == false,
+        "replacement apply: {apply}"
+    );
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3452,7 +3532,15 @@ fn check_ordinary_submissions(
                 ..
             })
         );
-        let saved_readback = if reopens_replacement {
+        let confirms_deletion_writes = reopens_replacement
+            || matches!(
+                failure,
+                Some(SubmissionFailure::StockAssignedPage {
+                    opening: StockOpening::RestoredDeleted,
+                    ..
+                })
+            );
+        let saved_readback = if confirms_deletion_writes {
             Some(SavedReadback::DuringRender)
         } else {
             saved_readback
@@ -3650,6 +3738,10 @@ fn check_ordinary_submissions(
                 StockOpening::DeletedTwice
                     | StockOpening::LegacyDeleted
                     | StockOpening::RemovedHistory
+                    | StockOpening::RestoredDeleted
+                    | StockOpening::RestoredMissing
+                    | StockOpening::RestoredMoved
+                    | StockOpening::RestoredLocalAttempt
                     | StockOpening::MovedPage
                     | StockOpening::NativeDeleted
                     | StockOpening::UnprovenDeletion
@@ -3658,6 +3750,7 @@ fn check_ordinary_submissions(
         });
         let mut earlier_conversations = Vec::new();
         let mut replacement_conversation = None;
+        let mut restored_actor = None;
         if let Some(deletion) = deletion_case {
             let root = ordinary_source_fixture
                 .as_ref()
@@ -3672,7 +3765,29 @@ fn check_ordinary_submissions(
             {
                 page["idx"] = serde_json::json!({"value": format!("{index:04}")});
             }
-            let store = Arc::new(Store::open(config.paths.clone())?);
+            let store = if matches!(
+                deletion,
+                StockOpening::RestoredDeleted
+                    | StockOpening::RestoredMissing
+                    | StockOpening::RestoredMoved
+                    | StockOpening::RestoredLocalAttempt
+            ) {
+                let source = base.join("original-profile");
+                let original = crate::config::Config {
+                    paths: StorePaths {
+                        data: source.join("data"),
+                        cache: source.join("cache"),
+                        credentials: source.join("credentials"),
+                    },
+                    ..Default::default()
+                };
+                let store = crate::reader_runtime::ordinary_store(&original, None)
+                    .map_err(|report| report.into_ordinary_startup_error())?;
+                restored_actor = Some(store.actor_id);
+                store
+            } else {
+                Arc::new(Store::open(config.paths.clone())?)
+            };
             let ledger = Ledger::new(store);
             let seed = RecognitionProbe {
                 early_source: Some((source_facts.clone(), Rc::new(RefCell::new(None)))),
@@ -3792,7 +3907,10 @@ fn check_ordinary_submissions(
                     target,
                     ledger.expected(Namespace::Conversation, conversation)?,
                 ));
-                if deletion == StockOpening::MovedPage {
+                if matches!(
+                    deletion,
+                    StockOpening::MovedPage | StockOpening::RestoredMoved
+                ) {
                     saved["cPages"]["pages"]
                         .as_array_mut()
                         .unwrap()
@@ -3803,7 +3921,10 @@ fn check_ordinary_submissions(
                     source_facts =
                         ReaderFacts::new(source_facts.page(), vec![target_key, source_key])
                             .unwrap();
-                } else if deletion != StockOpening::UnprovenDeletion {
+                } else if !matches!(
+                    deletion,
+                    StockOpening::UnprovenDeletion | StockOpening::RestoredMissing
+                ) {
                     saved["cPages"]["pages"]
                         .as_array_mut()
                         .unwrap()
@@ -3814,8 +3935,42 @@ fn check_ordinary_submissions(
             }
             std::fs::write(path, serde_json::to_vec(&saved)?)?;
             replacement_conversation = Some(conversation);
+            if restored_actor.is_some() {
+                let archive = base.join("notebook-data");
+                let exported = ledger.store().export_notebook_backup(&archive)?;
+                assert_eq!(exported.format, 6);
+                assert!(exported.complete_media && !exported.configuration_included);
+                drop(ledger);
+                drop(Store::open(config.paths.clone())?);
+                restore_bound_reader_profile(&config_path, &archive)?;
+            }
         }
-        let store = Arc::new(Store::open(config.paths.clone())?);
+        let store = if restored_actor.is_some() {
+            crate::reader_runtime::ordinary_store(&config, None)
+                .map_err(|report| report.into_ordinary_startup_error())?
+        } else {
+            Arc::new(Store::open(config.paths.clone())?)
+        };
+        if let Some(author) = restored_actor {
+            assert_ne!(store.actor_id, author);
+            let (_, old_page, _) = &earlier_conversations[0];
+            let binding = store
+                .value(
+                    Namespace::Conversation,
+                    Ledger::binding_id(document, *old_page),
+                )?
+                .context("format-6 restore omitted the bound source history")?;
+            assert_eq!(binding.actor_id, author);
+            assert!(!store.paths.data.join("stock-notebook-append").exists());
+            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            if deletion_case == Some(StockOpening::RestoredLocalAttempt) {
+                crate::device::stock_notebook::fixture_dispatch_claim(
+                    &store.paths.data,
+                    &source_facts,
+                    None,
+                )?;
+            }
+        }
         let ledger = Ledger::new(store.clone());
         let (mut workflow, events, _notify) =
             workflow_with_store(mode, vec![], Duration::ZERO, &store);
@@ -3979,7 +4134,7 @@ fn check_ordinary_submissions(
                     interrupt_restore: false,
                 }),
             rendered_text: Some(written.clone()),
-            rendered_pages: reopens_replacement.then(|| rendered_pages.clone()),
+            rendered_pages: confirms_deletion_writes.then(|| rendered_pages.clone()),
             stage_early_title: title_save.is_some() || reuse,
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
@@ -4105,6 +4260,7 @@ fn check_ordinary_submissions(
             preference_file: edit_preference.then(|| config_path.clone()),
             skip_question_display_while_away: resume_unwritten.then(|| switch.clone()),
             replacement_history: deletion_case.map(|_| false),
+            target_geometry: store.source_target_generation()?.is_some(),
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
@@ -4144,7 +4300,10 @@ fn check_ordinary_submissions(
             deletion @ (StockOpening::LegacyDeleted
             | StockOpening::MovedPage
             | StockOpening::UnprovenDeletion
-            | StockOpening::UncertainAppend),
+            | StockOpening::UncertainAppend
+            | StockOpening::RestoredMoved
+            | StockOpening::RestoredMissing
+            | StockOpening::RestoredLocalAttempt),
         ) = deletion_case
         {
             let error =
@@ -4154,17 +4313,30 @@ fn check_ordinary_submissions(
                 StockOpening::LegacyDeleted => {
                     "historical stock append claim has no matching binding"
                 }
-                StockOpening::MovedPage => "prior Buddy page may still exist",
+                StockOpening::MovedPage | StockOpening::RestoredMoved => {
+                    "prior Buddy page may still exist"
+                }
+                StockOpening::RestoredLocalAttempt => {
+                    "local stock append remains unresolved after restore"
+                }
                 _ => "deletion of the prior Buddy page could not be verified",
             };
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert_eq!(steps.get(), 0);
             assert!(!observed_open_page.exists());
             assert!(written.borrow().is_empty());
-            assert_eq!(
-                std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
-                1
-            );
+            let journal = store.paths.data.join("stock-notebook-append");
+            if matches!(
+                deletion,
+                StockOpening::RestoredMoved | StockOpening::RestoredMissing
+            ) {
+                assert!(!journal.exists());
+            } else {
+                assert_eq!(std::fs::read_dir(journal)?.count(), 1);
+            }
+            for (prior, _, revision) in earlier_conversations {
+                assert_eq!(ledger.expected(Namespace::Conversation, prior)?, revision);
+            }
             drop((live, service, dispatch, ledger, store));
             std::fs::remove_dir_all(base)?;
             continue;
@@ -4785,6 +4957,11 @@ fn check_ordinary_submissions(
             .get()
             .context("source classification absent")?;
         let records = ledger.inspect(conversation, false)?;
+        let stored_answer = if restored_actor.is_some() {
+            "About: 24 / 6\nFour."
+        } else {
+            "Four."
+        };
         if upgraded_binding.is_some() {
             assert_eq!(Some(conversation), existing_conversation);
             assert!(records.iter().any(|record| matches!(record, Record::Turn(turn) if turn.outcome == Outcome::Completed && turn.text.as_deref() == Some("Earlier answer"))));
@@ -4793,7 +4970,7 @@ fn check_ordinary_submissions(
         let staged_question = saved_readback.is_some()
             && submission == Submission::Reader
             && (failure.is_none()
-                || reopens_replacement
+                || confirms_deletion_writes
                 || upgraded_binding.is_some()
                 || matches!(failure, Some(SubmissionFailure::Provider(1))));
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
@@ -5233,7 +5410,16 @@ fn check_ordinary_submissions(
             if !native_deleted {
                 assert_eq!(opened, buddy);
             }
-            if reopens_replacement {
+            if restored_actor.is_some() {
+                let presented = written.borrow().concat();
+                assert_eq!(presented.matches("About: 24 / 6\n").count(), 1);
+                assert!(records.iter().any(|record| matches!(record,
+                    Record::Turn(turn) if turn.role == Role::Assistant
+                        && turn.text.as_deref() == Some(stored_answer)
+                        && turn.outcome == Outcome::Completed
+                )));
+            }
+            if confirms_deletion_writes {
                 let target = remarkable_open_sdk::PageKey {
                     document: document_key,
                     page: buddy_key,
@@ -5250,7 +5436,11 @@ fn check_ordinary_submissions(
             } else {
                 assert_eq!(
                     std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
-                    earlier_conversations.len() + 1,
+                    if restored_actor.is_some() {
+                        1
+                    } else {
+                        earlier_conversations.len() + 1
+                    },
                 );
             }
             for (prior, prior_page, revision) in earlier_conversations {
@@ -5339,7 +5529,7 @@ fn check_ordinary_submissions(
                     _ => None,
                 })
                 .context("Expected the Reader answer")?;
-            assert_eq!(answer.text.as_deref(), Some("Four."));
+            assert_eq!(answer.text.as_deref(), Some(stored_answer));
             if matches!(
                 readback,
                 SavedReadback::DuringRender | SavedReadback::FirstScene(_)
@@ -5446,7 +5636,7 @@ fn check_ordinary_submissions(
                 readback,
                 SavedReadback::DuringRender | SavedReadback::FirstScene(_) | SavedReadback::Exact
             );
-            if !reopens_replacement {
+            if !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,
                     &config,
@@ -5478,7 +5668,7 @@ fn check_ordinary_submissions(
                 check_explicit_question_correction(&ledger, &config, opened, capture)?;
             }
             assert!(ledger.inspect(conversation, false)?.iter().any(|record| {
-                matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
+                matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some(stored_answer)
                     && (turn.outcome == Outcome::Completed) == complete)
             }));
         }
@@ -5600,6 +5790,7 @@ fn check_reopened_replacement(
         preference_file: None,
         skip_question_display_while_away: None,
         replacement_history: Some(true),
+        target_geometry: store.source_target_generation()?.is_some(),
     };
     let dispatch = Dispatch::local(config, &ledger)?.with_regional_writer_model("fixture".into());
     assert!(workflow.wait_for_idle_batch(None, Some(config))?);

@@ -191,6 +191,37 @@ impl Receipt {
 pub(in crate::storage) fn read_original(root: &Path) -> Result<Original> {
     read_original_with_budget(root, None)
 }
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(in crate::storage) fn contains_replacement_record(
+    root: &Path,
+    generation: Uuid,
+    actor: Uuid,
+    hash: &str,
+    author: Uuid,
+) -> Result<bool> {
+    let Some(original) = verified_original(root, None)? else {
+        return Ok(false);
+    };
+    ensure!(
+        original.actor == actor && original.conditions.target_generation == generation,
+        "replacement provenance is outside the current store"
+    );
+    if original.replacement_source.is_none() || author == actor {
+        return Ok(false);
+    }
+    // Ordinary conversation bindings are preserved by object hash. The retained
+    // author map is only for schemas whose admission is explicitly actor-bound.
+    let bytes = files::read(&root.join(HISTORY), HISTORY_BYTES as u64)?;
+    ensure!(
+        digest(&bytes) == original.history_sha256,
+        "replacement restore history changed"
+    );
+    let history: Vec<Manifest> = serde_json::from_slice(&bytes)?;
+    Ok(history
+        .iter()
+        .any(|manifest| manifest.records.iter().any(|record| record.sha256 == hash)))
+}
 /// Only the generation's original, content-pinned restore can admit a foreign author.
 pub(in crate::storage) fn retained_authors(root: &Path) -> Result<BTreeMap<String, Uuid>> {
     Ok(verified_original(root, None)?

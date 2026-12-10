@@ -346,11 +346,10 @@ struct DisplayedReaderPrefix {
 struct ReaderSave {
     watch: Box<dyn super::resident_output::ReaderSaveObservation>,
     expected: String,
-    answer: String,
     binding_revision: crate::storage::Uuid,
     render_session: String,
     render_profile: String,
-    pending: Option<crate::conversation::PendingResidentReaderOutput>,
+    pending: Option<(crate::conversation::PendingResidentReaderOutput, String)>,
     input: Option<RequestInput>,
 }
 
@@ -851,6 +850,7 @@ impl ResidentSourceOwner {
     pub(super) fn defer_reader_save(
         &mut self,
         pending: &crate::conversation::PendingResidentReaderOutput,
+        stored_answer: &str,
     ) -> bool {
         let Some(save) = self.reader_save.as_mut() else {
             return false;
@@ -858,7 +858,9 @@ impl ResidentSourceOwner {
         if !pending.has_readback_pins() {
             return false;
         }
-        save.pending = Some(pending.clone());
+        // The page witness verifies the typed text. Settlement verifies the
+        // pinned draft body, which can also include the prepared About line.
+        save.pending = Some((pending.clone(), stored_answer.to_owned()));
         true
     }
 
@@ -873,15 +875,17 @@ impl ResidentSourceOwner {
             return Ok(false);
         };
         input.require_quiet()?;
+        let (pending, stored_answer) = save
+            .pending
+            .as_ref()
+            .context("Reader save pending acknowledgment absent")?;
         crate::conversation::Ledger::new(self.store.clone()).complete_saved_reader_output(
-            save.pending
-                .as_ref()
-                .context("Reader save pending acknowledgment absent")?,
+            pending,
             save.binding_revision,
             &save.render_session,
             &save.render_profile,
             observation,
-            &save.answer,
+            stored_answer,
         )?;
         Ok(true)
     }
@@ -1389,10 +1393,11 @@ fn fresh_opening_conversation(
             ensure!(marker.is_none(), "stock append was already attempted");
             return Ok((conversation, previous));
         }
-        let Some(receipt) = ledger.retained_installed_binding(conversation)? else {
+        let Some(binding) = ledger.retained_installed_binding(conversation)? else {
             ensure!(marker.is_none(), "stock append was already attempted");
             return Ok((conversation, previous));
         };
+        let receipt = binding.receipt;
         let target = receipt.observed_page;
         ensure!(
             receipt.acquisition.is_inserted()
@@ -1408,7 +1413,25 @@ fn fresh_opening_conversation(
         );
         // Legacy claims and generic insertion receipts cannot be joined by source
         // identity alone. A separate SDK journal may no longer be available.
-        if let Some(marker) = marker {
+        if binding.replacement_restored {
+            // The archive identifies an occupied conversation ID and the old page.
+            // It cannot settle any possible effect issued on this device.
+            ensure!(
+                marker.is_none(),
+                "local stock append remains unresolved after restore"
+            );
+            ensure!(
+                !super::resident_client::attempts(ledger.store())?
+                    .iter()
+                    .any(|attempt| {
+                        attempt.possible_insertion().is_some_and(|insertion| {
+                            insertion.source.page() == source.page()
+                                && !matches!(attempt.reply, Some(Reply::InsertionObserved { .. }))
+                        })
+                    }),
+                "local native insertion remains unresolved after restore"
+            );
+        } else if let Some(marker) = marker {
             ensure!(
                 marker == Some(receipt.operation)
                     && receipt.expected_order.last() == Some(&source_page)
@@ -1488,9 +1511,10 @@ fn unsettled_output_insertion(
                     && !facts.order().contains(&insertion.target)
                     && ledger
                         .retained_installed_binding(attempt.conversation)?
-                        .is_some_and(|receipt| {
-                            receipt.acquisition.is_inserted()
-                                && matches_native_binding(&receipt, &attempt)
+                        .is_some_and(|binding| {
+                            !binding.replacement_restored
+                                && binding.receipt.acquisition.is_inserted()
+                                && matches_native_binding(&binding.receipt, &attempt)
                         })
                     && backend.confirms_notebook_page_deleted(
                         facts,
@@ -3118,7 +3142,7 @@ impl ResidentSourceOwner {
         let rendered = self.output_capture(health, &rendered_target, end)?;
         backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
         #[cfg(feature = "installed-resident-output")]
-        if let (ResidentOutputText::Reader { answer, .. }, Some(binding), Some(mut expected)) =
+        if let (ResidentOutputText::Reader { .. }, Some(binding), Some(mut expected)) =
             (text, association, _typed)
         {
             if let Some(shown) = self
@@ -3132,7 +3156,6 @@ impl ResidentSourceOwner {
             self.reader_save = watch.map(|watch| ReaderSave {
                 watch,
                 expected,
-                answer: answer.to_owned(),
                 binding_revision: binding.binding_revision(),
                 render_session: runtime_session(&rendered_runtime),
                 render_profile: runtime_fingerprint(&rendered_runtime.profile_sha256),
