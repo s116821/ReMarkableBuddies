@@ -4590,6 +4590,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         rendered_text: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
+        rendered_pages: Option<Rc<RefCell<Vec<remarkable_open_sdk::PageKey>>>>,
+        #[cfg(feature = "installed-resident-output")]
         saved_reader_scene: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
         fail_after_answer_input: bool,
@@ -4646,14 +4648,21 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    struct RecordedOutput(Rc<RefCell<Vec<String>>>);
+    struct RecordedOutput {
+        text: Rc<RefCell<Vec<String>>>,
+        pages: Option<Rc<RefCell<Vec<remarkable_open_sdk::PageKey>>>>,
+        target: remarkable_open_sdk::PageKey,
+    }
 
     #[cfg(feature = "installed-resident-output")]
     impl ResidentRenderer for RecordedOutput {
         fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
             lease.step(|pulse| {
                 pulse()?;
-                self.0.borrow_mut().push(text.to_owned());
+                self.text.borrow_mut().push(text.to_owned());
+                if let Some(pages) = &self.pages {
+                    pages.borrow_mut().push(self.target);
+                }
                 pulse()
             })
         }
@@ -5333,7 +5342,11 @@ pub(crate) mod tests {
                     assert!(_newly_created);
                     assert_ne!(_target.page().page.as_bytes(), source.as_bytes());
                 }
-                let output = RecordedOutput(preview.clone());
+                let output = RecordedOutput {
+                    text: preview.clone(),
+                    pages: self.rendered_pages.clone(),
+                    target: _target.page(),
+                };
                 if let Some(scene) = &self.saved_reader_scene {
                     if std::mem::take(&mut self.edit_before_reader_input) {
                         scene.borrow_mut().push("Change during the request".into());

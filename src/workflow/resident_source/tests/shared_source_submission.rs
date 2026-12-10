@@ -3891,6 +3891,7 @@ fn check_ordinary_submissions(
         }
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
+        let rendered_pages = Rc::new(RefCell::new(Vec::new()));
         const EARLIER_SCENE: &str =
             "ReMarkableBuddies\n\nQ: Earlier question\n\nA: Earlier answer\n";
         let previous = match (reuse, upgraded_binding) {
@@ -3952,6 +3953,7 @@ fn check_ordinary_submissions(
                     interrupt_restore: false,
                 }),
             rendered_text: Some(written.clone()),
+            rendered_pages: reopens_replacement.then(|| rendered_pages.clone()),
             stage_early_title: title_save.is_some() || reuse,
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
@@ -5203,6 +5205,13 @@ fn check_ordinary_submissions(
             assert_eq!(conversation, replacement);
             if !native_deleted {
                 assert_eq!(opened, buddy);
+            }
+            if reopens_replacement {
+                let target = remarkable_open_sdk::PageKey {
+                    document: document_key,
+                    page: buddy_key,
+                };
+                assert_eq!(*rendered_pages.borrow(), [target, target]);
             }
             assert_eq!(
                 steps.get(),
