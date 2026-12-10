@@ -330,6 +330,7 @@ pub(crate) fn run(
                         unreachable!()
                     }
                 } else {
+                    policy.require_unfenced_document()?;
                     let prepared =
                         ResidentPrepared::new(&store, &token, &capture, Uuid::new_v4(), timestamp)?;
                     let mut reads = policy.reads(ReaderPhase::Acquisition)?;

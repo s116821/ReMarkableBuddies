@@ -40,6 +40,7 @@ pub(in crate::workflow) fn open_using(
     capture: &ResidentSourceCapture,
     mut backend: Box<dyn ResidentOutputBackend>,
 ) -> Result<bound::Opened> {
+    policy.require_unfenced_document()?;
     let owner = workflow
         .resident_source
         .as_mut()
