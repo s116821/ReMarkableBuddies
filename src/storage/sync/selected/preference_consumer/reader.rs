@@ -101,7 +101,7 @@ impl ReaderPreferences {
         let (registration, entry, token, context_only) =
             SelectedAdmission::with_gates(&[reader, &catalog, &inner.admission], |store| {
                 inner.verify_locked(store, &mut reads)?;
-                let (registration, entry, token, context_only) = Self::registered(
+                let (registration, entry, snapshot, context_only) = Self::registered(
                     &inner,
                     &identity,
                     reader,
@@ -109,7 +109,7 @@ impl ReaderPreferences {
                     &initial.root_sha,
                     &mut reads,
                 )?;
-                Ok((registration, entry, token, context_only))
+                Ok((registration, entry, snapshot.token, context_only))
             })?;
         drop(reads);
         Ok((
@@ -135,7 +135,12 @@ impl ReaderPreferences {
         store: &Store,
         root: &str,
         reads: &mut SelectedReadBudget,
-    ) -> Result<(Registration, Entry, SelectionToken, bool)> {
+    ) -> Result<(
+        Registration,
+        Entry,
+        crate::storage::selection::SelectedSnapshot,
+        bool,
+    )> {
         Self::registered_bound(
             &inner.binding,
             inner.guard.mode_epoch,
@@ -154,7 +159,12 @@ impl ReaderPreferences {
         store: &Store,
         root: &str,
         reads: &mut SelectedReadBudget,
-    ) -> Result<(Registration, Entry, SelectionToken, bool)> {
+    ) -> Result<(
+        Registration,
+        Entry,
+        crate::storage::selection::SelectedSnapshot,
+        bool,
+    )> {
         let (registration, entry, snapshot) = RequestPreferences::registered_document_bound(
             binding, epoch, identity, scope, store, root, reads,
         )?;
@@ -176,7 +186,7 @@ impl ReaderPreferences {
             )?;
             false
         };
-        Ok((registration, entry, snapshot.token, context_only))
+        Ok((registration, entry, snapshot, context_only))
     }
 
     #[cfg(target_os = "linux")]
@@ -276,9 +286,21 @@ impl ReaderPreferences {
         expected: &SelectionToken,
         reads: &mut SelectedReadBudget,
     ) -> Result<()> {
+        self.verify_snapshot_locked(store, reader, expected, reads)?;
+        Ok(())
+    }
+
+    /// Consume the verified snapshot only within the gates held by this caller.
+    pub(crate) fn verify_snapshot_locked(
+        &self,
+        store: &Store,
+        reader: &SelectedAdmission,
+        expected: &SelectionToken,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<crate::storage::selection::SelectedSnapshot> {
         self.inner.require_writer(reader)?;
         self.inner.verify_locked(store, reads)?;
-        let (registration, entry, token, context_only) = Self::registered(
+        let (registration, entry, snapshot, context_only) = Self::registered(
             &self.inner,
             &self.identity,
             reader,
@@ -289,12 +311,12 @@ impl ReaderPreferences {
         ensure!(
             registration == self.registration
                 && entry == self.entry
-                && token == *expected
+                && snapshot.token == *expected
                 && context_only == self.context_only,
             "Reader registered document changed"
         );
         ensure!(Instant::now() < self.deadline(), "Reader request expired");
-        Ok(())
+        Ok(snapshot)
     }
 
     pub(crate) fn require_acquisition_time(&self) -> Result<()> {
@@ -401,7 +423,7 @@ impl ReaderPreferences {
                 })?;
             let verify = |reads: &mut SelectedReadBudget| -> Result<()> {
                 detached.verify_locked(&store, reads)?;
-                let (r, e, t, pending) = Self::registered_bound(
+                let (r, e, snapshot, pending) = Self::registered_bound(
                     &detached.binding,
                     detached.guard.mode_epoch,
                     &identity,
@@ -411,7 +433,10 @@ impl ReaderPreferences {
                     reads,
                 )?;
                 ensure!(
-                    r == registration && e == entry && t == token && pending == context_only,
+                    r == registration
+                        && e == entry
+                        && snapshot.token == token
+                        && pending == context_only,
                     "target startup catalog/registration/token changed"
                 );
                 Ok(())
@@ -437,7 +462,7 @@ impl ReaderPreferences {
                     anyhow::anyhow!("original target startup allowance unavailable")
                 })?;
             detached.verify_locked(&store, &mut reads)?;
-            let (r, e, t, pending) = Self::registered_bound(
+            let (r, e, snapshot, pending) = Self::registered_bound(
                 &detached.binding,
                 detached.guard.mode_epoch,
                 &identity,
@@ -447,7 +472,10 @@ impl ReaderPreferences {
                 &mut reads,
             )?;
             ensure!(
-                r == registration && e == entry && t == token && pending == context_only,
+                r == registration
+                    && e == entry
+                    && snapshot.token == token
+                    && pending == context_only,
                 "target promotion changed original custody"
             );
         }

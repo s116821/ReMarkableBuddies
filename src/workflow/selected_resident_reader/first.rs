@@ -57,10 +57,11 @@ pub(in crate::workflow) fn open_using(
     let history = if backend.uses_stock_notebook_navigation()? {
         let mut reads = policy.reads(ReaderPhase::Acquisition)?;
         SelectedAdmission::with_gates(&gates, |store| {
-            policy.verify_locked(store, reader, token, &mut reads)?;
-            let (_, _, history) = reader.selected_first_page_locked(
+            let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
+            let (_, history) = reader.selected_first_page_locked(
                 store,
                 token,
+                &snapshot,
                 (capture.document(), capture.page()),
                 None,
                 &mut reads,
@@ -93,10 +94,11 @@ pub(in crate::workflow) fn open_using(
             }
             let mut reads = policy.reads(ReaderPhase::Acquisition)?;
             pin = Some(SelectedAdmission::with_gates(&gates, |store| {
-                policy.verify_locked(store, reader, token, &mut reads)?;
-                let (_, _, current_history) = reader.selected_first_page_locked(
+                let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
+                let (_, current_history) = reader.selected_first_page_locked(
                     store,
                     token,
+                    &snapshot,
                     (capture.document(), capture.page()),
                     neighbor,
                     &mut reads,
@@ -118,11 +120,18 @@ pub(in crate::workflow) fn open_using(
     )?;
     let mut reads = policy.reads(ReaderPhase::Acquisition)?;
     let binding = SelectedAdmission::with_gates(&gates, |store| {
-        policy.verify_locked(store, reader, token, &mut reads)?;
-        reader.publish_first_page_locked(store, token, receipt, &history, &mut reads, &mut || {
-            policy.require_acquisition_time()?;
-            owner.progress(health)
-        })
+        let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
+        reader.publish_first_page_locked(
+            store,
+            snapshot,
+            receipt,
+            &history,
+            &mut reads,
+            &mut || {
+                policy.require_acquisition_time()?;
+                owner.progress(health)
+            },
+        )
     })?;
     drop(pin);
     Ok(bound::Opened::first(binding, target, backend))
