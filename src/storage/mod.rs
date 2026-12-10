@@ -1054,6 +1054,40 @@ impl Store {
         }
         Ok(heads.pop().filter(|e| e.kind == Kind::Value))
     }
+
+    pub(crate) fn tombstone_parent(
+        &self,
+        namespace: Namespace,
+        record: Uuid,
+    ) -> Result<Option<Envelope>> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
+        let Some(heads) = inner.index.heads.get(&(namespace, record)) else {
+            return Ok(None);
+        };
+        let Some(head) = heads.first().filter(|_| heads.len() == 1) else {
+            return Ok(None);
+        };
+        let (head, _) = inner.index.records.get(head).context("missing head")?;
+        let Some(parent) = head
+            .parents
+            .first()
+            .filter(|_| head.kind == Kind::Tombstone && head.parents.len() == 1)
+        else {
+            return Ok(None);
+        };
+        let (parent, _) = inner
+            .index
+            .records
+            .get(parent)
+            .context("missing tombstone parent")?;
+        Ok((parent.namespace == namespace
+            && parent.record_id == record
+            && parent.kind == Kind::Value)
+            .then(|| parent.clone()))
+    }
     /// One bounded snapshot of heads, including conflicts and tombstones.
     /// Refuses an oversized result instead of returning a partial history.
     pub fn snapshot_heads_matching(
