@@ -483,10 +483,17 @@ impl Selected {
         token: SelectionToken,
         acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
         policy: ReaderPreferences,
+        phase: ReaderPhase,
     ) -> Result<(Self, Turn)> {
-        Self::new_resident_with_source(ledger, workflow, token, acknowledgment, policy, |_, _| {
-            Ok(())
-        })
+        Self::new_resident_with_source(
+            ledger,
+            workflow,
+            token,
+            acknowledgment,
+            policy,
+            phase,
+            |_, _| Ok(()),
+        )
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -496,6 +503,7 @@ impl Selected {
         token: SelectionToken,
         acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
         policy: ReaderPreferences,
+        phase: ReaderPhase,
         capture_selected: impl FnOnce(&IntentRecordRef, &ResidentCaptureHistory) -> Result<()>,
     ) -> Result<(Self, Turn)> {
         let mut selected = Self::input(
@@ -506,7 +514,7 @@ impl Selected {
             acknowledgment.user,
             acknowledgment.capture.record_id,
         )?;
-        let turn = selected.with_resident(&policy, ReaderPhase::Acquisition, |store, reads| {
+        let turn = selected.with_resident(&policy, phase, |store, reads| {
             let snapshot = store
                 .selected_snapshot_with_budget(
                     selected.admission.scope(),
@@ -563,6 +571,7 @@ impl Selected {
             token,
             acknowledgment,
             policy,
+            ReaderPhase::Acquisition,
             |reference, capture| {
                 anyhow::ensure!(
                     capture.before.document == key.document
@@ -921,6 +930,9 @@ impl Selected {
         };
         let stage = self.model_stage.get();
         anyhow::ensure!(stage < 3, "selected Reader model allowance consumed");
+        let starts_recognition = stage == 0;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let starts_recognition = starts_recognition && self.bound_question.is_none();
         let mut submitted = false;
         let result = engine.execute_with_deadline(
             progress,
@@ -932,7 +944,7 @@ impl Selected {
                 self.model_stage.set(stage + 1);
                 let mut submit_once = || {
                     anyhow::ensure!(!submitted, "selected Reader model already submitted");
-                    if stage == 0 {
+                    if starts_recognition {
                         policy.require_acquisition_time()?;
                     }
                     anyhow::ensure!(
