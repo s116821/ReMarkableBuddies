@@ -1380,10 +1380,21 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
             );
             assert!(visible.borrow().is_empty());
             let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
-            assert!(!snapshot
+            let conversation = snapshot
                 .selected_records
                 .iter()
-                .any(|entry| { matches!(Ledger::decode(entry), Ok(Record::Turn(_))) }));
+                .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                    Record::Binding(binding) if binding.receipt.source.page == source => {
+                        Some(binding.conversation)
+                    }
+                    _ => None,
+                })
+                .context("inserted shared binding absent")?;
+            let records =
+                SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
+            assert!(!records
+                .iter()
+                .any(|record| matches!(record, Record::Turn(_))));
             return Ok(());
         }
         result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
