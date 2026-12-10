@@ -159,8 +159,8 @@ pub(crate) fn append(
     );
     let page = source.page();
     ensure!(
-        source.order() == [page.page],
-        "stock append requires one source page"
+        source.order().last() == Some(&page.page),
+        "stock append requires the final source page"
     );
     open_with_claim(
         input,
@@ -294,20 +294,22 @@ fn wait_for_selection<T>(
     }
 }
 
-fn live_successor(source: &ReaderFacts, current: &ReaderFacts) -> Result<Option<(SdkUuid, bool)>> {
+pub(crate) fn live_successor(
+    source: &ReaderFacts,
+    current: &ReaderFacts,
+) -> Result<Option<(SdkUuid, bool)>> {
     if current == source {
         return Ok(None);
     }
-    let [original, added] = current.order() else {
+    let Some([added]) = current.order().strip_prefix(source.order()) else {
         anyhow::bail!("live notebook order changed ambiguously");
     };
     let selected = current.page();
     ensure!(
         selected.document == source.page().document
-            && *original == source.page().page
-            && original != added
+            && source.order().last() == Some(&source.page().page)
             && added.as_bytes() != &[0; 16]
-            && [*original, *added].contains(&selected.page),
+            && [source.page().page, *added].contains(&selected.page),
         "live source or adjacent page changed"
     );
     Ok(Some((*added, selected.page == *added)))
@@ -434,17 +436,27 @@ mod tests {
         let id = |n| SdkUuid::parse(&Uuid::from_u128(n).to_string()).unwrap();
         let (document, source, target, other) = (id(1), id(2), id(3), id(4));
         let facts = |page, order| ReaderFacts::new(PageKey { document, page }, order).unwrap();
-        let original = facts(source, vec![source]);
-        let selected = facts(target, vec![source, target]);
-        let added = facts(source, vec![source, target]);
-        let conflict = facts(other, vec![source, other]);
+        let (first, second) = (id(5), id(6));
+        let original = facts(source, vec![first, second, source]);
+        let selected = facts(target, vec![first, second, source, target]);
+        let added = facts(source, vec![first, second, source, target]);
+        let conflict = facts(other, vec![first, second, source, other]);
         let cases = [
             (vec![selected.clone()], 1, Ok(target)),
             (vec![added.clone(), selected.clone()], 1, Ok(target)),
             (vec![original.clone(), selected], 2, Ok(target)),
             (vec![added.clone(), conflict], 1, Err(())),
             (vec![added, original.clone()], 1, Err(())),
-            (vec![facts(other, vec![source, target, other])], 1, Err(())),
+            (
+                vec![facts(other, vec![first, second, source, target, other])],
+                1,
+                Err(()),
+            ),
+            (
+                vec![facts(target, vec![second, first, source, target])],
+                1,
+                Err(()),
+            ),
         ];
         for (after, swipes, expected) in cases {
             let mut input = RequestInput::scripted((0..=after.len()).map(|_| Ok(vec![])).collect());

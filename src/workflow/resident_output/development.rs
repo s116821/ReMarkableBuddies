@@ -722,16 +722,16 @@ impl NativeOutputBackend {
         owner: (u32, u32),
         pixels: &[u8],
     ) -> Result<String> {
-        Self::require_blank_canvas(pixels)?;
-        let revision = Self::empty_notebook_scene_revision(&Self::scene_path(root, facts), owner)?;
         ensure!(
-            facts.page().document == source.page().document
-                && source.order() == [source.page().page]
-                && facts.order() == [source.page().page, facts.page().page],
+            matches!(
+                crate::device::stock_notebook::live_successor(source, facts)?,
+                Some((_, true))
+            ),
             "live stock page no longer follows its original source"
         );
-        // Read the owned source table once at binding. Stock may already have
-        // saved the new order, or still have the original one-page snapshot.
+        Self::require_blank_canvas(pixels)?;
+        let revision = Self::empty_notebook_scene_revision(&Self::scene_path(root, facts), owner)?;
+        // Stock may have saved the appended order or still have the original table.
         let table = Self::saved_page_table(root, source, owner)?;
         let content = crate::config::inspection::strict_json(&table)?;
         ensure!(
