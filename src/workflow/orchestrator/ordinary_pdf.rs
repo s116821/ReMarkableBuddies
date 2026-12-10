@@ -938,7 +938,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             } else {
                 source.require_current(&mut self.workflow)?;
             }
-            attempt.generated_from_pdf(ledger, &mut evidence, result.answer.clone())
+            let body =
+                Workflow::with_source_description(result.answer.clone(), result.about.as_deref());
+            attempt.generated_from_pdf(ledger, &mut evidence, body)
         })();
         published.map_err(|error| guard_failure(error, root))?;
         self.place_answer(attempt, result, None, true, &mut |ledger| {

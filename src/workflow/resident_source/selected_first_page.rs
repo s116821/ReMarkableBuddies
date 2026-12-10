@@ -169,7 +169,18 @@ impl ResidentSourceOwner {
             &attempt,
             &target,
             recovered.as_ref().map(|capture| capture.png()),
-        )?;
+        );
+        if recovered.is_some()
+            && receipt
+                .as_ref()
+                .is_err_and(|error| error.is::<crate::device::native_text::PageContainsContent>())
+        {
+            let operation = stored(attempt.request.frame().operation.0);
+            self.return_from_neighbor(health, backend, &target, source, end, &mut || {
+                before_effect(operation, Some(stored(target.page().page)))
+            })?;
+        }
+        let receipt = receipt?;
         ensure!(
             receipt.operation == stored(attempt.request.frame().operation.0)
                 && receipt.conversation == attempt.conversation

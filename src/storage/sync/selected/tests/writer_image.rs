@@ -735,6 +735,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum Request {
         Unconfirmed,
+        SelectionChangedWhileWaiting,
         InitialReader,
         FollowUp,
         MalformedReader,
@@ -918,6 +919,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         Request::InitialReader,
         Request::FollowUp,
         Request::MalformedReader,
+        Request::SelectionChangedWhileWaiting,
     ] {
         let (policy, token) = ReaderPreferences::from_binding(
             f.a.clone(),
@@ -928,13 +930,35 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             |_| panic!("unexpected transport"),
         )?;
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let after_navigation = (request == Request::SelectionChangedWhileWaiting).then(|| {
+            let reader = reader.clone();
+            let token = token.clone();
+            let scope = scope.clone();
+            Box::new(move || {
+                reader.fixture_require_idle_gate()?;
+                SelectedAdmission::with_gates(&[&reader], |store| {
+                    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                    let mut record = snapshot
+                        .selected_records
+                        .iter()
+                        .find(|e| e.revision_id == binding_revision)
+                        .unwrap()
+                        .clone();
+                    record.parents = BTreeSet::from([record.revision_id]);
+                    record.revision_id = Uuid::new_v4();
+                    record.operation_id = Uuid::new_v4();
+                    store.commit_selected(&token, Uuid::new_v4(), vec![record], BTreeMap::new())?;
+                    Ok(())
+                })
+            }) as Box<dyn FnOnce() -> Result<()>>
+        });
         let result = crate::workflow::bound_writer_fixture(
             reader.clone(),
             policy,
             token.clone(),
             f.document,
             &[source, target],
-            request != Request::Unconfirmed,
+            (request != Request::Unconfirmed, after_navigation),
             |observed| InstalledModel {
                 observed,
                 target,
@@ -945,6 +969,16 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             },
         );
         let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        if request == Request::SelectionChangedWhileWaiting {
+            let error = result.expect_err("stale selection was accepted");
+            assert!(
+                format!("{error:#}").contains("Reader registered document changed"),
+                "{error:#}"
+            );
+            assert_eq!(calls.get(), 0);
+            assert_ne!(snapshot.token, token, "{error:#}");
+            break;
+        }
         if request == Request::MalformedReader {
             let error = result.expect_err("malformed reading was accepted");
             assert!(format!("{error:#}").contains("bound Reader question header absent"));
@@ -1210,7 +1244,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             token,
             document,
             &pages,
-            true,
+            (true, None),
             |observation| ReaderModel {
                 observation,
                 calls: calls.clone(),
@@ -1289,13 +1323,43 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         |_| panic!("unexpected transport"),
     )?;
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let race_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let race = {
+        let reader = reader.clone();
+        let token = token.clone();
+        let race_seen = race_seen.clone();
+        move || {
+            reader.fixture_require_idle_gate()?;
+            let snapshot = reader
+                .writer_store()
+                .selected_snapshot(token.scope(), MAX_ITEMS)?
+                .unwrap();
+            let mut manifest = snapshot.transaction.selected;
+            manifest.transaction_id = Uuid::new_v4();
+            let competing = crate::storage::selection::SelectionChange {
+                operation: Uuid::new_v4(),
+                accepted_base_sha256: digest(b"competing selected activation"),
+                selected: manifest,
+                retained: vec![],
+            };
+            let error = reader
+                .activate(&token, competing, BTreeMap::new())
+                .expect_err("effect pin allowed a selection replacement");
+            assert!(
+                format!("{error:#}").contains("active native effect"),
+                "{error:#}"
+            );
+            race_seen.set(true);
+            Ok(())
+        }
+    };
     crate::workflow::bound_writer_fixture(
         reader,
         policy,
         token,
         document,
         &prior_order,
-        true,
+        (true, Some(Box::new(race))),
         |observation| ReaderModel {
             observation,
             calls: calls.clone(),
@@ -1305,6 +1369,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         },
     )?;
     assert_eq!(calls.get(), 2);
+    assert!(race_seen.get());
     let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
     let middle_binding = snapshot
         .selected_records
@@ -1342,7 +1407,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             token,
             document,
             &uncertain_order,
-            false,
+            (false, None),
             |observation| ReaderModel {
                 observation,
                 calls: calls.clone(),
@@ -1368,6 +1433,92 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             uncertain_order.push(Uuid::from_bytes(*insertion.target.as_bytes()));
         }
     }
-    drop((store, storage));
+
+    let recovery_source = Uuid::new_v4();
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let fail_publication = {
+        let store = store.clone();
+        move || store.set_fault(crate::storage::Fault::BeforeActivation)
+    };
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let selected = std::rc::Rc::new(std::cell::Cell::new(None));
+    let failed = crate::workflow::bound_writer_fixture(
+        reader,
+        policy,
+        token.clone(),
+        document,
+        &[recovery_source],
+        (true, Some(Box::new(fail_publication))),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: selected.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    );
+    assert!(failed.is_err());
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+        token
+    );
+    let attempts = crate::workflow::resident_client::attempts(&store)?;
+    let acknowledged = attempts.last().context("acknowledged insertion absent")?;
+    let Some(remarkable_open_sdk::native_adapter::Reply::InsertionObserved { target, .. }) =
+        &acknowledged.reply
+    else {
+        panic!("binding publication fault discarded the native acknowledgment");
+    };
+    let recovery_target = Uuid::from_bytes(*target.page.as_bytes());
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, recovered_token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path,
+        &reader,
+        Instant::now(),
+        group_binding,
+        |_| panic!("unexpected transport"),
+    )?;
+    assert_eq!(recovered_token, token);
+    crate::workflow::bound_writer_fixture(
+        reader.clone(),
+        policy,
+        recovered_token,
+        document,
+        &[recovery_source, recovery_target],
+        (true, None),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: selected.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    )?;
+    assert_eq!(selected.get(), Some(recovery_target));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        crate::workflow::resident_client::attempts(&store)?.len(),
+        attempts.len()
+    );
+    let reopened = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    assert!(
+        matches!(reader.inspect_buddy_binding(&reopened.token, acknowledged.conversation, document, recovery_target)?,
+        crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding)
+            if binding.receipt().operation.as_bytes() == acknowledged.request.frame().operation.0.as_bytes())
+    );
+    drop((reader, store, storage));
     Ok(())
 }

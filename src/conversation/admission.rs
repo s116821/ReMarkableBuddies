@@ -64,12 +64,27 @@ impl SelectedAdmission {
             _ => anyhow::bail!("selected Reader mode unsupported"),
         }
     }
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn fixture_require_idle_gate(&self) -> Result<()> {
+        self.gate.try_lock().map(|_| ()).map_err(|_| {
+            anyhow::anyhow!("selected document gate held while awaiting navigation confirmation")
+        })
+    }
+
     /// Acquire one ordered domain set. Caller revalidates its charged snapshots
     /// inside the callback and must not reacquire any participating admission.
     pub(crate) fn with_gates<T>(
         admissions: &[&Self],
         operation: impl FnOnce(&Store) -> Result<T>,
     ) -> Result<T> {
+        let _guards = Self::lock_gates(admissions)?;
+        operation(&admissions[0].store)
+    }
+
+    /// Retain one ordered admission set through a synchronous input handoff.
+    pub(crate) fn lock_gates<'a>(
+        admissions: &[&'a Self],
+    ) -> Result<Vec<std::sync::MutexGuard<'a, ()>>> {
         let first = admissions.first().context("empty selected admission set")?;
         let mut ordered = BTreeMap::new();
         for admission in admissions {
@@ -82,7 +97,7 @@ impl SelectedAdmission {
             ordered.insert(admission.scope.key_sha256.as_str(), admission);
         }
         let mut guards = Vec::with_capacity(ordered.len());
-        for admission in ordered.values() {
+        for &admission in ordered.values() {
             guards.push(
                 admission
                     .gate
@@ -90,7 +105,7 @@ impl SelectedAdmission {
                     .map_err(|_| anyhow::anyhow!("domain admission unavailable"))?,
             );
         }
-        operation(&first.store)
+        Ok(guards)
     }
     /// Read evidence from one current selection; never returns effect authority.
     /// Token counting happens after admission is released, so replacement cannot

@@ -102,49 +102,57 @@ pub(in crate::workflow) fn open_using(
     let source = capture.notebook_source().0;
     let mut reads = policy.reads(ReaderPhase::Acquisition)?;
     let [catalog, preference] = policy.gates();
-    SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+    let gates = [reader, catalog, preference];
+    let Some((binding, history)) = SelectedAdmission::with_gates(&gates, |store| {
         policy.verify_locked(store, reader, token, &mut reads)?;
         policy.require_acquisition_time()?;
-        let Some((binding, history)) =
-            reader.selected_successor_locked(store, token, source, &mut reads)?
-        else {
-            return Ok(None);
-        };
-        let Some(mut backend) = output(owner)? else {
-            return Ok(None);
-        };
-        let page = remarkable_open_sdk::Uuid::parse(&binding.receipt().observed_page.to_string())
-            .context("invalid bound neighbor ID")?;
-        let target = owner.open_selected_neighbor(
-            health,
-            backend.as_mut(),
-            source,
-            PageKey {
-                document: source.page().document,
-                page,
-            },
-            policy.acquisition_deadline(),
-        )?;
-        policy.verify_locked(store, reader, token, &mut reads)?;
-        let history = if history.is_empty() {
-            None
-        } else {
-            let transcript =
-                serde_json::to_string(&crate::conversation::receiving::model_history(&history))?;
-            ensure!(
-                transcript.len() <= 64 * 1024,
-                "selected Reader transcript exceeds bound"
-            );
-            Some(format!(
-                "Previous turns are conversation context only. Use the current request and source as authority.\nPRIOR_CONVERSATION: {transcript}"
-            ))
-        };
-        Ok(Some(Opened {
-            binding,
-            target,
-            history,
-        }))
-    })
+        reader.selected_successor_locked(store, token, source, &mut reads)
+    })?
+    else {
+        return Ok(None);
+    };
+    let Some(mut backend) = output(owner)? else {
+        return Ok(None);
+    };
+    let page = remarkable_open_sdk::Uuid::parse(&binding.receipt().observed_page.to_string())
+        .context("invalid bound neighbor ID")?;
+    let target = owner.open_selected_neighbor(
+        health,
+        backend.as_mut(),
+        source,
+        PageKey {
+            document: source.page().document,
+            page,
+        },
+        policy.acquisition_deadline(),
+        &mut || {
+            let guard = SelectedAdmission::lock_gates(&gates)?;
+            policy.verify_locked(reader.writer_store(), reader, token, &mut reads)?;
+            policy.require_acquisition_time()?;
+            Ok(guard)
+        },
+    )?;
+    SelectedAdmission::with_gates(&gates, |store| {
+        policy.verify_locked(store, reader, token, &mut reads)
+    })?;
+    let history = if history.is_empty() {
+        None
+    } else {
+        let transcript =
+            serde_json::to_string(&crate::conversation::receiving::model_history(&history))?;
+        ensure!(
+            transcript.len() <= 64 * 1024,
+            "selected Reader transcript exceeds bound"
+        );
+        Some(format!(
+            "Previous turns are conversation context only. Use the current request and source as authority.\nPRIOR_CONVERSATION: {transcript}"
+        ))
+    };
+    Ok(Some(Opened {
+        binding,
+        target,
+        history,
+    }))
 }
 
 impl Opened {
