@@ -199,7 +199,7 @@ pub(crate) fn follow_up(
     progress()?;
     let snapshot = memory
         .map(|(provider, document, now)| {
-            crate::memory::receiving::OrdinarySnapshot::query_reader(
+            crate::memory::receiving::OrdinarySnapshot::query(
                 provider,
                 ledger.store(),
                 request,

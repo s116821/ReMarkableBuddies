@@ -342,6 +342,9 @@ impl Provider for ViewProvider {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("fixture query failed"))
     }
+    fn query_for_reader(&self, _: &memory::Query) -> anyhow::Result<memory::QueryResult> {
+        anyhow::bail!("Writer must not use the Reader-specific provider hook")
+    }
 }
 
 #[test]
@@ -621,6 +624,198 @@ fn ordinary_memory_actual_command_enriches_but_export_ignores_selected_configura
     assert_eq!(captured.len(), 2);
     assert!(!captured[1].to_string().contains("command-canary"));
     assert!(!captured[1].to_string().contains("ASSOCIATIVE_MEMORY"));
+}
+
+#[test]
+fn configured_writer_omits_only_memory_from_explicitly_removed_history() -> anyhow::Result<()> {
+    use remarkable_reader_buddy::conversation::{BindingReceipt, SourceObservation};
+
+    let local = Local::new();
+    let (ledger, conversation) = local.ledger();
+    let removed = Uuid::new_v4();
+    ledger.create(removed, Uuid::new_v4(), 1)?;
+    let former_request = request(removed);
+    let original = writer::run(
+        &ledger,
+        &mut Capture::default(),
+        &former_request,
+        &preference(),
+        &mut || false,
+    );
+    assert_eq!(original.status, Status::Generated);
+    let source = ledger
+        .inspect(removed, false)?
+        .into_iter()
+        .find_map(|record| match record {
+            Record::NormalizedText(source) => Some(source.id),
+            _ => None,
+        })
+        .expect("former conversation source");
+    let document = document(&former_request);
+    let source_page = Uuid::new_v4();
+    let buddy_page = Uuid::new_v4();
+    let binding = Ledger::binding_id(document, buddy_page);
+    let operation = Uuid::new_v4();
+    ledger.bind(
+        operation,
+        ledger.expected(Namespace::Conversation, removed)?,
+        ledger.expected(Namespace::Conversation, binding)?,
+        BindingReceipt {
+            operation,
+            conversation: removed,
+            request_fingerprint: "synthetic request".into(),
+            adapter_fingerprint: "synthetic adapter".into(),
+            source: SourceObservation {
+                document,
+                page: source_page,
+                session: "synthetic session".into(),
+                visit: "synthetic visit".into(),
+                content_revision: None,
+                order_revision: None,
+                capability_revision: "synthetic profile".into(),
+                evidence_procedure: "synthetic".into(),
+            },
+            intended_target: Some(buddy_page),
+            observed_document: document,
+            observed_page: buddy_page,
+            expected_order: vec![source_page],
+            observed_order: vec![source_page, buddy_page],
+            persisted_revision: "synthetic revision".into(),
+            observed_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?,
+            evidence_origin: "synthetic".into(),
+            acquisition: Default::default(),
+        },
+    )?;
+
+    let profile = Uuid::new_v4();
+    let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
+    let mut keys = Vec::new();
+    for (claim, value, conversation, source) in [
+        ("study notes direct", "direct-canary", Some(removed), None),
+        (
+            "study notes source",
+            "source-only-canary",
+            None,
+            Some(source),
+        ),
+        (
+            "study notes convention",
+            "removed-conflict-canary",
+            Some(removed),
+            None,
+        ),
+        ("study notes convention", "independent-canary", None, None),
+    ] {
+        let key = memory::Key {
+            profile,
+            scope: memory::Scope::Global,
+            fact: Uuid::new_v4(),
+        };
+        memory.put(memory::Mutation {
+            operation: Uuid::new_v4(),
+            expected: Default::default(),
+            fact: memory::Fact {
+                key: key.clone(),
+                claim: claim.into(),
+                value: value.into(),
+                subject: "study notes".into(),
+                tags: vec!["study".into()],
+                provenance: memory::Provenance {
+                    basis: memory::Basis::UserConfirmed,
+                    description: "Synthetic Writer provenance".into(),
+                    conversation,
+                    turn: None,
+                    source,
+                },
+                confidence_basis_points: 9000,
+                observed_ms: 1,
+                expires_ms: None,
+            },
+        })?;
+        keys.push(key);
+    }
+    drop(memory);
+    drop(ledger);
+
+    let api = Api::new(
+        (0..3)
+            .map(|_| reply("# Notes\n\nx = 7 (page 1)."))
+            .collect(),
+    );
+    let config = remarkable_reader_buddy::config::Config {
+        model: Some("fixture-model".into()),
+        base_url: Some(api.origin.clone()),
+        paths: StorePaths {
+            data: local.0.join("data"),
+            cache: local.0.join("cache"),
+            credentials: local.0.join("credentials"),
+        },
+        memory: memory::Configuration {
+            enabled: true,
+            profile: Some(profile),
+            selection: None,
+        },
+        ..Default::default()
+    };
+    let config_path = local.0.join("config.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    // A page-only deletion leaves this conversation and binding live.
+    let mut writer_request = request(conversation);
+    let before = invoke(&config_path, &writer_request, true);
+    assert_eq!(before["status"], "generated");
+    let before_prompt = api.requests.lock().unwrap()[0].to_string();
+    assert!(before_prompt.contains("direct-canary"));
+    assert!(before_prompt.contains("source-only-canary"));
+    assert!(!before_prompt.contains("independent-canary"));
+
+    let ledger = Ledger::new(local.open());
+    assert!(!ledger.inspect(removed, false)?.is_empty());
+    ledger.delete(
+        removed,
+        Uuid::new_v4(),
+        ledger.expected(Namespace::Conversation, removed)?,
+        Some(ledger.expected(Namespace::Conversation, binding)?),
+    )?;
+    let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
+    for key in keys {
+        assert_eq!(memory.inspect(&key)?.len(), 1);
+    }
+    drop(memory);
+    drop(ledger);
+
+    let Request::Generate { operation, .. } = &mut writer_request else {
+        unreachable!()
+    };
+    *operation = Uuid::new_v4();
+    let generation = invoke(&config_path, &writer_request, true);
+    assert_eq!(generation["status"], "generated");
+    let refinement = Request::Refine {
+        conversation,
+        draft: Uuid::parse_str(generation["draft"].as_str().unwrap())?,
+        operation: Uuid::new_v4(),
+        request: "Refine the study notes.".into(),
+    };
+    assert_eq!(
+        invoke(&config_path, &refinement, true)["status"],
+        "generated"
+    );
+    let captured = api.requests.lock().unwrap();
+    assert_eq!(captured.len(), 3);
+    for request in &captured[1..] {
+        let prompt = request.to_string();
+        assert!(prompt.contains("independent-canary"));
+        for removed in [
+            "direct-canary",
+            "source-only-canary",
+            "removed-conflict-canary",
+        ] {
+            assert!(!prompt.contains(removed));
+        }
+    }
+    Ok(())
 }
 
 #[test]
