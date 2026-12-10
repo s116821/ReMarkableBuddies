@@ -68,6 +68,7 @@ impl AppendClaim {
         source: &ReaderFacts,
         source_scene_sha256: &str,
         after_deleted: Option<Uuid>,
+        operation: Option<Uuid>,
     ) -> Self {
         let page = source.page();
         Self {
@@ -76,7 +77,7 @@ impl AppendClaim {
                 document: Uuid::from_bytes(*page.document.as_bytes()),
                 source_page: Uuid::from_bytes(*page.page.as_bytes()),
                 source_scene_sha256: source_scene_sha256.to_owned(),
-                operation: Some(Uuid::new_v4()),
+                operation: Some(operation.unwrap_or_else(Uuid::new_v4)),
             },
             state: Cell::new(ClaimState::Unattempted),
         }
@@ -154,12 +155,14 @@ pub(crate) fn retained_operation(
 }
 
 #[cfg(test)]
-pub(crate) fn fixture_dispatch_claim(
-    data: &Path,
-    source: &ReaderFacts,
-    after_deleted: Option<Uuid>,
-) -> Result<Uuid> {
-    let claim = AppendClaim::new(data, source, &crate::storage::digest(b"ink"), after_deleted);
+pub(crate) fn fixture_dispatch_claim(data: &Path, source: StockAppendSource<'_>) -> Result<Uuid> {
+    let claim = AppendClaim::new(
+        data,
+        source.facts,
+        &crate::storage::digest(b"ink"),
+        source.after_deleted,
+        source.operation,
+    );
     claim.before_first_dispatch(|| Ok(()))?;
     claim.source.operation.context("fixture operation missing")
 }
@@ -220,6 +223,7 @@ pub(crate) fn append(
     let StockAppendSource {
         facts: source,
         after_deleted,
+        operation,
     } = source;
     let page = source.page();
     ensure!(
@@ -231,6 +235,7 @@ pub(crate) fn append(
         source,
         source_scene_sha256,
         after_deleted,
+        operation,
     ));
     let operation = claim
         .source
@@ -556,7 +561,7 @@ mod tests {
         assert_eq!((downs, releases), (0, 0));
         assert!(!path.exists());
 
-        let unstarted = AppendClaim::new(&root.0, &source, SAVED_INK, None);
+        let unstarted = AppendClaim::new(&root.0, &source, SAVED_INK, None, None);
         assert!(unstarted
             .before_first_dispatch(|| anyhow::bail!("expired at dispatch boundary"))
             .unwrap_err()
@@ -625,7 +630,7 @@ mod tests {
             source,
             end,
             &mut live,
-            Rc::new(AppendClaim::new(data, source, SAVED_INK, None)),
+            Rc::new(AppendClaim::new(data, source, SAVED_INK, None, None)),
             |_, _, claim| {
                 let mut swipe = Swipe::new(end, Some(Rc::clone(&claim)));
                 let down = swipe.write(false, || {

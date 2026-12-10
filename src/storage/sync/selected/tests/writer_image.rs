@@ -1299,6 +1299,130 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
             path,
         })
     };
+    for confirms_append in [true, false] {
+        let Setup {
+            mut store,
+            document,
+            group_binding,
+            storage,
+            scope,
+            path,
+        } = setup()?;
+        let source = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let selected = std::rc::Rc::new(std::cell::Cell::new(Some(target)));
+        let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
+        let original_order = [source];
+        let after_order = [source, target];
+        let fixtures: &[&[Uuid]] = if confirms_append {
+            &[&original_order]
+        } else {
+            &[&original_order, &after_order]
+        };
+        for (round, pages) in fixtures.iter().enumerate() {
+            let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+            let (policy, token) = ReaderPreferences::from_binding(
+                store.clone(),
+                path.clone(),
+                &reader,
+                Instant::now(),
+                group_binding.clone(),
+                |_| panic!("unexpected transport"),
+            )?;
+            let result = crate::workflow::stock_first_fixture(
+                reader,
+                policy,
+                token,
+                document,
+                pages,
+                crate::workflow::StockFirstFixture {
+                    target,
+                    confirms_append,
+                },
+                Some(crate::workflow::FirstAnswerFixture {
+                    writes: writes.clone(),
+                    saved: Some(Default::default()),
+                }),
+                |observation| ReaderModel {
+                    observation,
+                    calls: calls.clone(),
+                    selected: selected.clone(),
+                    follow_up: false,
+                    prior_outcome: Outcome::Completed,
+                    parts: Vec::new(),
+                },
+            );
+            if confirms_append {
+                result.context("selected stock append must open its assigned page")?;
+            } else {
+                let error = result.expect_err("unconfirmed stock append was accepted");
+                let expected = if round == 0 {
+                    "resident output source/order changed"
+                } else {
+                    "already has stock append work"
+                };
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+            }
+            let paths = store.paths.clone();
+            drop(store);
+            store = Arc::new(Store::open(paths)?);
+            assert!(crate::workflow::resident_client::attempts(&store)?.is_empty());
+            assert_eq!(
+                std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
+                1
+            );
+            let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+            if confirms_append {
+                assert_eq!(calls.get(), 2);
+                assert_eq!(
+                    writes.borrow().as_slice(),
+                    ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n"]
+                );
+                let binding = snapshot
+                    .selected_records
+                    .iter()
+                    .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                        Record::Binding(binding) if binding.receipt.source.page == source => {
+                            Some(binding)
+                        }
+                        _ => None,
+                    })
+                    .context("reopened shared stock binding absent")?;
+                assert_eq!(binding.receipt.expected_order, original_order);
+                assert_eq!(binding.receipt.observed_order, after_order);
+                assert_eq!(binding.receipt.observed_page, target);
+                let key = remarkable_open_sdk::PageKey {
+                    document: remarkable_open_sdk::Uuid::parse(&document.to_string()).unwrap(),
+                    page: remarkable_open_sdk::Uuid::parse(&source.to_string()).unwrap(),
+                };
+                let facts =
+                    remarkable_open_sdk::native_adapter::ReaderFacts::new(key, vec![key.page])
+                        .map_err(|error| anyhow::anyhow!("stock fixture facts: {error:?}"))?;
+                assert_eq!(
+                    crate::device::stock_notebook::retained_operation(
+                        &store.paths.data,
+                        &facts,
+                        None
+                    )?,
+                    Some(Some(binding.receipt.operation))
+                );
+                let records = SelectedDomainProjection::from_snapshot(&snapshot)?
+                    .inspect(binding.conversation)?;
+                assert!(records.iter().any(|record| matches!(record, Record::Turn(turn)
+                    if turn.role == Role::Assistant
+                        && turn.outcome == Outcome::Completed
+                        && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == target))));
+            } else {
+                assert_eq!(calls.get(), 0);
+                assert!(writes.borrow().is_empty());
+                assert_eq!(snapshot.token, accepted);
+            }
+        }
+        drop((store, storage));
+    }
+
     let Setup {
         mut store,
         document,
