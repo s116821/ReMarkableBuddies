@@ -970,6 +970,32 @@ impl NativeOutputBackend {
         Ok(display)
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    fn stock_blank_evidence(
+        &self,
+        target: &ReaderFacts,
+        pixels: &[u8],
+        operation: Uuid,
+    ) -> Result<NewPageEvidence<'static>> {
+        ensure!(
+            self.uses_stock_notebook_navigation()?
+                && self.pin.new_page_display() == DisplayFormat::Unified,
+            "live stock Blank page requires installed unified notebook output"
+        );
+        Ok(NewPageEvidence::LiveStockBlank {
+            revision: Self::live_stock_revision(
+                Path::new(NATIVE_ROOT),
+                self.original
+                    .as_ref()
+                    .context("stock source unavailable at binding")?,
+                target,
+                (0, 0),
+                pixels,
+            )?,
+            operation,
+        })
+    }
+
     fn binding_receipt(
         &self,
         conversation: Uuid,
@@ -1256,6 +1282,19 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn selected_stock_first_page_receipt(
+        &self,
+        conversation: Uuid,
+        target: &ReaderFacts,
+        png: &[u8],
+        operation: Uuid,
+    ) -> Result<BindingReceipt> {
+        let evidence = self.stock_blank_evidence(target, png, operation)?;
+        self.binding_receipt(conversation, target, evidence)
+            .map(|(receipt, _)| receipt)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn watch_reader_save(
         &self,
         runtime: &RuntimeIdentity,
@@ -1300,23 +1339,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
     ) -> Result<()> {
         self.pin.current()?;
         let evidence = if let Some((pixels, operation)) = stock_capture {
-            ensure!(
-                self.uses_stock_notebook_navigation()?
-                    && self.pin.new_page_display() == DisplayFormat::Unified,
-                "live stock Blank page requires installed unified notebook output"
-            );
-            NewPageEvidence::LiveStockBlank {
-                revision: Self::live_stock_revision(
-                    Path::new(NATIVE_ROOT),
-                    self.original
-                        .as_ref()
-                        .context("stock source unavailable at binding")?,
-                    target,
-                    (0, 0),
-                    pixels,
-                )?,
-                operation,
-            }
+            self.stock_blank_evidence(target, pixels, operation)?
         } else {
             NewPageEvidence::Saved {
                 allow_unwritten: true,

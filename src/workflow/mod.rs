@@ -43,7 +43,7 @@ pub(crate) use resident_source::tests::fresh_receiver_fixture;
 #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) use resident_source::tests::{
     bound_writer_fixture, bound_writer_fixture_using, ordinary_pdf_receiver_fixture,
-    FirstAnswerFixture, OrdinaryPdfFixtureRounds,
+    stock_first_fixture, FirstAnswerFixture, OrdinaryPdfFixtureRounds, StockFirstFixture,
 };
 
 #[cfg(target_os = "linux")]

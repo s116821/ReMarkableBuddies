@@ -3821,8 +3821,11 @@ fn check_ordinary_submissions(
                 } else {
                     Some(crate::device::stock_notebook::fixture_dispatch_claim(
                         &ledger.store().paths.data,
-                        &source_facts,
-                        predecessor,
+                        StockAppendSource {
+                            facts: &source_facts,
+                            after_deleted: predecessor,
+                            operation: None,
+                        },
                     )?)
                 };
                 if deletion == StockOpening::UncertainAppend {
@@ -3969,8 +3972,11 @@ fn check_ordinary_submissions(
             if deletion_case == Some(StockOpening::RestoredLocalAttempt) {
                 crate::device::stock_notebook::fixture_dispatch_claim(
                     &store.paths.data,
-                    &source_facts,
-                    None,
+                    StockAppendSource {
+                        facts: &source_facts,
+                        after_deleted: None,
+                        operation: None,
+                    },
                 )?;
             }
         }

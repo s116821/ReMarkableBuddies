@@ -1697,6 +1697,60 @@ impl ResidentSourceOwner {
         Ok(())
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    fn append_stock_page(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        source: StockAppendSource<'_>,
+        data: &std::path::Path,
+        runtime: &RuntimeIdentity,
+        end: Instant,
+    ) -> Result<(ReaderFacts, crate::storage::Uuid)> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::{native_adapter::InsertAfter, PageKey};
+
+        admitted_progress(end, || self.progress(health))?;
+        let original = source.facts;
+        let input = self.input.take().context("stock navigation guard absent")?;
+        let (input, target, operation) = match backend.append_stock_notebook(
+            input,
+            source,
+            data,
+            runtime,
+            end,
+            &mut StockNotebookRequest {
+                owner: self,
+                health,
+                end,
+            },
+        ) {
+            Ok(completion) => completion,
+            // The normal iteration teardown releases this request.
+            Err(error) if error.is::<StockSwipeBeforeDispatch>() => return Err(error),
+            Err(error) => {
+                self.fatal = true;
+                health.poison();
+                return Err(error);
+            }
+        };
+        self.input = Some(input);
+        let expected = ReaderFacts::new(
+            PageKey {
+                document: original.page().document,
+                page: target,
+            },
+            InsertAfter {
+                source: original.clone(),
+                target,
+            }
+            .expected_after_order(),
+        )
+        .map_err(|error| anyhow::anyhow!("stock target facts: {error:?}"))?;
+        exact(&self.output_observe(health, end)?, &expected)?;
+        Ok((expected, operation))
+    }
+
     fn output_observe(&mut self, health: &mut ServiceHealth, end: Instant) -> Result<ReaderFacts> {
         self.output_observe_with(health, end, None)
     }
@@ -2741,49 +2795,18 @@ impl ResidentSourceOwner {
                         return Ok(Err(Outcome::Unavailable));
                     }
                     before_effect()?;
-                    admitted_progress(end, || self.progress(health))?;
-                    let input = self.input.take().context("stock navigation guard absent")?;
-                    let (input, target, operation) = match backend.append_stock_notebook(
-                        input,
+                    let (expected, operation) = self.append_stock_page(
+                        health,
+                        backend,
                         StockAppendSource {
                             facts: &original,
                             after_deleted,
+                            operation: None,
                         },
                         &ledger.store().paths.data,
                         &runtime,
                         end,
-                        &mut StockNotebookRequest {
-                            owner: self,
-                            health,
-                            end,
-                        },
-                    ) {
-                        Ok(completion) => completion,
-                        Err(error) if error.is::<StockSwipeBeforeDispatch>() => {
-                            // The normal iteration teardown releases this request.
-                            // A distinct hold may use a fresh input observer.
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            self.fatal = true;
-                            health.poison();
-                            return Err(error);
-                        }
-                    };
-                    self.input = Some(input);
-                    let expected = ReaderFacts::new(
-                        PageKey {
-                            document: original.page().document,
-                            page: target,
-                        },
-                        InsertAfter {
-                            source: original.clone(),
-                            target,
-                        }
-                        .expected_after_order(),
-                    )
-                    .map_err(|error| anyhow::anyhow!("stock target facts: {error:?}"))?;
-                    exact(&self.output_observe(health, end)?, &expected)?;
+                    )?;
                     return Ok(Ok(PlacedOutput {
                         target: expected,
                         runtime,
@@ -4685,6 +4708,63 @@ pub(crate) mod tests {
         first_answer: Option<FirstAnswerFixture>,
         model: impl FnOnce(PathBuf) -> E,
     ) -> Result<()> {
+        bound_writer_fixture_inner(
+            reader,
+            policy,
+            token,
+            document,
+            pages,
+            navigation,
+            first_answer,
+            None,
+            model,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) struct StockFirstFixture {
+        pub target: ConversationId,
+        pub confirms_append: bool,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stock_first_fixture<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: &[ConversationId],
+        stock: StockFirstFixture,
+        first_answer: Option<FirstAnswerFixture>,
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        bound_writer_fixture_inner(
+            reader,
+            policy,
+            token,
+            document,
+            pages,
+            (true, None),
+            first_answer,
+            Some(stock),
+            model,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[allow(clippy::too_many_arguments)]
+    fn bound_writer_fixture_inner<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: &[ConversationId],
+        navigation: (bool, Option<AfterNavigation>),
+        first_answer: Option<FirstAnswerFixture>,
+        stock: Option<StockFirstFixture>,
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
         use super::super::selected_resident_reader::{
             bound, finish_selected_request, first, verify_acquisition, wait_for_release_using,
         };
@@ -4703,10 +4783,14 @@ pub(crate) mod tests {
         native.declare_source_order(pages);
         let position = native.successor_position();
         let (observation, _) = native.opened_page_probe();
-        let mode = match (pages.len(), confirm_target, has_prior) {
-            (1, false, false) => "reconnect-source-handoff-current-applied-indeterminate",
-            (_, true, _) | (_, _, true) => "reconnect-source-handoff-open-first-bound-notebook",
-            (_, false, false) => "reconnect-source-handoff",
+        let mode = if stock.is_some() {
+            "reconnect-source-handoff-open-first-stock-notebook"
+        } else {
+            match (pages.len(), confirm_target, has_prior) {
+                (1, false, false) => "reconnect-source-handoff-current-applied-indeterminate",
+                (_, true, _) | (_, _, true) => "reconnect-source-handoff-open-first-bound-notebook",
+                (_, false, false) => "reconnect-source-handoff",
+            }
         };
         let runtime = native.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
         let profile = InstalledReaderSelection::fixture_for_installed_output(
@@ -4753,7 +4837,34 @@ pub(crate) mod tests {
                     verify_acquisition(&policy, &reader, &token)
                 })
                 .context("acquire the bound sender source")?;
+            let stock_root = position.with_file_name("shared-stock-scenes");
+            let source = capture.notebook_source().0;
+            let ink = include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm");
+            let scene = stock_root
+                .join(source.page().document.to_string())
+                .join(format!("{}.rm", source.page().page));
+            if stock.is_some() {
+                super::super::resident_output::development::test_unwritten_notebook_revision(
+                    &stock_root,
+                    source,
+                )?;
+                std::fs::write(&scene, ink)?;
+            }
             let probe = || RecognitionProbe {
+                stock_notebook_page: stock.as_ref().map(|stock| {
+                    let target = Uuid::parse(&stock.target.to_string()).unwrap();
+                    let observed_order = stock.confirms_append.then(|| {
+                        let mut order = source.order().to_vec();
+                        order.push(target);
+                        order
+                    });
+                    StockNotebookProbe {
+                        selection: observation.with_file_name("stock-assigned-page"),
+                        target,
+                        observed_order,
+                    }
+                }),
+                ordinary_source_fixture: stock.as_ref().map(|_| stock_root.clone()),
                 successor: Some(SuccessorProbe {
                     position: position.clone(),
                     interrupt_restore: false,
@@ -4778,6 +4889,25 @@ pub(crate) mod tests {
                     )
                     .context("open the selected first conversation")?,
                 };
+            if let Some(stock) = &stock {
+                assert_eq!(std::fs::read(&scene)?.as_slice(), ink);
+                let projection = crate::conversation::SelectedDomainProjection::from_snapshot(
+                    &store
+                        .selected_snapshot(reader.scope(), crate::storage::MAX_ITEMS)?
+                        .context("shared first-page snapshot absent")?,
+                )?;
+                let Some((_, Some(crate::conversation::Record::Binding(binding)))) = projection
+                    .head(
+                        Namespace::Conversation,
+                        Ledger::binding_id(document, stock.target),
+                    )
+                else {
+                    anyhow::bail!("stock binding must commit before model work");
+                };
+                assert!(store
+                    .selected_receipt(reader.scope(), binding.receipt.operation)?
+                    .is_some());
+            }
             opened
                 .receive(
                     &mut workflow,
@@ -5223,6 +5353,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         admitted_session: Option<String>,
         #[cfg(feature = "installed-resident-output")]
+        admitted_profile: Option<String>,
+        #[cfg(feature = "installed-resident-output")]
         report_binding_session: bool,
         #[cfg(feature = "installed-resident-output")]
         book_edit_on_navigation: Option<PathBuf>,
@@ -5445,6 +5577,52 @@ pub(crate) mod tests {
 
     #[cfg(feature = "installed-resident-output")]
     impl RecognitionProbe {
+        fn selected_fixture_receipt(
+            &self,
+            conversation: ConversationId,
+            operation: ConversationId,
+            source: &ReaderFacts,
+            target: &ReaderFacts,
+            request_fingerprint: String,
+            persisted_revision: String,
+        ) -> Result<crate::conversation::BindingReceipt> {
+            use crate::conversation::{BindingAcquisition, BindingReceipt, SourceObservation};
+            let stored = |uuid: Uuid| ConversationId::from_bytes(*uuid.as_bytes());
+            let document = stored(target.page().document);
+            let page = stored(target.page().page);
+            Ok(BindingReceipt {
+                operation,
+                conversation,
+                request_fingerprint,
+                adapter_fingerprint: "installed output fixture".into(),
+                source: SourceObservation {
+                    document,
+                    page: stored(source.page().page),
+                    session: self
+                        .admitted_session
+                        .clone()
+                        .context("fixture runtime absent")?,
+                    visit: operation.to_string(),
+                    content_revision: None,
+                    order_revision: None,
+                    capability_revision: self
+                        .admitted_profile
+                        .clone()
+                        .context("fixture profile absent")?,
+                    evidence_procedure: "installed output fixture".into(),
+                },
+                intended_target: Some(page),
+                observed_document: document,
+                observed_page: page,
+                expected_order: source.order().iter().copied().map(stored).collect(),
+                observed_order: target.order().iter().copied().map(stored).collect(),
+                persisted_revision,
+                observed_ms: 1,
+                evidence_origin: "installed-native-guarded-v1".into(),
+                acquisition: BindingAcquisition::Inserted,
+            })
+        }
+
         fn bind_fixture_page(
             &self,
             ledger: &Ledger,
@@ -5673,6 +5851,9 @@ pub(crate) mod tests {
         fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
             assert!(source.order().contains(&source.page().page));
             image::load_from_memory(png)?;
+            if self.stock_notebook_page.is_some() {
+                self.early_source = Some((source.clone(), Rc::new(RefCell::new(None))));
+            }
             Ok(())
         }
 
@@ -5683,53 +5864,52 @@ pub(crate) mod tests {
             target: &ReaderFacts,
             _recovered_png: Option<&[u8]>,
         ) -> Result<crate::conversation::BindingReceipt> {
-            use crate::conversation::{BindingAcquisition, BindingReceipt, SourceObservation};
-            let stored = |u: Uuid| ConversationId::from_bytes(*u.as_bytes());
             let frame = attempt.request.frame();
             let insertion = attempt
                 .possible_insertion()
                 .context("fixture insertion absent")?;
-            let document = stored(target.page().document);
-            let page = stored(target.page().page);
-            let operation = stored(frame.operation.0);
             assert!(
                 matches!(&attempt.reply, Some(Reply::InsertionObserved { target: observed, after_order })
                 if *observed == target.page() && after_order == target.order())
             );
-            Ok(BindingReceipt {
+            self.selected_fixture_receipt(
+                attempt.conversation,
+                ConversationId::from_bytes(*frame.operation.0.as_bytes()),
+                &insertion.source,
+                target,
+                crate::storage::digest(attempt.request.encoded()),
+                "fixture blank scene".into(),
+            )
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn selected_stock_first_page_receipt(
+            &self,
+            conversation: ConversationId,
+            target: &ReaderFacts,
+            png: &[u8],
+            operation: ConversationId,
+        ) -> Result<crate::conversation::BindingReceipt> {
+            let (source, _) = self
+                .early_source
+                .as_ref()
+                .context("fixture source absent")?;
+            let revision = super::super::resident_output::development::test_live_stock_revision(
+                self.ordinary_source_fixture
+                    .as_deref()
+                    .context("stock scenes absent")?,
+                source,
+                target,
+                png,
+            )?;
+            self.selected_fixture_receipt(
+                conversation,
                 operation,
-                conversation: attempt.conversation,
-                request_fingerprint: crate::storage::digest(attempt.request.encoded()),
-                adapter_fingerprint: "installed output fixture".into(),
-                source: SourceObservation {
-                    document,
-                    page: stored(insertion.source.page().page),
-                    session: self
-                        .admitted_session
-                        .clone()
-                        .context("fixture must bind with the current admitted runtime")?,
-                    visit: operation.to_string(),
-                    content_revision: None,
-                    order_revision: None,
-                    capability_revision: runtime_fingerprint(&frame.scope.runtime.profile_sha256),
-                    evidence_procedure: "installed output fixture".into(),
-                },
-                intended_target: Some(page),
-                observed_document: document,
-                observed_page: page,
-                expected_order: insertion
-                    .source
-                    .order()
-                    .iter()
-                    .copied()
-                    .map(stored)
-                    .collect(),
-                observed_order: target.order().iter().copied().map(stored).collect(),
-                persisted_revision: "fixture blank scene".into(),
-                observed_ms: 1,
-                evidence_origin: "installed-native-guarded-v1".into(),
-                acquisition: BindingAcquisition::Inserted,
-            })
+                source,
+                target,
+                crate::storage::digest(png),
+                revision,
+            )
         }
 
         #[cfg(feature = "installed-resident-output")]
@@ -5931,6 +6111,7 @@ pub(crate) mod tests {
             #[cfg(feature = "installed-resident-output")]
             {
                 self.admitted_session = Some(runtime_session(_runtime));
+                self.admitted_profile = Some(runtime_fingerprint(&_runtime.profile_sha256));
             }
             Ok(())
         }
@@ -6035,11 +6216,7 @@ pub(crate) mod tests {
             observation.progress()?;
             let probe = self.stock_notebook_page.as_ref().unwrap();
             assert_eq!(source.facts, &self.early_source.as_ref().unwrap().0);
-            let operation = crate::device::stock_notebook::fixture_dispatch_claim(
-                data,
-                source.facts,
-                source.after_deleted,
-            )?;
+            let operation = crate::device::stock_notebook::fixture_dispatch_claim(data, source)?;
             if let Some(order) = &probe.observed_order {
                 if let Some((path, content)) = &self.stock_content_after_append {
                     std::fs::write(path, content)?;

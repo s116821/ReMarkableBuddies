@@ -23,6 +23,7 @@ pub(super) fn open(
         .context("selected output profile unavailable")?;
     let backend = NativeOutputBackend::installed(installed, corner.clone())?;
     if !backend.supports_selected_notebook_source(source)? {
+        owner.require_no_stock_first_page_attempt(source)?;
         ensure!(
             owner.first_page_attempt(source)?.is_none(),
             "selected source has historical insertion work"

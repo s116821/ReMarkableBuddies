@@ -166,11 +166,12 @@ pub trait StockNotebookObservation {
     fn observe(&mut self, input: &mut RequestInput, end: Instant) -> Result<ReaderFacts>;
 }
 
-/// The captured source page and its previously deleted Buddy target, if any.
+/// The captured source, any deleted predecessor, and an already reserved operation.
 #[cfg(feature = "installed-resident-output")]
 pub struct StockAppendSource<'a> {
     pub facts: &'a ReaderFacts,
     pub after_deleted: Option<Uuid>,
+    pub operation: Option<Uuid>,
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -255,6 +256,17 @@ pub trait ResidentOutputBackend {
         _recovered_png: Option<&[u8]>,
     ) -> Result<crate::conversation::BindingReceipt> {
         anyhow::bail!("selected first-page receipt unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn selected_stock_first_page_receipt(
+        &self,
+        _conversation: Uuid,
+        _target: &ReaderFacts,
+        _png: &[u8],
+        _operation: Uuid,
+    ) -> Result<crate::conversation::BindingReceipt> {
+        anyhow::bail!("selected stock first-page receipt unavailable")
     }
 
     #[cfg(feature = "installed-resident-output")]
