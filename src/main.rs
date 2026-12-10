@@ -1247,6 +1247,7 @@ mod tests {
                 "simulate",
                 "source-cache-input",
                 "source-cache-operation",
+                "stock-notebook-reader",
                 "sync-mode-input",
                 "sync-mode-operation",
                 "trigger-corner",
@@ -1255,6 +1256,7 @@ mod tests {
         );
         let args = Args::try_parse_from(["reader-buddy"]).unwrap();
         assert!(!args.resident_stock_recovery);
+        assert!(!args.stock_notebook_reader);
         assert!(!args.handwriting);
         assert!(!args.handwriting_transcription);
         assert!(!args.inspect_conversations);
