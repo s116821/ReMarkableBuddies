@@ -3532,7 +3532,15 @@ fn check_ordinary_submissions(
                 ..
             })
         );
-        let saved_readback = if reopens_replacement {
+        let confirms_deletion_writes = reopens_replacement
+            || matches!(
+                failure,
+                Some(SubmissionFailure::StockAssignedPage {
+                    opening: StockOpening::RestoredDeleted,
+                    ..
+                })
+            );
+        let saved_readback = if confirms_deletion_writes {
             Some(SavedReadback::DuringRender)
         } else {
             saved_readback
@@ -4126,7 +4134,7 @@ fn check_ordinary_submissions(
                     interrupt_restore: false,
                 }),
             rendered_text: Some(written.clone()),
-            rendered_pages: reopens_replacement.then(|| rendered_pages.clone()),
+            rendered_pages: confirms_deletion_writes.then(|| rendered_pages.clone()),
             stage_early_title: title_save.is_some() || reuse,
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
@@ -4957,7 +4965,7 @@ fn check_ordinary_submissions(
         let staged_question = saved_readback.is_some()
             && submission == Submission::Reader
             && (failure.is_none()
-                || reopens_replacement
+                || confirms_deletion_writes
                 || upgraded_binding.is_some()
                 || matches!(failure, Some(SubmissionFailure::Provider(1))));
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
@@ -5406,7 +5414,7 @@ fn check_ordinary_submissions(
                         && turn.outcome == Outcome::Completed
                 )));
             }
-            if reopens_replacement {
+            if confirms_deletion_writes {
                 let target = remarkable_open_sdk::PageKey {
                     document: document_key,
                     page: buddy_key,
@@ -5623,7 +5631,7 @@ fn check_ordinary_submissions(
                 readback,
                 SavedReadback::DuringRender | SavedReadback::FirstScene(_) | SavedReadback::Exact
             );
-            if !reopens_replacement {
+            if !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,
                     &config,
@@ -5654,8 +5662,13 @@ fn check_ordinary_submissions(
                     .context("missing original Reader question image")?;
                 check_explicit_question_correction(&ledger, &config, opened, capture)?;
             }
+            let stored_answer = if restored_actor.is_some() {
+                "About: 24 / 6\nFour."
+            } else {
+                "Four."
+            };
             assert!(ledger.inspect(conversation, false)?.iter().any(|record| {
-                matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
+                matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some(stored_answer)
                     && (turn.outcome == Outcome::Completed) == complete)
             }));
         }
