@@ -1673,26 +1673,21 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             && turn.outcome == Outcome::ReconcileRequired
             && turn.text.as_deref() == Some("About: arithmetic\n4")
             && turn.completion.is_none())));
-    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
-    let (policy, token) = ReaderPreferences::from_binding(
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Binding(binding)
+        if binding.receipt.observed_page == target && binding.receipt.source.page == source)));
+    let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
+    let fenced = ReaderPreferences::from_binding(
         store.clone(),
         path,
         &reader,
         Instant::now(),
         group_binding,
         |_| panic!("unexpected transport"),
-    )?;
-    let fenced = crate::workflow::bound_writer_fixture_using(
-        reader,
-        policy,
-        token.clone(),
-        document,
-        &[source, target],
-        (true, None),
-        None,
-        make_model,
     )
-    .expect_err("later hold passed an unconfirmed selected output");
+    .map(|_| ())
+    .expect_err("cold Reader admission passed an unconfirmed selected output");
     assert!(
         format!("{fenced:#}").contains("earlier active pending intent unresolved"),
         "{fenced:#}"
@@ -1701,9 +1696,9 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     assert_eq!(wrote.borrow().len(), 1);
     assert_eq!(
         store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
-        token
+        snapshot.token
     );
     assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 1);
-    drop((store, storage));
+    drop((reader, store, storage));
     Ok(())
 }
