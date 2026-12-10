@@ -4184,7 +4184,7 @@ pub(crate) mod tests {
         let position = native.successor_position();
         let (observation, _) = native.opened_page_probe();
         let mode = if confirm_target {
-            "reconnect-source-handoff-open-first-delayed-save"
+            "reconnect-source-handoff-open-first-bound-notebook"
         } else {
             "reconnect-source-handoff"
         };
@@ -4267,7 +4267,13 @@ pub(crate) mod tests {
         };
         let finish = finish_selected_request(&mut workflow);
         if confirm_target {
-            result?;
+            result.with_context(|| {
+                let stderr = position.with_file_name("run").join("stderr.log");
+                format!(
+                    "bound notebook fixture stderr: {}",
+                    std::fs::read_to_string(stderr).unwrap_or_default()
+                )
+            })?;
         } else {
             let error = result.expect_err("unconfirmed selection was accepted");
             ensure!(
