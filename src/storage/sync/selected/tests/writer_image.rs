@@ -1173,55 +1173,73 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         }
     }
 
-    let mut f = CorrectionFixture::new();
-    crate::storage::target_generation::prepare(
-        Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
-        &digest(b"selected first page fixture"),
-        crate::storage::target_generation::BaseKind::CompoundSelected,
-        |_| Ok(()),
-    )?;
-    let identity = catalog::Identity {
-        group: f.binding.group,
-        profile: f.owner.profile,
-        binding_sha256: f.binding.digest.clone(),
+    struct Setup {
+        store: Arc<Store>,
+        document: Uuid,
+        group_binding: Binding,
+        storage: Fixture,
+        scope: SelectionScope,
+        path: PathBuf,
+    }
+    let setup = || -> Result<Setup> {
+        let mut f = CorrectionFixture::new();
+        crate::storage::target_generation::prepare(
+            Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+            &digest(b"selected first page fixture"),
+            crate::storage::target_generation::BaseKind::CompoundSelected,
+            |_| Ok(()),
+        )?;
+        let identity = catalog::Identity {
+            group: f.binding.group,
+            profile: f.owner.profile,
+            binding_sha256: f.binding.digest.clone(),
+        };
+        let owner = catalog::Owner::Document {
+            document: f.document,
+        };
+        let scope = identity.aggregate_scope(&owner)?;
+        let genesis = f
+            .engine(&f.a)
+            .refresh_root_catalog(&mut 32)?
+            .unwrap()
+            .root_sha;
+        drop(fixture_defer_pending_for_worker(
+            f.a.clone(),
+            scope.clone(),
+            f.document,
+            genesis_base(&genesis, &scope.key_sha256),
+        ));
+        super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+        let path = f.storage.0.join("shared-reader.json");
+        let settings = json!({"reader_enabled":true,"writer_enabled":false});
+        files::atomic_json(
+            &path,
+            &json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings}),
+        )?;
+        preference_command::set_fixture_preference(
+            f.a.clone(),
+            &path,
+            f.binding.clone(),
+            &f.wire,
+            json!({"product_settings":settings}),
+        )?;
+        Ok(Setup {
+            store: f.a,
+            document: f.document,
+            group_binding: f.binding,
+            storage: f.storage,
+            scope,
+            path,
+        })
     };
-    let owner = catalog::Owner::Document {
-        document: f.document,
-    };
-    let scope = identity.aggregate_scope(&owner)?;
-    let genesis = f
-        .engine(&f.a)
-        .refresh_root_catalog(&mut 32)?
-        .unwrap()
-        .root_sha;
-    drop(fixture_defer_pending_for_worker(
-        f.a.clone(),
-        scope.clone(),
-        f.document,
-        genesis_base(&genesis, &scope.key_sha256),
-    ));
-    super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
-    let path = f.storage.0.join("shared-reader.json");
-    let settings = json!({"reader_enabled":true,"writer_enabled":false});
-    files::atomic_json(
-        &path,
-        &json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings}),
-    )?;
-    preference_command::set_fixture_preference(
-        f.a.clone(),
-        &path,
-        f.binding.clone(),
-        &f.wire,
-        json!({"product_settings":settings}),
-    )?;
-
-    let CorrectionFixture {
-        a: mut store,
+    let Setup {
+        mut store,
         document,
-        binding: group_binding,
+        group_binding,
         storage,
-        ..
-    } = f;
+        scope,
+        path,
+    } = setup()?;
 
     let source = Uuid::new_v4();
     let observed = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -1443,6 +1461,15 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         }
     }
 
+    drop((store, storage));
+    let Setup {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = setup()?;
     let recovery_source = Uuid::new_v4();
     let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
     let (policy, token) = ReaderPreferences::from_binding(
