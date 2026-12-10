@@ -1218,13 +1218,13 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.pin.current()?;
         ensure!(Instant::now() < end, "native output intent expired");
         self.first_notebook = None;
-        ensure!(
-            crate::device::native_page::verified_contract(
-                crate::device::DeviceModel::detect(),
-                &std::fs::read_to_string("/etc/os-release")?
-            ),
-            "unqualified native device"
-        );
+        let model = crate::device::DeviceModel::detect();
+        let release = std::fs::read_to_string("/etc/os-release")?;
+        let platform_admitted = match self.pin.as_ref() {
+            OutputPin::Installed(pin) => pin.admits_platform(model, &release),
+            OutputPin::Fixture(_) => crate::device::native_page::verified_contract(model, &release),
+        };
+        ensure!(platform_admitted, "unqualified native device");
         let (Some(plan), OutputPin::Fixture(pin)) = (&self.plan, self.pin.as_ref()) else {
             let OutputPin::Installed(pin) = self.pin.as_ref() else {
                 anyhow::bail!("native output selection missing");

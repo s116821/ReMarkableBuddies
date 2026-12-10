@@ -139,6 +139,7 @@ impl FixtureRecoveryProfile {
 ))]
 pub struct InstalledOutput {
     profile: Pinned,
+    firmware: String,
     digest: [u8; 32],
     native_profile: [u8; 32],
     adapter: [u8; 32],
@@ -150,6 +151,23 @@ pub struct InstalledOutput {
     feature = "development-input-diagnostics"
 ))]
 impl InstalledOutput {
+    fn expected_firmware(profile: &Profile) -> Result<String> {
+        ensure!(
+            profile.installed_output_definition(),
+            "installed output selection changed"
+        );
+        Ok(profile.firmware.clone())
+    }
+
+    fn platform_matches(firmware: &str, model: crate::device::DeviceModel, release: &str) -> bool {
+        model == crate::device::DeviceModel::Remarkable2
+            && firmware_version(release).is_ok_and(|observed| observed == firmware)
+    }
+
+    pub(crate) fn admits_platform(&self, model: crate::device::DeviceModel, release: &str) -> bool {
+        Self::platform_matches(&self.firmware, model, release)
+    }
+
     pub(crate) fn current(&self) -> Result<()> {
         self.profile.current()
     }
@@ -244,10 +262,7 @@ impl InstalledReaderSelection {
         }
         let installation = Installation::load(deadline)?;
         self.require_digest(installation.digest)?;
-        ensure!(
-            installation.profile.installed_output_definition(),
-            "installed output selection changed"
-        );
+        let firmware = InstalledOutput::expected_firmware(&installation.profile)?;
         Self::validate_native(&installation, deadline)?;
         let profile = Pinned::verified(
             installation.profile.layout().recovery,
@@ -256,6 +271,7 @@ impl InstalledReaderSelection {
         )?;
         Ok(Some(InstalledOutput {
             profile,
+            firmware,
             digest: self.digest,
             native_profile: installation.profile.native_profile_sha256,
             adapter: installation.profile.adapter_sha256,
