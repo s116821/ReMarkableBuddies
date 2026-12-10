@@ -814,9 +814,9 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
     // Model the historical shape produced by the installed backend. The
     // fresh observation and modeled output owner remain separate below.
     binding.receipt.evidence_origin = "installed-native-guarded-v1".into();
-    binding.receipt.acquisition = BindingAcquisition::ExistingAdjacent;
+    binding.receipt.acquisition = BindingAcquisition::Inserted;
     binding.receipt.source.page = source;
-    binding.receipt.expected_order = vec![source, target];
+    binding.receipt.expected_order = vec![source];
     binding.receipt.observed_order = vec![source, target];
     envelope.parents = BTreeSet::from([envelope.revision_id]);
     envelope.revision_id = Uuid::new_v4();
