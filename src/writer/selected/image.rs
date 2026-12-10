@@ -358,9 +358,35 @@ pub(crate) fn run_image<E: LLMEngine>(
         preferences,
         memory,
         canceled,
+        None,
     )
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_fresh_capture<E: LLMEngine>(
+    writer: &SelectedAdmission,
+    selection: &Selection,
+    input: &WriterImageRequest,
+    engine: &mut E,
+    preferences: RequestPreferences,
+    memory: Option<&dyn crate::memory::Provider>,
+    canceled: &mut dyn FnMut() -> bool,
+    progress: &dyn Fn() -> Result<()>,
+) -> Result<SelectedReport> {
+    run_input(
+        writer,
+        selection,
+        Input::Capture(input),
+        engine,
+        preferences,
+        memory,
+        canceled,
+        Some((&input.image.turn, progress)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_input<E: LLMEngine>(
     writer: &SelectedAdmission,
     selection: &Selection,
@@ -369,6 +395,7 @@ fn run_input<E: LLMEngine>(
     preferences: RequestPreferences,
     memory: Option<&dyn crate::memory::Provider>,
     canceled: &mut dyn FnMut() -> bool,
+    fresh_capture: Option<(&IntentRecordRef, &dyn Fn() -> Result<()>)>,
 ) -> Result<SelectedReport> {
     let cancellation = RefCell::new(canceled);
     let is_canceled = || (cancellation.borrow_mut())();
@@ -470,8 +497,8 @@ fn run_input<E: LLMEngine>(
         memory_view,
         stage: Cell::new(0),
         submitted: Cell::new(0),
-        fresh_user: None,
-        runtime_progress: None,
+        fresh_user: fresh_capture.map(|(turn, _)| turn),
+        runtime_progress: fresh_capture.map(|(_, progress)| progress),
     };
     let memory_pin = memory.zip(receiving.memory_view.as_ref());
     let fingerprint = input.preparation_fingerprint(
@@ -579,12 +606,22 @@ fn continue_prepared<E: LLMEngine>(
         receiving
             .source
             .writer_source(normalized, &page, &extractor, &fields.model_profile)?;
-    let source = if let (SourceProof::Regional(proof), Some(user)) =
-        (&receiving.source, receiving.fresh_user)
-    {
-        proof.admit_fresh(source, user.clone())?
-    } else {
-        source
+    let source = match (&receiving.source, receiving.fresh_user, source) {
+        (SourceProof::Regional(proof), Some(user), source) => {
+            proof.admit_fresh(source, user.clone())?
+        }
+        (
+            SourceProof::Capture { image, .. },
+            Some(user),
+            SelectedWriterSource::Generate { normalized },
+        ) => {
+            ensure!(&image.turn == user, "fresh Writer image user differs");
+            SelectedWriterSource::GenerateCaptured {
+                normalized,
+                image: (*image).clone(),
+            }
+        }
+        (_, _, source) => source,
     };
     let prepare = SelectedWriterPrepare {
         operation: fields.operation,

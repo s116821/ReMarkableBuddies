@@ -1,0 +1,223 @@
+//! One already-bound adjacent conversation, opened before intent recognition.
+use super::super::{
+    conversation_dispatch::followup_research,
+    orchestrator::source_recognition::{parse_source_submission, routing_prompt, SourceIntent},
+    resident_output::development::NativeOutputBackend,
+};
+use super::*;
+use crate::{
+    conversation::{
+        selected_reader_prepare::ResidentPreparedAcknowledgment, ResidentSourceCapture,
+        SelectedBindingCandidate, SelectedWriterImage,
+    },
+    llm::LLMEngine,
+    storage::sync::selected::RequestPreferences,
+    writer::selected::{Selection, WriterImageRequest},
+};
+use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
+use std::{cell::RefCell, time::Instant};
+
+pub(super) struct Opened {
+    binding: SelectedBindingCandidate,
+    target: ReaderFacts,
+}
+
+pub(super) fn open(
+    workflow: &mut Workflow,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+    capture: &ResidentSourceCapture,
+    corner: &TriggerCorner,
+) -> Result<Option<Opened>> {
+    let owner = workflow
+        .resident_source
+        .as_mut()
+        .context("selected source owner absent")?;
+    let health = workflow
+        .service_health
+        .as_mut()
+        .context("selected service health absent")?;
+    let source = capture.notebook_source().0;
+    let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+    let [catalog, preference] = policy.gates();
+    SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+        policy.verify_locked(store, reader, token, &mut reads)?;
+        policy.require_acquisition_time()?;
+        let Some(binding) = reader.selected_successor_locked(store, token, source, &mut reads)?
+        else {
+            return Ok(None);
+        };
+        let output = owner
+            .installed_output()?
+            .context("selected output profile unavailable")?;
+        let mut backend = NativeOutputBackend::installed(output, corner.clone())?;
+        let page = remarkable_open_sdk::Uuid::parse(&binding.receipt().observed_page.to_string())
+            .context("invalid bound neighbor ID")?;
+        let target = owner.open_selected_neighbor(
+            health,
+            &mut backend,
+            source,
+            PageKey {
+                document: source.page().document,
+                page,
+            },
+            policy.acquisition_deadline(),
+        )?;
+        policy.verify_locked(store, reader, token, &mut reads)?;
+        Ok(Some(Opened { binding, target }))
+    })
+}
+
+impl Opened {
+    fn check_target(&self, workflow: &mut Workflow, deadline: Instant) -> Result<()> {
+        let owner = workflow
+            .resident_source
+            .as_mut()
+            .context("selected source owner absent")?;
+        let health = workflow
+            .service_health
+            .as_mut()
+            .context("selected service health absent")?;
+        owner.confirm_selected_neighbor(health, &self.target, deadline)
+    }
+
+    pub(super) fn writer_intent(
+        &self,
+        workflow: &mut Workflow,
+        policy: &ReaderPreferences,
+        reader: &SelectedAdmission,
+        capture: &ResidentSourceCapture,
+        engine: &mut impl LLMEngine,
+    ) -> Result<Option<(String, Option<String>)>> {
+        let token = self.binding.selection();
+        let workflow = RefCell::new(workflow);
+        let submit = |send: &mut dyn FnMut() -> Result<()>| {
+            let mut reads = policy.reads(ReaderPhase::Submission)?;
+            let [catalog, preference] = policy.gates();
+            SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+                policy.verify_locked(store, reader, token, &mut reads)?;
+                self.check_target(&mut workflow.borrow_mut(), policy.acquisition_deadline())?;
+                send()
+            })
+        };
+        engine.clear_content();
+        engine.add_text_content(&routing_prompt(policy.config().export_destination()));
+        engine.add_png_content(capture.original_source_png());
+        let reply = followup_research::once(&submit, |handoff| {
+            engine.execute_with_deadline(
+                &mut || {
+                    // Model work may take longer than the acquisition phase.
+                    policy.check_progress(reader, token)?;
+                    workflow.borrow_mut().check_request_progress()
+                },
+                handoff,
+                policy.deadline(),
+            )
+        });
+        engine.clear_content();
+        let reply = reply?;
+        ensure!(reply.len() <= 8192, "selected source intent exceeds bound");
+        match parse_source_submission(&reply)? {
+            (SourceIntent::WriterCurrentPage { request }, guidance) => {
+                crate::writer::validate_request(&request)?;
+                Ok(Some((request, guidance)))
+            }
+            (SourceIntent::Reader { .. }, _) => Ok(None),
+            _ => anyhow::bail!("selected handwritten intent is unavailable"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn publish(
+        &self,
+        workflow: &mut Workflow,
+        policy: &ReaderPreferences,
+        reader: &SelectedAdmission,
+        capture: &ResidentSourceCapture,
+        operation: Uuid,
+        timestamp: u64,
+        request: Option<String>,
+    ) -> Result<(SelectionToken, ResidentPreparedAcknowledgment)> {
+        let token = self.binding.selection();
+        let [catalog, preference] = policy.gates();
+        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+            policy.verify_locked(store, reader, token, &mut reads)?;
+            self.check_target(workflow, policy.acquisition_deadline())?;
+            ResidentPrepared::new_bound(
+                store,
+                token,
+                capture,
+                &self.binding,
+                operation,
+                timestamp,
+                request,
+                &mut reads,
+            )?
+            .publish_locked(store, token, &mut reads)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draft(
+        &self,
+        workflow: &mut Workflow,
+        reader: &SelectedAdmission,
+        preferences: RequestPreferences,
+        capture: &ResidentSourceCapture,
+        (accepted, prepared): (SelectionToken, ResidentPreparedAcknowledgment),
+        operation: Uuid,
+        request: String,
+        guidance: Option<String>,
+        model_profile: String,
+        engine: &mut impl LLMEngine,
+    ) -> Result<()> {
+        let (_, page) = capture.writer_page_input()?;
+        let config = preferences.config();
+        let memory = config
+            .memory
+            .enabled
+            .then(|| crate::memory::configured(reader.writer_store().clone(), &config.memory))
+            .transpose()?;
+        let runtime = RefCell::new(workflow);
+        let mut canceled = || {
+            runtime
+                .borrow()
+                .resident_source
+                .as_ref()
+                .is_none_or(|owner| owner.canceled())
+        };
+        let progress = || runtime.borrow_mut().check_request_progress();
+        let report = crate::writer::selected::run_fresh_capture(
+            reader,
+            &Selection {
+                accepted,
+                root: prepared.root,
+                refine: None,
+            },
+            &WriterImageRequest {
+                operation,
+                request,
+                guidance,
+                model_profile,
+                image: SelectedWriterImage {
+                    source: prepared.capture,
+                    turn: prepared.user,
+                    ordinal: 0,
+                    page,
+                },
+            },
+            engine,
+            preferences,
+            memory.as_deref(),
+            &mut canceled,
+            &progress,
+        )?;
+        ensure!(
+            matches!(report.report.status, crate::writer::Status::Generated),
+            "selected Writer ended without a generated draft"
+        );
+        Ok(())
+    }
+}

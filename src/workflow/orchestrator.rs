@@ -25,7 +25,7 @@ mod researched;
     not(all(target_os = "linux", feature = "installed-resident-output")),
     allow(dead_code)
 )]
-mod source_recognition;
+pub(super) mod source_recognition;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod source_submission;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

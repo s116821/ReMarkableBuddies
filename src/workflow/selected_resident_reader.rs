@@ -22,6 +22,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "installed-resident-output")]
+mod bound;
+
 pub(super) fn finish_selected_request(workflow: &mut Workflow) -> Result<()> {
     let result = workflow.finish_request();
     if workflow.runtime_failed() {
@@ -245,9 +248,75 @@ pub(crate) fn run(
                 .duration_since(UNIX_EPOCH)?
                 .as_millis()
                 .try_into()?;
-            let prepared =
-                ResidentPrepared::new(&store, &token, &capture, Uuid::new_v4(), timestamp)?;
-            let (token, acknowledgment) = {
+            let operation = Uuid::new_v4();
+            #[cfg(feature = "installed-resident-output")]
+            let opened = if pdf.is_none() && policy.config().admits_writer(false) {
+                bound::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?
+            } else {
+                None
+            };
+            #[cfg(feature = "installed-resident-output")]
+            if let Some(opened) = &opened {
+                let config = policy.config();
+                let effective =
+                    config::resolve(config, Overrides::default(), Environment::current())?;
+                let model = effective.model.clone();
+                let mut engine = OpenAI::new(
+                    effective.model,
+                    effective.key.into_string(),
+                    effective.base_url,
+                )
+                .with_single_request();
+                if let Some((request, guidance)) =
+                    opened.writer_intent(&mut workflow, &policy, &reader, &capture, &mut engine)?
+                {
+                    let prepared = opened.publish(
+                        &mut workflow,
+                        &policy,
+                        &reader,
+                        &capture,
+                        operation,
+                        timestamp,
+                        Some(request.clone()),
+                    )?;
+                    opened.draft(
+                        &mut workflow,
+                        &reader,
+                        policy.into_writer(),
+                        &capture,
+                        prepared,
+                        operation,
+                        request,
+                        guidance,
+                        model,
+                        &mut engine,
+                    )?;
+                    return Ok(None);
+                }
+            }
+            let prepare_new =
+                || ResidentPrepared::new(&store, &token, &capture, operation, timestamp);
+            #[cfg(feature = "installed-resident-output")]
+            let mut existing = opened
+                .as_ref()
+                .map(|opened| {
+                    opened.publish(
+                        &mut workflow,
+                        &policy,
+                        &reader,
+                        &capture,
+                        operation,
+                        timestamp,
+                        None,
+                    )
+                })
+                .transpose()?;
+            #[cfg(not(feature = "installed-resident-output"))]
+            let mut existing = None;
+            let (token, acknowledgment) = if let Some(existing) = existing.take() {
+                existing
+            } else {
+                let prepared = prepare_new()?;
                 let mut reads = policy.reads(ReaderPhase::Acquisition)?;
                 let [catalog, preference] = policy.gates();
                 SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
@@ -319,7 +388,7 @@ pub(crate) fn run(
                 )
                 .with_single_request()
             };
-            Ok((
+            Ok(Some((
                 token,
                 acknowledgment,
                 engine,
@@ -327,11 +396,11 @@ pub(crate) fn run(
                 personalization,
                 pdf,
                 researched,
-            ))
+            )))
         })();
 
         let result = match result {
-            Ok((token, acknowledgment, engine, memory, personalization, pdf, researched)) => {
+            Ok(Some((token, acknowledgment, engine, memory, personalization, pdf, researched))) => {
                 let mut receiver =
                     orchestrator::Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
                 if let Some(memory) = memory {
@@ -356,6 +425,7 @@ pub(crate) fn run(
                 workflow = receiver.into_workflow();
                 result
             }
+            Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
         if workflow.runtime_failed() {

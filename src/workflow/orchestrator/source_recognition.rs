@@ -26,7 +26,7 @@ impl MarkedGuidance {
 
 #[derive(Deserialize)]
 #[serde(tag = "intent", rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) enum SourceIntent {
+pub(in crate::workflow) enum SourceIntent {
     Reader {
         reading: Option<String>,
     },
@@ -92,7 +92,9 @@ impl SourceIntent {
     }
 }
 
-pub(super) fn parse_source_submission(reply: &str) -> Result<(SourceIntent, Option<String>)> {
+pub(in crate::workflow) fn parse_source_submission(
+    reply: &str,
+) -> Result<(SourceIntent, Option<String>)> {
     let mut response = crate::config::inspection::strict_json(reply.as_bytes())
         .map_err(|_| anyhow::anyhow!("Source intent result unreadable"))?;
     let guidance = response
@@ -139,7 +141,7 @@ fn optional_guidance_never_selects_a_route_and_requires_clear_ink() {
     }
 }
 
-pub(super) fn routing_prompt(destination: ExportDestination) -> String {
+pub(in crate::workflow) fn routing_prompt(destination: ExportDestination) -> String {
     format!("{ROUTING_PROMPT}\n{GUIDANCE_PROMPT}\nConfigured destination: {destination:?}.\nFor writer-circled and writer-export-circled, the target field uses this geometry contract: {}", target::candidate_geometry_contract())
 }
 

@@ -1701,6 +1701,58 @@ impl ResidentSourceOwner {
         }
         self.output_observe(health, end)
     }
+    /// The selected document gate is held across this call, through the actual
+    /// input handoff. The caller owns the single accepted release.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn open_selected_neighbor(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        source: &ReaderFacts,
+        target: remarkable_open_sdk::PageKey,
+        end: Instant,
+    ) -> Result<ReaderFacts> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::navigation::LogicalDirection;
+
+        ensure!(
+            self.captured_source.as_ref() == Some(source) && self.installed_output_selected(),
+            "selected navigation requires its current installed source"
+        );
+        self.selection.current(end)?;
+        let end = end.min(self.check_source_delivery(health)?);
+        self.reconnect_for_observation(health, end)?;
+        let identity = self
+            .session
+            .as_ref()
+            .context("selected navigation session absent")?
+            .identity();
+        backend.admit(&identity, None, end)?;
+        exact(&self.output_observe(health, end)?, source)?;
+        let expected = ReaderFacts::new(target, source.order().to_vec())
+            .map_err(|error| anyhow::anyhow!("selected neighbor identity: {error:?}"))?;
+        let observed = self.output_navigate(
+            health,
+            backend,
+            source,
+            LogicalDirection::Next,
+            end,
+            &mut || Ok(()),
+        )?;
+        exact(&observed, &expected)?;
+        Ok(observed)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn confirm_selected_neighbor(
+        &mut self,
+        health: &mut ServiceHealth,
+        expected: &ReaderFacts,
+        end: Instant,
+    ) -> Result<()> {
+        super::resident_output::exact(&self.output_observe(health, end)?, expected)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn return_from_neighbor(
         &mut self,

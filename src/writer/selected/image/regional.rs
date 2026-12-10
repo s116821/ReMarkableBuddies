@@ -273,6 +273,7 @@ pub(crate) fn run_target<E: LLMEngine>(
         preferences,
         memory,
         canceled,
+        None,
     )
 }
 

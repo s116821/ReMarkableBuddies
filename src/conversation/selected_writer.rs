@@ -26,6 +26,10 @@ pub enum SelectedWriterSource {
     Generate {
         normalized: NormalizedTextSource,
     },
+    GenerateCaptured {
+        normalized: NormalizedTextSource,
+        image: SelectedWriterImage,
+    },
     GenerateRegion {
         regional: SelectedRegionalSource,
     },
@@ -113,7 +117,7 @@ struct WriterPublication<'a> {
     check: Option<&'a mut dyn FnMut() -> Result<()>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SelectedWriterImage {
     pub source: IntentRecordRef,
@@ -265,7 +269,8 @@ fn source_input(
     }
     let mut regional = None;
     let (source, prior) = match &req.source {
-        SelectedWriterSource::Generate { normalized } => {
+        SelectedWriterSource::Generate { normalized }
+        | SelectedWriterSource::GenerateCaptured { normalized, .. } => {
             normalized.validate()?;
             ensure!(
                 normalized.conversation == root.id
@@ -414,6 +419,7 @@ fn prepare_records_from_projection(
         "selected Writer request"
     );
     let fresh = match &req.source {
+        SelectedWriterSource::GenerateCaptured { image, .. } => Some(&image.turn),
         SelectedWriterSource::GenerateRegion { regional } => regional.fresh_user.as_ref(),
         _ => None,
     };
@@ -422,11 +428,24 @@ fn prepare_records_from_projection(
             let Record::Turn(user) = current(p, reference)? else {
                 bail!("fresh Writer user variant")
             };
-            let regional = input
-                .regional
-                .as_ref()
-                .context("fresh Writer region absent")?;
-            validate_fresh_user(p, user, regional, false)?;
+            if let SelectedWriterSource::GenerateCaptured { image, .. } = &req.source {
+                image.validate()?;
+                validate_captured_user(p, user, &input.source, &image.source, false)?;
+                ensure!(
+                    image.page
+                        == match input.source.selection {
+                            TextScope::Page { page } => page,
+                            _ => bail!("selected Writer capture requires one page"),
+                        },
+                    "selected Writer capture page changed"
+                );
+            } else {
+                let regional = input
+                    .regional
+                    .as_ref()
+                    .context("fresh Writer region absent")?;
+                validate_fresh_user(p, user, regional, false)?;
+            }
             ensure!(
                 user.text.as_deref() == Some(req.request.as_str()),
                 "fresh Writer request changed"
@@ -482,7 +501,10 @@ fn prepare_records_from_projection(
                 Record::RegionSource(regional.clone()),
             )?);
         }
-    } else if matches!(req.source, SelectedWriterSource::Generate { .. }) {
+    } else if matches!(
+        req.source,
+        SelectedWriterSource::Generate { .. } | SelectedWriterSource::GenerateCaptured { .. }
+    ) {
         records.push(record(
             req.operation,
             actor,
@@ -1072,6 +1094,7 @@ impl SelectedAdmission {
             source: match &req.source {
                 SelectedWriterSource::Refine { source, .. } => source.clone(),
                 SelectedWriterSource::Generate { .. }
+                | SelectedWriterSource::GenerateCaptured { .. }
                 | SelectedWriterSource::GenerateRegion { .. } => {
                     pin(Namespace::Source, input.source.id)?
                 }
@@ -1248,6 +1271,12 @@ fn prepared_input(
             && user.outcome == Outcome::Interpreted
             && user.text.is_some()
             && (user.sources == vec![source.id]
+                || (regional.is_none()
+                    && user.sources.len() == 2
+                    && p.current_reference(Namespace::Source, user.sources[0])
+                        .is_ok_and(|capture| {
+                            validate_captured_user(p, user, source, &capture, true).is_ok()
+                        }))
                 || regional
                     .as_ref()
                     .is_some_and(|r| validate_fresh_user(p, user, r, true).is_ok()))
@@ -1293,8 +1322,46 @@ fn prepared_input(
         history,
     })
 }
-/// The only two-source user shape is the original fresh Writer user plus its
-/// exact interpreted capture/target and newly admitted regional normalization.
+fn validate_captured_user(
+    projection: &SelectedDomainProjection,
+    user: &Turn,
+    source: &NormalizedTextSource,
+    capture_ref: &IntentRecordRef,
+    attached: bool,
+) -> Result<()> {
+    let Record::ResidentCapture(capture) = current(projection, capture_ref)? else {
+        bail!("fresh Writer capture variant");
+    };
+    let TextScope::Page { page } = &source.selection else {
+        bail!("fresh Writer capture requires one page");
+    };
+    ensure!(
+        capture_ref.namespace == Namespace::Source
+            && user.id == crate::writer::stage(user.exchange, "user")
+            && user.id == source.turn
+            && user.id == capture.turn
+            && user.role == Role::User
+            && user.mode == Mode::Writer
+            && user.outcome == Outcome::Interpreted
+            && user.correction_of.is_none()
+            && user.conversation == source.conversation
+            && user.conversation == capture.conversation
+            && source.document.document == capture.before.document
+            && page.checked_sub(1).is_some_and(
+                |index| capture.before.order.get(index as usize) == Some(&capture.before.page)
+            )
+            && user.sources
+                == if attached {
+                    vec![capture.id, source.id]
+                } else {
+                    vec![capture.id]
+                },
+        "fresh Writer capture correspondence"
+    );
+    Ok(())
+}
+
+/// Retain the original interpreted user, its capture and selected region.
 fn validate_fresh_user(
     p: &SelectedDomainProjection,
     user: &Turn,
@@ -1685,7 +1752,10 @@ fn historical_preparation(
             pending::pin(e)
         };
         let source = match &req.source {
-            SelectedWriterSource::Generate { normalized } => pin(Namespace::Source, normalized.id)?,
+            SelectedWriterSource::Generate { normalized }
+            | SelectedWriterSource::GenerateCaptured { normalized, .. } => {
+                pin(Namespace::Source, normalized.id)?
+            }
             SelectedWriterSource::GenerateRegion { regional } => {
                 pin(Namespace::Source, regional.region.id)?
             }

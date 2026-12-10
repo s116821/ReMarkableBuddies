@@ -17,6 +17,8 @@ pub(crate) use image::fresh::FreshOperation;
 pub(crate) use image::regional::{
     advance_at_admission_recheck_for_test, advance_for_test, clock_for_test,
 };
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use image::run_fresh_capture;
 pub(crate) use image::{run_image, run_target};
 pub use image::{WriterImageRequest, WriterTargetRequest};
 

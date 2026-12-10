@@ -33,6 +33,11 @@ impl SelectedAdmission {
     pub(crate) fn writer_store(&self) -> &Arc<Store> {
         &self.store
     }
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn uses_store_ref(&self, store: &Store) -> bool {
+        std::ptr::eq(self.store.as_ref(), store)
+    }
+
     pub(crate) fn same_store(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.store, &other.store)
     }
