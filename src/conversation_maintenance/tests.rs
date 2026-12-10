@@ -300,6 +300,7 @@ pub(crate) fn assert_installed_orphan_cleanup(
         "{}",
         serde_json::to_string(&report)?
     );
+    drop(report);
     let intent = f.prepared();
     assert_eq!(
         f.confirm(Operation::Status, &intent).status,
@@ -318,6 +319,7 @@ pub(crate) fn assert_installed_orphan_cleanup(
         "{}",
         serde_json::to_string(&applied)?
     );
+    drop(applied);
     assert_eq!(
         f.confirm(Operation::Status, &intent).status,
         Status::Acknowledged
