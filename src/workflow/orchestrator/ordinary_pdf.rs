@@ -2,7 +2,7 @@
 use super::{
     encode_model_images,
     researched::{INTENT_INSTRUCTIONS, VERIFY_PROMPT},
-    source_submission::RefusedSubmission,
+    source_submission::{OpenedReaderFailureAt, RefusedSubmission},
     AnalysisResult, Attempt, MarkedFragment, ModelContent, Orchestrator, Workflow, ANALYSIS_PROMPT,
     MARKED_QUESTION_PROMPT, SOURCE_SUBJECT_PROMPT,
 };
@@ -842,8 +842,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                 submit,
             )
         };
-        result.answer = match answer {
-            Ok(answer) => answer,
+        let resolved = (|| match answer {
+            Ok(answer) => Ok(answer),
             Err(error)
                 if error.is::<crate::llm::ProviderRefused>()
                     || ((source.book.is_none() || marked)
@@ -899,18 +899,35 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 return Err(error);
             }
-            Err(error) => return Err(error),
-        };
-        attempt.check_selected()?;
-        if self.workflow.opened_submission().is_some() {
-            // A returned answer belongs to the retained source and its exact
-            // conversation. Current page authority is checked separately at output.
-            source.check_deadline()?;
-            source.check_file()?;
+            Err(error) => Err(error),
+        })();
+        let opened = self.workflow.opened_submission().is_some();
+        result.answer = if opened {
+            resolved.with_context(|| OpenedReaderFailureAt {
+                generation,
+                root: evidence.root(),
+            })?
         } else {
-            source.require_current(&mut self.workflow)?;
+            resolved?
+        };
+        let root = evidence.root();
+        let published = (|| {
+            attempt.check_selected()?;
+            if opened {
+                // The returned answer is bound to its retained source. The
+                // output path checks current page authority separately.
+                source.check_deadline()?;
+                source.check_file()?;
+            } else {
+                source.require_current(&mut self.workflow)?;
+            }
+            attempt.generated_from_pdf(ledger, &mut evidence, result.answer.clone())
+        })();
+        if opened {
+            published.context(OpenedReaderFailureAt { generation, root })?;
+        } else {
+            published?;
         }
-        attempt.generated_from_pdf(ledger, &mut evidence, result.answer.clone())?;
         self.place_answer(attempt, result, None, true, &mut |ledger| {
             source.check_file()?;
             evidence.with_current(ledger, || Ok(()))
