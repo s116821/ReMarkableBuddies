@@ -381,7 +381,11 @@ pub trait Provider: Send + Sync {
     fn forget(&self, mutation: Forget) -> Result<Uuid>;
     fn inspect(&self, key: &Key) -> Result<Vec<Envelope>>;
     fn query(&self, query: &Query) -> Result<QueryResult>;
-    /// Query for an ordinary Reader answer. Selected providers retain their own admission.
+    /// Retrieve facts for an ordinary Reader or Writer conversation.
+    fn query_for_conversation(&self, query: &Query) -> Result<QueryResult> {
+        self.query_for_reader(query)
+    }
+    /// Earlier context hook, retained for providers that already override it.
     fn query_for_reader(&self, query: &Query) -> Result<QueryResult> {
         self.query(query)
     }
@@ -571,7 +575,7 @@ impl Provider for LocalMemory {
 }
 
 impl LocalMemory {
-    fn query_context(&self, query: &Query, reader_store: Option<&Store>) -> Result<QueryResult> {
+    fn query_context(&self, query: &Query, context_store: Option<&Store>) -> Result<QueryResult> {
         self.queries
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         query.validate()?;
@@ -594,7 +598,7 @@ impl LocalMemory {
                     return Ok(result);
                 }
             };
-        query_heads_with_store(self.profile, query, heads, reader_store)
+        query_heads_with_store(self.profile, query, heads, context_store)
     }
 }
 
@@ -685,7 +689,7 @@ fn query_heads_with_store(
     profile: Uuid,
     query: &Query,
     heads: Vec<Envelope>,
-    reader_store: Option<&Store>,
+    context_store: Option<&Store>,
 ) -> Result<QueryResult> {
     query.validate()?;
     let mut result = QueryResult::empty(Status::CompleteEmpty);
@@ -711,7 +715,7 @@ fn query_heads_with_store(
                 if let Ok(fact) = decode_fact(profile, envelope) {
                     if (matches!(fact.key.scope, Scope::Global)
                         || matches!(fact.key.scope, Scope::Document { document } if Some(document) == query.document))
-                        && !attributed_to_deleted_conversation(reader_store, &fact)?
+                        && !attributed_to_deleted_conversation(context_store, &fact)?
                     {
                         blocked_claims.insert(fact.claim);
                     }
@@ -746,7 +750,7 @@ fn query_heads_with_store(
         {
             continue;
         }
-        if attributed_to_deleted_conversation(reader_store, &fact)? {
+        if attributed_to_deleted_conversation(context_store, &fact)? {
             result.diagnostics.suppressed += 1;
             continue;
         }

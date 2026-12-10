@@ -16,34 +16,6 @@ impl OrdinarySnapshot {
         document: Option<Uuid>,
         now_ms: u64,
     ) -> Result<Self> {
-        Self::query_with(provider, store, request, document, now_ms, Provider::query)
-    }
-
-    pub(crate) fn query_reader(
-        provider: &LocalMemory,
-        store: &Store,
-        request: &str,
-        document: Option<Uuid>,
-        now_ms: u64,
-    ) -> Result<Self> {
-        Self::query_with(
-            provider,
-            store,
-            request,
-            document,
-            now_ms,
-            Provider::query_for_reader,
-        )
-    }
-
-    fn query_with(
-        provider: &LocalMemory,
-        store: &Store,
-        request: &str,
-        document: Option<Uuid>,
-        now_ms: u64,
-        query_provider: impl FnOnce(&LocalMemory, &Query) -> Result<super::QueryResult>,
-    ) -> Result<Self> {
         provider.admit_ordinary_writer(store)?;
         ensure!(
             document.is_none_or(|id| !id.is_nil()),
@@ -52,7 +24,7 @@ impl OrdinarySnapshot {
         let mut query = Query::new(request.to_owned(), now_ms);
         query.document = document;
         query.validate()?;
-        let result = query_provider(provider, &query)?;
+        let result = provider.query_for_conversation(&query)?;
         Self::from_result(result, provider.profile, &query)
     }
 
@@ -98,6 +70,9 @@ mod tests {
         let profile = Uuid::new_v4();
         let provider = LocalMemory::new_local(store.clone(), profile)?;
         let document = Uuid::new_v4();
+        let deleted = Uuid::new_v4();
+        let ledger = crate::conversation::Ledger::new(store.clone());
+        ledger.create(deleted, Uuid::new_v4(), 1)?;
         for (scope, claim, value) in [
             (Scope::Global, "global", "global physics context"),
             (
@@ -111,6 +86,11 @@ mod tests {
                 },
                 "foreign",
                 "foreign document physics context",
+            ),
+            (
+                Scope::Global,
+                "removed",
+                "removed conversation physics context",
             ),
         ] {
             provider.put(Mutation {
@@ -129,7 +109,7 @@ mod tests {
                     provenance: Provenance {
                         basis: Basis::UserConfirmed,
                         description: "Synthetic caller test".into(),
-                        conversation: None,
+                        conversation: (claim == "removed").then_some(deleted),
                         turn: None,
                         source: None,
                     },
@@ -139,12 +119,20 @@ mod tests {
                 },
             })?;
         }
+        ledger.delete(
+            deleted,
+            Uuid::new_v4(),
+            ledger.expected(crate::storage::Namespace::Conversation, deleted)?,
+            None,
+        )?;
+        drop(ledger);
         let snapshot = OrdinarySnapshot::query(&provider, &store, "physics", Some(document), 2)?;
         let part = snapshot.part().unwrap();
         assert!(
             part.contains("global physics")
                 && part.contains("original document physics")
                 && !part.contains("foreign document physics")
+                && !part.contains("removed conversation physics")
         );
         let global = OrdinarySnapshot::query(&provider, &store, "physics", None, 2)?;
         assert!(!global.part().unwrap().contains("document physics"));
@@ -159,6 +147,7 @@ mod tests {
         let mut query = Query::new("physics".into(), 2);
         query.document = Some(document);
         let valid = provider.query(&query)?;
+        assert!(valid.encoded()?.contains("removed conversation physics"));
         assert!(OrdinarySnapshot::from_result(valid.clone(), Uuid::new_v4(), &query).is_err());
         let mut bad = valid.clone();
         bad.status = Status::Unavailable;

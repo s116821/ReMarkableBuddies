@@ -14,7 +14,9 @@ pub(super) fn context(
     let mut query = memory::Query::new(request.to_owned(), now_ms);
     query.document = Some(document);
     query.validate().map_err(|_| Failure::Storage)?;
-    let view = provider.query(&query).map_err(|_| Failure::Storage)?;
+    let view = provider
+        .query_for_conversation(&query)
+        .map_err(|_| Failure::Storage)?;
     if view.selected() {
         return Err(Failure::Unsupported);
     }
