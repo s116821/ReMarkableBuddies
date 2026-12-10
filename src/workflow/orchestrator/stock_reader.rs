@@ -202,11 +202,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             .into_iter()
             .map(|bytes| STANDARD.encode(bytes))
             .collect::<Vec<_>>();
-        require_target(&mut self.workflow, notebook, &opened, &mut input)?;
-        ensure!(
-            Instant::now() < deadline,
-            "Stock Reader acquisition expired"
-        );
+        check_bound_recognition_progress(&mut input, deadline, || {
+            self.workflow.check_request_progress()
+        })?;
         let source_id = Uuid::new_v4();
         let media = Media {
             sha256: digest(&png),
@@ -521,6 +519,22 @@ impl<M: LLMEngine> Orchestrator<M> {
     }
 }
 
+fn check_bound_recognition_progress(
+    input: &mut RequestInput,
+    deadline: Instant,
+    progress: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    progress()?;
+    // Opening already established the destination. Activity still revokes
+    // write custody, while the bound request can finish from its saved source.
+    input.poll()?;
+    ensure!(
+        Instant::now() < deadline,
+        "Stock Reader acquisition expired"
+    );
+    Ok(())
+}
+
 fn stock_recognition<M: LLMEngine>(response: &str) -> Option<String> {
     let interpretation = Orchestrator::<M>::parse_analysis_response(response)?;
     let split = Orchestrator::<M>::analysis_separator(response)?;
@@ -776,6 +790,35 @@ mod tests {
     use super::*;
     use crate::storage::{Store, StorePaths};
     use std::sync::Arc;
+
+    #[test]
+    fn stock_recognition_after_departure_keeps_writes_fenced() -> Result<()> {
+        use crate::device::interaction::Interaction;
+
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(60);
+        let mut departed =
+            RequestInput::scripted(vec![Ok(vec![Interaction::Invalidated]), Ok(vec![])]);
+        check_bound_recognition_progress(&mut departed, deadline, || Ok(()))?;
+        assert!(
+            departed.require_quiet().is_err(),
+            "page input was reauthorized"
+        );
+
+        let stop = check_bound_recognition_progress(&mut departed, deadline, || {
+            anyhow::bail!("service stopped")
+        })
+        .unwrap_err();
+        assert_eq!(stop.to_string(), "service stopped");
+
+        let mut lost = RequestInput::scripted(vec![Err(anyhow::anyhow!("input stream lost"))]);
+        let error = check_bound_recognition_progress(&mut lost, deadline, || Ok(())).unwrap_err();
+        assert_eq!(error.to_string(), "input stream lost");
+
+        let mut quiet = RequestInput::scripted(vec![Ok(vec![])]);
+        assert!(check_bound_recognition_progress(&mut quiet, now, || Ok(())).is_err());
+        Ok(())
+    }
 
     #[test]
     fn stock_reader_terminal_replies_keep_the_original_exchange_out_of_model_context() -> Result<()>
