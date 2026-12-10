@@ -890,6 +890,7 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
     };
     let prompt_history = ledger.recent_model_turns(
         &binding,
+        false,
         &crate::conversation::ContextBudget {
             max_text_bytes: 16 * 1024,
             max_turns: 64,

@@ -4,8 +4,8 @@ pub(crate) mod images;
 pub mod memory;
 use super::{
     resolution::{self, SourceDirective},
-    ContextBudget, ContextRefusal, ContextView, Ledger, Mode, Outcome, Record, Role, Turn,
-    TurnRange,
+    unconfirmed_reader_turns, BindingReceipt, ContextBudget, ContextPurpose, ContextRefusal,
+    ContextView, Ledger, Mode, Outcome, Record, Role, Turn, TurnRange,
 };
 use crate::{
     retrieval::{IndexKey, Provider, Retrieved},
@@ -312,6 +312,7 @@ pub(super) fn validate_historical(
     request_turn: Uuid,
     budget: &ReceivingBudget,
     records: &[Record],
+    binding: Option<&BindingReceipt>,
 ) -> Result<Vec<Media>> {
     validate_budget(budget)?;
     let mut frame: Frame = serde_json::from_str(json)?;
@@ -364,12 +365,29 @@ pub(super) fn validate_historical(
         )? == frame.source,
         ReceivingRefusal::AssociationMismatch
     );
-    let mut view = Ledger::context_records(
+    if let Some(binding) = binding {
+        ensure!(
+            matches!(&frame.source, SourceAssociation::CapturedPage { origin_turn, source_record }
+                if *origin_turn == request_turn && matches!(source_record.as_ref(),
+                    Record::ResidentCapture(capture)
+                        if capture.correspondence.expected.document == binding.source.document
+                            && capture.correspondence.expected.page == binding.source.page
+                            && binding.observed_document == binding.source.document
+                            && binding.observed_page != binding.source.page)),
+            ReceivingRefusal::AssociationMismatch
+        );
+    }
+    let pending = binding.map(|binding| unconfirmed_reader_turns(records, binding));
+    let purpose = binding.map_or(ContextPurpose::Model, |binding| {
+        ContextPurpose::BoundReader(binding, pending.as_ref())
+    });
+    let mut view = Ledger::context_records_for(
         records.to_vec(),
         frame.selection,
         &budget.context,
         None,
         |m| !frame.missing_media.contains(m),
+        purpose,
     )?;
     ensure!(
         view.turns.last() == Some(request),
@@ -779,6 +797,7 @@ impl Ledger {
             records,
             None,
             None,
+            None,
         )
     }
 
@@ -795,6 +814,7 @@ impl Ledger {
         records: Vec<Record>,
         followup_media: Option<FollowupMedia>,
         verified_notebook: Option<&Media>,
+        binding: Option<&BindingReceipt>,
     ) -> Result<FrozenRequestContext> {
         let bound_page = followup_media == Some(FollowupMedia::BoundPage);
         let bound_media = if bound_page {
@@ -826,6 +846,7 @@ impl Ledger {
             "ordinary-historical",
             followup_media == Some(FollowupMedia::All),
             verified_notebook.is_some(),
+            binding,
             |media| {
                 // Keep the existing historical frame for replay. Its
                 // missing-media list records failures only within the
@@ -874,6 +895,7 @@ impl Ledger {
             "selected-historical",
             false,
             false,
+            None,
             |media| admitted.media_available(media),
         )
     }
@@ -891,6 +913,7 @@ impl Ledger {
         scope: &str,
         keep_media: bool,
         allow_notebook: bool,
+        binding: Option<&BindingReceipt>,
         media_available: impl Fn(&Media) -> bool,
     ) -> Result<FrozenRequestContext> {
         let token_limit = validate_budget(&budget)?;
@@ -944,18 +967,23 @@ impl Ledger {
             ensure!(retrieval.is_some(), ReceivingRefusal::RetrievalUnavailable);
         }
         let request = request.clone();
-        let through = records
+        let through: Vec<_> = records
             .into_iter()
             .filter(
                 |record| !matches!(record, Record::Turn(turn) if turn.sequence > request.sequence),
             )
             .collect();
-        let mut view = Self::context_from_records(
+        let pending = binding.map(|binding| unconfirmed_reader_turns(&through, binding));
+        let purpose = binding.map_or(ContextPurpose::Model, |binding| {
+            ContextPurpose::BoundReader(binding, pending.as_ref())
+        });
+        let mut view = Self::context_records_for(
             through,
             selection,
             &budget.context,
-            |turns| count(&encoded(turns, budget.max_encoded_bytes)?, &token_count),
+            Some(&|turns| count(&encoded(turns, budget.max_encoded_bytes)?, &token_count)),
             &media_available,
+            purpose,
         )?;
         ensure!(
             view.turns.last().is_some_and(|turn| turn == &request),

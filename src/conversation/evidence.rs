@@ -40,8 +40,29 @@ pub struct RequestEvidence {
     pub root: RecordRef,
     pub turns: Vec<RecordRef>,
     pub sources: Vec<RecordRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_history: Option<BoundHistoryEvidence>,
 }
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundHistoryEvidence {
+    binding: RecordRef,
+    outputs: Vec<RecordRef>,
+}
+
 impl RequestEvidence {
+    fn references(&self) -> impl Iterator<Item = &RecordRef> {
+        std::iter::once(&self.root)
+            .chain(&self.turns)
+            .chain(&self.sources)
+            .chain(
+                self.bound_history
+                    .iter()
+                    .flat_map(|history| std::iter::once(&history.binding).chain(&history.outputs)),
+            )
+    }
+
     pub fn identity(operation: Uuid) -> Uuid {
         Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
@@ -51,8 +72,10 @@ impl RequestEvidence {
     pub(super) fn validate_shape(&self) -> Result<()> {
         let limit = validate_budget(&self.limits)?;
         ensure!(
-            self.evidence_version == 1
-                && !self.operation.is_nil()
+            matches!(
+                (self.evidence_version, &self.bound_history),
+                (1, None) | (2, Some(_))
+            ) && !self.operation.is_nil()
                 && self.id == Self::identity(self.operation)
                 && !self.conversation.is_nil()
                 && !self.request_turn.is_nil()
@@ -67,10 +90,7 @@ impl RequestEvidence {
         );
         let mut ids = BTreeSet::new();
         let mut bytes = 0u64;
-        for r in std::iter::once(&self.root)
-            .chain(&self.turns)
-            .chain(&self.sources)
-        {
+        for r in self.references() {
             ensure!(
                 !r.record.is_nil()
                     && !r.revision.is_nil()
@@ -91,8 +111,13 @@ impl RequestEvidence {
         Ok(())
     }
     fn fingerprint(&self) -> Result<String> {
+        let domain = if self.evidence_version == 2 {
+            "request-evidence-v2"
+        } else {
+            "request-evidence-v1"
+        };
         Ledger::fingerprint(&(
-            "request-evidence-v1",
+            domain,
             self.conversation,
             self.request_turn,
             self.recorded_ms,
@@ -108,6 +133,7 @@ pub struct PreparedRequestEvidence {
     root: RecordRef,
     turns: Vec<RecordRef>,
     sources: Vec<RecordRef>,
+    bound_history: Option<BoundHistoryEvidence>,
     limits: ReceivingBudget,
 }
 impl PreparedRequestEvidence {
@@ -434,6 +460,7 @@ impl Ledger {
             records,
             None,
             None,
+            None,
         )
     }
     /// Declare and assemble against one capture; publication keeps existing guards.
@@ -459,6 +486,7 @@ impl Ledger {
             None,
             None,
             FollowupMedia::All,
+            None,
         )
     }
 
@@ -475,6 +503,7 @@ impl Ledger {
         followup: Option<FollowupRequestHead>,
         notebook: Option<&crate::retrieval::notebook::SuppliedNotebook<'_>>,
         media: FollowupMedia,
+        history_binding: Option<&HistoricalPageAssociation>,
     ) -> Result<PreparedRequestEvidence> {
         #[cfg(test)]
         LAST_CONTEXT_REQUEST.set(Some(request_turn));
@@ -624,6 +653,7 @@ impl Ledger {
             records,
             followup.is_some().then_some(media),
             verified_notebook.as_ref(),
+            history_binding,
         )
     }
 
@@ -698,6 +728,7 @@ impl Ledger {
         records: Vec<Record>,
         followup_media: Option<FollowupMedia>,
         verified_notebook: Option<&Media>,
+        history_binding: Option<&HistoricalPageAssociation>,
     ) -> Result<PreparedRequestEvidence> {
         let context = self.assemble_ordinary_request_context(
             conversation,
@@ -710,7 +741,40 @@ impl Ledger {
             records,
             followup_media,
             verified_notebook,
+            history_binding.map(HistoricalPageAssociation::receipt),
         )?;
+        // Keep legacy evidence unchanged when the ordinary history already
+        // includes every supplied turn. Pin the additional proof only when used.
+        let binding_ref = if context
+            .history()
+            .iter()
+            .any(|turn| !ContextPurpose::Model.admits(turn))
+        {
+            let binding = history_binding.context("Unconfirmed Reader history lacks a binding")?;
+            let receipt = binding.receipt();
+            let binding_id = Self::binding_id(receipt.observed_document, receipt.observed_page);
+            let (envelope, reference) = capture
+                .records
+                .iter()
+                .find(|(_, reference)| {
+                    reference.namespace == Namespace::Conversation
+                        && reference.record == binding_id
+                        && reference.revision == binding.binding_revision()
+                })
+                .context("Bound Reader history changed before capture")?;
+            ensure!(
+                matches!(Self::decode(envelope)?, Record::Binding(saved) if saved.receipt == *receipt),
+                "Bound Reader history binding changed"
+            );
+            Some(reference.clone())
+        } else {
+            None
+        };
+        let mut needs_output_fact = context
+            .history()
+            .iter()
+            .filter_map(|turn| (turn.outcome == Outcome::ReconcileRequired).then_some(turn.id))
+            .collect::<BTreeSet<_>>();
         let mut needed = context
             .history()
             .iter()
@@ -729,6 +793,7 @@ impl Ledger {
             .clone();
         let mut turns = Vec::new();
         let mut sources = Vec::new();
+        let mut outputs = Vec::new();
         for (e, reference) in &capture.records {
             if e.kind != Kind::Value {
                 continue;
@@ -737,12 +802,23 @@ impl Ledger {
                 Record::Turn(t) if t.sequence <= context.request().sequence => {
                     turns.push((t.sequence, reference.clone()))
                 }
+                Record::OutcomeFact(fact)
+                    if reader_output_pending(&fact, conversation)
+                        && needs_output_fact.remove(&fact.turn) =>
+                {
+                    outputs.push(reference.clone());
+                }
                 r if source_id(&r).is_some_and(|id| needed.contains(&id)) => {
                     sources.push(reference.clone())
                 }
                 _ => {}
             }
         }
+        ensure!(
+            needs_output_fact.is_empty(),
+            "Reader output evidence absent"
+        );
+        let bound_history = binding_ref.map(|binding| BoundHistoryEvidence { binding, outputs });
         turns.sort_by_key(|(sequence, _)| *sequence);
         Ok(PreparedRequestEvidence {
             context,
@@ -750,6 +826,7 @@ impl Ledger {
             root,
             turns: turns.into_iter().map(|(_, r)| r).collect(),
             sources,
+            bound_history,
             limits: budget,
         })
     }
@@ -792,7 +869,11 @@ impl Ledger {
         ensure!(!operation.is_nil(), "nil evidence operation");
         let context = &prepared.context;
         let fact = RequestEvidence {
-            evidence_version: 1,
+            evidence_version: if prepared.bound_history.is_some() {
+                2
+            } else {
+                1
+            },
             id: RequestEvidence::identity(operation),
             conversation: context.request().conversation,
             request_turn: context.request().id,
@@ -810,6 +891,7 @@ impl Ledger {
             root: prepared.root.clone(),
             turns: prepared.turns.clone(),
             sources: prepared.sources.clone(),
+            bound_history: prepared.bound_history.clone(),
         };
         fact.validate_shape()?;
         let fingerprint = fact.fingerprint()?;
@@ -820,9 +902,8 @@ impl Ledger {
             );
             return Ok(prior);
         }
-        let pinned_records = std::iter::once(&fact.root)
-            .chain(&fact.turns)
-            .chain(&fact.sources)
+        let pinned_records = fact
+            .references()
             .map(|reference| {
                 let (envelope, _) = prepared
                     .capture
@@ -888,10 +969,7 @@ impl Ledger {
         // large but individually valid fact could commit and immediately exceed
         // the shared reference-work bound while recovering its acknowledgment.
         let mut readback = ReadBudget::default();
-        for reference in std::iter::once(&fact.root)
-            .chain(&fact.turns)
-            .chain(&fact.sources)
-        {
+        for reference in fact.references() {
             readback.charge(0)?;
             readback.charge(
                 reference
@@ -1145,10 +1223,7 @@ impl Ledger {
     ) -> Result<(Acknowledgment, Vec<Media>)> {
         fact.validate_shape()?;
         let mut records = Vec::new();
-        for reference in std::iter::once(&fact.root)
-            .chain(&fact.turns)
-            .chain(&fact.sources)
-        {
+        for reference in fact.references() {
             records.push(Self::decode(
                 &self.store.resolve_record(reference, budget)?,
             )?);
@@ -1230,10 +1305,7 @@ pub(super) fn validate_cleanup(
             "mutable or conflicted evidence"
         );
         let mut records = Vec::new();
-        for r in std::iter::once(&fact.root)
-            .chain(&fact.turns)
-            .chain(&fact.sources)
-        {
+        for r in fact.references() {
             budget.charge(0)?;
             ensure!(
                 snapshot.raw_hashes.get(&r.revision) == Some(&r.object.sha256),
@@ -1314,7 +1386,7 @@ pub(super) fn validate_cleanup(
 pub(super) fn validate_records(fact: &RequestEvidence, records: &[Record]) -> Result<Vec<Media>> {
     fact.validate_shape()?;
     ensure!(
-        records.len() == 1 + fact.turns.len() + fact.sources.len(),
+        records.len() == fact.references().count(),
         "evidence reference count"
     );
     let Record::Root(root) = &records[0] else {
@@ -1354,15 +1426,55 @@ pub(super) fn validate_records(fact: &RequestEvidence, records: &[Record]) -> Re
             );
         }
     }
-    for record in &records[1 + fact.turns.len()..] {
+    let source_start = 1 + fact.turns.len();
+    let history_start = source_start + fact.sources.len();
+    for record in &records[source_start..history_start] {
         ensure!(source_id(record).is_some(), "historical source kind");
     }
+    let binding = if let Some(history) = &fact.bound_history {
+        let Record::Binding(binding) = &records[history_start] else {
+            bail!("historical Reader binding absent");
+        };
+        let receipt = &binding.receipt;
+        Ledger::validate_binding_receipt(receipt)?;
+        ensure!(
+            history.binding.namespace == Namespace::Conversation
+                && binding.id == history.binding.record
+                && root.binding == Some(binding.id)
+                && receipt.conversation == fact.conversation
+                && receipt.evidence_origin == "installed-native-guarded-v1"
+                && binding.id
+                    == Ledger::binding_id(receipt.observed_document, receipt.observed_page),
+            "historical Reader binding mismatch"
+        );
+        let mut outputs = BTreeSet::new();
+        for (reference, record) in history.outputs.iter().zip(&records[history_start + 1..]) {
+            let Record::OutcomeFact(output) = record else {
+                bail!("historical Reader output fact absent");
+            };
+            ensure!(
+                reference.namespace == Namespace::Conversation
+                    && reference.record == output.id
+                    && reader_output_pending(output, fact.conversation)
+                    && outputs.insert(output.turn)
+                    && turns.iter().any(|turn| turn.id == output.turn
+                        && turn.mode == Mode::Reader
+                        && turn.role == Role::Assistant
+                        && turn.outcome == Outcome::ReconcileRequired),
+                "historical Reader output fact mismatch"
+            );
+        }
+        Some(receipt)
+    } else {
+        None
+    };
     receiving::validate_historical(
         &fact.frame_json,
         fact.conversation,
         fact.request_turn,
         &fact.limits,
         records,
+        binding,
     )
 }
 pub(super) fn validate_transaction(
