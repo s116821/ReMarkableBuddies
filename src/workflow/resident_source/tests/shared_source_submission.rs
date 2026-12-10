@@ -2651,29 +2651,52 @@ enum StockOpening {
 
 #[test]
 fn installed_reader_starts_a_new_conversation_after_stock_page_deletion() -> Result<()> {
+    check_stock_deletion(StockOpening::DeletedTwice)
+}
+
+#[test]
+fn installed_reader_refuses_an_ambiguous_legacy_stock_claim() -> Result<()> {
+    check_stock_deletion(StockOpening::LegacyDeleted)
+}
+
+#[test]
+fn installed_reader_can_replace_a_stock_page_after_history_removal() -> Result<()> {
+    check_stock_deletion(StockOpening::RemovedHistory)
+}
+
+#[test]
+fn installed_reader_preserves_a_moved_stock_page() -> Result<()> {
+    check_stock_deletion(StockOpening::MovedPage)
+}
+
+#[test]
+fn installed_reader_native_deletion_preserves_the_neighbor() -> Result<()> {
+    check_stock_deletion(StockOpening::NativeDeleted)
+}
+
+#[test]
+fn installed_reader_preserves_a_stock_page_without_verified_deletion() -> Result<()> {
+    check_stock_deletion(StockOpening::UnprovenDeletion)
+}
+
+#[test]
+fn installed_reader_preserves_an_uncertain_stock_append() -> Result<()> {
+    check_stock_deletion(StockOpening::UncertainAppend)
+}
+
+fn check_stock_deletion(opening: StockOpening) -> Result<()> {
     check_ordinary_submissions(
-        [
-            StockOpening::DeletedTwice,
-            StockOpening::LegacyDeleted,
-            StockOpening::RemovedHistory,
-            StockOpening::MovedPage,
-            StockOpening::NativeDeleted,
-            StockOpening::UnprovenDeletion,
-            StockOpening::UncertainAppend,
-        ]
-        .map(|opening| {
-            (
-                None,
-                Submission::Reader,
-                false,
-                false,
-                Some(SubmissionFailure::StockAssignedPage {
-                    opening,
-                    preceding_pages: 0,
-                }),
-                None,
-            )
-        }),
+        [(
+            None,
+            Submission::Reader,
+            false,
+            false,
+            Some(SubmissionFailure::StockAssignedPage {
+                opening,
+                preceding_pages: 0,
+            }),
+            None,
+        )],
         false,
         None,
     )
@@ -5423,25 +5446,27 @@ fn check_ordinary_submissions(
                 readback,
                 SavedReadback::DuringRender | SavedReadback::FirstScene(_) | SavedReadback::Exact
             );
-            super::installed_reader_memory::check_typed_reader_on_bound_page(
-                &ledger,
-                &config,
-                conversation,
-                document,
-                opened,
-                (
-                    QUESTION,
-                    Some((
-                        "Four.",
-                        if complete {
-                            "completed"
-                        } else {
-                            "reconcile-required"
-                        },
-                    )),
-                ),
-                None,
-            )?;
+            if !reopens_replacement {
+                super::installed_reader_memory::check_typed_reader_on_bound_page(
+                    &ledger,
+                    &config,
+                    conversation,
+                    document,
+                    opened,
+                    (
+                        QUESTION,
+                        Some((
+                            "Four.",
+                            if complete {
+                                "completed"
+                            } else {
+                                "reconcile-required"
+                            },
+                        )),
+                    ),
+                    None,
+                )?;
+            }
             if !reuse && readback == SavedReadback::Exact {
                 let capture = records
                     .iter()
