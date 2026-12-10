@@ -14,6 +14,7 @@ pub(crate) struct ReaderPreferences {
     entry: Entry,
     root: String,
     publication_elapsed: Cell<Duration>,
+    context_only: bool,
     response_at: Cell<Option<Instant>>,
 }
 
@@ -97,10 +98,10 @@ impl ReaderPreferences {
             binding_sha256: inner.binding.digest.clone(),
         };
         let catalog = SelectedAdmission::new(inner.store.clone(), identity.scope()?)?;
-        let (registration, entry, token) =
+        let (registration, entry, token, context_only) =
             SelectedAdmission::with_gates(&[reader, &catalog, &inner.admission], |store| {
                 inner.verify_locked(store, &mut reads)?;
-                let (registration, entry, token) = Self::registered(
+                let (registration, entry, token, context_only) = Self::registered(
                     &inner,
                     &identity,
                     reader,
@@ -108,7 +109,7 @@ impl ReaderPreferences {
                     &initial.root_sha,
                     &mut reads,
                 )?;
-                Ok((registration, entry, token))
+                Ok((registration, entry, token, context_only))
             })?;
         drop(reads);
         Ok((
@@ -120,6 +121,7 @@ impl ReaderPreferences {
                 entry,
                 root: initial.root_sha,
                 publication_elapsed: Cell::new(Duration::ZERO),
+                context_only,
                 response_at: Cell::new(None),
             },
             token,
@@ -133,7 +135,7 @@ impl ReaderPreferences {
         store: &Store,
         root: &str,
         reads: &mut SelectedReadBudget,
-    ) -> Result<(Registration, Entry, SelectionToken)> {
+    ) -> Result<(Registration, Entry, SelectionToken, bool)> {
         Self::registered_bound(
             &inner.binding,
             inner.guard.mode_epoch,
@@ -152,21 +154,38 @@ impl ReaderPreferences {
         store: &Store,
         root: &str,
         reads: &mut SelectedReadBudget,
-    ) -> Result<(Registration, Entry, SelectionToken)> {
+    ) -> Result<(Registration, Entry, SelectionToken, bool)> {
         let (registration, entry, snapshot) = RequestPreferences::registered_document_bound(
             binding, epoch, identity, scope, store, root, reads,
         )?;
         let crate::memory::catalog::Owner::Document { document } = registration.owner else {
             anyhow::bail!("Reader registration owner changed");
         };
-        crate::conversation::reader_uncertainty::validate_document_with_reads(
-            store,
-            &snapshot,
-            document,
-            None,
-            Some(reads),
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let context_only = crate::conversation::reader_uncertainty::reader_discovery(
+            store, &snapshot, document, reads,
         )?;
-        Ok((registration, entry, snapshot.token))
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let context_only = {
+            crate::conversation::reader_uncertainty::validate_document_with_reads(
+                store,
+                &snapshot,
+                document,
+                None,
+                Some(reads),
+            )?;
+            false
+        };
+        Ok((registration, entry, snapshot.token, context_only))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_unfenced_document(&self) -> Result<()> {
+        ensure!(
+            !self.context_only,
+            "earlier active pending intent unresolved"
+        );
+        Ok(())
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -259,7 +278,7 @@ impl ReaderPreferences {
     ) -> Result<()> {
         self.inner.require_writer(reader)?;
         self.inner.verify_locked(store, reads)?;
-        let (registration, entry, token) = Self::registered(
+        let (registration, entry, token, context_only) = Self::registered(
             &self.inner,
             &self.identity,
             reader,
@@ -268,7 +287,10 @@ impl ReaderPreferences {
             reads,
         )?;
         ensure!(
-            registration == self.registration && entry == self.entry && token == *expected,
+            registration == self.registration
+                && entry == self.entry
+                && token == *expected
+                && context_only == self.context_only,
             "Reader registered document changed"
         );
         ensure!(Instant::now() < self.deadline(), "Reader request expired");
@@ -347,6 +369,10 @@ impl ReaderPreferences {
         if store.source_target_generation()?.is_some() {
             return Ok((store, reader, self, token));
         }
+        ensure!(
+            !self.context_only,
+            "earlier active pending intent unresolved"
+        );
         let Self {
             inner,
             catalog,
@@ -355,6 +381,7 @@ impl ReaderPreferences {
             entry,
             root,
             publication_elapsed,
+            context_only,
             response_at,
         } = self;
         ensure!(
@@ -374,7 +401,7 @@ impl ReaderPreferences {
                 })?;
             let verify = |reads: &mut SelectedReadBudget| -> Result<()> {
                 detached.verify_locked(&store, reads)?;
-                let (r, e, t) = Self::registered_bound(
+                let (r, e, t, pending) = Self::registered_bound(
                     &detached.binding,
                     detached.guard.mode_epoch,
                     &identity,
@@ -384,7 +411,7 @@ impl ReaderPreferences {
                     reads,
                 )?;
                 ensure!(
-                    r == registration && e == entry && t == token,
+                    r == registration && e == entry && t == token && pending == context_only,
                     "target startup catalog/registration/token changed"
                 );
                 Ok(())
@@ -410,7 +437,7 @@ impl ReaderPreferences {
                     anyhow::anyhow!("original target startup allowance unavailable")
                 })?;
             detached.verify_locked(&store, &mut reads)?;
-            let (r, e, t) = Self::registered_bound(
+            let (r, e, t, pending) = Self::registered_bound(
                 &detached.binding,
                 detached.guard.mode_epoch,
                 &identity,
@@ -420,7 +447,7 @@ impl ReaderPreferences {
                 &mut reads,
             )?;
             ensure!(
-                r == registration && e == entry && t == token,
+                r == registration && e == entry && t == token && pending == context_only,
                 "target promotion changed original custody"
             );
         }
@@ -439,6 +466,7 @@ impl ReaderPreferences {
                 entry,
                 root,
                 publication_elapsed,
+                context_only,
                 response_at,
             },
             token,
