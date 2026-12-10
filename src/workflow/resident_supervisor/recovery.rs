@@ -23,6 +23,10 @@ use std::{
 pub mod activation;
 
 pub const LEASE_DIRECTORY: &str = "/run/reader-buddy-resident";
+
+// Firmware and kernel for the packaged RM2 resident recovery and vendor companion.
+const RM2_RESIDENT_PLATFORM: (&str, &str) = ("3.28.0.172", "5.4.70-v1.6.3-rm11x");
+
 struct Layout {
     recovery: &'static str,
     app: &'static str,
@@ -396,8 +400,7 @@ impl Installation {
         let (file, profile, digest) = read_profile(path, deadline)?;
         let layout = profile.layout();
         ensure!(
-            firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == profile.firmware
-                && text(Path::new("/proc/sys/kernel/osrelease"), 256)?.trim() == profile.kernel,
+            resident_platform_current(256)?,
             "recovery platform mismatch"
         );
         let mut artifacts = vec![file];
@@ -666,8 +669,7 @@ impl Profile {
                 || self.development_definition()
                 || self.installed_output_definition())
                 && (self.version == 4 || self.development_output.is_none())
-                && self.firmware == "3.28.0.172"
-                && self.kernel == "5.4.70-v1.6.3-rm11x",
+                && (self.firmware.as_str(), self.kernel.as_str()) == RM2_RESIDENT_PLATFORM,
             "unsupported recovery profile"
         );
         let layout = self.layout();
@@ -725,7 +727,15 @@ fn require(policy: &BTreeMap<String, String>, key: &str, value: &str) -> Result<
     );
     Ok(())
 }
-pub(super) fn firmware_version(input: &str) -> Result<&str> {
+pub(super) fn resident_platform_current(kernel_bound: u64) -> Result<bool> {
+    let (firmware, kernel) = RM2_RESIDENT_PLATFORM;
+    Ok(
+        firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == firmware
+            && text(Path::new("/proc/sys/kernel/osrelease"), kernel_bound)?.trim() == kernel,
+    )
+}
+
+fn firmware_version(input: &str) -> Result<&str> {
     let mut values = input
         .lines()
         .filter_map(|line| line.strip_prefix("IMG_VERSION="));
