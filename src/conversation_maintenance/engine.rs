@@ -174,34 +174,95 @@ pub(super) fn inventory(
     path: Option<PathBuf>,
     observer: Arc<dyn service::Observer>,
 ) -> inventory::InventoryReport {
-    inventory_controlled(path, observer, |_| {})
+    inventory_controlled(path, observer, None, |_| {})
+}
+#[cfg(target_os = "linux")]
+pub(super) fn deleted_pages(
+    path: Option<PathBuf>,
+    observer: Arc<dyn service::Observer>,
+) -> inventory::InventoryReport {
+    inventory_controlled(
+        path,
+        observer,
+        Some((Path::new(inventory::native::ROOT), 0)),
+        |_| {},
+    )
 }
 fn inventory_controlled(
     path: Option<PathBuf>,
     observer: Arc<dyn service::Observer>,
+    native: Option<(&Path, u32)>,
     before_discovery: impl FnOnce(&mut Session),
 ) -> inventory::InventoryReport {
     use inventory::{InventoryReport, InventoryStatus};
+    let refused = |status, custody| {
+        let report = InventoryReport::refused(status, custody);
+        if native.is_some() {
+            report.with_deleted_scope()
+        } else {
+            report
+        }
+    };
     let doc = match Document::load_with_reads(path, Some(Arc::new(AtomicUsize::new(5)))) {
         Ok(doc) => doc,
-        Err(_) => return InventoryReport::refused(InventoryStatus::Unavailable, None),
+        Err(_) => return refused(InventoryStatus::Unavailable, None),
     };
     if let Err(s) = observer.inactive() {
-        return InventoryReport::refused(InventoryStatus::observation(s), None);
+        return refused(InventoryStatus::observation(s), None);
     }
     let (mut custody, _) = match existing_custody(doc, observer, &std::collections::BTreeMap::new())
     {
         Ok(c) => c,
-        Err(s) => return InventoryReport::refused(InventoryStatus::admission(s), None),
+        Err(s) => return refused(InventoryStatus::admission(s), None),
     };
     if let Err(s) = custody.check_inventory() {
-        return InventoryReport::refused(InventoryStatus::observation(s), Some(custody));
+        return refused(InventoryStatus::observation(s), Some(custody));
     }
     before_discovery(&mut custody.session);
-    match custody.session.candidate_roots() {
-        Ok(ids) => InventoryReport::complete(ids, custody),
-        Err(r) => InventoryReport::refused(InventoryStatus::discovery(r), Some(custody)),
+    let ids = match custody.session.candidate_roots() {
+        Ok(ids) => ids,
+        Err(r) => return refused(InventoryStatus::discovery(r), Some(custody)),
+    };
+    #[cfg(target_os = "linux")]
+    if let Some((root, owner)) = native {
+        use inventory::native::{deleted_title, Candidate};
+        let mut rows = Vec::new();
+        let mut files = Vec::new();
+        for conversation in ids {
+            let binding = custody.session.inventory_bound_page(conversation);
+            let (document, page) = match binding {
+                Ok(Some(binding)) => binding,
+                Ok(None) => continue,
+                Err(_) => return refused(InventoryStatus::Unavailable, Some(custody)),
+            };
+            match deleted_title(
+                root,
+                owner,
+                document,
+                page,
+                &mut files,
+                &mut custody.session.budget,
+            ) {
+                Ok(Some(title)) => rows.push(Candidate {
+                    conversation,
+                    title,
+                }),
+                Ok(None) => {}
+                Err(_) => return refused(InventoryStatus::Unavailable, Some(custody)),
+            }
+        }
+        return InventoryReport::deleted(rows, files, custody);
     }
+    InventoryReport::complete(ids, custody)
+}
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn deleted_pages_fixture(
+    path: PathBuf,
+    observer: Arc<dyn service::Observer>,
+    root: &Path,
+    owner: u32,
+) -> inventory::InventoryReport {
+    inventory_controlled(Some(path), observer, Some((root, owner)), |_| {})
 }
 #[cfg(test)]
 pub(super) fn inventory_at_work_limit(
@@ -209,7 +270,7 @@ pub(super) fn inventory_at_work_limit(
     observer: Arc<dyn service::Observer>,
     byte_limit: bool,
 ) -> inventory::InventoryReport {
-    inventory_controlled(path, observer, |session| {
+    inventory_controlled(path, observer, None, |session| {
         if byte_limit {
             session.budget.bytes = 512 * 1024 * 1024;
         } else {

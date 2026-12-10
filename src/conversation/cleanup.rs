@@ -412,6 +412,56 @@ pub(crate) fn original_binding(e: &Envelope, target: Uuid, id: Uuid) -> Result<(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn installed_inventory_binding(
+    e: &Envelope,
+    conversation: Uuid,
+    id: Uuid,
+) -> Result<Option<BindingReceipt>> {
+    ensure!(
+        e.namespace == Namespace::Conversation && e.domain_schema_version == SCHEMA,
+        "ordinary inventory binding required"
+    );
+    let Record::Binding(binding) = Ledger::decode(e)? else {
+        bail!("inventory binding shape")
+    };
+    ensure!(
+        binding.id == id && binding.conversation == conversation && e.record_id == id,
+        "inventory binding identity"
+    );
+    let receipt = binding.receipt;
+    if receipt.evidence_origin != "installed-native-guarded-v1"
+        || !receipt.acquisition.is_inserted()
+    {
+        return Ok(None);
+    }
+    Ledger::validate_binding_receipt(&receipt)?;
+    Ok(Some(receipt))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_inventory_binding_ack(
+    e: &Envelope,
+    binding: &Envelope,
+    placement: &BindingReceipt,
+) -> Result<()> {
+    let Record::Receipt(receipt) = Ledger::decode(e)? else {
+        bail!("inventory binding acknowledgment shape")
+    };
+    let ack = &receipt.acknowledgment;
+    ensure!(
+        e.domain_schema_version == SCHEMA
+            && e.actor_id == binding.actor_id
+            && receipt.fingerprint == Ledger::fingerprint(&("bind", placement))?
+            && ack.operation == placement.operation
+            && ack.conversation == placement.conversation
+            && ack.binding == Some(binding.record_id)
+            && ack.records == [binding.record_id],
+        "inventory binding acknowledgment differs"
+    );
+    Ok(())
+}
+
 fn source_link(record: &Record) -> Option<(Uuid, Uuid, Uuid)> {
     match record {
         Record::Source(s) => Some((s.id, s.conversation, s.turn)),
