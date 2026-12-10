@@ -111,23 +111,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             &mut || self.workflow.check_request_progress(),
         )?;
         let initial_scene = notebook.scene(&opened)?;
-        let previous = match initial_scene.as_deref() {
-            None => None,
-            Some(bytes) if native_text::recognizes_empty_scene(bytes).unwrap_or(false) => None,
-            Some(bytes) => {
-                let prior = native_text::read(bytes)?;
-                ensure!(
-                    operation.is_none()
-                        && prior
-                            .text()
-                            .split_once("\n\n")
-                            .is_some_and(|(title, _)| title
-                                == crate::conversation_layout::CONVERSATION_TITLE),
-                    "Selected successor contains unrelated content"
-                );
-                Some(prior)
-            }
-        };
         let source_observation = SourceObservation {
             document: source.document(),
             page: source.page(),
@@ -300,6 +283,23 @@ impl<M: LLMEngine> Orchestrator<M> {
             notebook.scene(&opened)? == initial_scene,
             "Stock Reader answer page was edited"
         );
+        let previous = match initial_scene.as_deref() {
+            None => None,
+            Some(bytes) if native_text::recognizes_empty_scene(bytes).unwrap_or(false) => None,
+            Some(bytes) => {
+                let prior = native_text::read(bytes)?;
+                ensure!(
+                    operation.is_none()
+                        && prior
+                            .text()
+                            .split_once("\n\n")
+                            .is_some_and(|(title, _)| title
+                                == crate::conversation_layout::CONVERSATION_TITLE),
+                    "Selected successor contains unrelated content"
+                );
+                Some(prior)
+            }
+        };
         let text = format_exchange(
             &interpretation.question,
             crate::conversation_layout::normalize_line_endings(&answer),
