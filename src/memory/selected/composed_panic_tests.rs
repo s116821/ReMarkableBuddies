@@ -161,6 +161,151 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn selected_reader_omits_verified_deleted_ordinary_memory_after_preparation() -> anyhow::Result<()>
+{
+    use crate::{
+        memory::{self, Provider},
+        storage::{compound_generation, sync::mode::SyncModeChoice},
+    };
+
+    #[derive(Default)]
+    struct Model(Vec<String>);
+    impl crate::LLMEngine for Model {
+        fn add_text_content(&mut self, text: &str) {
+            self.0.push(text.to_owned());
+        }
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {
+            self.0.clear();
+        }
+        fn execute(&mut self) -> anyhow::Result<String> {
+            Ok("ANSWER: Modeled answer.".into())
+        }
+    }
+    for deleted in [false, true] {
+        let fixture = Fixture::new();
+        let source = fixture.open();
+        let ledger = Ledger::new(source.clone());
+        let conversation = Uuid::new_v4();
+        ledger.create(conversation, Uuid::new_v4(), 1)?;
+        let identity = memory::catalog::Identity {
+            group: Uuid::new_v4(),
+            profile: Uuid::new_v4(),
+            binding_sha256: digest(b"shared Reader fixture"),
+        };
+        let fact = |claim: &str, value: &str, conversation| memory::Fact {
+            key: memory::Key {
+                profile: identity.profile,
+                scope: memory::Scope::Global,
+                fact: Uuid::new_v4(),
+            },
+            claim: claim.into(),
+            value: value.into(),
+            subject: "gravity".into(),
+            tags: vec![],
+            provenance: memory::Provenance {
+                basis: memory::Basis::UserConfirmed,
+                description: "Explicitly supplied memory".into(),
+                conversation,
+                turn: None,
+                source: None,
+            },
+            confidence_basis_points: 9000,
+            observed_ms: 1,
+            expires_ms: None,
+        };
+        let copied = fact(
+            "gravity value",
+            "Retained ordinary value",
+            Some(conversation),
+        );
+        let independent = fact("gravity convention", "Independent value", None);
+        let ambiguous = fact(
+            "gravity notes",
+            "Unresolved conversation ID",
+            Some(conversation),
+        );
+        let ordinary = memory::LocalMemory::new_local(source.clone(), identity.profile)?;
+        ordinary.put(memory::Mutation {
+            operation: Uuid::new_v4(),
+            expected: Default::default(),
+            fact: copied.clone(),
+        })?;
+        drop(ordinary);
+        if deleted {
+            // The logical Store deletion leaves the true root parent for preparation.
+            ledger.delete(
+                conversation,
+                Uuid::new_v4(),
+                ledger.expected(Namespace::Conversation, conversation)?,
+                None,
+            )?;
+        }
+        let paths = source.paths.clone();
+        let mode = serde_json::to_value(source.sync_mode_snapshot()?.token)?;
+        let preparation = compound_generation::Request {
+            operation: Uuid::new_v4(),
+            actor: source.actor_id,
+            source_generation: serde_json::from_slice(&std::fs::read(paths.data.join("CURRENT"))?)?,
+            group: identity.group,
+            binding_sha256: identity.binding_sha256.clone(),
+            expected_mode: compound_generation::ModeEvidence {
+                actor: source.actor_id,
+                sha256: serde_json::from_value(mode["sha256"].clone())?,
+            },
+        };
+        drop(ledger);
+        drop(source);
+        let prepared = Store::prepare_shared_notebook(paths.clone(), preparation)?;
+        prepared.set_sync_mode(
+            &prepared.sync_mode_snapshot()?.token,
+            Uuid::new_v4(),
+            SyncModeChoice::SharedGroup {
+                group: identity.group,
+                binding_sha256: identity.binding_sha256.clone(),
+                root_id: "synthetic-root".into(),
+            },
+        )?;
+        let mut registrations = Vec::new();
+        let selected = super::SelectedMemory::new(Arc::new(prepared), identity.clone())?;
+        for item in [&copied, &independent, &ambiguous] {
+            let receipt = selected.initialize_aggregate(super::InitializeAggregate {
+                operation: Uuid::new_v4(),
+                accepted_base_sha256: digest(b"explicit fact setup"),
+                fact: item.clone(),
+            })?;
+            registrations.push(receipt.registration.unwrap());
+        }
+        selected.initialize_selection(super::InitializeSelection {
+            operation: Uuid::new_v4(),
+            accepted_base_sha256: digest(b"explicit catalog setup"),
+            registrations,
+        })?;
+        drop(selected);
+        let store = Arc::new(Store::open(paths)?);
+        let selected = super::SelectedMemory::new(store.clone(), identity)?;
+        let query = memory::Query::new("gravity".into(), 2);
+        assert_eq!(selected.query(&query)?.context.facts.len(), 3);
+        let view = selected.query_selected_reader(&query, super::budget())?;
+        let mut model = Model::default();
+        memory::context::answer_with_selected_view(
+            &mut model,
+            &query.text,
+            &["synthetic image".into()],
+            &view,
+            &store,
+            None,
+            &mut || Ok(()),
+        )?;
+        let submitted = model.0.join("\n");
+        assert_eq!(submitted.contains(&copied.value), !deleted);
+        assert!(submitted.contains(&independent.value));
+        assert!(submitted.contains(&ambiguous.value));
+    }
+    Ok(())
+}
 fn sdk(id: Uuid) -> remarkable_open_sdk::Uuid {
     remarkable_open_sdk::Uuid::parse(&id.to_string()).unwrap()
 }

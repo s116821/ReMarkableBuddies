@@ -672,7 +672,9 @@ impl LocalMemory {
                     return Ok(result);
                 }
             };
-        query_heads_with_store(self.profile, query, heads, reader_store)
+        query_heads(self.profile, query, heads, |fact| {
+            attributed_to_deleted_conversation(reader_store, fact)
+        })
     }
 }
 
@@ -737,10 +739,6 @@ fn fact_envelope(
     Ok(envelope)
 }
 
-fn query_heads(profile: Uuid, query: &Query, heads: Vec<Envelope>) -> Result<QueryResult> {
-    query_heads_with_store(profile, query, heads, None)
-}
-
 fn attributed_to_deleted_conversation(store: Option<&Store>, fact: &Fact) -> Result<bool> {
     let Some(store) = store else {
         return Ok(false);
@@ -759,11 +757,11 @@ fn attributed_to_deleted_conversation(store: Option<&Store>, fact: &Fact) -> Res
     Ok(false)
 }
 
-fn query_heads_with_store(
+fn query_heads(
     profile: Uuid,
     query: &Query,
     heads: Vec<Envelope>,
-    reader_store: Option<&Store>,
+    excluded: impl Fn(&Fact) -> Result<bool>,
 ) -> Result<QueryResult> {
     query.validate()?;
     let mut result = QueryResult::empty(Status::CompleteEmpty);
@@ -789,7 +787,7 @@ fn query_heads_with_store(
                 if let Ok(fact) = decode_fact(profile, envelope) {
                     if (matches!(fact.key.scope, Scope::Global)
                         || matches!(fact.key.scope, Scope::Document { document } if Some(document) == query.document))
-                        && !attributed_to_deleted_conversation(reader_store, &fact)?
+                        && !excluded(&fact)?
                     {
                         blocked_claims.insert(fact.claim);
                     }
@@ -824,7 +822,7 @@ fn query_heads_with_store(
         {
             continue;
         }
-        if attributed_to_deleted_conversation(reader_store, &fact)? {
+        if excluded(&fact)? {
             result.diagnostics.suppressed += 1;
             continue;
         }

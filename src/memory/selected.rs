@@ -615,7 +615,12 @@ impl Pins {
     }
 }
 impl SelectedMemory {
-    fn query_with_budget(&self, query: &Query, budget: SelectedReadBudget) -> Result<QueryResult> {
+    fn query_with_budget(
+        &self,
+        query: &Query,
+        budget: SelectedReadBudget,
+        reader: bool,
+    ) -> Result<QueryResult> {
         query.validate()?;
         let mut view = match self.read_extra_with_budget(None, budget) {
             Ok(view) => view,
@@ -631,10 +636,53 @@ impl SelectedMemory {
             .flat_map(|aggregate| &aggregate.heads)
             .cloned()
             .collect();
-        let mut result = query_heads(self.identity.profile, query, heads)?;
+        let mut result = query_heads(self.identity.profile, query, heads, |fact| {
+            if !reader {
+                return Ok(false);
+            }
+            self.excludes_retained_ordinary_fact(fact, &view)
+        })?;
         view.pins.result_sha256 = Some(result_identity(&result)?);
         result.pins = Some(Arc::new(Mutex::new(view.pins)));
         Ok(result)
+    }
+
+    fn excludes_retained_ordinary_fact(&self, fact: &super::Fact, view: &View) -> Result<bool> {
+        use crate::conversation::Ledger;
+        if let Some(source) = fact.provenance.source {
+            // A selected record with the same ID leaves the unqualified source reference ambiguous.
+            let also_selected = view.reads.values().any(|read| {
+                read.snapshot.selected_records.iter().any(|record| {
+                    record.namespace == Namespace::Source && record.record_id == source
+                })
+            });
+            if !also_selected {
+                if let Some(conversation) =
+                    Ledger::retained_source_conversation(&self.store, source)?
+                {
+                    if fact
+                        .provenance
+                        .conversation
+                        .is_none_or(|id| id == conversation)
+                        && Ledger::has_deleted_root(&self.store, conversation)?
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        let Some(conversation) = fact.provenance.conversation else {
+            return Ok(false);
+        };
+        if !Ledger::has_deleted_root(&self.store, conversation)? {
+            return Ok(false);
+        }
+        // A conversation UUID alone does not establish ordinary provenance.
+        let originals = self
+            .store
+            .heads(Namespace::SubjectMemory, fact.key.record_id()?)?;
+        Ok(matches!(originals.as_slice(), [original] if
+            super::decode_fact(self.identity.profile, original).is_ok_and(|saved| saved == *fact)))
     }
 
     fn publish_reader_joined(
@@ -994,7 +1042,7 @@ impl Provider for SelectedMemory {
         super::Inspection::new(heads, Some(admission))
     }
     fn query(&self, query: &Query) -> Result<QueryResult> {
-        self.query_with_budget(query, budget())
+        self.query_with_budget(query, budget(), false)
     }
     #[cfg(any(target_os = "linux", test))]
     fn query_selected_reader(
@@ -1002,7 +1050,7 @@ impl Provider for SelectedMemory {
         query: &Query,
         reads: SelectedReadBudget,
     ) -> Result<QueryResult> {
-        self.query_with_budget(query, reads)
+        self.query_with_budget(query, reads, true)
     }
     fn with_current(
         &self,
