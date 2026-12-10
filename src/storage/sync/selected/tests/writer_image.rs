@@ -764,7 +764,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             let history: Vec<serde_json::Value> =
                 serde_json::from_str(histories.next().context("prior Reader history absent")?)?;
             assert!(histories.next().is_none());
-            for (id, text) in [(question, "24 / 6"), (answer, "4")] {
+            for (id, text) in [(question, "24 / 6"), (answer, "About: arithmetic\n4")] {
                 let matches: Vec<_> = history
                     .iter()
                     .filter(|turn| turn["id"] == json!(id))
@@ -816,7 +816,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
                     } else {
                         "24 / 6"
                     };
-                    let center = r#"TARGET_JSON: {"subject":"24 / 6","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+                    let center = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
                     let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
                     return Ok(json!({"intent":"reader","reading":format!(
                         "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{center}\n{web}\n---\nANSWER: Deferred"
@@ -963,9 +963,9 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         let records = projection.inspect(original_conversation)?;
         if request != Request::Writer {
             let (question, answer) = if request == Request::FollowUp {
-                ("double that", "8")
+                ("double that", "About: arithmetic\n8")
             } else {
-                ("24 / 6", "4")
+                ("24 / 6", "About: arithmetic\n4")
             };
             let user = records
                 .iter()

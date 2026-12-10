@@ -1421,7 +1421,9 @@ impl<M: LLMEngine> Orchestrator<M> {
         self.workflow.check_request_progress()?;
         attempt.check_selected()?;
         let installed = self.workflow.uses_installed_reader_history() && attempt.resident_output();
-        let stored_answer = if bound_reader || installed {
+        let stored_answer = if bound_reader {
+            Workflow::with_source_description(result.answer.clone(), result.about.as_deref())
+        } else if installed {
             result.answer.clone()
         } else {
             Self::compose_result(result)
