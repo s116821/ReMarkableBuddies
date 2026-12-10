@@ -137,6 +137,8 @@ def current_source_facts():
         order = [uuid.UUID(page).bytes for page in order]
         return source_document + uuid.UUID(selected).bytes + struct.pack(">H", len(order)) + b"".join(order)
     if inserted_target is not None:
+        if (root.parent / "deleted-insertion-target").is_file():
+            return source_facts
         successor_index = source_order.index(source_page) + 1
         order = source_order[:successor_index] + [inserted_target] + source_order[successor_index:]
         returned = (root.parent / "returned-to-insertion-source").is_file()

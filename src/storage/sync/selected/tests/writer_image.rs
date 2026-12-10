@@ -1565,6 +1565,7 @@ enum FirstRecognitionTiming {
     CrossAcquisition,
     ExpireParent,
     RemoveSource,
+    RemoveDestination,
     ReturnToSource,
     SwitchNotebook,
     LeaveEditor,
@@ -1575,7 +1576,10 @@ impl FirstRecognitionTiming {
     fn leaves_foreground(self) -> bool {
         matches!(
             self,
-            Self::ReturnToSource | Self::SwitchNotebook | Self::LeaveEditor
+            Self::RemoveDestination
+                | Self::ReturnToSource
+                | Self::SwitchNotebook
+                | Self::LeaveEditor
         )
     }
 }
@@ -1600,6 +1604,16 @@ fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> 
 #[test]
 fn installed_selected_first_reader_rejects_a_missing_source_after_recognition() -> Result<()> {
     check_installed_selected_first_page(Some(FirstRecognitionTiming::RemoveSource), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_destination_deletion() -> Result<()> {
+    check_installed_selected_first_page(
+        Some(FirstRecognitionTiming::RemoveDestination),
+        false,
+        false,
+    )
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1682,6 +1696,16 @@ fn check_installed_selected_first_page(
                     )?;
                     assert_eq!(Uuid::parse_str(&foreground)?, source);
                 }
+                if call == 1
+                    && self.recognition_timing.is_some_and(|(timing, _)| {
+                        timing == FirstRecognitionTiming::RemoveDestination
+                    })
+                {
+                    assert!(self
+                        .observation
+                        .with_file_name("observed-source-after-removal")
+                        .is_file());
+                }
                 if let Some(output) = &self.first_question_output {
                     let writes = output.borrow();
                     if call == 0
@@ -1754,6 +1778,12 @@ fn check_installed_selected_first_page(
                             std::fs::write(
                                 self.observation
                                     .with_file_name("returned-to-insertion-source"),
+                                [],
+                            )?;
+                        }
+                        FirstRecognitionTiming::RemoveDestination => {
+                            std::fs::write(
+                                self.observation.with_file_name("deleted-insertion-target"),
                                 [],
                             )?;
                         }
