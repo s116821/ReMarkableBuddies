@@ -478,7 +478,7 @@ impl Opened {
         let mut reads = policy.reads(ReaderPhase::Result)?;
         SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
             policy.verify_locked(store, reader, token, &mut reads)?;
-            if writer_request.is_some() {
+            if request.is_some() {
                 self.check_target(workflow, policy.deadline())?;
             } else {
                 let owner = workflow
