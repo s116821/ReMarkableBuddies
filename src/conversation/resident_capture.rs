@@ -68,6 +68,19 @@ pub struct ResidentCorrespondence {
     pub expected: ResidentFacts,
 }
 impl ResidentCorrespondence {
+    pub(super) fn source_observation(&self, procedure: &str) -> SourceObservation {
+        SourceObservation {
+            document: self.expected.document,
+            page: self.expected.page,
+            session: self.activation.to_string(),
+            visit: self.capture_operation.to_string(),
+            content_revision: None,
+            order_revision: None,
+            capability_revision: self.adapter_sha256.clone(),
+            evidence_procedure: procedure.into(),
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.boot.is_nil()
@@ -95,27 +108,144 @@ impl ResidentCorrespondence {
 }
 /// Constructed only by the in-crate admitted Session source route. Construction
 /// verifies correspondence; neither this nor its stored form grants live authority.
+#[derive(Clone)]
 pub struct ResidentSourceCapture {
-    pub(super) capture: HistoricalCapture,
+    pub(super) capture: std::sync::Arc<HistoricalCapture>,
     pub(super) correspondence: ResidentCorrespondence,
+    installed_output: bool,
 }
 impl ResidentSourceCapture {
-    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn original_capture(&self) -> &HistoricalCapture {
-        &self.capture
-    }
-
     pub(crate) fn document(&self) -> Uuid {
         self.correspondence.expected.document
     }
 
-    #[cfg(all(
-        target_os = "linux",
-        feature = "development-resident-bootstrap",
-        feature = "development-input-diagnostics"
-    ))]
     pub(crate) fn page(&self) -> Uuid {
         self.correspondence.expected.page
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn original_source_png(&self) -> &[u8] {
+        self.capture.png()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn installed_region(
+        &self,
+        geometry: target::geometry::Geometry,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<target::InstalledRegionCapture> {
+        let dimensions = self.capture.dimensions();
+        let original = self.original_source_png();
+        let (masked, coverage_sha256) =
+            geometry.mask_with_coverage(original, dimensions, progress)?;
+        let region = target::InstalledRegion::new(
+            self.document(),
+            self.page(),
+            dimensions,
+            geometry,
+            crate::storage::digest(&masked),
+            coverage_sha256,
+        )?;
+        Ok(target::InstalledRegionCapture {
+            region,
+            original_sha256: crate::storage::digest(original),
+            masked,
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn writer_page_input(&self) -> Result<(Uuid, u32)> {
+        let facts = &self.correspondence.expected;
+        let position = facts
+            .order
+            .iter()
+            .position(|page| *page == facts.page)
+            .context("resident source absent from page order")?;
+        Ok((
+            self.correspondence.capture_operation,
+            (position + 1).try_into()?,
+        ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn notebook_source(&self) -> (&ReaderFacts, super::SourceObservation) {
+        (
+            self.capture.before(),
+            self.correspondence
+                .source_observation(self.capture.procedure()),
+        )
+    }
+
+    pub(super) fn prepare_history(
+        &self,
+        conversation: Uuid,
+        turn: Uuid,
+        evidence_id: Uuid,
+    ) -> Result<PreparedResidentCapture> {
+        let provider_images = crate::device::screenshot::Screenshot::reader_images_from_owned_png(
+            self.capture.png(),
+        )?;
+        let [w, h] = self.capture.dimensions();
+        let th = h * 2 / 5;
+        let crops = [
+            [0, 0, w, h],
+            [0, 0, w, th],
+            [0, (h - th) / 2, w, th],
+            [0, h - th, w, th],
+        ];
+        let evidence = ResidentCaptureHistory {
+            schema: 1,
+            sdk_source: RESIDENT_SDK_SOURCE.into(),
+            id: evidence_id,
+            conversation,
+            turn,
+            origin: ResidentOrigin::ResidentHistoricalUnqualified,
+            qualification: (),
+            correspondence: self.correspondence.clone(),
+            before: self.capture.before().into(),
+            after: self.capture.after().into(),
+            dpr_bits: ExactU64::try_from(self.capture.device_pixel_ratio().to_bits().to_string())
+                .map_err(anyhow::Error::msg)?,
+            procedure: self.capture.procedure().into(),
+            original_png: Media {
+                sha256: digest(self.capture.png()),
+                bytes: self.capture.png().len() as u64,
+                media_type: "image/png".into(),
+            },
+            original_dimensions: self.capture.dimensions(),
+            provider_procedure: "reader-nearest-overview-overlapping-strips-v1".into(),
+            reader_target: None,
+            reader_subject: None,
+            images: provider_images
+                .iter()
+                .enumerate()
+                .map(|(ordinal, bytes)| ResidentImage {
+                    media: Media {
+                        sha256: digest(bytes),
+                        bytes: bytes.len() as u64,
+                        media_type: "image/png".into(),
+                    },
+                    dimensions: if ordinal == 0 { [768, 1024] } else { [w, th] },
+                    provider_ordinal: ordinal as u32,
+                    parent_crop: crops[ordinal],
+                })
+                .collect(),
+        };
+        evidence.validate()?;
+        Ledger::validate_image_bytes(&evidence.original_png, self.capture.png(), w, h)?;
+        for (image, bytes) in evidence.images.iter().zip(&provider_images) {
+            Ledger::validate_image_bytes(
+                &image.media,
+                bytes,
+                image.dimensions[0],
+                image.dimensions[1],
+            )?;
+        }
+        Ok(PreparedResidentCapture {
+            evidence,
+            original_png: self.capture.png().to_vec(),
+            images: provider_images,
+        })
     }
 
     pub(crate) fn from_session(
@@ -124,6 +254,7 @@ impl ResidentSourceCapture {
         operation: OperationId,
         expected: ReaderFacts,
         capture: HistoricalCapture,
+        installed_output: bool,
     ) -> Result<Self> {
         ensure!(
             capture.before() == &expected && capture.after() == &expected,
@@ -150,8 +281,9 @@ impl ResidentSourceCapture {
         };
         correspondence.validate()?;
         Ok(Self {
-            capture,
+            capture: std::sync::Arc::new(capture),
             correspondence,
+            installed_output,
         })
     }
 }
@@ -207,6 +339,11 @@ pub struct PreparedResidentCapture {
     pub original_png: Vec<u8>,
     pub images: Vec<Vec<u8>>,
 }
+
+/// The original and derivatives have already passed the frozen recipe for
+/// this request. Retain descriptors only, never the model image buffers.
+pub(crate) struct ResidentImageProof(ResidentCaptureHistory);
+
 impl ResidentCaptureHistory {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
@@ -370,18 +507,25 @@ impl Ledger {
             if !matches!(
                 receipt.evidence_origin.as_str(),
                 "development-native-guarded-v1" | "installed-native-guarded-v1"
-            ) || receipt.adapter_fingerprint != capture.correspondence.adapter_sha256
-                || receipt.source.capability_revision != capture.correspondence.profile_sha256
-                || !receipt.matches_resident_placement(facts.page, facts.order.iter().copied())
+            ) || !receipt.matches_resident_placement(facts.page, facts.order.iter().copied())
                 || (page != facts.page && receipt.source.page != facts.page)
             {
+                return Ok(None);
+            }
+            let same_producer = receipt.matches_resident_producer(
+                &capture.correspondence.adapter_sha256,
+                &capture.correspondence.profile_sha256,
+            );
+            if !same_producer && !capture.installed_output {
                 return Ok(None);
             }
             match self.inspect_page_association(binding.conversation, facts.document, page)? {
                 super::HistoricalPageAssociationInspection::HistoricalCandidate(association)
                     if association.binding_revision() == envelope.revision_id =>
                 {
-                    return Ok(Some(*association));
+                    return Ok(
+                        (same_producer || association.locally_installed()).then_some(*association)
+                    );
                 }
                 _ => bail!("resident answer association changed or is unresolved"),
             }
@@ -451,25 +595,81 @@ impl Ledger {
         evidence_id: Uuid,
         capture: &ResidentSourceCapture,
     ) -> Result<PreparedResidentCapture> {
-        self.prepare_resident_historical_for_page(
+        self.prepare_resident_historical_with_receipt(
             operation,
             expected_root,
             turn,
             evidence_id,
             capture,
-            None,
+        )
+        .map(|(prepared, _)| prepared)
+    }
+
+    pub(crate) fn prepare_resident_historical_with_receipt(
+        &self,
+        operation: Uuid,
+        expected_root: ExpectedHeads,
+        turn: Turn,
+        evidence_id: Uuid,
+        capture: &ResidentSourceCapture,
+    ) -> Result<(PreparedResidentCapture, WriteResult)> {
+        self.prepare_resident_exchange(operation, expected_root, turn, evidence_id, capture, None)
+    }
+
+    pub(crate) fn prepare_resident_reader_images(
+        &self,
+        operation: Uuid,
+        expected_root: ExpectedHeads,
+        turn: Turn,
+        evidence_id: Uuid,
+        capture: &ResidentSourceCapture,
+    ) -> Result<(ResidentImageProof, WriteResult)> {
+        let (prepared, receipt) = self.prepare_resident_historical_with_receipt(
+            operation,
+            expected_root,
+            turn,
+            evidence_id,
+            capture,
+        )?;
+        Ok((ResidentImageProof(prepared.evidence), receipt))
+    }
+
+    pub(crate) fn reread_resident_reader_images(
+        &self,
+        proof: &ResidentImageProof,
+    ) -> Result<Vec<Vec<u8>>> {
+        Ok(self.read_verified_resident_recipe(&proof.0)?.images)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn prepare_resident_writer_clarification(
+        &self,
+        operation: Uuid,
+        expected_root: ExpectedHeads,
+        turn: Turn,
+        evidence_id: Uuid,
+        capture: &ResidentSourceCapture,
+        clarification: (&str, &str),
+    ) -> Result<(PreparedResidentCapture, WriteResult)> {
+        self.prepare_resident_exchange(
+            operation,
+            expected_root,
+            turn,
+            evidence_id,
+            capture,
+            Some(clarification),
         )
     }
 
-    pub(crate) fn prepare_resident_historical_for_page(
+    fn prepare_resident_exchange(
         &self,
         operation: Uuid,
         expected_root: ExpectedHeads,
         mut turn: Turn,
         evidence_id: Uuid,
         capture: &ResidentSourceCapture,
-        opened: Option<&super::HistoricalPageAssociation>,
-    ) -> Result<PreparedResidentCapture> {
+        clarification: Option<(&str, &str)>,
+    ) -> Result<(PreparedResidentCapture, WriteResult)> {
         ensure!(
             turn.role == Role::User
                 && turn.outcome == Outcome::Prepared
@@ -478,78 +678,43 @@ impl Ledger {
             "invalid resident request"
         );
         Self::validate_turn(&turn)?;
-        let provider_images = crate::device::screenshot::Screenshot::reader_images_from_owned_png(
-            capture.capture.png(),
-        )?;
-        let [w, h] = capture.capture.dimensions();
-        let th = h * 2 / 5;
-        let crops = [
-            [0, 0, w, h],
-            [0, 0, w, th],
-            [0, (h - th) / 2, w, th],
-            [0, h - th, w, th],
-        ];
-        let evidence = ResidentCaptureHistory {
-            schema: 1,
-            sdk_source: RESIDENT_SDK_SOURCE.into(),
-            id: evidence_id,
-            conversation: turn.conversation,
-            turn: turn.id,
-            origin: ResidentOrigin::ResidentHistoricalUnqualified,
-            qualification: (),
-            correspondence: capture.correspondence.clone(),
-            before: capture.capture.before().into(),
-            after: capture.capture.after().into(),
-            dpr_bits: ExactU64::try_from(
-                capture.capture.device_pixel_ratio().to_bits().to_string(),
-            )
-            .map_err(anyhow::Error::msg)?,
-            procedure: capture.capture.procedure().into(),
-            original_png: Media {
-                sha256: digest(capture.capture.png()),
-                bytes: capture.capture.png().len() as u64,
-                media_type: "image/png".into(),
-            },
-            original_dimensions: capture.capture.dimensions(),
-            provider_procedure: "reader-nearest-overview-overlapping-strips-v1".into(),
-            reader_target: None,
-            reader_subject: None,
-            images: provider_images
-                .iter()
-                .enumerate()
-                .map(|(ordinal, bytes)| ResidentImage {
-                    media: Media {
-                        sha256: digest(bytes),
-                        bytes: bytes.len() as u64,
-                        media_type: "image/png".into(),
-                    },
-                    dimensions: if ordinal == 0 { [768, 1024] } else { [w, th] },
-                    provider_ordinal: ordinal as u32,
-                    parent_crop: crops[ordinal],
-                })
-                .collect(),
-        };
-        evidence.validate()?;
+        let PreparedResidentCapture {
+            evidence,
+            original_png,
+            images: provider_images,
+        } = capture.prepare_history(turn.conversation, turn.id, evidence_id)?;
         turn.sources = vec![evidence.id];
-        let fingerprint = Self::fingerprint(&("prepare-resident", &turn, &evidence))?;
-        if self.replay(operation, &fingerprint)?.is_some() {
-            return self.stored_resident_images(evidence_id);
+        let fingerprint = if let Some((request, reply)) = clarification {
+            ensure!(
+                turn.mode == Mode::Writer,
+                "Writer clarification requires a Writer request"
+            );
+            crate::writer::validate_request(request)?;
+            turn.outcome = Outcome::Interpreted;
+            turn.text = Some(request.into());
+            Self::fingerprint(&(
+                "prepare-resident-writer-clarification",
+                &turn,
+                &evidence,
+                reply,
+            ))?
+        } else {
+            Self::fingerprint(&("prepare-resident", &turn, &evidence))?
+        };
+        if let Some(receipt) = self.replay(operation, &fingerprint)? {
+            return Ok((self.stored_resident_images(evidence_id)?, receipt));
         }
         let (root_head, mut root) = self.live_root(turn.conversation, Some(&expected_root))?;
-        ensure!(
-            opened.is_none() || root.binding.is_some(),
-            "opened Reader binding absent"
-        );
         if let Some(binding_id) = root.binding {
             let association = self.resident_answer_association(capture)?;
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let association = match association {
-                None if opened.is_some() => self.resident_binding_after_source_capture(
+                Some(_) => association,
+                None => self.resident_binding_after_source_capture(
                     capture,
                     turn.conversation,
                     binding_id,
                 )?,
-                _ => association,
             };
             let association =
                 association.context("resident request no longer matches its bound answer page")?;
@@ -557,35 +722,34 @@ impl Ledger {
             ensure!(
                 receipt.conversation == turn.conversation
                     && association.root_revision() == root_head.revision_id
-                    && opened.is_none_or(
-                        |opened| opened.binding_revision() == association.binding_revision()
-                    )
                     && binding_id
                         == Self::binding_id(receipt.observed_document, receipt.observed_page),
                 "resident answer association changed before preparing request"
             );
         }
         self.validate_correction_target(&turn)?;
-        Self::validate_image_bytes(&evidence.original_png, capture.capture.png(), w, h)?;
-        for (image, bytes) in evidence.images.iter().zip(&provider_images) {
-            Self::validate_image_bytes(
-                &image.media,
-                bytes,
-                image.dimensions[0],
-                image.dimensions[1],
-            )?;
-        }
-        self.stage_image(&evidence.original_png, capture.capture.png())?;
+        self.stage_image(&evidence.original_png, original_png.as_slice())?;
         for (image, bytes) in evidence.images.iter().zip(&provider_images) {
             self.stage_image(&image.media, bytes.as_slice())?;
         }
+        drop(original_png);
+        drop(provider_images);
         turn.sequence = root.next_sequence;
         root.next_sequence = root
             .next_sequence
             .checked_add(1)
             .context("sequence exhausted")?;
         root.updated_ms = turn.updated_ms;
-        let records = vec![
+        let answer = clarification.map(|(_, reply)| Turn {
+            id: crate::writer::stage(turn.exchange, "clarification"),
+            sequence: root.next_sequence,
+            role: Role::Assistant,
+            outcome: Outcome::Clarification,
+            text: Some(reply.into()),
+            sources: vec![],
+            ..turn.clone()
+        });
+        let mut records = vec![
             self.envelope(
                 Namespace::Conversation,
                 turn.id,
@@ -601,6 +765,20 @@ impl Ledger {
                 evidence.media()?,
             )?,
         ];
+        if let Some(answer) = answer {
+            Self::validate_turn(&answer)?;
+            root.next_sequence = root
+                .next_sequence
+                .checked_add(1)
+                .context("sequence exhausted")?;
+            records.push(self.envelope(
+                Namespace::Conversation,
+                answer.id,
+                ExpectedHeads::default(),
+                Record::Turn(answer),
+                vec![],
+            )?);
+        }
         let root = self.envelope(
             Namespace::Conversation,
             root.id,
@@ -608,11 +786,22 @@ impl Ledger {
             Record::Root(root),
             vec![],
         )?;
-        self.publish(operation, fingerprint, root, records, None)?;
-        self.stored_resident_images(evidence_id)
+        let receipt = self.publish(operation, fingerprint, root, records, None)?;
+        Ok((self.read_verified_resident_recipe(&evidence)?, receipt))
     }
+
     /// Historical byte retrieval only. Parser consistency cannot prove current ownership.
     pub fn stored_resident_images(&self, id: Uuid) -> Result<PreparedResidentCapture> {
+        let evidence = self.linked_resident_capture(id)?;
+        Self::resident_images_from_evidence(*evidence, |media| {
+            self.store.read_object(&ObjectRef {
+                sha256: media.sha256.clone(),
+                bytes: media.bytes,
+            })
+        })
+    }
+
+    fn linked_resident_capture(&self, id: Uuid) -> Result<Box<ResidentCaptureHistory>> {
         self.complete_store()?;
         let envelope = self
             .store
@@ -633,11 +822,34 @@ impl Ledger {
             turn.conversation == evidence.conversation && turn.sources.contains(&id),
             "resident evidence link mismatch"
         );
-        Self::resident_images_from_evidence(*evidence, |media| {
+        Ok(evidence)
+    }
+
+    fn read_verified_resident_recipe(
+        &self,
+        verified: &ResidentCaptureHistory,
+    ) -> Result<PreparedResidentCapture> {
+        let evidence = self.linked_resident_capture(verified.id)?;
+        ensure!(
+            *evidence == *verified,
+            "resident evidence changed after recipe verification"
+        );
+        let read = |media: &Media| {
             self.store.read_object(&ObjectRef {
                 sha256: media.sha256.clone(),
                 bytes: media.bytes,
             })
+        };
+        let original_png = read(&evidence.original_png)?;
+        let images = evidence
+            .images
+            .iter()
+            .map(|image| read(&image.media))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(PreparedResidentCapture {
+            evidence: *evidence,
+            original_png,
+            images,
         })
     }
     pub(super) fn resident_images_from_evidence(
@@ -687,7 +899,7 @@ impl Ledger {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::storage::StorePaths;
     use std::{
@@ -700,12 +912,34 @@ mod tests {
         SdkUuid::parse(&Uuid::new_v4().to_string()).unwrap()
     }
     fn capture() -> ResidentSourceCapture {
+        capture_for(Uuid::new_v4())
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(crate) fn fixture_original(capture: &ResidentSourceCapture) -> Vec<u8> {
+        capture.capture.png().to_vec()
+    }
+    pub(crate) fn capture_for(document: Uuid) -> ResidentSourceCapture {
+        capture_with_pixels(
+            document,
+            image::RgbaImage::from_pixel(12, 20, image::Rgba([17, 29, 41, 255])),
+        )
+    }
+
+    pub(crate) fn capture_with_pixels(
+        document: Uuid,
+        pixels: image::RgbaImage,
+    ) -> ResidentSourceCapture {
         let page = PageKey {
-            document: id(),
+            document: SdkUuid::parse(&document.to_string()).unwrap(),
             page: id(),
         };
         let facts = ReaderFacts::new(page, vec![page.page]).unwrap();
-        let pixels = image::RgbaImage::from_pixel(12, 20, image::Rgba([17, 29, 41, 255]));
+        let dimensions = [pixels.width(), pixels.height()];
         let mut output = Cursor::new(Vec::new());
         pixels
             .write_to(&mut output, image::ImageFormat::Png)
@@ -725,7 +959,8 @@ mod tests {
             OperationId(id()),
             OperationId(id()),
             facts.clone(),
-            HistoricalCapture::new(facts.clone(), facts, [12, 20], 1.0, png, hash).unwrap(),
+            HistoricalCapture::new(facts.clone(), facts, dimensions, 1.0, png, hash).unwrap(),
+            false,
         )
         .unwrap()
     }
@@ -1012,6 +1247,168 @@ mod tests {
         drop(store);
         fs::remove_dir_all(base).unwrap();
     }
+    #[test]
+    fn selected_resident_prepare_publishes_once_and_recovers_only_original() {
+        use crate::conversation::selected_reader_prepare::ResidentPrepared;
+        use crate::storage::selection::{SelectedReadBudget, SelectionChange, SelectionScope};
+        use crate::storage::{Manifest, Scope};
+
+        let (base, store, ledger, _, captured) = fixture();
+        let ordinary = store.manifests().unwrap();
+        let seed = &ordinary[0];
+        let objects = seed
+            .records
+            .iter()
+            .map(|reference| {
+                (
+                    reference.sha256.clone(),
+                    store.read_object(reference).unwrap(),
+                )
+            })
+            .collect();
+        let admission = SelectedAdmission::new(
+            store.clone(),
+            SelectionScope {
+                group: Uuid::new_v4(),
+                key_sha256: crate::memory::catalog::document_key(captured.document()).unwrap(),
+                binding_sha256: digest(b"selected resident fixture"),
+            },
+        )
+        .unwrap();
+        let predecessor = admission
+            .initialize(
+                SelectionChange {
+                    operation: Uuid::new_v4(),
+                    accepted_base_sha256: digest(b"selected resident base"),
+                    selected: Manifest {
+                        transaction_id: Uuid::new_v4(),
+                        scope: Scope::SelectedRecords,
+                        ..seed.clone()
+                    },
+                    retained: vec![],
+                },
+                objects,
+            )
+            .unwrap()
+            .token;
+        let operation = Uuid::new_v4();
+        let prepare = || ResidentPrepared::new(&store, &predecessor, &captured, operation, 10);
+        let mut reads = SelectedReadBudget::new(64, 4096, 64 * 1024 * 1024, 128 * 1024 * 1024);
+        let (token, ack) = SelectedAdmission::with_gates(&[&admission], |store| {
+            prepare()?.publish_locked(store, &predecessor, &mut reads)
+        })
+        .unwrap();
+        let SelectedCaptureImages::Resident(images) = admission
+            .capture_images(&token, ack.capture.record_id)
+            .unwrap()
+        else {
+            panic!("selected Prepared lost resident image custody");
+        };
+        assert_eq!(images.original_png, captured.capture.png());
+        assert!(prepare()
+            .unwrap()
+            .original(&store, &predecessor, &mut reads)
+            .unwrap());
+        let replay = SelectedAdmission::with_gates(&[&admission], |store| {
+            prepare()?.publish_locked(store, &predecessor, &mut reads)
+        });
+        assert!(replay
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("already historical"));
+        assert_eq!(
+            store
+                .selected_snapshot(admission.scope(), crate::storage::MAX_ITEMS)
+                .unwrap()
+                .unwrap()
+                .token,
+            token
+        );
+        let ordinary_ids = |manifests: &[Manifest]| {
+            manifests
+                .iter()
+                .filter(|manifest| manifest.scope != Scope::SelectedRecords)
+                .map(|manifest| manifest.transaction_id)
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            ordinary_ids(&store.manifests().unwrap()),
+            ordinary_ids(&ordinary)
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let interpretation = crate::conversation::SelectedReaderWrite {
+                operation: Uuid::new_v4(),
+                root: ack.root,
+                user: ack.user,
+                updated_ms: 11,
+                text: "What is x?".into(),
+                kind: crate::conversation::SelectedReaderText::Interpret,
+            };
+            let publish = |accepted: &crate::storage::selection::SelectionToken,
+                           request,
+                           reads: &mut SelectedReadBudget| {
+                admission.publish_resident_reader_text_joined(
+                    accepted,
+                    request,
+                    &[],
+                    reads,
+                    |_, _| Ok(()),
+                )
+            };
+            let mut exhausted = SelectedReadBudget::new(0, 0, 0, 0);
+            assert!(admission
+                .recover_reader_text(&token, &interpretation, &mut exhausted)
+                .is_err());
+            assert!(publish(&token, interpretation.clone(), &mut exhausted).is_err());
+            assert_eq!(
+                store
+                    .selected_snapshot(admission.scope(), crate::storage::MAX_ITEMS)
+                    .unwrap()
+                    .unwrap()
+                    .token,
+                token
+            );
+            let crate::conversation::SelectedReaderPublication::Published {
+                publication,
+                acknowledgment,
+            } = publish(&token, interpretation.clone(), &mut reads).unwrap()
+            else {
+                panic!("fresh Reader interpretation was not published");
+            };
+            let generation = crate::conversation::SelectedReaderWrite {
+                operation: Uuid::new_v4(),
+                root: acknowledgment.root,
+                user: acknowledgment.turn,
+                updated_ms: 12,
+                text: "x = 7".into(),
+                kind: crate::conversation::SelectedReaderText::Generate {
+                    assistant: Uuid::new_v4(),
+                },
+            };
+            let crate::conversation::SelectedReaderPublication::Published {
+                acknowledgment, ..
+            } = publish(&publication.token, generation, &mut reads).unwrap()
+            else {
+                panic!("fresh Reader draft was not published");
+            };
+            assert_eq!(acknowledgment.written.outcome, Outcome::Generated);
+            assert!(admission
+                .recover_reader_text(&token, &interpretation, &mut exhausted)
+                .is_err());
+            assert!(admission
+                .recover_reader_text(&token, &interpretation, &mut reads)
+                .unwrap());
+            assert_eq!(
+                ordinary_ids(&store.manifests().unwrap()),
+                ordinary_ids(&ordinary)
+            );
+        }
+        drop((admission, ledger, store));
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn resident_selected_snapshot_readback_and_omitted_media_remain_historical() {
         use crate::storage::selection::{SelectionChange, SelectionScope};

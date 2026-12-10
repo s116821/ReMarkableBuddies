@@ -59,6 +59,43 @@ impl LLMEngine for Model {
     }
 }
 
+#[cfg(test)]
+struct InterruptedNotebookStream<'a> {
+    model: Model,
+    streaming: &'a std::cell::Cell<bool>,
+}
+
+#[cfg(test)]
+impl LLMEngine for InterruptedNotebookStream<'_> {
+    fn clear_content(&mut self) {
+        self.model.clear_content();
+    }
+
+    fn add_text_content(&mut self, text: &str) {
+        self.model.add_text_content(text);
+    }
+
+    fn add_image_content(&mut self, image: &str) {
+        self.model.add_image_content(image);
+    }
+
+    fn execute(&mut self) -> Result<String> {
+        self.model.execute()
+    }
+
+    fn execute_with_progress(
+        &mut self,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<String> {
+        // The map stream loses its visit only while the provider is in flight.
+        self.streaming.set(self.model.seen.len() == 1);
+        let current = progress();
+        self.streaming.set(false);
+        current?;
+        self.execute()
+    }
+}
+
 fn scope(ledger: &Ledger, conversation: Uuid, source: &SourceObservation) -> Result<RequestScope> {
     Ok(RequestScope {
         conversation,
@@ -138,6 +175,35 @@ fn fixture_png(tone: u8) -> Result<Vec<u8>> {
     let mut png = Cursor::new(Vec::new());
     image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(2, 2, image::Luma([tone])))
         .write_to(&mut png, image::ImageFormat::Png)?;
+    Ok(png.into_inner())
+}
+
+#[cfg(test)]
+fn fixture_notebook_drawing(with_letter: bool) -> Result<Vec<u8>> {
+    let mut canvas = image::GrayImage::from_pixel(40, 32, image::Luma([255]));
+    for (start, end) in [
+        ((7., 22.), (17., 8.)),
+        ((17., 8.), (27., 22.)),
+        ((27., 22.), (7., 22.)),
+    ] {
+        imageproc::drawing::draw_line_segment_mut(&mut canvas, start, end, image::Luma([0]));
+    }
+    if with_letter {
+        imageproc::drawing::draw_line_segment_mut(
+            &mut canvas,
+            (32., 7.),
+            (32., 12.),
+            image::Luma([0]),
+        );
+        imageproc::drawing::draw_line_segment_mut(
+            &mut canvas,
+            (32., 12.),
+            (35., 12.),
+            image::Luma([0]),
+        );
+    }
+    let mut png = Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(canvas).write_to(&mut png, image::ImageFormat::Png)?;
     Ok(png.into_inner())
 }
 
@@ -307,7 +373,10 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
     let output = scope(&ledger, conversation, &source)?;
     let reader_evidence = crate::conversation::CompletionEvidence {
         native_operation: output.operation,
-        exact_text: first_reply.clone(),
+        exact_text: reader_draft
+            .generated_turn(&ledger)?
+            .text
+            .ok_or_else(|| anyhow::anyhow!("combined Reader answer missing"))?,
         observation: source.clone(),
         procedure: "combined-simulator-readback".into(),
     };
@@ -639,6 +708,755 @@ pub(super) fn run(scenario: Scenario) -> Result<Value> {
 }
 
 #[test]
+fn whole_notebook_writer_uses_complete_ordered_images() -> Result<()> {
+    use crate::{
+        conversation::notebook::{NotebookStage, NotebookStageKind, NotebookStageOutcome},
+        retrieval::notebook::{NotebookSourceReceipt, OrderedNotebookImages, VISUAL_SECTION},
+    };
+    use writer::notebook::runner::Status;
+
+    let fixture = SimulatorLedger::new();
+    let ledger = fixture.open_targets()?;
+    let conversation = Uuid::new_v4();
+    ledger.create(conversation, Uuid::new_v4(), 1)?;
+    let mut source = fixture_source(Uuid::new_v4());
+    let no_patterns = std::collections::BTreeMap::new();
+    let blank = Uuid::new_v4();
+    let buddy = Uuid::new_v4();
+    let last = Uuid::new_v4();
+    let order = [source.page, blank, buddy, last];
+    let buddy_pages = [buddy].into_iter().collect();
+    let first_png = fixture_notebook_drawing(false)?;
+    let blank_png = fixture_png(255)?;
+    let last_png = fixture_notebook_drawing(true)?;
+    let originals = [
+        (source.page, first_png.as_slice()),
+        (blank, blank_png.as_slice()),
+        (last, last_png.as_slice()),
+    ];
+    let images = OrderedNotebookImages {
+        document: source.document,
+        order: &order,
+        originals: &originals,
+        buddy_pages: &buddy_pages,
+        patterned_paper: &no_patterns,
+    };
+    source.order_revision = Some(images.order_revision()?);
+    // Model the owner's saved-scene sampling independently of the rendered PNGs.
+    let saved_revision = |last_scene: &[u8]| -> Result<String> {
+        Ok(digest(&serde_json::to_vec(&(
+            source.document,
+            [
+                (source.page, Some(digest(b"first saved scene"))),
+                (blank, None),
+                (last, Some(digest(last_scene))),
+            ],
+            digest(b"fixture layout and template assets"),
+        ))?))
+    };
+    let receipt = NotebookSourceReceipt {
+        saved_source_revision: saved_revision(b"last saved scene")?,
+        ordered_image_sha256: images.image_digest()?,
+    };
+    let mut revised_source = source.clone();
+    revised_source.content_revision = Some(saved_revision(b"edited last saved scene")?);
+    source.content_revision = Some(receipt.saved_source_revision.clone());
+    assert_ne!(receipt.saved_source_revision, receipt.ordered_image_sha256);
+    let config = Config::default();
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
+    let mut observe = || Ok(source.clone());
+    let request = "Make a note from the whole notebook.\nKeep  the examples.";
+    let ready = scope(&ledger, conversation, &source)?;
+    let mut model = Model::default();
+
+    let invalid_document = OrderedNotebookImages {
+        document: Uuid::nil(),
+        ..images
+    };
+    let Err(error) =
+        invalid_document.admit_originals(source.page, &invalid_document.image_digest()?)
+    else {
+        anyhow::bail!("missing document identity was accepted");
+    };
+    assert_eq!(error.to_string(), "invalid notebook identity");
+    assert!(model.seen.is_empty());
+
+    let edited_png = fixture_png(19)?;
+    let substituted = [originals[0], originals[1], (last, edited_png.as_slice())];
+    for (wrong, expected) in [
+        (&originals[..2], "complete ordered notebook source required"),
+        (
+            &[originals[2], originals[1], originals[0]],
+            "original notebook page order changed",
+        ),
+        (
+            &substituted,
+            "notebook images differ from acquisition receipt",
+        ),
+    ] {
+        let images = OrderedNotebookImages {
+            document: source.document,
+            order: &order,
+            originals: wrong,
+            buddy_pages: &buddy_pages,
+            patterned_paper: &no_patterns,
+        };
+        let Err(error) = dispatch.whole_notebook(
+            &ledger,
+            &mut model,
+            request,
+            None,
+            &images,
+            &receipt,
+            "fixture",
+            &config.personalization_snapshot()?,
+            &ready,
+            &mut observe,
+        ) else {
+            anyhow::bail!("invalid notebook images were accepted");
+        };
+        assert_eq!(error.to_string(), expected);
+        assert!(model.seen.is_empty());
+        assert_eq!(
+            ledger.expected(Namespace::Conversation, conversation)?,
+            ready.root
+        );
+    }
+
+    let revised_scope = scope(&ledger, conversation, &revised_source)?;
+    let Err(error) = dispatch.whole_notebook(
+        &ledger,
+        &mut model,
+        request,
+        None,
+        &images,
+        &receipt,
+        "fixture",
+        &config.personalization_snapshot()?,
+        &revised_scope,
+        &mut || Ok(revised_source.clone()),
+    ) else {
+        anyhow::bail!("stale acquisition was accepted");
+    };
+    assert_eq!(
+        error.to_string(),
+        "notebook saved source differs from acquisition receipt"
+    );
+    assert!(model.seen.is_empty());
+    assert_eq!(
+        ledger.expected(Namespace::Conversation, conversation)?,
+        ready.root
+    );
+
+    let transcript = json!({"pages": [
+        {"page": 1, "status": "readable", "writing": "", "visual_observation": "Three strokes form a triangle."},
+        {"page": 2, "status": "blank", "writing": "", "visual_observation": ""},
+        {"page": 4, "status": "readable", "writing": "L", "visual_observation": "A triangle sits left of the letter."}
+    ]});
+    let unavailable = scope(&ledger, conversation, &source)?;
+    for (status, expected) in [
+        ("unreadable", "notebook page unreadable"),
+        ("blank", "marked notebook page reported blank"),
+    ] {
+        let mut rejected = transcript.clone();
+        rejected["pages"][0] =
+            json!({"page":1, "status":status, "writing":"", "visual_observation":""});
+        model.replies.push_back(rejected.to_string());
+        let Err(error) = dispatch.whole_notebook(
+            &ledger,
+            &mut model,
+            request,
+            None,
+            &images,
+            &receipt,
+            "fixture",
+            &config.personalization_snapshot()?,
+            &unavailable,
+            &mut observe,
+        ) else {
+            anyhow::bail!("invalid page evidence reached planning");
+        };
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(model.seen.len(), 1);
+        assert_eq!(
+            ledger.expected(Namespace::Conversation, conversation)?,
+            unavailable.root
+        );
+        model.seen.clear();
+    }
+
+    let map_text =
+        "Page 1 depicts a triangle. Page 4 depicts a triangle beside the written letter L.";
+    let draft_text = "# Study note\n\nPage 1 depicts a triangle. Page 4 shows a triangle next to the written label L.";
+    let mut navigated_source = source.clone();
+    navigated_source.page = last;
+    assert_eq!(navigated_source.content_revision, source.content_revision);
+    assert_eq!(navigated_source.order_revision, source.order_revision);
+    for observation_fails in [false, true] {
+        let interrupted_conversation = Uuid::new_v4();
+        ledger.create(interrupted_conversation, Uuid::new_v4(), 1)?;
+        let interrupted = scope(&ledger, interrupted_conversation, &source)?;
+        let streaming = std::cell::Cell::new(false);
+        let mut engine = InterruptedNotebookStream {
+            model: Model {
+                replies: [
+                    transcript.to_string(),
+                    "Map response".into(),
+                    draft_text.into(),
+                ]
+                .into(),
+                ..Model::default()
+            },
+            streaming: &streaming,
+        };
+        let (stopped, pending) = dispatch.whole_notebook(
+            &ledger,
+            &mut engine,
+            request,
+            None,
+            &images,
+            &receipt,
+            "fixture",
+            &config.personalization_snapshot()?,
+            &interrupted,
+            &mut || {
+                if streaming.get() {
+                    ensure!(!observation_fails, "simulated live observation error");
+                    return Ok(navigated_source.clone());
+                }
+                Ok(source.clone())
+            },
+        )?;
+        assert_eq!(stopped.status, Status::Canceled);
+        assert_eq!(stopped.local_invocations, 1);
+        assert_eq!(engine.model.seen.len(), 1);
+        assert!(pending.is_none() && stopped.draft.is_none());
+    }
+
+    for current_source in [&revised_source, &navigated_source] {
+        let interrupted_conversation = Uuid::new_v4();
+        ledger.create(interrupted_conversation, Uuid::new_v4(), 1)?;
+        let interrupted = scope(&ledger, interrupted_conversation, &source)?;
+        let reducer = NotebookStage::identity(interrupted.operation, NotebookStageKind::Reduce, 0);
+        let mut changed = false;
+        let mut observe_until_publication = || {
+            if let Some(envelope) = ledger.store().value(Namespace::Conversation, reducer)? {
+                let Record::NotebookStage(stage) = Ledger::decode(&envelope)? else {
+                    anyhow::bail!("expected reducer stage");
+                };
+                if stage.outcome == Some(NotebookStageOutcome::Generated) {
+                    changed = true;
+                    return Ok(current_source.clone());
+                }
+            }
+            Ok(source.clone())
+        };
+        let mut interrupted_model = Model::default();
+        interrupted_model.replies.extend([
+            transcript.to_string(),
+            "Ordered source coverage from pages 1 and 4.".into(),
+            draft_text.into(),
+        ]);
+        let (stopped, pending) = dispatch.whole_notebook(
+            &ledger,
+            &mut interrupted_model,
+            request,
+            None,
+            &images,
+            &receipt,
+            "fixture",
+            &config.personalization_snapshot()?,
+            &interrupted,
+            &mut observe_until_publication,
+        )?;
+        assert!(changed);
+        assert_eq!(interrupted_model.seen.len(), 3);
+        assert_eq!(stopped.status, Status::Canceled);
+        assert!(pending.is_none() && stopped.draft.is_none());
+        assert!(ledger
+            .store()
+            .value(
+                Namespace::Conversation,
+                writer::stage(interrupted.operation, "draft"),
+            )?
+            .is_none());
+    }
+
+    model
+        .replies
+        .extend([transcript.to_string(), map_text.into(), draft_text.into()]);
+    let (report, output) = dispatch.whole_notebook(
+        &ledger,
+        &mut model,
+        request,
+        None,
+        &images,
+        &receipt,
+        "fixture",
+        &config.personalization_snapshot()?,
+        &ready,
+        &mut observe,
+    )?;
+    assert_eq!(report.status, Status::Generated);
+    assert_eq!(model.seen.len(), 3);
+    let map_parts = &model.seen[1].0;
+    assert!(map_parts[0].contains("unverified model observations"));
+    let map: Value = serde_json::from_str(map_parts.last().unwrap())?;
+    let segments = map["chunk"]["authoritative"].as_array().unwrap();
+    let values = segments
+        .iter()
+        .map(|segment| {
+            (
+                segment["page"].as_u64(),
+                segment["section"].as_str(),
+                segment["text"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        values,
+        [
+            (
+                Some(1),
+                Some(VISUAL_SECTION),
+                "Three strokes form a triangle."
+            ),
+            (Some(2), None, ""),
+            (Some(4), None, "L"),
+            (
+                Some(4),
+                Some(VISUAL_SECTION),
+                "A triangle sits left of the letter."
+            ),
+        ]
+    );
+    let reduce_parts = &model.seen[2].0;
+    assert!(reduce_parts[0].contains("separately from the user's transcribed words"));
+    assert!(reduce_parts.iter().any(|part| part.contains(map_text)));
+    assert_eq!(
+        model.seen[0]
+            .1
+            .iter()
+            .map(|s| STANDARD.decode(s))
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+        [first_png, blank_png, last_png]
+    );
+    let draft = ledger.writer_turn(
+        report
+            .draft
+            .ok_or_else(|| anyhow::anyhow!("notebook draft absent"))?,
+        conversation,
+    )?;
+    let user = ledger.writer_turn(writer::stage(ready.operation, "user"), conversation)?;
+    assert_eq!(user.text.as_deref(), Some(request));
+    let envelope = ledger
+        .store()
+        .value(Namespace::Source, draft.sources[0])?
+        .ok_or_else(|| anyhow::anyhow!("notebook archive absent"))?;
+    let Record::ArchivedNormalizedSource(archive) = Ledger::decode(&envelope)? else {
+        anyhow::bail!("notebook archive absent");
+    };
+    let normalized = archive.load(ledger.store())?;
+    assert_eq!(
+        normalized.document().source_sha256,
+        receipt.ordered_image_sha256
+    );
+    assert_eq!(
+        normalized
+            .document()
+            .units
+            .iter()
+            .map(|unit| (unit.page, unit.section.as_deref(), unit.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                Some(1),
+                Some(VISUAL_SECTION),
+                "Three strokes form a triangle."
+            ),
+            (Some(2), None, ""),
+            (Some(4), None, "L"),
+            (
+                Some(4),
+                Some(VISUAL_SECTION),
+                "A triangle sits left of the letter."
+            )
+        ]
+    );
+    let visible = scope(&ledger, conversation, &source)?;
+    dispatch.record_output(
+        &ledger,
+        &visible,
+        &output.ok_or_else(|| anyhow::anyhow!("notebook output witness absent"))?,
+        crate::conversation::CompletionEvidence {
+            native_operation: visible.operation,
+            exact_text: draft_text.into(),
+            observation: source.clone(),
+            procedure: "simulated-notebook-writer-readback".into(),
+        },
+        &mut observe,
+    )?;
+    let visible_turn =
+        ledger.writer_turn(writer::stage(draft.id, "visible-output"), conversation)?;
+    assert_eq!(visible_turn.outcome, Outcome::Completed);
+    assert_eq!(visible_turn.text.as_deref(), Some(draft_text));
+    assert_eq!(
+        ledger.writer_turn(draft.id, conversation)?.outcome,
+        Outcome::Generated
+    );
+    Ok(())
+}
+
+#[test]
+fn whole_notebook_writer_batches_ocr_before_planning_one_complete_draft() -> Result<()> {
+    use crate::{
+        conversation::notebook::NotebookPlan,
+        retrieval::notebook::{NotebookSourceReceipt, OrderedNotebookImages, PatternedPaper},
+        writer::notebook::runner::Status,
+    };
+
+    let fixture = SimulatorLedger::new();
+    let ledger = fixture.open_targets()?;
+    let conversation = Uuid::new_v4();
+    ledger.create(conversation, Uuid::new_v4(), 1)?;
+    let mut source = fixture_source(Uuid::new_v4());
+    let originals = [
+        source.page,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
+    let [first, blank, third, fourth, fifth] = originals;
+    let buddy = Uuid::new_v4();
+    let order = [first, blank, buddy, third, fourth, fifth];
+    let pngs = [5, 255, 12, 18, 25].map(fixture_png);
+    let pngs = pngs.into_iter().collect::<Result<Vec<_>>>()?;
+    let original_images: Vec<_> = originals
+        .into_iter()
+        .zip(pngs.iter().map(Vec::as_slice))
+        .collect();
+    let images = OrderedNotebookImages {
+        document: source.document,
+        order: &order,
+        originals: &original_images,
+        buddy_pages: &std::collections::BTreeSet::from([buddy]),
+        patterned_paper: &std::collections::BTreeMap::from([
+            (blank, PatternedPaper::PaperOnly),
+            (fifth, PatternedPaper::Ink),
+        ]),
+    };
+    let receipt = NotebookSourceReceipt {
+        saved_source_revision: digest(b"independently observed fixture notebook"),
+        ordered_image_sha256: images.image_digest()?,
+    };
+    source.order_revision = Some(images.order_revision()?);
+    source.content_revision = Some(receipt.saved_source_revision.clone());
+    let config = Config::default();
+    let dispatch = Dispatch::local(&config, &ledger)?;
+    let request = "Make one study note from this notebook.";
+
+    let leading_notes = "First-page example. ".repeat(1_000);
+    let trailing_notes = "Last-page example. ".repeat(1_000);
+    let first_batch = json!({"pages": [
+        {"page":1, "status":"readable", "writing":leading_notes, "visual_observation":""},
+        {"page":2, "status":"blank", "writing":"", "visual_observation":""},
+        {"page":4, "status":"readable", "writing":"Third original.", "visual_observation":""},
+        {"page":5, "status":"readable", "writing":"Fourth original.", "visual_observation":""}
+    ]});
+    let later_unreadable = json!({"pages": [{"page":6, "status":"unreadable", "writing":"", "visual_observation":""}]});
+    let refused = scope(&ledger, conversation, &source)?;
+    let mut blocked = Model {
+        replies: [first_batch.to_string(), later_unreadable.to_string()].into(),
+        ..Model::default()
+    };
+    assert!(dispatch
+        .whole_notebook(
+            &ledger,
+            &mut blocked,
+            request,
+            None,
+            &images,
+            &receipt,
+            "fixture",
+            &config.personalization_snapshot()?,
+            &refused,
+            &mut || Ok(source.clone()),
+        )
+        .is_err());
+    assert_eq!(blocked.seen.len(), 2);
+    assert_eq!(
+        ledger.expected(Namespace::Conversation, conversation)?,
+        refused.root
+    );
+    assert!(ledger
+        .store()
+        .value(
+            Namespace::Conversation,
+            NotebookPlan::identity(refused.operation)
+        )?
+        .is_none());
+
+    let final_batch = json!({"pages": [{"page":6, "status":"readable", "writing":trailing_notes, "visual_observation":""}]});
+    let mut model = Model {
+        replies: [
+            first_batch.to_string(),
+            final_batch.to_string(),
+            "First map summary".into(),
+            "Second map summary".into(),
+            "# One notebook note\n\nExamples from the entire notebook.".into(),
+        ]
+        .into(),
+        ..Model::default()
+    };
+    let ready = scope(&ledger, conversation, &source)?;
+    let (report, output) = dispatch.whole_notebook(
+        &ledger,
+        &mut model,
+        request,
+        None,
+        &images,
+        &receipt,
+        "fixture",
+        &config.personalization_snapshot()?,
+        &ready,
+        &mut || Ok(source.clone()),
+    )?;
+    assert_eq!(report.status, Status::Generated);
+    assert_eq!(report.local_invocations, 3);
+    assert!(output.is_some());
+    assert_eq!(
+        model
+            .seen
+            .iter()
+            .map(|(_, attachments)| attachments.len())
+            .collect::<Vec<_>>(),
+        [4, 1, 0, 0, 0]
+    );
+    for (batch, pattern) in [json!({"2":"paper-only"}), json!({"6":"ink"})]
+        .into_iter()
+        .enumerate()
+    {
+        let manifest: Value = serde_json::from_str(&model.seen[batch].0[1])?;
+        assert_eq!(manifest["patterned_paper"], pattern);
+    }
+    let encoded: Vec<_> = model
+        .seen
+        .iter()
+        .take(2)
+        .flat_map(|(_, images)| images)
+        .collect();
+    for (attachment, expected) in encoded.into_iter().zip(&pngs) {
+        assert_eq!(STANDARD.decode(attachment)?, *expected);
+    }
+    let draft = ledger.writer_turn(report.draft.unwrap(), conversation)?;
+    let archive = ledger
+        .store()
+        .value(Namespace::Source, draft.sources[0])?
+        .unwrap();
+    let Record::ArchivedNormalizedSource(archive) = Ledger::decode(&archive)? else {
+        anyhow::bail!("notebook archive absent");
+    };
+    let normalized = archive.load(ledger.store())?;
+    let document = normalized.document();
+    assert_eq!(document.source_sha256, receipt.ordered_image_sha256);
+    assert_eq!(
+        document
+            .units
+            .iter()
+            .map(|unit| (unit.page, unit.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (Some(1), leading_notes.as_str()),
+            (Some(2), ""),
+            (Some(4), "Third original."),
+            (Some(5), "Fourth original."),
+            (Some(6), trailing_notes.as_str()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn whole_notebook_writer_uses_confirmed_handwriting_only_in_ocr_batches() -> Result<()> {
+    use crate::{
+        handwriting::{self, LocalCorrections, Provider},
+        retrieval::notebook::{
+            NotebookSourceReceipt, OrderedNotebookImages, PatternedPaper, WRITER_VISUAL_REVISION,
+        },
+    };
+
+    let fixture = SimulatorLedger::new();
+    let ledger = fixture.open_targets()?;
+    let source = fixture_source(Uuid::new_v4());
+    let order = [
+        source.page,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
+    let pngs = [12, 255, 36, 48, 60]
+        .map(fixture_png)
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    let originals: Vec<_> = order
+        .iter()
+        .copied()
+        .zip(pngs.iter().map(Vec::as_slice))
+        .collect();
+    let run = |config: &Config,
+               patterned_paper: &std::collections::BTreeMap<_, _>|
+     -> Result<(Model, String)> {
+        let mut source = source.clone();
+        let images = OrderedNotebookImages {
+            document: source.document,
+            order: &order,
+            originals: &originals,
+            buddy_pages: &Default::default(),
+            patterned_paper,
+        };
+        let receipt = NotebookSourceReceipt {
+            saved_source_revision: digest(b"sealed notebook"),
+            ordered_image_sha256: images.image_digest()?,
+        };
+        source.content_revision = Some(receipt.saved_source_revision.clone());
+        source.order_revision = Some(images.order_revision()?);
+        let conversation = Uuid::new_v4();
+        ledger.create(conversation, Uuid::new_v4(), 1)?;
+        let request = scope(&ledger, conversation, &source)?;
+        let mut pages: Vec<_> = (1..=5).map(|page| json!({
+            "page":page, "status":"readable", "writing":format!("Target {page}"), "visual_observation":""
+        })).collect();
+        pages[1] = json!({"page":2, "status":"blank", "writing":"", "visual_observation":""});
+        let mut model = Model {
+            replies: [
+                json!({"pages":&pages[..4]}).to_string(),
+                json!({"pages":&pages[4..]}).to_string(),
+                "Map of the five originals".into(),
+                "# Notes\n\nFive original pages.".into(),
+            ]
+            .into(),
+            ..Model::default()
+        };
+        let (report, _) = Dispatch::local(config, &ledger)?.whole_notebook(
+            &ledger,
+            &mut model,
+            "Make a note from the whole notebook.",
+            None,
+            &images,
+            &receipt,
+            "fixture",
+            &config.personalization_snapshot()?,
+            &request,
+            &mut || Ok(source.clone()),
+        )?;
+        let draft =
+            ledger.writer_turn(report.draft.expect("Writer produced a draft"), conversation)?;
+        let record = ledger
+            .store()
+            .value(Namespace::Source, draft.sources[0])?
+            .unwrap();
+        let Record::ArchivedNormalizedSource(archive) = Ledger::decode(&record)? else {
+            anyhow::bail!("notebook archive absent");
+        };
+        assert_eq!(archive.source_sha256, receipt.ordered_image_sha256);
+        let notebook = archive.load(ledger.store())?;
+        let blank = &notebook.document().units[1];
+        assert_eq!((blank.page, blank.text.as_str()), (Some(2), ""));
+        Ok((model, archive.extractor_revision))
+    };
+
+    let mut config = Config {
+        paths: ledger.store().paths.clone(),
+        ..Config::default()
+    };
+    let plain_paper = Default::default();
+    let (plain, plain_revision) = run(&config, &plain_paper)?;
+    assert_eq!(
+        plain_revision,
+        format!("{WRITER_VISUAL_REVISION}{}", digest(b"fixture"))
+    );
+    let profile = Uuid::new_v4();
+    config.handwriting = handwriting::Configuration {
+        enabled: true,
+        profile: Some(profile),
+    };
+    let confirm = |image: &[u8], correction: &str| {
+        let command = json!({
+            "handwriting_version":1, "command":"confirm", "profile":profile,
+            "correction":Uuid::new_v4(), "operation":Uuid::new_v4(), "expected_heads":[],
+            "confirmation":"user-confirmed", "original_text":"Earlier reading",
+            "corrected_text":correction, "confirmed_ms":1,
+            "provenance":{"kind":"caller-confirmed-sample","description":"Synthetic notebook handwriting","source":null},
+            "sample_png_base64":STANDARD.encode(image),
+        });
+        let input = handwriting::parse(&mut Cursor::new(command.to_string().into_bytes())).unwrap();
+        let result = LocalCorrections::new(ledger.store().clone(), &config)
+            .unwrap()
+            .execute(input);
+        assert_eq!(result.status, handwriting::Status::Complete);
+    };
+    // The last original is outside the first batch. Neither batch may use it as an example.
+    confirm(&pngs[4], "Target must stay excluded");
+    let (empty, empty_revision) = run(&config, &plain_paper)?;
+    assert_eq!(empty.seen[..2], plain.seen[..2]);
+    assert_eq!(empty_revision, plain_revision);
+
+    let reference = fixture_png(196)?;
+    let correction = "Reference handwriting only";
+    confirm(&reference, correction);
+    let (personalized, revision) = run(&config, &plain_paper)?;
+    assert_ne!(revision, plain_revision);
+    assert!(revision.starts_with(WRITER_VISUAL_REVISION));
+    assert_eq!(personalized.seen.len(), 4);
+    for (i, (texts, attachments)) in personalized.seen[..2].iter().enumerate() {
+        assert!(texts.iter().any(|text| text.contains(correction)));
+        assert!(texts
+            .iter()
+            .all(|text| !text.contains("Target must stay excluded")));
+        assert_eq!(attachments[0], STANDARD.encode(&reference));
+        assert_eq!(attachments[1..], plain.seen[i].1);
+    }
+    for (texts, attachments) in &personalized.seen[2..] {
+        assert!(attachments.is_empty());
+        assert!(texts.iter().all(|text| !text.contains(correction)));
+    }
+    let paper = std::collections::BTreeMap::from([
+        (order[1], PatternedPaper::PaperOnly),
+        (order[4], PatternedPaper::Ink),
+    ]);
+    let (patterned, patterned_revision) = run(&config, &paper)?;
+    let profile_digest = revision.strip_prefix(WRITER_VISUAL_REVISION).unwrap();
+    assert_eq!(
+        patterned_revision,
+        format!("{WRITER_VISUAL_REVISION}stock-paper-ink-only-v2:{profile_digest}")
+    );
+    for (batch, expected) in [json!({"2":"paper-only"}), json!({"5":"ink"})]
+        .into_iter()
+        .enumerate()
+    {
+        let (texts, attachments) = &patterned.seen[batch];
+        let manifest = texts
+            .iter()
+            .filter_map(|text| serde_json::from_str::<Value>(text).ok())
+            .find(|value| value["protocol"] == "writer-notebook-page-evidence-v1")
+            .expect("missing original-page manifest");
+        assert_eq!(manifest["patterned_paper"], expected);
+        assert!(texts.iter().any(|text| text.contains(correction)));
+        assert!(texts
+            .iter()
+            .all(|text| !text.contains("Target must stay excluded")));
+        assert_eq!(attachments, &personalized.seen[batch].1);
+    }
+    for (texts, attachments) in &patterned.seen[2..] {
+        assert!(attachments.is_empty());
+        assert!(texts.iter().all(|text| !text.contains(correction)));
+    }
+    Ok(())
+}
+
+#[test]
 fn maintained_combined_fixture_runs() {
     let scenario = serde_json::from_str(include_str!(
         "../../docs/simulator/scenarios/combined-reader-writer-reader.json"
@@ -696,6 +1514,7 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
         &mut model,
         &request,
         Some(frozen.clone()),
+        &config.personalization_snapshot()?,
         &admitted,
         &mut observe,
     )?;
@@ -814,6 +1633,7 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
                 &mut model,
                 &request,
                 Some(frozen),
+                &config.personalization_snapshot()?,
                 &repeated,
                 &mut observe
             )
@@ -861,16 +1681,1389 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
         })),
         ..Model::default()
     };
-    let (refused, output) =
-        dispatch.notebook(&ledger, &mut late, &request, None, &refinement, &mut || {
+    let (refused, output) = dispatch.notebook(
+        &ledger,
+        &mut late,
+        &request,
+        None,
+        &config.personalization_snapshot()?,
+        &refinement,
+        &mut || {
             ensure!(!cancel.get(), "simulated notebook cancellation");
             Ok(source.clone())
-        })?;
+        },
+    )?;
     ensure!(
         refused.status == Status::Canceled && output.is_none() && late.seen.len() == 1,
         "canceled notebook refinement continued"
     );
     Ok(model.seen.len())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn typed_reader_uses_the_corrected_target_on_its_bound_source_page() -> Result<()> {
+    use crate::conversation::{
+        target::{geometry::Geometry, Candidate, Understanding},
+        target_source::tests::{fixture, user},
+        BindingAcquisition, BindingReceipt, ExpectedHeads, TargetChange,
+    };
+
+    let (_files, ledger, conversation, _) = fixture();
+    let source = fixture_source(Uuid::new_v4());
+    let page_image = |tone| -> Result<Vec<u8>> {
+        let mut png = Cursor::new(Vec::new());
+        image::GrayImage::from_pixel(12, 20, image::Luma([tone]))
+            .write_to(&mut png, image::ImageFormat::Png)?;
+        Ok(png.into_inner())
+    };
+    let (capture, _) = resident::seed(&ledger, conversation, &source, page_image(41)?)?;
+    let buddy = Uuid::new_v4();
+    let page_order = vec![source.page, buddy];
+    let operation = Uuid::new_v4();
+    let root = || ledger.expected(Namespace::Conversation, conversation);
+    ledger.bind(
+        operation,
+        root()?,
+        ExpectedHeads::default(),
+        BindingReceipt {
+            operation,
+            conversation,
+            request_fingerprint: "typed-follow-up".into(),
+            adapter_fingerprint: "11".repeat(32),
+            source: source.clone(),
+            intended_target: Some(buddy),
+            observed_document: source.document,
+            observed_page: buddy,
+            expected_order: page_order.clone(),
+            observed_order: page_order,
+            persisted_revision: "saved".into(),
+            observed_ms: 3,
+            evidence_origin: "installed-native-guarded-v1".into(),
+            acquisition: BindingAcquisition::ExistingAdjacent,
+        },
+    )?;
+    let visit = SourceObservation {
+        page: buddy,
+        ..source.clone()
+    };
+    let config = Config::default();
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
+    let mut ask = || -> Result<(Value, Vec<String>)> {
+        let scope = scope(&ledger, conversation, &visit)?;
+        let request = Turn {
+            id: writer::stage(scope.operation, "composer-user"),
+            exchange: scope.operation,
+            text: Some("What was the circled expression?".into()),
+            ..user(conversation)
+        };
+        let saved = ledger.append_reader_submission(scope.root.clone(), request)?;
+        let mut model = Model {
+            replies: ["24 / 6".to_owned()].into(),
+            ..Default::default()
+        };
+        dispatch.reader_submitted(&ledger, &mut model, saved, None, &scope, &mut || {
+            Ok(visit.clone())
+        })?;
+        let [(parts, images)] = model.seen.as_slice() else {
+            anyhow::bail!("expected one follow-up")
+        };
+        Ok((serde_json::from_str(&parts[1])?, images.clone()))
+    };
+    // The fixture's earlier target belongs to another page in this conversation.
+    let (before, attached) = ask()?;
+    assert!(before.get("targets").is_none());
+    assert!(!attached.is_empty());
+
+    let candidate = Candidate {
+        subject: "24 / 8".into(),
+        geometry: Some(Geometry {
+            components: vec![vec![[0, 0], [500000, 0], [500000, 500000], [0, 500000]]],
+        }),
+        understanding: Understanding::Interpreted,
+    };
+    ledger.change_target(
+        Uuid::new_v4(),
+        root()?,
+        user(conversation),
+        &TargetChange::Retarget {
+            source: capture.id,
+            candidate,
+        },
+    )?;
+    let initial = ledger
+        .current_resident_writer_target(conversation, source.document, source.page)?
+        .expect("original circled expression");
+    ledger.change_target(
+        Uuid::new_v4(),
+        root()?,
+        user(conversation),
+        &TargetChange::CorrectSubject {
+            target: initial.clone(),
+            subject: "24 / 6".into(),
+        },
+    )?;
+    let corrected = ledger
+        .current_resident_writer_target(conversation, source.document, source.page)?
+        .expect("corrected circled expression");
+    assert_ne!(initial.revision, corrected.revision);
+
+    // A later capture of this page does not change which frame the correction describes.
+    resident::seed(&ledger, conversation, &source, page_image(97)?)?;
+    let (followup, images) = ask()?;
+    let targets = followup["targets"]
+        .as_array()
+        .expect("saved target must reach the model");
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["reference"], json!(corrected));
+    assert_eq!(targets[0]["target"]["candidate"]["subject"], "24 / 6");
+    assert_eq!(followup["target_uses"][0]["action"], "inherit");
+    assert!(followup["target_uses"][0]["about"].is_null());
+    assert_eq!(images, attached);
+    Ok(())
+}
+
+#[test]
+fn typed_followup_presents_the_question_and_answer_on_the_original_conversation() -> Result<()> {
+    use super::exchange_history::Case;
+    exercise_typed_page(
+        false,
+        &[
+            (false, None),
+            (true, None),
+            (false, Some(Case::Refused)),
+            (true, Some(Case::Refused)),
+            (false, Some(Case::ChangedReadback)),
+            (true, Some(Case::ChangedReadback)),
+        ],
+    )
+}
+
+#[test]
+fn typed_provider_failure_remains_a_chat_reply_after_reopening() -> Result<()> {
+    use super::exchange_history::Case;
+    exercise_typed_page(
+        true,
+        &[
+            (false, None),
+            (true, Some(Case::Refused)),
+            (true, Some(Case::ChangedReadback)),
+        ],
+    )
+}
+
+#[cfg(test)]
+fn submit_typed_question(
+    ledger: &Ledger,
+    request: &RequestScope,
+    text: &str,
+) -> Result<crate::conversation::SubmittedUser> {
+    let user = typed_question(request, text);
+    let origin = &request.source;
+    ledger.submit_composer_draft_at(
+        request.root.clone(),
+        user,
+        text,
+        origin.document,
+        origin.page,
+        &origin.visit,
+    )
+}
+
+#[cfg(test)]
+fn typed_question(request: &RequestScope, text: &str) -> Turn {
+    Turn {
+        id: writer::stage(request.operation, "composer-user"),
+        conversation: request.conversation,
+        exchange: request.operation,
+        sequence: 0,
+        role: Role::User,
+        mode: Mode::Reader,
+        outcome: Outcome::Interpreted,
+        text: Some(text.into()),
+        sources: vec![],
+        correction_of: None,
+        created_ms: 2,
+        updated_ms: 2,
+        completion: None,
+    }
+}
+
+#[test]
+fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() -> Result<()> {
+    use super::exchange_history::{seed, ModeledPage};
+    use crate::conversation::AttemptReason;
+    use crate::workflow::conversation_dispatch::TypedReplyDelivery;
+    use crate::workflow::exchange_history::{project, Content, PageState, SubmittedReaderPage};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    #[derive(Clone, Copy, Debug)]
+    enum Case {
+        DepartOnRead(usize),
+        DepartDuringAnswer,
+        CloseOnRead(usize),
+        CloseDuringAnswer,
+        ClosedInDifferentSession,
+        RestartWhileClosing,
+        EditBeforeDispatch,
+        EditDuringAnswer,
+        ReorderBeforeDispatch,
+        RevisitDuringAnswer { reordered: bool },
+        RevisitEditedDuringAnswer,
+        CancelDuringAnswer,
+        ForeignSource,
+        StaleVisit,
+        StaleVisitAfterDeparture,
+        UnpinnedAfterDeparture,
+        StaleContent,
+        ObservationUnavailable,
+        DifferentSession,
+        IncompleteObservation,
+    }
+
+    let closed_notebook = SimulatorLedger::new();
+    std::fs::create_dir(&closed_notebook.0)?;
+    let settings = closed_notebook.0.join("xochitl.conf");
+    std::fs::write(&settings, "[General]\nLastOpen=@ByteArray()\n")?;
+
+    for case in [
+        Case::DepartOnRead(1), // before presenting the question
+        Case::DepartOnRead(2), // after confirming its presentation
+        Case::DepartOnRead(3), // at the Reader handoff
+        Case::DepartDuringAnswer,
+        Case::CloseOnRead(1),
+        Case::CloseOnRead(2),
+        Case::CloseDuringAnswer,
+        Case::ClosedInDifferentSession,
+        Case::RestartWhileClosing,
+        Case::EditBeforeDispatch,
+        Case::EditDuringAnswer,
+        Case::ReorderBeforeDispatch,
+        Case::RevisitDuringAnswer { reordered: false },
+        Case::RevisitDuringAnswer { reordered: true },
+        Case::RevisitEditedDuringAnswer,
+        Case::CancelDuringAnswer,
+        Case::ForeignSource,
+        Case::StaleVisit,
+        Case::StaleVisitAfterDeparture,
+        Case::UnpinnedAfterDeparture,
+        Case::StaleContent,
+        Case::ObservationUnavailable,
+        Case::DifferentSession,
+        Case::IncompleteObservation,
+    ] {
+        let files = SimulatorLedger::new();
+        let ledger = files.open()?;
+        let (conversation, owner, ..) = seed(&ledger, 1)?;
+        let mut page = ModeledPage {
+            order_revision: Some("initial order".into()),
+            state: PageState {
+                content: Content {
+                    header: "Buddy".into(),
+                    composer: String::new(),
+                    status: String::new(),
+                    unrelated: "margin note".into(),
+                    exchanges: project(&ledger, conversation, &owner, "")?.exchanges,
+                },
+                owner,
+                seal: "original".into(),
+            },
+            on_source_read: None,
+            receipt: None,
+            fault: None,
+            calls: 0,
+            pair_operation: None,
+        };
+        let original = page.observe_source()?;
+        let request = scope(&ledger, conversation, &original)?;
+        if matches!(case, Case::ForeignSource) {
+            let result = ledger.submit_composer_draft_at(
+                request.root.clone(),
+                typed_question(&request, "double that"),
+                "double that",
+                original.document,
+                Uuid::new_v4(),
+                &original.visit,
+            );
+            assert!(result.is_err(), "an unrelated editor page saved the draft");
+        }
+        let saved = if matches!(case, Case::UnpinnedAfterDeparture) {
+            let user = typed_question(&request, "double that");
+            ledger.submit_composer_draft(request.root, user, "double that")?
+        } else {
+            submit_typed_question(&ledger, &request, "double that")?
+        };
+        let user = saved.turn().clone();
+        let mut supplied = original.clone();
+        let mut other_page = page.state.clone();
+        let (other_conversation, other_owner, ..) = seed(&ledger, 1)?;
+        let other_records = ledger.inspect(other_conversation, false)?;
+        other_page.owner = other_owner;
+        other_page.owner.visit = "another visit".into();
+        other_page.seal = "another page".into();
+        other_page.content.composer = "another draft".into();
+        other_page.content.exchanges =
+            project(&ledger, other_conversation, &other_page.owner, "")?.exchanges;
+        match case {
+            Case::ForeignSource => supplied.page = Uuid::new_v4(),
+            Case::StaleVisit | Case::StaleVisitAfterDeparture => {
+                supplied.visit = "older visit".into()
+            }
+            Case::StaleContent => supplied.content_revision = Some("older draft".into()),
+            Case::DifferentSession => other_page.owner.session = "different session".into(),
+            Case::IncompleteObservation => other_page.owner.visit.clear(),
+            _ => {}
+        }
+        let switch_on = match case {
+            Case::DepartOnRead(n) => Some(n),
+            Case::RevisitDuringAnswer { .. } | Case::RevisitEditedDuringAnswer => Some(3),
+            Case::DifferentSession | Case::IncompleteObservation => Some(1),
+            _ => None,
+        };
+        if matches!(
+            case,
+            Case::StaleVisitAfterDeparture | Case::UnpinnedAfterDeparture
+        ) {
+            page.state = other_page.clone();
+        }
+        let retained = matches!(
+            case,
+            Case::DepartOnRead(_)
+                | Case::DepartDuringAnswer
+                | Case::CloseOnRead(_)
+                | Case::CloseDuringAnswer
+                | Case::EditBeforeDispatch
+                | Case::EditDuringAnswer
+                | Case::RevisitEditedDuringAnswer
+                | Case::StaleContent
+        );
+        let canceled = matches!(case, Case::CancelDuringAnswer);
+        let edited = matches!(
+            case,
+            Case::EditBeforeDispatch | Case::EditDuringAnswer | Case::RevisitEditedDuringAnswer
+        );
+        let revisited = matches!(
+            case,
+            Case::RevisitDuringAnswer { .. } | Case::RevisitEditedDuringAnswer
+        );
+        let confirmed = matches!(
+            case,
+            Case::ReorderBeforeDispatch | Case::RevisitDuringAnswer { .. }
+        );
+        let at_provider = Arc::new(AtomicBool::new(false));
+        let on_source_read = at_provider.clone();
+        let expected_other_page = (!revisited
+            && (switch_on.is_some() || matches!(case, Case::DepartDuringAnswer)))
+        .then(|| other_page.clone());
+        let before = page.state.clone();
+        let mut reads = 0;
+        let mut return_page = None;
+        let settings = settings.clone();
+        page.on_source_read = Some(Box::new(move |state, order_revision| {
+            reads += 1;
+            let answering = on_source_read.load(Ordering::Relaxed);
+            if reads == 1 && matches!(case, Case::ReorderBeforeDispatch) {
+                *order_revision = Some("reordered pages".into());
+            }
+            if matches!(case, Case::ObservationUnavailable) || (answering && canceled) {
+                anyhow::bail!("page observer revoked");
+            }
+            if matches!(case, Case::CloseOnRead(n) if reads >= n)
+                || (answering && matches!(case, Case::CloseDuringAnswer))
+                || matches!(
+                    case,
+                    Case::ClosedInDifferentSession | Case::RestartWhileClosing
+                )
+            {
+                let session = if matches!(case, Case::ClosedInDifferentSession) {
+                    "restarted-session".to_owned()
+                } else {
+                    state.owner.session.clone()
+                };
+                let mut checks = 0;
+                return crate::device::native_page::read_document_in_session(
+                    &settings,
+                    &session,
+                    || {
+                        checks += 1;
+                        Ok(!matches!(case, Case::RestartWhileClosing) || checks == 1)
+                    },
+                )
+                .map(|_| ());
+            }
+            if switch_on == Some(reads) || (answering && matches!(case, Case::DepartDuringAnswer)) {
+                if revisited {
+                    let mut original = state.clone();
+                    original.owner.visit = "reopened A".into();
+                    if edited {
+                        original.seal = "independently edited".into();
+                        original.content.unrelated = "user edit".into();
+                    }
+                    return_page = Some(original);
+                }
+                *state = other_page.clone();
+            }
+            if answering {
+                if let Some(original) = return_page.take() {
+                    assert_eq!(*state, other_page, "B changed before returning to A");
+                    *state = original;
+                    if matches!(case, Case::RevisitDuringAnswer { reordered: true }) {
+                        *order_revision = Some("reordered pages".into());
+                    }
+                }
+            }
+            if (answering && matches!(case, Case::EditDuringAnswer))
+                || (reads == 1 && matches!(case, Case::EditBeforeDispatch))
+            {
+                state.seal = "independently edited".into();
+                state.content.unrelated = "user edit".into();
+            }
+            Ok(())
+        }));
+        let config = Config::default();
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let mut model = Model {
+            replies: ["8".into()].into(),
+            after_execute: Some(Box::new(move || {
+                at_provider.store(true, Ordering::Relaxed);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let result =
+            dispatch.answer_typed_followup(&ledger, &mut model, saved, supplied, &mut page);
+        if confirmed {
+            assert_eq!(result?, TypedReplyDelivery::Confirmed, "{case:?}");
+        } else if retained {
+            assert_eq!(result?, TypedReplyDelivery::AwaitingPage, "{case:?}");
+        } else {
+            assert!(result.is_err(), "{case:?}");
+        }
+        let presented_question = matches!(
+            case,
+            Case::DepartOnRead(2..)
+                | Case::DepartDuringAnswer
+                | Case::CloseOnRead(2..)
+                | Case::CloseDuringAnswer
+                | Case::EditDuringAnswer
+                | Case::ReorderBeforeDispatch
+                | Case::RevisitDuringAnswer { .. }
+                | Case::RevisitEditedDuringAnswer
+                | Case::CancelDuringAnswer
+        );
+        if let Some(expected) = expected_other_page {
+            assert_eq!(page.state, expected, "{case:?}");
+        } else {
+            let mut actual = page.state.clone();
+            let mut expected = before.clone();
+            if edited {
+                expected.seal = "independently edited".into();
+                expected.content.unrelated = "user edit".into();
+            }
+            if revisited {
+                expected.owner.visit = "reopened A".into();
+            }
+            if presented_question {
+                let exchange = actual.content.exchanges.remove(0);
+                assert_eq!(exchange.id, user.exchange);
+                assert_eq!(exchange.turns.len(), 1 + usize::from(confirmed));
+                assert_eq!(exchange.turns[0].text, "double that");
+                if confirmed {
+                    assert_eq!(exchange.turns[1].text, "8");
+                }
+                if !edited {
+                    assert_ne!(actual.seal, before.seal);
+                    actual.seal = before.seal.clone();
+                }
+            }
+            assert_eq!(actual, expected, "{case:?}");
+        }
+        assert_eq!(
+            page.calls,
+            usize::from(presented_question) + usize::from(confirmed),
+            "{case:?}"
+        );
+        assert!(page.pair_operation.is_none(), "{case:?}");
+        assert_eq!(
+            model.seen.len(),
+            usize::from(retained || confirmed || canceled),
+            "{case:?}"
+        );
+        if retained || confirmed {
+            let payload = model.seen[0]
+                .0
+                .iter()
+                .find_map(|part| serde_json::from_str::<serde_json::Value>(part).ok())
+                .expect("typed Reader payload");
+            assert_eq!(payload["request"], "double that");
+        }
+        drop((dispatch, ledger));
+
+        let reopened = files.open()?;
+        let records = reopened.inspect(conversation, false)?;
+        let stored = records
+            .iter()
+            .find_map(|record| match record {
+                Record::Turn(turn) if turn.id == user.id => Some(turn),
+                _ => None,
+            })
+            .expect("saved typed question");
+        assert_eq!(stored.text.as_deref(), Some("double that"));
+        assert_eq!(
+            stored.outcome,
+            if canceled {
+                Outcome::Canceled
+            } else {
+                Outcome::Interpreted
+            },
+            "{case:?}"
+        );
+        assert_eq!(
+            reopened.inspect(other_conversation, false)?,
+            other_records,
+            "{case:?}"
+        );
+        let recorded_cancellation = records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+            if fact.turn == user.id && fact.outcome == Outcome::Canceled && fact.reason == AttemptReason::Canceled));
+        assert_eq!(recorded_cancellation, canceled, "{case:?}");
+        let answers: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.exchange == user.exchange && turn.role == Role::Assistant =>
+                {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .collect();
+        if retained || confirmed {
+            let [answer] = answers.as_slice() else {
+                panic!("expected one retained answer for {case:?}");
+            };
+            assert_eq!(answer.conversation, conversation);
+            assert_eq!(answer.text.as_deref(), Some("8"));
+            if confirmed {
+                assert_eq!(answer.outcome, Outcome::Completed);
+                let receipt = answer.completion.as_ref().expect("verified answer receipt");
+                assert_eq!(receipt.observation, page.observe_source()?);
+                let visit = if revisited {
+                    "reopened A"
+                } else {
+                    &original.visit
+                };
+                assert_eq!(receipt.observation.visit, visit);
+                if matches!(
+                    case,
+                    Case::ReorderBeforeDispatch | Case::RevisitDuringAnswer { reordered: true }
+                ) {
+                    assert_eq!(
+                        receipt.observation.order_revision.as_deref(),
+                        Some("reordered pages")
+                    );
+                }
+                assert_eq!(receipt.native_operation, user.exchange);
+            } else {
+                assert_eq!(
+                    answer.outcome,
+                    Outcome::AwaitingPage {
+                        document: original.document,
+                        page: original.page,
+                        prewrite: None,
+                    }
+                );
+                assert!(answer.completion.is_none());
+            }
+            let original_owner = if revisited || edited {
+                &page.state.owner
+            } else {
+                &before.owner
+            };
+            let reopened_page = project(&reopened, conversation, original_owner, "")?;
+            let exchange = reopened_page
+                .exchanges
+                .first()
+                .expect("typed exchange on A");
+            assert_eq!(exchange.id, user.exchange);
+            assert_eq!(
+                exchange
+                    .turns
+                    .iter()
+                    .map(|turn| turn.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["double that", "8"]
+            );
+            assert_eq!(model.seen.len(), 1, "reopening A must use the saved reply");
+            if matches!(case, Case::DepartDuringAnswer) {
+                page.on_source_read = None;
+                let mut dispatch = Dispatch::local(&config, &reopened)?;
+                let mut followups = Model {
+                    replies: ["B answer".into(), "16".into()].into(),
+                    ..Default::default()
+                };
+                for (target, question) in [
+                    (other_conversation, "What is on this page?"),
+                    (conversation, "Double the last answer again."),
+                ] {
+                    if target == conversation {
+                        page.state = before.clone();
+                        page.state.owner.visit = "back in A".into();
+                    }
+                    page.state.content.exchanges =
+                        project(&reopened, target, &page.state.owner, "")?.exchanges;
+                    let source = page.observe_source()?;
+                    let request = scope(&reopened, target, &source)?;
+                    let submitted = submit_typed_question(&reopened, &request, question)?;
+                    assert_eq!(
+                        dispatch.answer_typed_followup(
+                            &reopened,
+                            &mut followups,
+                            submitted,
+                            source,
+                            &mut page
+                        )?,
+                        TypedReplyDelivery::Confirmed
+                    );
+                    let (parts, _) = followups.seen.last().expect("follow-up provider call");
+                    let payload: serde_json::Value = serde_json::from_str(&parts[1])?;
+                    assert_eq!(payload["request"], question);
+                    let history = payload["history"].as_array().expect("Reader turn history");
+                    assert!(history
+                        .iter()
+                        .all(|turn| turn["conversation"] == serde_json::json!(target)));
+                    let saved: Vec<_> = history
+                        .iter()
+                        .filter(|turn| turn["id"] == serde_json::json!(answer.id))
+                        .collect();
+                    if target == conversation {
+                        let [saved] = saved.as_slice() else {
+                            panic!("expected A's saved answer exactly once")
+                        };
+                        assert_eq!(saved["role"], "assistant");
+                        assert_eq!(saved["text"], "8");
+                        assert_eq!(saved["outcome"], "awaiting-page");
+                        assert!(saved["completion"].is_null());
+                    } else {
+                        assert!(saved.is_empty());
+                    }
+                }
+                assert_eq!(followups.seen.len(), 2);
+                assert!(reopened
+                    .inspect(conversation, false)?
+                    .iter()
+                    .any(|record| matches!(record, Record::Turn(current) if current == *answer)));
+            }
+        } else {
+            assert!(answers.is_empty(), "{case:?}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn exercise_typed_page(
+    provider_fails: bool,
+    cases: &[(bool, Option<super::exchange_history::Case>)],
+) -> Result<()> {
+    use super::exchange_history::{seed, Case, ModeledPage};
+    use crate::workflow::exchange_history::{
+        project, Content, PageState, PresentedExchange, PresentedTurn, SubmittedReaderPage,
+    };
+
+    for &(question_visible, fault) in cases {
+        let files = SimulatorLedger::new();
+        let ledger = files.open()?;
+        let (conversation, owner, ..) = seed(&ledger, 0)?;
+        let mut page = ModeledPage {
+            on_source_read: None,
+            order_revision: None,
+            state: PageState {
+                owner,
+                content: Content {
+                    header: "Buddy".into(),
+                    composer: "an unsent draft".into(),
+                    status: "status".into(),
+                    unrelated: "my handwritten margin note".into(),
+                    exchanges: vec![],
+                },
+                seal: "original".into(),
+            },
+            receipt: None,
+            fault,
+            calls: 0,
+            pair_operation: None,
+        };
+        let source = page.observe_source()?;
+        let config = Config::default();
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let mut model = Model {
+            replies: ["4".to_owned(), "8".to_owned()].into(),
+            ..Default::default()
+        };
+        let first = scope(&ledger, conversation, &source)?;
+        let draft = dispatch.reader(&ledger, &mut model, "24 / 6", None, &first, &mut || {
+            page.observe_source()
+        })?;
+        let output = RequestScope {
+            root: draft.root().clone(),
+            ..first
+        };
+        dispatch.record_output(
+            &ledger,
+            &output,
+            &draft,
+            crate::conversation::CompletionEvidence {
+                native_operation: output.operation,
+                exact_text: "4".into(),
+                observation: source.clone(),
+                procedure: "modeled-readback".into(),
+            },
+            &mut || page.observe_source(),
+        )?;
+        page.state.content.exchanges = project(
+            &ledger,
+            conversation,
+            &page.state.owner,
+            &page.state.content.composer,
+        )?
+        .exchanges;
+        let original = page.state.content.clone();
+        let request = scope(&ledger, conversation, &source)?;
+        let saved = submit_typed_question(&ledger, &request, "double that")?;
+        let user = saved.turn().clone();
+        if question_visible {
+            page.state.content.exchanges.insert(
+                0,
+                PresentedExchange {
+                    id: user.exchange,
+                    turns: vec![PresentedTurn {
+                        id: user.id,
+                        revision: saved.turn_revision(),
+                        text: "double that".into(),
+                        about: None,
+                    }],
+                },
+            );
+        }
+        let (witness, at_model_call) = std::sync::mpsc::channel();
+        page.on_source_read = Some(Box::new(move |state, _| {
+            let _ = witness.send(state.clone());
+            Ok(())
+        }));
+        if provider_fails {
+            model.replies.clear();
+        }
+        model.after_execute = Some(Box::new(move || {
+            let visible = at_model_call
+                .try_iter()
+                .last()
+                .expect("page at provider invocation");
+            let [submitted, earlier] = visible.content.exchanges.as_slice() else {
+                panic!("expected typed request plus the first exchange before the model replied")
+            };
+            assert_eq!(submitted.turns.len(), 1);
+            assert_eq!(submitted.turns[0].text, "double that");
+            assert_eq!(earlier.turns[1].text, "4");
+            Ok(())
+        }));
+        let result = dispatch.answer_typed_followup(&ledger, &mut model, saved, source, &mut page);
+        let answer_id = writer::stage(user.exchange, "reader-draft");
+        drop((dispatch, ledger));
+        let reopened = files.open()?;
+        let answer = reopened.store().value(Namespace::Conversation, answer_id)?;
+        if provider_fails {
+            let error = result.expect_err("provider failed");
+            assert!(answer.is_none());
+            assert_eq!(model.seen.len(), 2);
+            assert_eq!(page.calls, if question_visible { 1 } else { 2 });
+            let stored = project(
+                &reopened,
+                conversation,
+                &page.state.owner,
+                &original.composer,
+            )?;
+            let [failed, earlier] = stored.exchanges.as_slice() else {
+                panic!("expected the failed follow-up and original exchange")
+            };
+            let [question, feedback] = failed.turns.as_slice() else {
+                panic!("expected one question and one failure reply")
+            };
+            assert_eq!(failed.id, user.exchange);
+            assert_eq!(question.text, "double that");
+            assert_eq!(
+                feedback.id,
+                crate::conversation_feedback::opened_reply_id(user.exchange)
+            );
+            assert_eq!(
+                feedback.text,
+                "The response service could not complete this request."
+            );
+            assert_eq!(earlier, &original.exchanges[0]);
+            if fault.is_none() {
+                let mut expected = original.clone();
+                expected.exchanges = stored.exchanges;
+                assert_eq!(page.state.content, expected);
+            } else {
+                assert!(error
+                    .to_string()
+                    .contains("could not be confirmed on the page"));
+            }
+            let context = reopened.reader_prior_context(
+                conversation,
+                None,
+                None,
+                None,
+                &crate::conversation::ContextBudget {
+                    max_text_bytes: 8192,
+                    max_turns: 16,
+                    provider_token_limit: Some(2048),
+                },
+                |turns| Ok(turns.len()),
+            )?;
+            assert!(context
+                .turns
+                .iter()
+                .all(|turn| turn.exchange != user.exchange));
+            assert!(context
+                .turns
+                .iter()
+                .any(|turn| turn.text.as_deref() == Some("4")));
+            continue;
+        }
+        if let Some(fault) = fault {
+            use crate::conversation::AttemptReason;
+            assert!(result.is_err());
+            let (failed_id, head) = if question_visible {
+                assert_eq!(model.seen.len(), 2);
+                (answer_id, answer.expect("saved model response"))
+            } else {
+                assert_eq!(model.seen.len(), 1);
+                assert!(answer.is_none());
+                if matches!(fault, Case::Refused) {
+                    assert_eq!(page.state.content, original);
+                }
+                (
+                    user.id,
+                    reopened
+                        .store()
+                        .value(Namespace::Conversation, user.id)?
+                        .expect("saved question"),
+                )
+            };
+            let Record::Turn(turn) = Ledger::decode(&head)? else {
+                panic!("expected saved turn")
+            };
+            let (outcome, reason) = if matches!(fault, Case::Refused) {
+                (Outcome::Failed, AttemptReason::NativeOutputUnavailable)
+            } else {
+                (Outcome::ReconcileRequired, AttemptReason::DeviceUncertain)
+            };
+            assert_eq!(turn.outcome, outcome);
+            assert!(turn.completion.is_none());
+            assert!(reopened.inspect(conversation,false)?.into_iter().any(|record|
+                matches!(record, Record::OutcomeFact(fact) if fact.turn == failed_id && fact.reason == reason)));
+            continue;
+        }
+        let answer = answer.expect("saved model response");
+        let Record::Turn(turn) = Ledger::decode(&answer)? else {
+            panic!("expected answer")
+        };
+        assert_eq!(model.seen.len(), 2);
+        assert_eq!(
+            result?,
+            crate::workflow::conversation_dispatch::TypedReplyDelivery::Confirmed
+        );
+        assert_eq!(page.calls, if question_visible { 1 } else { 2 });
+        assert_eq!(turn.outcome, Outcome::Completed);
+        assert_eq!(turn.completion.unwrap().observation, page.observe_source()?);
+        let mut actual = page.state.content.clone();
+        let displayed = actual.exchanges.remove(0);
+        assert_eq!(actual, original);
+        assert_eq!(displayed.id, user.exchange);
+        let [question, reply] = displayed.turns.as_slice() else {
+            panic!("expected one question and one answer")
+        };
+        assert_eq!(
+            (question.id, question.text.as_str()),
+            (user.id, "double that")
+        );
+        assert_eq!(
+            (reply.id, reply.revision, reply.text.as_str()),
+            (turn.id, answer.revision_id, "8")
+        );
+        assert_eq!(actual.exchanges[0].turns[1].text, "4");
+    }
+    Ok(())
+}
+
+#[test]
+fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result<()> {
+    for case in [
+        "current",
+        "stale",
+        "writer",
+        "reopened store",
+        "lost acknowledgment",
+        "local preparation failed",
+    ] {
+        let fixture = SimulatorLedger::new();
+        let ledger = fixture.open()?;
+        let conversation = Uuid::new_v4();
+        ledger.create(conversation, Uuid::new_v4(), 1)?;
+        let source = fixture_source(Uuid::new_v4());
+        let config = Config::default();
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let mut model = Model {
+            replies: ["4".to_owned(), "8".to_owned()].into(),
+            ..Default::default()
+        };
+        let observe = &mut || Ok(source.clone());
+        let first = scope(&ledger, conversation, &source)?;
+        let draft = dispatch.reader(&ledger, &mut model, "24 / 6", None, &first, observe)?;
+        let first_text = draft.generated_turn(&ledger)?.text.expect("Reader answer");
+        assert_eq!(first_text, "4");
+        let output = scope(&ledger, conversation, &source)?;
+        dispatch.record_output(
+            &ledger,
+            &output,
+            &draft,
+            crate::conversation::CompletionEvidence {
+                native_operation: output.operation,
+                exact_text: first_text,
+                observation: source.clone(),
+                procedure: "combined-simulator-readback".into(),
+            },
+            observe,
+        )?;
+
+        let prior_exchange = "Q: 24 / 6\nA: 4\n";
+        let page_file = fixture.0.join("conversation-page.txt");
+        std::fs::write(&page_file, format!("Q: double that\n\n{prior_exchange}"))?;
+        let source = SourceObservation {
+            content_revision: Some(digest(&std::fs::read(&page_file)?)),
+            ..source
+        };
+        let observe = &mut || Ok(source.clone());
+        let scope = scope(&ledger, conversation, &source)?;
+        let user = Turn {
+            id: writer::stage(scope.operation, "composer-user"),
+            conversation,
+            exchange: scope.operation,
+            sequence: 0,
+            role: Role::User,
+            mode: if case == "writer" {
+                Mode::Writer
+            } else {
+                Mode::Reader
+            },
+            outcome: Outcome::Interpreted,
+            text: Some("double that".into()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: 2,
+            updated_ms: 2,
+            completion: None,
+        };
+        let invalid = Config {
+            personalization: crate::config::Personalization {
+                schema_version: 2,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        if case == "local preparation failed" {
+            let mut invalid_dispatch = Dispatch::local(&invalid, &ledger)?;
+            let error = invalid_dispatch
+                .reader(&ledger, &mut model, "double that", None, &scope, observe)
+                .err()
+                .expect("invalid preference must stop before saving fresh text");
+            assert_eq!(error.to_string(), "unsupported personalization version");
+            assert_eq!(
+                ledger.expected(Namespace::Conversation, conversation)?,
+                scope.root
+            );
+            assert!(ledger
+                .expected(
+                    Namespace::Conversation,
+                    writer::stage(scope.operation, "reader-user")
+                )?
+                .0
+                .is_empty());
+        }
+        assert!(ledger
+            .submit_composer_draft(scope.root.clone(), user.clone(), "double it")
+            .is_err());
+        assert_eq!(
+            ledger.expected(Namespace::Conversation, conversation)?,
+            scope.root
+        );
+        if case == "lost acknowledgment" {
+            ledger
+                .store()
+                .set_fault(crate::storage::Fault::AfterCommit)?;
+        }
+        let submission =
+            ledger.submit_composer_draft(scope.root.clone(), user.clone(), "double that");
+        let original_head = ledger.expected(Namespace::Conversation, user.id)?;
+        assert_eq!(original_head.0.len(), 1);
+        assert!(ledger
+            .append_reader_submission(scope.root.clone(), user.clone())
+            .is_err());
+        let mut submitted_before_close = None;
+        if case == "current" {
+            let answer = dispatch.reader_submitted(
+                &ledger,
+                &mut model,
+                submission?,
+                None,
+                &scope,
+                observe,
+            )?;
+            assert_eq!(model.seen.len(), 2);
+            let request: Value = serde_json::from_str(&model.seen[1].0[1])?;
+            assert_eq!(request["request"], "double that");
+            let prior = request["history"].as_array().expect("prior Reader history");
+            assert_eq!(prior.len(), 2);
+            assert_eq!(prior[0]["text"], "24 / 6");
+            assert_eq!(prior[1]["text"], "4");
+            let generated = answer.generated_turn(&ledger)?;
+            assert_eq!(generated.exchange, scope.operation);
+            assert!(generated.completion.is_none());
+            let displayed_text = generated.text.expect("submitted Reader answer");
+            assert_eq!(displayed_text, "8");
+            let answer_scope = RequestScope {
+                root: answer.root().clone(),
+                ..scope
+            };
+            // Read the displayed answer and revision back from the modeled page.
+            let rendered = format!("Q: double that\nA: {displayed_text}\n\n{prior_exchange}");
+            std::fs::write(&page_file, &rendered)?;
+            let mut read_page = || -> Result<SourceObservation> {
+                Ok(SourceObservation {
+                    content_revision: Some(digest(&std::fs::read(&page_file)?)),
+                    evidence_procedure: "combined-page-file-readback".into(),
+                    ..source.clone()
+                })
+            };
+            let saved = std::fs::read_to_string(&page_file)?;
+            let (latest, history) = saved.split_once("\n\n").expect("two exchanges");
+            assert_eq!(history, prior_exchange);
+            let observed = crate::conversation::CompletionEvidence {
+                native_operation: answer_scope.operation,
+                exact_text: latest
+                    .strip_prefix("Q: double that\nA: ")
+                    .expect("latest typed answer")
+                    .into(),
+                observation: read_page()?,
+                procedure: "combined-simulator-readback".into(),
+            };
+            let mut confirm = |evidence, current: &mut dyn FnMut() -> Result<SourceObservation>| {
+                dispatch.record_output(&ledger, &answer_scope, &answer, evidence, current)
+            };
+            for wrong in [
+                source.clone(),
+                SourceObservation {
+                    page: Uuid::new_v4(),
+                    ..observed.observation.clone()
+                },
+                SourceObservation {
+                    visit: "reopened-page".into(),
+                    ..observed.observation.clone()
+                },
+            ] {
+                let stale = crate::conversation::CompletionEvidence {
+                    observation: wrong.clone(),
+                    ..observed.clone()
+                };
+                assert!(confirm(stale, &mut || Ok(wrong.clone())).is_err());
+            }
+            let mut edited = observed.clone();
+            edited.exact_text.push('!');
+            assert!(confirm(edited, &mut read_page).is_err());
+            std::fs::write(&page_file, format!("{rendered}A later edit"))?;
+            assert!(confirm(observed.clone(), &mut read_page).is_err());
+            std::fs::write(&page_file, &rendered)?;
+            confirm(observed.clone(), &mut read_page)?;
+            assert!(confirm(observed, &mut read_page).is_err());
+            assert!(answer.generated_turn(&ledger).is_err());
+        } else if case == "writer" {
+            let error = dispatch
+                .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
+                .err()
+                .expect("a Writer turn must stay out of the Reader provider");
+            assert_eq!(error.to_string(), "invalid Reader submission");
+        } else if case == "reopened store" {
+            submitted_before_close = Some(submission?);
+        } else if case == "stale" {
+            ledger.append(
+                Uuid::new_v4(),
+                ledger.expected(Namespace::Conversation, conversation)?,
+                Turn {
+                    id: Uuid::new_v4(),
+                    exchange: Uuid::new_v4(),
+                    text: Some("Later turn".into()),
+                    ..user.clone()
+                },
+                vec![],
+            )?;
+            assert!(dispatch
+                .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
+                .is_err());
+        } else if case == "local preparation failed" {
+            let mut invalid_dispatch = Dispatch::local(&invalid, &ledger)?;
+            let error = invalid_dispatch
+                .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
+                .err()
+                .expect("invalid preference must fail the submitted turn");
+            assert_eq!(error.to_string(), "unsupported personalization version");
+        } else {
+            assert!(submission.is_err());
+        }
+        assert_eq!(model.seen.len(), if case == "current" { 2 } else { 1 });
+        drop((dispatch, ledger));
+        let reopened = fixture.open()?;
+        if let Some(submitted) = submitted_before_close {
+            assert!(submitted.check_current(&reopened).is_err());
+        }
+        let persisted = reopened
+            .store()
+            .value(Namespace::Conversation, user.id)?
+            .expect("original Reader submission remains");
+        if case == "local preparation failed" {
+            assert_eq!(persisted.parents, original_head.0);
+        } else {
+            assert!(original_head.0.contains(&persisted.revision_id));
+        }
+        assert!(reopened
+            .append_reader_submission(
+                reopened.expected(Namespace::Conversation, conversation)?,
+                user.clone(),
+            )
+            .is_err());
+        let records = reopened.inspect(conversation, false)?;
+        let users: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.role == Role::User && turn.exchange == scope.operation =>
+                {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, user.id);
+        assert_eq!(users[0].text.as_deref(), Some("double that"));
+        if case == "local preparation failed" {
+            assert_eq!(users[0].outcome, Outcome::Failed);
+            let reasons: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::OutcomeFact(fact) if fact.turn == user.id => Some(&fact.reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                reasons,
+                [&crate::conversation::AttemptReason::RequestFailed]
+            );
+        }
+        let answers: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.role == Role::Assistant && turn.exchange == scope.operation =>
+                {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers.len(), usize::from(case == "current"));
+        if let [answer] = answers.as_slice() {
+            assert_eq!(answer.text.as_deref(), Some("8"));
+            assert_eq!(answer.outcome, Outcome::Completed);
+            let completion = answer.completion.as_ref().expect("verified readback");
+            assert_eq!(completion.native_operation, user.exchange);
+            assert_eq!(
+                completion.observation.content_revision,
+                Some(digest(&std::fs::read(&page_file)?))
+            );
+
+            let next = self::scope(&reopened, conversation, &completion.observation)?;
+            let mut dispatch = Dispatch::local(&config, &reopened)?;
+            model.replies.push_back("16".into());
+            dispatch.reader(
+                &reopened,
+                &mut model,
+                "double it again",
+                None,
+                &next,
+                &mut || Ok(completion.observation.clone()),
+            )?;
+            let request: Value = serde_json::from_str(&model.seen[2].0[1])?;
+            let history = request["history"]
+                .as_array()
+                .expect("reopened Reader history");
+            let texts: Vec<_> = history.iter().map(|turn| turn["text"].as_str()).collect();
+            assert_eq!(
+                texts,
+                [Some("24 / 6"), Some("4"), Some("double that"), Some("8")]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bound_reader_followup_keeps_generated_reply_and_explicit_correction() -> Result<()> {
+    let files = SimulatorLedger::new();
+    let ledger = files.open()?;
+    let (conversation, owner, ..) = super::exchange_history::seed(&ledger, 0)?;
+    let source = SourceObservation {
+        page: owner.page,
+        session: owner.session,
+        visit: owner.visit,
+        ..fixture_source(owner.document)
+    };
+    let config = Config::default();
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
+    let mut model = Model {
+        replies: ["4".into(), "10".into()].into(),
+        ..Default::default()
+    };
+    let first = scope(&ledger, conversation, &source)?;
+    let generated = dispatch.reader(&ledger, &mut model, "24 / 6", None, &first, &mut || {
+        Ok(source.clone())
+    })?;
+    let answer = generated.generated_turn(&ledger)?;
+    let correction_scope = scope(&ledger, conversation, &source)?;
+    let correction = Turn {
+        correction_of: Some(answer.id),
+        ..typed_question(&correction_scope, "Correction: use 5 as the earlier value.")
+    };
+    ledger.append(
+        correction_scope.operation,
+        correction_scope.root,
+        correction.clone(),
+        vec![],
+    )?;
+    let request = scope(&ledger, conversation, &source)?;
+    let submitted = submit_typed_question(&ledger, &request, "double that")?;
+    let followup =
+        dispatch.reader_submitted(&ledger, &mut model, submitted, None, &request, &mut || {
+            Ok(source.clone())
+        })?;
+    let [_, (parts, _)] = model.seen.as_slice() else {
+        anyhow::bail!("expected one model call per submitted question");
+    };
+    assert!(parts[0].contains("Give an explicit user correction priority"));
+    let payload: Value = serde_json::from_str(&parts[1])?;
+    assert_eq!(payload["request"], "double that");
+    let history = payload["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0]["text"], "24 / 6");
+    assert_eq!(history[1]["id"], json!(answer.id));
+    assert_eq!(history[1]["text"], "4");
+    assert_eq!(history[1]["outcome"], "generated");
+    assert!(history[1]["completion"].is_null());
+    assert_eq!(history[2]["id"], json!(correction.id));
+    assert_eq!(history[2]["correction_of"], json!(answer.id));
+    assert_eq!(
+        history[2]["text"],
+        "Correction: use 5 as the earlier value."
+    );
+    assert_eq!(
+        followup.generated_turn(&ledger)?.text.as_deref(),
+        Some("10")
+    );
+    assert!(ledger
+        .inspect(conversation, false)?
+        .iter()
+        .any(|record| { matches!(record, Record::Turn(turn) if *turn == answer) }));
+    Ok(())
+}
+
+#[test]
+fn later_reader_submission_keeps_both_questions_and_discards_a_stale_reply() -> Result<()> {
+    use std::{cell::RefCell, rc::Rc};
+
+    let files = SimulatorLedger::new();
+    let ledger = files.open()?;
+    let (conversation, owner, ..) = super::exchange_history::seed(&ledger, 0)?;
+    let source = SourceObservation {
+        page: owner.page,
+        session: owner.session,
+        visit: owner.visit,
+        ..fixture_source(owner.document)
+    };
+    let config = Config::default();
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
+    let accepted = Rc::new(RefCell::new(None));
+    let saved = accepted.clone();
+    let second_ledger = Ledger::new(ledger.store().clone());
+    let second_source = source.clone();
+    let mut model = Model {
+        // This adapter returns normally from the old call even after the new turn is saved.
+        // The ordinary completion guard must still reject the stale response.
+        replies: ["LATE".into(), "8".into()].into(),
+        after_execute: Some(Box::new(move || {
+            let request = scope(&second_ledger, conversation, &second_source)?;
+            let submitted = submit_typed_question(&second_ledger, &request, "double that")?;
+            saved.replace(Some((request, submitted)));
+            Ok(())
+        })),
+        ..Default::default()
+    };
+
+    let first = scope(&ledger, conversation, &source)?;
+    let submitted = submit_typed_question(&ledger, &first, "24 / 6")?;
+    assert!(dispatch
+        .reader_submitted(&ledger, &mut model, submitted, None, &first, &mut || {
+            Ok(source.clone())
+        })
+        .is_err());
+    assert!(ledger
+        .store()
+        .value(
+            Namespace::Conversation,
+            writer::stage(first.operation, "reader-draft")
+        )?
+        .is_none());
+
+    let (request, submitted) = accepted
+        .take()
+        .expect("second Submit accepted while the first call ran");
+    let next =
+        dispatch.reader_submitted(&ledger, &mut model, submitted, None, &request, &mut || {
+            Ok(source.clone())
+        })?;
+    let [_, (parts, _)] = model.seen.as_slice() else {
+        anyhow::bail!("expected one superseded call and one replacement");
+    };
+    let payload: Value = serde_json::from_str(&parts[1])?;
+    assert_eq!(payload["request"], "double that");
+    let history = payload["history"].as_array().unwrap();
+    let [question] = history.as_slice() else {
+        anyhow::bail!("expected the earlier unanswered question: {history:?}");
+    };
+    assert_eq!(question["role"], "user");
+    assert_eq!(question["text"], "24 / 6");
+    let records = ledger.inspect(conversation, false)?;
+    let texts: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => turn.text.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["24 / 6", "double that", "8"]);
+    assert_eq!(next.generated_turn(&ledger)?.exchange, request.operation);
+    Ok(())
 }
 
 #[test]

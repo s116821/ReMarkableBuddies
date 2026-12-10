@@ -33,7 +33,9 @@ const MAX_CONTROL_FILE: usize = 8 * 1024;
 type Checked<T> = Result<T, Status>;
 
 mod consent;
+pub(crate) use consent::{installed_drive_client_id, InstalledDriveRegistration};
 mod reconnect;
+pub(crate) use consent::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -329,25 +331,21 @@ fn valid_config(config: &Config, path: &Path) -> Checked<()> {
     files::safe_path(path).map_err(|_| Status::Unsupported)
 }
 
-fn read_config(path: &Path) -> Checked<(Config, String)> {
-    // The stable loader does not retain source bytes. Bind the exact parsed
-    // document here before observing or publishing any credential.
-    let raw =
-        files::read(path, crate::storage::MAX_RECORD as u64).map_err(|_| Status::Unavailable)?;
-    let config: Config = serde_json::from_slice(&raw).map_err(|_| Status::Unavailable)?;
-    config.validate().map_err(|_| Status::Unavailable)?;
-    valid_config(&config, path)?;
-    Ok((config, digest(&raw)))
-}
-
 fn observe(path: &Path, store: &Store, mode: SyncModeSnapshot) -> Checked<Observed> {
-    let (config, config_sha256) = read_config(path)?;
+    let config = Config::load(Some(path.to_owned())).map_err(|_| Status::Unavailable)?;
+    valid_config(&config, path)?;
     if config.paths.data != store.paths.data
         || config.paths.cache != store.paths.cache
         || config.paths.credentials != store.paths.credentials
     {
         return Err(Status::Conflict);
     }
+    let config_sha256 = config
+        .source_snapshot
+        .as_ref()
+        .and_then(|saved| saved.fingerprint().1)
+        .ok_or(Status::Unavailable)?
+        .to_owned();
     let config_meta = fs::symlink_metadata(path).map_err(|_| Status::Unavailable)?;
     if !config_meta.is_file() {
         return Err(Status::Unsupported);
@@ -488,6 +486,104 @@ fn decode(bytes: &[u8]) -> Checked<Credentials> {
         serde_json::from_value(value).map_err(|_| Status::InvalidInput)?;
     credentials.validate().map_err(|_| Status::InvalidInput)?;
     Ok(credentials)
+}
+
+/// Pins the installer's original file and mode before an isolated OAuth exchange.
+pub(crate) struct RefreshWriter {
+    store: Arc<Store>,
+    config: PathBuf,
+    original: Original,
+}
+
+impl RefreshWriter {
+    pub(crate) fn pin(
+        store: &Arc<Store>,
+        config: &Path,
+        expected: &SyncModeToken,
+        revision: &str,
+    ) -> Option<Self> {
+        let mode = store.sync_mode_snapshot().ok()?;
+        if mode.token != *expected || !matches!(mode.mode, Some(SyncMode::IsolatedBackup { .. })) {
+            return None;
+        }
+        let original = observe(config, store, mode).ok()?.original;
+        if !matches!(&original.slot, Slot::Present { sha256, .. } if sha256 == revision) {
+            return None;
+        }
+        Some(Self {
+            store: store.clone(),
+            config: config.to_owned(),
+            original,
+        })
+    }
+
+    pub(crate) fn rotate(&mut self, replacement: &str) -> Checked<String> {
+        if !ascii_secret(replacement, 16_384) {
+            return Err(Status::InvalidInput);
+        }
+        let (observed, revision) = self.store.with_credential_mode(|read_mode| {
+            let current = || {
+                let mode = read_mode().map_err(|_| Status::Unavailable)?;
+                observe(&self.config, &self.store, mode)
+            };
+            let before = current()?;
+            if before.original != self.original {
+                return Err(Status::Conflict);
+            }
+            let Slot::Present { sha256, .. } = &before.original.slot else {
+                return Err(Status::Conflict);
+            };
+            let raw = crate::config::read_secret_file(&before.target)
+                .map_err(|_| Status::Unavailable)?;
+            if digest(&raw) != *sha256 {
+                return Err(Status::Conflict);
+            }
+            let mut installed = decode(&raw)?;
+            if installed.scopes != [APP_SCOPE] {
+                return Err(Status::Unsupported);
+            }
+            installed.refresh_token = replacement.to_owned();
+            let bytes = serde_json::to_vec(&installed).map_err(|_| Status::InvalidInput)?;
+            if bytes.len() > MAX_CREDENTIAL {
+                return Err(Status::InvalidInput);
+            }
+            let revision = digest(&bytes);
+            let mode = before.mode.ok_or(Status::Conflict)?;
+            let mut attempted = false;
+            leaf::publish(
+                &before.target,
+                leaf::Mutation::Replace(&bytes, mode),
+                || {
+                    (current()?.original == self.original)
+                        .then_some(())
+                        .ok_or(Status::Conflict)
+                },
+                |_| Ok(()),
+                &mut attempted,
+            )?;
+            let after = current()?;
+            if after.mode != Some(mode)
+                || !after.original.same_custody(&self.original)
+                || !matches!(&after.original.slot, Slot::Present { sha256, .. } if *sha256 == revision)
+            {
+                return Err(Status::Unavailable);
+            }
+            Ok((after.original, revision))
+        }).map_err(|_| Status::Unavailable)??;
+        self.original = observed;
+        Ok(revision)
+    }
+
+    pub(crate) fn is_current(&self) -> bool {
+        self.store
+            .with_credential_mode(|read_mode| {
+                read_mode()
+                    .ok()
+                    .and_then(|mode| observe(&self.config, &self.store, mode).ok())
+                    .is_some_and(|seen| seen.original == self.original)
+            })
+            .unwrap_or(false)
+    }
 }
 
 fn unix_seconds() -> Checked<u64> {
@@ -743,10 +839,15 @@ struct Custody {
 
 impl Custody {
     fn open(path: &Path) -> Checked<Self> {
-        let (config, _) = read_config(path)?;
-        let store = Arc::new(
-            Store::open_existing_for_credential_file(config.paths).map_err(refusal_status)?,
-        );
+        let config = Config::load(Some(path.to_owned())).map_err(|_| Status::Unavailable)?;
+        valid_config(&config, path)?;
+        let store = Arc::new(Store::open_existing_for_mode(config.paths).map_err(refusal_status)?);
+        if !store
+            .ordinary_isolated_family()
+            .map_err(|_| Status::Unavailable)?
+        {
+            return Err(Status::Unsupported);
+        }
         let snapshot = store
             .sync_mode_snapshot()
             .map_err(|_| Status::Unavailable)?;

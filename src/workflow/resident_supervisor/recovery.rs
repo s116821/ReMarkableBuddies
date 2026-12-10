@@ -23,6 +23,31 @@ use std::{
 pub mod activation;
 
 pub const LEASE_DIRECTORY: &str = "/run/reader-buddy-resident";
+
+// Firmware and kernel for the packaged RM2 resident recovery and vendor companion.
+const RM2_RESIDENT_PLATFORM: (&str, &str) = ("3.28.0.172", "5.4.70-v1.6.3-rm11x");
+
+#[cfg(all(
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+struct ApprovedOutput {
+    firmware: &'static str,
+    native_profile_sha256: &'static str,
+    adapter_sha256: &'static str,
+}
+
+// The shipped RM2 output approval binds the firmware to both native artifacts.
+#[cfg(all(
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+const PACKAGED_OUTPUT: ApprovedOutput = ApprovedOutput {
+    firmware: "3.28.0.172",
+    native_profile_sha256: "f49f297717cc09cf21fad47e52d47a4faad0c84f4fed4f98ca69ddb41b96b146",
+    adapter_sha256: "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c",
+};
+
 struct Layout {
     recovery: &'static str,
     app: &'static str,
@@ -396,8 +421,7 @@ impl Installation {
         let (file, profile, digest) = read_profile(path, deadline)?;
         let layout = profile.layout();
         ensure!(
-            firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == profile.firmware
-                && text(Path::new("/proc/sys/kernel/osrelease"), 256)?.trim() == profile.kernel,
+            resident_platform_current(256)?,
             "recovery platform mismatch"
         );
         let mut artifacts = vec![file];
@@ -552,18 +576,23 @@ impl Profile {
             use crate::workflow::resident_output::development::{
                 ADAPTER, PROFILE, REPEAT_ADAPTER, REPEAT_PROFILE,
             };
-            let matches_adapter = |profile, adapter| {
-                self.native_profile_sha256 == hex_digest(profile)
+            let matches_output = |firmware, profile, adapter| {
+                self.firmware == firmware
+                    && self.native_profile_sha256 == hex_digest(profile)
                     && self.adapter_sha256 == hex_digest(adapter)
             };
-            let approved_adapter = matches_adapter(
-                "f49f297717cc09cf21fad47e52d47a4faad0c84f4fed4f98ca69ddb41b96b146",
-                "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c",
+            let approved_adapter = matches_output(
+                PACKAGED_OUTPUT.firmware,
+                PACKAGED_OUTPUT.native_profile_sha256,
+                PACKAGED_OUTPUT.adapter_sha256,
             );
             #[cfg(not(feature = "installed-resident-output"))]
-            let approved_adapter = approved_adapter
-                || matches_adapter(PROFILE, ADAPTER)
-                || matches_adapter(REPEAT_PROFILE, REPEAT_ADAPTER);
+            let approved_adapter = {
+                const LEGACY_OUTPUT_FIRMWARE: &str = "3.28.0.172";
+                approved_adapter
+                    || matches_output(LEGACY_OUTPUT_FIRMWARE, PROFILE, ADAPTER)
+                    || matches_output(LEGACY_OUTPUT_FIRMWARE, REPEAT_PROFILE, REPEAT_ADAPTER)
+            };
             (self.version == 5
                 || (self.version == 6 && cfg!(feature = "installed-resident-output")))
                 && self.source_mode.as_deref() == Some("resident-installed-output-v1")
@@ -666,8 +695,7 @@ impl Profile {
                 || self.development_definition()
                 || self.installed_output_definition())
                 && (self.version == 4 || self.development_output.is_none())
-                && self.firmware == "3.28.0.172"
-                && self.kernel == "5.4.70-v1.6.3-rm11x",
+                && (self.firmware.as_str(), self.kernel.as_str()) == RM2_RESIDENT_PLATFORM,
             "unsupported recovery profile"
         );
         let layout = self.layout();
@@ -725,7 +753,15 @@ fn require(policy: &BTreeMap<String, String>, key: &str, value: &str) -> Result<
     );
     Ok(())
 }
-pub(super) fn firmware_version(input: &str) -> Result<&str> {
+pub(super) fn resident_platform_current(kernel_bound: u64) -> Result<bool> {
+    let (firmware, kernel) = RM2_RESIDENT_PLATFORM;
+    Ok(
+        firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == firmware
+            && text(Path::new("/proc/sys/kernel/osrelease"), kernel_bound)?.trim() == kernel,
+    )
+}
+
+fn firmware_version(input: &str) -> Result<&str> {
     let mut values = input
         .lines()
         .filter_map(|line| line.strip_prefix("IMG_VERSION="));

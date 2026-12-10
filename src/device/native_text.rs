@@ -12,6 +12,17 @@ const MAX_FILE: usize = 16 * 1024 * 1024;
 const MAX_ITEMS: usize = 100_000;
 type Id = (u8, u64);
 
+#[derive(Debug)]
+pub(crate) struct PageContainsContent;
+
+impl std::fmt::Display for PageContainsContent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Reader recovery target contains content")
+    }
+}
+
+impl std::error::Error for PageContainsContent {}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Character {
     pub value: char,
@@ -457,7 +468,9 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
             "Unknown native no-text scene"
         );
     }
-    ensure!(!contains_content, "native notebook scene contains content");
+    if contains_content {
+        return Err(PageContainsContent.into());
+    }
     Ok(text)
 }
 
@@ -470,6 +483,25 @@ pub(crate) const EMPTY_FIRST_SCENE: &[u8] = b"reMarkable .lines file, version=6 
 mod tests {
     use super::*;
     const APPLIED: &[u8] = include_bytes!("../../tests/fixtures/native-history/applied.rm");
+    #[test]
+    fn occupied_notebook_requires_a_complete_supported_scene() {
+        let ink = include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm");
+        for scene in [APPLIED, ink.as_slice()] {
+            assert!(parse_page(scene, true)
+                .unwrap_err()
+                .is::<PageContainsContent>());
+            assert!(!parse_page(&scene[..scene.len() - 1], true)
+                .unwrap_err()
+                .is::<PageContainsContent>());
+        }
+
+        let mut invalid_root = HEADER.to_vec();
+        invalid_root.extend_from_slice(&[1, 0, 0, 0, 0, 1, 1, 7, 0]);
+        assert!(!parse_page(&invalid_root, true)
+            .unwrap_err()
+            .is::<PageContainsContent>());
+    }
+
     #[test]
     fn native_short_delete_and_restore_preserve_prior_text_styles_and_ink() {
         let applied = read(APPLIED).unwrap();

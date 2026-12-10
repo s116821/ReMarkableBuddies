@@ -139,6 +139,7 @@ impl FixtureRecoveryProfile {
 ))]
 pub struct InstalledOutput {
     profile: Pinned,
+    firmware: String,
     digest: [u8; 32],
     native_profile: [u8; 32],
     adapter: [u8; 32],
@@ -150,6 +151,23 @@ pub struct InstalledOutput {
     feature = "development-input-diagnostics"
 ))]
 impl InstalledOutput {
+    fn expected_firmware(profile: &Profile) -> Result<String> {
+        ensure!(
+            profile.installed_output_definition(),
+            "installed output selection changed"
+        );
+        Ok(profile.firmware.clone())
+    }
+
+    fn platform_matches(firmware: &str, model: crate::device::DeviceModel, release: &str) -> bool {
+        model == crate::device::DeviceModel::Remarkable2
+            && firmware_version(release).is_ok_and(|observed| observed == firmware)
+    }
+
+    pub(crate) fn admits_platform(&self, model: crate::device::DeviceModel, release: &str) -> bool {
+        Self::platform_matches(&self.firmware, model, release)
+    }
+
     pub(crate) fn current(&self) -> Result<()> {
         self.profile.current()
     }
@@ -169,7 +187,8 @@ impl InstalledReaderSelection {
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
     ))]
-    pub(crate) fn has_installed_output(&self) -> bool {
+    /// A validated installation with the shared conversation page and Writer receiver.
+    pub fn has_installed_output(&self) -> bool {
         self.installed_output
     }
 
@@ -243,10 +262,7 @@ impl InstalledReaderSelection {
         }
         let installation = Installation::load(deadline)?;
         self.require_digest(installation.digest)?;
-        ensure!(
-            installation.profile.installed_output_definition(),
-            "installed output selection changed"
-        );
+        let firmware = InstalledOutput::expected_firmware(&installation.profile)?;
         Self::validate_native(&installation, deadline)?;
         let profile = Pinned::verified(
             installation.profile.layout().recovery,
@@ -255,6 +271,7 @@ impl InstalledReaderSelection {
         )?;
         Ok(Some(InstalledOutput {
             profile,
+            firmware,
             digest: self.digest,
             native_profile: installation.profile.native_profile_sha256,
             adapter: installation.profile.adapter_sha256,
@@ -377,13 +394,62 @@ impl Session {
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
     ))]
+    pub(crate) fn writer_at_release(
+        &self,
+        released_boot_second: u64,
+    ) -> Result<super::super::writer_request::WriterAtRelease> {
+        super::super::writer_request::at_release(&self.pending.lease, released_boot_second)
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
     pub(crate) fn take_writer_request(
         &self,
         document: crate::storage::Uuid,
         page: crate::storage::Uuid,
+        selected: Option<&super::super::writer_request::GenerationPin>,
+    ) -> Result<Option<super::super::writer_request::InstalledRequest>> {
+        self.pending.lease.current()?;
+        super::super::writer_request::take(
+            self.pending.lease.record().activation(),
+            document,
+            page,
+            selected,
+        )
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(crate) fn writer_request_for_page(
+        &self,
+        document: crate::storage::Uuid,
+        page: crate::storage::Uuid,
+        selected: super::super::writer_request::SelectedRefinement,
+        action: super::super::writer_request::SlotAction,
     ) -> Result<Option<crate::writer::Request>> {
         self.pending.lease.current()?;
-        super::super::writer_request::take(self.pending.lease.record().activation(), document, page)
+        super::super::writer_request::request_for_page(
+            self.pending.lease.record().activation(),
+            document,
+            page,
+            selected,
+            action,
+        )
+    }
+
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(crate) fn peek_regional_writer(
+        &self,
+    ) -> Result<Option<super::super::writer_request::RegionalPin>> {
+        self.pending.lease.current()?;
+        super::super::writer_request::peek(self.pending.lease.record().activation())
     }
 
     /// Only the installed first-gesture caller may compose this with live source

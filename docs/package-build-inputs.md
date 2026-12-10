@@ -27,7 +27,9 @@ firmware version for the recovery profile and APK dependency, and the SDK bundle
 digest for both payload verification and package metadata. Payload assembly also
 checks that the SDK and recovery policy identify the same stock UI build. Change
 these values after qualifying the matching SDK adapter. Keep the earlier release available
-for tablets on its firmware.
+for tablets on its firmware. The `PACKAGED_OUTPUT` definition lists the approved
+firmware, native profile, and adapter together for installed output.
+[Output approval](../src/workflow/resident_supervisor/recovery.rs)
 
 For a source release that supports tablet-owned Drive consent, the optional
 `google_desktop_client_id` workflow input supplies the approved public Google

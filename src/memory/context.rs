@@ -44,7 +44,23 @@ pub fn answer_with_preference(
         memory.is_none_or(|value| !value.selected()),
         "selected memory requires separately admitted answer context"
     );
-    answer_payload(model, question, images, memory, preference, progress)
+    ensure!(
+        memory.is_some()
+            || preference
+                .and_then(|value| value.effective_text())
+                .is_some(),
+        "answer context absent"
+    );
+    answer_payload(
+        model,
+        question,
+        images,
+        memory,
+        preference,
+        None,
+        progress,
+        &mut |model, progress| model.execute_with_progress(progress),
+    )
 }
 
 /// Explicit selected-provider candidate used only by guarded Reader publication.
@@ -60,16 +76,61 @@ pub(crate) fn answer_with_selected_view(
 ) -> Result<String> {
     ensure!(memory.selected(), "selected memory view required");
     super::selected::validate_answer_view(memory, store)?;
-    answer_payload(model, question, images, Some(memory), preference, progress)
+    answer_payload(
+        model,
+        question,
+        images,
+        Some(memory),
+        preference,
+        None,
+        progress,
+        &mut |model, progress| model.execute_with_progress(progress),
+    )
 }
 
+type AnswerExecution<'a> =
+    dyn FnMut(&mut dyn LLMEngine, &mut dyn FnMut() -> Result<()>) -> Result<String> + 'a;
+
+/// The selected resident receiver owns the joined submission for this payload.
+/// An already interpreted question can be answered from its source alone.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn answer_with_resident_handoff(
+    model: &mut dyn LLMEngine,
+    question: &str,
+    images: &[String],
+    memory: Option<&QueryResult>,
+    preference: &crate::config::PersonalizationSnapshot,
+    prior_history: Option<&str>,
+    progress: &mut dyn FnMut() -> Result<()>,
+    execute: &mut AnswerExecution<'_>,
+) -> Result<String> {
+    ensure!(
+        memory.is_none_or(QueryResult::selected),
+        "selected Reader memory required"
+    );
+    answer_payload(
+        model,
+        question,
+        images,
+        memory,
+        Some(preference),
+        prior_history,
+        progress,
+        execute,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn answer_payload(
     model: &mut dyn LLMEngine,
     question: &str,
     images: &[String],
     memory: Option<&QueryResult>,
     preference: Option<&crate::config::PersonalizationSnapshot>,
+    prior_history: Option<&str>,
     progress: &mut dyn FnMut() -> Result<()>,
+    execute: &mut AnswerExecution<'_>,
 ) -> Result<String> {
     ensure!(
         !question.trim().is_empty() && question.len() <= 2048,
@@ -80,10 +141,6 @@ fn answer_payload(
         "invalid memory source batch"
     );
     let preference = preference.and_then(|value| value.effective_text());
-    ensure!(
-        memory.is_some() || preference.is_some(),
-        "answer context absent"
-    );
     let context = if let Some(memory) = memory {
         ensure!(
             matches!(memory.status, Status::Complete | Status::Partial)
@@ -113,6 +170,9 @@ fn answer_payload(
         "CURRENT_REQUEST: {}",
         serde_json::to_string(question)?
     ));
+    if let Some(history) = prior_history {
+        model.add_text_content(history);
+    }
     if let Some(context) = context {
         model.add_text_content(&context);
     }
@@ -126,8 +186,7 @@ fn answer_payload(
     for image in images {
         model.add_image_content(image);
     }
-    let answer = model
-        .execute_with_progress(progress)
+    let answer = execute(model, progress)
         .map_err(|_| anyhow::anyhow!("subject memory enrichment provider or progress failed"))?;
     progress()?;
     let answer = answer

@@ -1,0 +1,1565 @@
+use super::super::corrections as route;
+use super::corrections::{confirm, observed, png, CorrectionFixture};
+use super::*;
+use crate::{
+    conversation::{
+        fixture_defer_pending_for_worker, resident_capture::tests::capture_for,
+        selected_reader_prepare::ResidentPrepared, SelectedWriterImage,
+    },
+    llm::ModelHandoff,
+    writer::{
+        self,
+        selected::{run_image, Selection, WriterImageRequest},
+    },
+    LLMEngine,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+struct Model<'a> {
+    writer: &'a SelectedAdmission,
+    store: &'a Store,
+    input: &'a WriterImageRequest,
+    before: Option<(usize, &'a dyn Fn())>,
+    after: Option<(usize, &'a dyn Fn())>,
+    calls: Vec<Vec<String>>,
+    current: Vec<String>,
+    sent_text: Vec<Vec<String>>,
+    text: Vec<String>,
+}
+
+impl LLMEngine for Model<'_> {
+    fn guarded_timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(1))
+    }
+    fn add_text_content(&mut self, value: &str) {
+        self.text.push(value.to_owned());
+    }
+    fn add_image_content(&mut self, value: &str) {
+        self.current.push(value.to_owned());
+    }
+    fn clear_content(&mut self) {
+        self.current.clear();
+        self.text.clear();
+    }
+    fn execute(&mut self) -> Result<String> {
+        panic!("unguarded selected Writer")
+    }
+    fn execute_with_handoff(
+        &mut self,
+        progress: &mut dyn FnMut() -> Result<()>,
+        handoff: &mut ModelHandoff<'_>,
+    ) -> Result<String> {
+        progress()?;
+        let ordinal = self.calls.len();
+        assert!(self
+            .store
+            .selected_receipt(self.writer.scope(), self.input.preparation())?
+            .is_some());
+        if let Some((_, change)) = self.before.filter(|(stage, _)| *stage == ordinal) {
+            change();
+        }
+        handoff(&mut || {
+            self.calls.push(self.current.clone());
+            self.sent_text.push(self.text.clone());
+            Ok(())
+        })?;
+        if let Some((_, change)) = self.after.filter(|(stage, _)| *stage == ordinal) {
+            change();
+        }
+        if ordinal == 0 {
+            Ok(r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#.into())
+        } else {
+            assert!(self
+                .store
+                .selected_receipt(self.writer.scope(), self.input.operation)?
+                .is_some());
+            Ok("# Draft\n\nx = 7".into())
+        }
+    }
+}
+
+struct WriterFixture {
+    correction: CorrectionFixture,
+    writer: SelectedAdmission,
+    scope: SelectionScope,
+    path: PathBuf,
+    root: Uuid,
+    image: SelectedWriterImage,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Source,
+    Preference,
+}
+
+impl WriterFixture {
+    fn new(handwriting: bool) -> Self {
+        let f = CorrectionFixture::new();
+        let identity = catalog::Identity {
+            group: f.binding.group,
+            profile: f.owner.profile,
+            binding_sha256: f.binding.digest.clone(),
+        };
+        let document_owner = catalog::Owner::Document {
+            document: f.document,
+        };
+        let scope = identity.aggregate_scope(&document_owner).unwrap();
+        let mut items = 32;
+        let genesis = f
+            .engine(&f.a)
+            .refresh_root_catalog(&mut items)
+            .unwrap()
+            .unwrap()
+            .root_sha;
+        let (token, _, _) = fixture_defer_pending_for_worker(
+            f.a.clone(),
+            scope.clone(),
+            f.document,
+            genesis_base(&genesis, &scope.key_sha256),
+        );
+        super::recovery::register_document(f.a.clone(), &identity, document_owner, &genesis);
+        let capture =
+            ResidentPrepared::new(&f.a, &token, &capture_for(f.document), Uuid::new_v4(), 2)
+                .unwrap();
+        let writer = SelectedAdmission::new(f.a.clone(), scope.clone()).unwrap();
+        let (_, capture) = SelectedAdmission::with_gates(&[&writer], |store| {
+            capture.publish_locked(store, &token, &mut route::allowance())
+        })
+        .unwrap();
+        let path = f.storage.0.join("selected-recognition-writer.json");
+        files::atomic_json(
+        &path,
+        &json!({"paths":f.a.paths, "handwriting":{"enabled":handwriting,"profile":f.owner.profile}}),
+    )
+    .unwrap();
+        preference_command::set_fixture_preference(
+            f.a.clone(),
+            &path,
+            f.binding.clone(),
+            &f.wire,
+            json!({"product_settings":{"writer_enabled":true}}),
+        )
+        .unwrap();
+        Self {
+            correction: f,
+            writer,
+            scope,
+            path,
+            root: capture.root.record_id,
+            image: SelectedWriterImage {
+                source: capture.capture,
+                turn: capture.user,
+                ordinal: 0,
+                page: 1,
+            },
+        }
+    }
+
+    fn policy(&self) -> preference_consumer::RequestPreferences {
+        preference_consumer::RequestPreferences::writer_image_from_binding(
+            self.correction.a.clone(),
+            self.path.clone(),
+            self.correction.binding.clone(),
+            |_| panic!("selected Writer opened transport"),
+        )
+        .unwrap()
+    }
+
+    fn selection(&self) -> Selection {
+        let snapshot = self
+            .correction
+            .a
+            .selected_snapshot(&self.scope, MAX_ITEMS)
+            .unwrap()
+            .unwrap();
+        let root = crate::conversation::SelectedDomainProjection::from_snapshot(&snapshot)
+            .unwrap()
+            .current_reference(Namespace::Conversation, self.root)
+            .unwrap();
+        Selection {
+            accepted: snapshot.token,
+            root,
+            refine: None,
+        }
+    }
+
+    fn request(&self) -> WriterImageRequest {
+        WriterImageRequest {
+            operation: Uuid::new_v4(),
+            request: "Make a note".into(),
+            image: self.image.clone(),
+            guidance: None,
+            model_profile: "fixture".into(),
+        }
+    }
+
+    fn change(&self, kind: Change) {
+        match kind {
+            Change::Source => {
+                let snapshot = self
+                    .correction
+                    .a
+                    .selected_snapshot(&self.scope, MAX_ITEMS)
+                    .unwrap()
+                    .unwrap();
+                let projection =
+                    crate::conversation::SelectedDomainProjection::from_snapshot(&snapshot)
+                        .unwrap();
+                let mut capture = projection
+                    .head(Namespace::Source, self.image.source.record_id)
+                    .unwrap()
+                    .0
+                    .clone();
+                capture.parents = BTreeSet::from([capture.revision_id]);
+                capture.revision_id = Uuid::new_v4();
+                capture.operation_id = Uuid::new_v4();
+                SelectedAdmission::with_gates(&[&self.writer], |store| {
+                    store.commit_selected(
+                        &snapshot.token,
+                        Uuid::new_v4(),
+                        vec![capture],
+                        BTreeMap::new(),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            Change::Preference => {
+                let before = self.selection().accepted;
+                preference_command::set_fixture_preference(
+                    self.correction.a.clone(),
+                    &self.path,
+                    self.correction.binding.clone(),
+                    &self.correction.wire,
+                    json!({"product_settings":{"writer_enabled":false}}),
+                )
+                .unwrap();
+                assert_eq!(before, self.selection().accepted);
+            }
+        }
+    }
+
+    fn has_receipt(&self, operation: Uuid) -> bool {
+        self.correction
+            .a
+            .selected_receipt(&self.scope, operation)
+            .unwrap()
+            .is_some()
+    }
+
+    fn model<'a>(&'a self, input: &'a WriterImageRequest) -> Model<'a> {
+        Model {
+            writer: &self.writer,
+            store: &self.correction.a,
+            input,
+            before: None,
+            after: None,
+            calls: Vec::new(),
+            current: Vec::new(),
+            sent_text: Vec::new(),
+            text: Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn selected_writer_image_stale_source_and_preference_refuse_submission_or_result() {
+    for (kind, stage, after, calls) in [
+        (Change::Source, 0, false, 0),
+        (Change::Source, 0, true, 1),
+        (Change::Preference, 1, false, 1),
+        (Change::Preference, 1, true, 2),
+    ] {
+        let fixture = WriterFixture::new(false);
+        let selection = fixture.selection();
+        let input = fixture.request();
+        let policy = fixture.policy();
+        let entered = std::cell::Cell::new(false);
+        let change = || {
+            assert!(!entered.replace(true));
+            fixture.change(kind);
+        };
+        let interlock = (stage, &change as &dyn Fn());
+        let mut model = fixture.model(&input);
+        model.before = (!after).then_some(interlock);
+        model.after = after.then_some(interlock);
+        let result = run_image(
+            &fixture.writer,
+            &selection,
+            &input,
+            &mut model,
+            policy,
+            None,
+            &mut || false,
+        );
+        assert!(entered.get(), "{kind:?} did not reach stage {stage}");
+        assert_eq!(
+            model.calls.len(),
+            calls,
+            "{kind:?} changed at stage {stage}"
+        );
+        assert!(result.is_err() || result.unwrap().publication.is_none());
+        assert!(fixture.has_receipt(input.preparation()));
+        assert_eq!(fixture.has_receipt(input.operation), stage == 1);
+        assert!(!fixture.has_receipt(writer::stage(input.operation, "finish")));
+    }
+}
+
+#[test]
+fn selected_writer_image_retains_one_joined_memory_view() {
+    for change_stage in [None, Some(0), Some(1)] {
+        let fixture = WriterFixture::new(false);
+        let f = &fixture.correction;
+        let identity = catalog::Identity {
+            group: f.binding.group,
+            profile: f.owner.profile,
+            binding_sha256: f.binding.digest.clone(),
+        };
+        let provider = selected_memory::SelectedMemory::new(f.a.clone(), identity.clone()).unwrap();
+        let mut original = fact(identity.profile);
+        original.claim = "note convention".into();
+        original.subject = "note".into();
+        original.value = "fixture original shared convention".into();
+        let registration = provider
+            .initialize_aggregate(selected_memory::InitializeAggregate {
+                operation: Uuid::new_v4(),
+                accepted_base_sha256: digest(b"independent Writer image memory"),
+                fact: original.clone(),
+            })
+            .unwrap()
+            .registration
+            .unwrap();
+        provider
+            .register_selection(selected_memory::RegisterSelection {
+                operation: Uuid::new_v4(),
+                registration,
+            })
+            .unwrap();
+        let mut config: serde_json::Value =
+            files::json(&fixture.path, MAX_METADATA as u64).unwrap();
+        config["memory"] = json!({"enabled":true,"profile":identity.profile,"selection":identity});
+        files::atomic_json(&fixture.path, &config).unwrap();
+        let input = fixture.request();
+        let entered = std::cell::Cell::new(false);
+        let change = || {
+            assert!(!entered.replace(true));
+            let document = fixture.selection().accepted;
+            let expected = provider
+                .inspect(&original.key)
+                .unwrap()
+                .into_iter()
+                .map(|record| record.revision_id)
+                .collect();
+            let mut edited = original.clone();
+            edited.value = "fixture independently changed convention".into();
+            provider
+                .put(memory::Mutation {
+                    operation: Uuid::new_v4(),
+                    expected,
+                    fact: edited,
+                })
+                .unwrap();
+            assert_eq!(fixture.selection().accepted, document);
+        };
+        let mut model = fixture.model(&input);
+        model.after = change_stage.map(|stage| (stage, &change as &dyn Fn()));
+        let result = run_image(
+            &fixture.writer,
+            &fixture.selection(),
+            &input,
+            &mut model,
+            fixture.policy(),
+            Some(&provider),
+            &mut || false,
+        );
+        assert_eq!(entered.get(), change_stage.is_some());
+        assert_eq!(
+            model.calls.len(),
+            if change_stage == Some(0) { 1 } else { 2 }
+        );
+        assert!(model.sent_text[0]
+            .iter()
+            .all(|part| !part.contains(&original.value)));
+        if model.calls.len() == 2 {
+            assert!(model.sent_text[1]
+                .iter()
+                .any(|part| part.contains(&original.value)));
+        }
+        assert!(fixture.has_receipt(input.preparation()));
+        assert_eq!(
+            fixture.has_receipt(input.operation),
+            change_stage != Some(0)
+        );
+        assert_eq!(
+            fixture.has_receipt(writer::stage(input.operation, "finish")),
+            change_stage.is_none()
+        );
+        if change_stage.is_none() {
+            assert_eq!(result.unwrap().report.status, writer::Status::Generated);
+        } else {
+            assert!(result.is_err() || result.unwrap().publication.is_none());
+        }
+    }
+}
+
+#[test]
+fn selected_writer_image_preparation_fault_recovers_only_exact_history() {
+    use crate::conversation::IntentSelectionEvidence;
+    use crate::writer::selected_command::{self, Operation};
+
+    for fault in [
+        Fault::BeforeActivation,
+        Fault::AfterCommit,
+        Fault::AfterActivation,
+    ] {
+        let fixture = WriterFixture::new(false);
+        let selection = fixture.selection();
+        let input = fixture.request();
+        let before = fixture
+            .correction
+            .a
+            .selected_snapshot_with_budget(&fixture.scope, MAX_ITEMS, &mut route::allowance())
+            .unwrap()
+            .unwrap();
+        let envelope = json!({
+            "wire_version":1,
+            "expected":{
+                "selection":IntentSelectionEvidence::from_token(&selection.accepted),
+                "raw_head_sha256":before.accepted_history[0].sha256,
+            },
+            "root":selection.root,
+            "request":input,
+        });
+        let policy = fixture.policy();
+        let mut model = fixture.model(&input);
+        fixture.correction.a.set_fault(fault).unwrap();
+        let result = run_image(
+            &fixture.writer,
+            &selection,
+            &input,
+            &mut model,
+            policy,
+            None,
+            &mut || false,
+        );
+        assert!(
+            format!("{:#}", result.err().expect("faulted preparation continued"))
+                .contains("injected storage interruption")
+        );
+        assert!(model.calls.is_empty(), "{fault:?}");
+        let durable = fault != Fault::BeforeActivation;
+        assert_eq!(
+            fixture.has_receipt(input.preparation()),
+            durable,
+            "{fault:?}"
+        );
+        assert!(!fixture.has_receipt(input.operation));
+        if !durable {
+            assert_eq!(fixture.selection().accepted, selection.accepted);
+            continue;
+        }
+        assert_ne!(fixture.selection().accepted, selection.accepted);
+        assert!(run_image(
+            &fixture.writer,
+            &fixture.selection(),
+            &input,
+            &mut model,
+            fixture.policy(),
+            None,
+            &mut || false,
+        )
+        .is_err());
+        assert!(model.calls.is_empty());
+        let WriterFixture {
+            correction,
+            writer,
+            path,
+            scope,
+            ..
+        } = fixture;
+        let CorrectionFixture {
+            a, wire, storage, ..
+        } = correction;
+        let before_network = wire.requests().len();
+        let paths = a.paths.clone();
+        let before_state = std::fs::read(paths.data.join("sync/state.json")).unwrap();
+        let selected_before = a
+            .selected_snapshot(&scope, MAX_ITEMS)
+            .unwrap()
+            .unwrap()
+            .token;
+        let credential = paths.credentials.join("drive.json");
+        let quarantined = paths.credentials.join("fixture-drive-unused.json");
+        assert!(credential.is_file());
+        std::fs::rename(&credential, &quarantined).unwrap();
+        let mut config: serde_json::Value = files::json(&path, MAX_METADATA as u64).unwrap();
+        config["model_credential"] = json!("missing-key");
+        files::atomic_json(&path, &config).unwrap();
+        drop(writer);
+        drop(a);
+
+        let command = |value: &serde_json::Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            let mut report = selected_command::run(
+                Operation::GenerateImage,
+                Path::new("-"),
+                Some(path.clone()),
+                &mut bytes.as_slice(),
+            );
+            let mut bytes = Vec::new();
+            report.write_to(&mut bytes).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        let report = command(&envelope);
+        assert_eq!(
+            report["status"], "historical-pending",
+            "{fault:?}: {report}"
+        );
+        assert_eq!(report["data"]["disposition"], "historical");
+        assert_eq!(report["native_authority"], false);
+        assert!(report["data"]["handles"].is_null());
+        assert_eq!(
+            report["data"]["preparation"]["operation"],
+            json!(input.preparation())
+        );
+        let mut altered = envelope.clone();
+        altered["request"]["request"] = json!("Altered instruction");
+        assert_eq!(command(&altered)["status"], "unavailable");
+        let mut altered = envelope;
+        altered["expected"]["raw_head_sha256"] = json!(digest(b"different predecessor"));
+        assert_eq!(command(&altered)["status"], "unavailable");
+        assert_eq!(wire.requests().len(), before_network);
+        assert!(!credential.exists() && quarantined.exists());
+        assert_eq!(
+            std::fs::read(paths.data.join("sync/state.json")).unwrap(),
+            before_state
+        );
+        let reopened = Store::open(paths).unwrap();
+        assert_eq!(
+            reopened
+                .selected_snapshot(&scope, MAX_ITEMS)
+                .unwrap()
+                .unwrap()
+                .token,
+            selected_before
+        );
+        assert!(reopened
+            .selected_receipt(&scope, input.operation)
+            .unwrap()
+            .is_none());
+        drop(reopened);
+        drop(storage);
+    }
+}
+
+#[test]
+fn selected_handwriting_writer_normalizes_only_current_images_and_never_replays() {
+    let fixture = WriterFixture::new(true);
+    let f = &fixture.correction;
+    let writer = &fixture.writer;
+    let scope = &fixture.scope;
+    let selection = || fixture.selection();
+    let policy = || fixture.policy();
+    let image = fixture.image.clone();
+    let target_png = match writer
+        .capture_images(&selection().accepted, image.source.record_id)
+        .unwrap()
+    {
+        crate::conversation::SelectedCaptureImages::Resident(capture) => capture.images[0].clone(),
+        _ => panic!("expected resident fixture capture"),
+    };
+    let mut target_correction = confirm(f.owner, Uuid::new_v4());
+    target_correction["sample_png_base64"] = json!(STANDARD.encode(&target_png));
+    let owner = HandwritingOwner::new(f.owner.profile, Uuid::new_v4());
+    let first = confirm(owner, Uuid::new_v4());
+    let mut revision = Uuid::nil();
+    for index in 0..6 {
+        match index {
+            0 => {
+                let target_revision = observed(f.command(&f.a, &target_correction, true));
+                f.drive(&mut f.engine(&f.a), target_revision);
+            }
+            1 => revision = observed(f.command(&f.a, &first, true)),
+            2 => {
+                let mut sender = f.engine(&f.a);
+                let key = owner.domain().unwrap().key_sha256().to_owned();
+                for _ in 0..16 {
+                    sender.step().unwrap();
+                    if sender.view().unwrap().unwrap().entries.contains_key(&key) {
+                        break;
+                    }
+                }
+                let mut items = 32;
+                assert!(sender
+                    .refresh_root_catalog(&mut items)
+                    .unwrap()
+                    .unwrap()
+                    .entries
+                    .contains_key(&key));
+            }
+            _ => {}
+        }
+        let selection = selection();
+        let input = WriterImageRequest {
+            operation: Uuid::new_v4(),
+            request: "Make a note".into(),
+            image: image.clone(),
+            guidance: None,
+            model_profile: "fixture".into(),
+        };
+        let next = std::cell::Cell::new(None);
+        let previous = revision;
+        let replace = || {
+            let mut update = first.clone();
+            update["command"] = json!("update");
+            update["operation"] = json!(Uuid::new_v4());
+            update["expected_heads"] = json!([previous]);
+            update["corrected_text"] = json!(format!("replacement {index}"));
+            next.set(Some(observed(f.command(&f.a, &update, false))));
+        };
+        let mut model = fixture.model(&input);
+        model.before = (index == 3).then_some((0, &replace as &dyn Fn()));
+        model.after = match index {
+            4 => Some((0, &replace as &dyn Fn())),
+            5 => Some((1, &replace as &dyn Fn())),
+            _ => None,
+        };
+        let report = run_image(
+            writer,
+            &selection,
+            &input,
+            &mut model,
+            policy(),
+            None,
+            &mut || false,
+        );
+        assert_eq!(model.calls.len(), [2, 0, 2, 0, 1, 2][index]);
+        assert_eq!(
+            f.a.selected_receipt(scope, input.preparation())
+                .unwrap()
+                .is_some(),
+            index != 1
+        );
+        if index == 0 || index == 2 {
+            let report = report.unwrap();
+            assert_eq!(report.report.status, writer::Status::Generated);
+            assert_eq!(model.calls[0].len(), if index == 0 { 1 } else { 2 });
+            if index == 2 {
+                assert!(model.calls[0][0].ends_with(&STANDARD.encode(png())));
+            }
+            assert!(model.calls[0]
+                .last()
+                .unwrap()
+                .ends_with(&STANDARD.encode(&target_png)));
+            assert!(model.calls[1].is_empty());
+        } else {
+            assert!(report.is_err() || report.unwrap().publication.is_none());
+            assert_eq!(
+                f.a.selected_receipt(scope, input.operation)
+                    .unwrap()
+                    .is_some(),
+                index == 5
+            );
+            assert!(f
+                .a
+                .selected_receipt(scope, writer::stage(input.operation, "finish"))
+                .unwrap()
+                .is_none());
+            if index == 1 {
+                continue;
+            }
+            revision = next.get().unwrap();
+            let before = model.calls.len();
+            let snapshot = f.a.selected_snapshot(scope, MAX_ITEMS).unwrap().unwrap();
+            let root = crate::conversation::SelectedDomainProjection::from_snapshot(&snapshot)
+                .unwrap()
+                .current_reference(Namespace::Conversation, selection.root.record_id)
+                .unwrap();
+            let latest = Selection {
+                accepted: snapshot.token,
+                root,
+                refine: None,
+            };
+            assert!(run_image(
+                writer,
+                &latest,
+                &input,
+                &mut model,
+                policy(),
+                None,
+                &mut || false
+            )
+            .is_err());
+            assert_eq!(model.calls.len(), before);
+        }
+    }
+    let selection = selection();
+    let input = WriterImageRequest {
+        operation: Uuid::new_v4(),
+        request: "Make a note".into(),
+        image: SelectedWriterImage { page: 2, ..image },
+        guidance: None,
+        model_profile: "fixture".into(),
+    };
+    let mut model = fixture.model(&input);
+    let error = run_image(
+        writer,
+        &selection,
+        &input,
+        &mut model,
+        policy(),
+        None,
+        &mut || false,
+    )
+    .err()
+    .expect("wrong page was admitted");
+    assert!(error.to_string().contains("capture page differs"));
+    assert!(model.calls.is_empty());
+    assert!(f
+        .a
+        .selected_receipt(scope, input.preparation())
+        .unwrap()
+        .is_none());
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Result<()> {
+    use crate::conversation::{
+        BindingAcquisition, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+    };
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Request {
+        Unconfirmed,
+        SelectionChangedWhileWaiting,
+        InitialReader,
+        FollowUp,
+        MalformedReader,
+        Writer,
+    }
+
+    struct InstalledModel {
+        observed: PathBuf,
+        target: Uuid,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        request: Request,
+        context: Option<(Uuid, Uuid)>,
+        text: Vec<String>,
+    }
+    impl InstalledModel {
+        fn check_prior_exchange(&self) -> Result<()> {
+            let Some((question, answer)) = self.context else {
+                return Ok(());
+            };
+            if self.request != Request::FollowUp {
+                return Ok(());
+            }
+            let mut histories = self.text.iter().filter_map(|part| {
+                part.split_once("PRIOR_CONVERSATION: ")
+                    .map(|(_, history)| history)
+            });
+            let history: Vec<serde_json::Value> =
+                serde_json::from_str(histories.next().context("prior Reader history absent")?)?;
+            assert!(histories.next().is_none());
+            for (id, text) in [(question, "24 / 6"), (answer, "About: arithmetic\n4")] {
+                let matches: Vec<_> = history
+                    .iter()
+                    .filter(|turn| turn["id"] == json!(id))
+                    .collect();
+                let [turn] = matches.as_slice() else {
+                    panic!("original Reader turn missing or duplicated");
+                };
+                assert_eq!(turn["text"], text);
+            }
+            assert!(history.iter().all(|turn| turn["text"] != "double that"));
+            Ok(())
+        }
+    }
+
+    impl LLMEngine for InstalledModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, text: &str) {
+            self.text.push(text.into());
+        }
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {
+            self.text.clear();
+        }
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded selected request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                assert_eq!(
+                    std::fs::read_to_string(&self.observed)?,
+                    self.target.to_string()
+                );
+                self.check_prior_exchange()?;
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            let response = match (self.request, call) {
+                (Request::InitialReader | Request::FollowUp, 0) => {
+                    let question = if self.request == Request::FollowUp {
+                        "double that"
+                    } else {
+                        "24 / 6"
+                    };
+                    let center = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+                    return Ok(json!({"intent":"reader","reading":format!(
+                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{center}\n{web}\n---\nANSWER: Deferred"
+                    )}).to_string());
+                }
+                (Request::InitialReader, 1) => "ANSWER: 4",
+                (Request::FollowUp, 1) => "ANSWER: 8",
+                (Request::MalformedReader, 0) => {
+                    r#"{"intent":"reader","reading":"malformed reading"}"#
+                }
+                (Request::Writer, 0) => {
+                    r#"{"intent":"writer-current-page","request":"make a note from this page"}"#
+                }
+                (Request::Writer, 1) => {
+                    r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#
+                }
+                (Request::Writer, 2) => "# Draft\n\nx = 7",
+                _ => panic!("duplicate or unexpected selected model handoff"),
+            };
+            Ok(response.into())
+        }
+    }
+
+    let mut f = CorrectionFixture::new();
+    crate::storage::target_generation::prepare(
+        Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+        &digest(b"installed bound Reader fixture configuration"),
+        crate::storage::target_generation::BaseKind::CompoundSelected,
+        |_| Ok(()),
+    )?;
+    let identity = catalog::Identity {
+        group: f.binding.group,
+        profile: f.owner.profile,
+        binding_sha256: f.binding.digest.clone(),
+    };
+    let owner = catalog::Owner::Document {
+        document: f.document,
+    };
+    let scope = identity.aggregate_scope(&owner)?;
+    let genesis = f
+        .engine(&f.a)
+        .refresh_root_catalog(&mut 32)?
+        .unwrap()
+        .root_sha;
+    let (token, _, _) = fixture_defer_pending_for_worker(
+        f.a.clone(),
+        scope.clone(),
+        f.document,
+        genesis_base(&genesis, &scope.key_sha256),
+    );
+    super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+    let reader = Arc::new(SelectedAdmission::new(f.a.clone(), scope.clone())?);
+    let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let (mut envelope, mut binding) = snapshot
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+            Record::Binding(binding) => Some((entry.clone(), binding)),
+            _ => None,
+        })
+        .unwrap();
+    let original_conversation = binding.conversation;
+    let source = Uuid::new_v4();
+    let target = binding.receipt.observed_page;
+    // Model the historical shape produced by the installed backend. The
+    // fresh observation and modeled output owner remain separate below.
+    binding.receipt.evidence_origin = "installed-native-guarded-v1".into();
+    binding.receipt.acquisition = BindingAcquisition::Inserted;
+    binding.receipt.source.page = source;
+    binding.receipt.expected_order = vec![source];
+    binding.receipt.observed_order = vec![source, target];
+    envelope.parents = BTreeSet::from([envelope.revision_id]);
+    envelope.revision_id = Uuid::new_v4();
+    envelope.operation_id = Uuid::new_v4();
+    envelope.actor_id = f.a.actor_id;
+    envelope.payload = serde_json::to_value(Record::Binding(binding))?;
+    let binding_revision = envelope.revision_id;
+    SelectedAdmission::with_gates(&[&reader], |store| {
+        store.commit_selected(&token, Uuid::new_v4(), vec![envelope], BTreeMap::new())
+    })?;
+    let path = f.storage.0.join("installed-writer.json");
+    files::atomic_json(
+        &path,
+        &json!({"paths": f.a.paths,
+        "reader":{"selection":scope},
+        "product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+    )?;
+    preference_command::set_fixture_preference(
+        f.a.clone(),
+        &path,
+        f.binding.clone(),
+        &f.wire,
+        json!({"product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+    )?;
+    let mut previous = None;
+    for request in [
+        Request::Unconfirmed,
+        Request::Writer,
+        Request::InitialReader,
+        Request::FollowUp,
+        Request::MalformedReader,
+        Request::SelectionChangedWhileWaiting,
+    ] {
+        let (policy, token) = ReaderPreferences::from_binding(
+            f.a.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            f.binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let after_navigation = (request == Request::SelectionChangedWhileWaiting).then(|| {
+            let reader = reader.clone();
+            let token = token.clone();
+            let scope = scope.clone();
+            Box::new(move || {
+                reader.fixture_require_idle_gate()?;
+                SelectedAdmission::with_gates(&[&reader], |store| {
+                    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                    let mut record = snapshot
+                        .selected_records
+                        .iter()
+                        .find(|e| e.revision_id == binding_revision)
+                        .unwrap()
+                        .clone();
+                    record.parents = BTreeSet::from([record.revision_id]);
+                    record.revision_id = Uuid::new_v4();
+                    record.operation_id = Uuid::new_v4();
+                    store.commit_selected(&token, Uuid::new_v4(), vec![record], BTreeMap::new())?;
+                    Ok(())
+                })
+            }) as Box<dyn FnOnce() -> Result<()>>
+        });
+        let result = crate::workflow::bound_writer_fixture(
+            reader.clone(),
+            policy,
+            token.clone(),
+            f.document,
+            &[source, target],
+            (request != Request::Unconfirmed, after_navigation),
+            |observed| InstalledModel {
+                observed,
+                target,
+                calls: calls.clone(),
+                request,
+                context: previous,
+                text: Vec::new(),
+            },
+        );
+        let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        if request == Request::SelectionChangedWhileWaiting {
+            let error = result.expect_err("stale selection was accepted");
+            assert!(
+                format!("{error:#}").contains("Reader registered document changed"),
+                "{error:#}"
+            );
+            assert_eq!(calls.get(), 0);
+            assert_ne!(snapshot.token, token, "{error:#}");
+            break;
+        }
+        if request == Request::MalformedReader {
+            let error = result.expect_err("malformed reading was accepted");
+            assert!(format!("{error:#}").contains("bound Reader question header absent"));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(snapshot.token, token);
+            continue;
+        }
+        result?;
+        if request == Request::Unconfirmed {
+            assert_eq!(calls.get(), 0);
+            assert_eq!(snapshot.token, token);
+            continue;
+        }
+        assert_eq!(calls.get(), if request == Request::Writer { 3 } else { 2 });
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let records = projection.inspect(original_conversation)?;
+        if request != Request::Writer {
+            let (question, answer) = if request == Request::FollowUp {
+                ("double that", "About: arithmetic\n8")
+            } else {
+                ("24 / 6", "About: arithmetic\n4")
+            };
+            let user = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(t)
+                        if t.role == Role::User
+                            && t.mode == Mode::Reader
+                            && t.text.as_deref() == Some(question) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .context("Reader question absent")?;
+            let assistant = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(t)
+                        if t.role == Role::Assistant
+                            && t.mode == Mode::Reader
+                            && t.outcome == Outcome::Generated
+                            && t.exchange == user.exchange
+                            && t.text.as_deref() == Some(answer) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .context("Reader answer absent")?;
+            if request == Request::InitialReader {
+                previous = Some((user.id, assistant.id));
+            }
+            continue;
+        }
+        let owners = projection.document_ownership()?;
+        assert_eq!(owners.len(), 1);
+        let users = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) if t.role == Role::User && t.mode == Mode::Writer => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [user, normalization] = users.as_slice() else {
+            panic!("expected the authored request and normalization admission: {users:?}");
+        };
+        assert_eq!(user.text.as_deref(), Some("make a note from this page"));
+        let [preparation, _] = crate::writer::selected::normalization_preparations(user.exchange);
+        assert_eq!(normalization.exchange, preparation);
+        assert_eq!(
+            normalization.id,
+            crate::writer::stage(preparation, "source-normalization")
+        );
+        assert_eq!(normalization.outcome, Outcome::Prepared);
+        assert!(normalization.text.is_none() && normalization.sources.is_empty());
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::ResidentCapture(capture)
+            if capture.turn == user.id && capture.before.page == source
+                && user.sources.contains(&capture.id))));
+        let drafts = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) if t.role == Role::Assistant && t.mode == Mode::Writer => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [draft] = drafts.as_slice() else {
+            panic!("expected one Writer draft")
+        };
+        assert_eq!(draft.outcome, Outcome::Generated);
+        assert_eq!(draft.exchange, user.exchange);
+        assert_eq!(draft.text.as_deref(), Some("# Draft\n\nx = 7"));
+        let crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding) = reader
+            .inspect_buddy_binding(
+            &snapshot.token,
+            original_conversation,
+            f.document,
+            target,
+        )?
+        else {
+            panic!("selected binding was lost");
+        };
+        assert_eq!(binding.binding_revision(), binding_revision);
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
+    use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
+
+    struct ReaderModel {
+        observation: PathBuf,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        selected: std::rc::Rc<std::cell::Cell<Option<Uuid>>>,
+        follow_up: bool,
+        parts: Vec<String>,
+    }
+    impl LLMEngine for ReaderModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn add_text_content(&mut self, text: &str) {
+            self.parts.push(text.into());
+        }
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {
+            self.parts.clear();
+        }
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                let observed = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
+                if let Some(expected) = self.selected.get() {
+                    assert_eq!(observed, expected);
+                } else {
+                    self.selected.set(Some(observed));
+                }
+                if self.follow_up {
+                    let transcript = self
+                        .parts
+                        .iter()
+                        .filter_map(|part| {
+                            part.split_once("PRIOR_CONVERSATION: ")
+                                .map(|(_, history)| history)
+                        })
+                        .collect::<Vec<_>>();
+                    let [history] = transcript.as_slice() else {
+                        panic!("prior transcript absent or duplicated");
+                    };
+                    let turns: Vec<serde_json::Value> = serde_json::from_str(history)?;
+                    assert_eq!(
+                        turns
+                            .iter()
+                            .filter(|turn| turn["text"] == "About: arithmetic\n4")
+                            .count(),
+                        1
+                    );
+                }
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            let answer = if self.follow_up { "8" } else { "4" };
+            Ok(match call {
+                0 => {
+                    let question = if self.follow_up {
+                        "double that"
+                    } else {
+                        "24 / 6"
+                    };
+                    let target = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+                    json!({"intent":"reader","reading":format!(
+                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{target}\n{web}\n---\nANSWER: Deferred"
+                    )}).to_string()
+                }
+                1 => format!("ANSWER: {answer}"),
+                _ => panic!("multiple model submissions"),
+            })
+        }
+    }
+
+    struct Setup {
+        store: Arc<Store>,
+        document: Uuid,
+        group_binding: Binding,
+        storage: Fixture,
+        scope: SelectionScope,
+        path: PathBuf,
+    }
+    let setup = || -> Result<Setup> {
+        let mut f = CorrectionFixture::new();
+        crate::storage::target_generation::prepare(
+            Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+            &digest(b"selected first page fixture"),
+            crate::storage::target_generation::BaseKind::CompoundSelected,
+            |_| Ok(()),
+        )?;
+        let identity = catalog::Identity {
+            group: f.binding.group,
+            profile: f.owner.profile,
+            binding_sha256: f.binding.digest.clone(),
+        };
+        let owner = catalog::Owner::Document {
+            document: f.document,
+        };
+        let scope = identity.aggregate_scope(&owner)?;
+        let genesis = f
+            .engine(&f.a)
+            .refresh_root_catalog(&mut 32)?
+            .unwrap()
+            .root_sha;
+        drop(fixture_defer_pending_for_worker(
+            f.a.clone(),
+            scope.clone(),
+            f.document,
+            genesis_base(&genesis, &scope.key_sha256),
+        ));
+        super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+        let path = f.storage.0.join("shared-reader.json");
+        let settings = json!({"reader_enabled":true,"writer_enabled":false});
+        files::atomic_json(
+            &path,
+            &json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings}),
+        )?;
+        preference_command::set_fixture_preference(
+            f.a.clone(),
+            &path,
+            f.binding.clone(),
+            &f.wire,
+            json!({"product_settings":settings}),
+        )?;
+        Ok(Setup {
+            store: f.a,
+            document: f.document,
+            group_binding: f.binding,
+            storage: f.storage,
+            scope,
+            path,
+        })
+    };
+    let Setup {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = setup()?;
+
+    let source = Uuid::new_v4();
+    let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let mut pages = vec![source];
+    let mut original = None;
+    for follow_up in [false, true] {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        crate::workflow::bound_writer_fixture(
+            reader,
+            policy,
+            token,
+            document,
+            &pages,
+            (true, None),
+            |observation| ReaderModel {
+                observation,
+                calls: calls.clone(),
+                selected: observed.clone(),
+                follow_up,
+                parts: Vec::new(),
+            },
+        )
+        .with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
+        assert_eq!(calls.get(), 2);
+        let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        let binding = snapshot
+            .selected_records
+            .iter()
+            .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                Record::Binding(binding) if binding.receipt.source.page == source => Some(binding),
+                _ => None,
+            })
+            .context("inserted shared binding absent")?;
+        let target = observed.get().context("never observed selected target")?;
+        assert_eq!(binding.receipt.expected_order, [source]);
+        assert_eq!(binding.receipt.observed_order, [source, target]);
+        assert_eq!(binding.receipt.observed_page, target);
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("expected one resident insertion");
+        };
+        assert_eq!(attempt.conversation, binding.conversation);
+        assert_eq!(
+            binding.receipt.operation.as_bytes(),
+            attempt.request.frame().operation.0.as_bytes()
+        );
+        let records =
+            SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(binding.conversation)?;
+        let turns = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if follow_up {
+            assert_eq!(original, Some(binding.conversation));
+            let [first_user, first_answer, user, answer] = turns.as_slice() else {
+                panic!("expected two exchanges");
+            };
+            assert_eq!(first_user.exchange, first_answer.exchange);
+            assert_eq!(user.exchange, answer.exchange);
+            assert_eq!(user.text.as_deref(), Some("double that"));
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
+        } else {
+            let [user, answer] = turns.as_slice() else {
+                panic!("expected first exchange");
+            };
+            assert_eq!(user.role, Role::User);
+            assert_eq!(user.text.as_deref(), Some("24 / 6"));
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            original = Some(binding.conversation);
+            pages.push(target);
+            let paths = store.paths.clone();
+            drop(store);
+            store = Arc::new(Store::open(paths)?);
+        }
+    }
+    let middle = Uuid::new_v4();
+    let target = observed.get().context("first target absent")?;
+    let prior_order = [middle, source, target];
+    let middle_observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let race_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let race = {
+        let reader = reader.clone();
+        let token = token.clone();
+        let race_seen = race_seen.clone();
+        move || {
+            reader.fixture_require_idle_gate()?;
+            let snapshot = reader
+                .writer_store()
+                .selected_snapshot(token.scope(), MAX_ITEMS)?
+                .unwrap();
+            let mut manifest = snapshot.transaction.selected;
+            manifest.transaction_id = Uuid::new_v4();
+            let competing = crate::storage::selection::SelectionChange {
+                operation: Uuid::new_v4(),
+                accepted_base_sha256: digest(b"competing selected activation"),
+                selected: manifest,
+                retained: vec![],
+            };
+            let error = reader
+                .activate(&token, competing, BTreeMap::new())
+                .map(|_| ())
+                .expect_err("effect pin allowed a selection replacement");
+            assert!(
+                format!("{error:#}").contains("active native effect"),
+                "{error:#}"
+            );
+            race_seen.set(true);
+            Ok(())
+        }
+    };
+    crate::workflow::bound_writer_fixture(
+        reader,
+        policy,
+        token,
+        document,
+        &prior_order,
+        (true, Some(Box::new(race))),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: middle_observed.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    )
+    .context("middle insertion while selection replacement is attempted")?;
+    assert_eq!(calls.get(), 2);
+    assert!(race_seen.get());
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let middle_binding = snapshot
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+            Record::Binding(binding) if binding.receipt.source.page == middle => Some(binding),
+            _ => None,
+        })
+        .context("middle insertion binding absent")?;
+    assert_eq!(middle_binding.receipt.expected_order, prior_order);
+    assert_eq!(
+        middle_binding.receipt.observed_order,
+        [middle, middle_observed.get().unwrap(), source, target]
+    );
+
+    // The notebook now has an independent ordinary source. An unresolved
+    // insertion on it must never publish a binding or be sent a second time.
+    let uncertain_source = Uuid::new_v4();
+    let mut uncertain_order = vec![uncertain_source];
+    let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
+    for _ in 0..2 {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        crate::workflow::bound_writer_fixture(
+            reader,
+            policy,
+            token,
+            document,
+            &uncertain_order,
+            (false, None),
+            |observation| ReaderModel {
+                observation,
+                calls: calls.clone(),
+                selected: observed.clone(),
+                follow_up: false,
+                parts: Vec::new(),
+            },
+        )
+        .with_context(|| {
+            format!(
+                "uncertain insertion with source order of {} pages",
+                uncertain_order.len()
+            )
+        })?;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+            accepted
+        );
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        assert_eq!(attempts.len(), 3);
+        if uncertain_order.len() == 1 {
+            use remarkable_open_sdk::native_adapter::{Command, Message};
+            let Message::Request(Command::InsertAfter(insertion)) =
+                &attempts.last().unwrap().request.frame().message
+            else {
+                panic!("unknown insertion attempt missing");
+            };
+            uncertain_order.push(Uuid::from_bytes(*insertion.target.as_bytes()));
+        }
+    }
+
+    drop((store, storage));
+    let Setup {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = setup()?;
+    let recovery_source = Uuid::new_v4();
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let fail_publication = {
+        let store = store.clone();
+        move || store.set_fault(crate::storage::Fault::BeforeActivation)
+    };
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let selected = std::rc::Rc::new(std::cell::Cell::new(None));
+    let failed = crate::workflow::bound_writer_fixture(
+        reader,
+        policy,
+        token.clone(),
+        document,
+        &[recovery_source],
+        (true, Some(Box::new(fail_publication))),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: selected.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    );
+    let error = failed.expect_err("binding publication fault was ignored");
+    assert!(
+        format!("{error:#}").contains("injected storage interruption"),
+        "{error:#}"
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+        token
+    );
+    let attempts = crate::workflow::resident_client::attempts(&store)?;
+    let acknowledged = attempts.last().context("acknowledged insertion absent")?;
+    let Some(remarkable_open_sdk::native_adapter::Reply::InsertionObserved { target, .. }) =
+        &acknowledged.reply
+    else {
+        panic!("binding publication fault discarded the native acknowledgment");
+    };
+    let recovery_target = Uuid::from_bytes(*target.page.as_bytes());
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, recovered_token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path,
+        &reader,
+        Instant::now(),
+        group_binding,
+        |_| panic!("unexpected transport"),
+    )?;
+    assert_eq!(recovered_token, token);
+    crate::workflow::bound_writer_fixture(
+        reader.clone(),
+        policy,
+        recovered_token,
+        document,
+        &[recovery_source, recovery_target],
+        (true, None),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: selected.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    )
+    .context("recover the acknowledged insertion after reopening the Store")?;
+    assert_eq!(selected.get(), Some(recovery_target));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        crate::workflow::resident_client::attempts(&store)?.len(),
+        attempts.len()
+    );
+    let reopened = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    assert!(
+        matches!(reader.inspect_buddy_binding(&reopened.token, acknowledged.conversation, document, recovery_target)?,
+        crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding)
+            if binding.receipt().operation.as_bytes() == acknowledged.request.frame().operation.0.as_bytes())
+    );
+    drop((reader, store, storage));
+    Ok(())
+}
