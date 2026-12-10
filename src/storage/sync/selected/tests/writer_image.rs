@@ -1679,6 +1679,10 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         .pop()
         .context("insertion absent")?;
     let records = projection.inspect(attempt.conversation)?;
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Binding(binding)
+        if binding.receipt.observed_page == target && binding.receipt.source.page == source)));
     let original_answer = records
         .iter()
         .find_map(|record| match record {
@@ -1739,6 +1743,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         |_| panic!("unexpected transport"),
     )?;
     calls.set(0);
+    let new_writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     crate::workflow::bound_writer_fixture_using(
         reader,
         policy,
@@ -1746,7 +1751,10 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         document,
         &[source, target],
         (true, None),
-        None,
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: new_writes.clone(),
+            saved: None,
+        }),
         |observation| ReaderModel {
             follow_up: true,
             prior_outcome: Outcome::ReconcileRequired,
@@ -1756,6 +1764,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     .context("continue from the original source with pending output")?;
     assert_eq!(calls.get(), 2);
     assert_eq!(wrote.borrow().len(), 1);
+    assert!(new_writes.borrow().is_empty());
     let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
     let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
     assert_eq!(
