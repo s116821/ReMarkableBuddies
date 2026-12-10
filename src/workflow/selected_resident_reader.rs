@@ -68,11 +68,20 @@ pub(crate) fn verify_acquisition(
     reader: &SelectedAdmission,
     token: &SelectionToken,
 ) -> Result<()> {
-    let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+    verify_phase(policy, reader, token, ReaderPhase::Acquisition)
+}
+
+fn verify_phase(
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+    phase: ReaderPhase,
+) -> Result<()> {
+    let mut reads = policy.reads(phase)?;
     let [catalog, preference] = policy.gates();
     SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
         policy.verify_locked(store, reader, token, &mut reads)?;
-        policy.require_acquisition_time()
+        policy.require_phase_time(phase)
     })
 }
 
@@ -347,13 +356,22 @@ pub(crate) fn run(
                     drop(reads);
                     (policy, token, acknowledgment, None)
                 };
-            let check = |expected| verify_acquisition(&policy, &reader, expected);
-            check(&token)?;
-            workflow
-                .resident_source
-                .as_mut()
-                .unwrap()
-                .acquisition_current(workflow.service_health.as_mut().unwrap())?;
+            let interpreted = bound_reading.is_some();
+            let phase = if interpreted {
+                ReaderPhase::Result
+            } else {
+                ReaderPhase::Acquisition
+            };
+            verify_phase(&policy, &reader, &token, phase)?;
+            if interpreted {
+                workflow.check_request_progress()?;
+            } else {
+                workflow
+                    .resident_source
+                    .as_mut()
+                    .unwrap()
+                    .acquisition_current(workflow.service_health.as_mut().unwrap())?;
+            }
             let config = policy.config();
             let memory = config
                 .memory
@@ -364,7 +382,7 @@ pub(crate) fn run(
                 memory.require_selected_reader(&reader)?;
             }
             let personalization = config.personalization_snapshot()?;
-            check(&token)?;
+            verify_phase(&policy, &reader, &token, phase)?;
             if let Some(source) = &mut pdf {
                 source.pin.check(policy.acquisition_deadline())?;
             }
