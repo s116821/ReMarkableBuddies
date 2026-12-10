@@ -935,6 +935,7 @@ impl NativeOutputBackend {
         new: bool,
         evidence: NewPageEvidence<'_>,
     ) -> Result<DisplayFormat> {
+        ensure!(self.original.is_some(), "development original absent");
         let installed_display = self.pin.new_page_display();
         if let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = ledger
             .inspect_page_association(

@@ -87,6 +87,14 @@ impl ResidentSourceOwner {
             "selected insertion conversation changed"
         );
         let receipt = backend.selected_first_page_receipt(&attempt, &target)?;
+        ensure!(
+            receipt.operation == operation_id
+                && receipt.conversation == conversation
+                && receipt.source.document == document
+                && receipt.source.page == capture.page()
+                && receipt.observed_page.as_bytes() == target.page().page.as_bytes(),
+            "selected first-page receipt differs from the opened conversation"
+        );
         exact(&self.output_observe(health, end)?, &target)?;
         Ok((target, receipt))
     }

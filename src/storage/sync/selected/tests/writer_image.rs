@@ -1271,6 +1271,43 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             store = Arc::new(Store::open(paths)?);
         }
     }
+    // The notebook now has an independent ordinary source. An unresolved
+    // insertion on it must never publish a binding or be sent a second time.
+    let uncertain_source = Uuid::new_v4();
+    let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
+    for _ in 0..2 {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        crate::workflow::bound_writer_fixture(
+            reader,
+            policy,
+            token,
+            document,
+            &[uncertain_source],
+            false,
+            |observation| ReaderModel {
+                observation,
+                calls: calls.clone(),
+                selected: observed.clone(),
+                follow_up: false,
+                parts: Vec::new(),
+            },
+        )?;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+            accepted
+        );
+        assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 2);
+    }
     drop((store, storage));
     Ok(())
 }

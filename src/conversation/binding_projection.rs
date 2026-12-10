@@ -169,7 +169,7 @@ impl SelectedAdmission {
         document: Uuid,
         page: Uuid,
         reads: &mut crate::storage::selection::SelectedReadBudget,
-    ) -> Result<SelectedSnapshot> {
+    ) -> Result<(SelectedSnapshot, SelectedDomainProjection)> {
         use anyhow::Context;
 
         ensure!(
@@ -196,6 +196,7 @@ impl SelectedAdmission {
         for envelope in snapshot.selected_records.iter().filter(|record| {
             record.namespace == Namespace::Conversation
                 && record.kind == crate::storage::Kind::Value
+                && record.payload["record_kind"] == "binding"
         }) {
             if let Record::Binding(binding) = Ledger::decode(envelope)? {
                 ensure!(
@@ -212,7 +213,7 @@ impl SelectedAdmission {
             None,
             Some(reads),
         )?;
-        Ok(snapshot)
+        Ok((snapshot, projection))
     }
 
     pub(crate) fn publish_first_page_locked(
@@ -234,7 +235,7 @@ impl SelectedAdmission {
                 && receipt.expected_order.last() == Some(&receipt.source.page),
             "selected first page lacks verified final-page insertion evidence"
         );
-        let snapshot = self.selected_first_page_locked(
+        let (snapshot, projection) = self.selected_first_page_locked(
             store,
             token,
             receipt.source.document,
@@ -244,7 +245,6 @@ impl SelectedAdmission {
         let operation = receipt.operation;
         let conversation = receipt.conversation;
         let id = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
-        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
         ensure!(
             [conversation, id, Ledger::receipt_id(operation)]
                 .iter()
