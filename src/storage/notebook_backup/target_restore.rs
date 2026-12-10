@@ -200,10 +200,9 @@ pub(in crate::storage) fn contains_replacement_record(
     hash: &str,
     author: Uuid,
 ) -> Result<bool> {
-    if !root.join(ORIGINAL).try_exists()? {
+    let Some(original) = verified_original(root, None)? else {
         return Ok(false);
-    }
-    let original = read_original(root)?;
+    };
     ensure!(
         original.actor == actor && original.conditions.target_generation == generation,
         "replacement provenance is outside the current store"
