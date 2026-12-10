@@ -169,6 +169,11 @@ impl ReaderPreferences {
         Ok((registration, entry, snapshot.token))
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn into_writer(self) -> RequestPreferences {
+        self.inner
+    }
+
     pub(crate) fn config(&self) -> &Config {
         self.inner.config()
     }

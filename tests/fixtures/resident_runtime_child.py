@@ -16,7 +16,8 @@ root = pathlib.Path(os.environ["RSDK_ACTIVATION_DIRECTORY"])
 mode = sys.argv[1]
 delayed_reader_save = mode == "reconnect-source-handoff-open-first-delayed-save"
 stock_notebook = mode == "reconnect-source-handoff-open-first-stock-notebook"
-if delayed_reader_save or stock_notebook:
+bound_notebook = mode == "reconnect-source-handoff-open-first-bound-notebook"
+if delayed_reader_save or stock_notebook or bound_notebook:
     mode = "reconnect-source-handoff-open-first"
 assert sys.argv[2:] == ["--system", "two words", "", "$(not-a-command); *", "λ"]
 assert "LD_PRELOAD" not in os.environ  # fixture-only launch, explicitly removed
@@ -82,8 +83,8 @@ def receive(count):
 
 def frame(wait_for_start=False):
     if wait_for_start:
-        # The stock-notebook case rasterizes saved ink between requests. The
-        # owning Rust workflow bounds that work and closes the fixture socket.
+        # Some notebook cases rasterize or publish saved evidence between
+        # requests. The owning Rust workflow bounds that work and closes the socket.
         # Keep the normal timeout for a started frame and for replies.
         timeout = peer.gettimeout()
         peer.settimeout(None)
@@ -187,7 +188,7 @@ while True:
             (root / "idle-retired").touch()
             continue
         while True:
-            request = frame(wait_for_start=stock_notebook)
+            request = frame(wait_for_start=stock_notebook or bound_notebook)
             if mode == "reconnect-idle":
                 with (root / "commands").open("ab") as commands:
                     commands.write(request[202:204])

@@ -26,7 +26,7 @@ impl ResidentPrepared {
         timestamp: u64,
     ) -> Result<Self> {
         Self::build(
-            store, accepted, capture, operation, operation, timestamp, false,
+            store, accepted, capture, operation, operation, timestamp, false, None, None,
         )
     }
 
@@ -45,7 +45,7 @@ impl ResidentPrepared {
     ) -> Result<Self> {
         let operation = crate::writer::selected::normalization_preparations(logical)[1];
         let mut packet = Self::build(
-            store, accepted, capture, operation, logical, timestamp, true,
+            store, accepted, capture, operation, logical, timestamp, true, None, None,
         )?;
         let fingerprint = Ledger::fingerprint(&(
             "selected-fresh-regional-prepare-v1",
@@ -69,6 +69,54 @@ impl ResidentPrepared {
         Ok(packet)
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_bound(
+        store: &Store,
+        accepted: &SelectionToken,
+        capture: &ResidentSourceCapture,
+        binding: &SelectedBindingCandidate,
+        operation: Uuid,
+        timestamp: u64,
+        writer_request: Option<String>,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<Self> {
+        ensure!(binding.selection() == accepted, "selected opening changed");
+        let snapshot = store
+            .selected_snapshot_with_budget(accepted.scope(), MAX_ITEMS, reads)?
+            .context("selected conversation absent")?
+            .snapshot;
+        ensure!(&snapshot.token == accepted, "selected conversation changed");
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let (head, Some(Record::Root(root))) = projection
+            .head(Namespace::Conversation, binding.receipt().conversation)
+            .context("selected bound root absent")?
+        else {
+            bail!("selected bound root invalid");
+        };
+        ensure!(
+            head.revision_id == binding.root_revision(),
+            "selected bound root replaced"
+        );
+        let writer = writer_request.is_some();
+        let preparation = if writer {
+            crate::writer::stage(operation, "bound-capture-admission")
+        } else {
+            operation
+        };
+        Self::build(
+            store,
+            accepted,
+            capture,
+            preparation,
+            operation,
+            timestamp,
+            writer,
+            Some((head, root)),
+            writer_request,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
         store: &Store,
@@ -78,6 +126,8 @@ impl ResidentPrepared {
         logical: Uuid,
         timestamp: u64,
         writer: bool,
+        existing: Option<(&Envelope, &Root)>,
+        writer_request: Option<String>,
     ) -> Result<Self> {
         ensure!(!operation.is_nil(), "nil selected Prepare operation");
         ensure!(
@@ -86,7 +136,9 @@ impl ResidentPrepared {
             "resident capture belongs to another selected document"
         );
         let id = |label: &str| Uuid::new_v5(&operation, label.as_bytes());
-        let conversation = if writer {
+        let conversation = if let Some((_, root)) = existing {
+            root.id
+        } else if writer {
             crate::writer::stage(logical, "fresh-root")
         } else {
             id("reader-prepare:root")
@@ -102,6 +154,11 @@ impl ResidentPrepared {
             id("reader-prepare:capture")
         };
         let prepared = capture.prepare_history(conversation, user, evidence_id)?;
+        let sequence = existing.map_or(0, |(_, root)| root.next_sequence);
+        ensure!(
+            existing.is_none_or(|(_, root)| timestamp >= root.updated_ms),
+            "selected capture timestamp precedes conversation"
+        );
         let turn = Turn {
             id: user,
             conversation,
@@ -110,11 +167,15 @@ impl ResidentPrepared {
             } else {
                 id("reader-prepare:exchange")
             },
-            sequence: 0,
+            sequence,
             role: Role::User,
             mode: if writer { Mode::Writer } else { Mode::Reader },
-            outcome: Outcome::Prepared,
-            text: None,
+            outcome: if writer_request.is_some() {
+                Outcome::Interpreted
+            } else {
+                Outcome::Prepared
+            },
+            text: writer_request,
             sources: vec![evidence_id],
             correction_of: None,
             created_ms: timestamp,
@@ -127,42 +188,57 @@ impl ResidentPrepared {
         } else {
             "reader-prepare"
         };
-        let record =
-            |namespace, record_id, record: Record, media_descriptors| -> Result<Envelope> {
-                let envelope = Envelope {
-                    envelope_version: FORMAT,
-                    namespace,
-                    domain_schema_version: if namespace == Namespace::Source {
-                        TEXT_SOURCE_SCHEMA
-                    } else {
-                        SCHEMA
-                    },
-                    record_id,
-                    revision_id: id(&format!("{prefix}:revision:{record_id}")),
-                    operation_id: id(&format!("{prefix}:record:{record_id}")),
-                    actor_id: store.actor_id,
-                    parents: BTreeSet::new(),
-                    kind: Kind::Value,
-                    payload: serde_json::to_value(record)?,
-                    media_descriptors,
-                };
-                envelope.validate()?;
-                Ledger::decode(&envelope)?;
-                Ok(envelope)
+        let record = |namespace,
+                      record_id,
+                      record: Record,
+                      media_descriptors,
+                      parents|
+         -> Result<Envelope> {
+            let envelope = Envelope {
+                envelope_version: FORMAT,
+                namespace,
+                domain_schema_version: if namespace == Namespace::Source {
+                    TEXT_SOURCE_SCHEMA
+                } else {
+                    SCHEMA
+                },
+                record_id,
+                revision_id: id(&format!("{prefix}:revision:{record_id}")),
+                operation_id: id(&format!("{prefix}:record:{record_id}")),
+                actor_id: store.actor_id,
+                parents,
+                kind: Kind::Value,
+                payload: serde_json::to_value(record)?,
+                media_descriptors,
             };
+            envelope.validate()?;
+            Ledger::decode(&envelope)?;
+            Ok(envelope)
+        };
         let root = record(
             Namespace::Conversation,
             conversation,
             Record::Root(Root {
                 id: conversation,
-                next_sequence: 1,
-                binding: None,
-                created_ms: timestamp,
+                next_sequence: sequence
+                    .checked_add(1)
+                    .context("selected sequence overflow")?,
+                binding: existing.and_then(|(_, root)| root.binding),
+                created_ms: existing.map_or(timestamp, |(_, root)| root.created_ms),
                 updated_ms: timestamp,
             }),
             vec![],
+            existing.map_or_else(BTreeSet::new, |(head, _)| {
+                BTreeSet::from([head.revision_id])
+            }),
         )?;
-        let user_record = record(Namespace::Conversation, user, Record::Turn(turn), vec![])?;
+        let user_record = record(
+            Namespace::Conversation,
+            user,
+            Record::Turn(turn),
+            vec![],
+            BTreeSet::new(),
+        )?;
         let mut media = BTreeMap::from([(
             prepared.evidence.original_png.sha256.clone(),
             prepared.original_png,
@@ -176,6 +252,7 @@ impl ResidentPrepared {
             evidence_id,
             Record::ResidentCapture(Box::new(prepared.evidence)),
             descriptors,
+            BTreeSet::new(),
         )?;
         let acknowledgment = ResidentPreparedAcknowledgment {
             root: pending::pin(&root)?,
@@ -195,7 +272,7 @@ impl ResidentPrepared {
                 conversation,
                 records: vec![user, evidence_id, conversation],
                 applied_root_revision: root.revision_id,
-                binding: None,
+                binding: existing.and_then(|(_, root)| root.binding),
             },
             admitted_intent: None,
             marked_question: None,
@@ -211,6 +288,7 @@ impl ResidentPrepared {
                     Ledger::receipt_id(operation),
                     Record::Receipt(receipt),
                     vec![],
+                    BTreeSet::new(),
                 )?,
             ],
             media,

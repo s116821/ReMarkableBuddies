@@ -41,9 +41,9 @@ pub(super) struct Fields {
     pub guidance: Option<String>,
     pub model_profile: String,
 }
-pub(super) enum SourceProof<'a> {
+pub(super) enum SourceProof {
     Capture {
-        image: &'a SelectedWriterImage,
+        image: Box<SelectedWriterImage>,
         reference: ObjectRef,
         document: Uuid,
         png: Vec<u8>,
@@ -130,13 +130,13 @@ impl<'a> Input<'a> {
         root: &IntentRecordRef,
         reads: &mut SelectedReadBudget,
         progress: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<SourceProof<'a>> {
+    ) -> Result<SourceProof> {
         match self {
             Self::Capture(r) => {
                 let value =
                     writer.selected_writer_image_locked(store, token, root, &r.image, reads)?;
                 Ok(SourceProof::Capture {
-                    image: &r.image,
+                    image: Box::new(r.image.clone()),
                     reference: value.reference,
                     document: value.document,
                     png: value.png,
@@ -150,7 +150,7 @@ impl<'a> Input<'a> {
         }
     }
 }
-impl SourceProof<'_> {
+impl SourceProof {
     pub fn regional(&self) -> bool {
         matches!(self, Self::Regional(_))
     }
@@ -273,6 +273,7 @@ pub(crate) fn run_target<E: LLMEngine>(
         preferences,
         memory,
         canceled,
+        None,
     )
 }
 

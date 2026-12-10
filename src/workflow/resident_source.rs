@@ -1830,6 +1830,61 @@ impl ResidentSourceOwner {
         }
         self.output_observe(health, end)
     }
+    /// The selected document gate is held across this call, through the actual
+    /// input handoff. The caller owns the single accepted release.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn open_selected_neighbor(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        source: &ReaderFacts,
+        target: remarkable_open_sdk::PageKey,
+        end: Instant,
+    ) -> Result<ReaderFacts> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::navigation::LogicalDirection;
+
+        ensure!(
+            self.captured_source.as_ref() == Some(source) && self.installed_output_selected(),
+            "selected navigation requires its current installed source"
+        );
+        self.selection.current(end)?;
+        let end = end.min(self.check_source_delivery(health)?);
+        self.reconnect_for_observation(health, end)?;
+        let session = self
+            .session
+            .as_ref()
+            .context("selected navigation session absent")?;
+        ensure!(
+            session.runtime().unresolved_operation().is_none(),
+            "selected navigation has unresolved native work"
+        );
+        backend.admit(&session.identity(), None, end)?;
+        exact(&self.output_observe(health, end)?, source)?;
+        let expected = ReaderFacts::new(target, source.order().to_vec())
+            .map_err(|error| anyhow::anyhow!("selected neighbor identity: {error:?}"))?;
+        let observed = self.output_navigate(
+            health,
+            backend,
+            source,
+            LogicalDirection::Next,
+            end,
+            &mut || Ok(()),
+        )?;
+        exact(&observed, &expected)?;
+        Ok(observed)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn confirm_selected_neighbor(
+        &mut self,
+        health: &mut ServiceHealth,
+        expected: &ReaderFacts,
+        end: Instant,
+    ) -> Result<()> {
+        super::resident_output::exact(&self.output_observe(health, end)?, expected)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn return_from_neighbor(
         &mut self,
@@ -4265,6 +4320,129 @@ pub(crate) mod tests {
             drop((workflow, store));
             fs::remove_dir_all(base).unwrap();
         }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn bound_writer_fixture<E: crate::LLMEngine>(
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        token: crate::storage::selection::SelectionToken,
+        document: ConversationId,
+        pages: [ConversationId; 2],
+        confirm_target: bool,
+        model: impl FnOnce(PathBuf) -> E,
+    ) -> Result<()> {
+        use super::super::selected_resident_reader::{
+            bound, finish_selected_request, verify_acquisition,
+        };
+
+        let store = reader.writer_store().clone();
+        let native = Fixture::new();
+        native.declare_source(document, pages[0]);
+        native.declare_source_order(&pages);
+        let position = native.successor_position();
+        let (observation, _) = native.opened_page_probe();
+        let mode = if confirm_target {
+            "reconnect-source-handoff-open-first-bound-notebook"
+        } else {
+            "reconnect-source-handoff"
+        };
+        let runtime = native.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
+        let profile = InstalledReaderSelection::fixture_for_installed_output(
+            &position.with_file_name("selected-output-profile"),
+            runtime.identity(),
+        )?;
+        let mut workflow = Workflow::selected_runtime(reader.clone(), false);
+        let (notify, _receiver) = UnixDatagram::pair()?;
+        workflow.enable_service_health(ServiceHealth::fixture(notify))?;
+        workflow.configure_resident_source(profile, store.clone())?;
+        let owner = workflow.resident_source.as_mut().unwrap();
+        owner.session = Some(Box::new(OwnedSession {
+            runtime,
+            _fixture: native,
+            events: Rc::new(RefCell::new(vec![])),
+            delivery_fault: false,
+            observe_file_change: None,
+            writer_slot: None,
+            writer_slot_fault: false,
+            refinement_slot: None,
+        }));
+        owner.begin_with_check(
+            released(Instant::now()),
+            workflow.service_health.as_mut().unwrap(),
+            || verify_acquisition(&policy, &reader, &token),
+        )?;
+        workflow.begin_iteration()?;
+        let mut engine = model(observation);
+        let result = (|| {
+            let capture = workflow
+                .resident_source
+                .as_mut()
+                .unwrap()
+                .acquire_with_check(workflow.service_health.as_mut().unwrap(), |_| {
+                    verify_acquisition(&policy, &reader, &token)
+                })
+                .context("acquire the bound sender source")?;
+            let opened =
+                bound::open_using(&mut workflow, &policy, &reader, &token, &capture, |_| {
+                    Ok(Some(Box::new(RecognitionProbe {
+                        successor: Some(SuccessorProbe {
+                            position: position.clone(),
+                            interrupt_restore: false,
+                        }),
+                        ..RecognitionProbe::default()
+                    })))
+                })
+                .context("open the selected adjacent conversation")?
+                .context("bound Writer fixture did not open")?;
+            opened
+                .receive(
+                    &mut workflow,
+                    policy,
+                    &reader,
+                    &capture,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis()
+                        .try_into()?,
+                    "installed-fixture".into(),
+                    &mut engine,
+                )
+                .context("receive the selected bound submission")
+        })();
+        let result = match result {
+            Ok(Some((policy, token, prepared, reading))) => {
+                let mut receiver = Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
+                let result = if let Some(reading) = reading {
+                    receiver.receive_bound_prepared(token, prepared, policy, reading)
+                } else {
+                    receiver.receive_resident_prepared(token, prepared, policy)
+                };
+                workflow = receiver.into_workflow();
+                result.context("complete the selected Reader turn")
+            }
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        let finish = finish_selected_request(&mut workflow);
+        if confirm_target {
+            result.with_context(|| {
+                let stderr = position.with_file_name("run").join("stderr.log");
+                format!(
+                    "bound notebook fixture stderr: {}",
+                    std::fs::read_to_string(stderr).unwrap_or_default()
+                )
+            })?;
+        } else {
+            let error = result.expect_err("unconfirmed selection was accepted");
+            ensure!(
+                format!("{error:#}").contains("resident output source/order changed"),
+                "{error:#}"
+            );
+        }
+        assert!(position.is_file(), "one swipe should have been dispatched");
+        assert!(super::super::resident_client::attempts(&store)?.is_empty());
+        finish
     }
 
     /// Actual installed receiver body with a declared protocol peer, live input

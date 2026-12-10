@@ -724,3 +724,332 @@ fn selected_handwriting_writer_normalizes_only_current_images_and_never_replays(
         .unwrap()
         .is_none());
 }
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Result<()> {
+    use crate::conversation::{
+        BindingAcquisition, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+    };
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Request {
+        Unconfirmed,
+        InitialReader,
+        FollowUp,
+        MalformedReader,
+        Writer,
+    }
+
+    struct InstalledModel {
+        observed: PathBuf,
+        target: Uuid,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        request: Request,
+        context: Option<(Uuid, Uuid)>,
+        text: Vec<String>,
+    }
+    impl InstalledModel {
+        fn check_prior_exchange(&self) -> Result<()> {
+            let Some((question, answer)) = self.context else {
+                return Ok(());
+            };
+            if self.request != Request::FollowUp {
+                return Ok(());
+            }
+            let mut histories = self.text.iter().filter_map(|part| {
+                part.split_once("PRIOR_CONVERSATION: ")
+                    .map(|(_, history)| history)
+            });
+            let history: Vec<serde_json::Value> =
+                serde_json::from_str(histories.next().context("prior Reader history absent")?)?;
+            assert!(histories.next().is_none());
+            for (id, text) in [(question, "24 / 6"), (answer, "About: arithmetic\n4")] {
+                let matches: Vec<_> = history
+                    .iter()
+                    .filter(|turn| turn["id"] == json!(id))
+                    .collect();
+                let [turn] = matches.as_slice() else {
+                    panic!("original Reader turn missing or duplicated");
+                };
+                assert_eq!(turn["text"], text);
+            }
+            assert!(history.iter().all(|turn| turn["text"] != "double that"));
+            Ok(())
+        }
+    }
+
+    impl LLMEngine for InstalledModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, text: &str) {
+            self.text.push(text.into());
+        }
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {
+            self.text.clear();
+        }
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded selected request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                assert_eq!(
+                    std::fs::read_to_string(&self.observed)?,
+                    self.target.to_string()
+                );
+                self.check_prior_exchange()?;
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            let response = match (self.request, call) {
+                (Request::InitialReader | Request::FollowUp, 0) => {
+                    let question = if self.request == Request::FollowUp {
+                        "double that"
+                    } else {
+                        "24 / 6"
+                    };
+                    let center = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+                    return Ok(json!({"intent":"reader","reading":format!(
+                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{center}\n{web}\n---\nANSWER: Deferred"
+                    )}).to_string());
+                }
+                (Request::InitialReader, 1) => "ANSWER: 4",
+                (Request::FollowUp, 1) => "ANSWER: 8",
+                (Request::MalformedReader, 0) => {
+                    r#"{"intent":"reader","reading":"malformed reading"}"#
+                }
+                (Request::Writer, 0) => {
+                    r#"{"intent":"writer-current-page","request":"make a note from this page"}"#
+                }
+                (Request::Writer, 1) => {
+                    r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#
+                }
+                (Request::Writer, 2) => "# Draft\n\nx = 7",
+                _ => panic!("duplicate or unexpected selected model handoff"),
+            };
+            Ok(response.into())
+        }
+    }
+
+    let mut f = CorrectionFixture::new();
+    crate::storage::target_generation::prepare(
+        Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+        &digest(b"installed bound Reader fixture configuration"),
+        crate::storage::target_generation::BaseKind::CompoundSelected,
+        |_| Ok(()),
+    )?;
+    let identity = catalog::Identity {
+        group: f.binding.group,
+        profile: f.owner.profile,
+        binding_sha256: f.binding.digest.clone(),
+    };
+    let owner = catalog::Owner::Document {
+        document: f.document,
+    };
+    let scope = identity.aggregate_scope(&owner)?;
+    let genesis = f
+        .engine(&f.a)
+        .refresh_root_catalog(&mut 32)?
+        .unwrap()
+        .root_sha;
+    let (token, _, _) = fixture_defer_pending_for_worker(
+        f.a.clone(),
+        scope.clone(),
+        f.document,
+        genesis_base(&genesis, &scope.key_sha256),
+    );
+    super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+    let reader = Arc::new(SelectedAdmission::new(f.a.clone(), scope.clone())?);
+    let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let (mut envelope, mut binding) = snapshot
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+            Record::Binding(binding) => Some((entry.clone(), binding)),
+            _ => None,
+        })
+        .unwrap();
+    let original_conversation = binding.conversation;
+    let source = Uuid::new_v4();
+    let target = binding.receipt.observed_page;
+    // Model the historical shape produced by the installed backend. The
+    // fresh observation and modeled output owner remain separate below.
+    binding.receipt.evidence_origin = "installed-native-guarded-v1".into();
+    binding.receipt.acquisition = BindingAcquisition::Inserted;
+    binding.receipt.source.page = source;
+    binding.receipt.expected_order = vec![source];
+    binding.receipt.observed_order = vec![source, target];
+    envelope.parents = BTreeSet::from([envelope.revision_id]);
+    envelope.revision_id = Uuid::new_v4();
+    envelope.operation_id = Uuid::new_v4();
+    envelope.actor_id = f.a.actor_id;
+    envelope.payload = serde_json::to_value(Record::Binding(binding))?;
+    let binding_revision = envelope.revision_id;
+    SelectedAdmission::with_gates(&[&reader], |store| {
+        store.commit_selected(&token, Uuid::new_v4(), vec![envelope], BTreeMap::new())
+    })?;
+    let path = f.storage.0.join("installed-writer.json");
+    files::atomic_json(
+        &path,
+        &json!({"paths": f.a.paths,
+        "reader":{"selection":scope},
+        "product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+    )?;
+    preference_command::set_fixture_preference(
+        f.a.clone(),
+        &path,
+        f.binding.clone(),
+        &f.wire,
+        json!({"product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+    )?;
+    let mut previous = None;
+    for request in [
+        Request::Unconfirmed,
+        Request::Writer,
+        Request::InitialReader,
+        Request::FollowUp,
+        Request::MalformedReader,
+    ] {
+        let (policy, token) = ReaderPreferences::from_binding(
+            f.a.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            f.binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = crate::workflow::bound_writer_fixture(
+            reader.clone(),
+            policy,
+            token.clone(),
+            f.document,
+            [source, target],
+            request != Request::Unconfirmed,
+            |observed| InstalledModel {
+                observed,
+                target,
+                calls: calls.clone(),
+                request,
+                context: previous,
+                text: Vec::new(),
+            },
+        );
+        let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        if request == Request::MalformedReader {
+            let error = result.expect_err("malformed reading was accepted");
+            assert!(format!("{error:#}").contains("bound Reader question header absent"));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(snapshot.token, token);
+            continue;
+        }
+        result?;
+        if request == Request::Unconfirmed {
+            assert_eq!(calls.get(), 0);
+            assert_eq!(snapshot.token, token);
+            continue;
+        }
+        assert_eq!(calls.get(), if request == Request::Writer { 3 } else { 2 });
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let records = projection.inspect(original_conversation)?;
+        if request != Request::Writer {
+            let (question, answer) = if request == Request::FollowUp {
+                ("double that", "About: arithmetic\n8")
+            } else {
+                ("24 / 6", "About: arithmetic\n4")
+            };
+            let user = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(t)
+                        if t.role == Role::User
+                            && t.mode == Mode::Reader
+                            && t.text.as_deref() == Some(question) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .context("Reader question absent")?;
+            let assistant = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(t)
+                        if t.role == Role::Assistant
+                            && t.mode == Mode::Reader
+                            && t.outcome == Outcome::Generated
+                            && t.exchange == user.exchange
+                            && t.text.as_deref() == Some(answer) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .context("Reader answer absent")?;
+            if request == Request::InitialReader {
+                previous = Some((user.id, assistant.id));
+            }
+            continue;
+        }
+        let owners = projection.document_ownership()?;
+        assert_eq!(owners.len(), 1);
+        let users = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) if t.role == Role::User && t.mode == Mode::Writer => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [user, normalization] = users.as_slice() else {
+            panic!("expected the authored request and normalization admission: {users:?}");
+        };
+        assert_eq!(user.text.as_deref(), Some("make a note from this page"));
+        let [preparation, _] = crate::writer::selected::normalization_preparations(user.exchange);
+        assert_eq!(normalization.exchange, preparation);
+        assert_eq!(
+            normalization.id,
+            crate::writer::stage(preparation, "source-normalization")
+        );
+        assert_eq!(normalization.outcome, Outcome::Prepared);
+        assert!(normalization.text.is_none() && normalization.sources.is_empty());
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::ResidentCapture(capture)
+            if capture.turn == user.id && capture.before.page == source
+                && user.sources.contains(&capture.id))));
+        let drafts = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) if t.role == Role::Assistant && t.mode == Mode::Writer => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [draft] = drafts.as_slice() else {
+            panic!("expected one Writer draft")
+        };
+        assert_eq!(draft.outcome, Outcome::Generated);
+        assert_eq!(draft.exchange, user.exchange);
+        assert_eq!(draft.text.as_deref(), Some("# Draft\n\nx = 7"));
+        let crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding) = reader
+            .inspect_buddy_binding(
+            &snapshot.token,
+            original_conversation,
+            f.document,
+            target,
+        )?
+        else {
+            panic!("selected binding was lost");
+        };
+        assert_eq!(binding.binding_revision(), binding_revision);
+    }
+    Ok(())
+}

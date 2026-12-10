@@ -2548,10 +2548,26 @@ impl Ledger {
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<Vec<Turn>> {
+        let records = self.inspect(binding.receipt().conversation, false)?;
+        Self::recent_bound_reader_turns(
+            &records,
+            binding.receipt(),
+            include_unconfirmed,
+            budget,
+            token_count,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn recent_bound_reader_turns(
+        records: &[Record],
+        binding: &BindingReceipt,
+        include_unconfirmed: bool,
+        budget: &ContextBudget,
+        token_count: impl Fn(&[Turn]) -> Result<usize>,
+    ) -> Result<Vec<Turn>> {
         ensure!(budget.max_turns > 0, "empty recent context budget");
-        let binding = binding.receipt();
-        let records = self.inspect(binding.conversation, false)?;
-        let unconfirmed = include_unconfirmed.then(|| unconfirmed_reader_turns(&records, binding));
+        let unconfirmed = include_unconfirmed.then(|| unconfirmed_reader_turns(records, binding));
         let purpose = ContextPurpose::BoundReader(binding, unconfirmed.as_ref());
         let selection = {
             let mut recent = records.iter().rev().filter_map(|record| match record {
@@ -2569,7 +2585,7 @@ impl Ledger {
                 None
             }
         };
-        Self::context_turns(&records, selection, budget, Some(&token_count), purpose)
+        Self::context_turns(records, selection, budget, Some(&token_count), purpose)
             .map(|(turns, _)| turns)
     }
 
