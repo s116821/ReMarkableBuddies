@@ -4222,7 +4222,8 @@ pub(crate) mod tests {
                 .unwrap()
                 .acquire_with_check(workflow.service_health.as_mut().unwrap(), |_| {
                     verify_acquisition(&policy, &reader, &token)
-                })?;
+                })
+                .context("acquire the bound sender source")?;
             let opened =
                 bound::open_using(&mut workflow, &policy, &reader, &token, &capture, |_| {
                     Ok(Some(Box::new(RecognitionProbe {
@@ -4232,35 +4233,47 @@ pub(crate) mod tests {
                         }),
                         ..RecognitionProbe::default()
                     })))
-                })?
+                })
+                .context("open the selected adjacent conversation")?
                 .context("bound Writer fixture did not open")?;
-            opened.receive(
-                &mut workflow,
-                policy,
-                &reader,
-                &capture,
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis()
-                    .try_into()?,
-                "installed-fixture".into(),
-                &mut engine,
-            )
+            opened
+                .receive(
+                    &mut workflow,
+                    policy,
+                    &reader,
+                    &capture,
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis()
+                        .try_into()?,
+                    "installed-fixture".into(),
+                    &mut engine,
+                )
+                .context("receive the selected bound submission")
         })();
         let result = match result {
             Ok(Some((policy, token, prepared))) => {
                 let mut receiver = Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
                 let result = receiver.receive_resident_prepared(token, prepared, policy);
                 workflow = receiver.into_workflow();
-                result
+                result.context("complete the selected Reader turn")
             }
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
+        let finish = finish_selected_request(&mut workflow);
+        if confirm_target {
+            result?;
+        } else {
+            let error = result.expect_err("unconfirmed selection was accepted");
+            ensure!(
+                format!("{error:#}").contains("resident output source/order changed"),
+                "{error:#}"
+            );
+        }
         assert!(position.is_file(), "one swipe should have been dispatched");
-        finish_selected_request(&mut workflow)?;
         assert!(super::super::resident_client::attempts(&store)?.is_empty());
-        result
+        finish
     }
 
     /// Actual installed receiver body with a declared protocol peer, live input

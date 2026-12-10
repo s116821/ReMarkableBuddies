@@ -866,13 +866,12 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             },
         );
         let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        result?;
         if !confirm {
-            assert!(result.is_err());
             assert_eq!(calls.get(), 0);
             assert_eq!(snapshot.token, token);
             continue;
         }
-        result?;
         assert_eq!(calls.get(), 3);
         let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
         let records = projection.inspect(original_conversation)?;
