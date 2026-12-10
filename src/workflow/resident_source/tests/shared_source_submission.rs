@@ -2128,6 +2128,7 @@ struct NotebookSwitch {
 }
 
 struct PageFirstModel {
+    expect_earlier_reply: bool,
     inner: SubmissionModel,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
@@ -2236,6 +2237,15 @@ impl crate::LLMEngine for PageFirstModel {
     fn execute(&mut self) -> Result<String> {
         if self.first {
             self.first = false;
+            if self.expect_earlier_reply {
+                assert!(
+                    self.inner
+                        .text
+                        .iter()
+                        .any(|part| part.contains("Earlier answer")),
+                    "prior reply was omitted from model history"
+                );
+            }
             if let Some(path) = &self.preference_file {
                 crate::config::personalization::fixture_save_live(path, IN_FLIGHT_WRITER_EDIT)?;
             }
@@ -2432,6 +2442,9 @@ enum OversizedObservation {
 enum SubmissionFailure {
     AnswerTooLong,
     LegacyAnswerTooLong,
+    UpgradedBinding {
+        edited: bool,
+    },
     AnswerWriteUncertain,
     OpeningRefused,
     NotebookHeading(NotebookHeading),
@@ -2481,6 +2494,16 @@ pub(super) struct SavedScene {
 }
 
 impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
+    fn verify_prewrite(&mut self, revision: &str) -> Result<()> {
+        let scene = self.scene.borrow();
+        let saved = scene.last().map(String::as_str).unwrap_or_default();
+        ensure!(
+            saved == self.previous && crate::storage::digest(saved.as_bytes()) == revision,
+            "upgraded Reader scene changed"
+        );
+        Ok(())
+    }
+
     fn confirm_question(
         &mut self,
         expected: &str,
@@ -2696,6 +2719,24 @@ fn installed_reader_appends_after_the_final_page_and_preserves_the_prefix() -> R
                     preceding_pages: 2,
                 }),
                 None,
+            )
+        }),
+        false,
+        None,
+    )
+}
+
+#[test]
+fn installed_reader_reopens_a_verified_conversation_after_an_adapter_update() -> Result<()> {
+    check_ordinary_submissions(
+        [false, true].map(|edited| {
+            (
+                None,
+                Submission::Reader,
+                true,
+                false,
+                Some(SubmissionFailure::UpgradedBinding { edited }),
+                Some(SavedReadback::Exact),
             )
         }),
         false,
@@ -3059,6 +3100,82 @@ type SubmissionCase = (
     Option<OversizedObservation>,
 );
 
+fn seed_verified_reply(
+    ledger: &Ledger,
+    conversation: ConversationId,
+    document: ConversationId,
+    page: ConversationId,
+    scene: &str,
+) -> Result<()> {
+    let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+        ledger.inspect_page_association(conversation, document, page)?
+    else {
+        anyhow::bail!("fixture old page binding absent");
+    };
+    let exchange = ConversationId::new_v4();
+    let root = || ledger.expected(Namespace::Conversation, conversation);
+    let append = |role, outcome, text: &str| -> Result<Turn> {
+        let id = ConversationId::new_v4();
+        ledger.append(
+            ConversationId::new_v4(),
+            root()?,
+            Turn {
+                id,
+                conversation,
+                exchange,
+                sequence: 0,
+                role,
+                mode: Mode::Reader,
+                outcome,
+                text: Some(text.into()),
+                sources: vec![],
+                correction_of: None,
+                created_ms: 2,
+                updated_ms: 2,
+                completion: None,
+            },
+            vec![],
+        )?;
+        let Record::Turn(turn) = Ledger::decode(
+            &ledger
+                .store()
+                .value(Namespace::Conversation, id)?
+                .context("fixture turn absent")?,
+        )?
+        else {
+            anyhow::bail!("fixture turn has the wrong record kind");
+        };
+        Ok(turn)
+    };
+    append(Role::User, Outcome::Interpreted, "Earlier question")?;
+    let mut answer = append(Role::Assistant, Outcome::Generated, "Earlier answer")?;
+    answer.outcome = Outcome::ReconcileRequired;
+    let pending = ledger.record_resident_output_pending(
+        ConversationId::new_v4(),
+        root()?,
+        ledger.expected(Namespace::Conversation, answer.id)?,
+        answer,
+    )?;
+    let receipt = binding.receipt();
+    ledger.complete_saved_reader_output(
+        &pending,
+        binding.binding_revision(),
+        "old-runtime",
+        &receipt.source.capability_revision,
+        SourceObservation {
+            document,
+            page,
+            session: "old-runtime".into(),
+            visit: "old-visit".into(),
+            content_revision: Some(crate::storage::digest(scene.as_bytes())),
+            order_revision: None,
+            capability_revision: receipt.source.capability_revision.clone(),
+            evidence_procedure: "installed-quiet-reused-scene-exact-readback-v1".into(),
+        },
+        "Earlier answer",
+    )
+}
+
 fn check_ordinary_submissions(
     cases: impl IntoIterator<Item = SubmissionCase>,
     edit_preference: bool,
@@ -3067,6 +3184,10 @@ fn check_ordinary_submissions(
     use SubmissionFailure::{Provider, SourceReadback};
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
         let legacy_answer_binding = matches!(failure, Some(SubmissionFailure::LegacyAnswerTooLong));
+        let upgraded_binding = match failure {
+            Some(SubmissionFailure::UpgradedBinding { edited }) => Some(edited),
+            _ => None,
+        };
         let long_answer = match failure {
             Some(SubmissionFailure::AnswerTooLong) => Some(oversized_reader_answer()),
             Some(SubmissionFailure::LegacyAnswerTooLong) => {
@@ -3348,6 +3469,9 @@ fn check_ordinary_submissions(
         };
         let scene = saved_readback.map(|readback| match readback {
             SavedReadback::DuringRender | SavedReadback::FirstScene(_) => written.clone(),
+            _ if upgraded_binding == Some(true) => Rc::new(RefCell::new(vec![
+                previous.replace("Earlier answer", "User edited answer")
+            ])),
             _ if reuse => Rc::new(RefCell::new(vec![previous.to_owned()])),
             _ => Rc::new(RefCell::new(Vec::new())),
         });
@@ -3394,6 +3518,7 @@ fn check_ordinary_submissions(
             saved_reader_scene: scene.clone(),
             fail_after_answer_input: uncertain_answer,
             legacy_answer_binding,
+            old_binding_producer: upgraded_binding.is_some(),
             report_binding_session: saved_readback == Some(SavedReadback::PriorSession),
             ..RecognitionProbe::default()
         };
@@ -3402,6 +3527,9 @@ fn check_ordinary_submissions(
             ledger.create(conversation, ConversationId::new_v4(), 1)?;
             // This page already belonged to the conversation before this session started.
             backend.bind_opened_page(&ledger, conversation, &existing_facts, None)?;
+            if upgraded_binding.is_some() {
+                seed_verified_reply(&ledger, conversation, document, buddy, previous)?;
+            }
             backend.early_source.as_mut().unwrap().0 = ReaderFacts::new(
                 source_facts.page(),
                 revisited_order
@@ -3428,6 +3556,7 @@ fn check_ordinary_submissions(
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
         let model = PageFirstModel {
+            expect_earlier_reply: upgraded_binding == Some(false),
             question_display: scene.clone().map(|scene| QuestionDisplay {
                 writes: written.clone(),
                 scene,
@@ -3500,6 +3629,22 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if upgraded_binding == Some(true) {
+            let error = result.expect_err("edited upgraded scene must refuse");
+            assert!(
+                format!("{error:#}").contains("upgraded Reader scene changed"),
+                "{error:#}"
+            );
+            assert_eq!(steps.get(), 0);
+            assert!(written.borrow().is_empty());
+            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            drop((service, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
+        if upgraded_binding == Some(false) {
+            assert!(result.is_ok(), "{case}: {result:#?}");
+        }
         if let Some(navigation) = stock_navigation {
             use remarkable_open_sdk::navigation::LogicalDirection::{Next, Previous};
             assert!(!store.paths.data.join("stock-notebook-append").exists());
@@ -3942,14 +4087,23 @@ fn check_ordinary_submissions(
             .get()
             .context("source classification absent")?;
         let records = ledger.inspect(conversation, false)?;
+        if upgraded_binding == Some(false) {
+            assert_eq!(Some(conversation), existing_conversation);
+            assert!(records.iter().any(|record| matches!(record, Record::Turn(turn) if turn.outcome == Outcome::Completed && turn.text.as_deref() == Some("Earlier answer"))));
+        }
         let write_count = written.borrow().len();
         let staged_question = saved_readback.is_some()
             && submission == Submission::Reader
-            && (failure.is_none() || matches!(failure, Some(SubmissionFailure::Provider(1))));
+            && (failure.is_none()
+                || upgraded_binding.is_some()
+                || matches!(failure, Some(SubmissionFailure::Provider(1))));
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
         let missing_outline = submission.circled() == Some(Circled::MissingOutline);
         let unclear = submission == Submission::Unclear;
-        let refuse = failure.is_some() && notebook_heading.is_none() && !stock_adjacent
+        let refuse = failure.is_some()
+            && notebook_heading.is_none()
+            && !stock_adjacent
+            && upgraded_binding.is_none()
             || disabled_reader
             || missing_outline
             || unclear;
@@ -4434,7 +4588,13 @@ fn check_ordinary_submissions(
             let mut answer = records
                 .iter()
                 .find_map(|record| match record {
-                    Record::Turn(turn) if turn.role == Role::Assistant => Some(turn.clone()),
+                    Record::Turn(turn)
+                        if turn.role == Role::Assistant
+                            && (upgraded_binding.is_none()
+                                || turn.text.as_deref() == Some("Four.")) =>
+                    {
+                        Some(turn.clone())
+                    }
                     _ => None,
                 })
                 .context("Expected the Reader answer")?;

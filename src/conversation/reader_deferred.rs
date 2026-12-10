@@ -3,6 +3,47 @@ use super::*;
 use crate::storage::{captured::Captured, conditional::Refused};
 
 impl Ledger {
+    /// A prior exact readback supplies a baseline for rechecking the scene after a port.
+    pub(crate) fn reader_reopen_scene_revision(
+        &self,
+        binding: &HistoricalPageAssociation,
+    ) -> Result<String> {
+        let receipt = binding.receipt();
+        ensure!(
+            binding.locally_installed() && receipt.acquisition.is_inserted(),
+            "upgraded Reader page lacks a local installed binding"
+        );
+        let last = self
+            .inspect(receipt.conversation, false)?
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.role == Role::Assistant && turn.mode == Mode::Reader => {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .max_by_key(|turn| turn.sequence)
+            .context("upgraded Reader page has no saved reply")?;
+        let completion = last
+            .completion
+            .filter(|completion| {
+                last.outcome == Outcome::Completed
+                    && completion.observation.document == receipt.observed_document
+                    && completion.observation.page == receipt.observed_page
+                    && matches!(
+                        completion.procedure.as_str(),
+                        "installed-quiet-fresh-scene-exact-readback-v1"
+                            | "installed-quiet-reused-scene-exact-readback-v1"
+                    )
+            })
+            .context("upgraded Reader page has no verified scene baseline")?;
+        completion
+            .observation
+            .content_revision
+            .filter(|revision| crate::storage::valid_digest(revision))
+            .context("upgraded Reader scene revision absent")
+    }
+
     fn first_scene_operation(binding: &HistoricalPageAssociation) -> Uuid {
         crate::writer::stage(binding.receipt().operation, "resident-first-scene-output")
     }

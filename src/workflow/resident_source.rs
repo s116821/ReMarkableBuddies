@@ -312,6 +312,29 @@ struct OpenedOutput {
     render_started: bool,
     answer_retained: bool,
     question: Option<DisplayedReaderQuestion>,
+    reopened: Option<ReopenedReaderPage>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+struct ReopenedReaderPage {
+    revision: String,
+    watch: Option<Box<dyn super::resident_output::ReaderSaveObservation>>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn runtime_fingerprint(bytes: &[u8; 32]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn matches_runtime(
+    binding: &crate::conversation::HistoricalPageAssociation,
+    runtime: &RuntimeIdentity,
+) -> bool {
+    binding.receipt().matches_resident_producer(
+        &runtime_fingerprint(&runtime.adapter_sha256),
+        &runtime_fingerprint(&runtime.profile_sha256),
+    )
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -331,6 +354,7 @@ struct ReaderSave {
     answer: String,
     binding_revision: crate::storage::Uuid,
     render_session: String,
+    render_profile: String,
     pending: Option<crate::conversation::PendingResidentReaderOutput>,
     input: Option<RequestInput>,
 }
@@ -860,6 +884,7 @@ impl ResidentSourceOwner {
                 .context("Reader save pending acknowledgment absent")?,
             save.binding_revision,
             &save.render_session,
+            &save.render_profile,
             observation,
             &save.answer,
         )?;
@@ -1180,8 +1205,18 @@ impl ResidentSourceOwner {
         self.acquisition_current(health)?;
         self.captured_source = Some(facts.clone());
         // Retain only information actually supplied/validated by this route.
-        match ResidentSourceCapture::from_session(&runtime, observation, capture, facts, historical)
-        {
+        #[cfg(feature = "installed-resident-output")]
+        let installed_output = self.installed_output_selected();
+        #[cfg(not(feature = "installed-resident-output"))]
+        let installed_output = false;
+        match ResidentSourceCapture::from_session(
+            &runtime,
+            observation,
+            capture,
+            facts,
+            historical,
+            installed_output,
+        ) {
             Ok(value) => Ok((value, source)),
             Err(error) => {
                 self.fatal = true;
@@ -1763,6 +1798,20 @@ impl ResidentSourceOwner {
         else {
             anyhow::bail!("opened Buddy page binding unavailable");
         };
+        let reopened = if !matches_runtime(&binding, &placement.runtime) {
+            let revision = ledger.reader_reopen_scene_revision(&binding)?;
+            let mut watch = backend
+                .watch_reused_reader_save(&placement.runtime, &placement.target, &binding)?
+                .context("upgraded Reader page has no current scene watch")?;
+            watch.verify_prewrite(&revision)?;
+            super::resident_output::exact(&self.output_observe(health, end)?, &placement.target)?;
+            Some(ReopenedReaderPage {
+                revision,
+                watch: Some(watch),
+            })
+        } else {
+            None
+        };
         let initial_display = if !placement.newly_created
             && binding.receipt().persisted_revision
                 == super::resident_output::development::UNWRITTEN_SCENE
@@ -1792,6 +1841,7 @@ impl ResidentSourceOwner {
             render_started: false,
             answer_retained: false,
             question: None,
+            reopened,
         });
         self.session
             .as_mut()
@@ -1992,6 +2042,20 @@ impl ResidentSourceOwner {
             .as_ref()
             .context("resident output Session absent")?
             .identity();
+        #[cfg(feature = "installed-resident-output")]
+        if association.is_some_and(|binding| !matches_runtime(binding, &runtime)) {
+            ensure!(
+                self.installed_output_selected()
+                    && matches!(
+                        purpose,
+                        OutputPurpose::Open {
+                            recover_confirmed: true,
+                            ..
+                        }
+                    ),
+                "upgraded binding requires the installed Reader opening"
+            );
+        }
         backend.admit(&runtime, association, end)?;
         #[cfg(feature = "development-resident-bootstrap")]
         if let Some(keyboard) = backend.owned_keyboard()? {
@@ -2427,6 +2491,35 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let question_on_page: Option<&str> = None;
         let append = question_on_page.is_some();
+        #[cfg(feature = "installed-resident-output")]
+        let reopened = self
+            .opened_output
+            .as_mut()
+            .and_then(|opened| opened.reopened.as_mut());
+        #[cfg(feature = "installed-resident-output")]
+        ensure!(
+            reopened.is_none()
+                || matches!(
+                    text,
+                    ResidentOutputText::ReaderQuestion { .. } | ResidentOutputText::Reader { .. }
+                ),
+            "upgraded page requires a Reader exchange"
+        );
+        #[cfg(feature = "installed-resident-output")]
+        let (mut reopen_revision, reopened_watch) =
+            if let Some(reopened) = reopened.filter(|_| !append) {
+                (
+                    Some(reopened.revision.clone()),
+                    Some(
+                        reopened
+                            .watch
+                            .take()
+                            .context("upgraded Reader scene watch already used")?,
+                    ),
+                )
+            } else {
+                (None, None)
+            };
         let showing_question =
             already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
         #[cfg(feature = "installed-resident-output")]
@@ -2555,8 +2648,10 @@ impl ResidentSourceOwner {
             )?;
         }
         #[cfg(feature = "installed-resident-output")]
-        let mut watch = match (text, association) {
+        let mut watch = match (reopened_watch, text, association) {
+            (Some(watch), _, _) => Some(watch),
             (
+                None,
                 ResidentOutputText::Reader { .. } | ResidentOutputText::ReaderQuestion { .. },
                 Some(binding),
             ) if already_open
@@ -2661,12 +2756,19 @@ impl ResidentSourceOwner {
         };
         let bound_input = showing_question || bound_answer;
         #[cfg(feature = "installed-resident-output")]
-        let check_before_input = bound_input || scene_claim.is_some();
+        let check_before_input = bound_input || scene_claim.is_some() || reopen_revision.is_some();
         #[cfg(not(feature = "installed-resident-output"))]
         let check_before_input = bound_input;
         let mut check_input = || {
             if bound_input {
                 admitted_progress(end, &mut *before_effect)?;
+            }
+            #[cfg(feature = "installed-resident-output")]
+            if let Some(revision) = reopen_revision.take() {
+                watch
+                    .as_mut()
+                    .context("upgraded Reader scene watch unavailable")?
+                    .verify_prewrite(&revision)?;
             }
             #[cfg(feature = "installed-resident-output")]
             if let Some(binding) = scene_claim.take() {
@@ -2732,6 +2834,7 @@ impl ResidentSourceOwner {
                 answer: answer.to_owned(),
                 binding_revision: binding.binding_revision(),
                 render_session: runtime_session(&rendered_runtime),
+                render_profile: runtime_fingerprint(&rendered_runtime.profile_sha256),
                 pending: None,
                 input: None,
             });
@@ -4251,6 +4354,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         legacy_answer_binding: bool,
         #[cfg(feature = "installed-resident-output")]
+        old_binding_producer: bool,
+        #[cfg(feature = "installed-resident-output")]
         admitted_session: Option<String>,
         #[cfg(feature = "installed-resident-output")]
         report_binding_session: bool,
@@ -4533,7 +4638,11 @@ pub(crate) mod tests {
                     operation,
                     conversation,
                     request_fingerprint: fingerprint,
-                    adapter_fingerprint: crate::storage::digest(b"adapter"),
+                    adapter_fingerprint: crate::storage::digest(if self.old_binding_producer {
+                        b"old adapter"
+                    } else {
+                        b"adapter"
+                    }),
                     source: SourceObservation {
                         document: stored(source.page().document),
                         page: stored(source.page().page),
@@ -4545,7 +4654,11 @@ pub(crate) mod tests {
                         visit: operation.to_string(),
                         content_revision: None,
                         order_revision: None,
-                        capability_revision: crate::storage::digest(b"profile"),
+                        capability_revision: crate::storage::digest(if self.old_binding_producer {
+                            b"old profile"
+                        } else {
+                            b"profile"
+                        }),
                         evidence_procedure: if self.legacy_answer_binding {
                             "installed-full-admission-fresh-observe-guarded-v1"
                         } else {

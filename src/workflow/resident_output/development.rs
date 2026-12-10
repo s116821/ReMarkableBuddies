@@ -300,6 +300,7 @@ pub struct NativeOutputBackend {
     admitted: u8,
     rendered: bool,
     reuse_binding: Option<Uuid>,
+    reopened_binding: Option<Uuid>,
 }
 impl NativeOutputBackend {
     pub(crate) fn startup_activation_corner(&self) -> Option<TriggerCorner> {
@@ -326,6 +327,7 @@ impl NativeOutputBackend {
             admitted: 0,
             rendered: false,
             reuse_binding: None,
+            reopened_binding: None,
         }
     }
 
@@ -1218,6 +1220,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.pin.current()?;
         ensure!(Instant::now() < end, "native output intent expired");
         self.first_notebook = None;
+        self.reopened_binding = None;
         let model = crate::device::DeviceModel::detect();
         let release = std::fs::read_to_string("/etc/os-release")?;
         let platform_admitted = match self.pin.as_ref() {
@@ -1230,6 +1233,9 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 anyhow::bail!("native output selection missing");
             };
             ensure!(pin.admits(runtime), "installed native runtime pin mismatch");
+            self.reopened_binding = association
+                .filter(|binding| binding.locally_installed())
+                .map(HistoricalPageAssociation::binding_revision);
             self.runtime = Some(runtime.clone());
             self.original = None;
             return Ok(());
@@ -1408,8 +1414,10 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 let source = self.original.as_ref().context("missing request source")?;
                 if plan.is_none_or(|plan| plan.creation_follow_up.is_none())
                     && receipt.evidence_origin == self.pin.evidence_origin()
-                    && receipt.adapter_fingerprint == hex(&runtime.adapter_sha256)
-                    && receipt.source.capability_revision == hex(&runtime.profile_sha256)
+                    && (receipt.matches_resident_producer(
+                        &hex(&runtime.adapter_sha256),
+                        &hex(&runtime.profile_sha256),
+                    ) || self.reopened_binding == Some(binding.binding_revision()))
                     && receipt.matches_resident_placement(
                         stored(source.page().page),
                         facts.order().iter().copied().map(stored),
@@ -2268,6 +2276,29 @@ mod saved_reader {
     }
 
     impl ReaderSaveObservation for Watch {
+        fn verify_prewrite(&mut self, revision: &str) -> Result<()> {
+            ensure!(
+                self.baseline.as_deref() == Some(revision)
+                    && !self.scene.ready()?
+                    && current_owner(&self.runtime)? == self.owner,
+                "upgraded Reader scene changed"
+            );
+            let bytes = NativeOutputBackend::read_native_asset(
+                &self.scene.path,
+                SCENE_LIMIT,
+                (0, 0),
+                false,
+            )?
+            .context("upgraded Reader scene absent")?;
+            ensure!(
+                crate::storage::digest(&bytes) == revision
+                    && self.scene.stable()?
+                    && current_owner(&self.runtime)? == self.owner,
+                "upgraded Reader scene changed"
+            );
+            Ok(())
+        }
+
         fn confirm_question(
             &mut self,
             expected: &str,

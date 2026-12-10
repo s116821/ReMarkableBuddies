@@ -50,6 +50,10 @@ pub(super) fn runtime_session(runtime: &RuntimeIdentity) -> String {
 /// A nonblocking saved-scene observation armed before typing.
 #[cfg(feature = "installed-resident-output")]
 pub trait ReaderSaveObservation {
+    fn verify_prewrite(&mut self, _revision: &str) -> Result<()> {
+        anyhow::bail!("Reader scene baseline unavailable")
+    }
+
     fn observe(&mut self, expected: &str)
         -> Result<Option<crate::conversation::SourceObservation>>;
 

@@ -112,6 +112,7 @@ impl ResidentCorrespondence {
 pub struct ResidentSourceCapture {
     pub(super) capture: std::sync::Arc<HistoricalCapture>,
     pub(super) correspondence: ResidentCorrespondence,
+    installed_output: bool,
 }
 impl ResidentSourceCapture {
     pub(crate) fn document(&self) -> Uuid {
@@ -253,6 +254,7 @@ impl ResidentSourceCapture {
         operation: OperationId,
         expected: ReaderFacts,
         capture: HistoricalCapture,
+        installed_output: bool,
     ) -> Result<Self> {
         ensure!(
             capture.before() == &expected && capture.after() == &expected,
@@ -281,6 +283,7 @@ impl ResidentSourceCapture {
         Ok(Self {
             capture: std::sync::Arc::new(capture),
             correspondence,
+            installed_output,
         })
     }
 }
@@ -504,10 +507,19 @@ impl Ledger {
             if !matches!(
                 receipt.evidence_origin.as_str(),
                 "development-native-guarded-v1" | "installed-native-guarded-v1"
-            ) || receipt.adapter_fingerprint != capture.correspondence.adapter_sha256
-                || receipt.source.capability_revision != capture.correspondence.profile_sha256
-                || !receipt.matches_resident_placement(facts.page, facts.order.iter().copied())
+            ) || !receipt.matches_resident_placement(facts.page, facts.order.iter().copied())
                 || (page != facts.page && receipt.source.page != facts.page)
+            {
+                return Ok(None);
+            }
+            let same_producer = receipt.matches_resident_producer(
+                &capture.correspondence.adapter_sha256,
+                &capture.correspondence.profile_sha256,
+            );
+            if !same_producer
+                && !(capture.installed_output
+                    && envelope.actor_id == self.store.actor_id
+                    && receipt.evidence_origin == "installed-native-guarded-v1")
             {
                 return Ok(None);
             }
@@ -950,6 +962,7 @@ pub(crate) mod tests {
             OperationId(id()),
             facts.clone(),
             HistoricalCapture::new(facts.clone(), facts, dimensions, 1.0, png, hash).unwrap(),
+            false,
         )
         .unwrap()
     }
