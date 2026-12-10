@@ -281,7 +281,8 @@ fn check_document(
     );
 
     let mut foreign = Vec::new();
-    let mut context_only = false;
+    let mut continued_conversation = None;
+    let mut foreign_conversations = BTreeSet::new();
     for (operation, pair) in pairs {
         if pair.actor != store.actor_id {
             ensure!(
@@ -291,6 +292,7 @@ fn check_document(
                 "foreign pending intent conflicts with local operation custody"
             );
             foreign.push((pair.reference, pair.fact));
+            foreign_conversations.insert(pair.receipt.acknowledgment.conversation);
             continue;
         }
         let original =
@@ -319,7 +321,7 @@ fn check_document(
             };
             if let PendingRead::InstalledReader { binding } = pending_read {
                 let intent = original.receipt.admitted_intent.as_ref().unwrap();
-                if !context_only
+                if continued_conversation.is_none()
                     && fact.reason == AttemptReason::OutputPending
                     && fact.outcome == Outcome::ReconcileRequired
                     && fact.settlement.is_none()
@@ -327,7 +329,7 @@ fn check_document(
                     && pending::pin(head)?.object == *pair.fact
                     && installed_reader_output(&projection, intent, store.actor_id, binding)?
                 {
-                    context_only = true;
+                    continued_conversation = Some(intent.conversation);
                     continue;
                 }
             }
@@ -355,11 +357,11 @@ fn check_document(
         );
     }
     ensure!(
-        !context_only || foreign.is_empty(),
+        continued_conversation.is_none_or(|id| !foreign_conversations.contains(&id)),
         "foreign pending intent conflicts with bound Reader continuation"
     );
     crate::storage::sync::selected::verify_received_intents(store, scope, &foreign, reads)?;
-    Ok(context_only)
+    Ok(continued_conversation.is_some())
 }
 
 fn installed_reader_output(
