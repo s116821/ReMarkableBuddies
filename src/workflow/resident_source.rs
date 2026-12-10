@@ -2254,6 +2254,11 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn selected_foreground_interrupted(&self) -> bool {
+        self.foreground_interrupted && !self.canceled && !self.fatal
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn observe_saved_reader_question(&mut self) {
         if self.canceled() {
             return;
@@ -2916,7 +2921,9 @@ impl ResidentSourceOwner {
         if let Err(error) = delivery {
             return self.read_failure(health, error);
         }
-        exact(&self.output_observe(health, end)?, &target)?;
+        let observed = self.output_observe(health, end)?;
+        self.foreground_interrupted |= observed != target;
+        exact(&observed, &target)?;
         let staged_question = match text {
             ResidentOutputText::ReaderQuestion { question, .. } => Some(question),
             _ => None,
@@ -2945,7 +2952,9 @@ impl ResidentSourceOwner {
             output.watch.confirm_question(&staged.typed, end, &mut || {
                 admitted_progress(end, || self.progress(health))
             })?;
-            exact(&self.output_observe(health, end)?, &target)?;
+            let observed = self.output_observe(health, end)?;
+            self.foreground_interrupted |= observed != target;
+            exact(&observed, &target)?;
             (output, Some(staged.typed), Some(tail))
         } else {
             let Some(output) =
@@ -2981,6 +2990,7 @@ impl ResidentSourceOwner {
             steps: 0,
             before_input: Some(&mut before_input),
             observe_after_first_claim: true,
+            selected_target: true,
         };
         let expected = if let Some(tail) = tail {
             output.renderer.render_reader_tail(tail, &mut lease)?
@@ -3361,6 +3371,7 @@ impl ResidentSourceOwner {
             steps: 0,
             before_input: check_before_input.then_some(&mut check_input),
             observe_after_first_claim: false,
+            selected_target: false,
         };
         let render_started = Instant::now();
         let _typed = renderer.render_output(output, &mut lease)?;
@@ -3450,6 +3461,7 @@ pub struct DevelopmentTargetLease<'a> {
     steps: usize,
     before_input: Option<&'a mut dyn FnMut() -> Result<()>>,
     observe_after_first_claim: bool,
+    selected_target: bool,
 }
 impl DevelopmentTargetLease<'_> {
     pub fn current(&mut self) -> Result<()> {
@@ -3482,7 +3494,7 @@ impl DevelopmentTargetLease<'_> {
         }
         let observed = self.owner.output_observe(self.health, self.end)?;
         #[cfg(feature = "installed-resident-output")]
-        if self.owner.opened_output.is_some() && observed != self.target {
+        if (self.owner.opened_output.is_some() || self.selected_target) && observed != self.target {
             self.owner.foreground_interrupted = true;
         }
         super::resident_output::exact(&observed, &self.target)?;
@@ -3492,6 +3504,9 @@ impl DevelopmentTargetLease<'_> {
             self.current()?;
             if std::mem::take(&mut self.observe_after_first_claim) {
                 let observed = self.owner.output_observe(self.health, self.end)?;
+                if self.selected_target && observed != self.target {
+                    self.owner.foreground_interrupted = true;
+                }
                 super::resident_output::exact(&observed, &self.target)?;
             }
         }
@@ -4640,6 +4655,7 @@ pub(crate) mod tests {
     pub(crate) struct FirstAnswerFixture {
         pub writes: Rc<RefCell<Vec<String>>>,
         pub saved: Option<Rc<RefCell<Vec<String>>>>,
+        pub depart_during_question: bool,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -5552,6 +5568,7 @@ pub(crate) mod tests {
         output: RecordedOutput,
         lose_ack: bool,
         scene: Rc<RefCell<Vec<String>>>,
+        depart: Option<std::path::PathBuf>,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -5570,6 +5587,18 @@ pub(crate) mod tests {
             let typed = super::super::resident_output::development::test_keyboard_text(text, true)
                 .context("selected fixture text does not fit")?;
             if matches!(text, ResidentOutputText::ReaderQuestion { .. }) {
+                if let Some(switch) = self.depart.take() {
+                    lease.step(|_| {
+                        std::fs::write(
+                            switch,
+                            serde_json::to_vec(&[
+                                ConversationId::new_v4(),
+                                ConversationId::new_v4(),
+                            ])?,
+                        )?;
+                        Ok(())
+                    })?;
+                }
                 self.output.render(&typed, lease)?;
                 self.scene.borrow_mut().push(typed.clone());
             } else {
@@ -5619,6 +5648,13 @@ pub(crate) mod tests {
                         },
                         lose_ack: fixture.saved.is_none(),
                         scene: scene.clone(),
+                        depart: fixture.depart_during_question.then(|| {
+                            self.successor
+                                .as_ref()
+                                .unwrap()
+                                .position
+                                .with_file_name("source-switch")
+                        }),
                     }),
                     watch: Box::new(shared_source_submission::SavedScene {
                         scene,

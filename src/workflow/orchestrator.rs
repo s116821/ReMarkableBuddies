@@ -1463,7 +1463,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
         bound_reader: bool,
     ) -> Result<()> {
-        self.workflow.check_request_progress()?;
+        self.answer_progress_check()(&mut self.workflow)?;
         attempt.check_selected()?;
         let installed = self.workflow.uses_installed_reader_history() && attempt.resident_output();
         let stored_answer = if bound_reader {
@@ -1503,7 +1503,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             .context("selected output service health absent")?;
         let mut pin = None;
         let mut claim = None;
-        owner.render_selected_first_output(
+        let staged = owner.render_selected_first_output(
             health,
             page,
             super::resident_output::ResidentOutputText::ReaderQuestion {
@@ -1517,8 +1517,11 @@ impl<M: LLMEngine> Orchestrator<M> {
                 claim = Some(token);
                 Ok(None)
             },
-        )?;
+        );
         drop(pin);
+        if !owner.selected_foreground_interrupted() || health.failed() {
+            staged?;
+        }
         if let Some(token) = claim {
             attempt.accept_selected_first_question(token)?;
         }
@@ -1561,6 +1564,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                             .service_health
                             .as_mut()
                             .context("selected output service health absent")?;
+                        if owner.selected_foreground_interrupted() {
+                            return Ok(());
+                        }
                         return owner.render_selected_first_answer(
                             health,
                             page,
@@ -2114,6 +2120,14 @@ impl<M: LLMEngine> Orchestrator<M> {
         None
     }
 
+    fn answer_progress_check(&self) -> fn(&mut Workflow) -> Result<()> {
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if self.selected_first_answer.is_some() {
+            return Workflow::check_captured_selected_answer_progress;
+        }
+        Workflow::check_request_progress
+    }
+
     fn enrich_answer(
         &mut self,
         attempt: &Attempt,
@@ -2123,8 +2137,9 @@ impl<M: LLMEngine> Orchestrator<M> {
         require_answer: bool,
         prior_history: Option<&str>,
     ) -> Result<Option<crate::memory::QueryResult>> {
+        let progress_check = self.answer_progress_check();
         attempt.check_selected()?;
-        self.workflow.check_request_progress()?;
+        progress_check(&mut self.workflow)?;
         let retrieved = self
             .memory
             .as_ref()
@@ -2142,7 +2157,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             })
             .transpose()?;
         attempt.check_selected()?;
-        self.workflow.check_request_progress()?;
+        progress_check(&mut self.workflow)?;
         use crate::memory::Status;
         if let Some(view) = &retrieved {
             match view.status {
@@ -2180,7 +2195,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &mut || {
                     attempt
                         .model_progress()
-                        .and_then(|_| workflow.check_request_progress())
+                        .and_then(|_| progress_check(workflow))
                 },
                 &mut |engine, progress| {
                     let result = attempt.execute_enrichment(engine, progress, joined);
@@ -2197,7 +2212,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             result.answer = answer?;
             attempt.check_selected()?;
-            self.workflow.check_request_progress()?;
+            progress_check(&mut self.workflow)?;
             return Ok(retrieved);
         }
         result.answer = if let Some(view) = usable.filter(|view| view.selected()) {

@@ -54,6 +54,9 @@ pub(in crate::workflow) fn present(
         .resident_source
         .as_mut()
         .context("selected source owner absent")?;
+    if owner.selected_foreground_interrupted() {
+        return Ok(());
+    }
     let health = workflow
         .service_health
         .as_mut()

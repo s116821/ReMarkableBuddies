@@ -1359,6 +1359,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
             (!follow_up).then(|| crate::workflow::FirstAnswerFixture {
                 writes: visible.clone(),
                 saved: Some(saved.clone()),
+                depart_during_question: false,
             }),
             |observation| ReaderModel {
                 observation,
@@ -1803,6 +1804,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
         Some(crate::workflow::FirstAnswerFixture {
             writes: wrote.clone(),
             saved: None,
+            depart_during_question: false,
         }),
         make_model,
     )
@@ -1898,6 +1900,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
         Some(crate::workflow::FirstAnswerFixture {
             writes: new_writes.clone(),
             saved: None,
+            depart_during_question: false,
         }),
         |observation| ReaderModel {
             follow_up: true,
@@ -2003,6 +2006,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 }
                 return Err(crate::llm::ProviderRefused.into());
             }
+            if call == 2 {
+                return Ok("ANSWER: 4".into());
+            }
             assert_eq!(call, 1);
             let geometry = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
             let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
@@ -2012,12 +2018,13 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         }
     }
 
-    for (fail_at, switch_page, edit_prefix, local_failure) in [
-        (1, false, false, false),
-        (2, false, false, false),
-        (2, true, false, false),
-        (2, false, true, false),
-        (1, false, false, true),
+    for (fail_at, switch_page, edit_prefix, local_failure, depart_during_question) in [
+        (1, false, false, false, false),
+        (2, false, false, false, false),
+        (2, true, false, false, false),
+        (2, false, true, false, false),
+        (1, false, false, true, false),
+        (3, false, false, false, true),
     ] {
         let SharedReaderFixture {
             store,
@@ -2043,8 +2050,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let fixture = crate::workflow::FirstAnswerFixture {
             writes: Default::default(),
             saved: Some(Default::default()),
+            depart_during_question,
         };
-        let failed = crate::workflow::bound_writer_fixture_using(
+        let result = crate::workflow::bound_writer_fixture_using(
             reader,
             policy,
             token,
@@ -2063,12 +2071,16 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 local_failure,
                 provider_calls: provider_calls.clone(),
             },
-        )
-        .expect_err("provider failure was treated as a successful Reader reply");
-        assert_eq!(calls.get(), fail_at);
+        );
+        let expected_calls = fail_at.min(2);
+        assert_eq!(calls.get(), expected_calls);
         assert_eq!(
             provider_calls.get(),
-            if local_failure { fail_at - 1 } else { fail_at }
+            if local_failure {
+                expected_calls - 1
+            } else {
+                expected_calls
+            }
         );
         let target = opened
             .get()
@@ -2083,6 +2095,40 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let records =
             SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+        if depart_during_question {
+            result.context("foreground loss discarded the accepted Reader question")?;
+            let binding = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Binding(binding) => Some(binding),
+                    _ => None,
+                })
+                .context("original Reader binding absent")?;
+            assert_eq!(binding.receipt.observed_page, target);
+            let claim =
+                crate::writer::stage(binding.receipt.operation, "resident-first-scene-output");
+            assert!(store.selected_receipt(&scope, claim)?.is_some());
+            let turns = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [question, answer] = turns.as_slice() else {
+                panic!("expected one retained Reader exchange");
+            };
+            assert_eq!(question.exchange, answer.exchange);
+            assert_eq!(question.text.as_deref(), Some("24 / 6"));
+            assert_eq!(question.outcome, Outcome::Interpreted);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert!(answer.completion.is_none());
+            assert!(fixture.writes.borrow().is_empty());
+            assert!(fixture.saved.as_ref().unwrap().borrow().is_empty());
+            continue;
+        }
+        let failed = result.expect_err("provider failure was treated as a successful Reader reply");
         let context = SelectedAdmission::new(store.clone(), scope.clone())?.context_range(
             &snapshot.token,
             attempt.conversation,
