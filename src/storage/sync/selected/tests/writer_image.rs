@@ -1279,24 +1279,45 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
             panic!("display target has no reopened binding");
         };
         assert_eq!(binding.receipt.source.page, source);
-        let mut turns: Vec<_> = projection
-            .inspect(binding.conversation)?
-            .into_iter()
+        let records = projection.inspect(binding.conversation)?;
+        let mut turns: Vec<_> = records
+            .iter()
             .filter_map(|record| match record {
                 Record::Turn(turn) => Some(turn),
                 _ => None,
             })
             .collect();
         turns.sort_by_key(|turn| turn.sequence);
-        let [user, draft] = turns.as_slice() else {
-            panic!("expected one Writer request and one draft");
+        let [user, normalization, draft] = turns.as_slice() else {
+            panic!("expected an authored request, normalization admission, and draft: {turns:?}");
         };
         assert_eq!(user.role, Role::User);
         assert_eq!(user.mode, Mode::Writer);
+        assert_eq!(user.outcome, Outcome::Interpreted);
         assert_eq!(user.text.as_deref(), Some(REQUEST));
+        assert_eq!(user.id, writer::stage(user.exchange, "user"));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::ResidentCapture(capture)
+            if capture.turn == user.id && capture.before.page == source
+                && user.sources.contains(&capture.id))));
+
+        // Normalization owns its own textless admission, outside the authored exchange.
+        let [preparation, _] = writer::selected::normalization_preparations(user.exchange);
+        assert_eq!(normalization.exchange, preparation);
+        assert_eq!(
+            normalization.id,
+            writer::stage(preparation, "source-normalization")
+        );
+        assert_eq!(normalization.role, Role::User);
+        assert_eq!(normalization.mode, Mode::Writer);
+        assert_eq!(normalization.outcome, Outcome::Prepared);
+        assert!(normalization.text.is_none() && normalization.sources.is_empty());
+
         assert_eq!(draft.role, Role::Assistant);
         assert_eq!(draft.mode, Mode::Writer);
         assert_eq!(draft.exchange, user.exchange);
+        assert_eq!(draft.id, writer::stage(user.exchange, "draft"));
         assert_eq!(draft.outcome, Outcome::Generated);
         assert_eq!(draft.text.as_deref(), Some(markdown.as_str()));
     }
