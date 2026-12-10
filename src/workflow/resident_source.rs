@@ -2088,6 +2088,29 @@ impl ResidentSourceOwner {
         super::resident_output::exact(&self.output_observe(health, end)?, expected)
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn continue_selected_reader_capture(
+        &mut self,
+        health: &mut ServiceHealth,
+        expected: &ReaderFacts,
+        end: Instant,
+    ) -> Result<()> {
+        admitted_progress(end, || self.captured_progress(health))?;
+        if self.selected_foreground_interrupted() {
+            return Ok(());
+        }
+        let observation = self.output_observe(health, end);
+        if self.selected_foreground_interrupted() {
+            return Ok(());
+        }
+        let observed = observation?;
+        if observed.page().document != expected.page().document {
+            self.foreground_interrupted = true;
+            return Ok(());
+        }
+        super::resident_output::exact(&observed, expected)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn return_from_neighbor(
         &mut self,

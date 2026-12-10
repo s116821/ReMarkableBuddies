@@ -1174,6 +1174,7 @@ enum FirstRecognitionTiming {
     CrossAcquisition,
     ExpireParent,
     ChangeTarget,
+    SwitchNotebook,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1196,6 +1197,13 @@ fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> 
 #[test]
 fn installed_selected_first_reader_rejects_a_changed_target_after_recognition() -> Result<()> {
     check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_switching_during_recognition(
+) -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::SwitchNotebook), false, false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1248,7 +1256,11 @@ fn check_installed_selected_first_page(
                 }
                 if let Some(output) = &self.first_question_output {
                     let writes = output.borrow();
-                    if call == 0 {
+                    if call == 0
+                        || self.recognition_timing.is_some_and(|(timing, _)| {
+                            timing == FirstRecognitionTiming::SwitchNotebook
+                        })
+                    {
                         assert!(writes.is_empty());
                     } else {
                         let question = if self.replacement { "16 / 2" } else { "24 / 6" };
@@ -1309,8 +1321,16 @@ fn check_installed_selected_first_page(
                         Instant::now() < acquisition,
                         "first handoff was already late"
                     );
-                    std::thread::sleep(acquisition.saturating_duration_since(Instant::now()));
-                    assert!(Instant::now() >= acquisition);
+                    if timing == FirstRecognitionTiming::SwitchNotebook {
+                        std::fs::write(
+                            self.observation.with_file_name("source-switch"),
+                            serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
+                        )?;
+                        progress()?;
+                    } else {
+                        std::thread::sleep(acquisition.saturating_duration_since(Instant::now()));
+                        assert!(Instant::now() >= acquisition);
+                    }
                     if timing == FirstRecognitionTiming::ChangeTarget {
                         std::fs::write(
                             self.observation
@@ -1716,6 +1736,11 @@ fn check_installed_selected_first_page(
         }
         result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
         assert_eq!(calls.get(), 2);
+        if timing == Some(FirstRecognitionTiming::SwitchNotebook) {
+            let paths = store.paths.clone();
+            drop(store);
+            store = Arc::new(Store::open(paths)?);
+        }
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let binding = snapshot
             .selected_records
@@ -1747,6 +1772,25 @@ fn check_installed_selected_first_page(
                 _ => None,
             })
             .collect::<Vec<_>>();
+        if timing == Some(FirstRecognitionTiming::SwitchNotebook) {
+            assert!(visible.borrow().is_empty());
+            assert!(saved.borrow().is_empty());
+            let [user, answer] = turns.as_slice() else {
+                panic!("expected exactly one exchange in the original notebook");
+            };
+            assert_eq!(user.conversation, binding.conversation);
+            assert_eq!(answer.conversation, binding.conversation);
+            assert_eq!(user.exchange, answer.exchange);
+            assert_eq!(user.role, Role::User);
+            assert_eq!(user.outcome, Outcome::Interpreted);
+            assert_eq!(user.text.as_deref(), Some("24 / 6"));
+            assert!(!user.sources.is_empty());
+            assert_eq!(answer.role, Role::Assistant);
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            assert!(answer.completion.is_none());
+            return Ok(());
+        }
         if follow_up {
             assert_eq!(original, Some(binding.conversation));
             let [first_user, first_answer, user, answer] = turns.as_slice() else {
