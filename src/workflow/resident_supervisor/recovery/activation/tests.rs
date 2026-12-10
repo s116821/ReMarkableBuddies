@@ -27,8 +27,9 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     installed["adapter_sha256"] = json!(hex_digest(
         "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c"
     ));
+    let fixture_digest = [1_u8; 32];
     for key in ["app_sha256", "buddy_unit_sha256", "helper_unit_sha256"] {
-        installed[key] = json!([1_u8; 32]);
+        installed[key] = json!(fixture_digest);
     }
     let mut definition = parse_profile(&serde_json::to_vec(&installed)?)?;
     let firmware = InstalledOutput::expected_firmware(&definition)?;
