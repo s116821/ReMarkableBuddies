@@ -842,8 +842,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                 submit,
             )
         };
-        let resolved = (|| match answer {
-            Ok(answer) => Ok(answer),
+        let opened = self.workflow.opened_submission().is_some();
+        let guard_failure = |error: anyhow::Error, root| {
+            if opened {
+                error.context(OpenedReaderFailureAt { generation, root })
+            } else {
+                error
+            }
+        };
+        result.answer = match answer {
+            Ok(answer) => answer,
             Err(error)
                 if error.is::<crate::llm::ProviderRefused>()
                     || ((source.book.is_none() || marked)
@@ -857,19 +865,23 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .duration_since(UNIX_EPOCH)?
                     .as_millis()
                     .try_into()?;
-                source.require_current(&mut self.workflow)?;
-                let (failed, fact) = evidence.record_provider_failure(
-                    ledger,
-                    crate::writer::stage(attempt.user.exchange, "reader-pdf-provider-failure"),
-                    attempt.user.clone(),
-                    timestamp,
-                )?;
+                source
+                    .require_current(&mut self.workflow)
+                    .map_err(|error| guard_failure(error, evidence.root()))?;
+                let (failed, fact) = evidence
+                    .record_provider_failure(
+                        ledger,
+                        crate::writer::stage(attempt.user.exchange, "reader-pdf-provider-failure"),
+                        attempt.user.clone(),
+                        timestamp,
+                    )
+                    .map_err(|error| guard_failure(error, evidence.root()))?;
                 attempt.user = failed;
                 let current = &mut |ledger: &crate::conversation::Ledger| {
                     evidence.with_current(ledger, || Ok(()))
                 };
-                if self.workflow.opened_submission().is_some() {
-                    return Err(error);
+                if opened {
+                    return Err(guard_failure(error, evidence.root()));
                 }
                 if marked {
                     self.present_ordinary_outcome(
@@ -899,16 +911,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 return Err(error);
             }
-            Err(error) => Err(error),
-        })();
-        let opened = self.workflow.opened_submission().is_some();
-        result.answer = if opened {
-            resolved.with_context(|| OpenedReaderFailureAt {
-                generation,
-                root: evidence.root(),
-            })?
-        } else {
-            resolved?
+            Err(error) => return Err(guard_failure(error, evidence.root())),
         };
         let root = evidence.root();
         let published = (|| {
@@ -923,11 +926,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             attempt.generated_from_pdf(ledger, &mut evidence, result.answer.clone())
         })();
-        if opened {
-            published.context(OpenedReaderFailureAt { generation, root })?;
-        } else {
-            published?;
-        }
+        published.map_err(|error| guard_failure(error, root))?;
         self.place_answer(attempt, result, None, true, &mut |ledger| {
             source.check_file()?;
             evidence.with_current(ledger, || Ok(()))
