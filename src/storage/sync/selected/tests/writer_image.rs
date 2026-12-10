@@ -1269,9 +1269,13 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             submitted: false,
         },
     )?;
+    let clarification =
+        "I couldn't tell what you wanted. Clarify your request on the source page and try again.";
     assert_eq!(
         writes.borrow().as_slice(),
-        [format!("ReMarkableBuddies\n\nQ: {FIRST}\n")]
+        [format!(
+            "ReMarkableBuddies\n\nQ: {FIRST}\n\nA: {clarification}\n"
+        )]
     );
     let paths = store.paths.clone();
     drop(store);
@@ -1294,12 +1298,15 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             _ => None,
         })
         .collect::<Vec<_>>();
-    let [question] = turns.as_slice() else {
+    let [question, reply] = turns.as_slice() else {
         anyhow::bail!("marked question created an unexpected turn");
     };
     assert_eq!(question.role, Role::User);
     assert_eq!(question.outcome, Outcome::Interpreted);
     assert_eq!(question.text.as_deref(), Some(FIRST));
+    assert!(crate::conversation_feedback::is_opened_reply(reply));
+    assert_eq!(reply.text.as_deref(), Some(clarification));
+    assert!(reply.completion.is_none());
     assert!(records
         .iter()
         .any(|record| matches!(record, Record::ResidentCapture(capture)
@@ -1349,9 +1356,10 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             _ => None,
         })
         .collect::<Vec<_>>();
-    let [_, follow_up] = turns.as_slice() else {
-        anyhow::bail!("expected the two marked User turns");
+    let [_, reply, follow_up] = turns.as_slice() else {
+        anyhow::bail!("expected the two marked questions and the first page clarification");
     };
+    assert!(crate::conversation_feedback::is_opened_reply(reply));
     assert_eq!(follow_up.role, Role::User);
     assert_eq!(follow_up.outcome, Outcome::Interpreted);
     assert_eq!(follow_up.text.as_deref(), Some(NEXT));

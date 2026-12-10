@@ -215,9 +215,31 @@ impl<M: LLMEngine> Orchestrator<M> {
                 // A readable question with no usable target has no answer to
                 // generate. Keep the original Capture/Interpret and present
                 // only on a newly opened page that already owns first output.
-                attempt
-                    .interpret_with_selection(&self.ledger, &question, None)
-                    .and_then(|()| self.show_selected_first_question(&mut attempt, &question, None))
+                (|| {
+                    attempt.interpret_with_selection(&self.ledger, &question, None)?;
+                    if let Some(page) = self.selected_first_answer.take() {
+                        let selected = attempt.selected_first_answer()?;
+                        let clarification = selected.retain_first_request_failure(
+                            &page.binding,
+                            AttemptReason::UnclearRequest,
+                        )?;
+                        let (policy, admission) = selected.first_output_admission()?;
+                        if super::selected_resident_reader::feedback::present(
+                            &mut self.workflow,
+                            policy,
+                            admission,
+                            page,
+                            clarification,
+                        )
+                        .is_err()
+                        {
+                            log::debug!(
+                                "Selected Reader clarification retained without page output"
+                            );
+                        }
+                    }
+                    Ok(())
+                })()
             }
         };
         self.selected_first_answer = None;
@@ -1288,11 +1310,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 let preserve_marked_user = fresh.is_some();
                 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-                self.show_selected_first_question(
-                    attempt,
-                    &result.question,
-                    result.resident_about(true),
-                )?;
+                self.show_selected_first_question(attempt, &result)?;
                 let mut memory_view = None;
                 if shared_interpretation
                     || self.memory.is_some()
@@ -1513,8 +1531,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     fn show_selected_first_question(
         &mut self,
         attempt: &mut Attempt,
-        question: &str,
-        about: Option<super::resident_output::ReaderAbout<'_>>,
+        result: &AnalysisResult,
     ) -> Result<()> {
         use anyhow::Context as _;
         let Some(page) = self.selected_first_answer.as_mut() else {
@@ -1537,7 +1554,10 @@ impl<M: LLMEngine> Orchestrator<M> {
         let staged = owner.render_selected_first_output(
             health,
             page,
-            super::resident_output::ResidentOutputText::ReaderQuestion { question, about },
+            super::resident_output::ResidentOutputText::ReaderQuestion {
+                question: &result.question,
+                about: result.resident_about(true),
+            },
             selected.output_deadline()?,
             &mut |target| {
                 let (effect, token) = selected.start_first_question(&binding, target)?;

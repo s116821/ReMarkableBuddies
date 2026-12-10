@@ -3421,28 +3421,15 @@ fn writer_does_not_act_after_departure_at_opening() -> Result<()> {
 
 #[test]
 fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> Result<()> {
-    use SubmissionFailure::{UnclearSelection, UnclearWebIntent};
+    use SubmissionFailure::{ReadableQuestionWithoutSelection, UnclearSelection, UnclearWebIntent};
     check_ordinary_submissions(
-        [(None, UnclearSelection), (None, UnclearWebIntent)]
-            .map(|(mode, failure)| (mode, Submission::Reader, false, false, Some(failure), None)),
-        false,
-        None,
-    )
-}
-
-#[test]
-fn installed_preopened_reader_displays_marked_question_without_answer() -> Result<()> {
-    check_ordinary_submissions(
-        [None, Some(Mode::Reader)].map(|mode| {
-            (
-                mode,
-                Submission::Reader,
-                false,
-                false,
-                Some(SubmissionFailure::ReadableQuestionWithoutSelection),
-                None,
-            )
-        }),
+        [
+            (None, UnclearSelection),
+            (None, UnclearWebIntent),
+            (None, ReadableQuestionWithoutSelection),
+            (Some(Mode::Reader), ReadableQuestionWithoutSelection),
+        ]
+        .map(|(mode, failure)| (mode, Submission::Reader, false, false, Some(failure), None)),
         false,
         None,
     )
@@ -5080,37 +5067,6 @@ fn check_ordinary_submissions(
                 1
             );
             assert_eq!(writes.last(), Some(&expected));
-        } else if matches!(
-            failure,
-            Some(SubmissionFailure::ReadableQuestionWithoutSelection)
-        ) {
-            result?;
-            assert_eq!(steps.get() - usize::from(!writer_enabled), 1);
-            let turns: Vec<_> = records
-                .iter()
-                .filter_map(|record| match record {
-                    Record::Turn(turn) => Some(turn),
-                    _ => None,
-                })
-                .collect();
-            let [user] = turns.as_slice() else {
-                anyhow::bail!("Expected exactly one retained question and no reply");
-            };
-            assert_eq!(user.role, Role::User);
-            assert_eq!(user.outcome, Outcome::Interpreted);
-            assert_eq!(user.text.as_deref(), Some("Explain this?"));
-            let [source] = user.sources.as_slice() else {
-                anyhow::bail!("Expected one retained original capture");
-            };
-            let source = ledger.stored_resident_images(*source)?;
-            assert_eq!(source.evidence.before.page, page);
-            assert_eq!(
-                source_digest.borrow().as_deref(),
-                Some(crate::storage::digest(&source.original_png).as_str())
-            );
-            let rendered = written.borrow().concat();
-            assert_eq!(rendered.matches("Q: Explain this?").count(), 1);
-            assert!(!rendered.lines().any(|line| line.starts_with("A:")));
         } else if switch_page || refuse {
             if refuse {
                 assert!(result.is_err(), "{result:?}");
@@ -5137,7 +5093,38 @@ fn check_ordinary_submissions(
                     } else {
                         "I couldn't tell what you wanted. Clarify your request on the source page and try again."
                     };
-                    (None, message)
+                    let request = if matches!(
+                        failure,
+                        Some(SubmissionFailure::ReadableQuestionWithoutSelection)
+                    ) {
+                        let user = records
+                            .iter()
+                            .find_map(|record| match record {
+                                Record::Turn(turn)
+                                    if turn.role == Role::User
+                                        && turn.text.as_deref() == Some("Explain this?") =>
+                                {
+                                    Some(turn)
+                                }
+                                _ => None,
+                            })
+                            .context("Readable question was discarded")?;
+                        let [source] = user.sources.as_slice() else {
+                            anyhow::bail!("Expected the retained source of the readable question");
+                        };
+                        let source = ledger.stored_resident_images(*source)?;
+                        assert_eq!(
+                            source_digest.borrow().as_deref(),
+                            Some(crate::storage::digest(&source.original_png).as_str())
+                        );
+                        assert!(!records.iter().any(|record| matches!(
+                            record, Record::Receipt(receipt) if receipt.marked_question.is_some()
+                        )));
+                        Some("Explain this?")
+                    } else {
+                        None
+                    };
+                    (request, message)
                 }
                 (false, None) if readback_fault.is_some() => {
                     assert!(format!("{:#}", result.as_ref().unwrap_err())

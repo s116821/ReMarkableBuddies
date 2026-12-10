@@ -4983,12 +4983,6 @@ pub(crate) mod tests {
                         "idle save was not consumed"
                     );
                 } else {
-                    let writes = fixture.writes.borrow();
-                    assert!(matches!(
-                        writes.as_slice(),
-                        [text] if text.lines().any(|line| line.starts_with("Q: "))
-                            && text.lines().all(|line| !line.starts_with("A: "))
-                    ));
                     assert!(workflow
                         .resident_source
                         .as_ref()
@@ -5831,7 +5825,7 @@ pub(crate) mod tests {
             runtime: &RuntimeIdentity,
             target: &ReaderFacts,
             binding: &crate::conversation::BindingReceipt,
-            _text: ResidentOutputText<'_>,
+            text: ResidentOutputText<'_>,
         ) -> Result<Option<crate::workflow::resident_output::SelectedFirstRenderer>> {
             let Some(fixture) = &self.selected_first_answer else {
                 return Ok(None);
@@ -5853,7 +5847,9 @@ pub(crate) mod tests {
                             pages: None,
                             target: target.page(),
                         },
-                        lose_ack: fixture.saved.is_none(),
+                        // A terminal clarification has no answer-save watcher.
+                        lose_ack: fixture.saved.is_none()
+                            && !matches!(text, ResidentOutputText::Plain(_)),
                         scene: scene.clone(),
                         depart: fixture.depart_during_question.then(|| {
                             self.successor
