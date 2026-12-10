@@ -7,6 +7,52 @@ use crate::workflow::{
 };
 use remarkable_open_sdk::{native_adapter::InsertAfter, navigation::LogicalDirection, PageKey};
 
+fn stock_predecessor(
+    data: &std::path::Path,
+    source: &ReaderFacts,
+    backend: &dyn ResidentOutputBackend,
+    history: &[BindingReceipt],
+) -> Result<Option<StoredUuid>> {
+    use crate::device::stock_notebook::retained_operation;
+
+    let mut previous = None;
+    let mut unmatched = history.iter().collect::<Vec<_>>();
+    while let Some(claim) = retained_operation(data, source, previous)? {
+        let operation = claim.context("historical stock append claim has no operation")?;
+        let index = unmatched
+            .iter()
+            .position(|receipt| receipt.operation == operation)
+            .context("shared Reader stock append has no matching selected binding")?;
+        let receipt = unmatched.swap_remove(index);
+        let target = receipt.observed_page;
+        ensure!(
+            receipt.evidence_origin == "installed-native-guarded-v1"
+                && receipt.acquisition.is_inserted()
+                && receipt.observed_document.as_bytes() == source.page().document.as_bytes()
+                && receipt.expected_order.last() == Some(&receipt.source.page)
+                && receipt
+                    .observed_order
+                    .strip_prefix(receipt.expected_order.as_slice())
+                    == Some(&[target])
+                && !source
+                    .order()
+                    .iter()
+                    .any(|page| page.as_bytes() == target.as_bytes()),
+            "historical stock append does not identify a missing Buddy page"
+        );
+        ensure!(
+            backend.confirms_notebook_page_deleted(source, target)?,
+            "deletion of the prior Buddy page could not be verified"
+        );
+        previous = Some(target);
+    }
+    ensure!(
+        unmatched.is_empty(),
+        "shared Reader source has selected bindings without matching stock claims"
+    );
+    Ok(previous)
+}
+
 impl ResidentSourceOwner {
     pub(in crate::workflow) fn first_page_attempt(
         &self,
@@ -45,12 +91,14 @@ impl ResidentSourceOwner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::workflow) fn open_selected_first_page(
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn ResidentOutputBackend,
         capture: &ResidentSourceCapture,
         end: Instant,
+        history: &[BindingReceipt],
         identify: impl Fn(StoredUuid) -> OperationId,
         mut before_effect: impl FnMut(StoredUuid, Option<StoredUuid>) -> Result<()>,
     ) -> Result<(ReaderFacts, BindingReceipt)> {
@@ -59,7 +107,10 @@ impl ResidentSourceOwner {
             self.installed_output_selected() && self.captured_source.as_ref() == Some(source),
             "selected opening requires its current installed source"
         );
-        self.require_no_stock_first_page_attempt(source)?;
+        let stock = backend.uses_stock_notebook_navigation()?;
+        if !stock {
+            self.require_no_stock_first_page_attempt(source)?;
+        }
         let prior = self.first_page_attempt(source)?;
         self.selection.current(end)?;
         let end = end.min(self.check_source_delivery(health)?);
@@ -103,7 +154,7 @@ impl ResidentSourceOwner {
             );
             Ok(())
         };
-        if backend.uses_stock_notebook_navigation()? {
+        if stock {
             let data = self.store.paths.data.clone();
             ensure!(
                 prior.is_none(),
@@ -113,6 +164,7 @@ impl ResidentSourceOwner {
                 source.order().len() <= 16 && source.order().last() == Some(&source.page().page),
                 "shared stock append requires a verified final page within the installed bound"
             );
+            let after_deleted = stock_predecessor(&data, source, backend, history)?;
             let conversation = StoredUuid::new_v4();
             let operation = stored(identify(conversation).0);
             before_effect(operation, None)?;
@@ -121,7 +173,7 @@ impl ResidentSourceOwner {
                 backend,
                 StockAppendSource {
                     facts: source,
-                    after_deleted: None,
+                    after_deleted,
                     operation: Some(operation),
                 },
                 &data,

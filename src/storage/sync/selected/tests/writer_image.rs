@@ -1153,7 +1153,13 @@ fn shared_reader_fixture() -> Result<SharedReaderFixture> {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
-    check_installed_selected_first_page(None)
+    check_installed_selected_first_page(None, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_reader_replaces_only_a_confirmed_deleted_stock_page() -> Result<()> {
+    check_installed_selected_first_page(None, true)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1167,23 +1173,26 @@ enum FirstRecognitionTiming {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_first_reader_uses_the_original_parent_after_recognition() -> Result<()> {
-    check_installed_selected_first_page(Some(FirstRecognitionTiming::CrossAcquisition))
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::CrossAcquisition), false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> Result<()> {
-    check_installed_selected_first_page(Some(FirstRecognitionTiming::ExpireParent))
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ExpireParent), false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_first_reader_rejects_a_changed_target_after_recognition() -> Result<()> {
-    check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget))
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget), false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -> Result<()> {
+fn check_installed_selected_first_page(
+    timing: Option<FirstRecognitionTiming>,
+    replace_stock: bool,
+) -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
 
     struct ReaderModel {
@@ -1191,6 +1200,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
         calls: std::rc::Rc<std::cell::Cell<usize>>,
         selected: std::rc::Rc<std::cell::Cell<Option<Uuid>>>,
         follow_up: bool,
+        replacement: bool,
         recognition_timing: Option<(FirstRecognitionTiming, Instant)>,
         prior_outcome: Outcome,
         parts: Vec<String>,
@@ -1223,6 +1233,13 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                     assert_eq!(observed, expected);
                 } else {
                     self.selected.set(Some(observed));
+                }
+                if self.replacement {
+                    assert!(!self.parts.iter().any(|part| {
+                        part.contains("PRIOR_CONVERSATION: ")
+                            || part.contains("24 / 6")
+                            || part.contains("About: arithmetic\n4")
+                    }));
                 }
                 if self.follow_up {
                     let transcript = self
@@ -1282,11 +1299,17 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                     start.elapsed()
                 );
             }
-            let answer = if self.follow_up { "8" } else { "4" };
+            let answer = if self.follow_up || self.replacement {
+                "8"
+            } else {
+                "4"
+            };
             Ok(match call {
                 0 => {
                     let question = if self.follow_up {
                         "double that"
+                    } else if self.replacement {
+                        "16 / 2"
                     } else {
                         "24 / 6"
                     };
@@ -1302,7 +1325,10 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
         }
     }
 
-    for confirms_append in [true, false].into_iter().filter(|_| timing.is_none()) {
+    for confirms_append in [true, false]
+        .into_iter()
+        .filter(|confirms| timing.is_none() && (!replace_stock || *confirms))
+    {
         let SharedReaderFixture {
             mut store,
             document,
@@ -1343,6 +1369,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                 crate::workflow::StockFirstFixture {
                     target,
                     confirms_append,
+                    deleted_page: None,
                 },
                 Some(crate::workflow::FirstAnswerFixture {
                     writes: writes.clone(),
@@ -1353,6 +1380,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                     calls: calls.clone(),
                     selected: selected.clone(),
                     follow_up: false,
+                    replacement: false,
                     recognition_timing: None,
                     prior_outcome: Outcome::Completed,
                     parts: Vec::new(),
@@ -1365,7 +1393,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                 let expected = if round == 0 {
                     "resident output source/order changed"
                 } else {
-                    "already has stock append work"
+                    "no matching selected binding"
                 };
                 assert!(format!("{error:#}").contains(expected), "{error:#}");
             }
@@ -1418,6 +1446,115 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                     if turn.role == Role::Assistant
                         && turn.outcome == Outcome::Completed
                         && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == target))));
+                if replace_stock {
+                    let old_conversation = binding.conversation;
+                    let original_records = serde_json::to_value(&records)?;
+                    let replacement = Uuid::new_v4();
+                    for deleted_page in [None, Some(target)] {
+                        let reader =
+                            Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+                        let (policy, token) = ReaderPreferences::from_binding(
+                            store.clone(),
+                            path.clone(),
+                            &reader,
+                            Instant::now(),
+                            group_binding.clone(),
+                            |_| panic!("unexpected transport"),
+                        )?;
+                        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+                        let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                        let result = crate::workflow::stock_first_fixture(
+                            reader,
+                            policy,
+                            token,
+                            document,
+                            &original_order,
+                            crate::workflow::StockFirstFixture {
+                                target: replacement,
+                                confirms_append: true,
+                                deleted_page,
+                            },
+                            Some(crate::workflow::FirstAnswerFixture {
+                                writes: writes.clone(),
+                                saved: Some(Default::default()),
+                            }),
+                            |observation| ReaderModel {
+                                observation,
+                                calls: calls.clone(),
+                                selected: std::rc::Rc::new(std::cell::Cell::new(Some(replacement))),
+                                follow_up: false,
+                                replacement: true,
+                                recognition_timing: None,
+                                prior_outcome: Outcome::Completed,
+                                parts: Vec::new(),
+                            },
+                        );
+                        if deleted_page.is_some() {
+                            result.context(
+                                "open a new selected conversation after confirmed deletion",
+                            )?;
+                            assert_eq!(calls.get(), 2);
+                            assert_eq!(
+                                writes.borrow().as_slice(),
+                                ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 16 / 2\n\nA: 8\n"]
+                            );
+                        } else {
+                            let error = result.expect_err("absence alone admitted a replacement");
+                            assert!(
+                                format!("{error:#}").contains("deletion of the prior Buddy page"),
+                                "{error:#}"
+                            );
+                            assert_eq!(calls.get(), 0);
+                            assert!(writes.borrow().is_empty());
+                            assert_eq!(
+                                store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+                                snapshot.token
+                            );
+                            assert_eq!(
+                                crate::device::stock_notebook::retained_operation(
+                                    &store.paths.data,
+                                    &facts,
+                                    Some(target)
+                                )?,
+                                None
+                            );
+                        }
+                    }
+                    let paths = store.paths.clone();
+                    drop(store);
+                    let store = Store::open(paths)?;
+                    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                    let Some((_, Some(Record::Binding(new_binding)))) = projection.head(
+                        crate::storage::Namespace::Conversation,
+                        Ledger::binding_id(document, replacement),
+                    ) else {
+                        panic!("replacement binding absent after reopening");
+                    };
+                    assert_ne!(new_binding.conversation, old_conversation);
+                    assert_eq!(
+                        crate::device::stock_notebook::retained_operation(
+                            &store.paths.data,
+                            &facts,
+                            Some(target)
+                        )?,
+                        Some(Some(new_binding.receipt.operation))
+                    );
+                    assert_eq!(
+                        serde_json::to_value(projection.inspect(old_conversation)?)?,
+                        original_records
+                    );
+                    let new_records = projection.inspect(new_binding.conversation)?;
+                    let texts = new_records
+                        .iter()
+                        .filter_map(|record| match record {
+                            Record::Turn(turn) => turn.text.as_deref(),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(texts, ["16 / 2", "About: arithmetic\n8"]);
+                    return Ok(());
+                }
             } else {
                 assert_eq!(calls.get(), 0);
                 assert!(writes.borrow().is_empty());
@@ -1478,6 +1615,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                 calls: calls.clone(),
                 selected: observed.clone(),
                 follow_up,
+                replacement: false,
                 recognition_timing,
                 prior_outcome: Outcome::Completed,
                 parts: Vec::new(),
@@ -1682,6 +1820,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
             calls: calls.clone(),
             selected: middle_observed.clone(),
             follow_up: false,
+            replacement: false,
             recognition_timing: None,
             prior_outcome: Outcome::Completed,
             parts: Vec::new(),
@@ -1733,6 +1872,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                 calls: calls.clone(),
                 selected: observed.clone(),
                 follow_up: false,
+                replacement: false,
                 recognition_timing: None,
                 prior_outcome: Outcome::Completed,
                 parts: Vec::new(),
@@ -1799,6 +1939,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
             calls: calls.clone(),
             selected: selected.clone(),
             follow_up: false,
+            replacement: false,
             recognition_timing: None,
             prior_outcome: Outcome::Completed,
             parts: Vec::new(),
@@ -1847,6 +1988,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
             calls: calls.clone(),
             selected: selected.clone(),
             follow_up: false,
+            replacement: false,
             recognition_timing: None,
             prior_outcome: Outcome::Completed,
             parts: Vec::new(),
@@ -1885,6 +2027,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
         calls: calls.clone(),
         selected: selected.clone(),
         follow_up: false,
+        replacement: false,
         recognition_timing: None,
         prior_outcome: Outcome::Completed,
         parts: Vec::new(),
