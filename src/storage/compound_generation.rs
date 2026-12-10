@@ -409,6 +409,7 @@ impl Store {
                 mode_handles: 0,
                 legacy_publisher_handles: 0,
                 local_domain_handles: 0,
+                selected_effect_pins: Default::default(),
             }),
             wake: Mutex::new(None),
             selected_checkpoint: std::sync::RwLock::new(()),

@@ -13,6 +13,8 @@ pub use retained::RetainedCommit;
 mod publication_tests;
 use super::*;
 type ValidatedManifest = (Manifest, Vec<(Envelope, String)>);
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use publication::SelectedEffectPin;
 pub use publication::{SelectionChange, SelectionPublication};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

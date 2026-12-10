@@ -156,6 +156,14 @@ pub(in crate::workflow) fn open_using(
 }
 
 impl Opened {
+    pub(super) fn first(binding: SelectedBindingCandidate, target: ReaderFacts) -> Self {
+        Self {
+            binding,
+            target,
+            history: None,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::workflow) fn receive(
         &self,
@@ -295,6 +303,10 @@ impl Opened {
         ensure!(reply.len() <= 8192, "selected source intent exceeds bound");
         match parse_source_submission(&reply)? {
             (SourceIntent::WriterCurrentPage { request }, guidance) => {
+                ensure!(
+                    policy.config().admits_writer(false),
+                    "selected Writer disabled"
+                );
                 crate::writer::validate_request(&request)?;
                 Ok(Intent::Writer { request, guidance })
             }

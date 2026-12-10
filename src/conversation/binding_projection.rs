@@ -157,6 +157,215 @@ impl SelectedAdmission {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl SelectedAdmission {
+    /// The current winner owns no existing association for this source. This
+    /// check is admission only; the resident journal and fresh observations
+    /// separately determine what may happen on the tablet.
+    pub(crate) fn selected_first_page_locked(
+        &self,
+        store: &crate::storage::Store,
+        token: &SelectionToken,
+        source: (Uuid, Uuid),
+        neighbor: Option<Uuid>,
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+    ) -> Result<(SelectedSnapshot, SelectedDomainProjection)> {
+        use anyhow::Context;
+        let (document, page) = source;
+
+        ensure!(
+            self.uses_store_ref(store)
+                && token.scope() == self.scope()
+                && crate::memory::catalog::document_key(document)? == self.scope().key_sha256,
+            "foreign selected first page"
+        );
+        let snapshot = store
+            .selected_snapshot_with_budget(self.scope(), crate::storage::MAX_ITEMS, reads)?
+            .context("selected first-page document absent")?
+            .snapshot;
+        ensure!(
+            &snapshot.token == token,
+            "selected first-page document changed"
+        );
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        ensure!(
+            projection
+                .head(Namespace::Conversation, Ledger::binding_id(document, page))
+                .is_none(),
+            "selected first-page source has a binding head"
+        );
+        if let Some(neighbor) = neighbor {
+            ensure!(
+                projection
+                    .head(
+                        Namespace::Conversation,
+                        Ledger::binding_id(document, neighbor)
+                    )
+                    .is_none(),
+                "selected first-page neighbor has a binding head"
+            );
+        }
+        for envelope in snapshot.selected_records.iter().filter(|record| {
+            record.namespace == Namespace::Conversation
+                && record.kind == crate::storage::Kind::Value
+                && record.payload["record_kind"] == "binding"
+        }) {
+            if let Record::Binding(binding) = Ledger::decode(envelope)? {
+                ensure!(
+                    binding.receipt.source.document != document
+                        || binding.receipt.source.page != page,
+                    "selected source already owns a conversation page"
+                );
+            }
+        }
+        super::reader_uncertainty::validate_document_with_reads(
+            store,
+            &snapshot,
+            document,
+            None,
+            Some(reads),
+        )?;
+        Ok((snapshot, projection))
+    }
+
+    pub(crate) fn publish_first_page_locked(
+        &self,
+        store: &crate::storage::Store,
+        token: &SelectionToken,
+        receipt: BindingReceipt,
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SelectedBindingCandidate> {
+        use super::{pending, Acknowledgment, Binding, Receipt, Root, SCHEMA};
+        use crate::storage::{Envelope, Kind, FORMAT};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        Ledger::validate_binding_receipt(&receipt)?;
+        ensure!(
+            receipt.acquisition.is_inserted()
+                && receipt.evidence_origin == "installed-native-guarded-v1",
+            "selected first page lacks verified insertion evidence"
+        );
+        let neighbor = receipt
+            .expected_order
+            .windows(2)
+            .find_map(|pair| (pair[0] == receipt.source.page).then_some(pair[1]));
+        let (snapshot, projection) = self.selected_first_page_locked(
+            store,
+            token,
+            (receipt.source.document, receipt.source.page),
+            neighbor,
+            reads,
+        )?;
+        let operation = receipt.operation;
+        let conversation = receipt.conversation;
+        let id = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+        ensure!(
+            [conversation, id, Ledger::receipt_id(operation)]
+                .iter()
+                .all(|id| projection.head(Namespace::Conversation, *id).is_none()),
+            "selected first-page identity already exists"
+        );
+        let record = |record_id: Uuid, record: Record| -> Result<Envelope> {
+            let envelope = Envelope {
+                envelope_version: FORMAT,
+                namespace: Namespace::Conversation,
+                domain_schema_version: SCHEMA,
+                record_id,
+                revision_id: Uuid::new_v5(
+                    &operation,
+                    format!("first-page-revision:{record_id}").as_bytes(),
+                ),
+                operation_id: Uuid::new_v5(
+                    &operation,
+                    format!("first-page-record:{record_id}").as_bytes(),
+                ),
+                actor_id: store.actor_id,
+                parents: BTreeSet::new(),
+                kind: Kind::Value,
+                payload: serde_json::to_value(record)?,
+                media_descriptors: vec![],
+            };
+            Ledger::decode(&envelope)?;
+            Ok(envelope)
+        };
+        let root = record(
+            conversation,
+            Record::Root(Root {
+                id: conversation,
+                next_sequence: 0,
+                binding: Some(id),
+                created_ms: receipt.observed_ms,
+                updated_ms: receipt.observed_ms,
+            }),
+        )?;
+        let binding = record(
+            id,
+            Record::Binding(Binding {
+                id,
+                conversation,
+                receipt: receipt.clone(),
+            }),
+        )?;
+        let root_revision = root.revision_id;
+        let binding_revision = binding.revision_id;
+        let original = record(
+            Ledger::receipt_id(operation),
+            Record::Receipt(Receipt {
+                fingerprint: Ledger::fingerprint(&(
+                    "selected-first-page-v1",
+                    token.selection_sha256(),
+                    &receipt,
+                ))?,
+                acknowledgment: Acknowledgment {
+                    operation,
+                    conversation,
+                    records: vec![conversation, id],
+                    applied_root_revision: root_revision,
+                    binding: Some(id),
+                },
+                admitted_intent: None,
+                marked_question: None,
+            }),
+        )?;
+        let addition = vec![root, binding, original];
+        let mut records = snapshot.selected_records;
+        records.extend_from_slice(&addition);
+        let mut references = snapshot.transaction.selected.records;
+        let pins = addition
+            .iter()
+            .map(pending::pin)
+            .collect::<Result<Vec<_>>>()?;
+        references.extend(pins.iter().map(|pin| pin.object.clone()));
+        SelectedDomainProjection::from_mixed_records(&records, &references, self.scope())?
+            .inspect(conversation)?;
+        let published = store.commit_selected_guarded(
+            token,
+            operation,
+            addition,
+            BTreeMap::new(),
+            reads,
+            &[],
+            check,
+        )?;
+        ensure!(
+            !published.replayed
+                && pins.iter().all(|pin| published
+                    .transaction
+                    .selected
+                    .records
+                    .contains(&pin.object)),
+            "selected first-page publication is not fresh"
+        );
+        Ok(SelectedBindingCandidate {
+            selection: published.token,
+            root_revision,
+            binding_revision,
+            receipt,
+        })
+    }
+}
+
 fn inspect(
     snapshot: &SelectedSnapshot,
     conversation: Uuid,

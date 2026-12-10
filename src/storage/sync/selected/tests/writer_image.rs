@@ -957,7 +957,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             policy,
             token.clone(),
             f.document,
-            [source, target],
+            &[source, target],
             (request != Request::Unconfirmed, after_navigation),
             |observed| InstalledModel {
                 observed,
@@ -1085,5 +1085,481 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         };
         assert_eq!(binding.binding_revision(), binding_revision);
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
+    use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
+
+    struct ReaderModel {
+        observation: PathBuf,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        selected: std::rc::Rc<std::cell::Cell<Option<Uuid>>>,
+        follow_up: bool,
+        parts: Vec<String>,
+    }
+    impl LLMEngine for ReaderModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn add_text_content(&mut self, text: &str) {
+            self.parts.push(text.into());
+        }
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {
+            self.parts.clear();
+        }
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                let observed = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
+                if let Some(expected) = self.selected.get() {
+                    assert_eq!(observed, expected);
+                } else {
+                    self.selected.set(Some(observed));
+                }
+                if self.follow_up {
+                    let transcript = self
+                        .parts
+                        .iter()
+                        .filter_map(|part| {
+                            part.split_once("PRIOR_CONVERSATION: ")
+                                .map(|(_, history)| history)
+                        })
+                        .collect::<Vec<_>>();
+                    let [history] = transcript.as_slice() else {
+                        panic!("prior transcript absent or duplicated");
+                    };
+                    let turns: Vec<serde_json::Value> = serde_json::from_str(history)?;
+                    assert_eq!(
+                        turns
+                            .iter()
+                            .filter(|turn| turn["text"] == "About: arithmetic\n4")
+                            .count(),
+                        1
+                    );
+                }
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            let answer = if self.follow_up { "8" } else { "4" };
+            Ok(match call {
+                0 => {
+                    let question = if self.follow_up {
+                        "double that"
+                    } else {
+                        "24 / 6"
+                    };
+                    let target = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+                    json!({"intent":"reader","reading":format!(
+                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{target}\n{web}\n---\nANSWER: Deferred"
+                    )}).to_string()
+                }
+                1 => format!("ANSWER: {answer}"),
+                _ => panic!("multiple model submissions"),
+            })
+        }
+    }
+
+    struct Setup {
+        store: Arc<Store>,
+        document: Uuid,
+        group_binding: Binding,
+        storage: Fixture,
+        scope: SelectionScope,
+        path: PathBuf,
+    }
+    let setup = || -> Result<Setup> {
+        let mut f = CorrectionFixture::new();
+        crate::storage::target_generation::prepare(
+            Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+            &digest(b"selected first page fixture"),
+            crate::storage::target_generation::BaseKind::CompoundSelected,
+            |_| Ok(()),
+        )?;
+        let identity = catalog::Identity {
+            group: f.binding.group,
+            profile: f.owner.profile,
+            binding_sha256: f.binding.digest.clone(),
+        };
+        let owner = catalog::Owner::Document {
+            document: f.document,
+        };
+        let scope = identity.aggregate_scope(&owner)?;
+        let genesis = f
+            .engine(&f.a)
+            .refresh_root_catalog(&mut 32)?
+            .unwrap()
+            .root_sha;
+        drop(fixture_defer_pending_for_worker(
+            f.a.clone(),
+            scope.clone(),
+            f.document,
+            genesis_base(&genesis, &scope.key_sha256),
+        ));
+        super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+        let path = f.storage.0.join("shared-reader.json");
+        let settings = json!({"reader_enabled":true,"writer_enabled":false});
+        files::atomic_json(
+            &path,
+            &json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings}),
+        )?;
+        preference_command::set_fixture_preference(
+            f.a.clone(),
+            &path,
+            f.binding.clone(),
+            &f.wire,
+            json!({"product_settings":settings}),
+        )?;
+        Ok(Setup {
+            store: f.a,
+            document: f.document,
+            group_binding: f.binding,
+            storage: f.storage,
+            scope,
+            path,
+        })
+    };
+    let Setup {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = setup()?;
+
+    let source = Uuid::new_v4();
+    let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let mut pages = vec![source];
+    let mut original = None;
+    for follow_up in [false, true] {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        crate::workflow::bound_writer_fixture(
+            reader,
+            policy,
+            token,
+            document,
+            &pages,
+            (true, None),
+            |observation| ReaderModel {
+                observation,
+                calls: calls.clone(),
+                selected: observed.clone(),
+                follow_up,
+                parts: Vec::new(),
+            },
+        )
+        .with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
+        assert_eq!(calls.get(), 2);
+        let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        let binding = snapshot
+            .selected_records
+            .iter()
+            .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                Record::Binding(binding) if binding.receipt.source.page == source => Some(binding),
+                _ => None,
+            })
+            .context("inserted shared binding absent")?;
+        let target = observed.get().context("never observed selected target")?;
+        assert_eq!(binding.receipt.expected_order, [source]);
+        assert_eq!(binding.receipt.observed_order, [source, target]);
+        assert_eq!(binding.receipt.observed_page, target);
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("expected one resident insertion");
+        };
+        assert_eq!(attempt.conversation, binding.conversation);
+        assert_eq!(
+            binding.receipt.operation.as_bytes(),
+            attempt.request.frame().operation.0.as_bytes()
+        );
+        let records =
+            SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(binding.conversation)?;
+        let turns = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if follow_up {
+            assert_eq!(original, Some(binding.conversation));
+            let [first_user, first_answer, user, answer] = turns.as_slice() else {
+                panic!("expected two exchanges");
+            };
+            assert_eq!(first_user.exchange, first_answer.exchange);
+            assert_eq!(user.exchange, answer.exchange);
+            assert_eq!(user.text.as_deref(), Some("double that"));
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
+        } else {
+            let [user, answer] = turns.as_slice() else {
+                panic!("expected first exchange");
+            };
+            assert_eq!(user.role, Role::User);
+            assert_eq!(user.text.as_deref(), Some("24 / 6"));
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            original = Some(binding.conversation);
+            pages.push(target);
+            let paths = store.paths.clone();
+            drop(store);
+            store = Arc::new(Store::open(paths)?);
+        }
+    }
+    let middle = Uuid::new_v4();
+    let target = observed.get().context("first target absent")?;
+    let prior_order = [middle, source, target];
+    let middle_observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let race_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let race = {
+        let reader = reader.clone();
+        let token = token.clone();
+        let race_seen = race_seen.clone();
+        move || {
+            reader.fixture_require_idle_gate()?;
+            let snapshot = reader
+                .writer_store()
+                .selected_snapshot(token.scope(), MAX_ITEMS)?
+                .unwrap();
+            let mut manifest = snapshot.transaction.selected;
+            manifest.transaction_id = Uuid::new_v4();
+            let competing = crate::storage::selection::SelectionChange {
+                operation: Uuid::new_v4(),
+                accepted_base_sha256: digest(b"competing selected activation"),
+                selected: manifest,
+                retained: vec![],
+            };
+            let error = reader
+                .activate(&token, competing, BTreeMap::new())
+                .map(|_| ())
+                .expect_err("effect pin allowed a selection replacement");
+            assert!(
+                format!("{error:#}").contains("active native effect"),
+                "{error:#}"
+            );
+            race_seen.set(true);
+            Ok(())
+        }
+    };
+    crate::workflow::bound_writer_fixture(
+        reader,
+        policy,
+        token,
+        document,
+        &prior_order,
+        (true, Some(Box::new(race))),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: middle_observed.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    )
+    .context("middle insertion while selection replacement is attempted")?;
+    assert_eq!(calls.get(), 2);
+    assert!(race_seen.get());
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let middle_binding = snapshot
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+            Record::Binding(binding) if binding.receipt.source.page == middle => Some(binding),
+            _ => None,
+        })
+        .context("middle insertion binding absent")?;
+    assert_eq!(middle_binding.receipt.expected_order, prior_order);
+    assert_eq!(
+        middle_binding.receipt.observed_order,
+        [middle, middle_observed.get().unwrap(), source, target]
+    );
+
+    // The notebook now has an independent ordinary source. An unresolved
+    // insertion on it must never publish a binding or be sent a second time.
+    let uncertain_source = Uuid::new_v4();
+    let mut uncertain_order = vec![uncertain_source];
+    let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
+    for _ in 0..2 {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        crate::workflow::bound_writer_fixture(
+            reader,
+            policy,
+            token,
+            document,
+            &uncertain_order,
+            (false, None),
+            |observation| ReaderModel {
+                observation,
+                calls: calls.clone(),
+                selected: observed.clone(),
+                follow_up: false,
+                parts: Vec::new(),
+            },
+        )
+        .with_context(|| {
+            format!(
+                "uncertain insertion with source order of {} pages",
+                uncertain_order.len()
+            )
+        })?;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+            accepted
+        );
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        assert_eq!(attempts.len(), 3);
+        if uncertain_order.len() == 1 {
+            use remarkable_open_sdk::native_adapter::{Command, Message};
+            let Message::Request(Command::InsertAfter(insertion)) =
+                &attempts.last().unwrap().request.frame().message
+            else {
+                panic!("unknown insertion attempt missing");
+            };
+            uncertain_order.push(Uuid::from_bytes(*insertion.target.as_bytes()));
+        }
+    }
+
+    drop((store, storage));
+    let Setup {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = setup()?;
+    let recovery_source = Uuid::new_v4();
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let fail_publication = {
+        let store = store.clone();
+        move || store.set_fault(crate::storage::Fault::BeforeActivation)
+    };
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let selected = std::rc::Rc::new(std::cell::Cell::new(None));
+    let failed = crate::workflow::bound_writer_fixture(
+        reader,
+        policy,
+        token.clone(),
+        document,
+        &[recovery_source],
+        (true, Some(Box::new(fail_publication))),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: selected.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    );
+    let error = failed.expect_err("binding publication fault was ignored");
+    assert!(
+        format!("{error:#}").contains("injected storage interruption"),
+        "{error:#}"
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+        token
+    );
+    let attempts = crate::workflow::resident_client::attempts(&store)?;
+    let acknowledged = attempts.last().context("acknowledged insertion absent")?;
+    let Some(remarkable_open_sdk::native_adapter::Reply::InsertionObserved { target, .. }) =
+        &acknowledged.reply
+    else {
+        panic!("binding publication fault discarded the native acknowledgment");
+    };
+    let recovery_target = Uuid::from_bytes(*target.page.as_bytes());
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, recovered_token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path,
+        &reader,
+        Instant::now(),
+        group_binding,
+        |_| panic!("unexpected transport"),
+    )?;
+    assert_eq!(recovered_token, token);
+    crate::workflow::bound_writer_fixture(
+        reader.clone(),
+        policy,
+        recovered_token,
+        document,
+        &[recovery_source, recovery_target],
+        (true, None),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: selected.clone(),
+            follow_up: false,
+            parts: Vec::new(),
+        },
+    )
+    .context("recover the acknowledged insertion after reopening the Store")?;
+    assert_eq!(selected.get(), Some(recovery_target));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        crate::workflow::resident_client::attempts(&store)?.len(),
+        attempts.len()
+    );
+    let reopened = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    assert!(
+        matches!(reader.inspect_buddy_binding(&reopened.token, acknowledged.conversation, document, recovery_target)?,
+        crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding)
+            if binding.receipt().operation.as_bytes() == acknowledged.request.frame().operation.0.as_bytes())
+    );
+    drop((reader, store, storage));
     Ok(())
 }

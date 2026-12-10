@@ -17,6 +17,25 @@ pub struct SelectionPublication {
     pub token: SelectionToken,
     pub replayed: bool,
 }
+
+/// A short process-local publication pin. The native journal still owns the
+/// durable effect before socket dispatch. No mutex is held by this value.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) struct SelectedEffectPin<'a> {
+    store: &'a Store,
+    keys: Vec<String>,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl Drop for SelectedEffectPin<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.store.inner.lock() {
+            for key in &self.keys {
+                inner.selected_effect_pins.remove(key);
+            }
+        }
+    }
+}
 pub(super) fn token(transaction: &SelectionTransaction) -> Result<SelectionToken> {
     Ok(SelectionToken {
         scope: transaction.scope.clone(),
@@ -727,6 +746,16 @@ impl Store {
         chain: &[SelectionTransaction],
         mut guard: Option<&mut CommitGuard<'_>>,
     ) -> Result<SelectionPublication> {
+        if let Some(allowed) = inner
+            .selected_effect_pins
+            .get(&transaction.scope.filename()?)
+        {
+            ensure!(
+                transaction.mutation == SelectionMutation::Commit
+                    && *allowed == Some(transaction.operation),
+                "selected scope has an active native effect"
+            );
+        }
         // Replay was resolved by the target method before entering this new
         // publication boundary. Independent scope gates still serialize here.
         for manifest in std::iter::once(&transaction.selected).chain(&transaction.retained) {
@@ -900,6 +929,55 @@ impl Store {
         media: BTreeMap<String, Vec<u8>>,
     ) -> Result<SelectionPublication> {
         self.commit_selected_inner(expected, operation, records, media, None)
+    }
+
+    /// Pin the winning scope and its admitted dependent scopes across a bounded
+    /// effect. Only the original operation may publish into the winning scope.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn pin_selected_effect<'a>(
+        &'a self,
+        expected: &SelectionToken,
+        operation: Uuid,
+        dependencies: &[&SelectionScope],
+        reads: &mut SelectedReadBudget,
+    ) -> Result<SelectedEffectPin<'a>> {
+        ensure!(!operation.is_nil(), "nil selected effect operation");
+        let key = expected.scope.filename()?;
+        let mut keys = dependencies
+            .iter()
+            .map(|scope| scope.filename())
+            .collect::<Result<Vec<_>>>()?;
+        keys.push(key.clone());
+        keys.sort_unstable();
+        keys.dedup();
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
+        ensure!(
+            inner.generation == expected.store_generation && inner.index.unavailable == 0,
+            "selected effect Store changed or is incomplete"
+        );
+        let root = self.generation(inner.generation);
+        let selected = current_with_budget(&root, inner.generation, &expected.scope, Some(reads))?
+            .context("selected effect scope is absent")?;
+        ensure!(
+            token(&selected)? == *expected,
+            "stale selected effect token"
+        );
+        require_unclaimed_indexed_operations(&inner.index, [operation])?;
+        claim_local_operation(&root, inner.generation, operation, &[], Some(reads))?;
+        ensure!(
+            keys.iter()
+                .all(|key| !inner.selected_effect_pins.contains_key(key)),
+            "selected scope has an active native effect"
+        );
+        for scope in &keys {
+            inner
+                .selected_effect_pins
+                .insert(scope.clone(), (scope == &key).then_some(operation));
+        }
+        Ok(SelectedEffectPin { store: self, keys })
     }
 
     /// Serialize an immediate handoff with publication of the same operation.
