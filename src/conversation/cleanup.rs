@@ -4,15 +4,23 @@ use crate::{
     conversation_maintenance::{Binding as ExpectedBinding, Expected, Summary},
     storage::conversation_cleanup::Snapshot,
 };
+pub(crate) struct Eligibility {
+    pub root: Expected,
+    pub binding: Option<ExpectedBinding>,
+    pub summary: Summary,
+    pub requires_deleted_page: bool,
+}
 pub(crate) fn eligible(
     snapshot: &Snapshot,
     target: Uuid,
     budget: &mut crate::storage::conversation_cleanup::Budget,
-) -> Result<(Expected, Option<ExpectedBinding>, Summary)> {
+) -> Result<Eligibility> {
     evidence::validate_cleanup(snapshot)?;
     let mut by_hash = BTreeMap::new();
+    let mut by_revision = BTreeMap::new();
     for e in &snapshot.history {
         budget.charge(0, 1)?;
+        by_revision.insert(e.revision_id, e);
         by_hash.insert(
             snapshot
                 .raw_hashes
@@ -183,6 +191,7 @@ pub(crate) fn eligible(
         Ledger::validate_turn(t)?;
         exchanges.entry(t.exchange).or_default().push((e, t));
     }
+    let mut requires_deleted_page = false;
     for exchange in exchanges.values() {
         let users: Vec<_> = exchange
             .iter()
@@ -242,6 +251,65 @@ pub(crate) fn eligible(
                 Outcome::Failed | Outcome::Canceled => {
                     terminal(snapshot, e, a, &by_hash, &membership, budget)?;
                 }
+                Outcome::ReconcileRequired => {
+                    ensure!(
+                        user.mode == Mode::Reader
+                            && user.outcome == Outcome::Interpreted
+                            && a.text.as_ref().is_some_and(|text| !text.is_empty())
+                            && a.completion.is_none()
+                            && a.sources == user.sources
+                            && matches!(
+                                user.sources.as_slice(),
+                                [id] if matches!(current_sources.get(id), Some(Record::ResidentCapture(_)))
+                            ),
+                        "unsettled response is not an installed Reader submission"
+                    );
+                    let (reason, _) = terminal(snapshot, e, a, &by_hash, &membership, budget)?;
+                    ensure!(
+                        reason == AttemptReason::SubmittedUnverified,
+                        "Reader effect remains uncertain"
+                    );
+                    let parent = |record: &Envelope| -> Result<&Envelope> {
+                        ensure!(
+                            record.parents.len() == 1,
+                            "ambiguous Reader submission ancestry"
+                        );
+                        by_revision
+                            .get(
+                                record
+                                    .parents
+                                    .first()
+                                    .context("Reader submission parent absent")?,
+                            )
+                            .copied()
+                            .context("Reader submission parent absent")
+                    };
+                    let pending = parent(e)?;
+                    let Record::Turn(pending_turn) = decoded
+                        .get(&pending.revision_id)
+                        .context("Reader pending turn absent")?
+                    else {
+                        bail!("invalid Reader pending turn")
+                    };
+                    let (reason, _) = terminal(
+                        snapshot,
+                        pending,
+                        pending_turn,
+                        &by_hash,
+                        &membership,
+                        budget,
+                    )?;
+                    let generated = parent(pending)?;
+                    ensure!(
+                        pending_turn.outcome == Outcome::ReconcileRequired
+                            && reason == AttemptReason::OutputPending
+                            && matches!(decoded.get(&generated.revision_id),
+                                Some(Record::Turn(turn)) if turn.outcome == Outcome::Generated),
+                        "missing original Reader output preparation"
+                    );
+                    ancestry(snapshot, e, generated.revision_id, budget)?;
+                    requires_deleted_page = true;
+                }
                 _ => bail!("unfinished response"),
             }
         }
@@ -282,14 +350,15 @@ pub(crate) fn eligible(
             ancestry(snapshot, current, original.revision_id, budget)?;
         }
     }
-    Ok((
-        Expected {
+    Ok(Eligibility {
+        root: Expected {
             revision: root_e.revision_id.to_string(),
             sha256: crate::storage::digest(&serde_json::to_vec(root_e)?),
         },
         binding,
         summary,
-    ))
+        requires_deleted_page,
+    })
 }
 fn terminal(
     snapshot: &Snapshot,

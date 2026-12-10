@@ -1069,11 +1069,21 @@ impl Session {
         );
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn publish(
         &mut self,
         intent: &Intent,
         plan: &Plan,
         attempted: &mut bool,
+    ) -> Result<()> {
+        self.publish_checked(intent, plan, attempted, || Ok(()))
+    }
+    pub(crate) fn publish_checked(
+        &mut self,
+        intent: &Intent,
+        plan: &Plan,
+        attempted: &mut bool,
+        before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.check()?;
         let mut inner = self
@@ -1137,6 +1147,7 @@ impl Session {
             2 * plan.objects.values().map(|b| b.len() as u64).sum::<u64>(),
             index_work + plan.records.len() as u64,
         )?;
+        before_publish()?;
         *attempted = true;
         self.store.publish_locked(
             &mut inner,

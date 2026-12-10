@@ -97,8 +97,46 @@ pub(super) struct Custody {
     _mode: OrdinaryModeLease,
     document: Document,
     observer: Arc<dyn service::Observer>,
+    #[cfg(target_os = "linux")]
+    orphan_files: Vec<inventory::native::ObservedFile>,
 }
 impl Custody {
+    fn require_deleted_page(
+        &mut self,
+        conversation: Uuid,
+        required: bool,
+        native_root: Option<(&Path, u32)>,
+    ) -> Result<()> {
+        if !required {
+            return Ok(());
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (conversation, native_root);
+            anyhow::bail!("stock page deletion unavailable")
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (root, owner) = native_root.context("stock page deletion unavailable")?;
+            let (document, page) = self
+                .session
+                .inventory_bound_page(conversation)?
+                .context("installed Reader binding absent")?;
+            ensure!(
+                inventory::native::deleted_title(
+                    root,
+                    owner,
+                    document,
+                    page,
+                    &mut self.orphan_files,
+                    &mut self.session.budget,
+                )?
+                .is_some(),
+                "Reader page deletion must be confirmed"
+            );
+            Ok(())
+        }
+    }
     #[cfg(test)]
     pub(super) fn inventory_read_budget(&self) -> Option<Arc<AtomicUsize>> {
         self.document.config_reads.clone()
@@ -108,7 +146,12 @@ impl Custody {
         self.session.check().map_err(|_| Status::Conflict)?;
         self.observer.inactive()?;
         self.document.check().map_err(|_| Status::Conflict)?;
-        self.session.check().map_err(|_| Status::Conflict)
+        self.session.check().map_err(|_| Status::Conflict)?;
+        #[cfg(target_os = "linux")]
+        for file in &self.orphan_files {
+            file.check().map_err(|_| Status::Conflict)?;
+        }
+        Ok(())
     }
     pub(super) fn check_inventory(&mut self) -> std::result::Result<(), Status> {
         fn session_status(error: anyhow::Error) -> Status {
@@ -165,6 +208,8 @@ fn existing_custody(
             _mode: lease,
             document: doc,
             observer,
+            #[cfg(target_os = "linux")]
+            orphan_files: Vec::new(),
         },
         mode_sha,
     ))
@@ -284,6 +329,21 @@ pub(super) fn run(
     request: Request,
     observer: Arc<dyn service::Observer>,
 ) -> Report {
+    #[cfg(target_os = "linux")]
+    let native_root = Some((Path::new(inventory::native::ROOT), 0));
+    #[cfg(not(target_os = "linux"))]
+    let native_root = None;
+    run_using_native(op, path, request, observer, native_root)
+}
+
+pub(super) fn run_using_native(
+    op: Operation,
+    path: Option<PathBuf>,
+    request: Request,
+    observer: Arc<dyn service::Observer>,
+    native_root: Option<(&Path, u32)>,
+) -> Report {
+    use crate::conversation::cleanup::{eligible, Eligibility};
     let mut report = Report::new(op, Status::Unavailable);
     let doc = match Document::load(path) {
         Ok(d) => d,
@@ -363,7 +423,12 @@ pub(super) fn run(
                         == i.target_history_sha256,
                 "original target changed"
             );
-            let (root, binding, summary) = crate::conversation::cleanup::eligible(
+            let Eligibility {
+                root,
+                binding,
+                summary,
+                requires_deleted_page,
+            } = eligible(
                 &snapshot,
                 uuid(&i.conversation)?,
                 &mut custody.session.budget,
@@ -372,12 +437,25 @@ pub(super) fn run(
                 root == i.root && binding == i.binding && summary == i.summary,
                 "target changed"
             );
+            custody.require_deleted_page(
+                uuid(&i.conversation)?,
+                requires_deleted_page,
+                native_root,
+            )?;
             custody.session.reserve(i, plan, &snapshot)?;
             custody
                 .check()
                 .map_err(|_| anyhow::anyhow!("custody changed"))?;
             let mut attempted = false;
-            let result = custody.session.publish(i, plan, &mut attempted);
+            let result = custody
+                .session
+                .publish_checked(i, plan, &mut attempted, || {
+                    #[cfg(target_os = "linux")]
+                    for file in &custody.orphan_files {
+                        file.check()?;
+                    }
+                    Ok(())
+                });
             if let Err(e) = result {
                 report.possible_effect = attempted;
                 if attempted {
@@ -386,6 +464,8 @@ pub(super) fn run(
                 }
                 return Err(e);
             }
+            #[cfg(target_os = "linux")]
+            custody.orphan_files.clear();
             report.status = Status::Acknowledged;
             report.possible_effect = true;
             report.receipt = Some(plan.receipt(i));
@@ -398,11 +478,13 @@ pub(super) fn run(
             _ => unreachable!(),
         };
         let snapshot = custody.session.snapshot(uuid(conversation)?)?;
-        let (root, binding, summary) = crate::conversation::cleanup::eligible(
-            &snapshot,
-            uuid(conversation)?,
-            &mut custody.session.budget,
-        )?;
+        let Eligibility {
+            root,
+            binding,
+            summary,
+            requires_deleted_page,
+        } = eligible(&snapshot, uuid(conversation)?, &mut custody.session.budget)?;
+        custody.require_deleted_page(uuid(conversation)?, requires_deleted_page, native_root)?;
         report.conversation = Some(conversation.clone());
         report.summary = Some(summary.clone());
         report.current_state = Some("live-original");
