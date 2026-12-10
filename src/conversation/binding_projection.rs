@@ -154,9 +154,8 @@ impl SelectedAdmission {
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 impl SelectedAdmission {
-    /// The current winner owns no existing association for this source. This
-    /// check is admission only; the resident journal and fresh observations
-    /// separately determine what may happen on the tablet.
+    /// The selected closure identifies historical source bindings. The
+    /// resident owner must reconcile any such binding before permitting an effect.
     pub(crate) fn selected_first_page_locked(
         &self,
         store: &crate::storage::Store,
@@ -164,7 +163,11 @@ impl SelectedAdmission {
         source: (Uuid, Uuid),
         neighbor: Option<Uuid>,
         reads: &mut crate::storage::selection::SelectedReadBudget,
-    ) -> Result<(SelectedSnapshot, SelectedDomainProjection)> {
+    ) -> Result<(
+        SelectedSnapshot,
+        SelectedDomainProjection,
+        Vec<BindingReceipt>,
+    )> {
         use anyhow::Context;
         let (document, page) = source;
 
@@ -200,17 +203,19 @@ impl SelectedAdmission {
                 "selected first-page neighbor has a binding head"
             );
         }
+        let mut history = Vec::new();
         for envelope in snapshot.selected_records.iter().filter(|record| {
             record.namespace == Namespace::Conversation
                 && record.kind == crate::storage::Kind::Value
                 && record.payload["record_kind"] == "binding"
         }) {
             if let Record::Binding(binding) = Ledger::decode(envelope)? {
-                ensure!(
-                    binding.receipt.source.document != document
-                        || binding.receipt.source.page != page,
-                    "selected source already owns a conversation page"
-                );
+                if binding.receipt.source.document == document
+                    && binding.receipt.source.page == page
+                    && !history.contains(&binding.receipt)
+                {
+                    history.push(binding.receipt);
+                }
             }
         }
         super::reader_uncertainty::validate_document_with_reads(
@@ -220,7 +225,7 @@ impl SelectedAdmission {
             None,
             Some(reads),
         )?;
-        Ok((snapshot, projection))
+        Ok((snapshot, projection, history))
     }
 
     pub(crate) fn publish_first_page_locked(
@@ -228,6 +233,7 @@ impl SelectedAdmission {
         store: &crate::storage::Store,
         token: &SelectionToken,
         receipt: BindingReceipt,
+        admitted_history: &[BindingReceipt],
         reads: &mut crate::storage::selection::SelectedReadBudget,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<SelectedBindingCandidate> {
@@ -245,13 +251,17 @@ impl SelectedAdmission {
             .expected_order
             .windows(2)
             .find_map(|pair| (pair[0] == receipt.source.page).then_some(pair[1]));
-        let (snapshot, projection) = self.selected_first_page_locked(
+        let (snapshot, projection, history) = self.selected_first_page_locked(
             store,
             token,
             (receipt.source.document, receipt.source.page),
             neighbor,
             reads,
         )?;
+        ensure!(
+            history == admitted_history,
+            "selected source history changed"
+        );
         let operation = receipt.operation;
         let conversation = receipt.conversation;
         let id = Ledger::binding_id(receipt.observed_document, receipt.observed_page);

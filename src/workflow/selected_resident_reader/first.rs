@@ -54,6 +54,22 @@ pub(in crate::workflow) fn open_using(
     let [catalog, preference] = policy.gates();
     let gates = [reader, catalog, preference];
     let store_owner = reader.writer_store();
+    let history = if backend.uses_stock_notebook_navigation()? {
+        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        SelectedAdmission::with_gates(&gates, |store| {
+            policy.verify_locked(store, reader, token, &mut reads)?;
+            let (_, _, history) = reader.selected_first_page_locked(
+                store,
+                token,
+                (capture.document(), capture.page()),
+                None,
+                &mut reads,
+            )?;
+            Ok(history)
+        })?
+    } else {
+        Vec::new()
+    };
     let mut pin: Option<crate::storage::selection::SelectedEffectPin<'_>> = None;
     let identify = |conversation| {
         let operation = Uuid::new_v5(
@@ -69,6 +85,7 @@ pub(in crate::workflow) fn open_using(
         backend.as_mut(),
         capture,
         end,
+        &history,
         identify,
         |operation, neighbor| {
             if pin.is_some() {
@@ -77,13 +94,17 @@ pub(in crate::workflow) fn open_using(
             let mut reads = policy.reads(ReaderPhase::Acquisition)?;
             pin = Some(SelectedAdmission::with_gates(&gates, |store| {
                 policy.verify_locked(store, reader, token, &mut reads)?;
-                reader.selected_first_page_locked(
+                let (_, _, current_history) = reader.selected_first_page_locked(
                     store,
                     token,
                     (capture.document(), capture.page()),
                     neighbor,
                     &mut reads,
                 )?;
+                ensure!(
+                    current_history == history,
+                    "selected source has unadmitted conversation history"
+                );
                 policy.require_acquisition_time()?;
                 store_owner.pin_selected_effect(
                     token,
@@ -98,7 +119,7 @@ pub(in crate::workflow) fn open_using(
     let mut reads = policy.reads(ReaderPhase::Acquisition)?;
     let binding = SelectedAdmission::with_gates(&gates, |store| {
         policy.verify_locked(store, reader, token, &mut reads)?;
-        reader.publish_first_page_locked(store, token, receipt, &mut reads, &mut || {
+        reader.publish_first_page_locked(store, token, receipt, &history, &mut reads, &mut || {
             policy.require_acquisition_time()?;
             owner.progress(health)
         })

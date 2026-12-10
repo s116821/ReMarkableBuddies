@@ -4725,6 +4725,7 @@ pub(crate) mod tests {
     pub(crate) struct StockFirstFixture {
         pub target: ConversationId,
         pub confirms_append: bool,
+        pub deleted_page: Option<ConversationId>,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -4843,11 +4844,26 @@ pub(crate) mod tests {
             let scene = stock_root
                 .join(source.page().document.to_string())
                 .join(format!("{}.rm", source.page().page));
-            if stock.is_some() {
+            if let Some(stock) = &stock {
                 super::super::resident_output::development::test_unwritten_notebook_revision(
                     &stock_root,
                     source,
                 )?;
+                if let Some(deleted_page) = stock.deleted_page {
+                    let table = stock_root.join(format!("{}.content", source.page().document));
+                    let mut saved: serde_json::Value =
+                        serde_json::from_slice(&std::fs::read(&table)?)?;
+                    let pages = saved["cPages"]["pages"].as_array_mut().unwrap();
+                    for (index, page) in pages.iter_mut().enumerate() {
+                        page["idx"] = serde_json::json!({"value": format!("{index:02}")});
+                    }
+                    pages.push(serde_json::json!({
+                        "id": deleted_page,
+                        "deleted": { "value": true },
+                        "template": { "value": "Blank" }
+                    }));
+                    std::fs::write(table, serde_json::to_vec(&saved)?)?;
+                }
                 std::fs::write(&scene, ink)?;
             }
             let probe = || RecognitionProbe {
