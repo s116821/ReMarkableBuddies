@@ -3,6 +3,8 @@ use super::*;
 use crate::storage::selection::{SelectedReadBudget, SelectionToken};
 use crate::workflow::resident_source::SelectedFirstOutputTarget;
 
+pub(crate) mod feedback;
+
 pub(crate) struct Pending {
     admission: std::sync::Arc<SelectedAdmission>,
     token: SelectionToken,

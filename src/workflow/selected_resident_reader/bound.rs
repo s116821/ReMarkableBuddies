@@ -199,7 +199,29 @@ impl Opened {
         engine: &mut impl LLMEngine,
     ) -> Result<Option<ReaderInput>> {
         let operation = Uuid::new_v4();
-        let intent = self.interpret(workflow, &policy, reader, capture, engine)?;
+        let intent = match self.interpret(workflow, &policy, reader, capture, engine) {
+            Ok(intent) => intent,
+            Err(error) => {
+                if let Some(failure) = error.downcast_ref::<super::feedback::RequestFailure>() {
+                    if let Some(page) = self.take_first_page() {
+                        let failed = self.retain_recognition_failure(
+                            &policy,
+                            reader,
+                            capture,
+                            operation,
+                            timestamp,
+                            failure.0.clone(),
+                        )?;
+                        if super::feedback::present(workflow, &policy, reader, page, failed)
+                            .is_err()
+                        {
+                            log::debug!("Selected Reader failure retained without page output");
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
         let writer_request = match &intent {
             Intent::Writer { request, .. } => Some(request.clone()),
             Intent::Reader(_) => None,
@@ -215,11 +237,7 @@ impl Opened {
         )?;
         match intent {
             Intent::Reader(mut reading) => {
-                reading.first_answer = self.first_backend.take().map(|backend| FirstAnswerPage {
-                    binding: self.binding,
-                    target: self.target,
-                    backend,
-                });
+                reading.first_answer = self.take_first_page();
                 Ok(Some((policy, token, acknowledgment, Some(*reading))))
             }
             Intent::Writer { request, guidance } => {
@@ -238,6 +256,50 @@ impl Opened {
                 Ok(None)
             }
         }
+    }
+
+    fn take_first_page(&mut self) -> Option<FirstAnswerPage> {
+        self.first_backend.take().map(|backend| FirstAnswerPage {
+            binding: self.binding.clone(),
+            target: self.target.clone(),
+            backend,
+        })
+    }
+
+    fn retain_recognition_failure(
+        &self,
+        policy: &ReaderPreferences,
+        reader: &SelectedAdmission,
+        capture: &ResidentSourceCapture,
+        operation: Uuid,
+        timestamp: u64,
+        reason: crate::conversation::AttemptReason,
+    ) -> Result<crate::conversation::selected_reader_output::feedback::FailureReply> {
+        let token = self.binding.selection();
+        let [catalog, preference] = policy.gates();
+        let mut reads = policy.reads(ReaderPhase::Result)?;
+        SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+            policy.verify_locked(store, reader, token, &mut reads)?;
+            let (selection, _) = ResidentPrepared::new_bound(
+                store,
+                token,
+                capture,
+                &self.binding,
+                operation,
+                timestamp,
+                None,
+                &mut reads,
+            )?
+            .into_request_failure(store.actor_id, &reason)?
+            .publish_locked(store, token, &mut reads)?;
+            Ok(
+                crate::conversation::selected_reader_output::feedback::FailureReply {
+                    selection,
+                    question: None,
+                    reason,
+                },
+            )
+        })
     }
 
     fn check_target(&self, workflow: &mut Workflow, deadline: Instant) -> Result<()> {
@@ -276,6 +338,8 @@ impl Opened {
             .map(crate::handwriting::ConfirmedContext::selected_owner)
             .transpose()?;
         let workflow = RefCell::new(workflow);
+        let submitted = std::cell::Cell::new(false);
+        let progress_failed = std::cell::Cell::new(false);
         let submit = |send: &mut dyn FnMut() -> Result<()>| {
             let mut reads = policy.reads(ReaderPhase::Submission)?;
             let [catalog, preference] = policy.gates();
@@ -291,7 +355,9 @@ impl Opened {
                 self.check_target(&mut workflow.borrow_mut(), policy.acquisition_deadline())?;
                 policy.require_acquisition_time()?;
                 workflow.borrow_mut().deliver_reader_acquisition()?;
-                send()
+                send()?;
+                submitted.set(true);
+                Ok(())
             })
         };
         let targets = reader.writer_store().source_target_generation()?.is_some();
@@ -322,8 +388,10 @@ impl Opened {
         let reply = followup_research::once(&submit, |handoff| {
             engine.execute_with_deadline(
                 &mut || {
-                    policy.check_progress(reader, token)?;
-                    workflow.borrow_mut().check_request_progress()
+                    policy
+                        .check_progress(reader, token)
+                        .and_then(|_| workflow.borrow_mut().check_request_progress())
+                        .inspect_err(|_| progress_failed.set(true))
                 },
                 handoff,
                 policy.deadline(),
@@ -331,7 +399,13 @@ impl Opened {
         });
         policy.finish_model_wait();
         engine.clear_content();
-        let reply = reply?;
+        let reply = reply.map_err(|error| {
+            if self.first_backend.is_some() && submitted.get() && !progress_failed.get() {
+                super::feedback::RequestFailure::after_handoff(&error).into()
+            } else {
+                error
+            }
+        })?;
         ensure!(reply.len() <= 8192, "selected source intent exceeds bound");
         match parse_source_submission(&reply)? {
             (SourceIntent::WriterCurrentPage { request }, guidance) => {
