@@ -173,3 +173,34 @@ Unknown/symlink/nonordinary or inaccessible staging refuses; admission never
 chmods. Restrictive umask staging may therefore refuse before container launch.
 Existing source/input/SDK proof, signing disposal, SPKI channel, root/root payload
 inventory, read-only observer mounts and cleanup/resource bounds remain required.
+## RM2 stock Reader preview on firmware 3.29.2.1
+
+Use the application pipeline's retained `candidate-<sha>-<attempt>` artifact from the revision
+that implements `--stock-notebook-reader`. From a checkout of that revision on
+the Linux signing host, stage the ARMv7 executable, service unit, license and
+build provenance. The service uses the existing Reader environment file.
+
+```sh
+sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir"
+```
+
+On the preview signer, use its enrolled key and trusted public key directory.
+Set `version` to the next available APK preview version for this build and run
+in a fresh output directory. Use root ownership in the packaging environment.
+
+```sh
+set -eu
+package="remarkable-buddies-${version}.armv7.apk"
+apk mkpkg --compat 3.0.0_pre3 --no-xattrs --compression none --files "$new_payload_dir" \
+    --info name:remarkable-buddies --info "version:$version" --info arch:armv7 \
+    --info 'depends:remarkable-os=3.29.2.1-r0 rm2' --info license:GPL-3.0-only \
+    --info "repo-commit:$(jq -r .sha "$new_payload_dir/usr/share/remarkable-buddies/provenance.json")" \
+    --info 'description:Buddy stock notebook Reader preview' \
+    --sign-key "$signing_key" --output "$package"
+apk --keys-dir "$trusted_keys" mkndx --compression none --hash sha256 --pkgname-spec '${name}-${version}.${arch}.apk' \
+    --sign-key "$signing_key" --output buddy-index.adb "$package"
+apk --keys-dir "$trusted_keys" verify "$package" buddy-index.adb
+```
+
+The signed preview and index are local delivery artifacts. The existing release
+workflow owns Git tags and published releases.
