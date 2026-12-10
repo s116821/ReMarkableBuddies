@@ -4441,6 +4441,10 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         stage_early_title: bool,
         #[cfg(feature = "installed-resident-output")]
+        unavailable_title_watch: Cell<bool>,
+        #[cfg(feature = "installed-resident-output")]
+        fail_title_input: bool,
+        #[cfg(feature = "installed-resident-output")]
         old_binding_producer: bool,
         #[cfg(feature = "installed-resident-output")]
         edit_before_reader_input: bool,
@@ -4788,6 +4792,9 @@ pub(crate) mod tests {
             binding: &HistoricalPageAssociation,
         ) -> Result<Option<Box<dyn crate::workflow::resident_output::ReaderSaveObservation>>>
         {
+            if self.unavailable_title_watch.replace(false) {
+                return Ok(None);
+            }
             let Some(scene) = &self.saved_reader_scene else {
                 return Ok(None);
             };
@@ -5155,6 +5162,7 @@ pub(crate) mod tests {
                         ledger: Ledger::new(_ledger.store().clone()),
                         conversation: _conversation,
                         fail_after_answer_input: self.fail_after_answer_input,
+                        fail_title_input: self.fail_title_input,
                     }));
                 }
                 return Ok(Box::new(output));

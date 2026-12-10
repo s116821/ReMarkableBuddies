@@ -2305,7 +2305,11 @@ impl crate::LLMEngine for PageFirstModel {
             let writes = display.writes.borrow();
             let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
             if interpreting {
-                assert_eq!(writes.as_slice(), [heading.as_str()]);
+                match timing {
+                    TitleSave::NoWatch => assert!(writes.is_empty()),
+                    TitleSave::PartialInput => assert_eq!(writes.as_slice(), ["ReMarkable"]),
+                    _ => assert_eq!(writes.as_slice(), [heading.as_str()]),
+                }
                 assert!(
                     display.scene.borrow().is_empty(),
                     "recognition starts before the title saves"
@@ -2335,6 +2339,14 @@ impl crate::LLMEngine for PageFirstModel {
                         assert_eq!(writes.as_slice(), [heading.as_str()]);
                         saved.push("Independent user edit".into());
                     }
+                    TitleSave::NoWatch => {
+                        assert_eq!(
+                            writes.as_slice(),
+                            [format!("{heading}About: 24 / 6\nQ: {QUESTION}\n")]
+                        );
+                        saved.push(writes.concat());
+                    }
+                    TitleSave::PartialInput => assert_eq!(writes.as_slice(), ["ReMarkable"]),
                     TitleSave::ProviderRefused => unreachable!(),
                 }
             }
@@ -2397,12 +2409,15 @@ impl crate::LLMEngine for PageFirstModel {
                 request["context"]["request_context"]["request"]["text"],
                 QUESTION
             );
-            let new = self.fresh_page && self.title_save.is_none();
+            let new = self.fresh_page
+                && self.title_save.is_none_or(|timing| {
+                    matches!(timing, TitleSave::NoWatch | TitleSave::PartialInput)
+                });
             let heading = if new { "ReMarkableBuddies\n\n" } else { "" };
             let question_was_written = question_display.is_some()
-                && self
-                    .title_save
-                    .is_none_or(|timing| timing == TitleSave::BeforeAnswer);
+                && self.title_save.is_none_or(|timing| {
+                    matches!(timing, TitleSave::BeforeAnswer | TitleSave::NoWatch)
+                });
             let body = if question_was_written {
                 "\nA: \n".to_owned()
             } else {
@@ -2535,6 +2550,8 @@ enum SubmissionFailure {
 enum TitleSave {
     BeforeAnswer,
     DuringAnswer,
+    NoWatch,
+    PartialInput,
     ProviderRefused,
     Edited,
 }
@@ -2633,6 +2650,7 @@ pub(super) struct SavedSceneOutput {
     pub(super) ledger: Ledger,
     pub(super) conversation: ConversationId,
     pub(super) fail_after_answer_input: bool,
+    pub(super) fail_title_input: bool,
 }
 
 impl ResidentRenderer for SavedSceneOutput {
@@ -2670,6 +2688,10 @@ impl ResidentRenderer for SavedSceneOutput {
             self.newly_created,
         )
         .context("expected qualified keyboard text")?;
+        if self.fail_title_input && matches!(text, ResidentOutputText::Plain("")) {
+            self.render("ReMarkable", lease)?;
+            anyhow::bail!("fixture lost the title input acknowledgment");
+        }
         self.render(&typed, lease)?;
         anyhow::ensure!(
             !self.fail_after_answer_input || typed != "\nA: Four.\n",
@@ -2808,6 +2830,8 @@ fn installed_reader_titles_a_blank_conversation_without_waiting_for_save() -> Re
         [
             TitleSave::BeforeAnswer,
             TitleSave::DuringAnswer,
+            TitleSave::NoWatch,
+            TitleSave::PartialInput,
             TitleSave::ProviderRefused,
             TitleSave::Edited,
         ]
@@ -3626,6 +3650,8 @@ fn check_ordinary_submissions(
             ),
             rendered_text: Some(written.clone()),
             stage_early_title: title_save.is_some() || reuse,
+            unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
+            fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
             fail_after_answer_input: uncertain_answer,
             legacy_answer_binding,
@@ -3745,8 +3771,10 @@ fn check_ordinary_submissions(
         if let Some(timing) = title_save {
             let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
             let writes = written.borrow();
-            assert_eq!(writes.first(), Some(&heading));
-            assert_eq!(writes.concat().matches(&heading).count(), 1);
+            if timing != TitleSave::PartialInput {
+                assert!(writes.first().unwrap().starts_with(&heading));
+                assert_eq!(writes.concat().matches(&heading).count(), 1);
+            }
             let attempts = super::super::super::resident_client::attempts(&store)?;
             let [attempt] = attempts.as_slice() else {
                 anyhow::bail!("expected exactly one inserted conversation");
@@ -3755,7 +3783,7 @@ fn check_ordinary_submissions(
             assert_ne!(opened, page);
             let scene = scene.context("expected a saved Reader scene fixture")?;
             match timing {
-                TitleSave::BeforeAnswer | TitleSave::DuringAnswer => {
+                TitleSave::BeforeAnswer | TitleSave::DuringAnswer | TitleSave::NoWatch => {
                     result?;
                     assert_eq!(steps.get(), 2);
                     assert_eq!(
@@ -3780,6 +3808,19 @@ fn check_ordinary_submissions(
                     assert_eq!(writes.len(), 2);
                     assert!(writes[1].starts_with("A: "));
                     assert!(!writes[1].contains(QUESTION));
+                    drop(service);
+                }
+                TitleSave::PartialInput => {
+                    assert_eq!(writes.as_slice(), ["ReMarkable"]);
+                    assert_eq!(
+                        steps.get(),
+                        2,
+                        "retain the original model request after uncertain title input"
+                    );
+                    assert!(ledger.inspect(attempt.conversation, false)?.iter().any(|record| {
+                        matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
+                            && matches!(turn.outcome, Outcome::AwaitingPage { .. }))
+                    }));
                     drop(service);
                 }
                 TitleSave::Edited => {
