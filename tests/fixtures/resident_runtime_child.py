@@ -18,7 +18,8 @@ delayed_reader_save = mode == "reconnect-source-handoff-open-first-delayed-save"
 stock_notebook = mode == "reconnect-source-handoff-open-first-stock-notebook"
 bound_notebook = mode == "reconnect-source-handoff-open-first-bound-notebook"
 applied_indeterminate = mode == "reconnect-source-handoff-current-applied-indeterminate"
-if delayed_reader_save or stock_notebook or bound_notebook:
+saved_notebook = mode == "reconnect-source-handoff-open-first-saved-notebook"
+if delayed_reader_save or stock_notebook or bound_notebook or saved_notebook:
     mode = "reconnect-source-handoff-open-first"
 assert sys.argv[2:] == ["--system", "two words", "", "$(not-a-command); *", "λ"]
 assert "LD_PRELOAD" not in os.environ  # fixture-only launch, explicitly removed
@@ -189,7 +190,7 @@ while True:
             (root / "idle-retired").touch()
             continue
         while True:
-            request = frame(wait_for_start=stock_notebook or bound_notebook or applied_indeterminate)
+            request = frame(wait_for_start=stock_notebook or bound_notebook or saved_notebook or applied_indeterminate)
             if mode == "reconnect-idle":
                 with (root / "commands").open("ab") as commands:
                     commands.write(request[202:204])
