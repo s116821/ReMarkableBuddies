@@ -186,6 +186,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         policy: crate::storage::sync::selected::ReaderPreferences,
         reading: super::selected_resident_reader::bound::BoundReading,
     ) -> Result<()> {
+        use anyhow::Context as _;
         let mut attempt =
             Attempt::prepare_resident(&self.ledger, &self.workflow, token, acknowledgment, policy)?;
         let (text, context) = reading.into_parts();
