@@ -5397,6 +5397,15 @@ fn check_ordinary_submissions(
             if !native_deleted {
                 assert_eq!(opened, buddy);
             }
+            if restored_actor.is_some() {
+                let presented = written.borrow().concat();
+                assert_eq!(presented.matches("About: 24 / 6\n").count(), 1);
+                assert!(records.iter().any(|record| matches!(record,
+                    Record::Turn(turn) if turn.role == Role::Assistant
+                        && turn.text.as_deref() == Some("About: 24 / 6\nFour.")
+                        && turn.outcome == Outcome::Completed
+                )));
+            }
             if reopens_replacement {
                 let target = remarkable_open_sdk::PageKey {
                     document: document_key,
