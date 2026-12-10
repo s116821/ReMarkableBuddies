@@ -43,7 +43,7 @@ pub(super) struct Fields {
 }
 pub(super) enum SourceProof {
     Capture {
-        image: SelectedWriterImage,
+        image: Box<SelectedWriterImage>,
         reference: ObjectRef,
         document: Uuid,
         png: Vec<u8>,
@@ -136,7 +136,7 @@ impl<'a> Input<'a> {
                 let value =
                     writer.selected_writer_image_locked(store, token, root, &r.image, reads)?;
                 Ok(SourceProof::Capture {
-                    image: r.image.clone(),
+                    image: Box::new(r.image.clone()),
                     reference: value.reference,
                     document: value.document,
                     png: value.png,

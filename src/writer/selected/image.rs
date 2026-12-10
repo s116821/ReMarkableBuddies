@@ -77,6 +77,8 @@ impl WriterImageRequest {
     }
 }
 
+type FreshCapture<'a> = (&'a IntentRecordRef, &'a dyn Fn() -> Result<()>);
+
 type Memory<'a> = (
     &'a dyn crate::memory::Provider,
     &'a crate::memory::QueryResult,
@@ -398,7 +400,7 @@ fn run_input<E: LLMEngine>(
     preferences: RequestPreferences,
     memory: Option<&dyn crate::memory::Provider>,
     canceled: &mut dyn FnMut() -> bool,
-    fresh_capture: Option<(&IntentRecordRef, &dyn Fn() -> Result<()>)>,
+    fresh_capture: Option<FreshCapture<'_>>,
 ) -> Result<SelectedReport> {
     let cancellation = RefCell::new(canceled);
     let is_canceled = || (cancellation.borrow_mut())();
@@ -467,6 +469,12 @@ fn run_input<E: LLMEngine>(
         ensure!(!canceled(), "selected Writer image canceled");
         check()
     })?;
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    let target = if fresh_capture.is_some() {
+        target.with_marked_writer_guidance(fields.guidance.as_deref())
+    } else {
+        target
+    };
     ensure!(
         target.sha256() == frozen.image_sha(),
         "Writer normalization target differs"
@@ -621,7 +629,7 @@ fn continue_prepared<E: LLMEngine>(
             ensure!(&image.turn == user, "fresh Writer image user differs");
             SelectedWriterSource::GenerateCaptured {
                 normalized,
-                image: image.clone(),
+                image: image.as_ref().clone(),
             }
         }
         (_, _, source) => source,
