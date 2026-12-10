@@ -735,6 +735,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum Request {
         Unconfirmed,
+        SelectionChangedWhileWaiting,
         InitialReader,
         FollowUp,
         MalformedReader,
@@ -918,6 +919,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         Request::InitialReader,
         Request::FollowUp,
         Request::MalformedReader,
+        Request::SelectionChangedWhileWaiting,
     ] {
         let (policy, token) = ReaderPreferences::from_binding(
             f.a.clone(),
@@ -928,13 +930,35 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             |_| panic!("unexpected transport"),
         )?;
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let after_navigation = (request == Request::SelectionChangedWhileWaiting).then(|| {
+            let reader = reader.clone();
+            let token = token.clone();
+            let scope = scope.clone();
+            Box::new(move || {
+                reader.fixture_require_idle_gate()?;
+                SelectedAdmission::with_gates(&[&reader], |store| {
+                    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                    let mut record = snapshot
+                        .selected_records
+                        .iter()
+                        .find(|e| e.revision_id == binding_revision)
+                        .unwrap()
+                        .clone();
+                    record.parents = BTreeSet::from([record.revision_id]);
+                    record.revision_id = Uuid::new_v4();
+                    record.operation_id = Uuid::new_v4();
+                    store.commit_selected(&token, Uuid::new_v4(), vec![record], BTreeMap::new())?;
+                    Ok(())
+                })
+            }) as Box<dyn FnOnce() -> Result<()>>
+        });
         let result = crate::workflow::bound_writer_fixture(
             reader.clone(),
             policy,
             token.clone(),
             f.document,
             [source, target],
-            request != Request::Unconfirmed,
+            (request != Request::Unconfirmed, after_navigation),
             |observed| InstalledModel {
                 observed,
                 target,
@@ -945,6 +969,16 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             },
         );
         let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        if request == Request::SelectionChangedWhileWaiting {
+            let error = result.expect_err("stale selection was accepted");
+            assert!(
+                format!("{error:#}").contains("Reader registered document changed"),
+                "{error:#}"
+            );
+            assert_eq!(calls.get(), 0);
+            assert_ne!(snapshot.token, token, "{error:#}");
+            break;
+        }
         if request == Request::MalformedReader {
             let error = result.expect_err("malformed reading was accepted");
             assert!(format!("{error:#}").contains("bound Reader question header absent"));
