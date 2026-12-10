@@ -121,6 +121,31 @@ pub(crate) fn answer_with_resident_handoff(
     )
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn answer_from_saved_notebook(
+    model: &mut dyn LLMEngine,
+    question: &str,
+    images: &[String],
+    memory: Option<&QueryResult>,
+    preference: &crate::config::PersonalizationSnapshot,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    ensure!(
+        memory.is_none_or(|value| !value.selected()),
+        "Saved-notebook Reader requires ordinary context"
+    );
+    answer_payload(
+        model,
+        question,
+        images,
+        memory,
+        Some(preference),
+        None,
+        progress,
+        &mut |model, progress| model.execute_with_progress(progress),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn answer_payload(
     model: &mut dyn LLMEngine,

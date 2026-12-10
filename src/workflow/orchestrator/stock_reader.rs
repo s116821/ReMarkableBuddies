@@ -1,0 +1,470 @@
+//! Installed RM2 3.29 Reader backed by saved notebook observations and stock UI.
+use super::{ordinary_pdf, Orchestrator, Workflow};
+use crate::{
+    config::Config,
+    conversation::{
+        BindingAcquisition, BindingReceipt, HistoricalPageAssociationInspection, ImageUse, Ledger,
+        Mode, Outcome, Record, Role, SourceObservation, Turn,
+    },
+    device::{
+        keyboard::Keyboard,
+        native_text,
+        request_input::RequestInput,
+        screenshot::Screenshot,
+        stock_reader::{Notebook, Selection, PROCEDURE, SAVE_PROCEDURE},
+    },
+    llm::LLMEngine,
+    storage::{digest, Media, Namespace, Uuid},
+    workflow::resident_output::{
+        development::saved_reader::{read_revision, SceneEvents},
+        format_exchange,
+    },
+};
+use anyhow::{ensure, Context, Result};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+impl<M: LLMEngine> Orchestrator<M> {
+    /// Dedicated stock package entry. Native payloads and their profile are separate.
+    pub fn run_stock_notebook_reader(&mut self, config: &Config) -> Result<()> {
+        ensure!(config.reader_enabled(), "Stock notebook Reader is disabled");
+        let notebook = Notebook::installed()?;
+        log::info!("RM2 stock notebook Reader ready");
+        loop {
+            let _run = crate::measurement::Run::new();
+            let released = self.workflow.wait_for_stock_reader()?;
+            let deadline = released.released_at + Duration::from_secs(90);
+            if let Err(err) = self.stock_question(config, &notebook, released.input, deadline) {
+                log::warn!("Stock notebook Reader stopped this request: {err:#}");
+                self.workflow.check_request_progress()?;
+            }
+        }
+    }
+
+    fn stock_question(
+        &mut self,
+        config: &Config,
+        notebook: &Notebook,
+        mut input: RequestInput,
+        deadline: Instant,
+    ) -> Result<()> {
+        let captured = notebook.capture(&mut input)?;
+        let source = &captured.selection;
+        let scene = &captured.scene;
+        let order = source.order();
+        let index = order
+            .iter()
+            .position(|page| *page == source.page())
+            .context("Saved source outside order")?;
+        let binding = order
+            .get(index + 1)
+            .map(|page| {
+                self.ledger.store().value(
+                    Namespace::Conversation,
+                    Ledger::binding_id(source.document(), *page),
+                )
+            })
+            .transpose()?
+            .flatten()
+            .map(|record| {
+                ensure!(
+                    record.actor_id == self.ledger.store().actor_id,
+                    "Saved page binding belongs to a different Store actor"
+                );
+                Ledger::decode(&record)
+            })
+            .transpose()?;
+        let conversation = if let Some(Record::Binding(binding)) = &binding {
+            let receipt = &binding.receipt;
+            ensure!(
+                receipt.evidence_origin == PROCEDURE
+                    && receipt.source.document == source.document()
+                    && receipt.source.page == source.page(),
+                "Existing neighbor is not the bound stock Reader page"
+            );
+            let target = *order.get(index + 1).context("Bound successor missing")?;
+            let HistoricalPageAssociationInspection::HistoricalCandidate(current) = self
+                .ledger
+                .inspect_page_association(binding.conversation, source.document(), target)?
+            else {
+                anyhow::bail!("Saved conversation binding is unresolved");
+            };
+            ensure!(
+                current.receipt() == receipt,
+                "Saved conversation owner changed"
+            );
+            binding.conversation
+        } else {
+            ensure!(
+                binding.is_none() && index + 1 == order.len(),
+                "An unbound or occupied adjacent page cannot be used"
+            );
+            Uuid::new_v4()
+        };
+        let target = source.facts.order().get(index + 1).copied();
+        let (mut input, opened, operation) = notebook.open(
+            &captured,
+            input,
+            &self.ledger.store().paths.data,
+            target,
+            deadline,
+            &mut || self.workflow.check_request_progress(),
+        )?;
+        let initial_scene = notebook.scene(&opened)?;
+        let source_observation = SourceObservation {
+            document: source.document(),
+            page: source.page(),
+            session: source.session.clone(),
+            visit: source.visit.clone(),
+            content_revision: Some(digest(scene)),
+            order_revision: Some(digest(&serde_json::to_vec(&order)?)),
+            capability_revision: PROCEDURE.into(),
+            evidence_procedure: PROCEDURE.into(),
+        };
+        if let Some(operation) = operation {
+            self.ledger
+                .create(conversation, Uuid::new_v4(), clock_ms()?)?;
+            let receipt = BindingReceipt {
+                operation,
+                conversation,
+                request_fingerprint: digest(&serde_json::to_vec(&source_observation)?),
+                adapter_fingerprint: PROCEDURE.into(),
+                source: source_observation.clone(),
+                intended_target: Some(opened.page()),
+                observed_document: opened.document(),
+                observed_page: opened.page(),
+                // The append state machine already witnessed this exact extension.
+                observed_order: order.iter().copied().chain([opened.page()]).collect(),
+                expected_order: order,
+                persisted_revision: revision(initial_scene.as_deref()),
+                observed_ms: clock_ms()?,
+                evidence_origin: PROCEDURE.into(),
+                acquisition: BindingAcquisition::Inserted,
+            };
+            let id = Ledger::binding_id(opened.document(), opened.page());
+            self.ledger.bind(
+                operation,
+                self.ledger
+                    .expected(Namespace::Conversation, conversation)?,
+                self.ledger.expected(Namespace::Conversation, id)?,
+                receipt,
+            )?;
+        } else {
+            let prior = self.ledger.inspect(conversation, false)?;
+            ensure!(
+                !prior
+                    .iter()
+                    .any(|record| matches!(record, Record::Turn(turn)
+                    if matches!(turn.outcome, Outcome::Generated | Outcome::ReconcileRequired))),
+                "Previous Reader output must be reconciled"
+            );
+        }
+        log::info!("Stock Reader saved destination selected before model dispatch");
+        let original =
+            crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
+        let png = png.into_inner();
+        let images = Screenshot::reader_images_from_owned_png(&png)?
+            .into_iter()
+            .map(|bytes| STANDARD.encode(bytes))
+            .collect::<Vec<_>>();
+        require_target(&mut self.workflow, notebook, &opened, &mut input)?;
+        ensure!(
+            Instant::now() < deadline,
+            "Stock Reader acquisition expired"
+        );
+        let response = {
+            let model = super::ModelContent(&mut self.llm);
+            model.0.clear_content();
+            model
+                .0
+                .add_text_content(&ordinary_pdf::analysis_prompt(true, false, true));
+            for image in &images {
+                model.0.add_image_content(image);
+            }
+            // The request already owns its retained source. A later page turn
+            // affects the final write, while health still bounds provider work.
+            model
+                .0
+                .execute_with_progress(&mut || self.workflow.check_request_progress())?
+        };
+        let interpretation =
+            Self::parse_analysis_response(&response).context("Handwritten request is unclear")?;
+        let split =
+            Self::analysis_separator(&response).context("Reader analysis header missing")?;
+        let read = super::super::reader_intent::parse_ordinary_pdf_header(&response[..split])?;
+        ensure!(
+            read.question() == interpretation.question,
+            "Reader interpretation differs from the saved question"
+        );
+        let source_id = Uuid::new_v4();
+        let media = Media {
+            sha256: digest(&png),
+            bytes: png.len() as u64,
+            media_type: "image/png".into(),
+        };
+        self.ledger.stage_image(&media, png.as_slice())?;
+        let mut question = turn(
+            conversation,
+            Uuid::new_v4(),
+            Role::User,
+            Outcome::Interpreted,
+            interpretation.question.clone(),
+        )?;
+        question.sources.push(source_id);
+        self.ledger.append(
+            Uuid::new_v4(),
+            self.ledger
+                .expected(Namespace::Conversation, conversation)?,
+            question.clone(),
+            vec![ImageUse {
+                id: source_id,
+                conversation,
+                turn: question.id,
+                image: media,
+                observation: source_observation,
+                width: 1404,
+                height: 1872,
+                purpose: "reader-saved-source".into(),
+                ordinal: 0,
+                parent: None,
+                parent_dimensions: None,
+                crop: None,
+                transform: [1.0 / 1404.0, 0.0, 0.0, 1.0 / 1872.0, 0.0, 0.0],
+                target: None,
+                captured_ms: question.created_ms,
+            }],
+        )?;
+        let memory = self
+            .memory
+            .as_ref()
+            .map(|provider| -> Result<_> {
+                let mut query = crate::memory::Query::new(
+                    question.text.clone().unwrap_or_default(),
+                    clock_ms()?,
+                );
+                query.document = Some(source.document());
+                provider.query_for_reader(&query)
+            })
+            .transpose()?;
+        let usable_memory = memory.as_ref().filter(|memory| {
+            matches!(
+                memory.status,
+                crate::memory::Status::Complete | crate::memory::Status::Partial
+            ) && !memory.context.facts.is_empty()
+        });
+        let preference = config.request_personalization()?;
+        let answer = crate::memory::context::answer_from_saved_notebook(
+            &mut self.llm,
+            &interpretation.question,
+            &images,
+            usable_memory,
+            &preference,
+            &mut || self.workflow.check_request_progress(),
+        )?;
+        let mut result = turn(
+            conversation,
+            question.exchange,
+            Role::Assistant,
+            Outcome::Generated,
+            answer.clone(),
+        )?;
+        self.ledger.append(
+            Uuid::new_v4(),
+            self.ledger
+                .expected(Namespace::Conversation, conversation)?,
+            result.clone(),
+            vec![],
+        )?;
+        // Keep the answer durable before input, including if the user has moved on.
+        require_target(&mut self.workflow, notebook, &opened, &mut input)?;
+        ensure!(
+            notebook.scene(&opened)? == initial_scene,
+            "Stock Reader answer page was edited"
+        );
+        let previous = match initial_scene.as_deref() {
+            None => None,
+            Some(bytes) if native_text::recognizes_empty_scene(bytes).unwrap_or(false) => None,
+            Some(bytes) => {
+                let prior = native_text::read(bytes)?;
+                ensure!(
+                    operation.is_none()
+                        && prior
+                            .text()
+                            .split_once("\n\n")
+                            .is_some_and(|(title, _)| title
+                                == crate::conversation_layout::CONVERSATION_TITLE),
+                    "Selected successor contains unrelated content"
+                );
+                Some(prior)
+            }
+        };
+        let text = format_exchange(
+            &interpretation.question,
+            crate::conversation_layout::normalize_line_endings(&answer),
+        );
+        let text = if previous.is_none() {
+            format!(
+                "{}\n\n{text}",
+                crate::conversation_layout::CONVERSATION_TITLE
+            )
+        } else {
+            text
+        };
+        ensure!(
+            text.chars().count() <= 512,
+            "Saved answer exceeds the stock page writer's bound"
+        );
+        let mut keyboard = Keyboard::new(false, true);
+        ensure!(
+            keyboard.supports_text(&text),
+            "Saved answer has unsupported stock keyboard characters"
+        );
+        let keyboard_path = keyboard
+            .owned_sysfs()?
+            .context("Stock Reader keyboard unavailable")?;
+        input.bind_owned_keyboard(&keyboard_path)?;
+        let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = self
+            .ledger
+            .inspect_page_association(conversation, opened.document(), opened.page())?
+        else {
+            anyhow::bail!("Stock Reader answer binding changed");
+        };
+        let path = notebook.scene_path(&opened)?;
+        let mut watch = SceneEvents::new(path.clone())?;
+        let current = self
+            .ledger
+            .store()
+            .value(Namespace::Conversation, result.id)?
+            .context("Saved answer turn missing")?;
+        let Record::Turn(saved) = Ledger::decode(&current)? else {
+            anyhow::bail!("Saved answer record changed");
+        };
+        result = saved;
+        result.outcome = Outcome::ReconcileRequired;
+        result.updated_ms = clock_ms()?;
+        let pending = self.ledger.record_resident_output_pending(
+            Uuid::new_v4(),
+            self.ledger
+                .expected(Namespace::Conversation, conversation)?,
+            self.ledger.expected(Namespace::Conversation, result.id)?,
+            result,
+        )?;
+        ensure!(
+            !watch.ready()? && notebook.scene(&opened)? == initial_scene,
+            "Stock Reader target changed before typing"
+        );
+        let mut guard = || require_target(&mut self.workflow, notebook, &opened, &mut input);
+        write_stock(&mut keyboard, &text, &mut guard)?;
+        let baseline_revision = initial_scene.as_deref().map(digest);
+        let end = Instant::now() + Duration::from_secs(5);
+        let saved = loop {
+            guard()?;
+            let revision = read_revision(
+                &path,
+                (0, 0),
+                baseline_revision.as_deref(),
+                previous.as_ref(),
+                &text,
+                previous.is_none(),
+            );
+            let revision = if watch.stable()? { revision? } else { None };
+            if let Some(revision) = revision {
+                break revision;
+            }
+            watch.wait_for_save(end, &mut guard)?;
+        };
+        guard()?;
+        self.ledger.complete_saved_reader_output(
+            &pending,
+            binding.binding_revision(),
+            &opened.session,
+            PROCEDURE,
+            SourceObservation {
+                document: opened.document(),
+                page: opened.page(),
+                session: opened.session.clone(),
+                visit: opened.visit.clone(),
+                content_revision: Some(saved),
+                order_revision: Some(digest(&serde_json::to_vec(&opened.order())?)),
+                capability_revision: PROCEDURE.into(),
+                evidence_procedure: SAVE_PROCEDURE.into(),
+            },
+            &answer,
+        )
+    }
+}
+
+fn clock_ms() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+
+fn turn(
+    conversation: Uuid,
+    exchange: Uuid,
+    role: Role,
+    outcome: Outcome,
+    text: String,
+) -> Result<Turn> {
+    let now = clock_ms()?;
+    Ok(Turn {
+        id: Uuid::new_v4(),
+        conversation,
+        exchange,
+        sequence: 0,
+        role,
+        mode: Mode::Reader,
+        outcome,
+        text: Some(text),
+        sources: vec![],
+        correction_of: None,
+        created_ms: now,
+        updated_ms: now,
+        completion: None,
+    })
+}
+
+fn revision(scene: Option<&[u8]>) -> String {
+    scene.map_or_else(|| "unwritten-stock-page".into(), digest)
+}
+
+fn require_target(
+    workflow: &mut Workflow,
+    notebook: &Notebook,
+    target: &Selection,
+    input: &mut RequestInput,
+) -> Result<()> {
+    workflow.check_request_progress()?;
+    input.require_quiet()?;
+    let current = notebook.select_in(&target.session)?;
+    ensure!(
+        current.facts.page() == target.facts.page() && current.visit == target.visit,
+        "Stock Reader destination changed"
+    );
+    input.require_quiet()
+}
+
+fn write_stock(
+    keyboard: &mut Keyboard,
+    text: &str,
+    guard: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let written = (|| -> Result<()> {
+        guard()?;
+        keyboard.key_cmd_body()?;
+        keyboard.release_all()?;
+        guard()?;
+        keyboard.start_keypresses()?;
+        for ch in text.chars() {
+            guard()?;
+            keyboard.character_to_keypresses(ch, true)?;
+        }
+        guard()
+    })();
+    let cleanup = keyboard.release_all();
+    written.and(cleanup)
+}

@@ -2212,7 +2212,7 @@ impl ResidentRenderer for Renderer {
 }
 
 #[cfg(feature = "installed-resident-output")]
-mod saved_reader {
+pub(in crate::workflow) mod saved_reader {
     use super::*;
     use crate::device::{
         native_page,
@@ -2232,7 +2232,7 @@ mod saved_reader {
         first_notebook: bool,
     }
 
-    struct SceneEvents {
+    pub(in crate::workflow) struct SceneEvents {
         events: Inotify,
         path: PathBuf,
         retry: bool,
@@ -2240,7 +2240,7 @@ mod saved_reader {
     }
 
     impl SceneEvents {
-        fn new(path: PathBuf) -> Result<Self> {
+        pub(in crate::workflow) fn new(path: PathBuf) -> Result<Self> {
             let events = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
             events.add_watch(
                 path.parent().context("Reader save directory unavailable")?,
@@ -2303,17 +2303,17 @@ mod saved_reader {
             anyhow::bail!("Reader save event traffic exceeded readback bound")
         }
 
-        fn ready(&mut self) -> Result<bool> {
+        pub(in crate::workflow) fn ready(&mut self) -> Result<bool> {
             let saved = self.drain()?;
             Ok(std::mem::take(&mut self.retry) || saved)
         }
 
-        fn stable(&mut self) -> Result<bool> {
+        pub(in crate::workflow) fn stable(&mut self) -> Result<bool> {
             self.retry = self.drain()?;
             Ok(!self.retry)
         }
 
-        fn wait_for_save(
+        pub(in crate::workflow) fn wait_for_save(
             &mut self,
             deadline: Instant,
             progress: &mut dyn FnMut() -> Result<()>,
@@ -2456,7 +2456,7 @@ mod saved_reader {
         Ok((Some(revision), Some(previous)))
     }
 
-    fn read_revision(
+    pub(in crate::workflow) fn read_revision(
         path: &Path,
         owner: (u32, u32),
         baseline: Option<&str>,
