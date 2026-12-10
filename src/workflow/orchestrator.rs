@@ -1120,7 +1120,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 let mut query = crate::memory::Query::new(result.question.clone(), now);
                 query.document = attempt.memory_document()?;
                 memory
-                    .query(&query)
+                    .query_for_reader(&query)
                     .map_err(|_| anyhow::anyhow!("subject memory retrieval failed"))
             })
             .transpose()?;

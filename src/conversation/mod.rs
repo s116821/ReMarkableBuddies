@@ -98,6 +98,41 @@ enum AttemptFact {
 }
 
 impl Ledger {
+    pub(crate) fn has_deleted_root(store: &Store, conversation: Uuid) -> Result<bool> {
+        let Some(parent) = store.tombstone_parent(Namespace::Conversation, conversation)? else {
+            return Ok(false);
+        };
+        Ok(matches!(Self::decode(&parent), Ok(Record::Root(root)) if root.id == conversation))
+    }
+
+    pub(crate) fn retained_source_conversation(store: &Store, id: Uuid) -> Result<Option<Uuid>> {
+        let heads = store.heads(Namespace::Source, id)?;
+        let [head] = heads.as_slice() else {
+            return Ok(None);
+        };
+        if head.kind != Kind::Value {
+            return Ok(None);
+        }
+        Ok(Self::decode(head)
+            .ok()
+            .and_then(Self::source_identity)
+            .filter(|(source, _)| *source == id)
+            .map(|(_, conversation)| conversation))
+    }
+
+    fn source_identity(record: Record) -> Option<(Uuid, Uuid)> {
+        match record {
+            Record::Source(source) => Some((source.id, source.conversation)),
+            Record::Capture(source) => Some((source.id, source.conversation)),
+            Record::NormalizedText(source) => Some((source.id, source.conversation)),
+            Record::ArchivedNormalizedSource(source) => Some((source.id, source.conversation)),
+            Record::LegacyCapture(source) => Some((source.id, source.conversation)),
+            Record::DevelopmentCapture(source) => Some((source.id, source.conversation)),
+            Record::ResidentCapture(source) => Some((source.id, source.conversation)),
+            _ => None,
+        }
+    }
+
     fn complete_store(&self) -> Result<()> {
         let unavailable_commits = self.store.unavailable_commits()?;
         if unavailable_commits != 0 {
@@ -620,16 +655,8 @@ impl Ledger {
                 .store
                 .value(Namespace::Source, *linked)?
                 .context("existing source reference absent")?;
-            let conversation = match Self::decode(&e)? {
-                Record::Source(source) => source.conversation,
-                Record::Capture(capture) => capture.conversation,
-                Record::NormalizedText(source) => source.conversation,
-                Record::ArchivedNormalizedSource(source) => source.conversation,
-                Record::LegacyCapture(capture) => capture.conversation,
-                Record::DevelopmentCapture(capture) => capture.conversation,
-                Record::ResidentCapture(capture) => capture.conversation,
-                _ => bail!("invalid existing source reference"),
-            };
+            let (_, conversation) = Self::source_identity(Self::decode(&e)?)
+                .context("invalid existing source reference")?;
             ensure!(
                 conversation == turn.conversation,
                 "source outside conversation"
