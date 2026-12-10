@@ -286,6 +286,12 @@ enum NewPageEvidence<'a> {
         revision: String,
         operation: Uuid,
     },
+    #[cfg(feature = "installed-resident-output")]
+    ConfirmedSelectedBlank {
+        revision: String,
+        operation: Uuid,
+        request_fingerprint: String,
+    },
     Recovered(
         &'a crate::workflow::resident_client::HistoricalAttempt,
         String,
@@ -929,10 +935,6 @@ impl NativeOutputBackend {
         new: bool,
         evidence: NewPageEvidence<'_>,
     ) -> Result<DisplayFormat> {
-        let original = self
-            .original
-            .as_ref()
-            .context("development original absent")?;
         let installed_display = self.pin.new_page_display();
         if let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = ledger
             .inspect_page_association(
@@ -949,6 +951,34 @@ impl NativeOutputBackend {
             return Ok(installed_display.for_receipt(receipt));
         }
         ensure!(new, "Existing page lacks a matching conversation binding");
+        let (receipt, first_scene) = self.binding_receipt(conversation, facts, evidence)?;
+        let display = installed_display.for_receipt(&receipt);
+        ledger.bind(
+            receipt.operation,
+            ledger.expected(Namespace::Conversation, conversation)?,
+            ledger.expected(
+                Namespace::Conversation,
+                Ledger::binding_id(receipt.observed_document, receipt.observed_page),
+            )?,
+            receipt,
+        )?;
+        if let Some(scene) = first_scene {
+            self.first_notebook = Some(scene);
+        }
+        Ok(display)
+    }
+
+    fn binding_receipt(
+        &self,
+        conversation: Uuid,
+        facts: &ReaderFacts,
+        evidence: NewPageEvidence<'_>,
+    ) -> Result<(BindingReceipt, Option<FirstNotebookScene>)> {
+        let original = self
+            .original
+            .as_ref()
+            .context("development original absent")?;
+        let installed_display = self.pin.new_page_display();
         let recovery = match &evidence {
             NewPageEvidence::Recovered(attempt, _) => Some(*attempt),
             _ => None,
@@ -956,7 +986,8 @@ impl NativeOutputBackend {
         let operation = match &evidence {
             NewPageEvidence::Recovered(attempt, _) => stored(attempt.request.frame().operation.0),
             #[cfg(feature = "installed-resident-output")]
-            NewPageEvidence::LiveStockBlank { operation, .. } => *operation,
+            NewPageEvidence::LiveStockBlank { operation, .. }
+            | NewPageEvidence::ConfirmedSelectedBlank { operation, .. } => *operation,
             NewPageEvidence::Saved { .. } => Uuid::new_v4(),
         };
         let runtime = self.runtime.as_ref().unwrap();
@@ -988,7 +1019,7 @@ impl NativeOutputBackend {
                     facts.page().page.to_string(),
                     &expected_order,
                 ))?),
-                if new && installed_display == DisplayFormat::Unified {
+                if installed_display == DisplayFormat::Unified {
                     UNIFIED_BINDING_PROCEDURE
                 } else {
                     LEGACY_INSTALLED_BINDING
@@ -1002,10 +1033,18 @@ impl NativeOutputBackend {
             }
             #[cfg(feature = "installed-resident-output")]
             NewPageEvidence::LiveStockBlank { revision, .. } => (revision, true),
+            #[cfg(feature = "installed-resident-output")]
+            NewPageEvidence::ConfirmedSelectedBlank {
+                revision,
+                request_fingerprint: original,
+                ..
+            } => {
+                request_fingerprint = original;
+                (revision, true)
+            }
             NewPageEvidence::Saved {
                 allow_unwritten: true,
-            } if new
-                && matches!(self.pin.as_ref(), OutputPin::Installed(_))
+            } if matches!(self.pin.as_ref(), OutputPin::Installed(_))
                 && installed_display == DisplayFormat::Unified =>
             {
                 Self::inserted_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0))?
@@ -1044,20 +1083,7 @@ impl NativeOutputBackend {
             evidence_origin: self.pin.evidence_origin().into(),
             acquisition: BindingAcquisition::Inserted,
         };
-        let display = installed_display.for_receipt(&receipt);
-        ledger.bind(
-            operation,
-            ledger.expected(Namespace::Conversation, conversation)?,
-            ledger.expected(
-                Namespace::Conversation,
-                Ledger::binding_id(receipt.observed_document, receipt.observed_page),
-            )?,
-            receipt,
-        )?;
-        if let Some(scene) = first_scene {
-            self.first_notebook = Some(scene);
-        }
-        Ok(display)
+        Ok((receipt, first_scene))
     }
 }
 impl NativeOutputBackend {
@@ -1090,6 +1116,69 @@ impl NativeOutputBackend {
 }
 
 impl ResidentOutputBackend for NativeOutputBackend {
+    #[cfg(feature = "installed-resident-output")]
+    fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
+        self.pin.current()?;
+        ensure!(
+            matches!(self.pin.as_ref(), OutputPin::Installed(_))
+                && self.runtime.is_some()
+                && self.original.is_none(),
+            "selected first page requires the admitted installed output"
+        );
+        ensure!(
+            Self::recognizes_ordinary_page(
+                Path::new(NATIVE_ROOT),
+                (0, 0),
+                None,
+                true,
+                source,
+                image::load_from_memory(png)?,
+                false,
+            )?,
+            "selected first page requires an ordinary source"
+        );
+        self.original = Some(source.clone());
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn selected_first_page_receipt(
+        &self,
+        attempt: &crate::workflow::resident_client::HistoricalAttempt,
+        target: &ReaderFacts,
+    ) -> Result<BindingReceipt> {
+        use remarkable_open_sdk::native_adapter::Reply;
+
+        self.pin.current()?;
+        let frame = attempt.request.frame();
+        let insertion = attempt
+            .possible_insertion()
+            .context("first-page insertion missing")?;
+        ensure!(
+            matches!(self.pin.as_ref(), OutputPin::Installed(_))
+                && self.runtime.as_ref() == Some(&frame.scope.runtime)
+                && self.original.as_ref() == Some(&insertion.source)
+                && matches!(&attempt.reply, Some(Reply::InsertionObserved { target: observed, after_order })
+                    if *observed == target.page() && after_order == target.order()),
+            "selected first page differs from its admitted insertion"
+        );
+        self.binding_receipt(
+            attempt.conversation,
+            target,
+            NewPageEvidence::ConfirmedSelectedBlank {
+                revision: Self::blank_notebook_revision(
+                    Path::new(NATIVE_ROOT),
+                    target,
+                    (0, 0),
+                    true,
+                )?,
+                operation: stored(frame.operation.0),
+                request_fingerprint: crate::storage::digest(attempt.request.encoded()),
+            },
+        )
+        .map(|(receipt, _)| receipt)
+    }
+
     #[cfg(feature = "installed-resident-output")]
     fn watch_reader_save(
         &self,

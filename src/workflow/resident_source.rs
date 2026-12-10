@@ -2,6 +2,8 @@
 // The researched route is deliberately disabled pending intent admission.
 #[allow(dead_code)]
 pub(super) mod original_pdf;
+#[cfg(feature = "installed-resident-output")]
+mod selected_first_page;
 
 #[cfg(feature = "installed-resident-output")]
 use super::resident_output::{runtime_session, StockAppendSource};
@@ -1830,6 +1832,84 @@ impl ResidentSourceOwner {
         }
         self.output_observe(health, end)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_and_open(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        conversation: crate::storage::Uuid,
+        operation: OperationId,
+        insertion: remarkable_open_sdk::native_adapter::InsertAfter,
+        end: Instant,
+        before_effect: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<ReaderFacts>> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::{navigation::LogicalDirection, PageKey};
+
+        let source = insertion.source.page();
+        let target = PageKey {
+            document: source.document,
+            page: insertion.target,
+        };
+        let after_order = insertion.expected_after_order();
+        // The client reserves the exact request before dispatch. An unknown
+        // reply never permits another insertion from this release.
+        before_effect()?;
+        let result = {
+            let _timing = crate::measurement::Span::new("resident.insert_after");
+            self.session
+                .as_mut()
+                .context("resident output Session absent")?
+                .insert(
+                    health,
+                    self.input
+                        .as_mut()
+                        .context("resident output guard absent")?,
+                    conversation,
+                    operation,
+                    insertion,
+                    end.min(Instant::now() + Duration::from_secs(30)),
+                )
+        };
+        match result {
+            Ok(Reply::InsertionObserved {
+                target: observed,
+                after_order: order,
+            }) => {
+                ensure!(
+                    observed == target && order == after_order,
+                    "insertion result does not match original source/allocated target/order"
+                );
+                log::info!("Resident insertion observed on {}", target.page);
+            }
+            Ok(Reply::Rejected(reason)) => {
+                log::info!("Resident page insertion refused: {reason:?}");
+                return Ok(None);
+            }
+            Ok(other) => anyhow::bail!("resident insertion unresolved; no retry: {other:?}"),
+            Err(error) => return self.failure(health, error),
+        }
+        let expected = ReaderFacts::new(target, after_order.clone())
+            .map_err(|error| anyhow::anyhow!("inserted target facts: {error:?}"))?;
+        let observed = self.output_observe(health, end)?;
+        if observed != expected {
+            let source_after = ReaderFacts::new(source, after_order)
+                .map_err(|error| anyhow::anyhow!("source facts after insertion: {error:?}"))?;
+            exact(&observed, &source_after)?;
+            let observed = self.output_navigate(
+                health,
+                backend,
+                &source_after,
+                LogicalDirection::Next,
+                end,
+                before_effect,
+            )?;
+            exact(&observed, &expected)?;
+        }
+        Ok(Some(expected))
+    }
+
     /// The selected document gate is held across this call, through the actual
     /// input handoff. The caller owns the single accepted release.
     #[cfg(feature = "installed-resident-output")]
@@ -2644,7 +2724,6 @@ impl ResidentSourceOwner {
                     source: original.clone(),
                     target,
                 };
-                let after_order = insertion.expected_after_order();
                 #[cfg(feature = "installed-resident-output")]
                 if let Some(prior) = after_deleted {
                     ensure!(
@@ -2652,64 +2731,19 @@ impl ResidentSourceOwner {
                         "prior Buddy page deletion changed"
                     );
                 }
-                // Existing resident_client persists canonical intent and uncertainty
-                // before dispatch; a refusal/error never dispatches a replacement.
-                before_effect()?;
-                let result = {
-                    let _timing = crate::measurement::Span::new("resident.insert_after");
-                    self.session.as_mut().unwrap().insert(
-                        health,
-                        self.input.as_mut().unwrap(),
-                        conversation,
-                        operation(),
-                        insertion,
-                        end.min(Instant::now() + Duration::from_secs(30)),
-                    )
+                let Some(expected) = self.insert_and_open(
+                    health,
+                    backend,
+                    conversation,
+                    operation(),
+                    insertion,
+                    end,
+                    before_effect,
+                )?
+                else {
+                    return Ok(Err(Outcome::InsertionRefused));
                 };
-                match result {
-                    Ok(Reply::InsertionObserved {
-                        target: actual,
-                        after_order: order,
-                    }) => {
-                        ensure!(actual==PageKey{document:original.page().document,page:target} && order==after_order,
-                            "insertion result does not match original source/allocated target/order");
-                        log::info!("Resident insertion observed on {target}");
-                    }
-                    Ok(Reply::Rejected(reason)) => {
-                        log::info!("Resident page insertion refused: {reason:?}");
-                        return Ok(Err(Outcome::InsertionRefused));
-                    }
-                    Ok(other) => {
-                        anyhow::bail!("resident insertion unresolved; no retry: {other:?}")
-                    }
-                    Err(error) => return self.failure(health, error),
-                }
                 newly_created = true;
-                let expected = ReaderFacts::new(
-                    PageKey {
-                        document: original.page().document,
-                        page: target,
-                    },
-                    after_order.clone(),
-                )
-                .map_err(|error| anyhow::anyhow!("inserted target facts: {error:?}"))?;
-                let observed = self.output_observe(health, end)?;
-                if observed != expected {
-                    let source_after =
-                        ReaderFacts::new(original.page(), after_order).map_err(|error| {
-                            anyhow::anyhow!("source facts after insertion: {error:?}")
-                        })?;
-                    exact(&observed, &source_after)?;
-                    let observed = self.output_navigate(
-                        health,
-                        backend,
-                        &source_after,
-                        LogicalDirection::Next,
-                        end,
-                        before_effect,
-                    )?;
-                    exact(&observed, &expected)?;
-                }
                 expected
             }
         };
@@ -4328,24 +4362,24 @@ pub(crate) mod tests {
         policy: crate::storage::sync::selected::ReaderPreferences,
         token: crate::storage::selection::SelectionToken,
         document: ConversationId,
-        pages: [ConversationId; 2],
+        pages: &[ConversationId],
         confirm_target: bool,
         model: impl FnOnce(PathBuf) -> E,
     ) -> Result<()> {
         use super::super::selected_resident_reader::{
-            bound, finish_selected_request, verify_acquisition,
+            bound, finish_selected_request, first, verify_acquisition,
         };
 
         let store = reader.writer_store().clone();
         let native = Fixture::new();
         native.declare_source(document, pages[0]);
-        native.declare_source_order(&pages);
+        native.declare_source_order(pages);
         let position = native.successor_position();
         let (observation, _) = native.opened_page_probe();
-        let mode = if confirm_target {
-            "reconnect-source-handoff-open-first-bound-notebook"
-        } else {
-            "reconnect-source-handoff"
+        let mode = match (pages.len(), confirm_target) {
+            (1, false) => "reconnect-source-handoff-current-indeterminate",
+            (_, true) => "reconnect-source-handoff-open-first-bound-notebook",
+            (_, false) => "reconnect-source-handoff",
         };
         let runtime = native.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
         let profile = InstalledReaderSelection::fixture_for_installed_output(
@@ -4383,7 +4417,17 @@ pub(crate) mod tests {
                     verify_acquisition(&policy, &reader, &token)
                 })
                 .context("acquire the bound sender source")?;
-            let opened =
+            let opened = if pages.len() == 1 {
+                first::open_using(
+                    &mut workflow,
+                    &policy,
+                    &reader,
+                    &token,
+                    &capture,
+                    &mut RecognitionProbe::default(),
+                )
+                .context("open the selected first conversation")?
+            } else {
                 bound::open_using(&mut workflow, &policy, &reader, &token, &capture, |_| {
                     Ok(Some(Box::new(RecognitionProbe {
                         successor: Some(SuccessorProbe {
@@ -4394,7 +4438,8 @@ pub(crate) mod tests {
                     })))
                 })
                 .context("open the selected adjacent conversation")?
-                .context("bound Writer fixture did not open")?;
+                .context("bound Writer fixture did not open")?
+            };
             opened
                 .receive(
                     &mut workflow,
@@ -4435,13 +4480,18 @@ pub(crate) mod tests {
             })?;
         } else {
             let error = result.expect_err("unconfirmed selection was accepted");
-            ensure!(
-                format!("{error:#}").contains("resident output source/order changed"),
-                "{error:#}"
-            );
+            if pages.len() > 1 {
+                ensure!(
+                    format!("{error:#}").contains("resident output source/order changed"),
+                    "{error:#}"
+                );
+            } else {
+                ensure!(format!("{error:#}").contains("insertion"), "{error:#}");
+            }
         }
-        assert!(position.is_file(), "one swipe should have been dispatched");
-        assert!(super::super::resident_client::attempts(&store)?.is_empty());
+        if pages.len() > 1 {
+            assert!(position.is_file(), "one swipe should have been dispatched");
+        }
         finish
     }
 
@@ -5131,6 +5181,64 @@ pub(crate) mod tests {
     }
 
     impl ResidentOutputBackend for RecognitionProbe {
+        #[cfg(feature = "installed-resident-output")]
+        fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
+            assert_eq!(source.order().last(), Some(&source.page().page));
+            image::load_from_memory(png)?;
+            Ok(())
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn selected_first_page_receipt(
+            &self,
+            attempt: &super::super::resident_client::HistoricalAttempt,
+            target: &ReaderFacts,
+        ) -> Result<crate::conversation::BindingReceipt> {
+            use crate::conversation::{BindingAcquisition, BindingReceipt, SourceObservation};
+            let stored = |u: Uuid| ConversationId::from_bytes(*u.as_bytes());
+            let frame = attempt.request.frame();
+            let insertion = attempt
+                .possible_insertion()
+                .context("fixture insertion absent")?;
+            let document = stored(target.page().document);
+            let page = stored(target.page().page);
+            let operation = stored(frame.operation.0);
+            assert!(
+                matches!(&attempt.reply, Some(Reply::InsertionObserved { target: observed, after_order })
+                if *observed == target.page() && after_order == target.order())
+            );
+            Ok(BindingReceipt {
+                operation,
+                conversation: attempt.conversation,
+                request_fingerprint: crate::storage::digest(attempt.request.encoded()),
+                adapter_fingerprint: "installed output fixture".into(),
+                source: SourceObservation {
+                    document,
+                    page: stored(insertion.source.page().page),
+                    session: "installed output fixture".into(),
+                    visit: operation.to_string(),
+                    content_revision: None,
+                    order_revision: None,
+                    capability_revision: "installed output fixture".into(),
+                    evidence_procedure: "installed output fixture".into(),
+                },
+                intended_target: Some(page),
+                observed_document: document,
+                observed_page: page,
+                expected_order: insertion
+                    .source
+                    .order()
+                    .iter()
+                    .copied()
+                    .map(stored)
+                    .collect(),
+                observed_order: target.order().iter().copied().map(stored).collect(),
+                persisted_revision: "fixture blank scene".into(),
+                observed_ms: 1,
+                evidence_origin: "installed-native-guarded-v1".into(),
+                acquisition: BindingAcquisition::Inserted,
+            })
+        }
         #[cfg(feature = "installed-resident-output")]
         fn can_stage_title(&self, _: &ReaderFacts) -> bool {
             self.stage_early_title
