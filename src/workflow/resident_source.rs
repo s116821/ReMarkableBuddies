@@ -2748,6 +2748,8 @@ impl ResidentSourceOwner {
         };
         let bound_input = showing_question || bound_answer;
         #[cfg(feature = "installed-resident-output")]
+        let mut verify_reopened_scene = reopened && !append;
+        #[cfg(feature = "installed-resident-output")]
         let check_before_input = bound_input || scene_claim.is_some();
         #[cfg(not(feature = "installed-resident-output"))]
         let check_before_input = bound_input;
@@ -2756,7 +2758,7 @@ impl ResidentSourceOwner {
                 admitted_progress(end, &mut *before_effect)?;
             }
             #[cfg(feature = "installed-resident-output")]
-            if reopened && !append {
+            if std::mem::take(&mut verify_reopened_scene) {
                 watch
                     .as_mut()
                     .context("upgraded Reader scene watch unavailable")?

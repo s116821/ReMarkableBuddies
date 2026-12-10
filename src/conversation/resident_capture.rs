@@ -516,18 +516,16 @@ impl Ledger {
                 &capture.correspondence.adapter_sha256,
                 &capture.correspondence.profile_sha256,
             );
-            if !same_producer
-                && !(capture.installed_output
-                    && envelope.actor_id == self.store.actor_id
-                    && receipt.evidence_origin == "installed-native-guarded-v1")
-            {
+            if !same_producer && !capture.installed_output {
                 return Ok(None);
             }
             match self.inspect_page_association(binding.conversation, facts.document, page)? {
                 super::HistoricalPageAssociationInspection::HistoricalCandidate(association)
                     if association.binding_revision() == envelope.revision_id =>
                 {
-                    return Ok(Some(*association));
+                    return Ok(
+                        (same_producer || association.locally_installed()).then_some(*association)
+                    );
                 }
                 _ => bail!("resident answer association changed or is unresolved"),
             }
