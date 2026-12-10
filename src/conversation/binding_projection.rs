@@ -160,15 +160,11 @@ impl SelectedAdmission {
         &self,
         store: &crate::storage::Store,
         token: &SelectionToken,
+        snapshot: &SelectedSnapshot,
         source: (Uuid, Uuid),
         neighbor: Option<Uuid>,
         reads: &mut crate::storage::selection::SelectedReadBudget,
-    ) -> Result<(
-        SelectedSnapshot,
-        SelectedDomainProjection,
-        Vec<BindingReceipt>,
-    )> {
-        use anyhow::Context;
+    ) -> Result<(SelectedDomainProjection, Vec<BindingReceipt>)> {
         let (document, page) = source;
 
         ensure!(
@@ -177,15 +173,11 @@ impl SelectedAdmission {
                 && crate::memory::catalog::document_key(document)? == self.scope().key_sha256,
             "foreign selected first page"
         );
-        let snapshot = store
-            .selected_snapshot_with_budget(self.scope(), crate::storage::MAX_ITEMS, reads)?
-            .context("selected first-page document absent")?
-            .snapshot;
         ensure!(
             &snapshot.token == token,
             "selected first-page document changed"
         );
-        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
         ensure!(
             projection
                 .head(Namespace::Conversation, Ledger::binding_id(document, page))
@@ -220,18 +212,18 @@ impl SelectedAdmission {
         }
         super::reader_uncertainty::validate_document_with_reads(
             store,
-            &snapshot,
+            snapshot,
             document,
             None,
             Some(reads),
         )?;
-        Ok((snapshot, projection, history))
+        Ok((projection, history))
     }
 
     pub(crate) fn publish_first_page_locked(
         &self,
         store: &crate::storage::Store,
-        token: &SelectionToken,
+        snapshot: SelectedSnapshot,
         receipt: BindingReceipt,
         admitted_history: &[BindingReceipt],
         reads: &mut crate::storage::selection::SelectedReadBudget,
@@ -251,9 +243,11 @@ impl SelectedAdmission {
             .expected_order
             .windows(2)
             .find_map(|pair| (pair[0] == receipt.source.page).then_some(pair[1]));
-        let (snapshot, projection, history) = self.selected_first_page_locked(
+        let token = &snapshot.token;
+        let (projection, history) = self.selected_first_page_locked(
             store,
             token,
+            &snapshot,
             (receipt.source.document, receipt.source.page),
             neighbor,
             reads,

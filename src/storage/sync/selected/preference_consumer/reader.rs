@@ -101,7 +101,7 @@ impl ReaderPreferences {
         let (registration, entry, token, context_only) =
             SelectedAdmission::with_gates(&[reader, &catalog, &inner.admission], |store| {
                 inner.verify_locked(store, &mut reads)?;
-                let (registration, entry, token, context_only) = Self::registered(
+                let (registration, entry, snapshot, context_only) = Self::registered(
                     &inner,
                     &identity,
                     reader,
@@ -109,7 +109,7 @@ impl ReaderPreferences {
                     &initial.root_sha,
                     &mut reads,
                 )?;
-                Ok((registration, entry, token, context_only))
+                Ok((registration, entry, snapshot.token, context_only))
             })?;
         drop(reads);
         Ok((
@@ -135,8 +135,13 @@ impl ReaderPreferences {
         store: &Store,
         root: &str,
         reads: &mut SelectedReadBudget,
-    ) -> Result<(Registration, Entry, SelectionToken, bool)> {
-        Self::registered_bound(
+    ) -> Result<(
+        Registration,
+        Entry,
+        crate::storage::selection::SelectedSnapshot,
+        bool,
+    )> {
+        Self::registered_snapshot(
             &inner.binding,
             inner.guard.mode_epoch,
             identity,
@@ -155,6 +160,25 @@ impl ReaderPreferences {
         root: &str,
         reads: &mut SelectedReadBudget,
     ) -> Result<(Registration, Entry, SelectionToken, bool)> {
+        let (registration, entry, snapshot, context_only) =
+            Self::registered_snapshot(binding, epoch, identity, scope, store, root, reads)?;
+        Ok((registration, entry, snapshot.token, context_only))
+    }
+
+    fn registered_snapshot(
+        binding: &Binding,
+        epoch: Uuid,
+        identity: &Identity,
+        scope: &SelectionScope,
+        store: &Store,
+        root: &str,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<(
+        Registration,
+        Entry,
+        crate::storage::selection::SelectedSnapshot,
+        bool,
+    )> {
         let (registration, entry, snapshot) = RequestPreferences::registered_document_bound(
             binding, epoch, identity, scope, store, root, reads,
         )?;
@@ -176,7 +200,7 @@ impl ReaderPreferences {
             )?;
             false
         };
-        Ok((registration, entry, snapshot.token, context_only))
+        Ok((registration, entry, snapshot, context_only))
     }
 
     #[cfg(target_os = "linux")]
@@ -276,9 +300,21 @@ impl ReaderPreferences {
         expected: &SelectionToken,
         reads: &mut SelectedReadBudget,
     ) -> Result<()> {
+        self.verify_snapshot_locked(store, reader, expected, reads)?;
+        Ok(())
+    }
+
+    /// Consume the verified snapshot only within the gates held by this caller.
+    pub(crate) fn verify_snapshot_locked(
+        &self,
+        store: &Store,
+        reader: &SelectedAdmission,
+        expected: &SelectionToken,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<crate::storage::selection::SelectedSnapshot> {
         self.inner.require_writer(reader)?;
         self.inner.verify_locked(store, reads)?;
-        let (registration, entry, token, context_only) = Self::registered(
+        let (registration, entry, snapshot, context_only) = Self::registered(
             &self.inner,
             &self.identity,
             reader,
@@ -289,12 +325,12 @@ impl ReaderPreferences {
         ensure!(
             registration == self.registration
                 && entry == self.entry
-                && token == *expected
+                && snapshot.token == *expected
                 && context_only == self.context_only,
             "Reader registered document changed"
         );
         ensure!(Instant::now() < self.deadline(), "Reader request expired");
-        Ok(())
+        Ok(snapshot)
     }
 
     pub(crate) fn require_acquisition_time(&self) -> Result<()> {
