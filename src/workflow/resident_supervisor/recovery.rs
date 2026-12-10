@@ -555,18 +555,23 @@ impl Profile {
             use crate::workflow::resident_output::development::{
                 ADAPTER, PROFILE, REPEAT_ADAPTER, REPEAT_PROFILE,
             };
-            let matches_adapter = |profile, adapter| {
-                self.native_profile_sha256 == hex_digest(profile)
+            // This output approval is specific to the artifacts and firmware together.
+            // Recovery admission must not extend this output allowlist.
+            const OUTPUT_FIRMWARE: &str = "3.28.0.172";
+            let matches_output = |firmware, profile, adapter| {
+                self.firmware == firmware
+                    && self.native_profile_sha256 == hex_digest(profile)
                     && self.adapter_sha256 == hex_digest(adapter)
             };
-            let approved_adapter = matches_adapter(
+            let approved_adapter = matches_output(
+                OUTPUT_FIRMWARE,
                 "f49f297717cc09cf21fad47e52d47a4faad0c84f4fed4f98ca69ddb41b96b146",
                 "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c",
             );
             #[cfg(not(feature = "installed-resident-output"))]
             let approved_adapter = approved_adapter
-                || matches_adapter(PROFILE, ADAPTER)
-                || matches_adapter(REPEAT_PROFILE, REPEAT_ADAPTER);
+                || matches_output(OUTPUT_FIRMWARE, PROFILE, ADAPTER)
+                || matches_output(OUTPUT_FIRMWARE, REPEAT_PROFILE, REPEAT_ADAPTER);
             (self.version == 5
                 || (self.version == 6 && cfg!(feature = "installed-resident-output")))
                 && self.source_mode.as_deref() == Some("resident-installed-output-v1")

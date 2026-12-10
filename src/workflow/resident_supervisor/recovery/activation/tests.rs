@@ -43,7 +43,12 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     assert!(!matches(Remarkable2, &format!("{release}{release}")));
     assert!(!matches(Remarkable2, "IMG_VERSION=\"3.28.0.172\n"));
 
+    let approved_adapter = definition.adapter_sha256;
     definition.adapter_sha256 = [2; 32];
+    assert!(InstalledOutput::expected_firmware(&definition).is_err());
+    definition.adapter_sha256 = approved_adapter;
+    definition.firmware = "3.29.2.1".into();
+    // Evaluate the output policy itself, even if recovery later accepts this OS.
     assert!(InstalledOutput::expected_firmware(&definition).is_err());
     let fixture = crate::workflow::resident_supervisor::tests::Fixture::new();
     let recovery_only = super::super::tests::profile(&fixture.record());
