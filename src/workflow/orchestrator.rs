@@ -1511,7 +1511,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
         bound_reader: bool,
     ) -> Result<()> {
-        self.answer_progress_check()(&mut self.workflow)?;
+        self.answer_progress_check(bound_reader)(&mut self.workflow)?;
         attempt.check_selected()?;
         let installed = self.workflow.uses_installed_reader_history() && attempt.resident_output();
         let stored_answer = if bound_reader {
@@ -1549,6 +1549,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             .service_health
             .as_mut()
             .context("selected output service health absent")?;
+        if owner.selected_foreground_interrupted() {
+            return Ok(());
+        }
         let mut pin = None;
         let mut claim = None;
         let staged = owner.render_selected_first_output(
@@ -2168,9 +2171,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         None
     }
 
-    fn answer_progress_check(&self) -> fn(&mut Workflow) -> Result<()> {
+    fn answer_progress_check(&self, bound_reader: bool) -> fn(&mut Workflow) -> Result<()> {
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let _ = bound_reader;
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        if self.selected_first_answer.is_some() {
+        if bound_reader {
             return Workflow::check_captured_selected_answer_progress;
         }
         Workflow::check_request_progress
@@ -2185,7 +2190,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         require_answer: bool,
         prior_history: Option<&str>,
     ) -> Result<Option<crate::memory::QueryResult>> {
-        let progress_check = self.answer_progress_check();
+        let progress_check = self.answer_progress_check(require_answer);
         attempt.check_selected()?;
         progress_check(&mut self.workflow)?;
         let retrieved = self

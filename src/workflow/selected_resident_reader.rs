@@ -71,6 +71,37 @@ pub(crate) fn verify_acquisition(
     verify_phase(policy, reader, token, ReaderPhase::Acquisition)
 }
 
+pub(super) fn verify_prepared_handoff(
+    workflow: &mut Workflow,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+    interpreted: bool,
+) -> Result<ReaderPhase> {
+    let phase = if interpreted {
+        ReaderPhase::Result
+    } else {
+        ReaderPhase::Acquisition
+    };
+    verify_phase(policy, reader, token, phase)?;
+    #[cfg(feature = "installed-resident-output")]
+    if interpreted {
+        workflow.check_captured_selected_answer_progress()?;
+        return Ok(phase);
+    }
+    workflow
+        .resident_source
+        .as_mut()
+        .context("selected source owner absent")?
+        .acquisition_current(
+            workflow
+                .service_health
+                .as_mut()
+                .context("selected service health absent")?,
+        )?;
+    Ok(phase)
+}
+
 fn verify_phase(
     policy: &ReaderPreferences,
     reader: &SelectedAdmission,
@@ -356,22 +387,13 @@ pub(crate) fn run(
                     drop(reads);
                     (policy, token, acknowledgment, None)
                 };
-            let interpreted = bound_reading.is_some();
-            let phase = if interpreted {
-                ReaderPhase::Result
-            } else {
-                ReaderPhase::Acquisition
-            };
-            verify_phase(&policy, &reader, &token, phase)?;
-            if interpreted {
-                workflow.check_request_progress()?;
-            } else {
-                workflow
-                    .resident_source
-                    .as_mut()
-                    .unwrap()
-                    .acquisition_current(workflow.service_health.as_mut().unwrap())?;
-            }
+            let phase = verify_prepared_handoff(
+                &mut workflow,
+                &policy,
+                &reader,
+                &token,
+                bound_reading.is_some(),
+            )?;
             let config = policy.config();
             let memory = config
                 .memory
