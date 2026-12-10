@@ -2122,7 +2122,13 @@ impl ResidentSourceOwner {
             Ok(Reply::Observed(observed))
                 if observed.page().document == expected.page().document =>
             {
-                super::resident_output::exact(&observed, expected)
+                if observed.order() != expected.order() {
+                    return super::resident_output::exact(&observed, expected);
+                }
+                // The bound pages and their order still match. Continue the
+                // captured request, but fence off output for this visit.
+                self.foreground_interrupted |= observed.page() != expected.page();
+                Ok(())
             }
             // A different document, or an editor without an identifiable page,
             // cannot grant any native output for the original request.

@@ -1564,7 +1564,8 @@ fn installed_selected_reader_replaces_only_a_confirmed_deleted_stock_page() -> R
 enum FirstRecognitionTiming {
     CrossAcquisition,
     ExpireParent,
-    ChangeTarget,
+    RemoveSource,
+    ReturnToSource,
     SwitchNotebook,
     LeaveEditor,
 }
@@ -1572,7 +1573,10 @@ enum FirstRecognitionTiming {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 impl FirstRecognitionTiming {
     fn leaves_foreground(self) -> bool {
-        matches!(self, Self::SwitchNotebook | Self::LeaveEditor)
+        matches!(
+            self,
+            Self::ReturnToSource | Self::SwitchNotebook | Self::LeaveEditor
+        )
     }
 }
 
@@ -1594,8 +1598,14 @@ fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> 
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
-fn installed_selected_first_reader_rejects_a_changed_target_after_recognition() -> Result<()> {
-    check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget), false, false)
+fn installed_selected_first_reader_rejects_a_missing_source_after_recognition() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::RemoveSource), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_returning_to_source() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ReturnToSource), false, false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1658,6 +1668,19 @@ fn check_installed_selected_first_page(
                     assert_eq!(observed, expected);
                 } else {
                     self.selected.set(Some(observed));
+                }
+                if call == 1
+                    && self
+                        .recognition_timing
+                        .is_some_and(|(timing, _)| timing == FirstRecognitionTiming::ReturnToSource)
+                {
+                    let (_, source): (Uuid, Uuid) = serde_json::from_slice(&std::fs::read(
+                        self.observation.with_file_name("declared-source.json"),
+                    )?)?;
+                    let foreground = std::fs::read_to_string(
+                        self.observation.with_file_name("last-observed-selection"),
+                    )?;
+                    assert_eq!(Uuid::parse_str(&foreground)?, source);
                 }
                 if let Some(output) = &self.first_question_output {
                     let writes = output.borrow();
@@ -1727,6 +1750,24 @@ fn check_installed_selected_first_page(
                         "first handoff was already late"
                     );
                     match timing {
+                        FirstRecognitionTiming::ReturnToSource => {
+                            std::fs::write(
+                                self.observation
+                                    .with_file_name("returned-to-insertion-source"),
+                                [],
+                            )?;
+                        }
+                        FirstRecognitionTiming::RemoveSource => {
+                            let (document, _): (Uuid, Uuid) =
+                                serde_json::from_slice(&std::fs::read(
+                                    self.observation.with_file_name("declared-source.json"),
+                                )?)?;
+                            let target = self.selected.get().context("opened page absent")?;
+                            std::fs::write(
+                                self.observation.with_file_name("temporary-source.json"),
+                                serde_json::to_vec(&(document, [target], false))?,
+                            )?;
+                        }
                         FirstRecognitionTiming::SwitchNotebook => {
                             std::fs::write(
                                 self.observation.with_file_name("source-switch"),
@@ -1749,13 +1790,6 @@ fn check_installed_selected_first_page(
                     }
                     if timing.leaves_foreground() {
                         progress()?;
-                    }
-                    if timing == FirstRecognitionTiming::ChangeTarget {
-                        std::fs::write(
-                            self.observation
-                                .with_file_name("returned-to-insertion-source"),
-                            [],
-                        )?;
                     }
                 }
                 eprintln!(
@@ -2120,7 +2154,7 @@ fn check_installed_selected_first_page(
         }
         if matches!(
             timing,
-            Some(FirstRecognitionTiming::ExpireParent | FirstRecognitionTiming::ChangeTarget)
+            Some(FirstRecognitionTiming::ExpireParent | FirstRecognitionTiming::RemoveSource)
         ) {
             let error = result.expect_err("invalid recognition response was accepted");
             let expected = if timing == Some(FirstRecognitionTiming::ExpireParent) {
