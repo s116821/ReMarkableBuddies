@@ -1,10 +1,12 @@
 //! Installed RM2 3.29 Reader backed by saved notebook observations and stock UI.
+use super::super::selected_resident_reader::feedback::RequestFailure;
 use super::{ordinary_pdf, Orchestrator, Workflow};
 use crate::{
     config::Config,
     conversation::{
-        BindingAcquisition, BindingReceipt, HistoricalPageAssociationInspection, ImageUse, Ledger,
-        Mode, Outcome, Record, Role, SourceObservation, Turn,
+        AttemptReason, BindingAcquisition, BindingReceipt, ExpectedHeads,
+        HistoricalPageAssociationInspection, ImageUse, Ledger, Mode, Outcome, Record, Role,
+        SourceObservation, Turn,
     },
     device::{
         keyboard::Keyboard,
@@ -174,30 +176,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             Instant::now() < deadline,
             "Stock Reader acquisition expired"
         );
-        let response = {
-            let model = super::ModelContent(&mut self.llm);
-            model.0.clear_content();
-            model
-                .0
-                .add_text_content(&ordinary_pdf::analysis_prompt(true, false, true));
-            for image in &images {
-                model.0.add_image_content(image);
-            }
-            // The request already owns its retained source. A later page turn
-            // affects the final write, while health still bounds provider work.
-            model
-                .0
-                .execute_with_progress(&mut || self.workflow.check_request_progress())?
-        };
-        let interpretation =
-            Self::parse_analysis_response(&response).context("Handwritten request is unclear")?;
-        let split =
-            Self::analysis_separator(&response).context("Reader analysis header missing")?;
-        let read = super::super::reader_intent::parse_ordinary_pdf_header(&response[..split])?;
-        ensure!(
-            read.question() == interpretation.question,
-            "Reader interpretation differs from the saved question"
-        );
         let source_id = Uuid::new_v4();
         let media = Media {
             sha256: digest(&png),
@@ -209,11 +187,11 @@ impl<M: LLMEngine> Orchestrator<M> {
             conversation,
             Uuid::new_v4(),
             Role::User,
-            Outcome::Interpreted,
-            interpretation.question.clone(),
+            Outcome::Prepared,
+            None,
         )?;
         question.sources.push(source_id);
-        self.ledger.append(
+        let prepared = self.ledger.append(
             Uuid::new_v4(),
             self.ledger
                 .expected(Namespace::Conversation, conversation)?,
@@ -236,82 +214,154 @@ impl<M: LLMEngine> Orchestrator<M> {
                 captured_ms: question.created_ms,
             }],
         )?;
-        let memory = self
-            .memory
-            .as_ref()
-            .map(|provider| -> Result<_> {
-                let mut query = crate::memory::Query::new(
-                    question.text.clone().unwrap_or_default(),
-                    clock_ms()?,
+        let stored = self
+            .ledger
+            .store()
+            .value(Namespace::Conversation, question.id)?
+            .context("Stock Reader prepared question missing")?;
+        let Record::Turn(stored_turn) = Ledger::decode(&stored)? else {
+            anyhow::bail!("Stock Reader prepared record differs");
+        };
+        ensure!(
+            stored_turn.exchange == question.exchange && stored_turn.outcome == Outcome::Prepared,
+            "Stock Reader prepared request changed"
+        );
+        question = stored_turn;
+        let mut expected_turn = ExpectedHeads([stored.revision_id].into());
+        let mut root = ExpectedHeads([prepared.historical.applied_root_revision].into());
+        let result = (|| -> Result<String> {
+            let response = {
+                let model = super::ModelContent(&mut self.llm);
+                model.0.clear_content();
+                model
+                    .0
+                    .add_text_content(&ordinary_pdf::analysis_prompt(true, false, true));
+                for image in &images {
+                    model.0.add_image_content(image);
+                }
+                // The request already owns its retained source. A later page turn
+                // affects the final write, while health still bounds provider work.
+                model
+                    .0
+                    .execute_with_progress(&mut || self.workflow.check_request_progress())
+                    .map_err(|err| RequestFailure::after_handoff(&err))?
+            };
+            self.workflow.check_request_progress()?;
+            let read_question = stock_recognition::<M>(&response)
+                .ok_or(RequestFailure(AttemptReason::UnclearRequest))?;
+            question = Turn {
+                text: Some(read_question),
+                outcome: Outcome::Interpreted,
+                updated_ms: clock_ms()?,
+                ..question
+            };
+            let interpreted = self.ledger.advance(
+                Uuid::new_v4(),
+                root.clone(),
+                expected_turn.clone(),
+                question.clone(),
+            )?;
+            root = ExpectedHeads([interpreted.historical.applied_root_revision].into());
+            expected_turn = self.ledger.expected(Namespace::Conversation, question.id)?;
+            let memory = self
+                .memory
+                .as_ref()
+                .map(|provider| -> Result<_> {
+                    let mut query = crate::memory::Query::new(
+                        question.text.clone().unwrap_or_default(),
+                        clock_ms()?,
+                    );
+                    query.document = Some(source.document());
+                    provider.query_for_reader(&query)
+                })
+                .transpose()?;
+            let usable_memory = memory.as_ref().filter(|memory| {
+                matches!(
+                    memory.status,
+                    crate::memory::Status::Complete | crate::memory::Status::Partial
+                ) && !memory.context.facts.is_empty()
+            });
+            let preference = config.request_personalization()?;
+            crate::memory::context::answer_from_saved_notebook(
+                &mut self.llm,
+                question
+                    .text
+                    .as_deref()
+                    .context("Stock Reader question missing")?,
+                &images,
+                usable_memory,
+                &preference,
+                &mut || self.workflow.check_request_progress(),
+            )
+            .map_err(|err| RequestFailure::after_handoff(&err).into())
+        })();
+        self.workflow.check_request_progress()?;
+        let answer = match result {
+            Ok(answer) => answer,
+            Err(error) => {
+                let Some(failure) = error.downcast_ref::<RequestFailure>() else {
+                    return Err(error);
+                };
+                let message = crate::conversation_feedback::describe_reason(&failure.0, false).2;
+                self.ledger.record_stock_reader_failure(
+                    root,
+                    expected_turn,
+                    question.clone(),
+                    failure.0.clone(),
+                )?;
+                let target = StockOutputTarget {
+                    notebook,
+                    opened: &opened,
+                    baseline: initial_scene.as_deref(),
+                    inserted: operation.is_some(),
+                };
+                let delivery = present_stock_failure(
+                    &mut self.workflow,
+                    &target,
+                    &mut input,
+                    question.text.as_deref(),
+                    message,
                 );
-                query.document = Some(source.document());
-                provider.query_for_reader(&query)
-            })
-            .transpose()?;
-        let usable_memory = memory.as_ref().filter(|memory| {
-            matches!(
-                memory.status,
-                crate::memory::Status::Complete | crate::memory::Status::Partial
-            ) && !memory.context.facts.is_empty()
-        });
-        let preference = config.request_personalization()?;
-        let answer = crate::memory::context::answer_from_saved_notebook(
-            &mut self.llm,
-            &interpretation.question,
-            &images,
-            usable_memory,
-            &preference,
-            &mut || self.workflow.check_request_progress(),
-        )?;
+                if let Err(error) = delivery {
+                    log::warn!(
+                        "Stock Reader failure reply remains in conversation history: {error:#}"
+                    );
+                }
+                return Ok(());
+            }
+        };
         let mut result = turn(
             conversation,
             question.exchange,
             Role::Assistant,
             Outcome::Generated,
-            answer.clone(),
+            Some(answer.clone()),
         )?;
-        self.ledger.append(
-            Uuid::new_v4(),
-            self.ledger
-                .expected(Namespace::Conversation, conversation)?,
-            result.clone(),
-            vec![],
-        )?;
+        self.ledger
+            .append(Uuid::new_v4(), root, result.clone(), vec![])?;
         // Keep the answer durable before input, including if the user has moved on.
         require_target(&mut self.workflow, notebook, &opened, &mut input)?;
         ensure!(
             notebook.scene(&opened)? == initial_scene,
             "Stock Reader answer page was edited"
         );
-        let previous = match initial_scene.as_deref() {
-            None => None,
-            Some(bytes) if native_text::recognizes_empty_scene(bytes).unwrap_or(false) => None,
-            Some(bytes) => {
-                let prior = native_text::read(bytes)?;
-                ensure!(
-                    operation.is_none()
-                        && prior
-                            .text()
-                            .split_once("\n\n")
-                            .is_some_and(|(title, _)| title
-                                == crate::conversation_layout::CONVERSATION_TITLE),
-                    "Selected successor contains unrelated content"
-                );
-                Some(prior)
-            }
+        let target = StockOutputTarget {
+            notebook,
+            opened: &opened,
+            baseline: initial_scene.as_deref(),
+            inserted: operation.is_some(),
         };
-        let text = format_exchange(
-            &interpretation.question,
-            crate::conversation_layout::normalize_line_endings(&answer),
+        let previous = target.previous()?;
+        let text = stock_page_text(
+            previous.is_none(),
+            &format_exchange(
+                question
+                    .text
+                    .as_deref()
+                    .context("Stock Reader question missing")?,
+                crate::conversation_layout::normalize_line_endings(&answer),
+            ),
         );
-        let text = if previous.is_none() {
-            format!(
-                "{}\n\n{text}",
-                crate::conversation_layout::CONVERSATION_TITLE
-            )
-        } else {
-            text
-        };
         ensure!(
             text.chars().count() <= 512,
             "Saved answer exceeds the stock page writer's bound"
@@ -396,6 +446,85 @@ impl<M: LLMEngine> Orchestrator<M> {
     }
 }
 
+fn stock_recognition<M: LLMEngine>(response: &str) -> Option<String> {
+    let interpretation = Orchestrator::<M>::parse_analysis_response(response)?;
+    let split = Orchestrator::<M>::analysis_separator(response)?;
+    let read = super::super::reader_intent::parse_ordinary_pdf_header(&response[..split]).ok()?;
+    (read.question() == interpretation.question).then_some(interpretation.question)
+}
+
+struct StockOutputTarget<'a> {
+    notebook: &'a Notebook,
+    opened: &'a Selection,
+    baseline: Option<&'a [u8]>,
+    inserted: bool,
+}
+
+impl StockOutputTarget<'_> {
+    fn previous(&self) -> Result<Option<native_text::NativeText>> {
+        let Some(bytes) = self.baseline else {
+            return Ok(None);
+        };
+        if native_text::recognizes_empty_scene(bytes).unwrap_or(false) {
+            return Ok(None);
+        }
+        let prior = native_text::read(bytes)?;
+        ensure!(
+            !self.inserted
+                && prior.text().split_once("\n\n").is_some_and(
+                    |(title, _)| title == crate::conversation_layout::CONVERSATION_TITLE
+                ),
+            "Selected successor contains unrelated content"
+        );
+        Ok(Some(prior))
+    }
+}
+
+fn stock_page_text(first: bool, body: &str) -> String {
+    if first {
+        format!(
+            "{}\n\n{body}",
+            crate::conversation_layout::CONVERSATION_TITLE
+        )
+    } else {
+        body.to_owned()
+    }
+}
+
+fn present_stock_failure(
+    workflow: &mut Workflow,
+    target: &StockOutputTarget<'_>,
+    input: &mut RequestInput,
+    question: Option<&str>,
+    message: &str,
+) -> Result<()> {
+    require_target(workflow, target.notebook, target.opened, input)?;
+    let first = target.previous()?.is_none();
+    let mut keyboard = Keyboard::new(false, true);
+    let reply = stock_page_text(first, &format!("A: {message}\n"));
+    let exchange =
+        question.map(|question| stock_page_text(first, &format_exchange(question, message)));
+    let text = exchange
+        .as_deref()
+        .filter(|text| text.chars().count() <= 512 && keyboard.supports_text(text))
+        .unwrap_or(&reply);
+    ensure!(
+        keyboard.supports_text(text),
+        "Stock Reader feedback is unsupported"
+    );
+    let keyboard_path = keyboard
+        .owned_sysfs()?
+        .context("Stock Reader keyboard unavailable")?;
+    input.bind_owned_keyboard(&keyboard_path)?;
+    ensure!(
+        target.notebook.scene(target.opened)?.as_deref() == target.baseline,
+        "Stock Reader failure page was edited"
+    );
+    write_stock(&mut keyboard, text, &mut || {
+        require_target(workflow, target.notebook, target.opened, input)
+    })
+}
+
 fn clock_ms() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)?
@@ -408,7 +537,7 @@ fn turn(
     exchange: Uuid,
     role: Role,
     outcome: Outcome,
-    text: String,
+    text: Option<String>,
 ) -> Result<Turn> {
     let now = clock_ms()?;
     Ok(Turn {
@@ -419,7 +548,7 @@ fn turn(
         role,
         mode: Mode::Reader,
         outcome,
-        text: Some(text),
+        text,
         sources: vec![],
         correction_of: None,
         created_ms: now,
@@ -467,4 +596,115 @@ fn write_stock(
     })();
     let cleanup = keyboard.release_all();
     written.and(cleanup)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        conversation::ContextBudget,
+        storage::{Store, StorePaths},
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn stock_reader_terminal_replies_keep_the_original_exchange_out_of_model_context() -> Result<()>
+    {
+        let path = std::env::temp_dir().join(format!("stock-reader-failure-{}", Uuid::new_v4()));
+        let paths = || StorePaths {
+            data: path.join("data"),
+            cache: path.join("cache"),
+            credentials: path.join("credentials"),
+        };
+        let result = (|| {
+            let mut receipt: BindingReceipt =
+                serde_json::from_slice(include_bytes!("../../../tests/fixtures/binding-v1.json"))?;
+            receipt.evidence_origin = PROCEDURE.into();
+            let conversation = receipt.conversation;
+            let ledger = Ledger::new(Arc::new(Store::open(paths())?));
+            let root = || ledger.expected(Namespace::Conversation, conversation);
+            ledger.create(conversation, Uuid::new_v4(), 1)?;
+            ledger.bind(
+                receipt.operation,
+                root()?,
+                ExpectedHeads::default(),
+                receipt,
+            )?;
+
+            let cases = [
+                (Outcome::Prepared, None, AttemptReason::UnclearRequest),
+                (Outcome::Prepared, None, AttemptReason::RequestFailed),
+                (
+                    Outcome::Interpreted,
+                    Some("24 / 6"),
+                    AttemptReason::ProviderFailure,
+                ),
+            ];
+            let mut exchanges = Vec::new();
+            for (outcome, recognized, reason) in cases {
+                let exchange = Uuid::new_v4();
+                let request = turn(
+                    conversation,
+                    exchange,
+                    Role::User,
+                    outcome,
+                    recognized.map(str::to_owned),
+                )?;
+                let id = request.id;
+                ledger.append(Uuid::new_v4(), root()?, request, vec![])?;
+                let current = ledger
+                    .store()
+                    .value(Namespace::Conversation, id)?
+                    .context("Test request missing")?;
+                let Record::Turn(request) = Ledger::decode(&current)? else {
+                    anyhow::bail!("Unexpected test request record");
+                };
+                ledger.record_stock_reader_failure(
+                    root()?,
+                    ExpectedHeads([current.revision_id].into()),
+                    request,
+                    reason.clone(),
+                )?;
+                exchanges.push((exchange, id, recognized, reason));
+            }
+
+            drop(ledger);
+            let reopened = Ledger::new(Arc::new(Store::open(paths())?));
+            let records = reopened.inspect(conversation, false)?;
+            for (exchange, id, recognized, reason) in exchanges {
+                assert!(records.iter().any(|record| matches!(record, Record::Turn(turn)
+                    if turn.id == id && turn.outcome == Outcome::Failed && turn.text.as_deref() == recognized)));
+                let mut replies = records.iter().filter_map(|record| match record {
+                    Record::Turn(turn)
+                        if turn.exchange == exchange && turn.role == Role::Assistant =>
+                    {
+                        Some(turn)
+                    }
+                    _ => None,
+                });
+                let reply = replies.next().context("Test failure reply missing")?;
+                assert!(crate::conversation_feedback::is_opened_reply(reply));
+                assert_eq!(
+                    reply.text.as_deref(),
+                    Some(crate::conversation_feedback::describe_reason(&reason, false).2)
+                );
+                assert!(replies.next().is_none());
+                assert!(records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+                    if fact.turn == id && fact.reason == reason && fact.outcome == Outcome::Failed)));
+            }
+            let context = reopened.context(
+                conversation,
+                &ContextBudget {
+                    max_text_bytes: 1024,
+                    max_turns: 8,
+                    provider_token_limit: Some(1024),
+                },
+                |turns| Ok(turns.len()),
+            )?;
+            assert!(context.turns.is_empty());
+            Ok(())
+        })();
+        let cleanup = std::fs::remove_dir_all(path);
+        result.and(cleanup.map_err(Into::into))
+    }
 }

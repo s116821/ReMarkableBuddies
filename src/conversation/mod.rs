@@ -121,6 +121,8 @@ impl PendingResidentReaderOutput {
 }
 
 enum AdvanceReason {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    StockReaderFailure(AttemptReason),
     Ordinary(AttemptReason),
     ReaderFollowupPreparationFailed,
     #[cfg(target_os = "linux")]
@@ -1777,6 +1779,31 @@ impl Ledger {
         Ok(())
     }
 
+    /// Retain one failed stock request and its canned reply in the same commit.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn record_stock_reader_failure(
+        &self,
+        root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        mut request: Turn,
+        reason: AttemptReason,
+    ) -> Result<()> {
+        request.outcome = Outcome::Failed;
+        self.advance_with_capture(
+            Uuid::new_v4(),
+            root,
+            expected_turn,
+            request,
+            Some(AdvanceReason::StockReaderFailure(reason)),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn advance_with_capture(
         &self,
@@ -1803,7 +1830,13 @@ impl Ledger {
             &reason,
             Some(AdvanceReason::ReaderFollowupPreparationFailed)
         );
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let stock_reader_failure = matches!(&reason, Some(AdvanceReason::StockReaderFailure(_)));
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let stock_reader_failure = false;
         let reason = reason.and_then(|reason| match reason {
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            AdvanceReason::StockReaderFailure(reason) => Some(reason),
             AdvanceReason::Ordinary(reason) => Some(reason),
             AdvanceReason::ReaderFollowupPreparationFailed => Some(AttemptReason::RequestFailed),
             #[cfg(target_os = "linux")]
@@ -1844,7 +1877,9 @@ impl Ledger {
                 None => Self::fingerprint(&("interpret-installed-reader", &turn, target))?,
             }
         } else if let Some(reason) = &reason {
-            let operation_kind = if local_reader_failure {
+            let operation_kind = if stock_reader_failure {
+                "stock-reader-request-failure"
+            } else if local_reader_failure {
                 "reader-follow-up-preparation-failure"
             } else {
                 "attempt-outcome"
@@ -1961,6 +1996,21 @@ impl Ledger {
                 restored_page_refusal
             } else if saved {
                 saved_reader_completion
+            } else if stock_reader_failure {
+                root.binding.is_some()
+                    && original.role == Role::User
+                    && original.mode == Mode::Reader
+                    && original.text == turn.text
+                    && matches!(original.outcome, Outcome::Prepared | Outcome::Interpreted)
+                    && turn.outcome == Outcome::Failed
+                    && matches!(
+                        reason,
+                        Some(
+                            AttemptReason::UnclearRequest
+                                | AttemptReason::RequestFailed
+                                | AttemptReason::ProviderFailure
+                        )
+                    )
             } else if local_reader_failure {
                 interpreted_reader_terminal
             } else {
@@ -1984,12 +2034,21 @@ impl Ledger {
             .transpose()?;
         let outcome = turn.outcome.clone();
         let turn_id = turn.id;
-        let feedback = crate::conversation_feedback::composer_provider_reply(
-            operation,
-            &original.outcome,
-            &turn,
-            reason.as_ref(),
-        );
+        let feedback = if stock_reader_failure {
+            Some(crate::conversation_feedback::opened_failure_reply(
+                &turn,
+                reason
+                    .as_ref()
+                    .context("Stock Reader failure reason missing")?,
+            ))
+        } else {
+            crate::conversation_feedback::composer_provider_reply(
+                operation,
+                &original.outcome,
+                &turn,
+                reason.as_ref(),
+            )
+        };
         root.updated_ms = turn.updated_ms;
         let binding = root.binding;
         let updated = self.envelope(
