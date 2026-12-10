@@ -308,6 +308,7 @@ struct OpenedOutput {
     placement: PlacedOutput,
     association: crate::conversation::HistoricalPageAssociation,
     initial_display: bool,
+    title_pending: bool,
     request_deadline: Instant,
     render_started: bool,
     answer_retained: bool,
@@ -1834,6 +1835,7 @@ impl ResidentSourceOwner {
             placement,
             association: *binding,
             initial_display,
+            title_pending: stage_title,
             // Source delivery consumes the acquisition deadline before the model runs.
             request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
@@ -1841,30 +1843,46 @@ impl ResidentSourceOwner {
             prefix: None,
             reopened_watch,
         });
-        if stage_title {
-            let binding = self
-                .opened_association()
-                .context("opened notebook binding absent")?
-                .clone();
-            let result = self.render_answer(
-                health,
-                backend,
-                ledger,
-                conversation,
-                super::resident_output::ResidentOutputText::Plain(""),
-                Some(&binding),
-                &mut || Ok(()),
-            );
-            if !self.opened_foreground_interrupted() {
-                result?;
-            }
-        }
         self.session
             .as_mut()
             .context("resident Session absent")?
             .finish();
         self.reconnect = true;
         log::info!("Buddy conversation page observed before model submission");
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn show_title_during_recognition(
+        &mut self,
+        health: &mut ServiceHealth,
+        backend: &mut dyn super::resident_output::ResidentOutputBackend,
+        ledger: &crate::conversation::Ledger,
+    ) -> Result<()> {
+        let Some(opened) = &mut self.opened_output else {
+            return Ok(());
+        };
+        if !std::mem::take(&mut opened.title_pending) || self.foreground_interrupted {
+            return Ok(());
+        }
+        let binding = opened.association.clone();
+        if let Err(error) = self.render_answer(
+            health,
+            backend,
+            ledger,
+            binding.receipt().conversation,
+            super::resident_output::ResidentOutputText::Plain(""),
+            Some(&binding),
+            &mut || Ok(()),
+        ) {
+            if self.fatal || health.failed() || self.canceled {
+                return Err(error);
+            }
+            // Before the first typing boundary the title is optional. Once we
+            // could have typed, stop subsequent writes for this request.
+            self.foreground_interrupted |= self.opened_render_started();
+            log::debug!("Optional Reader title was not confirmed: {error:#}");
+        }
         Ok(())
     }
 

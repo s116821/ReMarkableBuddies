@@ -2233,10 +2233,26 @@ impl crate::LLMEngine for PageFirstModel {
         progress()?;
         let step = self.inner.steps.get();
         let mut result = None;
-        handoff(&mut || {
+        if self.title_save.is_some() && self.first {
+            let writes = self.question_display.as_ref().unwrap().writes.clone();
+            let mut submitted = false;
+            handoff(&mut || {
+                assert!(
+                    writes.borrow().is_empty(),
+                    "recognition must dispatch before the title write"
+                );
+                submitted = true;
+                Ok(())
+            })?;
+            assert!(submitted);
+            progress()?;
             result = Some(self.execute());
-            Ok(())
-        })?;
+        } else {
+            handoff(&mut || {
+                result = Some(self.execute());
+                Ok(())
+            })?;
+        }
         if let Some(switch) = &self.switch_notebook {
             if step == switch.step && switch.confirm_question_first {
                 // Deliver the question save while A is still current, before switching.
@@ -2303,10 +2319,7 @@ impl crate::LLMEngine for PageFirstModel {
                     TitleSave::BeforeAnswer => {
                         assert_eq!(
                             writes.as_slice(),
-                            [
-                                heading,
-                                crate::workflow::resident_output::format_question(QUESTION)
-                            ]
+                            [heading, format!("About: 24 / 6\nQ: {QUESTION}\n")]
                         );
                         saved.push(writes.concat());
                     }

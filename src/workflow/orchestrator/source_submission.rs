@@ -181,9 +181,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             if let Some(request) = opened {
                 request.routing_source = Some(capture.clone());
             }
-            let mut guarded = writer::ModelStage::new(&mut *model.0, deadline);
-            guarded.execute_with_progress(&mut || {
-                progress(&mut self.workflow)?;
+            let workflow = std::cell::RefCell::new(&mut self.workflow);
+            let check = || {
+                super::super::resident_request::before(deadline, "Source submission expired")?;
+                progress(&mut workflow.borrow_mut())?;
                 if let Some((conversation, root, _)) = &history {
                     ensure!(
                         self.ledger
@@ -193,6 +194,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                     );
                 }
                 Ok(())
+            };
+            let submit = |call: &mut dyn FnMut() -> Result<()>| {
+                check()?;
+                call()?;
+                // The owned transport worker can start before the optional write.
+                if interpret_reader {
+                    workflow
+                        .borrow_mut()
+                        .show_title_during_recognition(&self.ledger)?;
+                }
+                Ok(())
+            };
+            super::super::conversation_dispatch::followup_research::once(&submit, |handoff| {
+                model
+                    .0
+                    .execute_with_deadline(&mut || check(), handoff, deadline)
             })?
         };
         if let Some((conversation, root, _)) = &history {
