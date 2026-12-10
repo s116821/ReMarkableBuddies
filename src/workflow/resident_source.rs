@@ -2122,8 +2122,19 @@ impl ResidentSourceOwner {
             Ok(Reply::Observed(observed))
                 if observed.page().document == expected.page().document =>
             {
-                if observed.page() != expected.page() && observed.order() == expected.order() {
-                    // Continue the captured request, but fence off output for this visit.
+                let only_destination_absent = self.captured_source.as_ref().is_some_and(|source| {
+                    source == &observed
+                        && expected.order().len() == source.order().len() + 1
+                        && expected
+                            .order()
+                            .iter()
+                            .filter(|page| **page != expected.page().page)
+                            .eq(source.order())
+                });
+                if observed.page() != expected.page()
+                    && (observed.order() == expected.order() || only_destination_absent)
+                {
+                    // Keep the captured request and binding. The observation grants no output.
                     self.foreground_interrupted = true;
                     return Ok(());
                 }
