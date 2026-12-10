@@ -2442,9 +2442,7 @@ enum OversizedObservation {
 enum SubmissionFailure {
     AnswerTooLong,
     LegacyAnswerTooLong,
-    UpgradedBinding {
-        edited: bool,
-    },
+    UpgradedBinding(UpgradeEdit),
     AnswerWriteUncertain,
     OpeningRefused,
     NotebookHeading(NotebookHeading),
@@ -2464,6 +2462,12 @@ enum SubmissionFailure {
     UnclearSelection,
     UnclearWebIntent,
     ReadableQuestionWithoutSelection,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UpgradeEdit {
+    BeforeBaseline,
+    AfterBaseline,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2494,13 +2498,10 @@ pub(super) struct SavedScene {
 }
 
 impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
-    fn verify_prewrite(&mut self, revision: &str) -> Result<()> {
+    fn verify_prewrite(&mut self) -> Result<()> {
         let scene = self.scene.borrow();
         let saved = scene.last().map(String::as_str).unwrap_or_default();
-        ensure!(
-            saved == self.previous && crate::storage::digest(saved.as_bytes()) == revision,
-            "upgraded Reader scene changed"
-        );
+        ensure!(saved == self.previous, "upgraded Reader scene changed");
         Ok(())
     }
 
@@ -2729,13 +2730,13 @@ fn installed_reader_appends_after_the_final_page_and_preserves_the_prefix() -> R
 #[test]
 fn installed_reader_reopens_a_verified_conversation_after_an_adapter_update() -> Result<()> {
     check_ordinary_submissions(
-        [false, true].map(|edited| {
+        [UpgradeEdit::BeforeBaseline, UpgradeEdit::AfterBaseline].map(|edit| {
             (
                 None,
                 Submission::Reader,
                 true,
                 false,
-                Some(SubmissionFailure::UpgradedBinding { edited }),
+                Some(SubmissionFailure::UpgradedBinding(edit)),
                 None,
             )
         }),
@@ -3185,7 +3186,7 @@ fn check_ordinary_submissions(
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
         let legacy_answer_binding = matches!(failure, Some(SubmissionFailure::LegacyAnswerTooLong));
         let upgraded_binding = match failure {
-            Some(SubmissionFailure::UpgradedBinding { edited }) => Some(edited),
+            Some(SubmissionFailure::UpgradedBinding(edit)) => Some(edit),
             _ => None,
         };
         let long_answer = match failure {
@@ -3463,16 +3464,20 @@ fn check_ordinary_submissions(
         }
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
-        let previous = if reuse {
-            "ReMarkableBuddies\n\nQ: Earlier question\n\nA: Earlier answer\n"
-        } else {
-            ""
+        const EARLIER_SCENE: &str =
+            "ReMarkableBuddies\n\nQ: Earlier question\n\nA: Earlier answer\n";
+        let previous = match (reuse, upgraded_binding) {
+            (true, Some(UpgradeEdit::BeforeBaseline)) => {
+                concat!(
+                    "ReMarkableBuddies\n\nQ: Earlier question\n\nA: Earlier answer\n",
+                    "\nUser's saved annotation\n"
+                )
+            }
+            (true, _) => EARLIER_SCENE,
+            (false, _) => "",
         };
         let scene = saved_readback.map(|readback| match readback {
             SavedReadback::DuringRender | SavedReadback::FirstScene(_) => written.clone(),
-            _ if upgraded_binding == Some(true) => Rc::new(RefCell::new(vec![
-                previous.replace("Earlier answer", "User edited answer")
-            ])),
             _ if reuse => Rc::new(RefCell::new(vec![previous.to_owned()])),
             _ => Rc::new(RefCell::new(Vec::new())),
         });
@@ -3520,6 +3525,7 @@ fn check_ordinary_submissions(
             fail_after_answer_input: uncertain_answer,
             legacy_answer_binding,
             old_binding_producer: upgraded_binding.is_some(),
+            edit_before_reader_input: upgraded_binding == Some(UpgradeEdit::AfterBaseline),
             report_binding_session: saved_readback == Some(SavedReadback::PriorSession),
             ..RecognitionProbe::default()
         };
@@ -3529,7 +3535,7 @@ fn check_ordinary_submissions(
             // This page already belonged to the conversation before this session started.
             backend.bind_opened_page(&ledger, conversation, &existing_facts, None)?;
             if upgraded_binding.is_some() {
-                seed_verified_reply(&ledger, conversation, document, buddy, previous)?;
+                seed_verified_reply(&ledger, conversation, document, buddy, EARLIER_SCENE)?;
             }
             backend.early_source.as_mut().unwrap().0 = ReaderFacts::new(
                 source_facts.page(),
@@ -3557,7 +3563,7 @@ fn check_ordinary_submissions(
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
         let model = PageFirstModel {
-            expect_earlier_reply: upgraded_binding == Some(false),
+            expect_earlier_reply: upgraded_binding.is_some(),
             question_display: scene.clone().map(|scene| QuestionDisplay {
                 writes: written.clone(),
                 scene,
@@ -3630,20 +3636,24 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
-        if upgraded_binding == Some(true) {
-            let error = result.expect_err("edited upgraded scene must refuse");
+        if upgraded_binding == Some(UpgradeEdit::AfterBaseline) {
+            let error = result.expect_err("a scene edit after the prewrite baseline must refuse");
             assert!(
                 format!("{error:#}").contains("upgraded Reader scene changed"),
                 "{error:#}"
             );
-            assert_eq!(steps.get(), 0);
+            assert_eq!(steps.get(), 1, "no answer request after an unsafe prewrite");
             assert!(written.borrow().is_empty());
+            assert_eq!(
+                scene.as_ref().unwrap().borrow().last().map(String::as_str),
+                Some("Change during the request"),
+            );
             assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
             drop((service, ledger, store));
             std::fs::remove_dir_all(base)?;
             continue;
         }
-        if upgraded_binding == Some(false) {
+        if upgraded_binding.is_some() {
             assert!(result.is_ok(), "{case}: {result:#?}");
         }
         if let Some(navigation) = stock_navigation {
@@ -4088,7 +4098,7 @@ fn check_ordinary_submissions(
             .get()
             .context("source classification absent")?;
         let records = ledger.inspect(conversation, false)?;
-        if upgraded_binding == Some(false) {
+        if upgraded_binding.is_some() {
             assert_eq!(Some(conversation), existing_conversation);
             assert!(records.iter().any(|record| matches!(record, Record::Turn(turn) if turn.outcome == Outcome::Completed && turn.text.as_deref() == Some("Earlier answer"))));
         }
@@ -4689,6 +4699,18 @@ fn check_ordinary_submissions(
                 }
                 assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
                 workflow.finish_request()?;
+            }
+            if upgraded_binding == Some(UpgradeEdit::BeforeBaseline) {
+                assert!(scene.borrow().last().unwrap().starts_with(previous));
+                assert_eq!(Some(conversation), existing_conversation);
+                assert!(ledger.inspect(conversation, false)?.iter().any(|record| {
+                    matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
+                        && turn.outcome == Outcome::Completed
+                        && turn.completion.is_some())
+                }));
+                drop((live, workflow, dispatch, ledger, store));
+                std::fs::remove_dir_all(base)?;
+                continue;
             }
             let complete = matches!(
                 readback,

@@ -2276,11 +2276,13 @@ mod saved_reader {
     }
 
     impl ReaderSaveObservation for Watch {
-        fn verify_prewrite(&mut self, revision: &str) -> Result<()> {
+        fn verify_prewrite(&mut self) -> Result<()> {
+            let revision = self
+                .baseline
+                .as_deref()
+                .context("Reader scene baseline missing")?;
             ensure!(
-                self.baseline.as_deref() == Some(revision)
-                    && !self.scene.ready()?
-                    && current_owner(&self.runtime)? == self.owner,
+                !self.scene.ready()? && current_owner(&self.runtime)? == self.owner,
                 "upgraded Reader scene changed"
             );
             let bytes = NativeOutputBackend::read_native_asset(

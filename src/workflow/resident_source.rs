@@ -312,13 +312,7 @@ struct OpenedOutput {
     render_started: bool,
     answer_retained: bool,
     question: Option<DisplayedReaderQuestion>,
-    reopened: Option<ReopenedReaderPage>,
-}
-
-#[cfg(feature = "installed-resident-output")]
-struct ReopenedReaderPage {
-    revision: String,
-    watch: Option<Box<dyn super::resident_output::ReaderSaveObservation>>,
+    reopened_watch: Option<Box<dyn super::resident_output::ReaderSaveObservation>>,
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -1798,17 +1792,17 @@ impl ResidentSourceOwner {
         else {
             anyhow::bail!("opened Buddy page binding unavailable");
         };
-        let reopened = if !matches_runtime(&binding, &placement.runtime) {
-            let revision = ledger.reader_reopen_scene_revision(&binding)?;
-            let mut watch = backend
+        let reopened_watch = if !matches_runtime(&binding, &placement.runtime) {
+            ensure!(
+                binding.locally_installed() && binding.receipt().acquisition.is_inserted(),
+                "upgraded Reader page lacks a local installed binding"
+            );
+            // Preserve the current scene, including any edits saved after the last answer.
+            let watch = backend
                 .watch_reused_reader_save(&placement.runtime, &placement.target, &binding)?
                 .context("upgraded Reader page has no current scene watch")?;
-            watch.verify_prewrite(&revision)?;
             super::resident_output::exact(&self.output_observe(health, end)?, &placement.target)?;
-            Some(ReopenedReaderPage {
-                revision,
-                watch: Some(watch),
-            })
+            Some(watch)
         } else {
             None
         };
@@ -1841,7 +1835,7 @@ impl ResidentSourceOwner {
             render_started: false,
             answer_retained: false,
             question: None,
-            reopened,
+            reopened_watch,
         });
         self.session
             .as_mut()
@@ -2487,18 +2481,16 @@ impl ResidentSourceOwner {
         let already_open = opened.is_some();
         let bound_answer = already_open && matches!(text, ResidentOutputText::Reader { .. });
         #[cfg(feature = "installed-resident-output")]
-        let question_on_page = self.displayed_reader_question();
+        let append = self.displayed_reader_question().is_some();
         #[cfg(not(feature = "installed-resident-output"))]
-        let question_on_page: Option<&str> = None;
-        let append = question_on_page.is_some();
+        let append = false;
         #[cfg(feature = "installed-resident-output")]
-        let reopened = self
-            .opened_output
-            .as_mut()
-            .and_then(|opened| opened.reopened.as_mut());
+        let reopened = opened
+            .as_ref()
+            .is_some_and(|(placement, binding)| !matches_runtime(binding, &placement.runtime));
         #[cfg(feature = "installed-resident-output")]
         ensure!(
-            reopened.is_none()
+            !reopened
                 || matches!(
                     text,
                     ResidentOutputText::ReaderQuestion { .. } | ResidentOutputText::Reader { .. }
@@ -2506,20 +2498,16 @@ impl ResidentSourceOwner {
             "upgraded page requires a Reader exchange"
         );
         #[cfg(feature = "installed-resident-output")]
-        let (mut reopen_revision, reopened_watch) =
-            if let Some(reopened) = reopened.filter(|_| !append) {
-                (
-                    Some(reopened.revision.clone()),
-                    Some(
-                        reopened
-                            .watch
-                            .take()
-                            .context("upgraded Reader scene watch already used")?,
-                    ),
-                )
-            } else {
-                (None, None)
-            };
+        let reopened_watch = if reopened && !append {
+            Some(
+                self.opened_output
+                    .as_mut()
+                    .and_then(|opened| opened.reopened_watch.take())
+                    .context("upgraded Reader scene watch already used")?,
+            )
+        } else {
+            None
+        };
         let showing_question =
             already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
         #[cfg(feature = "installed-resident-output")]
@@ -2535,6 +2523,10 @@ impl ResidentSourceOwner {
         };
         before(end)?;
         let reply;
+        #[cfg(feature = "installed-resident-output")]
+        let question_on_page = self.displayed_reader_question();
+        #[cfg(not(feature = "installed-resident-output"))]
+        let question_on_page: Option<&str> = None;
         let output = match (question_on_page, text) {
             (
                 Some(shown),
@@ -2756,7 +2748,7 @@ impl ResidentSourceOwner {
         };
         let bound_input = showing_question || bound_answer;
         #[cfg(feature = "installed-resident-output")]
-        let check_before_input = bound_input || scene_claim.is_some() || reopen_revision.is_some();
+        let check_before_input = bound_input || scene_claim.is_some();
         #[cfg(not(feature = "installed-resident-output"))]
         let check_before_input = bound_input;
         let mut check_input = || {
@@ -2764,11 +2756,11 @@ impl ResidentSourceOwner {
                 admitted_progress(end, &mut *before_effect)?;
             }
             #[cfg(feature = "installed-resident-output")]
-            if let Some(revision) = reopen_revision.take() {
+            if reopened && !append {
                 watch
                     .as_mut()
                     .context("upgraded Reader scene watch unavailable")?
-                    .verify_prewrite(&revision)?;
+                    .verify_prewrite()?;
             }
             #[cfg(feature = "installed-resident-output")]
             if let Some(binding) = scene_claim.take() {
@@ -4356,6 +4348,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         old_binding_producer: bool,
         #[cfg(feature = "installed-resident-output")]
+        edit_before_reader_input: bool,
+        #[cfg(feature = "installed-resident-output")]
         admitted_session: Option<String>,
         #[cfg(feature = "installed-resident-output")]
         report_binding_session: bool,
@@ -5051,7 +5045,10 @@ pub(crate) mod tests {
                     assert_ne!(_target.page().page.as_bytes(), source.as_bytes());
                 }
                 let output = RecordedOutput(preview.clone());
-                if self.saved_reader_scene.is_some() {
+                if let Some(scene) = &self.saved_reader_scene {
+                    if std::mem::take(&mut self.edit_before_reader_input) {
+                        scene.borrow_mut().push("Change during the request".into());
+                    }
                     return Ok(Box::new(shared_source_submission::SavedSceneOutput {
                         output,
                         newly_created: _newly_created,
