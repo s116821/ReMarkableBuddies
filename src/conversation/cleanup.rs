@@ -4,15 +4,23 @@ use crate::{
     conversation_maintenance::{Binding as ExpectedBinding, Expected, Summary},
     storage::conversation_cleanup::Snapshot,
 };
+pub(crate) struct Eligibility {
+    pub root: Expected,
+    pub binding: Option<ExpectedBinding>,
+    pub summary: Summary,
+    pub requires_deleted_page: bool,
+}
 pub(crate) fn eligible(
     snapshot: &Snapshot,
     target: Uuid,
     budget: &mut crate::storage::conversation_cleanup::Budget,
-) -> Result<(Expected, Option<ExpectedBinding>, Summary)> {
+) -> Result<Eligibility> {
     evidence::validate_cleanup(snapshot)?;
     let mut by_hash = BTreeMap::new();
+    let mut by_revision = BTreeMap::new();
     for e in &snapshot.history {
         budget.charge(0, 1)?;
+        by_revision.insert(e.revision_id, e);
         by_hash.insert(
             snapshot
                 .raw_hashes
@@ -33,12 +41,17 @@ pub(crate) fn eligible(
     let mut heads = BTreeMap::<(Namespace, Uuid), Vec<&Envelope>>::new();
     for e in &snapshot.history {
         budget.charge(0, 1)?;
+        let record = (e.kind == Kind::Value)
+            .then(|| Ledger::decode(e))
+            .transpose()?;
         ensure!(
-            e.domain_schema_version == SCHEMA,
+            e.domain_schema_version == SCHEMA
+                || (e.namespace == Namespace::Source
+                    && e.domain_schema_version == TEXT_SOURCE_SCHEMA
+                    && matches!(record.as_ref(), Some(Record::ResidentCapture(_)))),
             "selected/future history excluded"
         );
-        if e.kind == Kind::Value {
-            let r = Ledger::decode(e)?;
+        if let Some(r) = record {
             let payload = &e.payload["record"];
             let belongs = match &r {
                 Record::Root(r) => r.id == target,
@@ -138,22 +151,35 @@ pub(crate) fn eligible(
                 .and_then(|record| source_link(record).map(|(id, _, _)| (id, record)))
         })
         .collect();
+    let turns_by_id: BTreeMap<_, _> = turns.iter().map(|(_, turn)| (turn.id, *turn)).collect();
     for (_, turn) in &turns {
         for source_id in &turn.sources {
             budget.charge(0, 1)?;
             let record = current_sources
                 .get(source_id)
                 .context("turn source absent")?;
-            validate_source_link(record, turn)?;
+            match record {
+                Record::ResidentCapture(capture) if capture.turn != turn.id => {
+                    let owner = turns_by_id.get(&capture.turn).filter(|owner| {
+                        owner.role == Role::User
+                            && owner.mode == Mode::Reader
+                            && owner.exchange == turn.exchange
+                            && owner.sequence < turn.sequence
+                    });
+                    ensure!(
+                        turn.role == Role::Assistant && turn.mode == Mode::Reader,
+                        "foreign inherited Reader source"
+                    );
+                    validate_source_link(record, owner.context("Reader source owner absent")?)?;
+                }
+                _ => validate_source_link(record, turn)?,
+            }
         }
     }
     for (source_id, record) in &current_sources {
         budget.charge(0, 1)?;
         let (_, _, turn_id) = source_link(record).context("source shape")?;
-        let (_, turn) = turns
-            .iter()
-            .find(|(_, t)| t.id == turn_id)
-            .context("source turn absent")?;
+        let turn = turns_by_id.get(&turn_id).context("source turn absent")?;
         ensure!(
             turn.sources.contains(source_id),
             "unreferenced source record"
@@ -165,6 +191,7 @@ pub(crate) fn eligible(
         Ledger::validate_turn(t)?;
         exchanges.entry(t.exchange).or_default().push((e, t));
     }
+    let mut requires_deleted_page = false;
     for exchange in exchanges.values() {
         let users: Vec<_> = exchange
             .iter()
@@ -185,18 +212,103 @@ pub(crate) fn eligible(
                 "foreign response"
             );
         }
-        match user.outcome {
-            Outcome::Interpreted => ensure!(assistants.len() == 1, "unsettled interpreted request"),
+        let user_terminal = match user.outcome {
+            Outcome::Interpreted => {
+                ensure!(assistants.len() == 1, "unsettled interpreted request");
+                None
+            }
             Outcome::Failed | Outcome::Canceled => {
-                terminal(snapshot, ue, user, &by_hash, &membership, budget)?
+                Some(terminal(snapshot, ue, user, &by_hash, &membership, budget)?)
             }
             _ => bail!("unfinished request"),
-        }
+        };
         for (e, a) in assistants {
             match a.outcome {
                 Outcome::Completed => {}
+                Outcome::Failed if crate::conversation_feedback::is_opened_reply(a) => {
+                    let (reason, transaction) = user_terminal
+                        .as_ref()
+                        .context("opened failure lacks terminal request")?;
+                    let hash = snapshot
+                        .raw_hashes
+                        .get(&e.revision_id)
+                        .context("opened failure identity")?;
+                    let manifests = membership.get(hash).context("opened failure manifest")?;
+                    ensure!(
+                        user.mode == Mode::Reader
+                            && user.outcome == Outcome::Failed
+                            && a.text.as_deref()
+                                == Some(crate::conversation_feedback::opened_reader_message(
+                                    reason
+                                ))
+                            && a.created_ms == user.updated_ms
+                            && a.completion.is_none()
+                            && e.parents.is_empty()
+                            && matches!(manifests.as_slice(), [m] if m.transaction_id == *transaction),
+                        "opened failure differs from the terminal request"
+                    );
+                }
                 Outcome::Failed | Outcome::Canceled => {
-                    terminal(snapshot, e, a, &by_hash, &membership, budget)?
+                    terminal(snapshot, e, a, &by_hash, &membership, budget)?;
+                }
+                Outcome::ReconcileRequired => {
+                    ensure!(
+                        user.mode == Mode::Reader
+                            && user.outcome == Outcome::Interpreted
+                            && a.text.as_ref().is_some_and(|text| !text.is_empty())
+                            && a.completion.is_none()
+                            && a.sources == user.sources
+                            && matches!(
+                                user.sources.as_slice(),
+                                [id] if matches!(current_sources.get(id), Some(Record::ResidentCapture(_)))
+                            ),
+                        "unsettled response is not an installed Reader submission"
+                    );
+                    let (reason, _) = terminal(snapshot, e, a, &by_hash, &membership, budget)?;
+                    ensure!(
+                        reason == AttemptReason::SubmittedUnverified,
+                        "Reader effect remains uncertain"
+                    );
+                    let parent = |record: &Envelope| -> Result<&Envelope> {
+                        ensure!(
+                            record.parents.len() == 1,
+                            "ambiguous Reader submission ancestry"
+                        );
+                        by_revision
+                            .get(
+                                record
+                                    .parents
+                                    .first()
+                                    .context("Reader submission parent absent")?,
+                            )
+                            .copied()
+                            .context("Reader submission parent absent")
+                    };
+                    let pending = parent(e)?;
+                    let Record::Turn(pending_turn) = decoded
+                        .get(&pending.revision_id)
+                        .context("Reader pending turn absent")?
+                    else {
+                        bail!("invalid Reader pending turn")
+                    };
+                    let (reason, _) = terminal(
+                        snapshot,
+                        pending,
+                        pending_turn,
+                        &by_hash,
+                        &membership,
+                        budget,
+                    )?;
+                    let generated = parent(pending)?;
+                    ensure!(
+                        pending_turn.outcome == Outcome::ReconcileRequired
+                            && reason == AttemptReason::OutputPending
+                            && matches!(decoded.get(&generated.revision_id),
+                                Some(Record::Turn(turn)) if turn.outcome == Outcome::Generated),
+                        "missing original Reader output preparation"
+                    );
+                    ancestry(snapshot, e, generated.revision_id, budget)?;
+                    requires_deleted_page = true;
                 }
                 _ => bail!("unfinished response"),
             }
@@ -238,14 +350,15 @@ pub(crate) fn eligible(
             ancestry(snapshot, current, original.revision_id, budget)?;
         }
     }
-    Ok((
-        Expected {
+    Ok(Eligibility {
+        root: Expected {
             revision: root_e.revision_id.to_string(),
             sha256: crate::storage::digest(&serde_json::to_vec(root_e)?),
         },
         binding,
         summary,
-    ))
+        requires_deleted_page,
+    })
 }
 fn terminal(
     snapshot: &Snapshot,
@@ -254,7 +367,7 @@ fn terminal(
     by_hash: &BTreeMap<String, &Envelope>,
     membership: &BTreeMap<String, Vec<&crate::storage::Manifest>>,
     budget: &mut crate::storage::conversation_cleanup::Budget,
-) -> Result<()> {
+) -> Result<(AttemptReason, Uuid)> {
     let sha = snapshot
         .raw_hashes
         .get(&envelope.revision_id)
@@ -300,7 +413,7 @@ fn terminal(
             && facts[0].conversation == turn.conversation,
         "terminal proof absent/contradictory"
     );
-    Ok(())
+    Ok((facts.remove(0).reason, ms[0].transaction_id))
 }
 fn ancestry(
     snapshot: &Snapshot,
@@ -408,6 +521,56 @@ pub(crate) fn original_binding(e: &Envelope, target: Uuid, id: Uuid) -> Result<(
     ensure!(
         binding.conversation == target && binding.id == id && e.record_id == id,
         "original binding identity"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn installed_inventory_binding(
+    e: &Envelope,
+    conversation: Uuid,
+    id: Uuid,
+) -> Result<Option<BindingReceipt>> {
+    ensure!(
+        e.namespace == Namespace::Conversation && e.domain_schema_version == SCHEMA,
+        "ordinary inventory binding required"
+    );
+    let Record::Binding(binding) = Ledger::decode(e)? else {
+        bail!("inventory binding shape")
+    };
+    ensure!(
+        binding.id == id && binding.conversation == conversation && e.record_id == id,
+        "inventory binding identity"
+    );
+    let receipt = binding.receipt;
+    if receipt.evidence_origin != "installed-native-guarded-v1"
+        || !receipt.acquisition.is_inserted()
+    {
+        return Ok(None);
+    }
+    Ledger::validate_binding_receipt(&receipt)?;
+    Ok(Some(receipt))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_inventory_binding_ack(
+    e: &Envelope,
+    binding: &Envelope,
+    placement: &BindingReceipt,
+) -> Result<()> {
+    let Record::Receipt(receipt) = Ledger::decode(e)? else {
+        bail!("inventory binding acknowledgment shape")
+    };
+    let ack = &receipt.acknowledgment;
+    ensure!(
+        e.domain_schema_version == SCHEMA
+            && e.actor_id == binding.actor_id
+            && receipt.fingerprint == Ledger::fingerprint(&("bind", placement))?
+            && ack.operation == placement.operation
+            && ack.conversation == placement.conversation
+            && ack.binding == Some(binding.record_id)
+            && ack.records == [binding.record_id],
+        "inventory binding acknowledgment differs"
     );
     Ok(())
 }

@@ -29,12 +29,15 @@ fn discover(f: &Fixture) -> InventoryReport {
     engine::inventory(Some(f.config.clone()), Arc::new(Inactive))
 }
 fn encoded(report: InventoryReport) -> serde_json::Value {
+    encoded_scope(report, "ordinary-current-root-candidates")
+}
+fn encoded_scope(report: InventoryReport, scope: &str) -> serde_json::Value {
     let mut bytes = Vec::new();
     report.write_to(&mut bytes).unwrap();
     assert!(bytes.len() <= 8192 && bytes.ends_with(b"\n"));
     let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(value.as_object().unwrap().len(), 13);
-    assert_eq!(value["scope"], "ordinary-current-root-candidates");
+    assert_eq!(value["scope"], scope);
     for key in [
         "eligibility_evaluated",
         "mutation_authority",
@@ -58,6 +61,94 @@ fn encoded(report: InventoryReport) -> serde_json::Value {
         assert_eq!(value["service_observation"], "unverified");
     }
     value
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn deleted_inventory_uses_the_installed_binding_and_positive_saved_tombstone() {
+    use std::os::unix::fs::MetadataExt;
+    let f = empty_fixture();
+    let native = f.root.join("stock-notebook-fixture");
+    fs::create_dir(&native).unwrap();
+    let observe = || {
+        engine::deleted_pages_fixture(
+            f.config.clone(),
+            Arc::new(Inactive),
+            &native,
+            fs::metadata(&native).unwrap().uid(),
+        )
+    };
+    let scope = "ordinary-confirmed-deleted-pages";
+    let inventory = || encoded_scope(observe(), scope);
+    let mut receipt: crate::conversation::BindingReceipt =
+        serde_json::from_str(include_str!("../../tests/fixtures/binding-v1.json")).unwrap();
+    add_roots(&f, &[receipt.conversation, Uuid::new_v4()]);
+    assert_eq!(inventory()["candidates"], serde_json::json!([]));
+
+    receipt.evidence_origin = "installed-native-guarded-v1".into();
+    {
+        let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone()).unwrap()));
+        ledger
+            .bind(
+                receipt.operation,
+                ledger
+                    .expected(Namespace::Conversation, receipt.conversation)
+                    .unwrap(),
+                ledger
+                    .expected(
+                        Namespace::Conversation,
+                        Ledger::binding_id(receipt.observed_document, receipt.observed_page),
+                    )
+                    .unwrap(),
+                receipt.clone(),
+            )
+            .unwrap();
+    }
+    let table = native.join(format!("{}.content", receipt.observed_document));
+    let metadata = native.join(format!("{}.metadata", receipt.observed_document));
+    let write_pages = |pages: Vec<serde_json::Value>| {
+        fs::write(
+            &table,
+            serde_json::to_vec(&serde_json::json!({
+                "fileType": "notebook",
+                "cPages": {"pages": pages}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    assert_eq!(inventory()["status"], "unavailable");
+    let source = serde_json::json!({"id": receipt.source.page, "idx": {"value": "b"}});
+    let moved = serde_json::json!({"id": receipt.observed_page, "idx": {"value": "a"}});
+    let deleted = serde_json::json!({"id": receipt.observed_page, "deleted": {"value": true}});
+    write_pages(vec![source.clone()]);
+    assert_eq!(inventory()["candidates"], serde_json::json!([]));
+    write_pages(vec![moved.clone(), source.clone()]);
+    assert_eq!(inventory()["candidates"], serde_json::json!([]));
+    write_pages(vec![moved, source.clone(), deleted.clone()]);
+    assert_eq!(inventory()["status"], "unavailable");
+
+    write_pages(vec![source.clone(), deleted]);
+    assert_eq!(inventory()["status"], "unavailable"); // Exact document metadata is missing.
+    fs::write(
+        &metadata,
+        br#"{"type":"DocumentType","visibleName":"Science notebook"}"#,
+    )
+    .unwrap();
+    let before = f.state();
+    assert_eq!(
+        inventory()["candidates"],
+        serde_json::json!([{
+            "conversation": receipt.conversation,
+            "title": "Science notebook"
+        }])
+    );
+    assert_eq!(f.state(), before);
+    let staged = observe();
+    write_pages(vec![source]);
+    assert_eq!(encoded_scope(staged, scope)["status"], "unavailable");
+    add_roots(&f, &(0..15).map(|_| Uuid::new_v4()).collect::<Vec<_>>());
+    assert_eq!(inventory()["status"], "too-large");
 }
 fn add_roots(f: &Fixture, ids: &[Uuid]) {
     let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone()).unwrap()));

@@ -132,6 +132,28 @@ fn missing_configuration_and_nonlinux_refuse_without_consuming_input() {
     assert_eq!(fs::read_dir(&f.0).unwrap().count(), 0);
 }
 #[test]
+fn deleted_page_inventory_without_configuration_emits_its_own_refusal() {
+    let f = Fixture::new();
+    let out = collect(spawn(&f, &["--deleted-pages"]));
+    assert!(out.status.success() && out.stderr.is_empty() && out.stdout.len() <= 8192);
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report.as_object().unwrap().len(), 13);
+    assert_eq!(report["report_version"], 1);
+    assert_eq!(report["scope"], "ordinary-confirmed-deleted-pages");
+    assert_eq!(
+        report["status"],
+        if cfg!(target_os = "linux") {
+            "unavailable"
+        } else {
+            "unsupported"
+        }
+    );
+    assert_eq!(report["complete"], false);
+    assert!(report["candidates"].is_null() && report["candidate_count"].is_null());
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 0);
+}
+
+#[test]
 fn recognized_conflicts_and_ordinary_syntax_exit_before_any_runtime() {
     let f = Fixture::new();
     for extra in [

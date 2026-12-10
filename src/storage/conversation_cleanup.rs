@@ -574,6 +574,53 @@ pub(crate) enum CandidateRefusal {
     Unavailable,
 }
 impl Session {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn inventory_bound_page(
+        &mut self,
+        conversation: Uuid,
+    ) -> Result<Option<(Uuid, Uuid)>> {
+        use crate::conversation::{cleanup, Ledger};
+
+        let inner = self
+            .store
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mutex"))?;
+        let index = &inner.index;
+        let inventory = &self.inventory;
+        let budget = &mut self.budget;
+        let mut lookup = |id| -> Result<&Envelope> {
+            budget.charge(0, 1)?;
+            let heads = index
+                .heads
+                .get(&(Namespace::Conversation, id))
+                .context("inventory conversation head absent")?;
+            ensure!(heads.len() == 1, "inventory conversation head ambiguous");
+            let (record, sha) = index
+                .records
+                .get(heads.first().context("inventory revision absent")?)
+                .context("inventory object absent")?;
+            let bytes = inventory
+                .files
+                .get(sha)
+                .context("inventory file absent")?
+                .len;
+            budget.charge(bytes, 1)?;
+            Ok(record)
+        };
+        let Some(id) = cleanup::original_root(lookup(conversation)?, conversation)? else {
+            return Ok(None);
+        };
+        let binding = lookup(id)?;
+        let Some(placement) = cleanup::installed_inventory_binding(binding, conversation, id)?
+        else {
+            return Ok(None);
+        };
+        let acknowledgment = lookup(Ledger::receipt_id(placement.operation))?;
+        cleanup::verify_inventory_binding_ack(acknowledgment, binding, &placement)?;
+        Ok(Some((placement.observed_document, placement.observed_page)))
+    }
+
     pub(crate) fn candidate_roots(&mut self) -> std::result::Result<Vec<Uuid>, CandidateRefusal> {
         use CandidateRefusal::*;
         let inner = self.store.inner.lock().map_err(|_| Unavailable)?;
@@ -1022,11 +1069,21 @@ impl Session {
         );
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn publish(
         &mut self,
         intent: &Intent,
         plan: &Plan,
         attempted: &mut bool,
+    ) -> Result<()> {
+        self.publish_checked(intent, plan, attempted, || Ok(()))
+    }
+    pub(crate) fn publish_checked(
+        &mut self,
+        intent: &Intent,
+        plan: &Plan,
+        attempted: &mut bool,
+        before_publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.check()?;
         let mut inner = self
@@ -1090,6 +1147,7 @@ impl Session {
             2 * plan.objects.values().map(|b| b.len() as u64).sum::<u64>(),
             index_work + plan.records.len() as u64,
         )?;
+        before_publish()?;
         *attempted = true;
         self.store.publish_locked(
             &mut inner,

@@ -27,6 +27,19 @@ pub fn inspect_inventory(config: Option<PathBuf>) -> InventoryReport {
         engine::inventory(config, std::sync::Arc::new(service::System))
     }
 }
+
+/// Read-only ordinary inventory filtered by the bound notebook's saved deletion records.
+pub fn inspect_deleted_pages(config: Option<PathBuf>) -> InventoryReport {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = config;
+        InventoryReport::refused(inventory::InventoryStatus::Unsupported, None).with_deleted_scope()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        engine::deleted_pages(config, std::sync::Arc::new(service::System))
+    }
+}
 pub const MAX_INPUT: usize = 16384;
 pub const MAX_OUTPUT: usize = 32768;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, clap::ValueEnum)]
@@ -334,4 +347,4 @@ pub fn run(
     }
 }
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

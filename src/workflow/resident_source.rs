@@ -2419,6 +2419,89 @@ mod tests {
 
     #[cfg(feature = "installed-resident-output")]
     #[test]
+    fn installed_reader_orphan_cleanup_checks_the_exact_prior_submission_and_live_tombstone() {
+        use crate::conversation::AttemptReason;
+        use crate::conversation_maintenance::tests::{
+            assert_installed_orphan_cleanup, InstalledCleanupCase,
+        };
+
+        for uncertain in [false, true] {
+            let ReaderOpeningFixture {
+                workflow,
+                store,
+                base,
+                observed,
+                _notify,
+                render_uncertain,
+                ..
+            } = installed_opening_fixture("reconnect-source-handoff-open-first", None, None);
+            render_uncertain.set(uncertain);
+            let calls = Rc::new(Cell::new(0));
+            let mut reader = Orchestrator::new(
+                workflow,
+                Provider {
+                    calls: calls.clone(),
+                    batches: Rc::new(RefCell::new(vec![])),
+                    images: vec![],
+                    payload_delay: Duration::ZERO,
+                    kill_pid: None,
+                    selection_subject: Some("24 / 6"),
+                },
+                Ledger::new(store.clone()),
+            );
+            let result = reader.run_iteration();
+            assert_eq!(result.is_err(), uncertain, "{result:?}");
+            assert_eq!(calls.get(), 2);
+            let target =
+                ConversationId::parse_str(&std::fs::read_to_string(observed).unwrap()).unwrap();
+            let captures = store
+                .snapshot_heads_matching(&[Namespace::Source], 2, |_| true)
+                .unwrap();
+            let [entry] = captures.as_slice() else {
+                panic!("expected one original Reader capture");
+            };
+            let Record::ResidentCapture(capture) = Ledger::decode(entry).unwrap() else {
+                panic!("expected installed Reader capture");
+            };
+            let ledger = Ledger::new(store.clone());
+            let records = ledger.inspect(capture.conversation, false).unwrap();
+            let (reason, case) = if uncertain {
+                (
+                    AttemptReason::DeviceUncertain,
+                    InstalledCleanupCase::DeviceUncertain,
+                )
+            } else {
+                (
+                    AttemptReason::SubmittedUnverified,
+                    InstalledCleanupCase::SubmittedUnverified,
+                )
+            };
+            assert!(records
+                .iter()
+                .any(|record| matches!(record, Record::OutcomeFact(fact)
+                if fact.outcome == Outcome::ReconcileRequired && fact.reason == reason)));
+            assert!(records
+                .iter()
+                .any(|record| matches!(record, Record::Turn(turn)
+                if turn.outcome == Outcome::ReconcileRequired
+                    && turn.text.as_deref() == Some("Because the model fixture says so."))));
+            let paths = store.paths.clone();
+            drop((reader, ledger, store));
+            assert_installed_orphan_cleanup(
+                paths,
+                capture.conversation,
+                capture.before.document,
+                capture.before.page,
+                target,
+                case,
+            )
+            .unwrap();
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
     fn stable_installed_reader_retains_and_displays_one_fixed_failure_reply() {
         use crate::conversation::{AttemptReason, ContextBudget, Role};
         use crate::workflow::exchange_history::{project, PageOwner};
@@ -2696,7 +2779,19 @@ mod tests {
                 };
                 assert_eq!(&*written.borrow(), &[format!("{heading}{expected}")]);
             }
+            let paths = ledger.store().paths.clone();
             drop(ledger);
+            if reason == AttemptReason::ProviderFailure && question.is_some() && !moved {
+                crate::conversation_maintenance::tests::assert_installed_orphan_cleanup(
+                    paths,
+                    capture.conversation,
+                    capture.before.document,
+                    capture.before.page,
+                    target,
+                    crate::conversation_maintenance::tests::InstalledCleanupCase::Settled,
+                )
+                .unwrap();
+            }
             std::fs::remove_dir_all(base).unwrap();
         }
     }
