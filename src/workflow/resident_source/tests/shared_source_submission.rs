@@ -2914,6 +2914,7 @@ impl ResidentRenderer for SavedSceneOutput {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SavedReadback {
     DuringRender,
+    DuringRenderThenCleanup,
     FirstScene(FirstSceneSave),
     ConfirmedBeforeLeaving,
     EditedWhileAnswering,
@@ -3137,6 +3138,15 @@ fn installed_reader_includes_an_immediately_saved_answer_without_an_idle_pulse()
         [(None, Submission::Reader, false, false, None, None)],
         false,
         Some(SavedReadback::DuringRender),
+    )
+}
+
+#[test]
+fn installed_reader_discovers_and_removes_a_settled_deleted_conversation() -> Result<()> {
+    check_ordinary_submissions(
+        [(None, Submission::Reader, false, false, None, None)],
+        false,
+        Some(SavedReadback::DuringRenderThenCleanup),
     )
 }
 
@@ -3541,7 +3551,8 @@ fn check_ordinary_submissions(
                     ..
                 })
             );
-        let saved_readback = if confirms_deletion_writes {
+        let cleanup_settled = saved_readback == Some(SavedReadback::DuringRenderThenCleanup);
+        let saved_readback = if confirms_deletion_writes || cleanup_settled {
             Some(SavedReadback::DuringRender)
         } else {
             saved_readback
@@ -4148,6 +4159,8 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
+            saved_reader_procedure: cleanup_settled
+                .then_some("installed-quiet-fresh-scene-exact-readback-v1"),
             fail_after_answer_input: uncertain_answer,
             legacy_answer_binding,
             old_binding_producer: upgraded_binding.is_some(),
@@ -5608,6 +5621,7 @@ fn check_ordinary_submissions(
                             .push(format!("{previous}{}", written.borrow().last().unwrap()));
                     }
                     SavedReadback::DuringRender
+                    | SavedReadback::DuringRenderThenCleanup
                     | SavedReadback::FirstScene(_)
                     | SavedReadback::ConfirmedBeforeLeaving
                     | SavedReadback::EditedWhileAnswering
@@ -5645,7 +5659,14 @@ fn check_ordinary_submissions(
                 readback,
                 SavedReadback::DuringRender | SavedReadback::FirstScene(_) | SavedReadback::Exact
             );
-            if !confirms_deletion_writes {
+            if cleanup_settled {
+                let completion = answer
+                    .completion
+                    .as_ref()
+                    .context("settled Reader cleanup case has no saved answer evidence")?;
+                assert_eq!(completion.observation.document, document);
+                assert_eq!(completion.observation.page, opened);
+            } else if !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,
                     &config,
@@ -5682,6 +5703,16 @@ fn check_ordinary_submissions(
             }));
         }
         drop((live, workflow, dispatch, ledger, store));
+        if cleanup_settled {
+            crate::conversation_maintenance::tests::assert_installed_orphan_cleanup(
+                config.paths.clone(),
+                conversation,
+                document,
+                page,
+                opened,
+                crate::conversation_maintenance::tests::InstalledCleanupCase::Settled,
+            )?;
+        }
         if reopens_replacement {
             check_reopened_replacement(&config, conversation, document, page, opened)?;
         }
