@@ -3066,7 +3066,7 @@ impl ResidentSourceOwner {
         let mut lease = DevelopmentTargetLease {
             owner: self,
             health,
-            target,
+            target: target.clone(),
             runtime,
             end,
             steps: 0,
@@ -3096,6 +3096,18 @@ impl ResidentSourceOwner {
                 output,
             });
             return Ok(());
+        }
+        if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
+            ensure!(
+                pending.is_none(),
+                "Writer draft acquired Reader delivery authority"
+            );
+            output.watch.confirm_question(&expected, end, &mut || {
+                admitted_progress(end, || self.progress(health))
+            })?;
+            let observed = self.output_observe(health, end)?;
+            self.foreground_interrupted |= observed != target;
+            return exact(&observed, &target);
         }
         // Feedback stays a failed turn. Only a generated answer has a
         // Pending intent that can become a completed model answer.
@@ -5003,6 +5015,7 @@ pub(crate) mod tests {
             }
             Ok(received)
         })();
+        let writer_draft_only = matches!(&result, Ok(None));
         let result = match result {
             Ok(Some((policy, token, prepared, reading))) => {
                 let mut receiver = Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
@@ -5018,7 +5031,7 @@ pub(crate) mod tests {
             Err(error) => Err(error),
         };
         let finish = finish_selected_request(&mut workflow);
-        if result.is_ok() && finish.is_ok() {
+        if result.is_ok() && finish.is_ok() && !writer_draft_only {
             if let Some(fixture) = first_answer
                 .as_ref()
                 .filter(|fixture| !fixture.writes.borrow().is_empty())
@@ -5868,6 +5881,9 @@ pub(crate) mod tests {
                 self.scene.borrow_mut().push(typed.clone());
             } else {
                 self.render(&typed, lease)?;
+                if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
+                    self.scene.borrow_mut().push(typed.clone());
+                }
             }
             Ok(Some(typed))
         }

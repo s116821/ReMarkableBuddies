@@ -1099,6 +1099,11 @@ struct SharedReaderFixture {
 }
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn shared_reader_fixture() -> Result<SharedReaderFixture> {
+    shared_reader_fixture_with_writer(false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn shared_reader_fixture_with_writer(writer_enabled: bool) -> Result<SharedReaderFixture> {
     let mut f = CorrectionFixture::new();
     crate::storage::target_generation::prepare(
         Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
@@ -1128,7 +1133,7 @@ fn shared_reader_fixture() -> Result<SharedReaderFixture> {
     ));
     super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
     let path = f.storage.0.join("shared-reader.json");
-    let settings = json!({"reader_enabled":true,"writer_enabled":false});
+    let settings = json!({"reader_enabled":true,"writer_enabled":writer_enabled});
     files::atomic_json(
         &path,
         &json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings}),
@@ -1148,6 +1153,154 @@ fn shared_reader_fixture() -> Result<SharedReaderFixture> {
         scope,
         path,
     })
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
+    use crate::conversation::{Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    const REQUEST: &str = "make a note from this page";
+
+    struct WriterModel<'a> {
+        observed: PathBuf,
+        target: Uuid,
+        calls: &'a Cell<usize>,
+        markdown: &'a str,
+    }
+
+    impl LLMEngine for WriterModel<'_> {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, _: &str) {}
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {}
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded selected Writer request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                assert_eq!(
+                    std::fs::read_to_string(&self.observed)?,
+                    self.target.to_string()
+                );
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            Ok(match call {
+                0 => json!({"intent": "writer-current-page", "request": REQUEST}).to_string(),
+                1 => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#.into(),
+                2 => self.markdown.into(),
+                _ => panic!("unexpected Writer provider request"),
+            })
+        }
+    }
+
+    for oversized in [false, true] {
+        let markdown = if oversized {
+            format!("# Draft\n\n**{}**", "x ".repeat(800).trim_end())
+        } else {
+            "# Draft\n\n**x = 7**".into()
+        };
+        let SharedReaderFixture {
+            store,
+            document,
+            group_binding,
+            storage: _storage,
+            scope,
+            path,
+        } = shared_reader_fixture_with_writer(true)?;
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path,
+            &reader,
+            Instant::now(),
+            group_binding,
+            |_| panic!("unexpected transport"),
+        )?;
+        let source = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let calls = Cell::new(0);
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        crate::workflow::stock_first_fixture(
+            reader,
+            policy,
+            token,
+            document,
+            &[source],
+            crate::workflow::StockFirstFixture {
+                target,
+                confirms_append: true,
+                deleted_page: None,
+            },
+            Some(crate::workflow::FirstAnswerFixture {
+                writes: writes.clone(),
+                saved: Some(saved.clone()),
+                depart_during_question: false,
+            }),
+            |observed| WriterModel {
+                observed,
+                target,
+                calls: &calls,
+                markdown: &markdown,
+            },
+        )?;
+        assert_eq!(calls.get(), 3);
+        let expected = if oversized {
+            "ReMarkableBuddies\n\nFull draft saved in Buddy history.\n"
+        } else {
+            "ReMarkableBuddies\n\nQ: make a note from this page\n\nA: Draft\n\nx = 7\n"
+        };
+        assert_eq!(writes.borrow().as_slice(), &[expected]);
+        assert_eq!(saved.borrow().as_slice(), &[expected]);
+
+        let paths = store.paths.clone();
+        drop(store);
+        let reopened = Store::open(paths)?;
+        let selected = reopened.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        let projection = SelectedDomainProjection::from_snapshot(&selected)?;
+        let Some((_, Some(Record::Binding(binding)))) = projection.head(
+            Namespace::Conversation,
+            Ledger::binding_id(document, target),
+        ) else {
+            panic!("display target has no reopened binding");
+        };
+        assert_eq!(binding.receipt.source.page, source);
+        let mut turns: Vec<_> = projection
+            .inspect(binding.conversation)?
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect();
+        turns.sort_by_key(|turn| turn.sequence);
+        let [user, draft] = turns.as_slice() else {
+            panic!("expected one Writer request and one draft");
+        };
+        assert_eq!(user.role, Role::User);
+        assert_eq!(user.mode, Mode::Writer);
+        assert_eq!(user.text.as_deref(), Some(REQUEST));
+        assert_eq!(draft.role, Role::Assistant);
+        assert_eq!(draft.mode, Mode::Writer);
+        assert_eq!(draft.exchange, user.exchange);
+        assert_eq!(draft.outcome, Outcome::Generated);
+        assert_eq!(draft.text.as_deref(), Some(markdown.as_str()));
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
