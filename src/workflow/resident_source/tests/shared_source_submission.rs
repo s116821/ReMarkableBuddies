@@ -2436,7 +2436,27 @@ impl crate::LLMEngine for PageFirstModel {
                     request["context"]["request_context"]["request"]["id"]
                 );
                 assert!(instructions.contains("delivery unconfirmed"));
-                assert_eq!(self.inner.images.len(), 1, "attach only the current source");
+                let descriptor: serde_json::Value = serde_json::from_str(
+                    self.inner
+                        .text
+                        .last()
+                        .context("answer attachment descriptor absent")?,
+                )?;
+                let attachments = descriptor["historical_images"]
+                    .as_array()
+                    .context("answer source images absent")?;
+                assert_eq!(
+                    self.inner.images.len(),
+                    4,
+                    "the overview and three detail images"
+                );
+                assert_eq!(attachments.len(), self.inner.images.len());
+                let current_source =
+                    &request["context"]["request_context"]["request"]["sources"][0];
+                assert!(current_source.is_string());
+                assert!(attachments
+                    .iter()
+                    .all(|image| &image["source"] == current_source));
             }
             let new = self.fresh_page
                 && self.title_save.is_none_or(|timing| {
