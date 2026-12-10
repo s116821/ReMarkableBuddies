@@ -86,7 +86,7 @@ pub(super) struct Continuation<'a> {
     preferences: &'a RequestPreferences,
     original: &'a SelectionToken,
     operation: Uuid,
-    source: SourceProof<'a>,
+    source: SourceProof,
     canceled: Option<&'a dyn Fn() -> bool>,
     completed: Cell<u8>,
     document: Uuid,
@@ -250,6 +250,9 @@ impl Continuation<'_> {
                     memory,
                     |store, reads| {
                         let check = || {
+                            if let Some(progress) = self.runtime_progress {
+                                progress()?;
+                            }
                             self.check_storage_time(NotebookPhase::Handoff)?;
                             ensure!(regional::now() < deadline, "Writer image model deadline");
                             Ok(())
@@ -540,7 +543,7 @@ fn continue_prepared<E: LLMEngine>(
     writer: &SelectedAdmission,
     engine: &mut E,
     fields: regional::Fields,
-    receiving: Continuation<'_>,
+    mut receiving: Continuation<'_>,
     token: SelectionToken,
     root: IntentRecordRef,
     target: &notebook::AdmittedTarget,
@@ -618,7 +621,7 @@ fn continue_prepared<E: LLMEngine>(
             ensure!(&image.turn == user, "fresh Writer image user differs");
             SelectedWriterSource::GenerateCaptured {
                 normalized,
-                image: (*image).clone(),
+                image: image.clone(),
             }
         }
         (_, _, source) => source,
@@ -661,6 +664,15 @@ fn continue_prepared<E: LLMEngine>(
             }
         },
     );
+    if receiving.fresh_user.is_some() {
+        if let (
+            SourceProof::Capture { image, .. },
+            SelectedWriterPreparation::Fresh { prepared, .. },
+        ) = (&mut receiving.source, &prepared)
+        {
+            image.turn = prepared.user.clone();
+        }
+    }
     let personalization = preferences.config().personalization_snapshot()?;
     Ok(finish_run(
         writer,

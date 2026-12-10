@@ -250,7 +250,13 @@ pub(crate) fn run(
                 .try_into()?;
             let operation = Uuid::new_v4();
             #[cfg(feature = "installed-resident-output")]
-            let opened = if pdf.is_none() && policy.config().admits_writer(false) {
+            let opened = if pdf.is_none()
+                && policy.config().admits_writer(false)
+                && workflow
+                    .resident_source
+                    .as_ref()
+                    .is_some_and(|owner| owner.installed_output_selected())
+            {
                 bound::open(&mut workflow, &policy, &reader, &token, &capture, &corner)?
             } else {
                 None
