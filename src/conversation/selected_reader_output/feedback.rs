@@ -4,12 +4,14 @@ use super::*;
 pub(crate) struct FailureReply {
     pub(crate) selection: SelectionToken,
     pub(crate) question: Option<String>,
+    pub(crate) reason: AttemptReason,
 }
 
-pub(in crate::conversation) fn provider_failure_records(
+pub(in crate::conversation) fn request_failure_records(
     actor: Uuid,
     root: &mut Root,
     user: &mut Turn,
+    reason: &AttemptReason,
 ) -> Result<[Envelope; 2]> {
     ensure!(
         root.id == user.conversation
@@ -17,22 +19,26 @@ pub(in crate::conversation) fn provider_failure_records(
             && user.role == Role::User
             && user.mode == Mode::Reader
             && user.completion.is_none()
+            && matches!(
+                reason,
+                AttemptReason::ProviderFailure | AttemptReason::RequestFailed
+            )
             && matches!(user.outcome, Outcome::Prepared | Outcome::Interpreted),
         "selected provider failure no longer owns its request"
     );
     user.outcome = Outcome::Failed;
-    let mut reply = crate::conversation_feedback::provider_failure_reply(user);
+    let mut reply = crate::conversation_feedback::opened_failure_reply(user, reason);
     reply.sequence = root.next_sequence;
     root.next_sequence = root
         .next_sequence
         .checked_add(1)
         .context("selected sequence exhausted")?;
     let fact = OutcomeFact {
-        id: crate::writer::stage(user.exchange, "selected-reader-provider-failure"),
+        id: crate::writer::stage(user.exchange, "selected-reader-request-failure"),
         conversation: user.conversation,
         turn: user.id,
         outcome: Outcome::Failed,
-        reason: AttemptReason::ProviderFailure,
+        reason: reason.clone(),
         settlement: None,
     };
     Ok([
@@ -54,6 +60,7 @@ pub(in crate::conversation) fn provider_failure_records(
 }
 
 impl SelectedAdmission {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn retain_installed_reader_failure(
         &self,
         store: &Store,
@@ -61,6 +68,7 @@ impl SelectedAdmission {
         original_root: &IntentRecordRef,
         original_user: &IntentRecordRef,
         opening: &SelectedBindingCandidate,
+        reason: AttemptReason,
         reads: &mut SelectedReadBudget,
     ) -> Result<FailureReply> {
         ensure!(
@@ -103,7 +111,7 @@ impl SelectedAdmission {
             "selected failure requires the original interpreted question"
         );
         let (mut root, mut user) = (root.clone(), user.clone());
-        let records = provider_failure_records(store.actor_id, &mut root, &mut user)?;
+        let records = request_failure_records(store.actor_id, &mut root, &mut user, &reason)?;
         let question = user.text.clone();
         let root = pending::new_record(
             store.actor_id,
@@ -133,7 +141,7 @@ impl SelectedAdmission {
             BTreeSet::new(),
             Record::Receipt(Receipt {
                 fingerprint: Ledger::fingerprint(&(
-                    "selected-reader-provider-failure-v1",
+                    "selected-reader-request-failure-v1",
                     original_root,
                     original_user,
                     &root,
@@ -160,6 +168,7 @@ impl SelectedAdmission {
         Ok(FailureReply {
             selection: publication.token,
             question,
+            reason,
         })
     }
 }

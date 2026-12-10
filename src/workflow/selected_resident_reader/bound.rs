@@ -198,20 +198,26 @@ impl Opened {
         let operation = Uuid::new_v4();
         let intent = match self.interpret(workflow, &policy, reader, capture, engine) {
             Ok(intent) => intent,
-            Err(error)
-                if self.first_backend.is_some()
-                    && error.is::<super::feedback::ProviderFailure>() =>
-            {
-                let failed = self
-                    .retain_recognition_failure(&policy, reader, capture, operation, timestamp)?;
-                if let Some(page) = self.take_first_page() {
-                    if super::feedback::present(workflow, &policy, reader, page, failed).is_err() {
-                        log::debug!("Selected Reader failure retained without page output");
+            Err(error) => {
+                if let Some(failure) = error.downcast_ref::<super::feedback::RequestFailure>() {
+                    if let Some(page) = self.take_first_page() {
+                        let failed = self.retain_recognition_failure(
+                            &policy,
+                            reader,
+                            capture,
+                            operation,
+                            timestamp,
+                            failure.0.clone(),
+                        )?;
+                        if super::feedback::present(workflow, &policy, reader, page, failed)
+                            .is_err()
+                        {
+                            log::debug!("Selected Reader failure retained without page output");
+                        }
                     }
                 }
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
         let writer_request = match &intent {
             Intent::Writer { request, .. } => Some(request.clone()),
@@ -264,6 +270,7 @@ impl Opened {
         capture: &ResidentSourceCapture,
         operation: Uuid,
         timestamp: u64,
+        reason: crate::conversation::AttemptReason,
     ) -> Result<crate::conversation::selected_reader_output::feedback::FailureReply> {
         let token = self.binding.selection();
         let [catalog, preference] = policy.gates();
@@ -280,12 +287,13 @@ impl Opened {
                 None,
                 &mut reads,
             )?
-            .into_provider_failure(store.actor_id)?
+            .into_request_failure(store.actor_id, &reason)?
             .publish_locked(store, token, &mut reads)?;
             Ok(
                 crate::conversation::selected_reader_output::feedback::FailureReply {
                     selection,
                     question: None,
+                    reason,
                 },
             )
         })
@@ -388,7 +396,7 @@ impl Opened {
         engine.clear_content();
         let reply = reply.map_err(|error| {
             if self.first_backend.is_some() && submitted.get() && !progress_failed.get() {
-                super::feedback::ProviderFailure.into()
+                super::feedback::RequestFailure::after_handoff(&error).into()
             } else {
                 error
             }

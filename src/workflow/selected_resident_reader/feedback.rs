@@ -2,16 +2,28 @@
 use super::*;
 use crate::conversation::{selected_reader_output::feedback::FailureReply, AttemptReason};
 
-#[derive(Debug)]
-pub(in crate::workflow) struct ProviderFailure;
+#[derive(Clone, Debug)]
+pub(in crate::workflow) struct RequestFailure(pub AttemptReason);
 
-impl std::fmt::Display for ProviderFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("admitted Reader provider did not return a reply")
+impl RequestFailure {
+    pub(in crate::workflow) fn after_handoff(error: &anyhow::Error) -> Self {
+        // Handoff starts the local worker. Only the adapter's confirmed
+        // refusal can establish that the provider responded with a refusal.
+        let reason = match super::orchestrator::request_failure_reason(error) {
+            AttemptReason::ProviderFailure => AttemptReason::ProviderFailure,
+            _ => AttemptReason::RequestFailed,
+        };
+        Self(reason)
     }
 }
 
-impl std::error::Error for ProviderFailure {}
+impl std::fmt::Display for RequestFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("admitted Reader request did not return a reply")
+    }
+}
+
+impl std::error::Error for RequestFailure {}
 
 pub(in crate::workflow) fn present(
     workflow: &mut Workflow,
@@ -22,8 +34,7 @@ pub(in crate::workflow) fn present(
 ) -> Result<()> {
     use crate::workflow::resident_output::{format_exchange, ResidentOutputText};
 
-    let message =
-        crate::conversation_feedback::describe_reason(&AttemptReason::ProviderFailure, false).2;
+    let message = crate::conversation_feedback::describe_reason(&failed.reason, false).2;
     let text = failed.question.as_deref().map_or_else(
         || format!("A: {message}\n"),
         |question| format_exchange(question, message),

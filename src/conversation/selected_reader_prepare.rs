@@ -118,8 +118,12 @@ impl ResidentPrepared {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn into_provider_failure(mut self, actor: Uuid) -> Result<Self> {
-        use super::selected_reader_output::feedback::provider_failure_records;
+    pub(crate) fn into_request_failure(
+        mut self,
+        actor: Uuid,
+        reason: &AttemptReason,
+    ) -> Result<Self> {
+        use super::selected_reader_output::feedback::request_failure_records;
 
         let [root_record, user_record, _, receipt_record] = self.records.as_mut_slice() else {
             bail!("selected failure capture closure differs");
@@ -135,7 +139,7 @@ impl ResidentPrepared {
             user.outcome == Outcome::Prepared,
             "recognition failure had an interpreted request"
         );
-        let terminal = provider_failure_records(actor, &mut root, &mut user)?;
+        let terminal = request_failure_records(actor, &mut root, &mut user, reason)?;
         root_record.payload = serde_json::to_value(Record::Root(root))?;
         user_record.payload = serde_json::to_value(Record::Turn(user))?;
         self.acknowledgment.root = pending::pin(root_record)?;

@@ -379,9 +379,10 @@ impl Selected {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(in crate::workflow) fn retain_first_provider_failure(
+    pub(in crate::workflow) fn retain_first_request_failure(
         &self,
         binding: &crate::conversation::SelectedBindingCandidate,
+        reason: crate::conversation::AttemptReason,
     ) -> Result<crate::conversation::selected_reader_output::feedback::FailureReply> {
         let (policy, admission) = self.first_output_admission()?;
         self.with_resident(policy, ReaderPhase::Result, |store, reads| {
@@ -391,6 +392,7 @@ impl Selected {
                 &self.root,
                 &self.user,
                 binding,
+                reason,
                 reads,
             )
         })
@@ -983,12 +985,17 @@ impl Selected {
             policy.deadline(),
         );
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        if self.bound_question.is_some() && submitted && !progress_failed.get() && result.is_err() {
-            policy.finish_model_wait();
-            return Err(
-                crate::workflow::selected_resident_reader::feedback::ProviderFailure.into(),
-            );
-        }
+        let result = result.map_err(|error| {
+            if self.bound_question.is_some() && submitted && !progress_failed.get() {
+                policy.finish_model_wait();
+                crate::workflow::selected_resident_reader::feedback::RequestFailure::after_handoff(
+                    &error,
+                )
+                .into()
+            } else {
+                error
+            }
+        });
         let value = result?;
         anyhow::ensure!(
             submitted,

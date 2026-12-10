@@ -1720,6 +1720,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         calls: Rc<Cell<usize>>,
         fail_at: usize,
         switch_page: bool,
+        local_failure: bool,
+        provider_calls: Rc<Cell<usize>>,
     }
 
     impl LLMEngine for FailingReader {
@@ -1747,6 +1749,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 self.calls.set(call);
                 Ok(())
             })?;
+            if call == self.fail_at && self.local_failure {
+                anyhow::bail!("private predispatch setup error");
+            }
+            self.provider_calls.set(self.provider_calls.get() + 1);
             if call == self.fail_at {
                 if self.switch_page {
                     std::fs::write(
@@ -1754,7 +1760,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                         serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
                     )?;
                 }
-                anyhow::bail!("private-provider-diagnostic");
+                return Err(crate::llm::ProviderRefused.into());
             }
             assert_eq!(call, 1);
             let geometry = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
@@ -1765,7 +1771,12 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         }
     }
 
-    for (fail_at, switch_page) in [(1, false), (2, false), (2, true)] {
+    for (fail_at, switch_page, local_failure) in [
+        (1, false, false),
+        (2, false, false),
+        (2, true, false),
+        (1, false, true),
+    ] {
         let SharedReaderFixture {
             store,
             document,
@@ -1785,6 +1796,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             |_| panic!("unexpected transport"),
         )?;
         let calls = Rc::new(Cell::new(0));
+        let provider_calls = Rc::new(Cell::new(0));
         let opened = Rc::new(Cell::new(None));
         let fixture = crate::workflow::FirstAnswerFixture {
             writes: Default::default(),
@@ -1804,10 +1816,16 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 calls: calls.clone(),
                 fail_at,
                 switch_page,
+                local_failure,
+                provider_calls: provider_calls.clone(),
             },
         )
         .expect_err("provider failure was treated as a successful Reader reply");
         assert_eq!(calls.get(), fail_at);
+        assert_eq!(
+            provider_calls.get(),
+            if local_failure { fail_at - 1 } else { fail_at }
+        );
         let target = opened
             .get()
             .context("conversation did not open before provider dispatch")?;
@@ -1832,7 +1850,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             panic!("expected one failed exchange");
         };
         assert!(
-            format!("{failed:#}").contains("admitted Reader provider did not return a reply"),
+            format!("{failed:#}").contains("admitted Reader request did not return a reply"),
             "{failed:#}"
         );
         assert_eq!(user.exchange, reply.exchange);
@@ -1844,7 +1862,17 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             assert!(turn.completion.is_none());
         }
         assert_eq!(user.text.as_deref(), (fail_at == 2).then_some("24 / 6"));
-        let message = "The response service could not complete this request.";
+        let (reason, message) = if local_failure {
+            (
+                AttemptReason::RequestFailed,
+                "This request could not be completed.",
+            )
+        } else {
+            (
+                AttemptReason::ProviderFailure,
+                "The response service could not complete this request.",
+            )
+        };
         assert_eq!(reply.text.as_deref(), Some(message));
         assert!(records
             .iter()
@@ -1857,7 +1885,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         assert!(records
             .iter()
             .any(|record| matches!(record, Record::OutcomeFact(fact)
-            if fact.turn == user.id && fact.reason == AttemptReason::ProviderFailure)));
+            if fact.turn == user.id && fact.reason == reason)));
         let writes = fixture.writes.borrow();
         if switch_page {
             assert!(writes.is_empty());

@@ -33,7 +33,7 @@ mod whole_notebook_writer;
 #[cfg(all(test, target_os = "linux", feature = "development-resident-bootstrap"))]
 pub(crate) use researched::fixture as researched_fixture;
 
-fn request_failure_reason(error: &anyhow::Error) -> AttemptReason {
+pub(super) fn request_failure_reason(error: &anyhow::Error) -> AttemptReason {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     if let Some(refused) = error.downcast_ref::<source_submission::RefusedSubmission>() {
         return refused.0.clone();
@@ -1265,12 +1265,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                     );
                     if let Err(error) = enriched {
                         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-                        if error.is::<super::selected_resident_reader::feedback::ProviderFailure>()
+                        if let Some(failure) =
+                            error.downcast_ref::<super::selected_resident_reader::feedback::RequestFailure>()
                         {
                             if let Some(page) = self.selected_first_answer.take() {
                                 let selected = attempt.selected_first_answer()?;
                                 let failed =
-                                    selected.retain_first_provider_failure(&page.binding)?;
+                                    selected.retain_first_request_failure(&page.binding, failure.0.clone())?;
                                 let (policy, admission) = selected.first_output_admission()?;
                                 if super::selected_resident_reader::feedback::present(
                                     &mut self.workflow,
@@ -2109,7 +2110,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         if attempt.selected_resident() {
             let joined = self.memory.as_deref().zip(retrieved.as_ref());
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            let mut provider_failed = false;
+            let mut request_failure = None;
             let answer = crate::memory::context::answer_with_resident_handoff(
                 &mut self.llm,
                 &result.question,
@@ -2126,16 +2127,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                     let result = attempt.execute_enrichment(engine, progress, joined);
                     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                     if let Err(error) = &result {
-                        provider_failed =
-                            error
-                                .is::<super::selected_resident_reader::feedback::ProviderFailure>();
+                        request_failure = error.downcast_ref::<super::selected_resident_reader::feedback::RequestFailure>().cloned();
                     }
                     result
                 },
             );
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            if provider_failed {
-                return Err(super::selected_resident_reader::feedback::ProviderFailure.into());
+            if let Some(failure) = request_failure {
+                return Err(failure.into());
             }
             result.answer = answer?;
             attempt.check_selected()?;
