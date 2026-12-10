@@ -3025,7 +3025,7 @@ fn deleting_the_conversation_page_keeps_the_answer_off_the_handwritten_source() 
 }
 
 #[test]
-fn installed_reader_includes_only_the_exact_delayed_save_in_the_next_prompt() -> Result<()> {
+fn installed_reader_followup_distinguishes_exact_and_unconfirmed_saves() -> Result<()> {
     for readback in [
         SavedReadback::Exact,
         SavedReadback::Edited,
@@ -3043,7 +3043,7 @@ fn installed_reader_includes_only_the_exact_delayed_save_in_the_next_prompt() ->
 }
 
 #[test]
-fn revisited_buddy_page_carries_only_the_answer_saved_in_the_current_session() -> Result<()> {
+fn revisited_buddy_page_carries_answer_with_its_actual_delivery_status() -> Result<()> {
     for readback in [
         SavedReadback::Exact,
         SavedReadback::Edited,
@@ -4691,7 +4691,7 @@ fn check_ordinary_submissions(
                         conversation,
                         document,
                         opened,
-                        (QUESTION, Some((message, true))),
+                        (QUESTION, Some((message, "awaiting-page"))),
                         None,
                     )?;
                 }
@@ -4929,7 +4929,17 @@ fn check_ordinary_submissions(
                 conversation,
                 document,
                 opened,
-                (QUESTION, Some(("Four.", complete))),
+                (
+                    QUESTION,
+                    Some((
+                        "Four.",
+                        if complete {
+                            "completed"
+                        } else {
+                            "reconcile-required"
+                        },
+                    )),
+                ),
                 None,
             )?;
             if !reuse && readback == SavedReadback::Exact {
