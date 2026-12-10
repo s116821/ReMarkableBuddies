@@ -996,6 +996,21 @@ impl Workflow {
         result
     }
 
+    /// Use the same released-gesture input guard without native resident activation.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn wait_for_stock_reader(
+        &mut self,
+    ) -> Result<crate::device::request_input::ReleasedReaderInput> {
+        self.check_request_progress()?;
+        let health = &mut self.service_health;
+        self.device.wait_for_resident_reader(false, &mut || {
+            if let Some(health) = health {
+                health.progress()?;
+            }
+            Ok(())
+        })
+    }
+
     /// Stay idle without clearing the last Q&A. Cross-device event order is
     /// unknown, so any loss of ownership wins over history gestures in a batch.
     pub fn wait_for_reader(&mut self) -> Result<()> {

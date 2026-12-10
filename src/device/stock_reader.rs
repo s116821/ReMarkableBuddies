@@ -1,0 +1,414 @@
+use super::{
+    native_page::{self, NavigationMetadata},
+    native_text,
+    request_input::RequestInput,
+    stock_notebook,
+};
+use crate::{
+    config::inspection::strict_json,
+    storage::{digest, Uuid},
+    workflow::resident_output::{StockAppendSource, StockNotebookObservation},
+};
+use anyhow::{ensure, Context, Result};
+use remarkable_open_sdk::{
+    native_adapter::ReaderFacts, navigation::LogicalDirection, PageKey, Uuid as SdkUuid,
+};
+use std::{
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Read},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+const ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
+const SETTINGS: &str = "/home/root/.config/remarkable/xochitl.conf";
+const SCENE_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const PROCEDURE: &str = "rm2-3.29-stock-saved-notebook-v1";
+pub(crate) const SAVE_PROCEDURE: &str = "rm2-3.29-stock-exact-scene-readback-v1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Selection {
+    pub(crate) facts: ReaderFacts,
+    pub(crate) session: String,
+    pub(crate) visit: String,
+}
+
+impl Selection {
+    fn from_saved(saved: NavigationMetadata) -> Result<Self> {
+        ensure!(
+            saved.index_matches,
+            "Saved notebook page and index disagree"
+        );
+        let id = |value: &str| SdkUuid::parse(value).context("Invalid saved page identity");
+        ensure!(
+            saved.order.iter().all(|entry| entry.redirect.is_none()),
+            "Only ordinary notebook pages are supported"
+        );
+        let page = PageKey {
+            document: id(&saved.owner.document)?,
+            page: id(&saved.owner.page)?,
+        };
+        let order = saved
+            .order
+            .iter()
+            .map(|entry| id(&entry.id))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            facts: ReaderFacts::new(page, order).map_err(|err| anyhow::anyhow!("{err:?}"))?,
+            session: saved.owner.session,
+            visit: saved.owner.visit,
+        })
+    }
+
+    pub(crate) fn document(&self) -> Uuid {
+        Uuid::from_bytes(*self.facts.page().document.as_bytes())
+    }
+
+    pub(crate) fn page(&self) -> Uuid {
+        Uuid::from_bytes(*self.facts.page().page.as_bytes())
+    }
+
+    pub(crate) fn order(&self) -> Vec<Uuid> {
+        self.facts
+            .order()
+            .iter()
+            .map(|page| Uuid::from_bytes(*page.as_bytes()))
+            .collect()
+    }
+}
+
+pub(crate) struct CapturedSource {
+    pub(crate) selection: Selection,
+    pub(crate) scene: Vec<u8>,
+}
+
+pub(crate) struct Notebook {
+    root: PathBuf,
+    settings: PathBuf,
+}
+
+impl Notebook {
+    pub(crate) fn installed() -> Result<Self> {
+        ensure!(
+            stock_notebook::matches_firmware()?,
+            "Stock Reader requires RM2 firmware 3.29.2.1"
+        );
+        Ok(Self {
+            root: ROOT.into(),
+            settings: SETTINGS.into(),
+        })
+    }
+
+    pub(crate) fn select(&self) -> Result<Selection> {
+        let session = native_page::xochitl_session(Path::new("/proc"))?;
+        self.select_in(&session)
+    }
+
+    pub(crate) fn select_in(&self, session: &str) -> Result<Selection> {
+        let proc = Path::new("/proc");
+        ensure!(
+            native_page::session_matches(proc, session)?,
+            "Stock session changed"
+        );
+        let selection = self.saved_selection(session.to_owned())?;
+        ensure!(
+            native_page::session_matches(proc, session)?,
+            "Stock session changed during saved selection"
+        );
+        Ok(selection)
+    }
+
+    fn saved_selection(&self, session: String) -> Result<Selection> {
+        let saved = native_page::observed_navigation(&self.root, &self.settings, session)?;
+        let meta = self.root.join(format!("{}.metadata", saved.owner.document));
+        let content = self.root.join(format!("{}.content", saved.owner.document));
+        let meta = strict_json(&regular(&meta, 1024 * 1024)?)?;
+        let content = strict_json(&regular(&content, 1024 * 1024)?)?;
+        ensure!(
+            meta["type"] == "DocumentType"
+                && meta["deleted"] != true
+                && meta["parent"] != "trash"
+                && content["fileType"] == "notebook"
+                && content["orientation"] == "portrait"
+                && content["zoomMode"] == "bestFit"
+                && content["cPages"]["pages"]
+                    .as_array()
+                    .is_some_and(|pages| pages.iter().any(|row| {
+                        row["id"] == saved.owner.page.as_str()
+                            && row["template"]["value"] == "Blank"
+                            && row["redir"].is_null()
+                    })),
+            "Stock Reader requires a portrait best-fit Blank notebook page"
+        );
+        // Match the parsed shape against a fresh saved selection before handing it off.
+        let current = native_page::observed_navigation(
+            &self.root,
+            &self.settings,
+            saved.owner.session.clone(),
+        )?;
+        ensure!(current == saved, "Saved notebook selection changed");
+        Selection::from_saved(saved)
+    }
+
+    pub(crate) fn scene_path(&self, selection: &Selection) -> Result<PathBuf> {
+        let directory = self.root.join(selection.document().to_string());
+        ensure!(
+            fs::symlink_metadata(&directory)?.is_dir(),
+            "Notebook scene directory is not regular"
+        );
+        Ok(directory.join(format!("{}.rm", selection.page())))
+    }
+
+    pub(crate) fn scene(&self, selection: &Selection) -> Result<Option<Vec<u8>>> {
+        let path = self.scene_path(selection)?;
+        match regular(&path, SCENE_LIMIT) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|err| err.kind() == ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn capture(&self, input: &mut RequestInput) -> Result<CapturedSource> {
+        input.require_quiet()?;
+        let source = self.select()?;
+        let scene = self
+            .scene(&source)?
+            .context("Saved source scene unavailable")?;
+        ensure!(
+            native_text::recognizes_ink_only(&scene)? && self.select()? == source,
+            "Saved source changed or contains managed text"
+        );
+        input.require_quiet()?;
+        Ok(CapturedSource {
+            selection: source,
+            scene,
+        })
+    }
+
+    pub(crate) fn open(
+        &self,
+        captured: &CapturedSource,
+        input: RequestInput,
+        data: &Path,
+        target: Option<SdkUuid>,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
+        let mut input = input;
+        let source = &captured.selection;
+        progress()?;
+        input.require_quiet()?;
+        ensure!(
+            self.select()? == *source,
+            "Saved source changed before page opening"
+        );
+        let (target, operation) = if let Some(target) = target {
+            let adjacent = ReaderFacts::new(
+                PageKey {
+                    document: source.facts.page().document,
+                    page: target,
+                },
+                source.facts.order().to_vec(),
+            )
+            .map_err(|err| anyhow::anyhow!("{err:?}"))?;
+            ensure!(
+                source
+                    .facts
+                    .order()
+                    .windows(2)
+                    .any(|pair| pair == [source.facts.page().page, target]),
+                "Bound page is not the immediate successor"
+            );
+            stock_notebook::swipe(&mut input, LogicalDirection::Next, deadline, None, progress)?;
+            stock_notebook::wait_for_adjacent_selection(
+                &source.facts,
+                &adjacent,
+                deadline,
+                |_| {
+                    progress()?;
+                    input.require_quiet()?;
+                    let selected = self.select()?;
+                    ensure!(
+                        selected.session == source.session,
+                        "Stock notebook session changed"
+                    );
+                    Ok(selected.facts)
+                },
+            )?;
+            (target, None)
+        } else {
+            let operation = Uuid::new_v4();
+            let mut observe = SavedObservation {
+                notebook: self,
+                session: &source.session,
+                progress,
+            };
+            let (guard, target, operation) = stock_notebook::append(
+                input,
+                StockAppendSource {
+                    facts: &source.facts,
+                    after_deleted: None,
+                    operation: Some(operation),
+                },
+                data,
+                &digest(&captured.scene),
+                deadline,
+                &mut observe,
+                |input, observation, claim| {
+                    stock_notebook::swipe(
+                        input,
+                        LogicalDirection::Next,
+                        deadline,
+                        Some(claim),
+                        &mut || observation.progress(),
+                    )
+                },
+            )?;
+            input = guard;
+            (target, Some(operation))
+        };
+        input.require_quiet()?;
+        let opened = self.select_in(&source.session)?;
+        ensure!(
+            opened.facts.page().document == source.facts.page().document
+                && opened.facts.page().page == target
+                && opened
+                    .facts
+                    .order()
+                    .windows(2)
+                    .any(|pair| pair == [source.facts.page().page, target]),
+            "Stock navigation did not select the requested adjacent page"
+        );
+        Ok((input, opened, operation))
+    }
+}
+
+struct SavedObservation<'a> {
+    notebook: &'a Notebook,
+    session: &'a str,
+    progress: &'a mut dyn FnMut() -> Result<()>,
+}
+
+impl StockNotebookObservation for SavedObservation<'_> {
+    fn progress(&mut self) -> Result<()> {
+        (self.progress)()
+    }
+
+    fn observe(&mut self, input: &mut RequestInput, deadline: Instant) -> Result<ReaderFacts> {
+        ensure!(
+            Instant::now() < deadline,
+            "Saved notebook observation expired"
+        );
+        input.require_quiet()?;
+        let selection = self.notebook.select()?;
+        ensure!(
+            selection.session == self.session,
+            "Stock notebook session changed"
+        );
+        Ok(selection.facts)
+    }
+}
+
+fn regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    let before = file.metadata()?;
+    ensure!(
+        before.is_file() && before.len() <= limit as u64,
+        "Unsupported saved file"
+    );
+    let mut bytes = Vec::new();
+    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    let current = fs::symlink_metadata(path)?;
+    ensure!(
+        current.is_file()
+            && bytes.len() as u64 == before.len()
+            && (
+                before.dev(),
+                before.ino(),
+                before.len(),
+                before.ctime(),
+                before.ctime_nsec(),
+                before.mtime(),
+                before.mtime_nsec()
+            ) == (
+                current.dev(),
+                current.ino(),
+                current.len(),
+                current.ctime(),
+                current.ctime_nsec(),
+                current.mtime(),
+                current.mtime_nsec()
+            ),
+        "Saved notebook file changed during read"
+    );
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stock_saved_selection_requires_matching_native_page_and_index() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("stock-reader-saved-fixture-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let document = Uuid::new_v4();
+            let source = Uuid::new_v4();
+            let successor = Uuid::new_v4();
+            let notebook = Notebook {
+                root: root.clone(),
+                settings: root.join("xochitl.conf"),
+            };
+            fs::write(
+                &notebook.settings,
+                format!("[General]\nLastOpen=@ByteArray({document})\n"),
+            )?;
+            let meta = root.join(format!("{document}.metadata"));
+            let content = root.join(format!("{document}.content"));
+            let active = |selected| {
+                json!({
+                    "fileType": "notebook", "orientation": "portrait", "zoomMode": "bestFit",
+                    "cPages": {
+                        "lastOpened": {"value": selected, "timestamp": "1:2"},
+                        "pages": [
+                            {"id": successor, "idx": {"value": "a!"}, "template": {"value": "Blank"}},
+                            {"id": source, "idx": {"value": "a"}, "template": {"value": "Blank"}}
+                        ]
+                    }
+                })
+            };
+            fs::write(&content, serde_json::to_vec(&active(source))?)?;
+            fs::write(&meta, br#"{"type":"DocumentType","lastOpenedPage":0}"#)?;
+            let selected = notebook.saved_selection("17:2".into())?;
+            assert_eq!(selected.document(), document);
+            assert_eq!(selected.order(), [source, successor]);
+            assert_eq!(selected.page(), source);
+            fs::write(&content, serde_json::to_vec(&active(successor))?)?;
+            assert!(notebook.saved_selection("17:2".into()).is_err());
+            fs::write(&meta, br#"{"type":"DocumentType","lastOpenedPage":1}"#)?;
+            let selected = notebook.saved_selection("17:2".into())?;
+            assert_eq!(selected.page(), successor);
+            fs::write(&notebook.settings, b"[General]\nLastOpen=@ByteArray()\n")?;
+            assert!(notebook.saved_selection("17:2".into()).is_err());
+            Ok(())
+        })();
+        for path in fs::read_dir(&root)? {
+            fs::remove_file(path?.path())?;
+        }
+        fs::remove_dir(root)?;
+        result
+    }
+}

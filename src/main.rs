@@ -100,6 +100,9 @@ pub struct Args {
     /// Fixed installed stock recovery; never starts ordinary application services
     #[arg(long, exclusive = true)]
     resident_stock_recovery: bool,
+    /// Installed stock notebook Reader for reMarkable 2 firmware 3.29.2.1.
+    #[arg(long, exclusive = true)]
+    stock_notebook_reader: bool,
     /// Explicit offline confirmed handwriting records; strict bounded JSON stdin
     #[arg(long, exclusive = true)]
     handwriting: bool,
@@ -718,8 +721,13 @@ fn main() -> Result<()> {
     }
     #[cfg(target_os = "linux")]
     remarkable_reader_buddy::workflow::resident_supervisor::recovery::refuse_occupied_activation()?;
+    #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+    anyhow::ensure!(
+        !args.stock_notebook_reader,
+        "This build has no installed stock notebook Reader"
+    );
     #[cfg(target_os = "linux")]
-    if args.simulate.is_none() {
+    if args.simulate.is_none() && !args.stock_notebook_reader {
         if let Some(path) = std::env::var_os("REMARKABLE_BUDDIES_CONFIG") {
             if remarkable_reader_buddy::reader_runtime::run_installed_selected(path.into(), || {
                 logging(args.log_level, std::env::var("RUST_LOG").ok().as_deref()).init();
@@ -742,6 +750,12 @@ fn main() -> Result<()> {
     }
     let config = Config::load(std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into))?;
     use remarkable_reader_buddy::workflow::conversation_dispatch::{Dispatch, RuntimeRoute};
+    if args.stock_notebook_reader {
+        anyhow::ensure!(
+            config.reader_enabled() && config.reader.selection.is_none(),
+            "Stock notebook Reader requires the ordinary Reader setting"
+        );
+    }
     let route = RuntimeRoute::for_config(&config);
     anyhow::ensure!(
         route.admits_startup(&config),
@@ -761,9 +775,13 @@ fn main() -> Result<()> {
         }
     };
     #[cfg(target_os = "linux")]
-    let resident_selection = remarkable_reader_buddy::workflow::resident_supervisor::recovery::activation::InstalledReaderSelection::load(
-        std::time::Instant::now() + Duration::from_secs(10),
-    )?;
+    let resident_selection = if args.stock_notebook_reader {
+        None
+    } else {
+        remarkable_reader_buddy::workflow::resident_supervisor::recovery::activation::InstalledReaderSelection::load(
+            std::time::Instant::now() + Duration::from_secs(10),
+        )?
+    };
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     let installed_writer = resident_selection
         .as_ref()
@@ -905,6 +923,10 @@ fn main() -> Result<()> {
         None
     };
     info!("Initialization complete; starting main loop");
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    if args.stock_notebook_reader {
+        return orchestrator.run_stock_notebook_reader(&config);
+    }
     match dispatch {
         None => orchestrator.run_reader_loop(&config),
         Some(dispatch) => orchestrator.run_local_loop(dispatch),

@@ -1700,6 +1700,15 @@ impl Ledger {
                 && receipt.actor_id == self.store.actor_id,
             "Reader save did not originate from this Store actor"
         );
+        let origin = if render_profile == crate::device::stock_reader::PROCEDURE {
+            ensure!(
+                observation.evidence_procedure == crate::device::stock_reader::SAVE_PROCEDURE,
+                "Stock Reader save procedure differs"
+            );
+            render_profile
+        } else {
+            "installed-native-guarded-v1"
+        };
         let binding = Self::binding_id(observation.document, observation.page);
         let binding_head = head(binding).context("Reader save binding absent")?;
         ensure!(
@@ -1708,7 +1717,7 @@ impl Ledger {
                 && matches!(Self::decode(binding_head)?, Record::Binding(saved)
                     if saved.conversation == pending.conversation
                         && saved.receipt.acquisition.is_inserted()
-                        && saved.receipt.evidence_origin == "installed-native-guarded-v1"
+                        && saved.receipt.evidence_origin == origin
                         && saved.receipt.observed_document == observation.document
                         && saved.receipt.observed_page == observation.page
                         && observation.content_revision.as_ref().is_some_and(|revision| revision != &saved.receipt.persisted_revision)),
