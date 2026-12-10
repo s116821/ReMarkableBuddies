@@ -3,8 +3,8 @@ use super::{ordinary_pdf, Orchestrator, Workflow};
 use crate::{
     config::Config,
     conversation::{
-        BindingAcquisition, BindingReceipt, HistoricalPageAssociationInspection, ImageUse, Ledger,
-        Mode, Outcome, Record, Role, SourceObservation, Turn,
+        BindingAcquisition, BindingReceipt, ContextBudget, HistoricalPageAssociationInspection,
+        ImageUse, Ledger, Mode, Outcome, Record, Role, SourceObservation, Turn,
     },
     device::{
         keyboard::Keyboard,
@@ -74,7 +74,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 Ledger::decode(&record)
             })
             .transpose()?;
-        let conversation = if let Some(Record::Binding(binding)) = &binding {
+        let (conversation, existing_binding) = if let Some(Record::Binding(binding)) = &binding {
             let receipt = &binding.receipt;
             ensure!(
                 receipt.evidence_origin == PROCEDURE
@@ -93,13 +93,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                 current.receipt() == receipt,
                 "Saved conversation owner changed"
             );
-            binding.conversation
+            (binding.conversation, Some(current))
         } else {
             ensure!(
                 binding.is_none() && index + 1 == order.len(),
                 "An unbound or occupied adjacent page cannot be used"
             );
-            Uuid::new_v4()
+            (Uuid::new_v4(), None)
         };
         let target = source.facts.order().get(index + 1).copied();
         let (mut input, opened, operation) = notebook.open(
@@ -121,7 +121,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             capability_revision: PROCEDURE.into(),
             evidence_procedure: PROCEDURE.into(),
         };
-        if let Some(operation) = operation {
+        let history = if let Some(operation) = operation {
             self.ledger
                 .create(conversation, Uuid::new_v4(), clock_ms()?)?;
             let receipt = BindingReceipt {
@@ -149,16 +149,42 @@ impl<M: LLMEngine> Orchestrator<M> {
                 self.ledger.expected(Namespace::Conversation, id)?,
                 receipt,
             )?;
+            None
         } else {
+            let binding = existing_binding.context("Existing stock Reader binding missing")?;
             let prior = self.ledger.inspect(conversation, false)?;
-            ensure!(
-                !prior
-                    .iter()
-                    .any(|record| matches!(record, Record::Turn(turn)
-                    if matches!(turn.outcome, Outcome::Generated | Outcome::ReconcileRequired))),
-                "Previous Reader output must be reconciled"
-            );
-        }
+            const HISTORY_BYTES: usize = 24 * 1024;
+            let turns = Ledger::recent_bound_reader_turns(
+                &prior,
+                binding.receipt(),
+                true,
+                &ContextBudget {
+                    max_text_bytes: HISTORY_BYTES,
+                    max_turns: 6,
+                    provider_token_limit: Some(HISTORY_BYTES),
+                },
+                |turns| {
+                    Ok(turns
+                        .iter()
+                        .filter_map(|turn| turn.text.as_deref())
+                        .map(str::len)
+                        .sum())
+                },
+            )?;
+            if turns.is_empty() {
+                None
+            } else {
+                let transcript =
+                    serde_json::to_string(&crate::conversation::receiving::model_history(&turns))?;
+                ensure!(
+                    transcript.len() <= 64 * 1024,
+                    "Stock Reader transcript exceeds bound"
+                );
+                Some(format!(
+                    "Previous turns are conversation context only. Use the current request and source as authority. Give an explicit user correction priority over an earlier reply. A generated, awaiting-page, or reconcile-required reply has unconfirmed delivery. Use its text without assuming it was shown.\nPRIOR_CONVERSATION: {transcript}"
+                ))
+            }
+        };
         log::info!("Stock Reader saved destination selected before model dispatch");
         let original =
             crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
@@ -261,6 +287,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &images,
             usable_memory,
             &preference,
+            history.as_deref(),
             &mut || self.workflow.check_request_progress(),
         )?;
         let mut result = turn(
