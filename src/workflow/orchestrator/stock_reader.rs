@@ -1,6 +1,6 @@
 //! Installed RM2 3.29 Reader backed by saved notebook observations and stock UI.
 use super::super::selected_resident_reader::feedback::RequestFailure;
-use super::{ordinary_pdf, Orchestrator, Workflow};
+use super::{ordinary_pdf, AnalysisResult, Orchestrator, Workflow};
 use crate::{
     config::Config,
     conversation::{
@@ -18,8 +18,11 @@ use crate::{
     llm::LLMEngine,
     storage::{digest, Media, Namespace, Uuid},
     workflow::resident_output::{
-        development::saved_reader::{read_revision, SceneEvents},
-        format_answer_after_question, format_exchange, format_question,
+        development::{
+            saved_reader::{read_revision, SceneEvents},
+            unified_stock_reader_text,
+        },
+        format_answer_after_question, format_exchange, ResidentOutputText,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -264,13 +267,16 @@ impl<M: LLMEngine> Orchestrator<M> {
             inserted: operation.is_some(),
         };
         let mut staged_question = None;
-        let result = (|| -> Result<String> {
+        let result = (|| -> Result<AnalysisResult> {
             let response = {
                 let model = super::ModelContent(&mut self.llm);
                 model.0.clear_content();
                 model
                     .0
-                    .add_text_content(&ordinary_pdf::analysis_prompt(true, false, true));
+                    .add_text_content(&ordinary_pdf::analysis_prompt(true, true, true));
+                model
+                    .0
+                    .add_text_content(crate::conversation::target::GEOMETRY_CONTRACT);
                 for image in &images {
                     model.0.add_image_content(image);
                 }
@@ -282,9 +288,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .map_err(|err| RequestFailure::after_handoff(&err))?
             };
             self.workflow.check_request_progress()?;
-            let read_question = stock_recognition::<M>(&response)
-                .ok_or(RequestFailure(AttemptReason::UnclearRequest))?;
-            question.text = Some(read_question);
+            let mut reading = stock_recognition::<M>(&response)?;
+            question.text = Some(reading.question.clone());
             question.outcome = Outcome::Interpreted;
             question.updated_ms = clock_ms()?;
             let interpreted = self.ledger.advance(
@@ -296,21 +301,20 @@ impl<M: LLMEngine> Orchestrator<M> {
             root = ExpectedHeads([interpreted.historical.applied_root_revision].into());
             expected_turn = self.ledger.expected(Namespace::Conversation, question.id)?;
             if target.inserted {
-                let prefix = stock_page_text(
-                    true,
-                    &format_question(
-                        question
-                            .text
-                            .as_deref()
-                            .context("Stock Reader question missing")?,
-                    ),
-                );
                 let staged = (|| {
                     ensure!(
                         target.previous()?.is_none(),
                         "Stock Reader first page was edited"
                     );
-                    let mut output = StockWrite::prepare(&target, &mut input, &prefix)?;
+                    let (mut output, prefix) = StockWrite::prepare_reader(
+                        &target,
+                        &mut input,
+                        true,
+                        ResidentOutputText::ReaderQuestion {
+                            question: &reading.question,
+                            about: reading.resident_about(true),
+                        },
+                    )?;
                     output.write(
                         &mut self.workflow,
                         &target,
@@ -344,7 +348,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 ) && !memory.context.facts.is_empty()
             });
             let preference = config.request_personalization()?;
-            crate::memory::context::answer_from_saved_notebook(
+            reading.answer = crate::memory::context::answer_from_saved_notebook(
                 &mut self.llm,
                 question
                     .text
@@ -356,11 +360,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                 history.as_deref(),
                 &mut || self.workflow.check_request_progress(),
             )
-            .map_err(|err| RequestFailure::after_handoff(&err).into())
+            .map_err(|err| RequestFailure::after_handoff(&err))?;
+            Ok(reading)
         })();
         self.workflow.check_request_progress()?;
-        let answer = match result {
-            Ok(answer) => answer,
+        let reading = match result {
+            Ok(reading) => reading,
             Err(error) => {
                 let Some(failure) = error.downcast_ref::<RequestFailure>() else {
                     return Err(error);
@@ -409,12 +414,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                 return Ok(());
             }
         };
+        let stored_answer =
+            Workflow::with_source_description(reading.answer.clone(), reading.about.as_deref());
         let mut result = turn(
             conversation,
             question.exchange,
             Role::Assistant,
             Outcome::Generated,
-            Some(answer.clone()),
+            Some(stored_answer.clone()),
         )?;
         self.ledger
             .append(Uuid::new_v4(), root, result.clone(), vec![])?;
@@ -425,7 +432,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let (mut output, text, expected, before) = match staged_question {
             Some(staged) => {
                 let (mut output, prefix) = staged?;
-                let tail = format_answer_after_question(&answer);
+                let tail = format_answer_after_question(&reading.answer);
                 let expected = prefix.clone() + &tail;
                 output.check_text(&expected)?;
                 let started = Instant::now();
@@ -444,17 +451,17 @@ impl<M: LLMEngine> Orchestrator<M> {
                     notebook.scene(&opened)? == initial_scene,
                     "Stock Reader answer page was edited"
                 );
-                let text = stock_page_text(
+                let (output, text) = StockWrite::prepare_reader(
+                    &target,
+                    &mut input,
                     previous.is_none(),
-                    &format_exchange(
-                        question
-                            .text
-                            .as_deref()
-                            .context("Stock Reader question missing")?,
-                        crate::conversation_layout::normalize_line_endings(&answer),
-                    ),
-                );
-                let output = StockWrite::prepare(&target, &mut input, &text)?;
+                    ResidentOutputText::Reader {
+                        question: &reading.question,
+                        answer: &reading.answer,
+                        center: reading.selection.center,
+                        about: reading.resident_about(true),
+                    },
+                )?;
                 (output, text.clone(), text, target.revision())
             }
         };
@@ -513,16 +520,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                 capability_revision: PROCEDURE.into(),
                 evidence_procedure: SAVE_PROCEDURE.into(),
             },
-            &answer,
+            &stored_answer,
         )
     }
 }
 
-fn stock_recognition<M: LLMEngine>(response: &str) -> Option<String> {
-    let interpretation = Orchestrator::<M>::parse_analysis_response(response)?;
-    let split = Orchestrator::<M>::analysis_separator(response)?;
-    let read = super::super::reader_intent::parse_ordinary_pdf_header(&response[..split]).ok()?;
-    (read.question() == interpretation.question).then_some(interpretation.question)
+fn stock_recognition<M: LLMEngine>(response: &str) -> Result<AnalysisResult> {
+    let unclear = || RequestFailure(AttemptReason::UnclearRequest);
+    let mut reading = Orchestrator::<M>::parse_analysis_response(response).ok_or_else(unclear)?;
+    let split = Orchestrator::<M>::analysis_separator(response).ok_or_else(unclear)?;
+    let intent = super::super::reader_intent::parse_ordinary_pdf_header(&response[..split])
+        .map_err(|_| unclear())?;
+    if intent.question() != reading.question {
+        return Err(unclear().into());
+    }
+    reading.about = Some(reading.source_target_about()?);
+    Ok(reading)
 }
 
 struct StockOutputTarget<'a> {
@@ -568,7 +581,29 @@ impl StockWrite {
         input: &mut RequestInput,
         text: &str,
     ) -> Result<Self> {
+        Self::prepare_with_keyboard(target, input, text, Keyboard::new(false, true))
+    }
+
+    fn prepare_reader(
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+        new: bool,
+        reader: ResidentOutputText<'_>,
+    ) -> Result<(Self, String)> {
         let keyboard = Keyboard::new(false, true);
+        let text = unified_stock_reader_text(new, reader, |text| {
+            text.chars().count() <= 512 && keyboard.supports_text(text)
+        });
+        let output = Self::prepare_with_keyboard(target, input, &text, keyboard)?;
+        Ok((output, text))
+    }
+
+    fn prepare_with_keyboard(
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+        text: &str,
+        keyboard: Keyboard,
+    ) -> Result<Self> {
         let path = target.notebook.scene_path(target.opened)?;
         let watch = SceneEvents::new(path.clone())?;
         let mut output = Self {
@@ -773,6 +808,61 @@ mod tests {
     use super::*;
     use crate::storage::{Store, StorePaths};
     use std::sync::Arc;
+
+    #[test]
+    fn stock_reader_formats_the_recognized_target_before_the_exact_question() -> Result<()> {
+        use crate::llm::openai::OpenAI;
+
+        let response = r#"QUESTION: What is the answer to this?
+QUESTION_BOX: 12,44,140,46
+SELECTION_CENTER: 360,210
+REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}
+TARGET_JSON: {"subject":"24 / 6","geometry":{"components":[[[300000,100000],[600000,100000],[600000,300000],[300000,300000]]]},"understanding":{"status":"interpreted"}}
+---
+ANSWER: Deferred"#;
+        let reading = stock_recognition::<OpenAI>(response)?;
+        assert_eq!(reading.question, "What is the answer to this?");
+        let prefix = unified_stock_reader_text(
+            true,
+            ResidentOutputText::ReaderQuestion {
+                question: &reading.question,
+                about: reading.resident_about(true),
+            },
+            |_| true,
+        );
+        assert_eq!(
+            prefix,
+            "ReMarkableBuddies\n\nAbout: 24 / 6\nQ: What is the answer to this?\n"
+        );
+        let visible = unified_stock_reader_text(
+            true,
+            ResidentOutputText::Reader {
+                question: &reading.question,
+                answer: "4",
+                center: reading.selection.center,
+                about: reading.resident_about(true),
+            },
+            |_| true,
+        );
+        assert_eq!(visible, prefix + &format_answer_after_question("4"));
+        assert_eq!(
+            Workflow::with_source_description("4".into(), reading.about.as_deref()),
+            "About: 24 / 6\n4"
+        );
+
+        let missing = response
+            .lines()
+            .filter(|line| !line.starts_with("TARGET_JSON:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let reading = stock_recognition::<OpenAI>(&missing)?;
+        assert_eq!(
+            reading.about.as_deref(),
+            Some("About: Uncertain - Selected source could not be localized")
+        );
+        assert_eq!(reading.question, "What is the answer to this?");
+        Ok(())
+    }
 
     #[test]
     fn stock_reader_terminal_replies_keep_the_original_exchange_out_of_model_context() -> Result<()>

@@ -111,8 +111,15 @@ pub(super) struct AnalysisResult {
     about: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
 impl AnalysisResult {
+    fn source_target_about(&self) -> Result<String> {
+        match self.target.as_ref() {
+            Some(candidate) => candidate.about(),
+            None => Ok("About: Uncertain - Selected source could not be localized".into()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     fn resident_about(&self, installed: bool) -> Option<super::resident_output::ReaderAbout<'_>> {
         use super::resident_output::ReaderAbout;
         self.about
@@ -1305,10 +1312,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         None
                     };
                 if attempt.source_target_enabled() {
-                    result.about = Some(match result.target.as_ref() {
-                        Some(candidate) => candidate.about()?,
-                        None => "About: Uncertain - Selected source could not be localized".into(),
-                    });
+                    result.about = Some(result.source_target_about()?);
                 }
                 let preserve_marked_user = fresh.is_some();
                 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
