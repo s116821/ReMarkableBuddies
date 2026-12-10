@@ -1945,7 +1945,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
 #[test]
 fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()> {
     use crate::conversation::{
-        AttemptReason, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+        AttemptReason, Mode, Outcome, Record, Role, SelectedDomainProjection,
     };
     use std::{cell::Cell, rc::Rc};
 
