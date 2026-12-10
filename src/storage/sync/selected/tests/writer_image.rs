@@ -1393,7 +1393,7 @@ fn check_installed_selected_first_page(
                 let expected = if round == 0 {
                     "resident output source/order changed"
                 } else {
-                    "no matching selected binding"
+                    "already has stock append work"
                 };
                 assert!(format!("{error:#}").contains(expected), "{error:#}");
             }
@@ -1553,6 +1553,9 @@ fn check_installed_selected_first_page(
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(texts, ["16 / 2", "About: arithmetic\n8"]);
+                    assert!(new_records.iter().any(|record| matches!(record, Record::Turn(turn)
+                        if turn.outcome == Outcome::Completed
+                            && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == replacement))));
                     return Ok(());
                 }
             } else {

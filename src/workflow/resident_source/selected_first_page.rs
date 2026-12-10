@@ -22,7 +22,7 @@ fn stock_predecessor(
         let index = unmatched
             .iter()
             .position(|receipt| receipt.operation == operation)
-            .context("shared Reader stock append has no matching selected binding")?;
+            .context("shared Reader source already has stock append work without a matching selected binding")?;
         let receipt = unmatched.swap_remove(index);
         let target = receipt.observed_page;
         ensure!(
@@ -160,11 +160,11 @@ impl ResidentSourceOwner {
                 prior.is_none(),
                 "shared Reader source has native insertion work"
             );
+            let after_deleted = stock_predecessor(&data, source, backend, history)?;
             ensure!(
                 source.order().len() <= 16 && source.order().last() == Some(&source.page().page),
                 "shared stock append requires a verified final page within the installed bound"
             );
-            let after_deleted = stock_predecessor(&data, source, backend, history)?;
             let conversation = StoredUuid::new_v4();
             let operation = stored(identify(conversation).0);
             before_effect(operation, None)?;
