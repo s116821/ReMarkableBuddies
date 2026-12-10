@@ -2651,7 +2651,7 @@ impl Ledger {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(super) fn recent_bound_reader_turns(
+    pub(crate) fn recent_bound_reader_turns(
         records: &[Record],
         binding: &BindingReceipt,
         include_unconfirmed: bool,

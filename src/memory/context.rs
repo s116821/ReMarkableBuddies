@@ -128,6 +128,7 @@ pub(crate) fn answer_from_saved_notebook(
     images: &[String],
     memory: Option<&QueryResult>,
     preference: &crate::config::PersonalizationSnapshot,
+    prior_history: Option<&str>,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<String> {
     ensure!(
@@ -140,7 +141,7 @@ pub(crate) fn answer_from_saved_notebook(
         images,
         memory,
         Some(preference),
-        None,
+        prior_history,
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
