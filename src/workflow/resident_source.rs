@@ -4225,31 +4225,38 @@ pub(crate) mod tests {
                 })?;
             let opened =
                 bound::open_using(&mut workflow, &policy, &reader, &token, &capture, |_| {
-                    Ok(Box::new(RecognitionProbe {
+                    Ok(Some(Box::new(RecognitionProbe {
                         successor: Some(SuccessorProbe {
                             position: position.clone(),
                             interrupt_restore: false,
                         }),
                         ..RecognitionProbe::default()
-                    }))
+                    })))
                 })?
                 .context("bound Writer fixture did not open")?;
-            ensure!(
-                opened
-                    .receive(
-                        &mut workflow,
-                        policy,
-                        &reader,
-                        &capture,
-                        2,
-                        "installed-fixture".into(),
-                        &mut engine,
-                    )?
-                    .is_none(),
-                "bound fixture did not route to Writer"
-            );
-            Ok(())
+            opened.receive(
+                &mut workflow,
+                policy,
+                &reader,
+                &capture,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?,
+                "installed-fixture".into(),
+                &mut engine,
+            )
         })();
+        let result = match result {
+            Ok(Some((policy, token, prepared))) => {
+                let mut receiver = Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
+                let result = receiver.receive_resident_prepared(token, prepared, policy);
+                workflow = receiver.into_workflow();
+                result
+            }
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
         assert!(position.is_file(), "one swipe should have been dispatched");
         finish_selected_request(&mut workflow)?;
         assert!(super::super::resident_client::attempts(&store)?.is_empty());

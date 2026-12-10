@@ -332,16 +332,13 @@ impl NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(crate) fn require_selected_notebook_source(&self, source: &ReaderFacts) -> Result<()> {
+    pub(crate) fn supports_selected_notebook_source(&self, source: &ReaderFacts) -> Result<bool> {
         self.pin.current()?;
         let table = Self::saved_page_table(Path::new(NATIVE_ROOT), source, (0, 0))?;
         let content = crate::config::inspection::strict_json(&table)?;
-        ensure!(
-            source_page::ordinary_page(&content, source, true)?
-                == Some(source_page::OrdinaryPage::Notebook),
-            "selected Writer requires a portrait best-fit notebook with matching order"
-        );
-        Ok(())
+        Ok(content["fileType"] == "notebook"
+            && source_page::ordinary_page(&content, source, true)?
+                == Some(source_page::OrdinaryPage::Notebook))
     }
 
     pub fn load(path: &Path, corner: TriggerCorner) -> Result<Self> {

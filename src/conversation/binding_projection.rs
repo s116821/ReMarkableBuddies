@@ -114,19 +114,19 @@ impl SelectedAdmission {
             anyhow::bail!("selected successor binding unresolved");
         };
         let receipt = candidate.receipt();
-        ensure!(
-            receipt.evidence_origin == "installed-native-guarded-v1"
-                && receipt.source.document == document
-                && receipt.source.page == Uuid::from_bytes(*source.page().page.as_bytes())
-                && receipt.matches_resident_placement(
-                    receipt.source.page,
-                    source
-                        .order()
-                        .iter()
-                        .map(|page| Uuid::from_bytes(*page.as_bytes()))
-                ),
-            "selected successor belongs to another source"
-        );
+        if receipt.evidence_origin != "installed-native-guarded-v1"
+            || receipt.source.document != document
+            || receipt.source.page != Uuid::from_bytes(*source.page().page.as_bytes())
+            || !receipt.matches_resident_placement(
+                receipt.source.page,
+                source
+                    .order()
+                    .iter()
+                    .map(|page| Uuid::from_bytes(*page.as_bytes())),
+            )
+        {
+            return Ok(None);
+        }
         super::reader_uncertainty::validate_document_with_reads(
             store,
             &snapshot,

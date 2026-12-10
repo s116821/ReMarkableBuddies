@@ -736,6 +736,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         observed: PathBuf,
         target: Uuid,
         calls: std::rc::Rc<std::cell::Cell<usize>>,
+        writer: bool,
     }
     impl LLMEngine for InstalledModel {
         fn guarded_timeout(&self) -> Option<Duration> {
@@ -763,77 +764,87 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
                 Ok(())
             })?;
             Ok(match call {
-                0 => r#"{"intent":"writer-current-page","request":"make a note from this page"}"#,
-                1 => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#,
-                2 => "# Draft\n\nx = 7",
-                _ => panic!("duplicate Writer handoff"),
+                0 if self.writer => r#"{"intent":"writer-current-page","request":"make a note from this page"}"#,
+                0 => r#"{"intent":"reader"}"#,
+                1 if self.writer => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#,
+                1 => "QUESTION: What is x?\nQUESTION_BOX: 10,10,100,100\nSELECTION_CENTER: 100,100\n---\nANSWER: x = 7",
+                2 if self.writer => "# Draft\n\nx = 7",
+                2 => "TRANSCRIPTION: What is x?",
+                _ => panic!("duplicate selected handoff"),
             }
             .into())
         }
     }
 
-    for confirm in [false, true] {
-        let f = CorrectionFixture::new();
-        let identity = catalog::Identity {
-            group: f.binding.group,
-            profile: f.owner.profile,
-            binding_sha256: f.binding.digest.clone(),
-        };
-        let owner = catalog::Owner::Document {
-            document: f.document,
-        };
-        let scope = identity.aggregate_scope(&owner)?;
-        let genesis = f
-            .engine(&f.a)
-            .refresh_root_catalog(&mut 32)?
-            .unwrap()
-            .root_sha;
-        let (token, _, _) = fixture_defer_pending_for_worker(
-            f.a.clone(),
-            scope.clone(),
-            f.document,
-            genesis_base(&genesis, &scope.key_sha256),
-        );
-        super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
-        let reader = Arc::new(SelectedAdmission::new(f.a.clone(), scope.clone())?);
-        let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
-        let (mut envelope, mut binding) = snapshot
-            .selected_records
-            .iter()
-            .find_map(|entry| match Ledger::decode(entry).unwrap() {
-                Record::Binding(binding) => Some((entry.clone(), binding)),
-                _ => None,
-            })
-            .unwrap();
-        let original_conversation = binding.conversation;
-        let source = Uuid::new_v4();
-        let target = binding.receipt.observed_page;
-        // Model the historical shape produced by the installed backend. The
-        // fresh observation and modeled output owner remain separate below.
-        binding.receipt.evidence_origin = "installed-native-guarded-v1".into();
-        binding.receipt.acquisition = BindingAcquisition::ExistingAdjacent;
-        binding.receipt.source.page = source;
-        binding.receipt.expected_order = vec![source, target];
-        binding.receipt.observed_order = vec![source, target];
-        envelope.parents = BTreeSet::from([envelope.revision_id]);
-        envelope.revision_id = Uuid::new_v4();
-        envelope.operation_id = Uuid::new_v4();
-        envelope.actor_id = f.a.actor_id;
-        envelope.payload = serde_json::to_value(Record::Binding(binding))?;
-        let binding_revision = envelope.revision_id;
-        SelectedAdmission::with_gates(&[&reader], |store| {
-            store.commit_selected(&token, Uuid::new_v4(), vec![envelope], BTreeMap::new())
-        })?;
-        let path = f.storage.0.join("installed-writer.json");
-        files::atomic_json(
-            &path,
-            &json!({"paths": f.a.paths,
-            "reader":{"selection":scope},
-            "product_settings":{"reader_enabled":true,"writer_enabled":true}}),
-        )?;
+    let f = CorrectionFixture::new();
+    let identity = catalog::Identity {
+        group: f.binding.group,
+        profile: f.owner.profile,
+        binding_sha256: f.binding.digest.clone(),
+    };
+    let owner = catalog::Owner::Document {
+        document: f.document,
+    };
+    let scope = identity.aggregate_scope(&owner)?;
+    let genesis = f
+        .engine(&f.a)
+        .refresh_root_catalog(&mut 32)?
+        .unwrap()
+        .root_sha;
+    let (token, _, _) = fixture_defer_pending_for_worker(
+        f.a.clone(),
+        scope.clone(),
+        f.document,
+        genesis_base(&genesis, &scope.key_sha256),
+    );
+    super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+    let reader = Arc::new(SelectedAdmission::new(f.a.clone(), scope.clone())?);
+    let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let (mut envelope, mut binding) = snapshot
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+            Record::Binding(binding) => Some((entry.clone(), binding)),
+            _ => None,
+        })
+        .unwrap();
+    let original_conversation = binding.conversation;
+    let source = Uuid::new_v4();
+    let target = binding.receipt.observed_page;
+    // Model the historical shape produced by the installed backend. The
+    // fresh observation and modeled output owner remain separate below.
+    binding.receipt.evidence_origin = "installed-native-guarded-v1".into();
+    binding.receipt.acquisition = BindingAcquisition::ExistingAdjacent;
+    binding.receipt.source.page = source;
+    binding.receipt.expected_order = vec![source, target];
+    binding.receipt.observed_order = vec![source, target];
+    envelope.parents = BTreeSet::from([envelope.revision_id]);
+    envelope.revision_id = Uuid::new_v4();
+    envelope.operation_id = Uuid::new_v4();
+    envelope.actor_id = f.a.actor_id;
+    envelope.payload = serde_json::to_value(Record::Binding(binding))?;
+    let binding_revision = envelope.revision_id;
+    SelectedAdmission::with_gates(&[&reader], |store| {
+        store.commit_selected(&token, Uuid::new_v4(), vec![envelope], BTreeMap::new())
+    })?;
+    let path = f.storage.0.join("installed-writer.json");
+    files::atomic_json(
+        &path,
+        &json!({"paths": f.a.paths,
+        "reader":{"selection":scope},
+        "product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+    )?;
+    preference_command::set_fixture_preference(
+        f.a.clone(),
+        &path,
+        f.binding.clone(),
+        &f.wire,
+        json!({"product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+    )?;
+    for (confirm, writer) in [(false, true), (true, false), (true, true)] {
         let (policy, token) = ReaderPreferences::from_binding(
             f.a.clone(),
-            path,
+            path.clone(),
             &reader,
             Instant::now(),
             f.binding.clone(),
@@ -851,6 +862,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
                 observed,
                 target,
                 calls: calls.clone(),
+                writer,
             },
         );
         let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
@@ -864,6 +876,18 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         assert_eq!(calls.get(), 3);
         let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
         let records = projection.inspect(original_conversation)?;
+        if !writer {
+            assert!(records.iter().any(|record| matches!(record, Record::Turn(t)
+                if t.role == Role::User && t.mode == Mode::Reader
+                    && t.text.as_deref() == Some("What is x?"))));
+            assert!(records.iter().any(|record| matches!(record, Record::Turn(t)
+                if t.role == Role::Assistant && t.mode == Mode::Reader && t.outcome == Outcome::Generated
+                    && t.text.as_deref().is_some_and(|answer| answer.contains("x = 7")))));
+            assert!(!records
+                .iter()
+                .any(|record| matches!(record, Record::Turn(t) if t.mode == Mode::Writer)));
+            continue;
+        }
         let owners = projection.document_ownership()?;
         assert_eq!(owners.len(), 1);
         let users = records
@@ -877,6 +901,11 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             panic!("expected one Writer turn")
         };
         assert_eq!(user.text.as_deref(), Some("make a note from this page"));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::ResidentCapture(capture)
+            if capture.turn == user.id && capture.before.page == source
+                && user.sources.contains(&capture.id))));
         let drafts = records
             .iter()
             .filter_map(|record| match record {

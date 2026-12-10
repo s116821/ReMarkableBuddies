@@ -35,8 +35,10 @@ pub(super) fn open(
             .installed_output()?
             .context("selected output profile unavailable")?;
         let backend = NativeOutputBackend::installed(output, corner.clone())?;
-        backend.require_selected_notebook_source(capture.notebook_source().0)?;
-        Ok(Box::new(backend))
+        if !backend.supports_selected_notebook_source(capture.notebook_source().0)? {
+            return Ok(None);
+        }
+        Ok(Some(Box::new(backend)))
     })
 }
 
@@ -48,7 +50,8 @@ pub(in crate::workflow) fn open_using(
     capture: &ResidentSourceCapture,
     output: impl FnOnce(
         &resident_source::ResidentSourceOwner,
-    ) -> Result<Box<dyn super::super::resident_output::ResidentOutputBackend>>,
+    )
+        -> Result<Option<Box<dyn super::super::resident_output::ResidentOutputBackend>>>,
 ) -> Result<Option<Opened>> {
     let owner = workflow
         .resident_source
@@ -68,7 +71,9 @@ pub(in crate::workflow) fn open_using(
         else {
             return Ok(None);
         };
-        let mut backend = output(owner)?;
+        let Some(mut backend) = output(owner)? else {
+            return Ok(None);
+        };
         let page = remarkable_open_sdk::Uuid::parse(&binding.receipt().observed_page.to_string())
             .context("invalid bound neighbor ID")?;
         let target = owner.open_selected_neighbor(
@@ -188,7 +193,9 @@ impl Opened {
                 crate::writer::validate_request(&request)?;
                 Ok(Some((request, guidance)))
             }
-            (SourceIntent::Reader { .. }, _) => Ok(None),
+            // The established Reader independently verifies the handwritten
+            // question. Router uncertainty alone must not discard a valid one.
+            (SourceIntent::Reader { .. } | SourceIntent::Unresolved, _) => Ok(None),
             _ => anyhow::bail!("selected handwritten intent is unavailable"),
         }
     }
