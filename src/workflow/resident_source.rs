@@ -1707,6 +1707,9 @@ impl ResidentSourceOwner {
         runtime: &RuntimeIdentity,
         end: Instant,
     ) -> Result<(ReaderFacts, crate::storage::Uuid)> {
+        use super::resident_output::exact;
+        use remarkable_open_sdk::{native_adapter::InsertAfter, PageKey};
+
         admitted_progress(end, || self.progress(health))?;
         let original = source.facts;
         let input = self.input.take().context("stock navigation guard absent")?;
@@ -4901,11 +4904,8 @@ pub(crate) mod tests {
                 else {
                     anyhow::bail!("stock binding must commit before model work");
                 };
-                assert!(projection
-                    .head(
-                        Namespace::Conversation,
-                        Ledger::receipt_id(binding.receipt.operation)
-                    )
+                assert!(store
+                    .selected_receipt(reader.scope(), binding.receipt.operation)?
                     .is_some());
             }
             opened
