@@ -1202,6 +1202,17 @@ impl Attempt {
             .context("selected Reader output admission absent")
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn accept_selected_first_question(
+        &mut self,
+        token: crate::storage::selection::SelectionToken,
+    ) -> Result<()> {
+        self.selected
+            .as_mut()
+            .context("selected Reader output admission absent")?
+            .accept_first_question(token)
+    }
+
     pub(super) fn start_resident_output(
         &mut self,
         ledger: &Ledger,

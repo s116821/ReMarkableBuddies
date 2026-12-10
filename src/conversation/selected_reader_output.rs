@@ -5,6 +5,83 @@ use crate::workflow::resident_source::SelectedFirstOutputTarget;
 
 pub(crate) mod feedback;
 
+pub(crate) fn first_reader_scene_operation(opening: &SelectedBindingCandidate) -> Uuid {
+    crate::writer::stage(opening.receipt().operation, "resident-first-scene-output")
+}
+
+impl SelectedAdmission {
+    /// Close the unwritten scene before the first keyboard input. The selected
+    /// question remains Interpreted and this receipt grants no recovery permit.
+    pub(crate) fn claim_first_reader_scene(
+        &self,
+        store: &Store,
+        opening: &SelectedBindingCandidate,
+        accepted: &SelectionToken,
+        question: (&IntentRecordRef, &IntentRecordRef),
+        reads: &mut SelectedReadBudget,
+    ) -> Result<SelectionToken> {
+        let (root, user) = question;
+        let binding = opening.receipt();
+        let binding_id = Ledger::binding_id(binding.observed_document, binding.observed_page);
+        let operation = first_reader_scene_operation(opening);
+        let id = Ledger::receipt_id(operation);
+        ensure!(self.uses_store_ref(store), "foreign Reader scene Store");
+        let snapshot = store
+            .selected_snapshot_with_budget(self.scope(), MAX_ITEMS, reads)?
+            .context("selected Reader scene absent")?
+            .snapshot;
+        ensure!(snapshot.token == *accepted, "selected Reader scene changed");
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        ensure!(
+            projection.head(Namespace::Conversation, id).is_none()
+                && projection.current_reference(Namespace::Conversation, root.record_id)? == *root
+                && projection.current_reference(Namespace::Conversation, user.record_id)? == *user
+                && projection
+                    .current_reference(Namespace::Conversation, binding_id)?
+                    .revision_id
+                    == opening.binding_revision()
+                && matches!(projection.exact_reference(root)?, Record::Root(r)
+                    if r.id == binding.conversation && r.binding == Some(binding_id))
+                && matches!(projection.exact_reference(user)?, Record::Turn(t)
+                    if t.conversation == binding.conversation && t.mode == Mode::Reader
+                        && t.role == Role::User && t.outcome == Outcome::Interpreted),
+            "selected Reader question or first scene changed"
+        );
+        reader_uncertainty::validate_document_with_reads(
+            store,
+            &snapshot,
+            binding.observed_document,
+            None,
+            Some(reads),
+        )?;
+        let claim = pending::new_record(
+            store.actor_id,
+            id,
+            BTreeSet::new(),
+            Record::Receipt(Receipt {
+                fingerprint: Ledger::fingerprint(&("selected-first-reader-scene-v1", root, user))?,
+                acknowledgment: Acknowledgment {
+                    operation,
+                    conversation: binding.conversation,
+                    records: vec![],
+                    applied_root_revision: root.revision_id,
+                    binding: Some(binding_id),
+                },
+                admitted_intent: None,
+                marked_question: None,
+            }),
+            vec![],
+        )?;
+        let publication =
+            store.commit_selected(accepted, operation, vec![claim], BTreeMap::new())?;
+        ensure!(
+            !publication.replayed,
+            "selected Reader first scene already claimed"
+        );
+        Ok(publication.token)
+    }
+}
+
 pub(crate) struct Pending {
     admission: std::sync::Arc<SelectedAdmission>,
     token: SelectionToken,

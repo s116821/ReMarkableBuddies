@@ -32,18 +32,31 @@ pub(in crate::workflow) fn present(
     page: bound::FirstAnswerPage,
     failed: FailureReply,
 ) -> Result<()> {
-    use crate::workflow::resident_output::{format_exchange, ResidentOutputText};
+    use crate::workflow::resident_output::{
+        format_answer_after_question, format_exchange, ResidentOutputText,
+    };
 
     let message = crate::conversation_feedback::describe_reason(&failed.reason, false).2;
-    let text = failed.question.as_deref().map_or_else(
-        || format!("A: {message}\n"),
-        |question| format_exchange(question, message),
-    );
+    let text = if let Some(prefix) = &page.prefix {
+        ensure!(
+            failed.question.as_deref() == Some(prefix.question.as_str()),
+            "selected failure belongs to another staged question"
+        );
+        format_answer_after_question(message)
+    } else {
+        failed.question.as_deref().map_or_else(
+            || format!("A: {message}\n"),
+            |question| format_exchange(question, message),
+        )
+    };
     let receipt = page.binding.receipt().clone();
     let owner = workflow
         .resident_source
         .as_mut()
         .context("selected source owner absent")?;
+    if owner.selected_foreground_interrupted() {
+        return Ok(());
+    }
     let health = workflow
         .service_health
         .as_mut()

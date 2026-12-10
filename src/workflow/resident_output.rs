@@ -426,6 +426,15 @@ pub trait ResidentOutputBackend {
 pub trait ResidentRenderer {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()>;
 
+    #[cfg(feature = "installed-resident-output")]
+    fn render_reader_tail(
+        &mut self,
+        _text: &str,
+        _lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<Option<String>> {
+        anyhow::bail!("staged Reader continuation unavailable")
+    }
+
     fn render_output(
         &mut self,
         text: ResidentOutputText<'_>,

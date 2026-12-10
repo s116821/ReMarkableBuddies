@@ -639,6 +639,21 @@ impl Workflow {
         self.check_request_progress()
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn check_captured_selected_answer_progress(&mut self) -> Result<()> {
+        use anyhow::Context as _;
+        anyhow::ensure!(!self.runtime_failed(), "Reader service stopped");
+        let owner = self
+            .resident_source
+            .as_mut()
+            .context("selected source owner absent")?;
+        let health = self
+            .service_health
+            .as_mut()
+            .context("selected service health absent")?;
+        owner.captured_progress(health)
+    }
+
     pub fn finish_request(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.resident_source {

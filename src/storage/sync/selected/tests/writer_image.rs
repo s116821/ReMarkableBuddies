@@ -1153,13 +1153,19 @@ fn shared_reader_fixture() -> Result<SharedReaderFixture> {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
-    check_installed_selected_first_page(None, false)
+    check_installed_selected_first_page(None, false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_reader_first_stock_append() -> Result<()> {
+    check_installed_selected_first_page(None, true, false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_reader_replaces_only_a_confirmed_deleted_stock_page() -> Result<()> {
-    check_installed_selected_first_page(None, true)
+    check_installed_selected_first_page(None, true, true)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1173,24 +1179,29 @@ enum FirstRecognitionTiming {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_first_reader_uses_the_original_parent_after_recognition() -> Result<()> {
-    check_installed_selected_first_page(Some(FirstRecognitionTiming::CrossAcquisition), false)
+    check_installed_selected_first_page(
+        Some(FirstRecognitionTiming::CrossAcquisition),
+        false,
+        false,
+    )
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> Result<()> {
-    check_installed_selected_first_page(Some(FirstRecognitionTiming::ExpireParent), false)
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ExpireParent), false, false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_first_reader_rejects_a_changed_target_after_recognition() -> Result<()> {
-    check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget), false)
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget), false, false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn check_installed_selected_first_page(
     timing: Option<FirstRecognitionTiming>,
+    stock_append: bool,
     replace_stock: bool,
 ) -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
@@ -1203,6 +1214,7 @@ fn check_installed_selected_first_page(
         replacement: bool,
         recognition_timing: Option<(FirstRecognitionTiming, Instant)>,
         prior_outcome: Outcome,
+        first_question_output: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
         parts: Vec<String>,
     }
     impl LLMEngine for ReaderModel {
@@ -1233,6 +1245,20 @@ fn check_installed_selected_first_page(
                     assert_eq!(observed, expected);
                 } else {
                     self.selected.set(Some(observed));
+                }
+                if let Some(output) = &self.first_question_output {
+                    let writes = output.borrow();
+                    if call == 0 {
+                        assert!(writes.is_empty());
+                    } else {
+                        let question = if self.replacement { "16 / 2" } else { "24 / 6" };
+                        assert_eq!(
+                            writes.as_slice(),
+                            [format!(
+                                "ReMarkableBuddies\n\nAbout: arithmetic\nQ: {question}\n"
+                            )]
+                        );
+                    }
                 }
                 if self.replacement {
                     assert!(!self.parts.iter().any(|part| {
@@ -1325,246 +1351,266 @@ fn check_installed_selected_first_page(
         }
     }
 
-    for confirms_append in [true, false]
-        .into_iter()
-        .filter(|confirms| timing.is_none() && (!replace_stock || *confirms))
-    {
-        let SharedReaderFixture {
-            mut store,
-            document,
-            group_binding,
-            storage,
-            scope,
-            path,
-        } = shared_reader_fixture()?;
-        let source = Uuid::new_v4();
-        let target = Uuid::new_v4();
-        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let selected = std::rc::Rc::new(std::cell::Cell::new(Some(target)));
-        let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
-        let original_order = [source];
-        let after_order = [source, target];
-        let fixtures: &[&[Uuid]] = if confirms_append {
-            &[&original_order]
-        } else {
-            &[&original_order, &after_order]
-        };
-        for (round, pages) in fixtures.iter().enumerate() {
-            let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
-            let (policy, token) = ReaderPreferences::from_binding(
-                store.clone(),
-                path.clone(),
-                &reader,
-                Instant::now(),
-                group_binding.clone(),
-                |_| panic!("unexpected transport"),
-            )?;
-            let result = crate::workflow::stock_first_fixture(
-                reader,
-                policy,
-                token,
+    if stock_append {
+        for confirms_append in [true, false]
+            .into_iter()
+            .filter(|confirms| !replace_stock || *confirms)
+        {
+            let SharedReaderFixture {
+                mut store,
                 document,
-                pages,
-                crate::workflow::StockFirstFixture {
-                    target,
-                    confirms_append,
-                    deleted_page: None,
-                },
-                Some(crate::workflow::FirstAnswerFixture {
-                    writes: writes.clone(),
-                    saved: Some(Default::default()),
-                }),
-                |observation| ReaderModel {
-                    observation,
-                    calls: calls.clone(),
-                    selected: selected.clone(),
-                    follow_up: false,
-                    replacement: false,
-                    recognition_timing: None,
-                    prior_outcome: Outcome::Completed,
-                    parts: Vec::new(),
-                },
-            );
-            if confirms_append {
-                result.context("selected stock append must open its assigned page")?;
+                group_binding,
+                storage,
+                scope,
+                path,
+            } = shared_reader_fixture()?;
+            let source = Uuid::new_v4();
+            let target = Uuid::new_v4();
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let selected = std::rc::Rc::new(std::cell::Cell::new(Some(target)));
+            let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
+            let original_order = [source];
+            let after_order = [source, target];
+            let fixtures: &[&[Uuid]] = if confirms_append {
+                &[&original_order]
             } else {
-                let error = result.expect_err("unconfirmed stock append was accepted");
-                let expected = if round == 0 {
-                    "resident output source/order changed"
+                &[&original_order, &after_order]
+            };
+            for (round, pages) in fixtures.iter().enumerate() {
+                let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+                let (policy, token) = ReaderPreferences::from_binding(
+                    store.clone(),
+                    path.clone(),
+                    &reader,
+                    Instant::now(),
+                    group_binding.clone(),
+                    |_| panic!("unexpected transport"),
+                )?;
+                let result = crate::workflow::stock_first_fixture(
+                    reader,
+                    policy,
+                    token,
+                    document,
+                    pages,
+                    crate::workflow::StockFirstFixture {
+                        target,
+                        confirms_append,
+                        deleted_page: None,
+                    },
+                    Some(crate::workflow::FirstAnswerFixture {
+                        writes: writes.clone(),
+                        saved: Some(saved.clone()),
+                        depart_during_question: false,
+                    }),
+                    |observation| ReaderModel {
+                        observation,
+                        calls: calls.clone(),
+                        selected: selected.clone(),
+                        follow_up: false,
+                        replacement: false,
+                        recognition_timing: None,
+                        prior_outcome: Outcome::Completed,
+                        first_question_output: Some(writes.clone()),
+                        parts: Vec::new(),
+                    },
+                );
+                if confirms_append {
+                    result.context("selected stock append must open its assigned page")?;
                 } else {
-                    "already has stock append work"
-                };
-                assert!(format!("{error:#}").contains(expected), "{error:#}");
-            }
-            let paths = store.paths.clone();
-            drop(store);
-            store = Arc::new(Store::open(paths)?);
-            assert!(crate::workflow::resident_client::attempts(&store)?.is_empty());
-            assert_eq!(
-                std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
-                1
-            );
-            let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
-            if confirms_append {
-                assert_eq!(calls.get(), 2);
-                assert_eq!(
-                    writes.borrow().as_slice(),
-                    ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n"]
-                );
-                let binding = snapshot
-                    .selected_records
-                    .iter()
-                    .find_map(|entry| match Ledger::decode(entry).unwrap() {
-                        Record::Binding(binding) if binding.receipt.source.page == source => {
-                            Some(binding)
-                        }
-                        _ => None,
-                    })
-                    .context("reopened shared stock binding absent")?;
-                assert_eq!(binding.receipt.expected_order, original_order);
-                assert_eq!(binding.receipt.observed_order, after_order);
-                assert_eq!(binding.receipt.observed_page, target);
-                let key = remarkable_open_sdk::PageKey {
-                    document: remarkable_open_sdk::Uuid::parse(&document.to_string()).unwrap(),
-                    page: remarkable_open_sdk::Uuid::parse(&source.to_string()).unwrap(),
-                };
-                let facts =
-                    remarkable_open_sdk::native_adapter::ReaderFacts::new(key, vec![key.page])
-                        .map_err(|error| anyhow::anyhow!("stock fixture facts: {error:?}"))?;
-                assert_eq!(
-                    crate::device::stock_notebook::retained_operation(
-                        &store.paths.data,
-                        &facts,
-                        None
-                    )?,
-                    Some(Some(binding.receipt.operation))
-                );
-                let records = SelectedDomainProjection::from_snapshot(&snapshot)?
-                    .inspect(binding.conversation)?;
-                assert!(records.iter().any(|record| matches!(record, Record::Turn(turn)
-                    if turn.role == Role::Assistant
-                        && turn.outcome == Outcome::Completed
-                        && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == target))));
-                if replace_stock {
-                    let old_conversation = binding.conversation;
-                    let original_records = serde_json::to_value(&records)?;
-                    let replacement = Uuid::new_v4();
-                    for deleted_page in [None, Some(target)] {
-                        let reader =
-                            Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
-                        let (policy, token) = ReaderPreferences::from_binding(
-                            store.clone(),
-                            path.clone(),
-                            &reader,
-                            Instant::now(),
-                            group_binding.clone(),
-                            |_| panic!("unexpected transport"),
-                        )?;
-                        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-                        let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-                        let result = crate::workflow::stock_first_fixture(
-                            reader,
-                            policy,
-                            token,
-                            document,
-                            &original_order,
-                            crate::workflow::StockFirstFixture {
-                                target: replacement,
-                                confirms_append: true,
-                                deleted_page,
-                            },
-                            Some(crate::workflow::FirstAnswerFixture {
-                                writes: writes.clone(),
-                                saved: Some(Default::default()),
-                            }),
-                            |observation| ReaderModel {
-                                observation,
-                                calls: calls.clone(),
-                                selected: std::rc::Rc::new(std::cell::Cell::new(Some(replacement))),
-                                follow_up: false,
-                                replacement: true,
-                                recognition_timing: None,
-                                prior_outcome: Outcome::Completed,
-                                parts: Vec::new(),
-                            },
-                        );
-                        if deleted_page.is_some() {
-                            result.context(
-                                "open a new selected conversation after confirmed deletion",
-                            )?;
-                            assert_eq!(calls.get(), 2);
-                            assert_eq!(
-                                writes.borrow().as_slice(),
-                                ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 16 / 2\n\nA: 8\n"]
-                            );
-                        } else {
-                            let error = result.expect_err("absence alone admitted a replacement");
-                            assert!(
-                                format!("{error:#}").contains("deletion of the prior Buddy page"),
-                                "{error:#}"
-                            );
-                            assert_eq!(calls.get(), 0);
-                            assert!(writes.borrow().is_empty());
-                            assert_eq!(
-                                store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
-                                snapshot.token
-                            );
-                            assert_eq!(
-                                crate::device::stock_notebook::retained_operation(
-                                    &store.paths.data,
-                                    &facts,
-                                    Some(target)
-                                )?,
-                                None
-                            );
-                        }
-                    }
-                    let paths = store.paths.clone();
-                    drop(store);
-                    let store = Store::open(paths)?;
-                    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
-                    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
-                    let Some((_, Some(Record::Binding(new_binding)))) = projection.head(
-                        crate::storage::Namespace::Conversation,
-                        Ledger::binding_id(document, replacement),
-                    ) else {
-                        panic!("replacement binding absent after reopening");
+                    let error = result.expect_err("unconfirmed stock append was accepted");
+                    let expected = if round == 0 {
+                        "resident output source/order changed"
+                    } else {
+                        "already has stock append work"
                     };
-                    assert_ne!(new_binding.conversation, old_conversation);
+                    assert!(format!("{error:#}").contains(expected), "{error:#}");
+                }
+                let paths = store.paths.clone();
+                drop(store);
+                store = Arc::new(Store::open(paths)?);
+                assert!(crate::workflow::resident_client::attempts(&store)?.is_empty());
+                assert_eq!(
+                    std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
+                    1
+                );
+                let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                if confirms_append {
+                    assert_eq!(calls.get(), 2);
+                    assert_eq!(
+                        writes.borrow().as_slice(),
+                        [
+                            "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n",
+                            "\nA: 4\n"
+                        ]
+                    );
+                    assert_eq!(
+                        saved.borrow().concat(),
+                        "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n"
+                    );
+                    let binding = snapshot
+                        .selected_records
+                        .iter()
+                        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                            Record::Binding(binding) if binding.receipt.source.page == source => {
+                                Some(binding)
+                            }
+                            _ => None,
+                        })
+                        .context("reopened shared stock binding absent")?;
+                    assert_eq!(binding.receipt.expected_order, original_order);
+                    assert_eq!(binding.receipt.observed_order, after_order);
+                    assert_eq!(binding.receipt.observed_page, target);
+                    let key = remarkable_open_sdk::PageKey {
+                        document: remarkable_open_sdk::Uuid::parse(&document.to_string()).unwrap(),
+                        page: remarkable_open_sdk::Uuid::parse(&source.to_string()).unwrap(),
+                    };
+                    let facts =
+                        remarkable_open_sdk::native_adapter::ReaderFacts::new(key, vec![key.page])
+                            .map_err(|error| anyhow::anyhow!("stock fixture facts: {error:?}"))?;
                     assert_eq!(
                         crate::device::stock_notebook::retained_operation(
                             &store.paths.data,
                             &facts,
-                            Some(target)
+                            None
                         )?,
-                        Some(Some(new_binding.receipt.operation))
+                        Some(Some(binding.receipt.operation))
                     );
-                    assert_eq!(
-                        serde_json::to_value(projection.inspect(old_conversation)?)?,
-                        original_records
-                    );
-                    let new_records = projection.inspect(new_binding.conversation)?;
-                    let texts = new_records
-                        .iter()
-                        .filter_map(|record| match record {
-                            Record::Turn(turn) => turn.text.as_deref(),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(texts, ["16 / 2", "About: arithmetic\n8"]);
-                    assert!(new_records.iter().any(|record| matches!(record, Record::Turn(turn)
+                    let records = SelectedDomainProjection::from_snapshot(&snapshot)?
+                        .inspect(binding.conversation)?;
+                    assert!(records.iter().any(|record| matches!(record, Record::Turn(turn)
+                        if turn.role == Role::Assistant
+                            && turn.outcome == Outcome::Completed
+                            && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == target))));
+                    if replace_stock {
+                        let old_conversation = binding.conversation;
+                        let original_records = serde_json::to_value(&records)?;
+                        let replacement = Uuid::new_v4();
+                        for deleted_page in [None, Some(target)] {
+                            let reader =
+                                Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+                            let (policy, token) = ReaderPreferences::from_binding(
+                                store.clone(),
+                                path.clone(),
+                                &reader,
+                                Instant::now(),
+                                group_binding.clone(),
+                                |_| panic!("unexpected transport"),
+                            )?;
+                            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+                            let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                            let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                            let result = crate::workflow::stock_first_fixture(
+                                reader,
+                                policy,
+                                token,
+                                document,
+                                &original_order,
+                                crate::workflow::StockFirstFixture {
+                                    target: replacement,
+                                    confirms_append: true,
+                                    deleted_page,
+                                },
+                                Some(crate::workflow::FirstAnswerFixture {
+                                    writes: writes.clone(),
+                                    saved: Some(saved.clone()),
+                                    depart_during_question: false,
+                                }),
+                                |observation| ReaderModel {
+                                    observation,
+                                    calls: calls.clone(),
+                                    selected: std::rc::Rc::new(std::cell::Cell::new(Some(
+                                        replacement,
+                                    ))),
+                                    follow_up: false,
+                                    replacement: true,
+                                    recognition_timing: None,
+                                    prior_outcome: Outcome::Completed,
+                                    first_question_output: Some(writes.clone()),
+                                    parts: Vec::new(),
+                                },
+                            );
+                            if deleted_page.is_some() {
+                                result.context(
+                                    "open a new selected conversation after confirmed deletion",
+                                )?;
+                                assert_eq!(calls.get(), 2);
+                                assert_eq!(
+                                    saved.borrow().concat(),
+                                    "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 16 / 2\n\nA: 8\n"
+                                );
+                            } else {
+                                let error =
+                                    result.expect_err("absence alone admitted a replacement");
+                                assert!(
+                                    format!("{error:#}")
+                                        .contains("deletion of the prior Buddy page"),
+                                    "{error:#}"
+                                );
+                                assert_eq!(calls.get(), 0);
+                                assert!(writes.borrow().is_empty());
+                                assert_eq!(
+                                    store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+                                    snapshot.token
+                                );
+                                assert_eq!(
+                                    crate::device::stock_notebook::retained_operation(
+                                        &store.paths.data,
+                                        &facts,
+                                        Some(target)
+                                    )?,
+                                    None
+                                );
+                            }
+                        }
+                        let paths = store.paths.clone();
+                        drop(store);
+                        let store = Store::open(paths)?;
+                        let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                        let Some((_, Some(Record::Binding(new_binding)))) = projection.head(
+                            crate::storage::Namespace::Conversation,
+                            Ledger::binding_id(document, replacement),
+                        ) else {
+                            panic!("replacement binding absent after reopening");
+                        };
+                        assert_ne!(new_binding.conversation, old_conversation);
+                        assert_eq!(
+                            crate::device::stock_notebook::retained_operation(
+                                &store.paths.data,
+                                &facts,
+                                Some(target)
+                            )?,
+                            Some(Some(new_binding.receipt.operation))
+                        );
+                        assert_eq!(
+                            serde_json::to_value(projection.inspect(old_conversation)?)?,
+                            original_records
+                        );
+                        let new_records = projection.inspect(new_binding.conversation)?;
+                        let texts = new_records
+                            .iter()
+                            .filter_map(|record| match record {
+                                Record::Turn(turn) => turn.text.as_deref(),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(texts, ["16 / 2", "About: arithmetic\n8"]);
+                        assert!(new_records.iter().any(|record| matches!(record, Record::Turn(turn)
                         if turn.outcome == Outcome::Completed
                             && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == replacement))));
-                    return Ok(());
+                        return Ok(());
+                    }
+                } else {
+                    assert_eq!(calls.get(), 0);
+                    assert!(writes.borrow().is_empty() && saved.borrow().is_empty());
+                    assert_eq!(snapshot.token, accepted);
                 }
-            } else {
-                assert_eq!(calls.get(), 0);
-                assert!(writes.borrow().is_empty());
-                assert_eq!(snapshot.token, accepted);
             }
+            drop((store, storage));
         }
-        drop((store, storage));
+        return Ok(());
     }
 
     let SharedReaderFixture {
@@ -1612,6 +1658,7 @@ fn check_installed_selected_first_page(
             (!follow_up).then(|| crate::workflow::FirstAnswerFixture {
                 writes: visible.clone(),
                 saved: Some(saved.clone()),
+                depart_during_question: false,
             }),
             |observation| ReaderModel {
                 observation,
@@ -1621,6 +1668,7 @@ fn check_installed_selected_first_page(
                 replacement: false,
                 recognition_timing,
                 prior_outcome: Outcome::Completed,
+                first_question_output: (!follow_up).then(|| visible.clone()),
                 parts: Vec::new(),
             },
         );
@@ -1754,7 +1802,10 @@ fn check_installed_selected_first_page(
             assert_eq!(completion.observation.document, document);
             assert_eq!(
                 visible.borrow().as_slice(),
-                ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n"]
+                [
+                    "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n",
+                    "\nA: 4\n"
+                ]
             );
             if timing.is_some() {
                 return Ok(());
@@ -1826,6 +1877,7 @@ fn check_installed_selected_first_page(
             replacement: false,
             recognition_timing: None,
             prior_outcome: Outcome::Completed,
+            first_question_output: None,
             parts: Vec::new(),
         },
     )
@@ -1878,6 +1930,7 @@ fn check_installed_selected_first_page(
                 replacement: false,
                 recognition_timing: None,
                 prior_outcome: Outcome::Completed,
+                first_question_output: None,
                 parts: Vec::new(),
             },
         )
@@ -1945,6 +1998,7 @@ fn check_installed_selected_first_page(
             replacement: false,
             recognition_timing: None,
             prior_outcome: Outcome::Completed,
+            first_question_output: None,
             parts: Vec::new(),
         },
     );
@@ -1994,6 +2048,7 @@ fn check_installed_selected_first_page(
             replacement: false,
             recognition_timing: None,
             prior_outcome: Outcome::Completed,
+            first_question_output: None,
             parts: Vec::new(),
         },
     )
@@ -2033,6 +2088,7 @@ fn check_installed_selected_first_page(
         replacement: false,
         recognition_timing: None,
         prior_outcome: Outcome::Completed,
+        first_question_output: None,
         parts: Vec::new(),
     };
     let (policy, token) = ReaderPreferences::from_binding(
@@ -2053,6 +2109,7 @@ fn check_installed_selected_first_page(
         Some(crate::workflow::FirstAnswerFixture {
             writes: wrote.clone(),
             saved: None,
+            depart_during_question: false,
         }),
         make_model,
     )
@@ -2062,7 +2119,7 @@ fn check_installed_selected_first_page(
         "{interrupted:#}"
     );
     assert_eq!(calls.get(), 2);
-    assert_eq!(wrote.borrow().len(), 1);
+    assert_eq!(wrote.borrow().len(), 2);
     let target = selected.get().context("uncertain output target absent")?;
     let paths = store.paths.clone();
     drop(store);
@@ -2148,6 +2205,7 @@ fn check_installed_selected_first_page(
         Some(crate::workflow::FirstAnswerFixture {
             writes: new_writes.clone(),
             saved: None,
+            depart_during_question: false,
         }),
         |observation| ReaderModel {
             follow_up: true,
@@ -2157,7 +2215,7 @@ fn check_installed_selected_first_page(
     )
     .context("continue from the original source with pending output")?;
     assert_eq!(calls.get(), 2);
-    assert_eq!(wrote.borrow().len(), 1);
+    assert_eq!(wrote.borrow().len(), 2);
     assert!(new_writes.borrow().is_empty());
     let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
     let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
@@ -2205,6 +2263,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         calls: Rc<Cell<usize>>,
         fail_at: usize,
         switch_page: bool,
+        edit_prefix: bool,
+        saved_scene: Rc<std::cell::RefCell<Vec<String>>>,
         local_failure: bool,
         provider_calls: Rc<Cell<usize>>,
     }
@@ -2245,7 +2305,14 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                         serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
                     )?;
                 }
+                if self.edit_prefix {
+                    self.saved_scene
+                        .replace(vec!["User edited the question".into()]);
+                }
                 return Err(crate::llm::ProviderRefused.into());
+            }
+            if call == 2 {
+                return Ok("ANSWER: 4".into());
             }
             assert_eq!(call, 1);
             let geometry = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
@@ -2256,11 +2323,13 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         }
     }
 
-    for (fail_at, switch_page, local_failure) in [
-        (1, false, false),
-        (2, false, false),
-        (2, true, false),
-        (1, false, true),
+    for (fail_at, switch_page, edit_prefix, local_failure, depart_during_question) in [
+        (1, false, false, false, false),
+        (2, false, false, false, false),
+        (2, true, false, false, false),
+        (2, false, true, false, false),
+        (1, false, false, true, false),
+        (3, false, false, false, true),
     ] {
         let SharedReaderFixture {
             store,
@@ -2286,8 +2355,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let fixture = crate::workflow::FirstAnswerFixture {
             writes: Default::default(),
             saved: Some(Default::default()),
+            depart_during_question,
         };
-        let failed = crate::workflow::bound_writer_fixture_using(
+        let result = crate::workflow::bound_writer_fixture_using(
             reader,
             policy,
             token,
@@ -2301,15 +2371,21 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 calls: calls.clone(),
                 fail_at,
                 switch_page,
+                edit_prefix,
+                saved_scene: fixture.saved.as_ref().unwrap().clone(),
                 local_failure,
                 provider_calls: provider_calls.clone(),
             },
-        )
-        .expect_err("provider failure was treated as a successful Reader reply");
-        assert_eq!(calls.get(), fail_at);
+        );
+        let expected_calls = fail_at.min(2);
+        assert_eq!(calls.get(), expected_calls);
         assert_eq!(
             provider_calls.get(),
-            if local_failure { fail_at - 1 } else { fail_at }
+            if local_failure {
+                expected_calls - 1
+            } else {
+                expected_calls
+            }
         );
         let target = opened
             .get()
@@ -2324,6 +2400,40 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let records =
             SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+        if depart_during_question {
+            result.context("foreground loss discarded the accepted Reader question")?;
+            let binding = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Binding(binding) => Some(binding),
+                    _ => None,
+                })
+                .context("original Reader binding absent")?;
+            assert_eq!(binding.receipt.observed_page, target);
+            let claim =
+                crate::writer::stage(binding.receipt.operation, "resident-first-scene-output");
+            assert!(store.selected_receipt(&scope, claim)?.is_some());
+            let turns = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [question, answer] = turns.as_slice() else {
+                panic!("expected one retained Reader exchange");
+            };
+            assert_eq!(question.exchange, answer.exchange);
+            assert_eq!(question.text.as_deref(), Some("24 / 6"));
+            assert_eq!(question.outcome, Outcome::Interpreted);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert!(answer.completion.is_none());
+            assert!(fixture.writes.borrow().is_empty());
+            assert!(fixture.saved.as_ref().unwrap().borrow().is_empty());
+            continue;
+        }
+        let failed = result.expect_err("provider failure was treated as a successful Reader reply");
         let context = SelectedAdmission::new(store.clone(), scope.clone())?.context_range(
             &snapshot.token,
             attempt.conversation,
@@ -2390,15 +2500,25 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             .any(|record| matches!(record, Record::OutcomeFact(fact)
             if fact.turn == user.id && fact.reason == reason)));
         let writes = fixture.writes.borrow();
-        if switch_page {
-            assert!(writes.is_empty());
+        let question = "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n";
+        if switch_page || edit_prefix {
+            assert_eq!(writes.as_slice(), [question]);
+            if edit_prefix {
+                assert_eq!(
+                    fixture.saved.as_ref().unwrap().borrow().as_slice(),
+                    ["User edited the question"]
+                );
+            }
+        } else if fail_at == 1 {
+            assert_eq!(
+                writes.as_slice(),
+                [format!("ReMarkableBuddies\n\nA: {message}\n")]
+            );
         } else {
-            let text = if fail_at == 1 {
-                format!("ReMarkableBuddies\n\nA: {message}\n")
-            } else {
-                format!("ReMarkableBuddies\n\nQ: 24 / 6\n\nA: {message}\n")
-            };
-            assert_eq!(writes.as_slice(), [text]);
+            assert_eq!(
+                writes.as_slice(),
+                [question.to_owned(), format!("\nA: {message}\n")]
+            );
         }
         drop((store, storage));
     }
