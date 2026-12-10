@@ -44,6 +44,13 @@ pub fn answer_with_preference(
         memory.is_none_or(|value| !value.selected()),
         "selected memory requires separately admitted answer context"
     );
+    ensure!(
+        memory.is_some()
+            || preference
+                .and_then(|value| value.effective_text())
+                .is_some(),
+        "answer context absent"
+    );
     answer_payload(
         model,
         question,
@@ -83,6 +90,7 @@ type AnswerExecution<'a> =
     dyn FnMut(&mut dyn LLMEngine, &mut dyn FnMut() -> Result<()>) -> Result<String> + 'a;
 
 /// The selected resident receiver owns the joined submission for this payload.
+/// An already interpreted question can be answered from its source alone.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn answer_with_resident_handoff(
     model: &mut dyn LLMEngine,
@@ -126,10 +134,6 @@ fn answer_payload(
         "invalid memory source batch"
     );
     let preference = preference.and_then(|value| value.effective_text());
-    ensure!(
-        memory.is_some() || preference.is_some(),
-        "answer context absent"
-    );
     let context = if let Some(memory) = memory {
         ensure!(
             matches!(memory.status, Status::Complete | Status::Partial)

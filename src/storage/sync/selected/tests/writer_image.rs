@@ -765,9 +765,9 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             })?;
             Ok(match call {
                 0 if self.writer => r#"{"intent":"writer-current-page","request":"make a note from this page"}"#,
-                0 => r#"{"intent":"reader","reading":"QUESTION: What is x?\nQUESTION_BOX: 10,10,100,100\nSELECTION_CENTER: 100,100\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred"}"#,
+                0 => r#"{"intent":"reader","reading":"QUESTION: What is x?\nQUESTION_BOX: 10,10,100,100\nSELECTION_CENTER: 100,100\nTARGET_JSON: {\"subject\":\"Value of x\",\"geometry\":{\"components\":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},\"understanding\":{\"status\":\"interpreted\"}}\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred"}"#,
                 1 if self.writer => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#,
-                1 => "x = 7",
+                1 => "ANSWER: x = 7",
                 2 if self.writer => "# Draft\n\nx = 7",
                 _ => panic!("duplicate selected handoff"),
             }
@@ -775,7 +775,13 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         }
     }
 
-    let f = CorrectionFixture::new();
+    let mut f = CorrectionFixture::new();
+    crate::storage::target_generation::prepare(
+        Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+        &digest(b"installed bound Reader fixture configuration"),
+        crate::storage::target_generation::BaseKind::CompoundSelected,
+        |_| Ok(()),
+    )?;
     let identity = catalog::Identity {
         group: f.binding.group,
         profile: f.owner.profile,
