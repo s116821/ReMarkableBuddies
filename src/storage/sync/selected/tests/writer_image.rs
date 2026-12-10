@@ -914,10 +914,10 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
     let mut previous = None;
     for request in [
         Request::Unconfirmed,
+        Request::Writer,
         Request::InitialReader,
         Request::FollowUp,
         Request::MalformedReader,
-        Request::Writer,
     ] {
         let (policy, token) = ReaderPreferences::from_binding(
             f.a.clone(),
@@ -1009,9 +1009,8 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let [user] = users.as_slice() else {
-            panic!("expected one Writer turn")
-        };
+        assert_eq!(users.len(), 1, "Writer user turns: {users:?}");
+        let user = users[0];
         assert_eq!(user.text.as_deref(), Some("make a note from this page"));
         assert!(records
             .iter()
