@@ -1,5 +1,56 @@
 use super::*;
 
+#[cfg(feature = "installed-resident-output")]
+#[test]
+fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
+    use crate::device::DeviceModel::{Remarkable1, Remarkable2};
+    use serde_json::{json, Value};
+
+    let mut installed: Value = serde_json::from_slice(include_bytes!(
+        "../../../../../cicd/deploy/rm2-resident/policy.json"
+    ))?;
+    let fields = installed.as_object_mut().context("package policy object")?;
+    fields.remove("sdk_bundle_sha256");
+    // Use the same format and approved output artifact digests as the package.
+    for key in [
+        "stock_executable_sha256",
+        "stock_unit_sha256",
+        "stock_dropin_sha256",
+    ] {
+        let digest = hex_digest(fields[key].as_str().context("stock digest")?);
+        fields.insert(key.into(), json!(digest));
+    }
+    installed["version"] = json!(6);
+    installed["native_profile_sha256"] = json!(hex_digest(
+        "f49f297717cc09cf21fad47e52d47a4faad0c84f4fed4f98ca69ddb41b96b146"
+    ));
+    installed["adapter_sha256"] = json!(hex_digest(
+        "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c"
+    ));
+    for key in ["app_sha256", "buddy_unit_sha256", "helper_unit_sha256"] {
+        installed[key] = json!([1_u8; 32]);
+    }
+    let mut definition = parse_profile(&serde_json::to_vec(&installed)?)?;
+    let firmware = InstalledOutput::expected_firmware(&definition)?;
+    assert_eq!(installed["firmware"].as_str(), Some(firmware.as_str()));
+    let release = format!("IMG_VERSION=\"{firmware}\"\n");
+    let matches =
+        |model, observed: &str| InstalledOutput::platform_matches(&firmware, model, observed);
+    assert!(matches(Remarkable2, &release));
+    assert!(!matches(Remarkable1, &release));
+    assert!(!matches(Remarkable2, "IMG_VERSION=3.29.2.1\n"));
+    assert!(!matches(Remarkable2, &format!("{release}{release}")));
+    assert!(!matches(Remarkable2, "IMG_VERSION=\"3.28.0.172\n"));
+
+    definition.adapter_sha256 = [2; 32];
+    assert!(InstalledOutput::expected_firmware(&definition).is_err());
+    let fixture = crate::workflow::resident_supervisor::tests::Fixture::new();
+    let recovery_only = super::super::tests::profile(&fixture.record());
+    recovery_only.validate_definition()?;
+    assert!(InstalledOutput::expected_firmware(&recovery_only).is_err());
+    Ok(())
+}
+
 #[cfg(all(
     feature = "development-resident-bootstrap",
     feature = "development-input-diagnostics"
