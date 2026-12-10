@@ -34,10 +34,9 @@ pub(super) fn open(
         let output = owner
             .installed_output()?
             .context("selected output profile unavailable")?;
-        Ok(Box::new(NativeOutputBackend::installed(
-            output,
-            corner.clone(),
-        )?))
+        let backend = NativeOutputBackend::installed(output, corner.clone())?;
+        backend.require_selected_notebook_source(capture.notebook_source().0)?;
+        Ok(Box::new(backend))
     })
 }
 

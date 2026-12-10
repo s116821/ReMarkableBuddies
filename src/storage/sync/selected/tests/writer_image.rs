@@ -808,6 +808,9 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         let original_conversation = binding.conversation;
         let source = Uuid::new_v4();
         let target = binding.receipt.observed_page;
+        // Model the historical shape produced by the installed backend. The
+        // fresh observation and modeled output owner remain separate below.
+        binding.receipt.evidence_origin = "installed-native-guarded-v1".into();
         binding.receipt.acquisition = BindingAcquisition::ExistingAdjacent;
         binding.receipt.source.page = source;
         binding.receipt.expected_order = vec![source, target];

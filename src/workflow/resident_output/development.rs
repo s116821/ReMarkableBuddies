@@ -331,6 +331,19 @@ impl NativeOutputBackend {
         }
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn require_selected_notebook_source(&self, source: &ReaderFacts) -> Result<()> {
+        self.pin.current()?;
+        let table = Self::saved_page_table(Path::new(NATIVE_ROOT), source, (0, 0))?;
+        let content = crate::config::inspection::strict_json(&table)?;
+        ensure!(
+            source_page::ordinary_page(&content, source, true)?
+                == Some(source_page::OrdinaryPage::Notebook),
+            "selected Writer requires a portrait best-fit notebook with matching order"
+        );
+        Ok(())
+    }
+
     pub fn load(path: &Path, corner: TriggerCorner) -> Result<Self> {
         let parent = std::fs::symlink_metadata(path.parent().context("plan parent")?)?;
         ensure!(

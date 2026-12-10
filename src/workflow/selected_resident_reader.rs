@@ -318,6 +318,7 @@ pub(crate) fn run(
                         prepared.publish_locked(store, &token, &mut reads)
                     },
                 )?;
+                drop(reads);
                 (policy, token, acknowledgment)
             };
             let check = |expected| verify_acquisition(&policy, &reader, expected);

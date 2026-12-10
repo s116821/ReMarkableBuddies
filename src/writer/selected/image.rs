@@ -675,7 +675,7 @@ fn continue_prepared<E: LLMEngine>(
     if receiving.fresh_user.is_some() {
         if let (
             SourceProof::Capture { image, .. },
-            SelectedWriterPreparation::Fresh { prepared, .. },
+            Ok(SelectedWriterPreparation::Fresh { prepared, .. }),
         ) = (&mut receiving.source, &prepared)
         {
             image.turn = prepared.user.clone();

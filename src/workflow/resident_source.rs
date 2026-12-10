@@ -1722,12 +1722,15 @@ impl ResidentSourceOwner {
         self.selection.current(end)?;
         let end = end.min(self.check_source_delivery(health)?);
         self.reconnect_for_observation(health, end)?;
-        let identity = self
+        let session = self
             .session
             .as_ref()
-            .context("selected navigation session absent")?
-            .identity();
-        backend.admit(&identity, None, end)?;
+            .context("selected navigation session absent")?;
+        ensure!(
+            session.runtime().unresolved_operation().is_none(),
+            "selected navigation has unresolved native work"
+        );
+        backend.admit(&session.identity(), None, end)?;
         exact(&self.output_observe(health, end)?, source)?;
         let expected = ReaderFacts::new(target, source.order().to_vec())
             .map_err(|error| anyhow::anyhow!("selected neighbor identity: {error:?}"))?;
