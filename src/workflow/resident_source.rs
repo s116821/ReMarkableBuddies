@@ -4231,31 +4231,20 @@ pub(crate) mod tests {
                     }))
                 })?
                 .context("bound Writer fixture did not open")?;
-            let (request, guidance) = opened
-                .writer_intent(&mut workflow, &policy, &reader, &capture, &mut engine)?
-                .context("bound Writer fixture did not route to Writer")?;
-            let operation = ConversationId::new_v4();
-            let prepared = opened.publish(
-                &mut workflow,
-                &policy,
-                &reader,
-                &capture,
-                operation,
-                2,
-                Some(request.clone()),
-            )?;
-            opened.draft(
-                &mut workflow,
-                &reader,
-                policy.into_writer(),
-                &capture,
-                prepared,
-                operation,
-                request,
-                guidance,
-                "installed-fixture".into(),
-                &mut engine,
-            )?;
+            ensure!(
+                opened
+                    .receive(
+                        &mut workflow,
+                        policy,
+                        &reader,
+                        &capture,
+                        2,
+                        "installed-fixture".into(),
+                        &mut engine,
+                    )?
+                    .is_none(),
+                "bound fixture did not route to Writer"
+            );
             Ok(())
         })();
         assert!(position.is_file(), "one swipe should have been dispatched");

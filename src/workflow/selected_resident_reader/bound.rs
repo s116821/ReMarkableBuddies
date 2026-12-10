@@ -88,6 +88,54 @@ pub(in crate::workflow) fn open_using(
 }
 
 impl Opened {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::workflow) fn receive(
+        &self,
+        workflow: &mut Workflow,
+        policy: ReaderPreferences,
+        reader: &SelectedAdmission,
+        capture: &ResidentSourceCapture,
+        timestamp: u64,
+        model_profile: String,
+        engine: &mut impl LLMEngine,
+    ) -> Result<
+        Option<(
+            ReaderPreferences,
+            SelectionToken,
+            ResidentPreparedAcknowledgment,
+        )>,
+    > {
+        let operation = Uuid::new_v4();
+        let intent = self.writer_intent(workflow, &policy, reader, capture, engine)?;
+        let prepared = self.publish(
+            workflow,
+            &policy,
+            reader,
+            capture,
+            operation,
+            timestamp,
+            intent.as_ref().map(|(request, _)| request.clone()),
+        )?;
+        if let Some((request, guidance)) = intent {
+            self.draft(
+                workflow,
+                reader,
+                policy.into_writer(),
+                capture,
+                prepared,
+                operation,
+                request,
+                guidance,
+                model_profile,
+                engine,
+            )?;
+            Ok(None)
+        } else {
+            let (token, acknowledgment) = prepared;
+            Ok(Some((policy, token, acknowledgment)))
+        }
+    }
+
     fn check_target(&self, workflow: &mut Workflow, deadline: Instant) -> Result<()> {
         let owner = workflow
             .resident_source
@@ -100,7 +148,7 @@ impl Opened {
         owner.confirm_selected_neighbor(health, &self.target, deadline)
     }
 
-    pub(in crate::workflow) fn writer_intent(
+    fn writer_intent(
         &self,
         workflow: &mut Workflow,
         policy: &ReaderPreferences,
@@ -147,7 +195,7 @@ impl Opened {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::workflow) fn publish(
+    fn publish(
         &self,
         workflow: &mut Workflow,
         policy: &ReaderPreferences,
@@ -178,7 +226,7 @@ impl Opened {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(in crate::workflow) fn draft(
+    fn draft(
         &self,
         workflow: &mut Workflow,
         reader: &SelectedAdmission,

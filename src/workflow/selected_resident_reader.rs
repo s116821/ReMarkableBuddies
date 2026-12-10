@@ -248,7 +248,6 @@ pub(crate) fn run(
                 .duration_since(UNIX_EPOCH)?
                 .as_millis()
                 .try_into()?;
-            let operation = Uuid::new_v4();
             #[cfg(feature = "installed-resident-output")]
             let opened = if pdf.is_none()
                 && policy.config().admits_writer(false)
@@ -261,84 +260,67 @@ pub(crate) fn run(
             } else {
                 None
             };
-            #[cfg(feature = "installed-resident-output")]
-            if let Some(opened) = &opened {
-                let config = policy.config();
-                let effective =
-                    config::resolve(config, Overrides::default(), Environment::current())?;
-                let model = effective.model.clone();
-                let mut engine = OpenAI::new(
-                    effective.model,
-                    effective.key.into_string(),
-                    effective.base_url,
-                )
-                .with_single_request();
-                if let Some((request, guidance)) =
-                    opened.writer_intent(&mut workflow, &policy, &reader, &capture, &mut engine)?
+            #[cfg(not(feature = "installed-resident-output"))]
+            let opened: Option<()> = None;
+
+            let (policy, token, acknowledgment) = if let Some(opened) = opened {
+                #[cfg(feature = "installed-resident-output")]
                 {
-                    let prepared = opened.publish(
-                        &mut workflow,
-                        &policy,
-                        &reader,
-                        &capture,
-                        operation,
-                        timestamp,
-                        Some(request.clone()),
+                    let effective = config::resolve(
+                        policy.config(),
+                        Overrides::default(),
+                        Environment::current(),
                     )?;
-                    opened.draft(
+                    let model = effective.model.clone();
+                    let mut engine = OpenAI::new(
+                        effective.model,
+                        effective.key.into_string(),
+                        effective.base_url,
+                    )
+                    .with_single_request();
+                    let Some(reader_request) = opened.receive(
                         &mut workflow,
+                        policy,
                         &reader,
-                        policy.into_writer(),
                         &capture,
-                        prepared,
-                        operation,
-                        request,
-                        guidance,
+                        timestamp,
                         model,
                         &mut engine,
-                    )?;
-                    return Ok(None);
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    reader_request
                 }
-            }
-            let prepare_new =
-                || ResidentPrepared::new(&store, &token, &capture, operation, timestamp);
-            #[cfg(feature = "installed-resident-output")]
-            let mut existing = opened
-                .as_ref()
-                .map(|opened| {
-                    opened.publish(
-                        &mut workflow,
-                        &policy,
-                        &reader,
-                        &capture,
-                        operation,
-                        timestamp,
-                        None,
-                    )
-                })
-                .transpose()?;
-            #[cfg(not(feature = "installed-resident-output"))]
-            let mut existing = None;
-            let (token, acknowledgment) = if let Some(existing) = existing.take() {
-                existing
+                #[cfg(not(feature = "installed-resident-output"))]
+                {
+                    let () = opened;
+                    unreachable!()
+                }
             } else {
-                let prepared = prepare_new()?;
+                let prepared =
+                    ResidentPrepared::new(&store, &token, &capture, Uuid::new_v4(), timestamp)?;
                 let mut reads = policy.reads(ReaderPhase::Acquisition)?;
                 let [catalog, preference] = policy.gates();
-                SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
-                    policy.verify_locked(store, &reader, &token, &mut reads)?;
-                    policy.require_acquisition_time()?;
-                    workflow
-                        .resident_source
-                        .as_mut()
-                        .unwrap()
-                        .acquisition_current(workflow.service_health.as_mut().unwrap())?;
-                    if let Some(source) = &mut pdf {
-                        source.pin.check(policy.acquisition_deadline())?;
-                    }
-                    prepared.publish_locked(store, &token, &mut reads)
-                })?
+                let (token, acknowledgment) = SelectedAdmission::with_gates(
+                    &[reader.as_ref(), catalog, preference],
+                    |store| {
+                        policy.verify_locked(store, &reader, &token, &mut reads)?;
+                        policy.require_acquisition_time()?;
+                        workflow
+                            .resident_source
+                            .as_mut()
+                            .unwrap()
+                            .acquisition_current(workflow.service_health.as_mut().unwrap())?;
+                        if let Some(source) = &mut pdf {
+                            source.pin.check(policy.acquisition_deadline())?;
+                        }
+                        prepared.publish_locked(store, &token, &mut reads)
+                    },
+                )?;
+                (policy, token, acknowledgment)
             };
+            let check = |expected| verify_acquisition(&policy, &reader, expected);
             check(&token)?;
             workflow
                 .resident_source
