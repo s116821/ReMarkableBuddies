@@ -4,6 +4,7 @@ use super::super::{
     orchestrator::{
         ordinary_pdf::analysis_prompt,
         source_recognition::{parse_source_submission, routing_with_reader_prompt, SourceIntent},
+        AnalysisResult, Orchestrator,
     },
     resident_output::development::NativeOutputBackend,
 };
@@ -21,15 +22,20 @@ use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
 use std::{cell::RefCell, time::Instant};
 
 pub(in crate::workflow) struct BoundReading {
-    text: String,
+    analysis: AnalysisResult,
+    history: Option<String>,
     handwriting: Option<crate::handwriting::ConfirmedContext>,
 }
 
 impl BoundReading {
     pub(in crate::workflow) fn into_parts(
         self,
-    ) -> (String, Option<crate::handwriting::ConfirmedContext>) {
-        (self.text, self.handwriting)
+    ) -> (
+        AnalysisResult,
+        Option<String>,
+        Option<crate::handwriting::ConfirmedContext>,
+    ) {
+        (self.analysis, self.history, self.handwriting)
     }
 }
 
@@ -41,7 +47,7 @@ pub(in crate::workflow) type ReaderInput = (
 );
 
 enum Intent {
-    Reader(Option<BoundReading>),
+    Reader(Box<BoundReading>),
     Writer {
         request: String,
         guidance: Option<String>,
@@ -51,6 +57,7 @@ enum Intent {
 pub(in crate::workflow) struct Opened {
     binding: SelectedBindingCandidate,
     target: ReaderFacts,
+    history: Option<String>,
 }
 
 pub(super) fn open(
@@ -98,7 +105,8 @@ pub(in crate::workflow) fn open_using(
     SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
         policy.verify_locked(store, reader, token, &mut reads)?;
         policy.require_acquisition_time()?;
-        let Some(binding) = reader.selected_successor_locked(store, token, source, &mut reads)?
+        let Some((binding, history)) =
+            reader.selected_successor_locked(store, token, source, &mut reads)?
         else {
             return Ok(None);
         };
@@ -118,7 +126,24 @@ pub(in crate::workflow) fn open_using(
             policy.acquisition_deadline(),
         )?;
         policy.verify_locked(store, reader, token, &mut reads)?;
-        Ok(Some(Opened { binding, target }))
+        let history = if history.is_empty() {
+            None
+        } else {
+            let transcript =
+                serde_json::to_string(&crate::conversation::receiving::model_history(&history))?;
+            ensure!(
+                transcript.len() <= 64 * 1024,
+                "selected Reader transcript exceeds bound"
+            );
+            Some(format!(
+                "Previous turns are conversation context only. Use the current request and source as authority.\nPRIOR_CONVERSATION: {transcript}"
+            ))
+        };
+        Ok(Some(Opened {
+            binding,
+            target,
+            history,
+        }))
     })
 }
 
@@ -150,7 +175,7 @@ impl Opened {
             writer_request,
         )?;
         match intent {
-            Intent::Reader(reading) => Ok(Some((policy, token, acknowledgment, reading))),
+            Intent::Reader(reading) => Ok(Some((policy, token, acknowledgment, Some(*reading)))),
             Intent::Writer { request, guidance } => {
                 self.draft(
                     workflow,
@@ -181,13 +206,13 @@ impl Opened {
         owner.confirm_selected_neighbor(health, &self.target, deadline)
     }
 
-    fn interpret(
+    fn interpret<M: LLMEngine>(
         &self,
         workflow: &mut Workflow,
         policy: &ReaderPreferences,
         reader: &SelectedAdmission,
         capture: &ResidentSourceCapture,
-        engine: &mut impl LLMEngine,
+        engine: &mut M,
     ) -> Result<Intent> {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -242,6 +267,9 @@ impl Opened {
             engine.add_text_content(&prompt);
             engine.add_png_content(png);
         }
+        if let Some(history) = &self.history {
+            engine.add_text_content(history);
+        }
         policy.start_model_wait()?;
         let reply = followup_research::once(&submit, |handoff| {
             engine.execute_with_deadline(
@@ -267,9 +295,13 @@ impl Opened {
                     reading: Some(text),
                 },
                 _,
-            ) => Ok(Intent::Reader(Some(BoundReading { text, handwriting }))),
+            ) => Ok(Intent::Reader(Box::new(BoundReading {
+                analysis: Orchestrator::<M>::validate_bound_reading(&text)?,
+                history: self.history.clone(),
+                handwriting,
+            }))),
             (SourceIntent::Reader { reading: None } | SourceIntent::Unresolved, _) => {
-                Ok(Intent::Reader(None))
+                anyhow::bail!("selected Reader interpretation absent")
             }
             _ => anyhow::bail!("selected handwritten intent is unavailable"),
         }

@@ -57,6 +57,7 @@ pub fn answer_with_preference(
         images,
         memory,
         preference,
+        None,
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -81,6 +82,7 @@ pub(crate) fn answer_with_selected_view(
         images,
         Some(memory),
         preference,
+        None,
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -92,12 +94,14 @@ type AnswerExecution<'a> =
 /// The selected resident receiver owns the joined submission for this payload.
 /// An already interpreted question can be answered from its source alone.
 #[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn answer_with_resident_handoff(
     model: &mut dyn LLMEngine,
     question: &str,
     images: &[String],
     memory: Option<&QueryResult>,
     preference: &crate::config::PersonalizationSnapshot,
+    prior_history: Option<&str>,
     progress: &mut dyn FnMut() -> Result<()>,
     execute: &mut AnswerExecution<'_>,
 ) -> Result<String> {
@@ -111,17 +115,20 @@ pub(crate) fn answer_with_resident_handoff(
         images,
         memory,
         Some(preference),
+        prior_history,
         progress,
         execute,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn answer_payload(
     model: &mut dyn LLMEngine,
     question: &str,
     images: &[String],
     memory: Option<&QueryResult>,
     preference: Option<&crate::config::PersonalizationSnapshot>,
+    prior_history: Option<&str>,
     progress: &mut dyn FnMut() -> Result<()>,
     execute: &mut AnswerExecution<'_>,
 ) -> Result<String> {
@@ -163,6 +170,9 @@ fn answer_payload(
         "CURRENT_REQUEST: {}",
         serde_json::to_string(question)?
     ));
+    if let Some(history) = prior_history {
+        model.add_text_content(history);
+    }
     if let Some(context) = context {
         model.add_text_content(&context);
     }

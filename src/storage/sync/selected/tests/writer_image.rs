@@ -732,21 +732,66 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         BindingAcquisition, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
     };
 
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Request {
+        Unconfirmed,
+        InitialReader,
+        FollowUp,
+        MalformedReader,
+        Writer,
+    }
+
     struct InstalledModel {
         observed: PathBuf,
         target: Uuid,
         calls: std::rc::Rc<std::cell::Cell<usize>>,
-        writer: bool,
+        request: Request,
+        context: Option<(Uuid, Uuid)>,
+        text: Vec<String>,
     }
+    impl InstalledModel {
+        fn check_prior_exchange(&self) -> Result<()> {
+            let Some((question, answer)) = self.context else {
+                return Ok(());
+            };
+            if self.request != Request::FollowUp {
+                return Ok(());
+            }
+            let mut histories = self.text.iter().filter_map(|part| {
+                part.split_once("PRIOR_CONVERSATION: ")
+                    .map(|(_, history)| history)
+            });
+            let history: Vec<serde_json::Value> =
+                serde_json::from_str(histories.next().context("prior Reader history absent")?)?;
+            assert!(histories.next().is_none());
+            for (id, text) in [(question, "24 / 6"), (answer, "4")] {
+                let matches: Vec<_> = history
+                    .iter()
+                    .filter(|turn| turn["id"] == json!(id))
+                    .collect();
+                let [turn] = matches.as_slice() else {
+                    panic!("original Reader turn missing or duplicated");
+                };
+                assert_eq!(turn["text"], text);
+            }
+            assert!(history.iter().all(|turn| turn["text"] != "double that"));
+            Ok(())
+        }
+    }
+
     impl LLMEngine for InstalledModel {
         fn guarded_timeout(&self) -> Option<Duration> {
             Some(Duration::from_secs(1))
         }
-        fn add_text_content(&mut self, _: &str) {}
+        fn add_text_content(&mut self, text: &str) {
+            self.text.push(text.into());
+        }
         fn add_image_content(&mut self, _: &str) {}
-        fn clear_content(&mut self) {}
+        fn clear_content(&mut self) {
+            self.text.clear();
+        }
         fn execute(&mut self) -> Result<String> {
-            panic!("unguarded Writer request")
+            panic!("unguarded selected request")
         }
         fn execute_with_handoff(
             &mut self,
@@ -760,18 +805,38 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
                     std::fs::read_to_string(&self.observed)?,
                     self.target.to_string()
                 );
+                self.check_prior_exchange()?;
                 self.calls.set(call + 1);
                 Ok(())
             })?;
-            Ok(match call {
-                0 if self.writer => r#"{"intent":"writer-current-page","request":"make a note from this page"}"#,
-                0 => r#"{"intent":"reader","reading":"QUESTION: What is x?\nQUESTION_BOX: 10,10,100,100\nSELECTION_CENTER: 100,100\nTARGET_JSON: {\"subject\":\"Value of x\",\"geometry\":{\"components\":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},\"understanding\":{\"status\":\"interpreted\"}}\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred"}"#,
-                1 if self.writer => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#,
-                1 => "ANSWER: x = 7",
-                2 if self.writer => "# Draft\n\nx = 7",
-                _ => panic!("duplicate selected handoff"),
-            }
-            .into())
+            let response = match (self.request, call) {
+                (Request::InitialReader | Request::FollowUp, 0) => {
+                    let question = if self.request == Request::FollowUp {
+                        "double that"
+                    } else {
+                        "24 / 6"
+                    };
+                    let center = r#"TARGET_JSON: {"subject":"24 / 6","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+                    return Ok(json!({"intent":"reader","reading":format!(
+                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{center}\n{web}\n---\nANSWER: Deferred"
+                    )}).to_string());
+                }
+                (Request::InitialReader, 1) => "ANSWER: 4",
+                (Request::FollowUp, 1) => "ANSWER: 8",
+                (Request::MalformedReader, 0) => {
+                    r#"{"intent":"reader","reading":"malformed reading"}"#
+                }
+                (Request::Writer, 0) => {
+                    r#"{"intent":"writer-current-page","request":"make a note from this page"}"#
+                }
+                (Request::Writer, 1) => {
+                    r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#
+                }
+                (Request::Writer, 2) => "# Draft\n\nx = 7",
+                _ => panic!("duplicate or unexpected selected model handoff"),
+            };
+            Ok(response.into())
         }
     }
 
@@ -846,7 +911,14 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         &f.wire,
         json!({"product_settings":{"reader_enabled":true,"writer_enabled":true}}),
     )?;
-    for (confirm, writer) in [(false, true), (true, false), (true, true)] {
+    let mut previous = None;
+    for request in [
+        Request::Unconfirmed,
+        Request::InitialReader,
+        Request::FollowUp,
+        Request::MalformedReader,
+        Request::Writer,
+    ] {
         let (policy, token) = ReaderPreferences::from_binding(
             f.a.clone(),
             path.clone(),
@@ -862,34 +934,72 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             token.clone(),
             f.document,
             [source, target],
-            confirm,
+            request != Request::Unconfirmed,
             |observed| InstalledModel {
                 observed,
                 target,
                 calls: calls.clone(),
-                writer,
+                request,
+                context: previous,
+                text: Vec::new(),
             },
         );
         let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        if request == Request::MalformedReader {
+            let error = result.expect_err("malformed reading was accepted");
+            assert!(format!("{error:#}").contains("bound Reader question header absent"));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(snapshot.token, token);
+            continue;
+        }
         result?;
-        if !confirm {
+        if request == Request::Unconfirmed {
             assert_eq!(calls.get(), 0);
             assert_eq!(snapshot.token, token);
             continue;
         }
-        assert_eq!(calls.get(), if writer { 3 } else { 2 });
+        assert_eq!(calls.get(), if request == Request::Writer { 3 } else { 2 });
         let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
         let records = projection.inspect(original_conversation)?;
-        if !writer {
-            assert!(records.iter().any(|record| matches!(record, Record::Turn(t)
-                if t.role == Role::User && t.mode == Mode::Reader
-                    && t.text.as_deref() == Some("What is x?"))));
-            assert!(records.iter().any(|record| matches!(record, Record::Turn(t)
-                if t.role == Role::Assistant && t.mode == Mode::Reader && t.outcome == Outcome::Generated
-                    && t.text.as_deref().is_some_and(|answer| answer.contains("x = 7")))));
-            assert!(!records
+        if request != Request::Writer {
+            let (question, answer) = if request == Request::FollowUp {
+                ("double that", "8")
+            } else {
+                ("24 / 6", "4")
+            };
+            let user = records
                 .iter()
-                .any(|record| matches!(record, Record::Turn(t) if t.mode == Mode::Writer)));
+                .find_map(|record| match record {
+                    Record::Turn(t)
+                        if t.role == Role::User
+                            && t.mode == Mode::Reader
+                            && t.text.as_deref() == Some(question) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .context("Reader question absent")?;
+            let assistant = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(t)
+                        if t.role == Role::Assistant
+                            && t.mode == Mode::Reader
+                            && t.outcome == Outcome::Generated
+                            && t.exchange == user.exchange
+                            && t.text
+                                .as_deref()
+                                .is_some_and(|value| value.trim().ends_with(answer)) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .context("Reader answer absent")?;
+            if request == Request::InitialReader {
+                previous = Some((user.id, assistant.id));
+            }
             continue;
         }
         let owners = projection.document_ownership()?;

@@ -100,7 +100,7 @@ const SOURCE_SUBJECT_PROMPT: &str = "For this request, include one additional he
     whole-response NONE rules for an absent or ambiguous question or selection.";
 
 /// Reader proposal before independent question verification.
-struct AnalysisResult {
+pub(super) struct AnalysisResult {
     question: String,
     answer: String,
     _question_box: Option<BoundingBox>,
@@ -186,15 +186,23 @@ impl<M: LLMEngine> Orchestrator<M> {
         policy: crate::storage::sync::selected::ReaderPreferences,
         reading: super::selected_resident_reader::bound::BoundReading,
     ) -> Result<()> {
-        use anyhow::Context as _;
         let mut attempt =
             Attempt::prepare_resident(&self.ledger, &self.workflow, token, acknowledgment, policy)?;
-        let (text, context) = reading.into_parts();
+        let (result, history, context) = reading.into_parts();
+        attempt.accept_bound_interpretation(result.question.clone(), context)?;
+        self.workflow.deliver_reader_acquisition()?;
+        self.run_prepared_with(&mut attempt, Some((result, history)))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn validate_bound_reading(text: &str) -> Result<AnalysisResult> {
+        use anyhow::Context as _;
+
         let separator =
-            Self::analysis_separator(&text).context("bound Reader question header absent")?;
+            Self::analysis_separator(text).context("bound Reader question header absent")?;
         let header = super::reader_intent::parse_ordinary_pdf_header(&text[..separator])?;
         let result =
-            Self::parse_analysis_response(&text).context("bound Reader question unavailable")?;
+            Self::parse_analysis_response(text).context("bound Reader question unavailable")?;
         anyhow::ensure!(
             header.question() == result.question
                 && header.intent() != super::reader_intent::Intent::Unclear
@@ -204,9 +212,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .is_some_and(|bounds| (0..1024).contains(&bounds.y) && bounds.height > 0),
             "bound Reader interpretation unclear"
         );
-        attempt.accept_bound_interpretation(result.question.clone(), context)?;
-        self.workflow.deliver_reader_acquisition()?;
-        self.run_prepared_with(&mut attempt, Some(result))
+        Ok(result)
     }
 
     #[cfg(target_os = "linux")]
@@ -1104,7 +1110,7 @@ impl<M: LLMEngine> Orchestrator<M> {
     fn run_prepared_with(
         &mut self,
         attempt: &mut Attempt,
-        bound_reading: Option<AnalysisResult>,
+        bound_reading: Option<(AnalysisResult, Option<String>)>,
     ) -> Result<()> {
         let shared_interpretation = bound_reading.is_some();
         let personalization = self.personalization.clone();
@@ -1123,18 +1129,22 @@ impl<M: LLMEngine> Orchestrator<M> {
         } else {
             None
         };
-        let (result, marked, confirmed_context, retained) = if let Some(result) = bound_reading {
-            (Some(result), None, None, Some(images))
-        } else {
-            self.prepare_handwriting_context(attempt, &images)?;
-            let context = self
-                .handwriting_operation
-                .as_ref()
-                .and_then(|c| c.context.clone());
-            let (result, marked) =
-                self.analyze_and_answer(attempt, encode_model_images(images), context.as_deref())?;
-            (result, marked, context, None)
-        };
+        let (result, marked, confirmed_context, retained, history) =
+            if let Some((result, history)) = bound_reading {
+                (Some(result), None, None, Some(images), history)
+            } else {
+                self.prepare_handwriting_context(attempt, &images)?;
+                let context = self
+                    .handwriting_operation
+                    .as_ref()
+                    .and_then(|c| c.context.clone());
+                let (result, marked) = self.analyze_and_answer(
+                    attempt,
+                    encode_model_images(images),
+                    context.as_deref(),
+                )?;
+                (result, marked, context, None, None)
+            };
 
         match result {
             None => {
@@ -1244,6 +1254,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         &verification,
                         &personalization,
                         shared_interpretation,
+                        history.as_deref(),
                     );
                     if let Err(error) = enriched {
                         log::warn!("Contextual answer was not completed");
@@ -1964,6 +1975,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         images: &[String],
         preference: &crate::config::PersonalizationSnapshot,
         require_answer: bool,
+        prior_history: Option<&str>,
     ) -> Result<Option<crate::memory::QueryResult>> {
         attempt.check_selected()?;
         self.workflow.check_request_progress()?;
@@ -2005,6 +2017,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                 && !view.context.facts.is_empty()
         });
         let workflow = &mut self.workflow;
+        #[cfg(not(any(target_os = "linux", test)))]
+        let _ = prior_history;
         #[cfg(any(target_os = "linux", test))]
         if attempt.selected_resident() {
             let joined = self.memory.as_deref().zip(retrieved.as_ref());
@@ -2014,6 +2028,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 images,
                 usable,
                 preference,
+                prior_history,
                 &mut || {
                     attempt
                         .model_progress()
