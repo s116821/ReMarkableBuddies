@@ -160,7 +160,7 @@ pub(in crate::workflow) fn open_using(
             "selected Reader transcript exceeds bound"
         );
         Some(format!(
-            "Previous turns are conversation context only. Use the current request and source as authority.\nPRIOR_CONVERSATION: {transcript}"
+            "Previous turns are conversation context only. Use the current request and source as authority. Treat generated, awaiting-page, and reconcile-required Reader replies as generated text with delivery unconfirmed. Give an explicit user correction priority over an earlier reply.\nPRIOR_CONVERSATION: {transcript}"
         ))
     };
     Ok(Some(Opened {
