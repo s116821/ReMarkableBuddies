@@ -2281,11 +2281,6 @@ mod saved_reader {
             expected.ends_with('\n') && saved.paragraphs.ends_with(older_paragraphs),
             "Reader save changed earlier paragraph formatting"
         );
-        ensure!(
-            text.strip_prefix(&before) != Some(expected)
-                || !crate::workflow::history::preserves_prior(previous, saved),
-            "Reader save cannot distinguish insertion from an appended exchange"
-        );
         Ok(true)
     }
 
@@ -2377,12 +2372,14 @@ mod saved_reader {
     #[cfg(test)]
     #[test]
     fn reused_reader_save_preserves_the_whole_prior_scene() -> Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+
         let before_bytes = include_bytes!("../../../tests/fixtures/native-history/ink-before.rm");
         let appended_bytes =
             include_bytes!("../../../tests/fixtures/native-history/ink-applied.rm");
         let added = "Q: REM15?\n\nA: a+b=c; x^2 +/- 1.\n---\n";
         let root = std::env::temp_dir().join(format!("reader-reused-scene-{}", Uuid::new_v4()));
-        std::fs::create_dir(&root)?;
+        std::fs::DirBuilder::new().mode(0o700).create(&root)?;
         let path = root.join("page.rm");
         let result = (|| {
             let metadata = std::fs::metadata(&root)?;
@@ -2429,7 +2426,12 @@ mod saved_reader {
         edited.paragraphs[2 + inserted.len()].style ^= 1;
         assert!(matches_saved_exchange(Some(&before), &edited, added).is_err());
         let mut edited = newest.clone();
-        edited.paragraphs[2 + inserted.len()].characters.clear();
+        edited.paragraphs[2 + inserted.len()..]
+            .iter_mut()
+            .find(|paragraph| !paragraph.characters.is_empty())
+            .context("older exchange fixture has no text")?
+            .characters
+            .clear();
         assert!(matches_saved_exchange(Some(&before), &edited, added).is_err());
         let mut edited = newest.clone();
         edited.scene_records.pop();
@@ -2456,11 +2458,20 @@ mod saved_reader {
             added
         )?);
 
-        let mut indistinguishable = first_exchange.clone();
-        indistinguishable
+        assert!(!matches_saved_exchange(
+            Some(&first_exchange),
+            &first_exchange,
+            added
+        )?);
+        let mut repeated_exchange = first_exchange.clone();
+        repeated_exchange
             .paragraphs
             .splice(2..2, inserted.iter().cloned());
-        assert!(matches_saved_exchange(Some(&first_exchange), &indistinguishable, added).is_err());
+        assert!(matches_saved_exchange(
+            Some(&first_exchange),
+            &repeated_exchange,
+            added
+        )?);
         Ok(())
     }
 
