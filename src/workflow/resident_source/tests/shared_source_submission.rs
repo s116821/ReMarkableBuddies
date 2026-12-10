@@ -2168,6 +2168,7 @@ struct PageFirstModel {
     fresh_page: bool,
     preference_file: Option<std::path::PathBuf>,
     skip_question_display_while_away: Option<std::path::PathBuf>,
+    replacement_history: Option<bool>,
 }
 
 const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
@@ -2416,6 +2417,20 @@ impl crate::LLMEngine for PageFirstModel {
                 request["context"]["request_context"]["request"]["text"],
                 QUESTION
             );
+            if let Some(reopened) = self.replacement_history {
+                let history = request["context"]["request_context"]["history"]
+                    .as_array()
+                    .context("missing Reader conversation history")?;
+                let texts: Vec<_> = history.iter().map(|turn| turn["text"].as_str()).collect();
+                if reopened {
+                    assert_eq!(texts, [Some(QUESTION), Some("Four.")]);
+                } else {
+                    assert!(
+                        texts.is_empty(),
+                        "new conversation imported the orphan transcript"
+                    );
+                }
+            }
             if self
                 .skip_question_display_while_away
                 .as_ref()
@@ -2621,6 +2636,43 @@ enum StockOpening {
     ChangedBacking,
     ReorderedLivePrefix,
     ChangedSavedPrefix,
+    DeletedTwice,
+    LegacyDeleted,
+    RemovedHistory,
+    MovedPage,
+    NativeDeleted,
+    UnprovenDeletion,
+    UncertainAppend,
+}
+
+#[test]
+fn installed_reader_starts_a_new_conversation_after_stock_page_deletion() -> Result<()> {
+    check_ordinary_submissions(
+        [
+            StockOpening::DeletedTwice,
+            StockOpening::LegacyDeleted,
+            StockOpening::RemovedHistory,
+            StockOpening::MovedPage,
+            StockOpening::NativeDeleted,
+            StockOpening::UnprovenDeletion,
+            StockOpening::UncertainAppend,
+        ]
+        .map(|opening| {
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::StockAssignedPage {
+                    opening,
+                    preceding_pages: 0,
+                }),
+                None,
+            )
+        }),
+        false,
+        None,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3129,14 +3181,7 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
     use SubmissionFailure::{OpeningRefused, Provider, SourceReadback};
     check_ordinary_submissions(
         [
-            (
-                Some(Mode::Reader),
-                Submission::Reader,
-                false,
-                false,
-                None,
-                None,
-            ),
+            (None, Submission::Reader, false, false, None, None),
             (
                 Some(Mode::Writer),
                 Submission::Reader,
@@ -3373,6 +3418,18 @@ fn check_ordinary_submissions(
 ) -> Result<()> {
     use SubmissionFailure::{Provider, SourceReadback};
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
+        let reopens_replacement = matches!(
+            failure,
+            Some(SubmissionFailure::StockAssignedPage {
+                opening: StockOpening::DeletedTwice,
+                ..
+            })
+        );
+        let saved_readback = if reopens_replacement {
+            Some(SavedReadback::DuringRender)
+        } else {
+            saved_readback
+        };
         let legacy_answer_binding = matches!(failure, Some(SubmissionFailure::LegacyAnswerTooLong));
         let upgraded_binding = match failure {
             Some(SubmissionFailure::UpgradedBinding(edit)) => Some(edit),
@@ -3434,12 +3491,13 @@ fn check_ordinary_submissions(
             failure,
             Some(SubmissionFailure::InterruptBeforeBinding { .. })
         );
+        let native_deleted = stock_assigned == Some(StockOpening::NativeDeleted);
         let depart_after_opening = matches!(failure, Some(SubmissionFailure::DepartAfterOpening));
         let resume_unwritten =
             depart_after_opening && matches!(saved_readback, Some(SavedReadback::FirstScene(_)));
         let mode = if opening_refused {
             "reconnect-source-handoff-current-rejected"
-        } else if notebook_heading.is_some() {
+        } else if notebook_heading.is_some() && !native_deleted {
             "reconnect-source-handoff-open-first-stock-notebook"
         } else if saved_readback.is_some() {
             "reconnect-source-handoff-open-first-delayed-save"
@@ -3461,19 +3519,18 @@ fn check_ordinary_submissions(
         let config_path = base.join("config.json");
         crate::storage::files::atomic(&config_path, &serde_json::to_vec(&raw)?)?;
         let config = crate::config::Config::load(Some(config_path.clone()))?;
-        let store = Arc::new(Store::open(config.paths.clone())?);
-        let ledger = Ledger::new(store.clone());
-        let (mut workflow, events, _notify) =
-            workflow_with_store(mode, vec![], Duration::ZERO, &store);
         let native = Fixture::new();
         let document = ConversationId::new_v4();
         let page = ConversationId::new_v4();
         let buddy = ConversationId::new_v4();
         native.declare_source(document, page);
-        let original_order: Vec<_> = (0..preceding_pages)
+        let mut original_order: Vec<_> = (0..preceding_pages)
             .map(|_| ConversationId::new_v4())
             .chain(std::iter::once(page))
             .collect();
+        if native_deleted {
+            original_order.push(ConversationId::new_v4());
+        }
         let oversized_source = after_oversized.map(|observation| {
             let order: Vec<_> = (0..18).map(|_| ConversationId::new_v4()).collect();
             let reject = matches!(observation, OversizedObservation::NativeRefusal);
@@ -3485,7 +3542,7 @@ fn check_ordinary_submissions(
         let document_key = Uuid::parse(&document.to_string()).unwrap();
         let source_key = Uuid::parse(&page.to_string()).unwrap();
         let buddy_key = Uuid::parse(&buddy.to_string()).unwrap();
-        let source_facts = ReaderFacts::new(
+        let mut source_facts = ReaderFacts::new(
             remarkable_open_sdk::PageKey {
                 document: document_key,
                 page: source_key,
@@ -3560,6 +3617,181 @@ fn check_ordinary_submissions(
                 Ok(root)
             })
             .transpose()?;
+        let deletion_case = stock_assigned.filter(|case| {
+            matches!(
+                case,
+                StockOpening::DeletedTwice
+                    | StockOpening::LegacyDeleted
+                    | StockOpening::RemovedHistory
+                    | StockOpening::MovedPage
+                    | StockOpening::NativeDeleted
+                    | StockOpening::UnprovenDeletion
+                    | StockOpening::UncertainAppend
+            )
+        });
+        let mut earlier_conversations = Vec::new();
+        let mut replacement_conversation = None;
+        if let Some(deletion) = deletion_case {
+            let root = ordinary_source_fixture
+                .as_ref()
+                .context("stock fixture missing")?;
+            let path = root.join(format!("{document}.content"));
+            let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+            for (index, page) in saved["cPages"]["pages"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                page["idx"] = serde_json::json!({"value": format!("{index:04}")});
+            }
+            let store = Arc::new(Store::open(config.paths.clone())?);
+            let ledger = Ledger::new(store);
+            let seed = RecognitionProbe {
+                early_source: Some((source_facts.clone(), Rc::new(RefCell::new(None)))),
+                ordinary_source_fixture: Some(root.clone()),
+                ..RecognitionProbe::default()
+            };
+            let mut conversation = crate::writer::stage(
+                Ledger::binding_id(document, page),
+                "source-page-conversation",
+            );
+            let mut blank = std::io::Cursor::new(Vec::new());
+            image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+                1404,
+                1872,
+                image::Rgba([255; 4]),
+            ))
+            .write_to(&mut blank, image::ImageFormat::Png)?;
+            let mut predecessor = None;
+            let count = if deletion == StockOpening::DeletedTwice {
+                2
+            } else {
+                1
+            };
+            for _ in 0..count {
+                ledger.create(conversation, ConversationId::new_v4(), 1)?;
+                let stock_operation = if native_deleted {
+                    None
+                } else {
+                    Some(crate::device::stock_notebook::fixture_dispatch_claim(
+                        &ledger.store().paths.data,
+                        &source_facts,
+                        predecessor,
+                    )?)
+                };
+                if deletion == StockOpening::UncertainAppend {
+                    break;
+                }
+                if deletion == StockOpening::LegacyDeleted {
+                    crate::device::stock_notebook::fixture_age_claim(
+                        &ledger.store().paths.data,
+                        &source_facts,
+                    )?;
+                }
+                let target = ConversationId::new_v4();
+                let target_key = Uuid::parse(&target.to_string()).unwrap();
+                let insertion = remarkable_open_sdk::native_adapter::InsertAfter {
+                    source: source_facts.clone(),
+                    target: target_key,
+                };
+                let target_facts = ReaderFacts::new(
+                    remarkable_open_sdk::PageKey {
+                        document: document_key,
+                        page: target_key,
+                    },
+                    insertion.expected_after_order(),
+                )
+                .unwrap();
+                if native_deleted {
+                    use remarkable_open_sdk::native_adapter::{
+                        Command, ConnectionIdentity, Frame, Message,
+                    };
+                    let request = Frame {
+                        scope: ConnectionIdentity {
+                            runtime: RuntimeIdentity {
+                                boot: operation().0,
+                                profile_sha256: [1; 32],
+                                adapter_sha256: [2; 32],
+                                executable_sha256: [3; 32],
+                                pid: 1,
+                                start_ticks: 1,
+                                activation: operation().0,
+                            },
+                            connection: operation().0,
+                            server_nonce: Some(operation().0),
+                        },
+                        sequence: 1,
+                        operation: operation(),
+                        message: Message::Request(Command::InsertAfter(insertion)),
+                    };
+                    super::super::super::resident_client::seed_insertion(
+                        ledger.store(),
+                        conversation,
+                        &request,
+                        Some(Reply::InsertionObserved {
+                            target: target_facts.page(),
+                            after_order: target_facts.order().to_vec(),
+                        }),
+                    )?;
+                    seed.bind_fixture_page(&ledger, conversation, &target_facts, None, None)?;
+                } else if deletion == StockOpening::LegacyDeleted {
+                    // A generic acknowledged native binding can coexist with an
+                    // uncertain legacy stock claim after the SDK journal is gone.
+                    seed.bind_fixture_page(&ledger, conversation, &target_facts, None, None)?;
+                } else {
+                    seed.bind_fixture_page(
+                        &ledger,
+                        conversation,
+                        &target_facts,
+                        None,
+                        Some((blank.get_ref(), stock_operation.unwrap())),
+                    )?;
+                }
+                seed_verified_reply(&ledger, conversation, document, target, "Earlier answer")?;
+                if deletion == StockOpening::RemovedHistory {
+                    ledger.delete(
+                        conversation,
+                        ConversationId::new_v4(),
+                        ledger.expected(Namespace::Conversation, conversation)?,
+                        Some(ledger.expected(
+                            Namespace::Conversation,
+                            Ledger::binding_id(document, target),
+                        )?),
+                    )?;
+                }
+                earlier_conversations.push((
+                    conversation,
+                    target,
+                    ledger.expected(Namespace::Conversation, conversation)?,
+                ));
+                if deletion == StockOpening::MovedPage {
+                    saved["cPages"]["pages"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({
+                            "id": target, "idx": {"value":"0"}, "template": {"value":"Blank"}
+                        }));
+                    original_order.insert(0, target);
+                    source_facts =
+                        ReaderFacts::new(source_facts.page(), vec![target_key, source_key])
+                            .unwrap();
+                } else if deletion != StockOpening::UnprovenDeletion {
+                    saved["cPages"]["pages"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(serde_json::json!({"id":target, "deleted":{"value":true}}));
+                }
+                predecessor = Some(target);
+                conversation = replacement_conversation_id(conversation, target);
+            }
+            std::fs::write(path, serde_json::to_vec(&saved)?)?;
+            replacement_conversation = Some(conversation);
+        }
+        let store = Arc::new(Store::open(config.paths.clone())?);
+        let ledger = Ledger::new(store.clone());
+        let (mut workflow, events, _notify) =
+            workflow_with_store(mode, vec![], Duration::ZERO, &store);
         if stock_assigned == Some(StockOpening::Occupied) {
             let root = ordinary_source_fixture
                 .as_ref()
@@ -3682,7 +3914,7 @@ fn check_ordinary_submissions(
             confirmed_source: true,
             early_source: Some((source_facts.clone(), source_digest.clone())),
             ordinary_source_fixture,
-            stock_notebook_page: stock_assigned.map(|opening| {
+            stock_notebook_page: stock_assigned.filter(|_| !native_deleted).map(|opening| {
                 let observed = (opening != StockOpening::Unobserved).then(|| {
                     let mut order = source_facts.order().to_vec();
                     order.push(buddy_key);
@@ -3700,6 +3932,7 @@ fn check_ordinary_submissions(
             stock_content_after_append,
             stock_navigation: stock_navigation.clone(),
             reject_stock_neighbor,
+            ordinary_neighbor: native_deleted,
             unwritten_scene_root: matches!(saved_readback, Some(SavedReadback::FirstScene(_)))
                 .then(|| base.join("stock-notebook")),
             first_scene_save: saved_readback.and_then(|readback| match readback {
@@ -3708,12 +3941,15 @@ fn check_ordinary_submissions(
             }),
             leave_on_recovery_rejection: (interrupted_binding && switch_page)
                 .then(|| (switch.clone(), [other_document, other_page])),
-            successor: (reuse || stock_adjacent || resume_unwritten || interrupted_binding).then(
-                || SuccessorProbe {
+            successor: (reuse
+                || stock_adjacent
+                || resume_unwritten
+                || interrupted_binding
+                || native_deleted)
+                .then(|| SuccessorProbe {
                     position: position.clone(),
                     interrupt_restore: false,
-                },
-            ),
+                }),
             rendered_text: Some(written.clone()),
             stage_early_title: title_save.is_some() || reuse,
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
@@ -3838,6 +4074,7 @@ fn check_ordinary_submissions(
             fresh_page: !reuse,
             preference_file: edit_preference.then(|| config_path.clone()),
             skip_question_display_while_away: resume_unwritten.then(|| switch.clone()),
+            replacement_history: deletion_case.map(|_| false),
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
@@ -3869,10 +4106,39 @@ fn check_ordinary_submissions(
         }
         let derivations = crate::device::screenshot::Screenshot::reader_image_derivations();
         let result = service.run_iteration_with_trigger(
-            after_oversized.is_some(),
+            after_oversized.is_some() || deletion_case.is_some(),
             Some(&dispatch),
             Some(&config),
         );
+        if let Some(
+            deletion @ (StockOpening::LegacyDeleted
+            | StockOpening::MovedPage
+            | StockOpening::UnprovenDeletion
+            | StockOpening::UncertainAppend),
+        ) = deletion_case
+        {
+            let error =
+                result.expect_err("unproven stock outcome must not start another conversation");
+            let expected = match deletion {
+                StockOpening::UncertainAppend => "stock append was already attempted",
+                StockOpening::LegacyDeleted => {
+                    "historical stock append claim has no matching binding"
+                }
+                StockOpening::MovedPage => "prior Buddy page may still exist",
+                _ => "deletion of the prior Buddy page could not be verified",
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(steps.get(), 0);
+            assert!(!observed_open_page.exists());
+            assert!(written.borrow().is_empty());
+            assert_eq!(
+                std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
+                1
+            );
+            drop((live, service, dispatch, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if matches!(failure, Some(SubmissionFailure::SupersededAnswer)) {
             result.expect_err("the original answer was superseded");
             assert_eq!(
@@ -4929,8 +5195,43 @@ fn check_ordinary_submissions(
                     && source_digest.borrow().as_deref() == Some(capture.original_png.sha256.as_str()))));
         }
         let attempts = super::super::super::resident_client::attempts(&store)?;
-        let expected_resident_insertions = usize::from(!reuse && stock_assigned.is_none());
-        assert_eq!(attempts.len(), expected_resident_insertions);
+        let expected_resident_insertions =
+            usize::from(!reuse && (stock_assigned.is_none() || native_deleted));
+        if let Some(replacement) = replacement_conversation {
+            assert_eq!(conversation, replacement);
+            if !native_deleted {
+                assert_eq!(opened, buddy);
+            }
+            assert_eq!(
+                steps.get(),
+                2,
+                "recognition and answer for the fresh question"
+            );
+            if native_deleted {
+                assert!(!store.paths.data.join("stock-notebook-append").exists());
+            } else {
+                assert_eq!(
+                    std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
+                    earlier_conversations.len() + 1,
+                );
+            }
+            for (prior, prior_page, revision) in earlier_conversations {
+                assert_ne!(prior, conversation);
+                assert_ne!(prior_page, opened);
+                assert_eq!(ledger.expected(Namespace::Conversation, prior)?, revision);
+                if deletion_case == Some(StockOpening::RemovedHistory) {
+                    assert!(ledger.inspect(prior, false).is_err());
+                } else {
+                    assert!(ledger.inspect(prior, false)?.iter().any(
+                        |record| matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Earlier answer"))
+                    ));
+                }
+            }
+        }
+        assert_eq!(
+            attempts.len(),
+            expected_resident_insertions + usize::from(native_deleted)
+        );
         assert_eq!(
             events
                 .borrow()
@@ -4976,7 +5277,7 @@ fn check_ordinary_submissions(
                 super::super::super::resident_output::development::UNWRITTEN_SCENE,
             );
         }
-        if let Some(attempt) = attempts.first() {
+        if let Some(attempt) = attempts.last() {
             assert_eq!(attempt.conversation, conversation);
             assert!(
                 matches!(attempt.reply, Some(Reply::InsertionObserved { target, .. })
@@ -5142,6 +5443,9 @@ fn check_ordinary_submissions(
             }));
         }
         drop((live, workflow, dispatch, ledger, store));
+        if reopens_replacement {
+            check_reopened_replacement(&config, conversation, document, page, opened)?;
+        }
         if saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) {
             let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
             let saved = reopened.inspect(conversation, false)?;
@@ -5152,6 +5456,128 @@ fn check_ordinary_submissions(
         }
         std::fs::remove_dir_all(base)?;
     }
+    Ok(())
+}
+
+fn check_reopened_replacement(
+    config: &crate::config::Config,
+    conversation: ConversationId,
+    document: ConversationId,
+    source_page: ConversationId,
+    target: ConversationId,
+) -> Result<()> {
+    let mode = "reconnect-source-handoff-open-first";
+    let store = Arc::new(Store::open(config.paths.clone())?);
+    let ledger = Ledger::new(store.clone());
+    let before = ledger.expected(
+        Namespace::Conversation,
+        Ledger::binding_id(document, target),
+    )?;
+    let claims = std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count();
+    let fixture = Fixture::new();
+    fixture.declare_source(document, source_page);
+    fixture.declare_source_order(&[source_page, target]);
+    let position = fixture.successor_position();
+    let (observed, _) = fixture.opened_page_probe();
+    let runtime = fixture.start_with_store(store.clone(), mode, Duration::from_secs(10))?;
+    let (mut workflow, events, _notify) = workflow_with_store(mode, vec![], Duration::ZERO, &store);
+    let owner = workflow.resident_source.as_mut().unwrap();
+    owner.selection = InstalledReaderSelection::fixture_for_installed_output(
+        &store.paths.data.with_file_name("reopened-output-profile"),
+        runtime.identity(),
+    )?;
+    owner.session = Some(Box::new(OwnedSession {
+        runtime,
+        _fixture: fixture,
+        events: events.clone(),
+        delivery_fault: false,
+        observe_file_change: None,
+        writer_slot: None,
+        writer_slot_fault: false,
+        refinement_slot: None,
+    }));
+    let source = ReaderFacts::new(
+        remarkable_open_sdk::PageKey {
+            document: Uuid::parse(&document.to_string()).unwrap(),
+            page: Uuid::parse(&source_page.to_string()).unwrap(),
+        },
+        [source_page, target]
+            .map(|page| Uuid::parse(&page.to_string()).unwrap())
+            .to_vec(),
+    )
+    .unwrap();
+    let digest = Rc::new(RefCell::new(None));
+    let selected = Rc::new(Cell::new(None));
+    let swipes = Rc::new(RefCell::new(Vec::new()));
+    let backend = RecognitionProbe {
+        conversation: selected.clone(),
+        early_source: Some((source, digest.clone())),
+        successor: Some(SuccessorProbe {
+            position,
+            interrupt_restore: false,
+        }),
+        stock_navigation: Some(swipes.clone()),
+        rendered_text: Some(Rc::new(RefCell::new(Vec::new()))),
+        ..RecognitionProbe::default()
+    };
+    workflow.device = Box::new(
+        RefusingBackend::with_resident_releases(vec![released(Instant::now())])
+            .with_test_output(Box::new(backend)),
+    );
+    let steps = Rc::new(Cell::new(0));
+    let model = PageFirstModel {
+        inner: SubmissionModel {
+            guidance: None,
+            submission: Submission::Reader,
+            last_visible_text: None,
+            expect_reopened_history: false,
+            steps: steps.clone(),
+            source: Rc::new(RefCell::new(None)),
+            images: vec![],
+            text: vec![],
+        },
+        title_save: None,
+        question_display: None,
+        observed_open_page: observed.clone(),
+        switch_notebook: None,
+        source_digest: digest,
+        first: true,
+        answer: "Four.".into(),
+        legacy_answer_binding: false,
+        refuse_at: None,
+        submit_during_answer: None,
+        fail_source_readback: None,
+        reader_enabled: true,
+        writer_enabled: true,
+        reader_proposal: None,
+        fresh_page: false,
+        preference_file: None,
+        skip_question_display_while_away: None,
+        replacement_history: Some(true),
+    };
+    let dispatch = Dispatch::local(config, &ledger)?;
+    assert!(workflow.wait_for_idle_batch(None, Some(config))?);
+    Orchestrator::new(workflow, model, Ledger::new(store.clone())).run_iteration_with_trigger(
+        true,
+        Some(&dispatch),
+        Some(config),
+    )?;
+    assert_eq!(steps.get(), 2);
+    assert_eq!(selected.get(), Some(conversation));
+    assert_eq!(std::fs::read_to_string(observed)?, target.to_string());
+    assert_eq!(&*swipes.borrow(), &[LogicalDirection::Next]);
+    assert_eq!(
+        std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
+        claims
+    );
+    assert_eq!(
+        ledger.expected(
+            Namespace::Conversation,
+            Ledger::binding_id(document, target)
+        )?,
+        before
+    );
+    assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
     Ok(())
 }
 

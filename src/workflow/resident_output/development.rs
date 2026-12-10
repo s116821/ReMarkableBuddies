@@ -282,7 +282,10 @@ enum NewPageEvidence<'a> {
         allow_unwritten: bool,
     },
     #[cfg(feature = "installed-resident-output")]
-    LiveStockBlank(String),
+    LiveStockBlank {
+        revision: String,
+        operation: Uuid,
+    },
     Recovered(
         &'a crate::workflow::resident_client::HistoricalAttempt,
         String,
@@ -630,6 +633,34 @@ impl NativeOutputBackend {
             .context("saved notebook page table absent")
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn notebook_page_deleted(
+        saved: &[u8],
+        source: &ReaderFacts,
+        target: Uuid,
+    ) -> Result<bool> {
+        let content = crate::config::inspection::strict_json(saved)?;
+        if content["fileType"] != "notebook"
+            || source_page::ordinary_page(&content, source, true)?
+                != Some(source_page::OrdinaryPage::Notebook)
+        {
+            return Ok(false);
+        }
+        let target = target.to_string();
+        let entries = content["cPages"]["pages"]
+            .as_array()
+            .context("saved notebook pages absent")?;
+        let mut matching = entries.iter().filter(|entry| {
+            entry["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(&target))
+        });
+        Ok(matching
+            .next()
+            .is_some_and(|entry| entry["deleted"]["value"] == true)
+            && matching.next().is_none())
+    }
+
     fn blank_notebook_revision(
         root: &Path,
         facts: &ReaderFacts,
@@ -912,9 +943,12 @@ impl NativeOutputBackend {
             NewPageEvidence::Recovered(attempt, _) => Some(*attempt),
             _ => None,
         };
-        let operation = recovery.map_or_else(Uuid::new_v4, |attempt| {
-            stored(attempt.request.frame().operation.0)
-        });
+        let operation = match &evidence {
+            NewPageEvidence::Recovered(attempt, _) => stored(attempt.request.frame().operation.0),
+            #[cfg(feature = "installed-resident-output")]
+            NewPageEvidence::LiveStockBlank { operation, .. } => *operation,
+            NewPageEvidence::Saved { .. } => Uuid::new_v4(),
+        };
         let runtime = self.runtime.as_ref().unwrap();
         let insertion_source = recovery
             .map(|attempt| {
@@ -957,7 +991,7 @@ impl NativeOutputBackend {
                 (revision, false)
             }
             #[cfg(feature = "installed-resident-output")]
-            NewPageEvidence::LiveStockBlank(revision) => (revision, true),
+            NewPageEvidence::LiveStockBlank { revision, .. } => (revision, true),
             NewPageEvidence::Saved {
                 allow_unwritten: true,
             } if new
@@ -1087,24 +1121,27 @@ impl ResidentOutputBackend for NativeOutputBackend {
         ledger: &Ledger,
         conversation: Uuid,
         target: &ReaderFacts,
-        stock_capture: Option<&[u8]>,
+        stock_capture: Option<(&[u8], Uuid)>,
     ) -> Result<()> {
         self.pin.current()?;
-        let evidence = if let Some(pixels) = stock_capture {
+        let evidence = if let Some((pixels, operation)) = stock_capture {
             ensure!(
                 self.uses_stock_notebook_navigation()?
                     && self.pin.new_page_display() == DisplayFormat::Unified,
                 "live stock Blank page requires installed unified notebook output"
             );
-            NewPageEvidence::LiveStockBlank(Self::live_stock_revision(
-                Path::new(NATIVE_ROOT),
-                self.original
-                    .as_ref()
-                    .context("stock source unavailable at binding")?,
-                target,
-                (0, 0),
-                pixels,
-            )?)
+            NewPageEvidence::LiveStockBlank {
+                revision: Self::live_stock_revision(
+                    Path::new(NATIVE_ROOT),
+                    self.original
+                        .as_ref()
+                        .context("stock source unavailable at binding")?,
+                    target,
+                    (0, 0),
+                    pixels,
+                )?,
+                operation,
+            }
         } else {
             NewPageEvidence::Saved {
                 allow_unwritten: true,
@@ -1547,15 +1584,22 @@ impl ResidentOutputBackend for NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn confirms_notebook_page_deleted(&self, source: &ReaderFacts, target: Uuid) -> Result<bool> {
+        let saved = Self::saved_page_table(Path::new(NATIVE_ROOT), source, (0, 0))?;
+        Self::notebook_page_deleted(&saved, source, target)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn append_stock_notebook(
         &mut self,
         input: RequestInput,
         source: &ReaderFacts,
         data: &std::path::Path,
+        after_deleted: Option<Uuid>,
         runtime: &RuntimeIdentity,
         end: Instant,
         observation: &mut dyn StockNotebookObservation,
-    ) -> Result<(RequestInput, remarkable_open_sdk::Uuid)> {
+    ) -> Result<(RequestInput, remarkable_open_sdk::Uuid, Uuid)> {
         ensure!(
             matches!(self.pin.as_ref(), OutputPin::Installed(_))
                 && self.runtime.as_ref() == Some(runtime),
@@ -1568,11 +1612,18 @@ impl ResidentOutputBackend for NativeOutputBackend {
         );
         let (path, before, source_digest) =
             Self::stock_source_scene(Path::new(NATIVE_ROOT), source, (0, 0))?;
+        if let Some(prior) = after_deleted {
+            if !self.confirms_notebook_page_deleted(source, prior)? {
+                return Err(anyhow::anyhow!("stock predecessor deletion changed")
+                    .context(StockSwipeBeforeDispatch));
+            }
+        }
         let selected = crate::device::stock_notebook::append(
             input,
             source,
             data,
             &source_digest,
+            after_deleted,
             end,
             observation,
             |input, observation, claim| {

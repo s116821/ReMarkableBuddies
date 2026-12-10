@@ -299,7 +299,7 @@ struct PlacedOutput {
     #[cfg(feature = "installed-resident-output")]
     recovered: bool,
     #[cfg(feature = "installed-resident-output")]
-    stock_append: bool,
+    stock_append: Option<crate::storage::Uuid>,
 }
 
 // A request-local binding to the page already opened, never a live write lease.
@@ -1327,12 +1327,123 @@ enum InsertionFence {
     Recover(Box<super::resident_client::HistoricalAttempt>),
 }
 
+#[cfg(feature = "installed-resident-output")]
+fn replacement_conversation_id(
+    conversation: crate::storage::Uuid,
+    page: crate::storage::Uuid,
+) -> crate::storage::Uuid {
+    crate::writer::stage(
+        conversation,
+        &format!("deleted-buddy-page-conversation:{page}"),
+    )
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn matches_native_binding(
+    receipt: &crate::conversation::BindingReceipt,
+    attempt: &super::resident_client::HistoricalAttempt,
+) -> bool {
+    let Some(insertion) = attempt.possible_insertion() else {
+        return false;
+    };
+    let source = insertion.source.page();
+    let stored = |id: Uuid| crate::storage::Uuid::from_bytes(*id.as_bytes());
+    matches!(&attempt.reply, Some(Reply::InsertionObserved { target, after_order })
+        if attempt.conversation == receipt.conversation
+            && stored(source.document) == receipt.source.document
+            && stored(source.page) == receipt.source.page
+            && stored(target.document) == receipt.observed_document
+            && stored(target.page) == receipt.observed_page
+            && insertion.target == target.page
+            && insertion.source.order().iter().copied().map(stored)
+                .eq(receipt.expected_order.iter().copied())
+            && after_order.iter().copied().map(stored)
+                .eq(receipt.observed_order.iter().copied()))
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn fresh_opening_conversation(
+    ledger: &crate::conversation::Ledger,
+    backend: &dyn super::resident_output::ResidentOutputBackend,
+    source: &ReaderFacts,
+    mut conversation: crate::storage::Uuid,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<(crate::storage::Uuid, Option<crate::storage::Uuid>)> {
+    use crate::{
+        device::stock_notebook::retained_operation,
+        storage::{Namespace, Uuid as StoredUuid},
+    };
+
+    let document = StoredUuid::from_bytes(*source.page().document.as_bytes());
+    let source_page = StoredUuid::from_bytes(*source.page().page.as_bytes());
+    let mut previous = None;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        progress()?;
+        let marker = retained_operation(&ledger.store().paths.data, source, previous)?;
+        if ledger
+            .expected(Namespace::Conversation, conversation)?
+            .0
+            .is_empty()
+        {
+            ensure!(marker.is_none(), "stock append was already attempted");
+            return Ok((conversation, previous));
+        }
+        let Some(receipt) = ledger.retained_installed_binding(conversation)? else {
+            ensure!(marker.is_none(), "stock append was already attempted");
+            return Ok((conversation, previous));
+        };
+        let target = receipt.observed_page;
+        ensure!(
+            receipt.acquisition.is_inserted()
+                && receipt.source.document == document
+                && receipt.observed_document == document
+                && receipt.source.page == source_page
+                && !source
+                    .order()
+                    .iter()
+                    .any(|page| page.as_bytes() == target.as_bytes())
+                && seen.insert(target),
+            "prior Buddy page may still exist or its binding does not match"
+        );
+        // Legacy claims and generic insertion receipts cannot be joined by source
+        // identity alone. A separate SDK journal may no longer be available.
+        if let Some(marker) = marker {
+            ensure!(
+                marker == Some(receipt.operation)
+                    && receipt.expected_order.last() == Some(&source_page)
+                    && receipt
+                        .observed_order
+                        .strip_prefix(receipt.expected_order.as_slice())
+                        == Some(&[target]),
+                "historical stock append claim has no matching binding"
+            );
+        } else {
+            ensure!(
+                super::resident_client::attempts(ledger.store())?
+                    .iter()
+                    .any(|attempt| matches_native_binding(&receipt, attempt)),
+                "historical native insertion has no matching acknowledgment"
+            );
+        }
+        ensure!(
+            backend.confirms_notebook_page_deleted(source, target)?,
+            "deletion of the prior Buddy page could not be verified"
+        );
+        previous = Some(target);
+        conversation = replacement_conversation_id(conversation, target);
+    }
+}
+
 fn unsettled_output_insertion(
     ledger: &crate::conversation::Ledger,
     facts: &remarkable_open_sdk::native_adapter::ReaderFacts,
     conversation: crate::storage::Uuid,
     reader_boot: Option<Uuid>,
     _opening_runtime: Option<&RuntimeIdentity>,
+    #[cfg(feature = "installed-resident-output")] opening_backend: Option<
+        &dyn super::resident_output::ResidentOutputBackend,
+    >,
 ) -> Result<Option<InsertionFence>> {
     use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
     use crate::storage::Uuid as StoredUuid;
@@ -1371,6 +1482,24 @@ fn unsettled_output_insertion(
             return Ok(Some(InsertionFence::Blocked(insertion.target)));
         };
         if !adjacent {
+            #[cfg(feature = "installed-resident-output")]
+            if let Some(backend) = opening_backend {
+                if source == page
+                    && !facts.order().contains(&insertion.target)
+                    && ledger
+                        .retained_installed_binding(attempt.conversation)?
+                        .is_some_and(|receipt| {
+                            receipt.acquisition.is_inserted()
+                                && matches_native_binding(&receipt, &attempt)
+                        })
+                    && backend.confirms_notebook_page_deleted(
+                        facts,
+                        StoredUuid::from_bytes(*insertion.target.as_bytes()),
+                    )?
+                {
+                    continue;
+                }
+            }
             return Ok(Some(InsertionFence::Blocked(insertion.target)));
         }
         let target = StoredUuid::from_bytes(*insertion.target.as_bytes());
@@ -1760,8 +1889,11 @@ impl ResidentSourceOwner {
             )?
             .map_err(|outcome| anyhow::anyhow!("Buddy page opening: {outcome:?}"))?;
         if placement.newly_created {
-            let stock_capture = if placement.stock_append {
-                Some(self.output_capture(health, &placement.target, end)?)
+            let stock_capture = if let Some(operation) = placement.stock_append {
+                Some((
+                    self.output_capture(health, &placement.target, end)?,
+                    operation,
+                ))
             } else {
                 None
             };
@@ -1770,9 +1902,11 @@ impl ResidentSourceOwner {
             admitted_progress(end, || self.captured_progress(health))?;
             backend.bind_opened_page(
                 ledger,
-                conversation,
+                placement.conversation,
                 &placement.target,
-                stock_capture.as_ref().map(|capture| capture.png()),
+                stock_capture
+                    .as_ref()
+                    .map(|(capture, operation)| (capture.png(), *operation)),
             )?;
         }
         // Only the retained handwritten source can continue without the foreground.
@@ -2154,6 +2288,8 @@ impl ResidentSourceOwner {
             conversation,
             reader_boot,
             (recover_confirmed && association.is_none()).then_some(&runtime),
+            #[cfg(feature = "installed-resident-output")]
+            recover_confirmed.then_some(&*backend),
         )?;
         let recovering = match fence {
             Some(InsertionFence::Blocked(target)) => {
@@ -2168,6 +2304,19 @@ impl ResidentSourceOwner {
         };
         #[cfg(not(feature = "installed-resident-output"))]
         let _: Option<()> = recovering;
+        #[cfg(feature = "installed-resident-output")]
+        let (conversation, after_deleted) = if recovering.is_none()
+            && recover_confirmed
+            && association.is_none()
+            && (!backend.uses_stock_notebook_navigation()?
+                || fresh.order().last() == Some(&fresh.page().page))
+        {
+            fresh_opening_conversation(ledger, backend, &fresh, conversation, &mut || {
+                admitted_progress(end, || self.progress(health))
+            })?
+        } else {
+            (conversation, None)
+        };
         #[cfg(feature = "installed-resident-output")]
         let conversation = if let Some(attempt) = &recovering {
             attempt.conversation
@@ -2273,7 +2422,7 @@ impl ResidentSourceOwner {
                 newly_created: false,
                 conversation,
                 recovered: true,
-                stock_append: false,
+                stock_append: None,
             }));
         }
         let mut newly_created = false;
@@ -2385,10 +2534,11 @@ impl ResidentSourceOwner {
                     before_effect()?;
                     admitted_progress(end, || self.progress(health))?;
                     let input = self.input.take().context("stock navigation guard absent")?;
-                    let (input, target) = match backend.append_stock_notebook(
+                    let (input, target, operation) = match backend.append_stock_notebook(
                         input,
                         &original,
                         &ledger.store().paths.data,
+                        after_deleted,
                         &runtime,
                         end,
                         &mut StockNotebookRequest {
@@ -2429,7 +2579,7 @@ impl ResidentSourceOwner {
                         newly_created: true,
                         conversation,
                         recovered: false,
-                        stock_append: true,
+                        stock_append: Some(operation),
                     }));
                 }
                 let target = Uuid::parse(&uuid::Uuid::new_v4().to_string()).expect("OS UUID");
@@ -2438,6 +2588,13 @@ impl ResidentSourceOwner {
                     target,
                 };
                 let after_order = insertion.expected_after_order();
+                #[cfg(feature = "installed-resident-output")]
+                if let Some(prior) = after_deleted {
+                    ensure!(
+                        backend.confirms_notebook_page_deleted(&original, prior)?,
+                        "prior Buddy page deletion changed"
+                    );
+                }
                 // Existing resident_client persists canonical intent and uncertainty
                 // before dispatch; a refusal/error never dispatches a replacement.
                 before_effect()?;
@@ -2515,7 +2672,7 @@ impl ResidentSourceOwner {
             #[cfg(feature = "installed-resident-output")]
             recovered: false,
             #[cfg(feature = "installed-resident-output")]
-            stock_append: false,
+            stock_append: None,
         }))
     }
 
@@ -4465,6 +4622,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         reject_stock_neighbor: bool,
         #[cfg(feature = "installed-resident-output")]
+        ordinary_neighbor: bool,
+        #[cfg(feature = "installed-resident-output")]
         stock_content_after_append: Option<(PathBuf, Vec<u8>)>,
         #[cfg(feature = "installed-resident-output")]
         unwritten_scene_root: Option<PathBuf>,
@@ -4670,7 +4829,7 @@ pub(crate) mod tests {
             conversation: ConversationId,
             target: &ReaderFacts,
             attempt: Option<&super::super::resident_client::HistoricalAttempt>,
-            stock_capture: Option<&[u8]>,
+            stock_capture: Option<(&[u8], ConversationId)>,
         ) -> Result<()> {
             use crate::conversation::{
                 BindingAcquisition, BindingReceipt, ExpectedHeads, SourceObservation,
@@ -4680,14 +4839,18 @@ pub(crate) mod tests {
                 .as_ref()
                 .context("fixture source absent")?;
             let stored = |uuid: Uuid| ConversationId::from_bytes(*uuid.as_bytes());
-            let operation = attempt.map_or_else(ConversationId::new_v4, |attempt| {
-                stored(attempt.request.frame().operation.0)
-            });
+            let operation = if let Some((_, operation)) = stock_capture {
+                operation
+            } else {
+                attempt.map_or_else(ConversationId::new_v4, |attempt| {
+                    stored(attempt.request.frame().operation.0)
+                })
+            };
             let fingerprint = attempt.map_or_else(
                 || "open-before-model-fixture".into(),
                 |attempt| crate::storage::digest(attempt.request.encoded()),
             );
-            let persisted_revision = if let Some(capture) = stock_capture {
+            let persisted_revision = if let Some((capture, _)) = stock_capture {
                 let root = self
                     .ordinary_source_fixture
                     .as_ref()
@@ -4862,7 +5025,7 @@ pub(crate) mod tests {
             ledger: &Ledger,
             conversation: ConversationId,
             target: &ReaderFacts,
-            stock_capture: Option<&[u8]>,
+            stock_capture: Option<(&[u8], ConversationId)>,
         ) -> Result<()> {
             self.bind_fixture_page(ledger, conversation, target, None, stock_capture)
         }
@@ -5007,7 +5170,7 @@ pub(crate) mod tests {
                 if self.reject_stock_neighbor {
                     return Ok(PageUse::Unresolved);
                 }
-                if self.stock_navigation.is_some()
+                if (self.stock_navigation.is_some() || self.ordinary_neighbor)
                     && !matches!(
                         _ledger.inspect_page_association(
                             conversation,
@@ -5048,18 +5211,37 @@ pub(crate) mod tests {
         }
 
         #[cfg(feature = "installed-resident-output")]
+        fn confirms_notebook_page_deleted(
+            &self,
+            source: &ReaderFacts,
+            target: ConversationId,
+        ) -> Result<bool> {
+            let root = self
+                .ordinary_source_fixture
+                .as_ref()
+                .context("fixture notebook absent")?;
+            let saved = std::fs::read(root.join(format!("{}.content", source.page().document)))?;
+            super::super::resident_output::development::NativeOutputBackend::notebook_page_deleted(
+                &saved, source, target,
+            )
+        }
+
+        #[cfg(feature = "installed-resident-output")]
         fn append_stock_notebook(
             &mut self,
             input: RequestInput,
             source: &ReaderFacts,
-            _: &std::path::Path,
+            data: &std::path::Path,
+            after_deleted: Option<ConversationId>,
             _: &RuntimeIdentity,
             _: Instant,
             observation: &mut dyn super::super::resident_output::StockNotebookObservation,
-        ) -> Result<(RequestInput, Uuid)> {
+        ) -> Result<(RequestInput, Uuid, ConversationId)> {
             observation.progress()?;
             let probe = self.stock_notebook_page.as_ref().unwrap();
             assert_eq!(source, &self.early_source.as_ref().unwrap().0);
+            let operation =
+                crate::device::stock_notebook::fixture_dispatch_claim(data, source, after_deleted)?;
             if let Some(order) = &probe.observed_order {
                 if let Some((path, content)) = &self.stock_content_after_append {
                     std::fs::write(path, content)?;
@@ -5072,7 +5254,7 @@ pub(crate) mod tests {
                     ))?,
                 )?;
             }
-            Ok((input, probe.target))
+            Ok((input, probe.target, operation))
         }
 
         #[cfg(feature = "installed-resident-output")]

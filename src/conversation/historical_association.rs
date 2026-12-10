@@ -1,6 +1,8 @@
 //! Atomic historical association facts, never current native effect permission.
 use super::{BindingAcquisition, BindingReceipt, IncompleteStore, Ledger, Record};
 use crate::storage::{Kind, Namespace, Uuid, MAX_ITEMS};
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+use anyhow::Context;
 use anyhow::{ensure, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +101,70 @@ pub enum HistoricalPageAssociationInspection {
 }
 
 impl Ledger {
+    /// Acknowledged local binding evidence survives logical history removal.
+    /// This read supplies no current page association or conversation context.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn retained_installed_binding(
+        &self,
+        conversation: Uuid,
+    ) -> Result<Option<BindingReceipt>> {
+        self.complete_store()?;
+        let identity = conversation.to_string();
+        let retained =
+            self.store
+                .snapshot_revisions_matching(&[Namespace::Conversation], 2, |record| {
+                    record.payload["record_kind"] == "binding"
+                        && record.payload["record"]["conversation"] == identity
+                })?;
+        let original = match retained.as_slice() {
+            [] => return Ok(None),
+            [original] => original,
+            _ => anyhow::bail!("multiple retained conversation bindings"),
+        };
+        let Record::Binding(binding) = Self::decode(original)? else {
+            anyhow::bail!("retained binding variant mismatch");
+        };
+        let receipt = binding.receipt;
+        Self::validate_binding_receipt(&receipt)?;
+        ensure!(
+            original.actor_id == self.store.actor_id
+                && receipt.evidence_origin == "installed-native-guarded-v1"
+                && receipt.conversation == conversation
+                && binding.id == Self::binding_id(receipt.observed_document, receipt.observed_page)
+                && original.record_id == binding.id,
+            "retained binding lacks exact local installed evidence"
+        );
+        let applied = self
+            .replay(receipt.operation, &Self::fingerprint(&("bind", &receipt))?)?
+            .context("retained binding has no original acknowledgment")?;
+        ensure!(
+            applied.historical.conversation == conversation
+                && applied.historical.binding == Some(binding.id)
+                && applied.historical.records.contains(&binding.id),
+            "retained binding acknowledgment belongs to another page"
+        );
+        match (
+            applied.current_root.as_slice(),
+            applied.current_binding.as_slice(),
+        ) {
+            ([root], [head])
+                if root.kind == Kind::Tombstone
+                    && head.kind == Kind::Tombstone
+                    && head.parents == [original.revision_id].into_iter().collect() => {}
+            ([root], [head])
+                if root.kind == Kind::Value && head.revision_id == original.revision_id =>
+            {
+                ensure!(
+                    matches!(Self::decode(root)?, Record::Root(root)
+                        if root.id == conversation && root.binding == Some(binding.id)),
+                    "retained binding root changed"
+                );
+            }
+            _ => anyhow::bail!("retained binding heads are unresolved"),
+        }
+        Ok(Some(receipt))
+    }
+
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn notebook_page_associations(
         &self,
