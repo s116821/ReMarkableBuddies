@@ -4764,6 +4764,7 @@ fn check_ordinary_submissions(
         let staged_question = saved_readback.is_some()
             && submission == Submission::Reader
             && (failure.is_none()
+                || reopens_replacement
                 || upgraded_binding.is_some()
                 || matches!(failure, Some(SubmissionFailure::Provider(1))));
         let disabled_reader = submission == Submission::Reader && !reader_enabled;
