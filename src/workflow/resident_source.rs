@@ -4959,32 +4959,37 @@ pub(crate) mod tests {
                 .as_ref()
                 .filter(|fixture| !fixture.writes.borrow().is_empty())
             {
-                let saved = fixture
-                    .saved
-                    .as_ref()
-                    .context("successful fixture output lacked a save")?;
-                assert!(
-                    workflow
+                if let Some(saved) = &fixture.saved {
+                    assert!(
+                        workflow
+                            .resident_source
+                            .as_ref()
+                            .unwrap()
+                            .reader_save
+                            .is_some(),
+                        "finalization claimed an unsaved reply"
+                    );
+                    wait_for_release_using(&mut workflow, |progress| {
+                        saved.replace(fixture.writes.borrow().clone());
+                        progress()
+                    })?;
+                    assert!(
+                        workflow
+                            .resident_source
+                            .as_ref()
+                            .unwrap()
+                            .reader_save
+                            .is_none(),
+                        "idle save was not consumed"
+                    );
+                } else {
+                    assert!(workflow
                         .resident_source
                         .as_ref()
                         .unwrap()
                         .reader_save
-                        .is_some(),
-                    "finalization claimed an unsaved reply"
-                );
-                wait_for_release_using(&mut workflow, |progress| {
-                    saved.replace(fixture.writes.borrow().clone());
-                    progress()
-                })?;
-                assert!(
-                    workflow
-                        .resident_source
-                        .as_ref()
-                        .unwrap()
-                        .reader_save
-                        .is_none(),
-                    "idle save was not consumed"
-                );
+                        .is_none());
+                }
             }
         }
         if observe_after_navigation {
@@ -5820,7 +5825,7 @@ pub(crate) mod tests {
             runtime: &RuntimeIdentity,
             target: &ReaderFacts,
             binding: &crate::conversation::BindingReceipt,
-            _text: ResidentOutputText<'_>,
+            text: ResidentOutputText<'_>,
         ) -> Result<Option<crate::workflow::resident_output::SelectedFirstRenderer>> {
             let Some(fixture) = &self.selected_first_answer else {
                 return Ok(None);
@@ -5842,7 +5847,9 @@ pub(crate) mod tests {
                             pages: None,
                             target: target.page(),
                         },
-                        lose_ack: fixture.saved.is_none(),
+                        // A terminal clarification has no answer-save watcher.
+                        lose_ack: fixture.saved.is_none()
+                            && !matches!(text, ResidentOutputText::Plain(_)),
                         scene: scene.clone(),
                         depart: fixture.depart_during_question.then(|| {
                             self.successor

@@ -101,7 +101,7 @@ const SOURCE_SUBJECT_PROMPT: &str = "For this request, include one additional he
 
 /// Reader proposal before independent question verification.
 pub(super) struct AnalysisResult {
-    question: String,
+    pub(super) question: String,
     answer: String,
     _question_box: Option<BoundingBox>,
     selection: ReaderSelection,
@@ -194,6 +194,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         policy: crate::storage::sync::selected::ReaderPreferences,
         reading: super::selected_resident_reader::bound::BoundReading,
     ) -> Result<()> {
+        use super::selected_resident_reader::bound::BoundAnalysis;
+
         let mut attempt = Attempt::prepare_resident(
             &self.ledger,
             &self.workflow,
@@ -202,20 +204,66 @@ impl<M: LLMEngine> Orchestrator<M> {
             policy,
             crate::storage::sync::selected::ReaderPhase::Result,
         )?;
-        let (result, history, context, first_answer) = reading.into_parts();
-        attempt.accept_bound_interpretation(result.question.clone(), context)?;
+        let (analysis, history, context, first_answer) = reading.into_parts();
+        attempt.accept_bound_interpretation(analysis.question().to_owned(), context)?;
         self.selected_first_answer = first_answer;
-        let result = self.run_prepared_with(&mut attempt, Some((result, history)));
+        let result = match analysis {
+            BoundAnalysis::Answer(result) => {
+                self.run_prepared_with(&mut attempt, Some((result, history)))
+            }
+            BoundAnalysis::MarkedOnly(question) => {
+                // A readable question with no usable target has no answer to
+                // generate. Keep the original Capture/Interpret and present
+                // only on a newly opened page that already owns first output.
+                (|| {
+                    attempt.interpret_with_selection(&self.ledger, &question, None)?;
+                    if let Some(page) = self.selected_first_answer.take() {
+                        let selected = attempt.selected_first_answer()?;
+                        let clarification = selected.retain_first_request_failure(
+                            &page.binding,
+                            AttemptReason::UnclearRequest,
+                        )?;
+                        let (policy, admission) = selected.first_output_admission()?;
+                        if super::selected_resident_reader::feedback::present(
+                            &mut self.workflow,
+                            policy,
+                            admission,
+                            page,
+                            clarification,
+                        )
+                        .is_err()
+                        {
+                            log::debug!(
+                                "Selected Reader clarification retained without page output"
+                            );
+                        }
+                    }
+                    Ok(())
+                })()
+            }
+        };
         self.selected_first_answer = None;
         result
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(super) fn validate_bound_reading(text: &str) -> Result<AnalysisResult> {
+    pub(super) fn validate_bound_reading(
+        text: &str,
+    ) -> Result<super::selected_resident_reader::bound::BoundAnalysis> {
+        use super::selected_resident_reader::bound::BoundAnalysis;
         use anyhow::Context as _;
 
         let separator =
             Self::analysis_separator(text).context("bound Reader question header absent")?;
+        if text[separator + 3..]
+            .trim()
+            .strip_prefix("ANSWER:")
+            .is_some_and(|answer| answer.trim().eq_ignore_ascii_case("NONE"))
+        {
+            let marked = Self::parse_marked_fragment(text)
+                .context("bound Reader marked question unavailable")?;
+            return Ok(BoundAnalysis::MarkedOnly(marked.text));
+        }
         let header = super::reader_intent::parse_ordinary_pdf_header(&text[..separator])?;
         let result =
             Self::parse_analysis_response(text).context("bound Reader question unavailable")?;
@@ -228,7 +276,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .is_some_and(|bounds| (0..1024).contains(&bounds.y) && bounds.height > 0),
             "bound Reader interpretation unclear"
         );
-        Ok(result)
+        Ok(BoundAnalysis::Answer(result))
     }
 
     #[cfg(target_os = "linux")]
