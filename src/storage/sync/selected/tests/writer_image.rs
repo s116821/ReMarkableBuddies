@@ -1153,6 +1153,37 @@ fn shared_reader_fixture() -> Result<SharedReaderFixture> {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
+    check_installed_selected_first_page(None)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstRecognitionTiming {
+    CrossAcquisition,
+    ExpireParent,
+    ChangeTarget,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_uses_the_original_parent_after_recognition() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::CrossAcquisition))
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ExpireParent))
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_rejects_a_changed_target_after_recognition() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget))
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
 
     struct ReaderModel {
@@ -1160,6 +1191,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         calls: std::rc::Rc<std::cell::Cell<usize>>,
         selected: std::rc::Rc<std::cell::Cell<Option<Uuid>>>,
         follow_up: bool,
+        recognition_timing: Option<(FirstRecognitionTiming, Instant)>,
         prior_outcome: Outcome,
         first_question_output: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
         parts: Vec<String>,
@@ -1234,6 +1266,34 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 self.calls.set(call + 1);
                 Ok(())
             })?;
+            if let Some((timing, acquisition)) = self.recognition_timing {
+                let start = acquisition - Duration::from_secs(5);
+                eprintln!(
+                    "{timing:?}: provider handoff {} at {:?}",
+                    call + 1,
+                    start.elapsed()
+                );
+                if call == 0 {
+                    assert!(
+                        Instant::now() < acquisition,
+                        "first handoff was already late"
+                    );
+                    std::thread::sleep(acquisition.saturating_duration_since(Instant::now()));
+                    assert!(Instant::now() >= acquisition);
+                    if timing == FirstRecognitionTiming::ChangeTarget {
+                        std::fs::write(
+                            self.observation
+                                .with_file_name("returned-to-insertion-source"),
+                            [],
+                        )?;
+                    }
+                }
+                eprintln!(
+                    "{timing:?}: provider reply {} at {:?}",
+                    call + 1,
+                    start.elapsed()
+                );
+            }
             let answer = if self.follow_up { "8" } else { "4" };
             Ok(match call {
                 0 => {
@@ -1271,7 +1331,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     for follow_up in [false, true] {
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
-        let (policy, token) = ReaderPreferences::from_binding(
+        let (mut policy, token) = ReaderPreferences::from_binding(
             store.clone(),
             path.clone(),
             &reader,
@@ -1279,8 +1339,17 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             group_binding.clone(),
             |_| panic!("unexpected transport"),
         )?;
+        let recognition_timing = timing.map(|timing| {
+            let parent = if timing == FirstRecognitionTiming::ExpireParent {
+                Duration::from_secs(5)
+            } else {
+                policy.deadline().saturating_duration_since(Instant::now())
+            };
+            policy.cap_fixture_windows(Duration::from_secs(5), parent);
+            (timing, policy.acquisition_deadline())
+        });
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        crate::workflow::bound_writer_fixture_using(
+        let result = crate::workflow::bound_writer_fixture_using(
             reader,
             policy,
             token,
@@ -1296,12 +1365,55 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 calls: calls.clone(),
                 selected: observed.clone(),
                 follow_up,
+                recognition_timing,
                 prior_outcome: Outcome::Completed,
                 first_question_output: (!follow_up).then(|| visible.clone()),
                 parts: Vec::new(),
             },
-        )
-        .with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
+        );
+        if let Some((timing, acquisition)) = recognition_timing {
+            eprintln!(
+                "{timing:?}: request ended at {:?}, provider calls {}",
+                (acquisition - Duration::from_secs(5)).elapsed(),
+                calls.get()
+            );
+        }
+        if matches!(
+            timing,
+            Some(FirstRecognitionTiming::ExpireParent | FirstRecognitionTiming::ChangeTarget)
+        ) {
+            let error = result.expect_err("invalid recognition response was accepted");
+            let expected = if timing == Some(FirstRecognitionTiming::ExpireParent) {
+                "expired"
+            } else {
+                "resident output source/order changed"
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(
+                calls.get(),
+                1,
+                "only the first interpretation was submitted"
+            );
+            assert!(visible.borrow().is_empty());
+            let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+            let conversation = snapshot
+                .selected_records
+                .iter()
+                .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                    Record::Binding(binding) if binding.receipt.source.page == source => {
+                        Some(binding.conversation)
+                    }
+                    _ => None,
+                })
+                .context("inserted shared binding absent")?;
+            let records =
+                SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
+            assert!(!records
+                .iter()
+                .any(|record| matches!(record, Record::Turn(_))));
+            return Ok(());
+        }
+        result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
         assert_eq!(calls.get(), 2);
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let binding = snapshot
@@ -1394,6 +1506,9 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                     "\nA: 4\n"
                 ]
             );
+            if timing.is_some() {
+                return Ok(());
+            }
             original = Some(binding.conversation);
             pages.push(target);
             let paths = store.paths.clone();
@@ -1458,6 +1573,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             calls: calls.clone(),
             selected: middle_observed.clone(),
             follow_up: false,
+            recognition_timing: None,
             prior_outcome: Outcome::Completed,
             first_question_output: None,
             parts: Vec::new(),
@@ -1509,6 +1625,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 calls: calls.clone(),
                 selected: observed.clone(),
                 follow_up: false,
+                recognition_timing: None,
                 prior_outcome: Outcome::Completed,
                 first_question_output: None,
                 parts: Vec::new(),
@@ -1575,6 +1692,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             calls: calls.clone(),
             selected: selected.clone(),
             follow_up: false,
+            recognition_timing: None,
             prior_outcome: Outcome::Completed,
             first_question_output: None,
             parts: Vec::new(),
@@ -1623,6 +1741,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             calls: calls.clone(),
             selected: selected.clone(),
             follow_up: false,
+            recognition_timing: None,
             prior_outcome: Outcome::Completed,
             first_question_output: None,
             parts: Vec::new(),
@@ -1661,6 +1780,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         calls: calls.clone(),
         selected: selected.clone(),
         follow_up: false,
+        recognition_timing: None,
         prior_outcome: Outcome::Completed,
         first_question_output: None,
         parts: Vec::new(),

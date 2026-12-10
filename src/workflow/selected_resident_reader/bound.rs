@@ -355,6 +355,8 @@ impl Opened {
                     .transpose()?;
                 policy.verify_locked(store, reader, token, &mut reads)?;
                 self.check_target(&mut workflow.borrow_mut(), policy.acquisition_deadline())?;
+                policy.require_acquisition_time()?;
+                workflow.borrow_mut().deliver_reader_acquisition()?;
                 send()?;
                 submitted.set(true);
                 Ok(())
@@ -451,10 +453,11 @@ impl Opened {
     ) -> Result<(SelectionToken, ResidentPreparedAcknowledgment)> {
         let token = self.binding.selection();
         let [catalog, preference] = policy.gates();
-        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        let mut reads = policy.reads(ReaderPhase::Result)?;
         SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
             policy.verify_locked(store, reader, token, &mut reads)?;
-            self.check_target(workflow, policy.acquisition_deadline())?;
+            self.check_target(workflow, policy.deadline())?;
+            policy.require_result_time()?;
             ResidentPrepared::new_bound(
                 store,
                 token,
