@@ -2256,10 +2256,10 @@ impl ResidentSourceOwner {
                 exact(&observed, &original)?;
                 #[cfg(feature = "installed-resident-output")]
                 if backend.uses_stock_notebook_navigation()? {
-                    // Stock append can only open the answer page for this
-                    // captured Reader question at the end of a one-page notebook.
-                    // An uncertain result never falls back to resident insertion.
-                    if !recover_confirmed || original.order() != [original.page().page] {
+                    // Stock append is only for a captured Reader question on the final
+                    // page. An uncertain result never falls back to resident insertion.
+                    if !recover_confirmed || original.order().last() != Some(&original.page().page)
+                    {
                         return Ok(Err(Outcome::Unavailable));
                     }
                     before_effect()?;
@@ -2295,7 +2295,11 @@ impl ResidentSourceOwner {
                             document: original.page().document,
                             page: target,
                         },
-                        vec![original.page().page, target],
+                        InsertAfter {
+                            source: original.clone(),
+                            target,
+                        }
+                        .expected_after_order(),
                     )
                     .map_err(|error| anyhow::anyhow!("stock target facts: {error:?}"))?;
                     exact(&self.output_observe(health, end)?, &expected)?;
@@ -4257,7 +4261,7 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         ordinary_source_fixture: Option<PathBuf>,
         #[cfg(feature = "installed-resident-output")]
-        stock_notebook_page: Option<(PathBuf, Uuid, bool)>,
+        stock_notebook_page: Option<StockNotebookProbe>,
         #[cfg(feature = "installed-resident-output")]
         stock_navigation: Option<Rc<RefCell<Vec<LogicalDirection>>>>,
         #[cfg(feature = "installed-resident-output")]
@@ -4270,6 +4274,13 @@ pub(crate) mod tests {
         first_scene_save: Option<shared_source_submission::FirstSceneSave>,
         #[cfg(feature = "installed-resident-output")]
         leave_on_recovery_rejection: Option<(PathBuf, [ConversationId; 2])>,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    struct StockNotebookProbe {
+        selection: PathBuf,
+        target: Uuid,
+        observed_order: Option<Vec<Uuid>>,
     }
 
     struct SuccessorProbe {
@@ -4833,15 +4844,21 @@ pub(crate) mod tests {
             observation: &mut dyn super::super::resident_output::StockNotebookObservation,
         ) -> Result<(RequestInput, Uuid)> {
             observation.progress()?;
-            let (selection, page, observed) = self.stock_notebook_page.as_ref().unwrap();
+            let probe = self.stock_notebook_page.as_ref().unwrap();
             assert_eq!(source, &self.early_source.as_ref().unwrap().0);
-            if *observed {
+            if let Some(order) = &probe.observed_order {
                 if let Some((path, content)) = &self.stock_content_after_append {
                     std::fs::write(path, content)?;
                 }
-                std::fs::write(selection, page.to_string())?;
+                std::fs::write(
+                    &probe.selection,
+                    serde_json::to_vec(&(
+                        probe.target.to_string(),
+                        order.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    ))?,
+                )?;
             }
-            Ok((input, *page))
+            Ok((input, probe.target))
         }
 
         #[cfg(feature = "installed-resident-output")]

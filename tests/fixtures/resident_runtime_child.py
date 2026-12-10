@@ -130,8 +130,9 @@ def current_source_facts():
         return other_document + other_page + struct.pack(">H", 1) + other_page
     stock_assigned = root.parent / "stock-assigned-page"
     if stock_notebook and stock_assigned.is_file():
-        successor = uuid.UUID(stock_assigned.read_text()).bytes
-        return source_document + successor + struct.pack(">H", 2) + source_page + successor
+        selected, order = json.loads(stock_assigned.read_text())
+        order = [uuid.UUID(page).bytes for page in order]
+        return source_document + uuid.UUID(selected).bytes + struct.pack(">H", len(order)) + b"".join(order)
     if inserted_target is not None:
         successor_index = source_order.index(source_page) + 1
         order = source_order[:successor_index] + [inserted_target] + source_order[successor_index:]
