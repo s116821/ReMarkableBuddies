@@ -4,8 +4,11 @@ use crate::storage::{conversation_cleanup::CandidateRefusal, Uuid};
 use anyhow::{ensure, Result};
 use serde::Serialize;
 use std::io::Write;
+#[cfg(target_os = "linux")]
+pub(super) mod native;
 
 const MAX_OUTPUT: usize = 8192;
+const DELETED_SCOPE: &str = "ordinary-confirmed-deleted-pages";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum InventoryStatus {
@@ -47,7 +50,7 @@ struct Wire {
     status: InventoryStatus,
     scope: &'static str,
     complete: bool,
-    candidates: Option<Vec<String>>,
+    candidates: Option<Candidates>,
     candidate_count: Option<u8>,
     eligibility_evaluated: bool,
     mutation_authority: bool,
@@ -56,6 +59,13 @@ struct Wire {
     physical_reclamation: bool,
     local_only: bool,
     service_observation: &'static str,
+}
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Candidates {
+    Roots(Vec<String>),
+    #[cfg(target_os = "linux")]
+    Deleted(Vec<native::Candidate>),
 }
 impl Wire {
     fn refused(status: InventoryStatus) -> Self {
@@ -90,7 +100,7 @@ impl Wire {
         wire.status = InventoryStatus::Complete;
         wire.complete = true;
         wire.candidate_count = Some(ids.len() as u8);
-        wire.candidates = Some(ids);
+        wire.candidates = Some(Candidates::Roots(ids));
         wire.service_observation = "inactive";
         wire
     }
@@ -100,18 +110,44 @@ impl Wire {
 pub struct InventoryReport {
     wire: Wire,
     custody: Option<Custody>,
+    #[cfg(target_os = "linux")]
+    native_files: Vec<native::ObservedFile>,
 }
 impl InventoryReport {
     pub(super) fn refused(status: InventoryStatus, custody: Option<Custody>) -> Self {
         Self {
             wire: Wire::refused(status),
             custody,
+            #[cfg(target_os = "linux")]
+            native_files: Vec::new(),
         }
     }
     pub(super) fn complete(ids: Vec<Uuid>, custody: Custody) -> Self {
         Self {
             wire: Wire::observed(ids),
             custody: Some(custody),
+            #[cfg(target_os = "linux")]
+            native_files: Vec::new(),
+        }
+    }
+    pub(super) fn with_deleted_scope(mut self) -> Self {
+        self.wire.scope = DELETED_SCOPE;
+        self
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn deleted(
+        rows: Vec<native::Candidate>,
+        files: Vec<native::ObservedFile>,
+        custody: Custody,
+    ) -> Self {
+        let mut wire = Wire::observed(Vec::new());
+        wire.scope = DELETED_SCOPE;
+        wire.candidate_count = Some(rows.len() as u8);
+        wire.candidates = Some(Candidates::Deleted(rows));
+        Self {
+            wire,
+            custody: Some(custody),
+            native_files: files,
         }
     }
     #[cfg(test)]
@@ -123,11 +159,17 @@ impl InventoryReport {
             .and_then(Custody::inventory_read_budget)
     }
     pub fn write_to(mut self, out: &mut impl Write) -> Result<()> {
+        let scope = self.wire.scope;
         if let Some(custody) = &mut self.custody {
             if let Err(s) = custody.check_inventory() {
                 self.wire = Wire::refused(InventoryStatus::observation(s));
             }
         }
+        #[cfg(target_os = "linux")]
+        if self.wire.complete && self.native_files.iter().any(|file| file.check().is_err()) {
+            self.wire = Wire::refused(InventoryStatus::Unavailable);
+        }
+        self.wire.scope = scope;
         let mut bytes = serde_json::to_vec(&self.wire)?;
         bytes.push(b'\n');
         ensure!(

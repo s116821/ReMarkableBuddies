@@ -120,6 +120,12 @@ pub struct Args {
     /// Linux-only ordinary root candidates; requires a fresh separate cleanup preview
     #[arg(long,conflicts_with_all=["conversation_operation","conversation_input","inspect_source_cache","source_cache_operation","source_cache_input","simulate","inspect_owned_data","api_key","model","base_url","trigger_corner","log_level","debug_dump","memory_operation","memory_input","sync_mode_operation","sync_mode_input","archive_operation","archive_input","personalization_operation","export_note","configuration_operation","basic_settings_operation","basic_settings_input","restore_operation","restore_input","model_settings_operation","model_settings_input","ordinary_export_operation","ordinary_export_input","memory_settings_operation","memory_settings_input","model_credential_operation","model_credential_input","credential_reference_operation","credential_reference_input"])]
     inspect_conversations: bool,
+    /// Filter the ordinary inventory to confirmed deleted Buddy notebook pages
+    #[arg(long, requires = "inspect_conversations", conflicts_with_all = [
+        "configuration_schema", "inspect_owned_data_v3", "inspect_selected_outbox",
+        "research_settings_input"
+    ])]
+    deleted_pages: bool,
     /// Deliberate Linux-only logical deletion of one ordinary historical conversation
     #[arg(long,value_enum,requires="conversation_input",conflicts_with_all=["inspect_source_cache","source_cache_operation","source_cache_input","simulate","inspect_owned_data","api_key","model","base_url","trigger_corner","log_level","debug_dump","memory_operation","memory_input","sync_mode_operation","sync_mode_input","archive_operation","archive_input","personalization_operation","export_note","configuration_operation","basic_settings_operation","basic_settings_input","restore_operation","restore_input","model_settings_operation","model_settings_input","ordinary_export_operation","ordinary_export_input","memory_settings_operation","memory_settings_input","model_credential_operation","model_credential_input","credential_reference_operation","credential_reference_input"])]
     conversation_operation: Option<ConversationOperation>,
@@ -384,10 +390,14 @@ fn main() -> Result<()> {
     }
 
     if args.inspect_conversations {
-        return remarkable_reader_buddy::conversation_maintenance::inspect_inventory(
-            std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into),
-        )
-        .write_to(&mut std::io::stdout().lock());
+        use remarkable_reader_buddy::conversation_maintenance;
+        let config = std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into);
+        let report = if args.deleted_pages {
+            conversation_maintenance::inspect_deleted_pages(config)
+        } else {
+            conversation_maintenance::inspect_inventory(config)
+        };
+        return report.write_to(&mut std::io::stdout().lock());
     }
     if let Some(operation) = args.conversation_operation {
         let input = args.conversation_input.as_deref().expect("required input");
@@ -1163,6 +1173,7 @@ mod tests {
                 "credential-reference-input",
                 "credential-reference-operation",
                 "debug-dump",
+                "deleted-pages",
                 #[cfg(all(
                     target_os = "linux",
                     feature = "development-resident-bootstrap",
@@ -1275,7 +1286,7 @@ mod tests {
             let Some(long) = argument.get_long() else {
                 continue;
             };
-            if long == "inspect-conversations" {
+            if matches!(long, "inspect-conversations" | "deleted-pages") {
                 continue;
             }
             let mut argv = vec![
@@ -1307,6 +1318,15 @@ mod tests {
                 "{long}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn deleted_pages_requires_ordinary_inventory_and_inherits_its_conflicts() {
+        assert!(Args::try_parse_from(["reader-buddy", "--deleted-pages"]).is_err());
+        let argv = ["reader-buddy", "--inspect-conversations", "--deleted-pages"];
+        let args = Args::try_parse_from(argv).unwrap();
+        assert!(args.deleted_pages);
+        assert!(Args::try_parse_from(argv.into_iter().chain(["--writer-note"])).is_err());
     }
 
     #[test]

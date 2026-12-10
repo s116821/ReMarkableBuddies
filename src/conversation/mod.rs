@@ -173,7 +173,7 @@ impl Ledger {
             format!("urn:remarkable-buddies:binding:v1:{document}:{page}").as_bytes(),
         )
     }
-    fn receipt_id(operation: Uuid) -> Uuid {
+    pub(crate) fn receipt_id(operation: Uuid) -> Uuid {
         Uuid::new_v5(
             &Uuid::NAMESPACE_URL,
             format!("urn:remarkable-buddies:operation:v1:{operation}").as_bytes(),

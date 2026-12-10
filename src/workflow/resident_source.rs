@@ -5353,6 +5353,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         saved_reader_scene: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
+        saved_reader_procedure: Option<&'static str>,
+        #[cfg(feature = "installed-resident-output")]
         fail_after_answer_input: bool,
         #[cfg(feature = "installed-resident-output")]
         legacy_answer_binding: bool,
@@ -5991,7 +5993,9 @@ pub(crate) mod tests {
                 session,
                 document: ConversationId::from_bytes(*target.document.as_bytes()),
                 page: ConversationId::from_bytes(*target.page.as_bytes()),
-                evidence_procedure: "fixture-quiet-fresh-scene",
+                evidence_procedure: self
+                    .saved_reader_procedure
+                    .unwrap_or("fixture-quiet-fresh-scene"),
             })))
         }
 
