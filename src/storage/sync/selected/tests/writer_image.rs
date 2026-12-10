@@ -1160,6 +1160,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         calls: std::rc::Rc<std::cell::Cell<usize>>,
         selected: std::rc::Rc<std::cell::Cell<Option<Uuid>>>,
         follow_up: bool,
+        prior_outcome: Outcome,
         parts: Vec<String>,
     }
     impl LLMEngine for ReaderModel {
@@ -1211,6 +1212,12 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                             .count(),
                         1
                     );
+                    let prior = turns
+                        .iter()
+                        .find(|turn| turn["text"] == "About: arithmetic\n4")
+                        .context("prior assistant text absent")?;
+                    assert_eq!(prior["outcome"], serde_json::to_value(&self.prior_outcome)?);
+                    assert!(prior["completion"].is_null());
                 }
                 self.calls.set(call + 1);
                 Ok(())
@@ -1277,6 +1284,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 calls: calls.clone(),
                 selected: observed.clone(),
                 follow_up,
+                prior_outcome: Outcome::Completed,
                 parts: Vec::new(),
             },
         )
@@ -1434,6 +1442,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             calls: calls.clone(),
             selected: middle_observed.clone(),
             follow_up: false,
+            prior_outcome: Outcome::Completed,
             parts: Vec::new(),
         },
     )
@@ -1483,6 +1492,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 calls: calls.clone(),
                 selected: observed.clone(),
                 follow_up: false,
+                prior_outcome: Outcome::Completed,
                 parts: Vec::new(),
             },
         )
@@ -1547,6 +1557,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             calls: calls.clone(),
             selected: selected.clone(),
             follow_up: false,
+            prior_outcome: Outcome::Completed,
             parts: Vec::new(),
         },
     );
@@ -1593,6 +1604,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             calls: calls.clone(),
             selected: selected.clone(),
             follow_up: false,
+            prior_outcome: Outcome::Completed,
             parts: Vec::new(),
         },
     )
@@ -1629,6 +1641,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         calls: calls.clone(),
         selected: selected.clone(),
         follow_up: false,
+        prior_outcome: Outcome::Completed,
         parts: Vec::new(),
     };
     let (policy, token) = ReaderPreferences::from_binding(
@@ -1671,38 +1684,119 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     let records = projection.inspect(attempt.conversation)?;
     assert!(records
         .iter()
-        .any(|record| matches!(record, Record::Turn(turn)
-        if turn.role == Role::Assistant
-            && turn.outcome == Outcome::ReconcileRequired
-            && turn.text.as_deref() == Some("About: arithmetic\n4")
-            && turn.completion.is_none())));
-    assert!(records
-        .iter()
         .any(|record| matches!(record, Record::Binding(binding)
         if binding.receipt.observed_page == target && binding.receipt.source.page == source)));
-    let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
-    let fenced = ReaderPreferences::from_binding(
+    let original_answer = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.role == Role::Assistant => Some(turn),
+            _ => None,
+        })
+        .context("pending answer absent")?;
+    assert_eq!(original_answer.outcome, Outcome::ReconcileRequired);
+    assert_eq!(
+        original_answer.text.as_deref(),
+        Some("About: arithmetic\n4")
+    );
+    assert!(original_answer.completion.is_none());
+    let pending = records
+        .iter()
+        .find_map(|record| match record {
+            Record::OutcomeFact(fact) if fact.turn == original_answer.id => Some(fact),
+            _ => None,
+        })
+        .context("pending output fact absent")?;
+    let answer_pin = projection.current_reference(Namespace::Conversation, original_answer.id)?;
+    let pending_pin = projection.current_reference(Namespace::Conversation, pending.id)?;
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let wrong_source = crate::workflow::bound_writer_fixture_using(
+        reader.clone(),
+        policy,
+        token.clone(),
+        document,
+        &[Uuid::new_v4(), target],
+        (true, None),
+        None,
+        make_model,
+    )
+    .expect_err("an unrelated source passed pending output admission");
+    assert!(
+        format!("{wrong_source:#}").contains("earlier active pending intent unresolved"),
+        "{wrong_source:#}"
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+        token
+    );
+    let (policy, token) = ReaderPreferences::from_binding(
         store.clone(),
         path,
         &reader,
         Instant::now(),
         group_binding,
         |_| panic!("unexpected transport"),
+    )?;
+    calls.set(0);
+    let new_writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    crate::workflow::bound_writer_fixture_using(
+        reader,
+        policy,
+        token.clone(),
+        document,
+        &[source, target],
+        (true, None),
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: new_writes.clone(),
+            saved: None,
+        }),
+        |observation| ReaderModel {
+            follow_up: true,
+            prior_outcome: Outcome::ReconcileRequired,
+            ..make_model(observation)
+        },
     )
-    .map(|_| ())
-    .expect_err("cold Reader admission passed an unconfirmed selected output");
-    assert!(
-        format!("{fenced:#}").contains("earlier active pending intent unresolved"),
-        "{fenced:#}"
-    );
+    .context("continue from the original source with pending output")?;
     assert_eq!(calls.get(), 2);
     assert_eq!(wrote.borrow().len(), 1);
+    assert!(new_writes.borrow().is_empty());
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
     assert_eq!(
-        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
-        snapshot.token
+        projection.current_reference(Namespace::Conversation, original_answer.id)?,
+        answer_pin,
     );
+    assert_eq!(
+        projection.current_reference(Namespace::Conversation, pending.id)?,
+        pending_pin,
+    );
+    let records = projection.inspect(attempt.conversation)?;
+    let turns = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [_, _, question, answer] = turns.as_slice() else {
+        panic!("expected exactly two exchanges");
+    };
+    assert_ne!(original_answer.exchange, question.exchange);
+    assert_eq!(question.exchange, answer.exchange);
+    assert_eq!(question.text.as_deref(), Some("double that"));
+    assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
+    assert_eq!(answer.outcome, Outcome::Generated);
+    assert!(answer.completion.is_none());
     assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 1);
-    drop((reader, store, storage));
+    drop((store, storage));
     Ok(())
 }
 

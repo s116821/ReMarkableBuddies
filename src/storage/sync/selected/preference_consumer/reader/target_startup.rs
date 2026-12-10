@@ -185,7 +185,7 @@ impl Original {
             key_sha256: c.reader.key_sha256.clone(),
             binding_sha256: c.reader.binding_sha256.clone(),
         };
-        let (registration, entry, token) = ReaderPreferences::registered_bound(
+        let (registration, entry, token, context_only) = ReaderPreferences::registered_bound(
             binding,
             c.guard.mode_epoch,
             &c.identity,
@@ -195,7 +195,8 @@ impl Original {
             reads,
         )?;
         ensure!(
-            registration == c.registration
+            !context_only
+                && registration == c.registration
                 && entry == c.entry
                 && Evidence::from_token(&token) == c.reader,
             "original target registered document changed"
