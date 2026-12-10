@@ -192,6 +192,144 @@ impl Drop for Fixture {
         fs::remove_dir_all(target).unwrap();
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn assert_installed_orphan_cleanup(
+    paths: StorePaths,
+    conversation: Uuid,
+    document: Uuid,
+    source_page: Uuid,
+    answer_page: Uuid,
+) -> Result<()> {
+    use crate::memory::{self, Provider};
+    use std::os::unix::fs::MetadataExt;
+
+    let root = std::env::temp_dir().join(format!(
+        "buddy-conversation-maintenance-v1-{}",
+        Uuid::new_v4()
+    ));
+    fs::create_dir(&root)?;
+    let f = Fixture {
+        config: root.join("config.json"),
+        root,
+        paths,
+        conversation,
+    };
+    fs::write(
+        &f.config,
+        serde_json::to_vec(&Config {
+            paths: f.paths.clone(),
+            ..Config::default()
+        })?,
+    )?;
+    let table = f.root.join(format!("{document}.content"));
+    fs::write(
+        &table,
+        serde_json::to_vec(&serde_json::json!({
+            "fileType": "notebook",
+            "cPages": {"pages": [
+                {"id": source_page, "idx": {"value": "a"}},
+                {"id": answer_page, "deleted": {"value": true}}
+            ]}
+        }))?,
+    )?;
+    fs::write(
+        f.root.join(format!("{document}.metadata")),
+        br#"{"type":"DocumentType","visibleName":"Arithmetic"}"#,
+    )?;
+    let native_before = f.state();
+
+    let profile = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let value = "Retained arithmetic fact";
+    let query = memory::Query::new("arithmetic".into(), 10);
+    let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone())?));
+    let old_history = ledger.inspect(conversation, false)?;
+    ledger.create(other, Uuid::new_v4(), 1)?;
+    let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
+    memory.put(memory::Mutation {
+        operation: Uuid::new_v4(),
+        expected: Default::default(),
+        fact: memory::Fact {
+            key: memory::Key {
+                profile,
+                scope: memory::Scope::Global,
+                fact: Uuid::new_v4(),
+            },
+            claim: "arithmetic fact".into(),
+            value: value.into(),
+            subject: "arithmetic".into(),
+            tags: vec![],
+            provenance: memory::Provenance {
+                basis: memory::Basis::UserConfirmed,
+                description: "Fixture assertion".into(),
+                conversation: Some(conversation),
+                turn: None,
+                source: None,
+            },
+            confidence_basis_points: 9000,
+            observed_ms: 1,
+            expires_ms: None,
+        },
+    })?;
+    assert!(memory.query_for_reader(&query)?.encoded()?.contains(value));
+    drop((memory, ledger));
+
+    let mut inventory = Vec::new();
+    engine::deleted_pages_fixture(
+        f.config.clone(),
+        Arc::new(Inactive),
+        &f.root,
+        fs::metadata(&f.root)?.uid(),
+    )
+    .write_to(&mut inventory)?;
+    let inventory: serde_json::Value = serde_json::from_slice(&inventory)?;
+    assert_eq!(
+        inventory["candidates"],
+        serde_json::json!([
+            {"conversation": conversation, "title": "Arithmetic"}
+        ])
+    );
+    let report = f.call(
+        Operation::Inspect,
+        Request::Inspect(conversation.to_string()),
+    );
+    assert_eq!(
+        report.status,
+        Status::Ready,
+        "{}",
+        serde_json::to_string(&report)?
+    );
+    let intent = f.prepared();
+    assert_eq!(
+        f.confirm(Operation::Status, &intent).status,
+        Status::Unchanged
+    );
+    let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone())?));
+    assert_eq!(ledger.inspect(conversation, false)?, old_history);
+    let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
+    assert!(memory.query_for_reader(&query)?.encoded()?.contains(value));
+    drop((memory, ledger));
+
+    let applied = f.confirm(Operation::Apply, &intent);
+    assert_eq!(
+        applied.status,
+        Status::Acknowledged,
+        "{}",
+        serde_json::to_string(&applied)?
+    );
+    assert_eq!(
+        f.confirm(Operation::Status, &intent).status,
+        Status::Acknowledged
+    );
+    let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone())?));
+    assert!(Ledger::has_deleted_root(ledger.store(), conversation)?);
+    assert!(!ledger.inspect(other, false)?.is_empty());
+    let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
+    assert!(!memory.query_for_reader(&query)?.encoded()?.contains(value));
+    assert_eq!(f.state(), native_before);
+    Ok(())
+}
 fn observation() -> SourceObservation {
     SourceObservation {
         document: Uuid::new_v4(),

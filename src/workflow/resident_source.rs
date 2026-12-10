@@ -2696,7 +2696,18 @@ mod tests {
                 };
                 assert_eq!(&*written.borrow(), &[format!("{heading}{expected}")]);
             }
+            let paths = ledger.store().paths.clone();
             drop(ledger);
+            if reason == AttemptReason::ProviderFailure && question.is_some() && !moved {
+                crate::conversation_maintenance::tests::assert_installed_orphan_cleanup(
+                    paths,
+                    capture.conversation,
+                    capture.before.document,
+                    capture.before.page,
+                    target,
+                )
+                .unwrap();
+            }
             std::fs::remove_dir_all(base).unwrap();
         }
     }

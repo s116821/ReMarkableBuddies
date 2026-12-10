@@ -2,7 +2,7 @@
 
 The Linux `--inspect-conversations` route lists up to sixteen Buddy-owned ordinary
 current value-root IDs for explicit selection. It has no input file, stdin body,
-filter, nonce or path override. Use the existing explicit absolute
+nonce or path override. Use the existing explicit absolute
 `REMARKABLE_BUDDIES_CONFIG` selector. The command never starts or changes a service.
 Recognized execution/override conflicts refuse before startup. Standard parser
 diagnostics can echo unexpected argv; keep private values out of unsupported
@@ -29,8 +29,18 @@ Candidate presence does not evaluate pending/conflicted descendants, deletion
 eligibility, current native bindings or runtime health. Select an ID deliberately,
 then use a fresh existing conversation `inspect`/`prepare` and retain its original
 intent for any later apply/status. Never treat an inventory report as that intent.
-No content, title, source/native identifier, Config path, credential or error text
-appears. No physical reclamation, remote deletion or data mutation occurs.
+The unfiltered report exposes only conversation IDs. Neither route exposes
+conversation text, native identifiers, Config paths, credentials or error text.
+No physical reclamation, remote deletion or data mutation occurs.
+
+Add `--deleted-pages` to list conversations whose bound Buddy notebook page
+has a unique explicit deletion record in the saved stock page table. This
+version-one report uses scope `ordinary-confirmed-deleted-pages` and returns
+`{conversation, title}` candidates, where the title is the saved notebook
+name. A missing page row or a live page in a different position provides no
+deletion evidence. An unreadable bound notebook or exhausted inventory yields
+a refusal with null candidates. Review the conversation through the existing
+Inspect and Prepare steps before deliberately deleting its Buddy history.
 
 Configuration reads and mode admission keep their independently bounded readers
 and fixed schedules. Owned Store recovery and every new typed root decode share

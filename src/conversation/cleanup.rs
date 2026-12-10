@@ -33,12 +33,17 @@ pub(crate) fn eligible(
     let mut heads = BTreeMap::<(Namespace, Uuid), Vec<&Envelope>>::new();
     for e in &snapshot.history {
         budget.charge(0, 1)?;
+        let record = (e.kind == Kind::Value)
+            .then(|| Ledger::decode(e))
+            .transpose()?;
         ensure!(
-            e.domain_schema_version == SCHEMA,
+            e.domain_schema_version == SCHEMA
+                || (e.namespace == Namespace::Source
+                    && e.domain_schema_version == TEXT_SOURCE_SCHEMA
+                    && matches!(record.as_ref(), Some(Record::ResidentCapture(_)))),
             "selected/future history excluded"
         );
-        if e.kind == Kind::Value {
-            let r = Ledger::decode(e)?;
+        if let Some(r) = record {
             let payload = &e.payload["record"];
             let belongs = match &r {
                 Record::Root(r) => r.id == target,
@@ -138,22 +143,35 @@ pub(crate) fn eligible(
                 .and_then(|record| source_link(record).map(|(id, _, _)| (id, record)))
         })
         .collect();
+    let turns_by_id: BTreeMap<_, _> = turns.iter().map(|(_, turn)| (turn.id, *turn)).collect();
     for (_, turn) in &turns {
         for source_id in &turn.sources {
             budget.charge(0, 1)?;
             let record = current_sources
                 .get(source_id)
                 .context("turn source absent")?;
-            validate_source_link(record, turn)?;
+            match record {
+                Record::ResidentCapture(capture) if capture.turn != turn.id => {
+                    let owner = turns_by_id.get(&capture.turn).filter(|owner| {
+                        owner.role == Role::User
+                            && owner.mode == Mode::Reader
+                            && owner.exchange == turn.exchange
+                            && owner.sequence < turn.sequence
+                    });
+                    ensure!(
+                        turn.role == Role::Assistant && turn.mode == Mode::Reader,
+                        "foreign inherited Reader source"
+                    );
+                    validate_source_link(record, owner.context("Reader source owner absent")?)?;
+                }
+                _ => validate_source_link(record, turn)?,
+            }
         }
     }
     for (source_id, record) in &current_sources {
         budget.charge(0, 1)?;
         let (_, _, turn_id) = source_link(record).context("source shape")?;
-        let (_, turn) = turns
-            .iter()
-            .find(|(_, t)| t.id == turn_id)
-            .context("source turn absent")?;
+        let turn = turns_by_id.get(&turn_id).context("source turn absent")?;
         ensure!(
             turn.sources.contains(source_id),
             "unreferenced source record"
@@ -185,18 +203,44 @@ pub(crate) fn eligible(
                 "foreign response"
             );
         }
-        match user.outcome {
-            Outcome::Interpreted => ensure!(assistants.len() == 1, "unsettled interpreted request"),
+        let user_terminal = match user.outcome {
+            Outcome::Interpreted => {
+                ensure!(assistants.len() == 1, "unsettled interpreted request");
+                None
+            }
             Outcome::Failed | Outcome::Canceled => {
-                terminal(snapshot, ue, user, &by_hash, &membership, budget)?
+                Some(terminal(snapshot, ue, user, &by_hash, &membership, budget)?)
             }
             _ => bail!("unfinished request"),
-        }
+        };
         for (e, a) in assistants {
             match a.outcome {
                 Outcome::Completed => {}
+                Outcome::Failed if crate::conversation_feedback::is_opened_reply(a) => {
+                    let (reason, transaction) = user_terminal
+                        .as_ref()
+                        .context("opened failure lacks terminal request")?;
+                    let hash = snapshot
+                        .raw_hashes
+                        .get(&e.revision_id)
+                        .context("opened failure identity")?;
+                    let manifests = membership.get(hash).context("opened failure manifest")?;
+                    ensure!(
+                        user.mode == Mode::Reader
+                            && user.outcome == Outcome::Failed
+                            && a.text.as_deref()
+                                == Some(crate::conversation_feedback::opened_reader_message(
+                                    reason
+                                ))
+                            && a.created_ms == user.updated_ms
+                            && a.completion.is_none()
+                            && e.parents.is_empty()
+                            && matches!(manifests.as_slice(), [m] if m.transaction_id == *transaction),
+                        "opened failure differs from the terminal request"
+                    );
+                }
                 Outcome::Failed | Outcome::Canceled => {
-                    terminal(snapshot, e, a, &by_hash, &membership, budget)?
+                    terminal(snapshot, e, a, &by_hash, &membership, budget)?;
                 }
                 _ => bail!("unfinished response"),
             }
@@ -254,7 +298,7 @@ fn terminal(
     by_hash: &BTreeMap<String, &Envelope>,
     membership: &BTreeMap<String, Vec<&crate::storage::Manifest>>,
     budget: &mut crate::storage::conversation_cleanup::Budget,
-) -> Result<()> {
+) -> Result<(AttemptReason, Uuid)> {
     let sha = snapshot
         .raw_hashes
         .get(&envelope.revision_id)
@@ -300,7 +344,7 @@ fn terminal(
             && facts[0].conversation == turn.conversation,
         "terminal proof absent/contradictory"
     );
-    Ok(())
+    Ok((facts.remove(0).reason, ms[0].transaction_id))
 }
 fn ancestry(
     snapshot: &Snapshot,
