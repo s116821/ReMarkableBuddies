@@ -208,7 +208,7 @@ pub trait ResidentOutputBackend {
         _ledger: &Ledger,
         _conversation: Uuid,
         _target: &ReaderFacts,
-        _stock_capture: Option<&[u8]>,
+        _stock_capture: Option<(&[u8], Uuid)>,
     ) -> Result<()> {
         anyhow::bail!("early Buddy page binding unavailable")
     }
@@ -305,15 +305,21 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn confirms_notebook_page_deleted(&self, _source: &ReaderFacts, _target: Uuid) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn append_stock_notebook(
         &mut self,
         _input: RequestInput,
         _source: &ReaderFacts,
         _data: &std::path::Path,
+        _after_deleted: Option<Uuid>,
         _runtime: &RuntimeIdentity,
         _deadline: Instant,
         _observation: &mut dyn StockNotebookObservation,
-    ) -> Result<(RequestInput, remarkable_open_sdk::Uuid)> {
+    ) -> Result<(RequestInput, remarkable_open_sdk::Uuid, Uuid)> {
         anyhow::bail!("stock notebook append unavailable")
     }
 

@@ -33,6 +33,8 @@ struct SavedSource {
     document: Uuid,
     source_page: Uuid,
     source_scene_sha256: String,
+    #[serde(default)]
+    operation: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,21 +51,52 @@ pub(crate) struct AppendClaim {
 }
 
 impl AppendClaim {
-    fn new(data: &Path, source: &ReaderFacts, source_scene_sha256: &str) -> Self {
+    fn path(data: &Path, source: &ReaderFacts, after_deleted: Option<Uuid>) -> PathBuf {
         let page = source.page();
         let document = Uuid::from_bytes(*page.document.as_bytes());
         let source_page = Uuid::from_bytes(*page.page.as_bytes());
+        let key = match after_deleted {
+            Some(prior) => format!("{document}-{source_page}-{prior}"),
+            None => format!("{document}-{source_page}"),
+        };
+        data.join("stock-notebook-append")
+            .join(format!("{key}.attempt.json"))
+    }
+
+    fn new(
+        data: &Path,
+        source: &ReaderFacts,
+        source_scene_sha256: &str,
+        after_deleted: Option<Uuid>,
+    ) -> Self {
+        let page = source.page();
         Self {
-            path: data
-                .join("stock-notebook-append")
-                .join(format!("{document}-{source_page}.attempt.json")),
+            path: Self::path(data, source, after_deleted),
             source: SavedSource {
-                document,
-                source_page,
+                document: Uuid::from_bytes(*page.document.as_bytes()),
+                source_page: Uuid::from_bytes(*page.page.as_bytes()),
                 source_scene_sha256: source_scene_sha256.to_owned(),
+                operation: Some(Uuid::new_v4()),
             },
             state: Cell::new(ClaimState::Unattempted),
         }
+    }
+
+    fn read(path: &Path, document: Uuid, source: Uuid) -> Result<SavedSource> {
+        let saved: SavedSource =
+            files::json(path, 4096).context("read existing stock append claim")?;
+        ensure!(
+            saved.document == document
+                && saved.source_page == source
+                && saved.operation.is_none_or(|operation| !operation.is_nil())
+                && saved.source_scene_sha256.len() == 64
+                && saved
+                    .source_scene_sha256
+                    .bytes()
+                    .all(|byte| { byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) }),
+            "invalid existing stock append claim"
+        );
+        Ok(saved)
     }
 
     fn before_first_dispatch(&self, verify_deadline: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -82,18 +115,7 @@ impl AppendClaim {
                     .downcast_ref::<std::io::Error>()
                     .is_some_and(|error| error.kind() == ErrorKind::AlreadyExists) =>
             {
-                let existing: SavedSource =
-                    files::json(&self.path, 4096).context("read existing stock append claim")?;
-                ensure!(
-                    existing.document == self.source.document
-                        && existing.source_page == self.source.source_page
-                        && existing.source_scene_sha256.len() == 64
-                        && existing
-                            .source_scene_sha256
-                            .bytes()
-                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-                    "invalid existing stock append claim"
-                );
+                Self::read(&self.path, self.source.document, self.source.source_page)?;
                 return Err(error
                     .context("stock append was already attempted")
                     .context(StockSwipeBeforeDispatch));
@@ -111,6 +133,44 @@ impl AppendClaim {
         self.state.set(ClaimState::Dispatched);
         Ok(())
     }
+}
+
+pub(crate) fn retained_operation(
+    data: &Path,
+    source: &ReaderFacts,
+    after_deleted: Option<Uuid>,
+) -> Result<Option<Option<Uuid>>> {
+    let path = AppendClaim::path(data, source, after_deleted);
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let page = source.page();
+    let saved = AppendClaim::read(
+        &path,
+        Uuid::from_bytes(*page.document.as_bytes()),
+        Uuid::from_bytes(*page.page.as_bytes()),
+    )?;
+    Ok(Some(saved.operation))
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_dispatch_claim(
+    data: &Path,
+    source: &ReaderFacts,
+    after_deleted: Option<Uuid>,
+) -> Result<Uuid> {
+    let claim = AppendClaim::new(data, source, &crate::storage::digest(b"ink"), after_deleted);
+    claim.before_first_dispatch(|| Ok(()))?;
+    claim.source.operation.context("fixture operation missing")
+}
+
+#[cfg(test)]
+pub(crate) fn fixture_age_claim(data: &Path, source: &ReaderFacts) -> Result<()> {
+    let path = AppendClaim::path(data, source, None);
+    let mut value: serde_json::Value = files::json(&path, 4096)?;
+    value.as_object_mut().unwrap().remove("operation");
+    fs::write(path, serde_json::to_vec(&value)?)?;
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -145,6 +205,7 @@ pub(crate) fn append(
     source: &ReaderFacts,
     data: &Path,
     source_scene_sha256: &str,
+    after_deleted: Option<Uuid>,
     end: Instant,
     observation: &mut dyn StockNotebookObservation,
     next: impl FnMut(
@@ -152,7 +213,7 @@ pub(crate) fn append(
         &mut dyn StockNotebookObservation,
         Rc<AppendClaim>,
     ) -> Result<()>,
-) -> Result<(RequestInput, SdkUuid)> {
+) -> Result<(RequestInput, SdkUuid, Uuid)> {
     ensure!(
         matches_firmware()?,
         "stock append requires RM2 firmware 3.29.2.1"
@@ -162,14 +223,18 @@ pub(crate) fn append(
         source.order().last() == Some(&page.page),
         "stock append requires the final source page"
     );
-    open_with_claim(
-        input,
+    let claim = Rc::new(AppendClaim::new(
+        data,
         source,
-        end,
-        observation,
-        Rc::new(AppendClaim::new(data, source, source_scene_sha256)),
-        next,
-    )
+        source_scene_sha256,
+        after_deleted,
+    ));
+    let operation = claim
+        .source
+        .operation
+        .context("new stock append operation missing")?;
+    let (input, target) = open_with_claim(input, source, end, observation, claim, next)?;
+    Ok((input, target, operation))
 }
 
 fn open_with_claim(
@@ -482,13 +547,13 @@ mod tests {
     fn stock_claim_allows_a_fresh_hold_after_a_proven_pre_dispatch_refusal() -> Result<()> {
         let root = Scratch::new()?;
         let (source, target) = source_and_target();
-        let path = AppendClaim::new(&root.0, &source, SAVED_INK).path;
+        let path = AppendClaim::path(&root.0, &source, None);
         let (refused, downs, releases) = attempt(&root.0, &source, vec![target.clone()], None);
         assert!(refused.unwrap_err().is::<StockSwipeBeforeDispatch>());
         assert_eq!((downs, releases), (0, 0));
         assert!(!path.exists());
 
-        let unstarted = AppendClaim::new(&root.0, &source, SAVED_INK);
+        let unstarted = AppendClaim::new(&root.0, &source, SAVED_INK, None);
         assert!(unstarted
             .before_first_dispatch(|| anyhow::bail!("expired at dispatch boundary"))
             .unwrap_err()
@@ -509,7 +574,7 @@ mod tests {
         let (source, _) = source_and_target();
         for fail_on in [1, 2] {
             let data = root.0.join(fail_on.to_string());
-            let path = AppendClaim::new(&data, &source, SAVED_INK).path;
+            let path = AppendClaim::path(&data, &source, None);
             let (failed, downs, releases) =
                 attempt(&data, &source, vec![source.clone(); fail_on], Some(fail_on));
             assert!(failed.unwrap_err().to_string().contains("retained attempt"));
@@ -527,7 +592,7 @@ mod tests {
         }
 
         let data = root.0.join("malformed");
-        let path = AppendClaim::new(&data, &source, SAVED_INK).path;
+        let path = AppendClaim::path(&data, &source, None);
         files::directory(path.parent().unwrap())?;
         fs::write(&path, b"incomplete claim")?;
         let (refused, downs, releases) = attempt(&data, &source, vec![source.clone()], None);
@@ -557,7 +622,7 @@ mod tests {
             source,
             end,
             &mut live,
-            Rc::new(AppendClaim::new(data, source, SAVED_INK)),
+            Rc::new(AppendClaim::new(data, source, SAVED_INK, None)),
             |_, _, claim| {
                 let mut swipe = Swipe::new(end, Some(Rc::clone(&claim)));
                 let down = swipe.write(false, || {
