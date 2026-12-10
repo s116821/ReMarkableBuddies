@@ -1158,7 +1158,11 @@ fn shared_reader_fixture_with_writer(writer_enabled: bool) -> Result<SharedReade
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
-    use std::{cell::Cell, cell::RefCell, rc::Rc};
+    use crate::conversation::{Mode, Outcome, Role, SelectedDomainProjection};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     const REQUEST: &str = "make a note from this page";
 
