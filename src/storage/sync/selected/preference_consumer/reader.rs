@@ -141,7 +141,7 @@ impl ReaderPreferences {
         crate::storage::selection::SelectedSnapshot,
         bool,
     )> {
-        Self::registered_snapshot(
+        Self::registered_bound(
             &inner.binding,
             inner.guard.mode_epoch,
             identity,
@@ -152,20 +152,6 @@ impl ReaderPreferences {
         )
     }
     fn registered_bound(
-        binding: &Binding,
-        epoch: Uuid,
-        identity: &Identity,
-        scope: &SelectionScope,
-        store: &Store,
-        root: &str,
-        reads: &mut SelectedReadBudget,
-    ) -> Result<(Registration, Entry, SelectionToken, bool)> {
-        let (registration, entry, snapshot, context_only) =
-            Self::registered_snapshot(binding, epoch, identity, scope, store, root, reads)?;
-        Ok((registration, entry, snapshot.token, context_only))
-    }
-
-    fn registered_snapshot(
         binding: &Binding,
         epoch: Uuid,
         identity: &Identity,
@@ -437,7 +423,7 @@ impl ReaderPreferences {
                 })?;
             let verify = |reads: &mut SelectedReadBudget| -> Result<()> {
                 detached.verify_locked(&store, reads)?;
-                let (r, e, t, pending) = Self::registered_bound(
+                let (r, e, snapshot, pending) = Self::registered_bound(
                     &detached.binding,
                     detached.guard.mode_epoch,
                     &identity,
@@ -447,7 +433,10 @@ impl ReaderPreferences {
                     reads,
                 )?;
                 ensure!(
-                    r == registration && e == entry && t == token && pending == context_only,
+                    r == registration
+                        && e == entry
+                        && snapshot.token == token
+                        && pending == context_only,
                     "target startup catalog/registration/token changed"
                 );
                 Ok(())
@@ -473,7 +462,7 @@ impl ReaderPreferences {
                     anyhow::anyhow!("original target startup allowance unavailable")
                 })?;
             detached.verify_locked(&store, &mut reads)?;
-            let (r, e, t, pending) = Self::registered_bound(
+            let (r, e, snapshot, pending) = Self::registered_bound(
                 &detached.binding,
                 detached.guard.mode_epoch,
                 &identity,
@@ -483,7 +472,10 @@ impl ReaderPreferences {
                 &mut reads,
             )?;
             ensure!(
-                r == registration && e == entry && t == token && pending == context_only,
+                r == registration
+                    && e == entry
+                    && snapshot.token == token
+                    && pending == context_only,
                 "target promotion changed original custody"
             );
         }
