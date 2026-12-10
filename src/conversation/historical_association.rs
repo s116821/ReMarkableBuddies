@@ -100,14 +100,20 @@ pub enum HistoricalPageAssociationInspection {
     Unresolved(HistoricalPageAssociationUnresolved),
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) struct RetainedInstalledBinding {
+    pub(crate) receipt: BindingReceipt,
+    pub(crate) replacement_restored: bool,
+}
+
 impl Ledger {
-    /// Acknowledged local binding evidence survives logical history removal.
+    /// Acknowledged binding history survives logical history removal.
     /// This read supplies no current page association or conversation context.
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn retained_installed_binding(
         &self,
         conversation: Uuid,
-    ) -> Result<Option<BindingReceipt>> {
+    ) -> Result<Option<RetainedInstalledBinding>> {
         self.complete_store()?;
         let identity = conversation.to_string();
         let retained =
@@ -126,13 +132,17 @@ impl Ledger {
         };
         let receipt = binding.receipt;
         Self::validate_binding_receipt(&receipt)?;
+        let replacement_restored = original.actor_id != self.store.actor_id;
         ensure!(
-            original.actor_id == self.store.actor_id
+            (!replacement_restored
+                || self
+                    .store
+                    .is_replacement_restored_revision(original.revision_id)?)
                 && receipt.evidence_origin == "installed-native-guarded-v1"
                 && receipt.conversation == conversation
                 && binding.id == Self::binding_id(receipt.observed_document, receipt.observed_page)
                 && original.record_id == binding.id,
-            "retained binding lacks exact local installed evidence"
+            "retained binding lacks exact local or replacement-restored installed evidence"
         );
         let applied = self
             .replay(receipt.operation, &Self::fingerprint(&("bind", &receipt))?)?
@@ -162,7 +172,10 @@ impl Ledger {
             }
             _ => anyhow::bail!("retained binding heads are unresolved"),
         }
-        Ok(Some(receipt))
+        Ok(Some(RetainedInstalledBinding {
+            receipt,
+            replacement_restored,
+        }))
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

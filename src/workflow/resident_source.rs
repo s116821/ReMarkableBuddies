@@ -1389,10 +1389,11 @@ fn fresh_opening_conversation(
             ensure!(marker.is_none(), "stock append was already attempted");
             return Ok((conversation, previous));
         }
-        let Some(receipt) = ledger.retained_installed_binding(conversation)? else {
+        let Some(binding) = ledger.retained_installed_binding(conversation)? else {
             ensure!(marker.is_none(), "stock append was already attempted");
             return Ok((conversation, previous));
         };
+        let receipt = binding.receipt;
         let target = receipt.observed_page;
         ensure!(
             receipt.acquisition.is_inserted()
@@ -1408,7 +1409,25 @@ fn fresh_opening_conversation(
         );
         // Legacy claims and generic insertion receipts cannot be joined by source
         // identity alone. A separate SDK journal may no longer be available.
-        if let Some(marker) = marker {
+        if binding.replacement_restored {
+            // The archive identifies an occupied conversation ID and the old page.
+            // It cannot settle any possible effect issued on this device.
+            ensure!(
+                marker.is_none(),
+                "local stock append remains unresolved after restore"
+            );
+            ensure!(
+                !super::resident_client::attempts(ledger.store())?
+                    .iter()
+                    .any(|attempt| {
+                        attempt.possible_insertion().is_some_and(|insertion| {
+                            insertion.source.page() == source.page()
+                                && !matches!(attempt.reply, Some(Reply::InsertionObserved { .. }))
+                        })
+                    }),
+                "local native insertion remains unresolved after restore"
+            );
+        } else if let Some(marker) = marker {
             ensure!(
                 marker == Some(receipt.operation)
                     && receipt.expected_order.last() == Some(&source_page)
@@ -1488,9 +1507,10 @@ fn unsettled_output_insertion(
                     && !facts.order().contains(&insertion.target)
                     && ledger
                         .retained_installed_binding(attempt.conversation)?
-                        .is_some_and(|receipt| {
-                            receipt.acquisition.is_inserted()
-                                && matches_native_binding(&receipt, &attempt)
+                        .is_some_and(|binding| {
+                            !binding.replacement_restored
+                                && binding.receipt.acquisition.is_inserted()
+                                && matches_native_binding(&binding.receipt, &attempt)
                         })
                     && backend.confirms_notebook_page_deleted(
                         facts,

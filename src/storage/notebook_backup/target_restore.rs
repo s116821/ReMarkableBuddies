@@ -191,6 +191,26 @@ impl Receipt {
 pub(in crate::storage) fn read_original(root: &Path) -> Result<Original> {
     read_original_with_budget(root, None)
 }
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(in crate::storage) fn contains_replacement_record(
+    root: &Path,
+    generation: Uuid,
+    actor: Uuid,
+    hash: &str,
+    author: Uuid,
+) -> Result<bool> {
+    if !root.join(ORIGINAL).try_exists()? {
+        return Ok(false);
+    }
+    let original = read_original(root)?;
+    ensure!(
+        original.actor == actor && original.conditions.target_generation == generation,
+        "replacement provenance is outside the current store"
+    );
+    Ok(original.replacement_source.is_some()
+        && original.retained_authors.get(hash) == Some(&author))
+}
 /// Only the generation's original, content-pinned restore can admit a foreign author.
 pub(in crate::storage) fn retained_authors(root: &Path) -> Result<BTreeMap<String, Uuid>> {
     Ok(verified_original(root, None)?

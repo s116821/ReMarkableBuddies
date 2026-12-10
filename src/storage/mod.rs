@@ -1118,6 +1118,25 @@ impl Store {
         }
         Ok((inner.index.unavailable, result))
     }
+    /// Check exact revision provenance in the active replacement generation.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn is_replacement_restored_revision(&self, revision: Uuid) -> Result<bool> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
+        let Some((record, hash)) = inner.index.records.get(&revision) else {
+            return Ok(false);
+        };
+        recovery::notebook_backup::target_restore::contains_replacement_record(
+            &self.generation(inner.generation),
+            inner.generation,
+            self.actor_id,
+            hash,
+            record.actor_id,
+        )
+    }
+
     /// Bounded retained revisions, including superseded facts; never a live lookup.
     pub fn snapshot_revisions_matching(
         &self,

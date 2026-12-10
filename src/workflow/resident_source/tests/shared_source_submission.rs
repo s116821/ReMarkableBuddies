@@ -2644,6 +2644,9 @@ enum StockOpening {
     LegacyDeleted,
     RemovedHistory,
     RestoredDeleted,
+    RestoredMissing,
+    RestoredMoved,
+    RestoredLocalAttempt,
     MovedPage,
     NativeDeleted,
     UnprovenDeletion,
@@ -2668,6 +2671,21 @@ fn installed_reader_can_replace_a_stock_page_after_history_removal() -> Result<(
 #[test]
 fn installed_reader_starts_fresh_after_replacement_restore_and_stock_page_deletion() -> Result<()> {
     check_stock_deletion(StockOpening::RestoredDeleted)
+}
+
+#[test]
+fn installed_reader_restore_does_not_infer_stock_deletion_from_absence() -> Result<()> {
+    check_stock_deletion(StockOpening::RestoredMissing)
+}
+
+#[test]
+fn installed_reader_restore_respects_a_moved_stock_page() -> Result<()> {
+    check_stock_deletion(StockOpening::RestoredMoved)
+}
+
+#[test]
+fn installed_reader_restore_preserves_an_unresolved_local_stock_attempt() -> Result<()> {
+    check_stock_deletion(StockOpening::RestoredLocalAttempt)
 }
 
 #[test]
@@ -2738,7 +2756,12 @@ fn restore_bound_reader_profile(config: &std::path::Path, archive: &std::path::P
             "source": archive, "intent": prepare["data"]["intent"],
         }),
     )?;
-    ensure!(apply["outcome"] == "restored", "replacement apply: {apply}");
+    ensure!(
+        apply["outcome"] == "restored"
+            && apply["disk_readback_verified"] == true
+            && apply["data"]["configuration_applied"] == false,
+        "replacement apply: {apply}"
+    );
     Ok(())
 }
 
@@ -3691,6 +3714,9 @@ fn check_ordinary_submissions(
                     | StockOpening::LegacyDeleted
                     | StockOpening::RemovedHistory
                     | StockOpening::RestoredDeleted
+                    | StockOpening::RestoredMissing
+                    | StockOpening::RestoredMoved
+                    | StockOpening::RestoredLocalAttempt
                     | StockOpening::MovedPage
                     | StockOpening::NativeDeleted
                     | StockOpening::UnprovenDeletion
@@ -3714,7 +3740,13 @@ fn check_ordinary_submissions(
             {
                 page["idx"] = serde_json::json!({"value": format!("{index:04}")});
             }
-            let store = if deletion == StockOpening::RestoredDeleted {
+            let store = if matches!(
+                deletion,
+                StockOpening::RestoredDeleted
+                    | StockOpening::RestoredMissing
+                    | StockOpening::RestoredMoved
+                    | StockOpening::RestoredLocalAttempt
+            ) {
                 let source = base.join("original-profile");
                 let original = crate::config::Config {
                     paths: StorePaths {
@@ -3850,7 +3882,10 @@ fn check_ordinary_submissions(
                     target,
                     ledger.expected(Namespace::Conversation, conversation)?,
                 ));
-                if deletion == StockOpening::MovedPage {
+                if matches!(
+                    deletion,
+                    StockOpening::MovedPage | StockOpening::RestoredMoved
+                ) {
                     saved["cPages"]["pages"]
                         .as_array_mut()
                         .unwrap()
@@ -3861,7 +3896,10 @@ fn check_ordinary_submissions(
                     source_facts =
                         ReaderFacts::new(source_facts.page(), vec![target_key, source_key])
                             .unwrap();
-                } else if deletion != StockOpening::UnprovenDeletion {
+                } else if !matches!(
+                    deletion,
+                    StockOpening::UnprovenDeletion | StockOpening::RestoredMissing
+                ) {
                     saved["cPages"]["pages"]
                         .as_array_mut()
                         .unwrap()
@@ -3900,6 +3938,13 @@ fn check_ordinary_submissions(
             assert_eq!(binding.actor_id, author);
             assert!(!store.paths.data.join("stock-notebook-append").exists());
             assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            if deletion_case == Some(StockOpening::RestoredLocalAttempt) {
+                crate::device::stock_notebook::fixture_dispatch_claim(
+                    &store.paths.data,
+                    &source_facts,
+                    None,
+                )?;
+            }
         }
         let ledger = Ledger::new(store.clone());
         let (mut workflow, events, _notify) =
@@ -4229,7 +4274,10 @@ fn check_ordinary_submissions(
             deletion @ (StockOpening::LegacyDeleted
             | StockOpening::MovedPage
             | StockOpening::UnprovenDeletion
-            | StockOpening::UncertainAppend),
+            | StockOpening::UncertainAppend
+            | StockOpening::RestoredMoved
+            | StockOpening::RestoredMissing
+            | StockOpening::RestoredLocalAttempt),
         ) = deletion_case
         {
             let error =
@@ -4239,17 +4287,30 @@ fn check_ordinary_submissions(
                 StockOpening::LegacyDeleted => {
                     "historical stock append claim has no matching binding"
                 }
-                StockOpening::MovedPage => "prior Buddy page may still exist",
+                StockOpening::MovedPage | StockOpening::RestoredMoved => {
+                    "prior Buddy page may still exist"
+                }
+                StockOpening::RestoredLocalAttempt => {
+                    "local stock append remains unresolved after restore"
+                }
                 _ => "deletion of the prior Buddy page could not be verified",
             };
             assert!(format!("{error:#}").contains(expected), "{error:#}");
             assert_eq!(steps.get(), 0);
             assert!(!observed_open_page.exists());
             assert!(written.borrow().is_empty());
-            assert_eq!(
-                std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
-                1
-            );
+            let journal = store.paths.data.join("stock-notebook-append");
+            if matches!(
+                deletion,
+                StockOpening::RestoredMoved | StockOpening::RestoredMissing
+            ) {
+                assert!(!journal.exists());
+            } else {
+                assert_eq!(std::fs::read_dir(journal)?.count(), 1);
+            }
+            for (prior, _, revision) in earlier_conversations {
+                assert_eq!(ledger.expected(Namespace::Conversation, prior)?, revision);
+            }
             drop((live, service, dispatch, ledger, store));
             std::fs::remove_dir_all(base)?;
             continue;
