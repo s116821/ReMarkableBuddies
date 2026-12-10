@@ -22,10 +22,24 @@ use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
 use std::{cell::RefCell, time::Instant};
 
 pub(in crate::workflow) struct BoundReading {
-    analysis: AnalysisResult,
+    analysis: BoundAnalysis,
     history: Option<String>,
     handwriting: Option<crate::handwriting::ConfirmedContext>,
     first_answer: Option<FirstAnswerPage>,
+}
+
+pub(in crate::workflow) enum BoundAnalysis {
+    Answer(AnalysisResult),
+    MarkedOnly(String),
+}
+
+impl BoundAnalysis {
+    pub(in crate::workflow) fn question(&self) -> &str {
+        match self {
+            Self::Answer(result) => &result.question,
+            Self::MarkedOnly(question) => question,
+        }
+    }
 }
 
 pub(in crate::workflow) struct FirstAnswerPage {
@@ -39,7 +53,7 @@ impl BoundReading {
     pub(in crate::workflow) fn into_parts(
         self,
     ) -> (
-        AnalysisResult,
+        BoundAnalysis,
         Option<String>,
         Option<crate::handwriting::ConfirmedContext>,
         Option<FirstAnswerPage>,
@@ -392,7 +406,14 @@ impl Opened {
                 &mut || {
                     policy
                         .check_progress(reader, token)
-                        .and_then(|_| workflow.borrow_mut().check_request_progress())
+                        .and_then(|_| {
+                            let mut workflow = workflow.borrow_mut();
+                            if submitted.get() {
+                                workflow.check_captured_selected_answer_progress()
+                            } else {
+                                workflow.check_request_progress()
+                            }
+                        })
                         .inspect_err(|_| progress_failed.set(true))
                 },
                 handoff,
@@ -408,6 +429,7 @@ impl Opened {
                 error
             }
         })?;
+        ensure!(submitted.get(), "selected recognition was not submitted");
         ensure!(reply.len() <= 8192, "selected source intent exceeds bound");
         match parse_source_submission(&reply)? {
             (SourceIntent::WriterCurrentPage { request }, guidance) => {
@@ -456,7 +478,19 @@ impl Opened {
         let mut reads = policy.reads(ReaderPhase::Result)?;
         SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
             policy.verify_locked(store, reader, token, &mut reads)?;
-            self.check_target(workflow, policy.deadline())?;
+            if writer_request.is_some() {
+                self.check_target(workflow, policy.deadline())?;
+            } else {
+                let owner = workflow
+                    .resident_source
+                    .as_mut()
+                    .context("selected source owner absent")?;
+                let health = workflow
+                    .service_health
+                    .as_mut()
+                    .context("selected service health absent")?;
+                owner.continue_selected_reader_capture(health, &self.target, policy.deadline())?;
+            }
             policy.require_result_time()?;
             ResidentPrepared::new_bound(
                 store,

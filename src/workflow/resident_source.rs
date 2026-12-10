@@ -61,6 +61,18 @@ impl std::fmt::Display for FinalizedCancellation {
 }
 
 impl std::error::Error for FinalizedCancellation {}
+
+#[derive(Debug)]
+struct ForegroundInterrupted;
+
+impl std::fmt::Display for ForegroundInterrupted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Resident source request canceled")
+    }
+}
+
+impl std::error::Error for ForegroundInterrupted {}
+
 fn operation() -> OperationId {
     OperationId(Uuid::parse(&uuid::Uuid::new_v4().to_string()).expect("OS UUID"))
 }
@@ -825,10 +837,7 @@ impl ResidentSourceOwner {
     }
     pub(super) fn progress(&mut self, health: &mut ServiceHealth) -> Result<()> {
         self.captured_progress(health)?;
-        ensure!(
-            !self.foreground_interrupted,
-            "Resident source request canceled"
-        );
+        ensure!(!self.foreground_interrupted, ForegroundInterrupted);
         Ok(())
     }
 
@@ -1761,8 +1770,26 @@ impl ResidentSourceOwner {
         end: Instant,
         mut external_input: Option<&mut RequestInput>,
     ) -> Result<ReaderFacts> {
+        match self.output_observation(health, end, external_input.as_deref_mut())? {
+            Reply::Observed(facts) => {
+                admitted_progress(end, || self.progress(health))?;
+                if let Some(input) = external_input {
+                    input.require_quiet()?;
+                }
+                Ok(facts)
+            }
+            reply => anyhow::bail!("resident output observation refused: {reply:?}"),
+        }
+    }
+
+    fn output_observation(
+        &mut self,
+        health: &mut ServiceHealth,
+        end: Instant,
+        external_input: Option<&mut RequestInput>,
+    ) -> Result<Reply> {
         admitted_progress(end, || self.progress(health))?;
-        let input = match external_input.as_deref_mut() {
+        let input = match external_input {
             Some(input) => {
                 input.require_quiet()?;
                 input
@@ -1783,17 +1810,7 @@ impl ResidentSourceOwner {
                 Request::Observe,
                 end.min(Instant::now() + Duration::from_secs(10)),
             );
-        match result {
-            Ok(Reply::Observed(facts)) => {
-                admitted_progress(end, || self.progress(health))?;
-                if let Some(input) = external_input {
-                    input.require_quiet()?;
-                }
-                Ok(facts)
-            }
-            Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
-            Err(error) => self.read_failure(health, error),
-        }
+        result.or_else(|error| self.read_failure(health, error))
     }
     fn output_capture(
         &mut self,
@@ -2086,6 +2103,48 @@ impl ResidentSourceOwner {
         end: Instant,
     ) -> Result<()> {
         super::resident_output::exact(&self.output_observe(health, end)?, expected)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn continue_selected_reader_capture(
+        &mut self,
+        health: &mut ServiceHealth,
+        expected: &ReaderFacts,
+        end: Instant,
+    ) -> Result<()> {
+        admitted_progress(end, || self.captured_progress(health))?;
+        if self.selected_foreground_interrupted() {
+            return Ok(());
+        }
+        let observation = self.output_observation(health, end, None);
+        admitted_progress(end, || self.captured_progress(health))?;
+        match observation {
+            Ok(Reply::Observed(observed))
+                if observed.page().document == expected.page().document =>
+            {
+                super::resident_output::exact(&observed, expected)
+            }
+            // A different document, or an editor without an identifiable page,
+            // cannot grant any native output for the original request.
+            Ok(
+                Reply::Observed(_)
+                | Reply::Rejected(remarkable_open_sdk::native_adapter::Rejection::UnknownIdentity),
+            ) => {
+                self.foreground_interrupted = true;
+                Ok(())
+            }
+            Err(error)
+                if self.selected_foreground_interrupted()
+                    && (error.is::<ForegroundInterrupted>()
+                        || error
+                            .downcast_ref::<RequestFailure>()
+                            .is_some_and(|failure| failure.kind == FailureKind::Canceled)) =>
+            {
+                Ok(())
+            }
+            Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
+            Err(error) => Err(error),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4779,7 +4838,8 @@ pub(crate) mod tests {
         model: impl FnOnce(PathBuf) -> E,
     ) -> Result<()> {
         use super::super::selected_resident_reader::{
-            bound, finish_selected_request, first, verify_acquisition, wait_for_release_using,
+            bound, finish_selected_request, first, verify_acquisition, verify_prepared_handoff,
+            wait_for_release_using,
         };
 
         let (confirm_target, after_navigation) = navigation;
@@ -4936,7 +4996,7 @@ pub(crate) mod tests {
                     .selected_receipt(reader.scope(), binding.receipt.operation)?
                     .is_some());
             }
-            opened
+            let received = opened
                 .receive(
                     &mut workflow,
                     policy,
@@ -4949,7 +5009,11 @@ pub(crate) mod tests {
                     "installed-fixture".into(),
                     &mut engine,
                 )
-                .context("receive the selected bound submission")
+                .context("receive the selected bound submission")?;
+            if let Some((policy, token, _, reading)) = &received {
+                verify_prepared_handoff(&mut workflow, policy, &reader, token, reading.is_some())?;
+            }
+            Ok(received)
         })();
         let writer_draft_only = matches!(&result, Ok(None));
         let result = match result {
@@ -4972,32 +5036,37 @@ pub(crate) mod tests {
                 .as_ref()
                 .filter(|fixture| !fixture.writes.borrow().is_empty())
             {
-                let saved = fixture
-                    .saved
-                    .as_ref()
-                    .context("successful fixture output lacked a save")?;
-                assert!(
-                    workflow
+                if let Some(saved) = &fixture.saved {
+                    assert!(
+                        workflow
+                            .resident_source
+                            .as_ref()
+                            .unwrap()
+                            .reader_save
+                            .is_some(),
+                        "finalization claimed an unsaved reply"
+                    );
+                    wait_for_release_using(&mut workflow, |progress| {
+                        saved.replace(fixture.writes.borrow().clone());
+                        progress()
+                    })?;
+                    assert!(
+                        workflow
+                            .resident_source
+                            .as_ref()
+                            .unwrap()
+                            .reader_save
+                            .is_none(),
+                        "idle save was not consumed"
+                    );
+                } else {
+                    assert!(workflow
                         .resident_source
                         .as_ref()
                         .unwrap()
                         .reader_save
-                        .is_some(),
-                    "finalization claimed an unsaved reply"
-                );
-                wait_for_release_using(&mut workflow, |progress| {
-                    saved.replace(fixture.writes.borrow().clone());
-                    progress()
-                })?;
-                assert!(
-                    workflow
-                        .resident_source
-                        .as_ref()
-                        .unwrap()
-                        .reader_save
-                        .is_none(),
-                    "idle save was not consumed"
-                );
+                        .is_none());
+                }
             }
         }
         if observe_after_navigation {
@@ -5836,7 +5905,7 @@ pub(crate) mod tests {
             runtime: &RuntimeIdentity,
             target: &ReaderFacts,
             binding: &crate::conversation::BindingReceipt,
-            _text: ResidentOutputText<'_>,
+            text: ResidentOutputText<'_>,
         ) -> Result<Option<crate::workflow::resident_output::SelectedFirstRenderer>> {
             let Some(fixture) = &self.selected_first_answer else {
                 return Ok(None);
@@ -5858,7 +5927,9 @@ pub(crate) mod tests {
                             pages: None,
                             target: target.page(),
                         },
-                        lose_ack: fixture.saved.is_none(),
+                        // A terminal clarification has no answer-save watcher.
+                        lose_ack: fixture.saved.is_none()
+                            && !matches!(text, ResidentOutputText::Plain(_)),
                         scene: scene.clone(),
                         depart: fixture.depart_during_question.then(|| {
                             self.successor

@@ -1305,6 +1305,223 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
+fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Result<()> {
+    use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct MarkedModel {
+        observation: PathBuf,
+        target: Uuid,
+        question: &'static str,
+        prior_question: Option<&'static str>,
+        parts: Vec<String>,
+        submitted: bool,
+    }
+    impl LLMEngine for MarkedModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn add_text_content(&mut self, text: &str) {
+            self.parts.push(text.into());
+        }
+
+        fn add_image_content(&mut self, _: &str) {}
+
+        fn clear_content(&mut self) {
+            self.parts.clear();
+        }
+
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded marked Reader request")
+        }
+
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            handoff(&mut || {
+                assert!(
+                    !self.submitted,
+                    "a marked-only question invoked the answer model"
+                );
+                self.submitted = true;
+                let page = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
+                assert_eq!(page, self.target, "recognition preceded adjacent opening");
+                let mut history = self.parts.iter().filter_map(|part| {
+                    part.split_once("PRIOR_CONVERSATION: ")
+                        .map(|(_, history)| history)
+                });
+                if let Some(prior) = self.prior_question {
+                    let previous: Vec<serde_json::Value> = serde_json::from_str(
+                        history.next().context("reopened question context absent")?,
+                    )?;
+                    assert_eq!(previous.len(), 1);
+                    assert_eq!(previous[0]["text"], prior);
+                }
+                assert!(history.next().is_none());
+                Ok(())
+            })?;
+            Ok(json!({"intent":"reader","reading":format!(
+                "QUESTION: {}\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\nREQUEST_WEB_JSON: {{\"version\":1,\"intent\":\"no-restriction\"}}\n---\nANSWER: NONE",
+                self.question
+            )}).to_string())
+        }
+    }
+
+    const FIRST: &str = "G? unc. here";
+    const NEXT: &str = "And g? here";
+    let SharedReaderFixture {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = shared_reader_fixture()?;
+    let source = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let writer = |store: &Arc<Store>| -> Result<_> {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        Ok((reader, policy, token))
+    };
+    let (reader, policy, token) = writer(&store)?;
+    let writes = Rc::new(RefCell::new(Vec::new()));
+    crate::workflow::stock_first_fixture(
+        reader,
+        policy,
+        token,
+        document,
+        &[source],
+        crate::workflow::StockFirstFixture {
+            target,
+            confirms_append: true,
+            deleted_page: None,
+        },
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: writes.clone(),
+            saved: None,
+            depart_during_question: false,
+        }),
+        |observation| MarkedModel {
+            observation,
+            target,
+            question: FIRST,
+            prior_question: None,
+            parts: Vec::new(),
+            submitted: false,
+        },
+    )?;
+    let clarification =
+        "I couldn't tell what you wanted. Clarify your request on the source page and try again.";
+    assert_eq!(
+        writes.borrow().as_slice(),
+        [format!(
+            "ReMarkableBuddies\n\nQ: {FIRST}\n\nA: {clarification}\n"
+        )]
+    );
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let initial = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let binding = initial
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).ok()? {
+            Record::Binding(binding) if binding.receipt.observed_page == target => Some(binding),
+            _ => None,
+        })
+        .context("bound question page absent")?;
+    let projection = SelectedDomainProjection::from_snapshot(&initial)?;
+    let records = projection.inspect(binding.conversation)?;
+    let turns = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [question, reply] = turns.as_slice() else {
+        anyhow::bail!("marked question created an unexpected turn");
+    };
+    assert_eq!(question.role, Role::User);
+    assert_eq!(question.outcome, Outcome::Interpreted);
+    assert_eq!(question.text.as_deref(), Some(FIRST));
+    assert!(crate::conversation_feedback::is_opened_reply(reply));
+    assert_eq!(reply.text.as_deref(), Some(clarification));
+    assert!(reply.completion.is_none());
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::ResidentCapture(capture)
+        if capture.turn == question.id && question.sources == [capture.id])));
+    let old_turn = projection.current_reference(Namespace::Conversation, question.id)?;
+    let old_capture = projection.current_reference(Namespace::Source, question.sources[0])?;
+
+    let (reader, policy, token) = writer(&store)?;
+    let reused_writes = Rc::new(RefCell::new(Vec::new()));
+    crate::workflow::bound_writer_fixture_using(
+        reader,
+        policy,
+        token,
+        document,
+        &[source, target],
+        (true, None),
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: reused_writes.clone(),
+            saved: None,
+            depart_during_question: false,
+        }),
+        |observation| MarkedModel {
+            observation,
+            target,
+            question: NEXT,
+            prior_question: Some(FIRST),
+            parts: Vec::new(),
+            submitted: false,
+        },
+    )?;
+    assert!(reused_writes.borrow().is_empty());
+    let current = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let projection = SelectedDomainProjection::from_snapshot(&current)?;
+    assert_eq!(
+        projection.current_reference(Namespace::Conversation, old_turn.record_id)?,
+        old_turn
+    );
+    assert_eq!(
+        projection.current_reference(Namespace::Source, old_capture.record_id)?,
+        old_capture
+    );
+    let records = projection.inspect(binding.conversation)?;
+    let turns = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [_, reply, follow_up] = turns.as_slice() else {
+        anyhow::bail!("expected the two marked questions and the first page clarification");
+    };
+    assert!(crate::conversation_feedback::is_opened_reply(reply));
+    assert_eq!(follow_up.role, Role::User);
+    assert_eq!(follow_up.outcome, Outcome::Interpreted);
+    assert_eq!(follow_up.text.as_deref(), Some(NEXT));
+    drop((store, storage));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
 fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     check_installed_selected_first_page(None, false, false)
 }
@@ -1327,6 +1544,15 @@ enum FirstRecognitionTiming {
     CrossAcquisition,
     ExpireParent,
     ChangeTarget,
+    SwitchNotebook,
+    LeaveEditor,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl FirstRecognitionTiming {
+    fn leaves_foreground(self) -> bool {
+        matches!(self, Self::SwitchNotebook | Self::LeaveEditor)
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1349,6 +1575,19 @@ fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> 
 #[test]
 fn installed_selected_first_reader_rejects_a_changed_target_after_recognition() -> Result<()> {
     check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_switching_during_recognition(
+) -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::SwitchNotebook), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_leaving_the_editor() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::LeaveEditor), false, false)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1401,7 +1640,11 @@ fn check_installed_selected_first_page(
                 }
                 if let Some(output) = &self.first_question_output {
                     let writes = output.borrow();
-                    if call == 0 {
+                    if call == 0
+                        || self
+                            .recognition_timing
+                            .is_some_and(|(timing, _)| timing.leaves_foreground())
+                    {
                         assert!(writes.is_empty());
                     } else {
                         let question = if self.replacement { "16 / 2" } else { "24 / 6" };
@@ -1462,8 +1705,30 @@ fn check_installed_selected_first_page(
                         Instant::now() < acquisition,
                         "first handoff was already late"
                     );
-                    std::thread::sleep(acquisition.saturating_duration_since(Instant::now()));
-                    assert!(Instant::now() >= acquisition);
+                    match timing {
+                        FirstRecognitionTiming::SwitchNotebook => {
+                            std::fs::write(
+                                self.observation.with_file_name("source-switch"),
+                                serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
+                            )?;
+                        }
+                        FirstRecognitionTiming::LeaveEditor => {
+                            // The fixture returns the SDK's UnknownIdentity refusal.
+                            std::fs::write(
+                                self.observation.with_file_name("temporary-source.json"),
+                                serde_json::to_vec(&(Uuid::new_v4(), [Uuid::new_v4()], true))?,
+                            )?;
+                        }
+                        _ => {
+                            std::thread::sleep(
+                                acquisition.saturating_duration_since(Instant::now()),
+                            );
+                            assert!(Instant::now() >= acquisition);
+                        }
+                    }
+                    if timing.leaves_foreground() {
+                        progress()?;
+                    }
                     if timing == FirstRecognitionTiming::ChangeTarget {
                         std::fs::write(
                             self.observation
@@ -1869,6 +2134,11 @@ fn check_installed_selected_first_page(
         }
         result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
         assert_eq!(calls.get(), 2);
+        if timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
+            let paths = store.paths.clone();
+            drop(store);
+            store = Arc::new(Store::open(paths)?);
+        }
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let binding = snapshot
             .selected_records
@@ -1900,6 +2170,25 @@ fn check_installed_selected_first_page(
                 _ => None,
             })
             .collect::<Vec<_>>();
+        if timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
+            assert!(visible.borrow().is_empty());
+            assert!(saved.borrow().is_empty());
+            let [user, answer] = turns.as_slice() else {
+                panic!("expected exactly one exchange in the original notebook");
+            };
+            assert_eq!(user.conversation, binding.conversation);
+            assert_eq!(answer.conversation, binding.conversation);
+            assert_eq!(user.exchange, answer.exchange);
+            assert_eq!(user.role, Role::User);
+            assert_eq!(user.outcome, Outcome::Interpreted);
+            assert_eq!(user.text.as_deref(), Some("24 / 6"));
+            assert!(!user.sources.is_empty());
+            assert_eq!(answer.role, Role::Assistant);
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            assert!(answer.completion.is_none());
+            return Ok(());
+        }
         if follow_up {
             assert_eq!(original, Some(binding.conversation));
             let [first_user, first_answer, user, answer] = turns.as_slice() else {
