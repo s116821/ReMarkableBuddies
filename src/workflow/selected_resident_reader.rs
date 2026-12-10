@@ -1,4 +1,4 @@
-//! Installed input-only selected Reader. The resident Session retains native custody.
+//! Installed selected Reader. The resident Session retains native custody.
 use super::*;
 use crate::{
     config::{self, Environment, Overrides},
@@ -30,6 +30,21 @@ pub(super) mod first;
 use bound::BoundReading;
 #[cfg(not(feature = "installed-resident-output"))]
 type BoundReading = ();
+
+pub(super) fn wait_for_release_using<T>(
+    workflow: &mut Workflow,
+    wait: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
+) -> Result<T> {
+    let owner = workflow
+        .resident_source
+        .as_mut()
+        .context("selected source owner absent")?;
+    let health = workflow
+        .service_health
+        .as_mut()
+        .context("selected service health absent")?;
+    wait(&mut || owner.progress_idle(health))
+}
 
 pub(super) fn finish_selected_request(workflow: &mut Workflow) -> Result<()> {
     let result = workflow.finish_request();
@@ -108,13 +123,9 @@ pub(crate) fn run(
     drop(startup);
 
     loop {
-        let release = {
-            let owner = workflow.resident_source.as_mut().unwrap();
-            let health = workflow.service_health.as_mut().unwrap();
-            RequestInput::wait_released_reader(corner.clone(), false, false, &mut || {
-                owner.progress(health)
-            })?
-        };
+        let release = wait_for_release_using(&mut workflow, |progress| {
+            RequestInput::wait_released_reader(corner.clone(), false, false, progress)
+        })?;
         #[cfg(all(
             feature = "development-resident-bootstrap",
             feature = "development-input-diagnostics"

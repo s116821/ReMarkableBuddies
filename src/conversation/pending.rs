@@ -3,7 +3,7 @@ use super::*;
 use crate::storage::selection::{SelectionPublication, SelectionToken};
 use crate::storage::{Kind, MAX_RECORD};
 use serde::{Deserialize, Serialize};
-// No qualified production source adapter exists; retain execution in recording tests.
+// The general multi-step effect context remains confined to recording tests.
 #[cfg(test)]
 mod reader_context;
 #[cfg(test)]
@@ -14,7 +14,7 @@ pub(crate) mod sealed {
     pub trait Sealed {}
 }
 /// Live qualified adapter checks cannot be reconstructed from stored strings.
-/// No production implementation exists while SDK native qualification is open.
+/// Installed first-page admission is scoped to a currently owned render lease.
 pub trait SourceAdmission: sealed::Sealed {
     fn verify_current(&self, request: &PendingIntentRequest) -> Result<()>;
 }
@@ -123,7 +123,7 @@ fn fingerprint(
         fact,
     ))?))
 }
-fn new_record(
+pub(super) fn new_record(
     actor_id: Uuid,
     id: Uuid,
     parents: BTreeSet<Uuid>,
@@ -133,7 +133,9 @@ fn new_record(
     let envelope = Envelope {
         envelope_version: FORMAT,
         namespace: Namespace::Conversation,
-        domain_schema_version: if matches!(&record, Record::Receipt(_)) {
+        domain_schema_version: if matches!(&record, Record::Receipt(_))
+            || matches!(&record, Record::OutcomeFact(fact) if fact.settlement.is_some())
+        {
             INTENT_SCHEMA
         } else {
             SCHEMA
@@ -334,7 +336,7 @@ fn recover_pending_request(
     }
     Ok(None)
 }
-fn publish_in_store(
+pub(super) fn publish_in_store(
     store: &Store,
     scope: &crate::storage::selection::SelectionScope,
     accepted: Option<&SelectionToken>,

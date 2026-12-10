@@ -20,6 +20,8 @@ pub mod feedback;
 mod historical_association;
 pub(crate) mod marked_question;
 mod pending;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) mod selected_reader_output;
 #[cfg(test)]
 pub(crate) use pending::tests::{fixture_defer_pending_for_worker, fixture_pending_for_worker};
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

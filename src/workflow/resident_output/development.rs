@@ -1119,6 +1119,52 @@ impl NativeOutputBackend {
 
 impl ResidentOutputBackend for NativeOutputBackend {
     #[cfg(feature = "installed-resident-output")]
+    fn prepare_selected_first_answer(
+        &mut self,
+        runtime: &RuntimeIdentity,
+        target: &ReaderFacts,
+        binding: &BindingReceipt,
+        text: ResidentOutputText<'_>,
+    ) -> Result<Option<super::SelectedFirstRenderer>> {
+        let OutputPin::Installed(pin) = self.pin.as_ref() else {
+            return Ok(None);
+        };
+        pin.current()?;
+        ensure!(
+            self.runtime.as_ref() == Some(runtime)
+                && pin.admits(runtime)
+                && binding.evidence_origin == "installed-native-guarded-v1"
+                && binding.acquisition.is_inserted()
+                && binding.observed_document.as_bytes() == target.page().document.as_bytes()
+                && binding.observed_page.as_bytes() == target.page().page.as_bytes(),
+            "selected first answer differs from its installed opening"
+        );
+        let current = Self::blank_notebook_revision(Path::new(NATIVE_ROOT), target, (0, 0), true)?;
+        ensure!(
+            binding.persisted_revision == UNWRITTEN_SCENE || current == binding.persisted_revision,
+            "selected first answer page changed"
+        );
+        if !self.supports_bound_reader_text(binding, text, true)? {
+            return Ok(None);
+        }
+        let watch = saved_reader::Watch::new(runtime, target, Some(&current), true)?;
+        let renderer = Renderer {
+            keyboard: self.keyboard.clone(),
+            pin: self.pin.clone(),
+            new: true,
+            display: self.pin.new_page_display().for_receipt(binding),
+            first_notebook: Some(FirstNotebookScene {
+                target: target.clone(),
+                revision: current,
+            }),
+        };
+        Ok(Some(super::SelectedFirstRenderer {
+            renderer: Box::new(renderer),
+            watch: Box::new(watch),
+        }))
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
         self.pin.current()?;
         ensure!(

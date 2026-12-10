@@ -2796,6 +2796,7 @@ pub(super) struct SavedScene {
     pub(super) session: String,
     pub(super) document: ConversationId,
     pub(super) page: ConversationId,
+    pub(super) evidence_procedure: &'static str,
 }
 
 impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
@@ -2848,7 +2849,7 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
             content_revision: Some(crate::storage::digest(saved.as_bytes())),
             order_revision: None,
             capability_revision: crate::storage::digest(b"profile"),
-            evidence_procedure: "fixture-quiet-fresh-scene".into(),
+            evidence_procedure: self.evidence_procedure.into(),
         }))
     }
 }

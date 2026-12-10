@@ -1245,6 +1245,8 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     let observed = std::rc::Rc::new(std::cell::Cell::new(None));
     let mut pages = vec![source];
     let mut original = None;
+    let visible = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     for follow_up in [false, true] {
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
@@ -1256,13 +1258,17 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             |_| panic!("unexpected transport"),
         )?;
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        crate::workflow::bound_writer_fixture(
+        crate::workflow::bound_writer_fixture_using(
             reader,
             policy,
             token,
             document,
             &pages,
             (true, None),
+            (!follow_up).then(|| crate::workflow::FirstAnswerFixture {
+                writes: visible.clone(),
+                saved: Some(saved.clone()),
+            }),
             |observation| ReaderModel {
                 observation,
                 calls: calls.clone(),
@@ -1310,6 +1316,36 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 panic!("expected two exchanges");
             };
             assert_eq!(first_user.exchange, first_answer.exchange);
+            assert_eq!(first_answer.outcome, Outcome::Completed);
+            let completion = first_answer
+                .completion
+                .as_ref()
+                .context("reopened save evidence absent")?;
+            let reopened_reader = SelectedAdmission::new(store.clone(), scope.clone())?;
+            let original = reopened_reader
+                .recover_original_intent(completion.native_operation)?
+                .context("reopened original output intent absent")?;
+            let intent = original
+                .receipt
+                .admitted_intent
+                .as_ref()
+                .context("reopened pending pins absent")?;
+            assert_eq!(intent.turn, first_answer.id);
+            let settlement = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::OutcomeFact(fact) if fact.turn == first_answer.id => {
+                        fact.settlement.as_ref()
+                    }
+                    _ => None,
+                })
+                .context("reopened output settlement absent")?;
+            assert_eq!(
+                settlement.state,
+                crate::conversation::IntentSettlementState::VerifiedSubmitted
+            );
+            assert_eq!(settlement.original_receipt, original.receipt_reference);
+            assert_eq!(settlement.original_turn, intent.turn_revision);
             assert_eq!(user.exchange, answer.exchange);
             assert_eq!(user.text.as_deref(), Some("double that"));
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
@@ -1319,8 +1355,18 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             };
             assert_eq!(user.role, Role::User);
             assert_eq!(user.text.as_deref(), Some("24 / 6"));
-            assert_eq!(answer.outcome, Outcome::Generated);
+            assert_eq!(answer.outcome, Outcome::Completed);
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            let completion = answer
+                .completion
+                .as_ref()
+                .context("saved first answer evidence absent")?;
+            assert_eq!(completion.observation.page, target);
+            assert_eq!(completion.observation.document, document);
+            assert_eq!(
+                visible.borrow().as_slice(),
+                ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n"]
+            );
             original = Some(binding.conversation);
             pages.push(target);
             let paths = store.paths.clone();
@@ -1560,6 +1606,99 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding)
             if binding.receipt().operation.as_bytes() == acknowledged.request.frame().operation.0.as_bytes())
     );
+    drop((reader, store, storage));
+
+    let Setup {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = setup()?;
+    let source = Uuid::new_v4();
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let selected = std::rc::Rc::new(std::cell::Cell::new(None));
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let make_model = |observation| ReaderModel {
+        observation,
+        calls: calls.clone(),
+        selected: selected.clone(),
+        follow_up: false,
+        parts: Vec::new(),
+    };
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let interrupted = crate::workflow::bound_writer_fixture_using(
+        reader,
+        policy,
+        token,
+        document,
+        &[source],
+        (true, None),
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: wrote.clone(),
+            saved: None,
+        }),
+        make_model,
+    )
+    .expect_err("lost output acknowledgment was treated as success");
+    assert!(
+        format!("{interrupted:#}").contains("lost first output acknowledgment"),
+        "{interrupted:#}"
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(wrote.borrow().len(), 1);
+    let target = selected.get().context("uncertain output target absent")?;
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+    let attempt = crate::workflow::resident_client::attempts(&store)?
+        .pop()
+        .context("insertion absent")?;
+    let records = projection.inspect(attempt.conversation)?;
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Turn(turn)
+        if turn.role == Role::Assistant
+            && turn.outcome == Outcome::ReconcileRequired
+            && turn.text.as_deref() == Some("About: arithmetic\n4")
+            && turn.completion.is_none())));
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Binding(binding)
+        if binding.receipt.observed_page == target && binding.receipt.source.page == source)));
+    let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
+    let fenced = ReaderPreferences::from_binding(
+        store.clone(),
+        path,
+        &reader,
+        Instant::now(),
+        group_binding,
+        |_| panic!("unexpected transport"),
+    )
+    .map(|_| ())
+    .expect_err("cold Reader admission passed an unconfirmed selected output");
+    assert!(
+        format!("{fenced:#}").contains("earlier active pending intent unresolved"),
+        "{fenced:#}"
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(wrote.borrow().len(), 1);
+    assert_eq!(
+        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+        snapshot.token
+    );
+    assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 1);
     drop((reader, store, storage));
     Ok(())
 }
