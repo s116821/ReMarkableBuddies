@@ -2829,7 +2829,6 @@ impl ResidentSourceOwner {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn render_selected_first_answer(
         &mut self,
@@ -2941,6 +2940,7 @@ impl ResidentSourceOwner {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_answer(
         &mut self,
         health: &mut ServiceHealth,
