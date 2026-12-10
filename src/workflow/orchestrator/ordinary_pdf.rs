@@ -2,7 +2,7 @@
 use super::{
     encode_model_images,
     researched::{INTENT_INSTRUCTIONS, VERIFY_PROMPT},
-    source_submission::RefusedSubmission,
+    source_submission::{OpenedReaderFailureAt, RefusedSubmission},
     AnalysisResult, Attempt, MarkedFragment, ModelContent, Orchestrator, Workflow, ANALYSIS_PROMPT,
     MARKED_QUESTION_PROMPT, SOURCE_SUBJECT_PROMPT,
 };
@@ -842,6 +842,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                 submit,
             )
         };
+        let opened = self.workflow.opened_submission().is_some();
+        let guard_failure = |error: anyhow::Error, root| {
+            if opened {
+                error.context(OpenedReaderFailureAt { generation, root })
+            } else {
+                error
+            }
+        };
         result.answer = match answer {
             Ok(answer) => answer,
             Err(error)
@@ -857,19 +865,23 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .duration_since(UNIX_EPOCH)?
                     .as_millis()
                     .try_into()?;
-                source.require_current(&mut self.workflow)?;
-                let (failed, fact) = evidence.record_provider_failure(
-                    ledger,
-                    crate::writer::stage(attempt.user.exchange, "reader-pdf-provider-failure"),
-                    attempt.user.clone(),
-                    timestamp,
-                )?;
+                source
+                    .require_current(&mut self.workflow)
+                    .map_err(|error| guard_failure(error, evidence.root()))?;
+                let (failed, fact) = evidence
+                    .record_provider_failure(
+                        ledger,
+                        crate::writer::stage(attempt.user.exchange, "reader-pdf-provider-failure"),
+                        attempt.user.clone(),
+                        timestamp,
+                    )
+                    .map_err(|error| guard_failure(error, evidence.root()))?;
                 attempt.user = failed;
                 let current = &mut |ledger: &crate::conversation::Ledger| {
                     evidence.with_current(ledger, || Ok(()))
                 };
-                if self.workflow.opened_submission().is_some() {
-                    return Err(error);
+                if opened {
+                    return Err(guard_failure(error, evidence.root()));
                 }
                 if marked {
                     self.present_ordinary_outcome(
@@ -899,18 +911,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 return Err(error);
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(guard_failure(error, evidence.root())),
         };
-        attempt.check_selected()?;
-        if self.workflow.opened_submission().is_some() {
-            // A returned answer belongs to the retained source and its exact
-            // conversation. Current page authority is checked separately at output.
-            source.check_deadline()?;
-            source.check_file()?;
-        } else {
-            source.require_current(&mut self.workflow)?;
-        }
-        attempt.generated_from_pdf(ledger, &mut evidence, result.answer.clone())?;
+        let root = evidence.root();
+        let published = (|| {
+            attempt.check_selected()?;
+            if opened {
+                // The returned answer is bound to its retained source. The
+                // output path checks current page authority separately.
+                source.check_deadline()?;
+                source.check_file()?;
+            } else {
+                source.require_current(&mut self.workflow)?;
+            }
+            attempt.generated_from_pdf(ledger, &mut evidence, result.answer.clone())
+        })();
+        published.map_err(|error| guard_failure(error, root))?;
         self.place_answer(attempt, result, None, true, &mut |ledger| {
             source.check_file()?;
             evidence.with_current(ledger, || Ok(()))

@@ -2160,6 +2160,7 @@ struct PageFirstModel {
     answer: String,
     legacy_answer_binding: bool,
     refuse_at: Option<usize>,
+    submit_during_answer: Option<Box<dyn FnOnce() -> Result<()>>>,
     fail_source_readback: Option<(Arc<Store>, usize)>,
     reader_enabled: bool,
     writer_enabled: bool,
@@ -2258,6 +2259,12 @@ impl crate::LLMEngine for PageFirstModel {
                 // Deliver the question save while A is still current, before switching.
                 progress()?;
                 std::fs::write(&switch.signal, serde_json::to_vec(&switch.destination)?)?;
+            }
+        }
+        if step == 1 {
+            if let Some(submit) = self.submit_during_answer.take() {
+                submit()?;
+                progress()?;
             }
         }
         // Fault the next read after the model handoff releases Store locks.
@@ -2540,6 +2547,7 @@ enum SubmissionFailure {
     },
     DepartAfterOpening,
     Provider(usize),
+    SupersededAnswer,
     SourceReadback(usize),
     UnclearSelection,
     UnclearWebIntent,
@@ -2927,6 +2935,22 @@ fn installed_reader_includes_an_immediately_saved_answer_without_an_idle_pulse()
         [(None, Submission::Reader, false, false, None, None)],
         false,
         Some(SavedReadback::DuringRender),
+    )
+}
+
+#[test]
+fn installed_reader_leaves_later_submit_current_when_its_answer_is_superseded() -> Result<()> {
+    check_ordinary_submissions(
+        [(
+            None,
+            Submission::Reader,
+            false,
+            false,
+            Some(SubmissionFailure::SupersededAnswer),
+            None,
+        )],
+        false,
+        None,
     )
 }
 
@@ -3693,6 +3717,44 @@ fn check_ordinary_submissions(
         let dispatch =
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
+        let accepted = Rc::new(RefCell::new(None));
+        let submit_during_answer = matches!(failure, Some(SubmissionFailure::SupersededAnswer))
+            .then(|| {
+                let accepted = accepted.clone();
+                let ledger = Ledger::new(store.clone());
+                let conversation = was_classified.clone();
+                let opened_page = observed_open_page.clone();
+                Box::new(move || -> Result<()> {
+                    let conversation = conversation.get().context("Reader binding missing")?;
+                    let target = ConversationId::parse_str(&std::fs::read_to_string(opened_page)?)?;
+                    let exchange = ConversationId::new_v4();
+                    let text = "double that";
+                    let submitted = ledger.submit_composer_draft_at(
+                        ledger.expected(Namespace::Conversation, conversation)?,
+                        Turn {
+                            id: crate::writer::stage(exchange, "composer-user"),
+                            conversation,
+                            exchange,
+                            sequence: 0,
+                            role: Role::User,
+                            mode: Mode::Reader,
+                            outcome: Outcome::Interpreted,
+                            text: Some(text.into()),
+                            sources: vec![],
+                            correction_of: None,
+                            created_ms: 1,
+                            updated_ms: 1,
+                            completion: None,
+                        },
+                        text,
+                        document,
+                        target,
+                        "test-editor-visit",
+                    )?;
+                    accepted.replace(Some(submitted));
+                    Ok(())
+                }) as Box<dyn FnOnce() -> Result<()>>
+            });
         let model = PageFirstModel {
             title_save,
             question_display: scene.clone().map(|scene| QuestionDisplay {
@@ -3726,6 +3788,7 @@ fn check_ordinary_submissions(
             answer: long_answer.clone().unwrap_or_else(|| "Four.".to_owned()),
             legacy_answer_binding,
             refuse_at,
+            submit_during_answer,
             fail_source_readback: readback_fault.map(|step| (store.clone(), step)),
             reader_enabled,
             writer_enabled,
@@ -3768,6 +3831,38 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if matches!(failure, Some(SubmissionFailure::SupersededAnswer)) {
+            result.expect_err("the original answer was superseded");
+            assert_eq!(
+                steps.get(),
+                2,
+                "recognition and the original provider request"
+            );
+            let next = accepted
+                .take()
+                .context("fixture never committed the later Submit")?;
+            next.check_current(&ledger)
+                .context("old failure invalidated the later Submit")?;
+            let records = ledger.inspect(next.turn().conversation, false)?;
+            let turns: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some((&turn.role, turn.text.as_deref())),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                turns,
+                [
+                    (&Role::User, Some(QUESTION)),
+                    (&Role::User, Some("double that"))
+                ]
+            );
+            assert!(!written.borrow().iter().any(|write| write.contains("A:")));
+            drop((service, dispatch, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if let Some(timing) = title_save {
             let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
             let writes = written.borrow();

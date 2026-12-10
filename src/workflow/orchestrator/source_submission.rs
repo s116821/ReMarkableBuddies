@@ -22,6 +22,19 @@ impl std::fmt::Display for RefusedSubmission {
 
 impl std::error::Error for RefusedSubmission {}
 
+/// The last conversation revision owned by the failed Reader generation.
+#[derive(Debug)]
+pub(super) struct OpenedReaderFailureAt {
+    pub(super) generation: crate::storage::Uuid,
+    pub(super) root: crate::conversation::ExpectedHeads,
+}
+
+impl std::fmt::Display for OpenedReaderFailureAt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Opened Reader answer could not be finished")
+    }
+}
+
 pub(super) struct OpenedRequest {
     pub(super) exchange: crate::storage::Uuid,
     pub(super) mode: crate::conversation::Mode,
@@ -292,9 +305,24 @@ impl<M: LLMEngine> Orchestrator<M> {
         let conversation = binding.receipt().conversation;
         let exchange = opened.exchange;
         let id = opened_reply_id(exchange);
-        let mut expected = self
-            .ledger
-            .expected(Namespace::Conversation, conversation)?;
+        let failure = error.downcast_ref::<OpenedReaderFailureAt>();
+        let mut expected = if let Some(failure) = failure {
+            let (generation, heads) = self
+                .ledger
+                .store()
+                .conditional_snapshot(Namespace::Conversation, conversation)?;
+            if generation != failure.generation
+                || !matches!(heads.as_slice(), [head] if failure.root.0.contains(&head.revision_id))
+            {
+                // A later Submit can advance the conversation while the old
+                // worker stops. Its failure reply must stay off the new root.
+                return Ok(());
+            }
+            failure.root.clone()
+        } else {
+            self.ledger
+                .expected(Namespace::Conversation, conversation)?
+        };
         let records = self.ledger.inspect(conversation, false)?;
         let turns: Vec<_> = records
             .iter()
@@ -419,7 +447,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 .ledger
                 .expected(Namespace::Conversation, conversation)?;
         }
-        self.ledger.append(
+        let feedback = self.ledger.append(
             Uuid::new_v4(),
             expected,
             Turn {
@@ -467,7 +495,17 @@ impl<M: LLMEngine> Orchestrator<M> {
                     conversation,
                     ResidentOutputText::Plain(body),
                     Some(binding),
-                    &mut || Ok(()),
+                    &mut || {
+                        if let Some(failure) = failure {
+                            self.ledger.store().with_current_heads(
+                                failure.generation,
+                                Namespace::Conversation,
+                                [(conversation, feedback.historical.applied_root_revision)],
+                                || (),
+                            )?;
+                        }
+                        Ok(())
+                    },
                 )
             };
             let result = match output.as_deref() {
