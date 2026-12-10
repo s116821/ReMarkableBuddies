@@ -3179,7 +3179,7 @@ fn check_ordinary_submissions(
             } else {
                 original_order
                     .iter()
-                    .map(|id| Uuid::from_bytes(*id.as_bytes()))
+                    .map(|id| Uuid::parse(&id.to_string()).unwrap())
                     .collect()
             },
         )
