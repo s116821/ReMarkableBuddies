@@ -3,7 +3,7 @@ use super::*;
 #[cfg(feature = "installed-resident-output")]
 #[test]
 fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
-    use crate::device::DeviceModel::{Remarkable1, Remarkable2};
+    use crate::device::DeviceModel::{Remarkable2, RemarkablePaperPro};
     use serde_json::{json, Value};
 
     let mut installed: Value = serde_json::from_slice(include_bytes!(
@@ -38,7 +38,7 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     let matches =
         |model, observed: &str| InstalledOutput::platform_matches(&firmware, model, observed);
     assert!(matches(Remarkable2, &release));
-    assert!(!matches(Remarkable1, &release));
+    assert!(!matches(RemarkablePaperPro, &release));
     assert!(!matches(Remarkable2, "IMG_VERSION=3.29.2.1\n"));
     assert!(!matches(Remarkable2, &format!("{release}{release}")));
     assert!(!matches(Remarkable2, "IMG_VERSION=\"3.28.0.172\n"));
