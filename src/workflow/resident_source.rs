@@ -2829,7 +2829,6 @@ impl ResidentSourceOwner {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn render_selected_first_answer(
         &mut self,
@@ -2839,8 +2838,9 @@ impl ResidentSourceOwner {
         end: Instant,
         start: &mut dyn FnMut(
             &SelectedFirstOutputTarget,
-        )
-            -> Result<crate::conversation::selected_reader_output::Pending>,
+        ) -> Result<
+            Option<crate::conversation::selected_reader_output::Pending>,
+        >,
     ) -> Result<()> {
         use super::resident_output::exact;
 
@@ -2927,20 +2927,23 @@ impl ResidentSourceOwner {
         let render_session = runtime_session(&lease.runtime);
         let render_profile = runtime_fingerprint(&lease.runtime.profile_sha256);
         drop(lease);
-        self.reader_save = Some(ReaderSave {
-            watch,
-            expected,
-            binding_revision: binding.binding_revision(),
-            render_session,
-            render_profile,
-            pending: Some(ReaderSavePending::Selected(Box::new(
-                pending.context("selected Reader output lacked pending admission")?,
-            ))),
-            input: None,
-        });
+        // Feedback stays a failed turn. Only a generated answer has a
+        // Pending intent that can become a completed model answer.
+        if let Some(pending) = pending.context("selected Reader output lacked admission")? {
+            self.reader_save = Some(ReaderSave {
+                watch,
+                expected,
+                binding_revision: binding.binding_revision(),
+                render_session,
+                render_profile,
+                pending: Some(ReaderSavePending::Selected(Box::new(pending))),
+                input: None,
+            });
+        }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_answer(
         &mut self,
         health: &mut ServiceHealth,

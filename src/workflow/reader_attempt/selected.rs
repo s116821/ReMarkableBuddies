@@ -366,6 +366,36 @@ impl Selected {
         })
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn first_output_admission(
+        &self,
+    ) -> Result<(&ReaderPreferences, &SelectedAdmission)> {
+        Ok((
+            self.resident
+                .as_ref()
+                .context("selected Reader policy absent")?,
+            &self.admission,
+        ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn retain_first_provider_failure(
+        &self,
+        binding: &crate::conversation::SelectedBindingCandidate,
+    ) -> Result<crate::conversation::selected_reader_output::feedback::FailureReply> {
+        let (policy, admission) = self.first_output_admission()?;
+        self.with_resident(policy, ReaderPhase::Result, |store, reads| {
+            admission.retain_installed_reader_failure(
+                store,
+                &self.token,
+                &self.root,
+                &self.user,
+                binding,
+                reads,
+            )
+        })
+    }
+
     pub(super) fn check(&self) -> Result<()> {
         #[cfg(any(target_os = "linux", test))]
         if let Some(policy) = &self.resident {
@@ -922,6 +952,10 @@ impl Selected {
         let stage = self.model_stage.get();
         anyhow::ensure!(stage < 3, "selected Reader model allowance consumed");
         let mut submitted = false;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let progress_failed = std::cell::Cell::new(false);
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let progress = &mut || progress().inspect_err(|_| progress_failed.set(true));
         let result = engine.execute_with_deadline(
             progress,
             &mut |submit| {
@@ -948,6 +982,13 @@ impl Selected {
             },
             policy.deadline(),
         );
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if self.bound_question.is_some() && submitted && !progress_failed.get() && result.is_err() {
+            policy.finish_model_wait();
+            return Err(
+                crate::workflow::selected_resident_reader::feedback::ProviderFailure.into(),
+            );
+        }
         let value = result?;
         anyhow::ensure!(
             submitted,

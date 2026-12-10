@@ -1264,6 +1264,30 @@ impl<M: LLMEngine> Orchestrator<M> {
                         history.as_deref(),
                     );
                     if let Err(error) = enriched {
+                        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                        if error.is::<super::selected_resident_reader::feedback::ProviderFailure>()
+                        {
+                            if let Some(page) = self.selected_first_answer.take() {
+                                let selected = attempt.selected_first_answer()?;
+                                let failed =
+                                    selected.retain_first_provider_failure(&page.binding)?;
+                                let (policy, admission) = selected.first_output_admission()?;
+                                if super::selected_resident_reader::feedback::present(
+                                    &mut self.workflow,
+                                    policy,
+                                    admission,
+                                    page,
+                                    failed,
+                                )
+                                .is_err()
+                                {
+                                    log::debug!(
+                                        "Selected Reader failure retained without page output"
+                                    );
+                                }
+                                return Err(error);
+                            }
+                        }
                         log::warn!("Contextual answer was not completed");
                         self.workflow.report_failure(Failure::Provider)?;
                         if preserve_marked_user {
@@ -1486,7 +1510,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                                 let (effect, pending) =
                                     selected.start_first_output(&binding, target)?;
                                 _pin = Some(effect);
-                                Ok(pending)
+                                Ok(Some(pending))
                             },
                         );
                     }
@@ -2084,7 +2108,9 @@ impl<M: LLMEngine> Orchestrator<M> {
         #[cfg(any(target_os = "linux", test))]
         if attempt.selected_resident() {
             let joined = self.memory.as_deref().zip(retrieved.as_ref());
-            result.answer = crate::memory::context::answer_with_resident_handoff(
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            let mut provider_failed = false;
+            let answer = crate::memory::context::answer_with_resident_handoff(
                 &mut self.llm,
                 &result.question,
                 images,
@@ -2096,8 +2122,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                         .model_progress()
                         .and_then(|_| workflow.check_request_progress())
                 },
-                &mut |engine, progress| attempt.execute_enrichment(engine, progress, joined),
-            )?;
+                &mut |engine, progress| {
+                    let result = attempt.execute_enrichment(engine, progress, joined);
+                    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                    if let Err(error) = &result {
+                        provider_failed =
+                            error
+                                .is::<super::selected_resident_reader::feedback::ProviderFailure>();
+                    }
+                    result
+                },
+            );
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            if provider_failed {
+                return Err(super::selected_resident_reader::feedback::ProviderFailure.into());
+            }
+            result.answer = answer?;
             attempt.check_selected()?;
             self.workflow.check_request_progress()?;
             return Ok(retrieved);

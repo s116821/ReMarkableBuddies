@@ -25,6 +25,8 @@ use std::{
 #[cfg(feature = "installed-resident-output")]
 pub(super) mod bound;
 #[cfg(feature = "installed-resident-output")]
+pub(super) mod feedback;
+#[cfg(feature = "installed-resident-output")]
 pub(super) mod first;
 #[cfg(feature = "installed-resident-output")]
 use bound::BoundReading;

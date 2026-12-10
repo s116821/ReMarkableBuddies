@@ -28,7 +28,11 @@ pub(crate) fn composer_provider_reply(
     {
         return None;
     }
-    Some(Turn {
+    Some(provider_failure_reply(turn))
+}
+
+pub(crate) fn provider_failure_reply(turn: &Turn) -> Turn {
+    Turn {
         id: opened_reply_id(turn.exchange),
         sequence: 0,
         role: Role::Assistant,
@@ -42,7 +46,7 @@ pub(crate) fn composer_provider_reply(
         correction_of: None,
         completion: None,
         ..turn.clone()
-    })
+    }
 }
 
 /// A canned reply belongs to displayable history, outside model context.
