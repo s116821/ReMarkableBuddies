@@ -317,7 +317,7 @@ impl FrozenRequestContext {
         input: MemoryInput<'_>,
         budget: CombinedBudget,
         token_count: impl Fn(&str) -> Result<usize>,
-        refuse_empty_partial: bool,
+        reader_followup: bool,
     ) -> Result<FrozenSourceMemoryContext> {
         ensure!(
             (512..=FRAME_BYTES).contains(&budget.max_encoded_bytes) && budget.max_tokens > 0,
@@ -372,12 +372,15 @@ impl FrozenRequestContext {
         // have this monotonic property, so only count the actual final encoding.
         encoded(&frame, budget.max_encoded_bytes).map_err(|_| CompositionRefusal::EncodedLimit)?;
         let report = if let Some((provider, profile, query)) = query_input {
-            let result = provider
-                .query(&query)
-                .map_err(|_| CompositionRefusal::MemoryUnavailable)?;
+            let result = if reader_followup {
+                provider.query_for_reader(&query)
+            } else {
+                provider.query(&query)
+            }
+            .map_err(|_| CompositionRefusal::MemoryUnavailable)?;
             validate_result(&result, profile, &query)?;
             ensure!(
-                !refuse_empty_partial
+                !reader_followup
                     || result.status != memory::Status::Partial
                     || !result.context.facts.is_empty(),
                 CompositionRefusal::MemoryUnavailable

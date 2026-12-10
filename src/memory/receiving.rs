@@ -16,6 +16,34 @@ impl OrdinarySnapshot {
         document: Option<Uuid>,
         now_ms: u64,
     ) -> Result<Self> {
+        Self::query_with(provider, store, request, document, now_ms, Provider::query)
+    }
+
+    pub(crate) fn query_reader(
+        provider: &LocalMemory,
+        store: &Store,
+        request: &str,
+        document: Option<Uuid>,
+        now_ms: u64,
+    ) -> Result<Self> {
+        Self::query_with(
+            provider,
+            store,
+            request,
+            document,
+            now_ms,
+            Provider::query_for_reader,
+        )
+    }
+
+    fn query_with(
+        provider: &LocalMemory,
+        store: &Store,
+        request: &str,
+        document: Option<Uuid>,
+        now_ms: u64,
+        query_provider: impl FnOnce(&LocalMemory, &Query) -> Result<super::QueryResult>,
+    ) -> Result<Self> {
         provider.admit_ordinary_writer(store)?;
         ensure!(
             document.is_none_or(|id| !id.is_nil()),
@@ -24,7 +52,7 @@ impl OrdinarySnapshot {
         let mut query = Query::new(request.to_owned(), now_ms);
         query.document = document;
         query.validate()?;
-        let result = provider.query(&query)?;
+        let result = query_provider(provider, &query)?;
         Self::from_result(result, provider.profile, &query)
     }
 

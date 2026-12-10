@@ -450,34 +450,46 @@ mod tests {
         crate::storage::files::atomic(&credentials.join("fixture_key"), b"fixture-secret")?;
         let mut dispatch = Dispatch::local(&config, &ledger)?;
         let local_memory = dispatch.local_memory().unwrap();
-        let fact = Uuid::new_v4();
-        local_memory.put(memory::Mutation {
-            operation: Uuid::new_v4(),
-            expected: Default::default(),
-            fact: memory::Fact {
-                key: memory::Key {
-                    profile,
-                    scope: memory::Scope::Document {
-                        document: original.document,
+        let deleted = Uuid::new_v4();
+        ledger.create(deleted, Uuid::new_v4(), 1)?;
+        for (value, origin) in [
+            ("Historical pressure offset", None),
+            ("Obsolete pressure offset", Some(deleted)),
+        ] {
+            local_memory.put(memory::Mutation {
+                operation: Uuid::new_v4(),
+                expected: Default::default(),
+                fact: memory::Fact {
+                    key: memory::Key {
+                        profile,
+                        scope: memory::Scope::Document {
+                            document: original.document,
+                        },
+                        fact: Uuid::new_v4(),
                     },
-                    fact,
+                    claim: "pressure compensation".into(),
+                    value: value.into(),
+                    subject: "pressure compensation".into(),
+                    tags: vec![],
+                    provenance: memory::Provenance {
+                        basis: memory::Basis::UserConfirmed,
+                        description: "Modeled Reader research".into(),
+                        conversation: origin,
+                        turn: None,
+                        source: None,
+                    },
+                    confidence_basis_points: 9000,
+                    observed_ms: 1,
+                    expires_ms: None,
                 },
-                claim: "pressure compensation".into(),
-                value: "Historical pressure offset".into(),
-                subject: "pressure compensation".into(),
-                tags: vec![],
-                provenance: memory::Provenance {
-                    basis: memory::Basis::UserConfirmed,
-                    description: "Modeled Reader research".into(),
-                    conversation: None,
-                    turn: None,
-                    source: None,
-                },
-                confidence_basis_points: 9000,
-                observed_ms: 1,
-                expires_ms: None,
-            },
-        })?;
+            })?;
+        }
+        ledger.delete(
+            deleted,
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, deleted)?,
+            None,
+        )?;
 
         let run = |dispatch: &mut Dispatch<'_>,
                    model: &mut FollowupModel,
@@ -653,6 +665,7 @@ mod tests {
             json!(original.document)
         );
         assert!(parts[1].contains("Historical pressure offset"));
+        assert!(!parts[1].contains("Obsolete pressure offset"));
         assert_eq!(frame["research"]["basis"], "provider-asserted");
         let associations: Value = serde_json::from_str(parts.last().unwrap())?;
         assert_eq!(

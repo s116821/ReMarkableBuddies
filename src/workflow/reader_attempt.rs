@@ -403,7 +403,7 @@ impl Attempt {
         if let Some(selected) = &self.selected {
             return selected.query_memory(memory, query);
         }
-        memory.query(query)
+        memory.query_for_reader(query)
     }
 
     pub(super) fn execute_model(
