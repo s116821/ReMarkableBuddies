@@ -2151,6 +2151,7 @@ struct NotebookSwitch {
 
 struct PageFirstModel {
     inner: SubmissionModel,
+    title_save: Option<TitleSave>,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
     switch_notebook: Option<NotebookSwitch>,
@@ -2284,7 +2285,47 @@ impl crate::LLMEngine for PageFirstModel {
                 .as_ref()
                 .is_none_or(|switch| !switch.exists())
         });
-        if let Some(display) = question_display {
+        if let (Some(display), Some(timing)) = (question_display, self.title_save) {
+            let writes = display.writes.borrow();
+            let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+            if interpreting {
+                assert_eq!(writes.as_slice(), [heading.as_str()]);
+                assert!(
+                    display.scene.borrow().is_empty(),
+                    "recognition starts before the title saves"
+                );
+                if matches!(timing, TitleSave::BeforeAnswer | TitleSave::ProviderRefused) {
+                    display.scene.borrow_mut().push(heading);
+                }
+            } else if answering {
+                let mut saved = display.scene.borrow_mut();
+                match timing {
+                    TitleSave::BeforeAnswer => {
+                        assert_eq!(
+                            writes.as_slice(),
+                            [
+                                heading,
+                                crate::workflow::resident_output::format_question(QUESTION)
+                            ]
+                        );
+                        saved.push(writes.concat());
+                    }
+                    TitleSave::DuringAnswer => {
+                        assert_eq!(writes.as_slice(), [heading.as_str()]);
+                        assert!(
+                            saved.is_empty(),
+                            "answer request must not wait for the title save"
+                        );
+                        saved.push(heading);
+                    }
+                    TitleSave::Edited => {
+                        assert_eq!(writes.as_slice(), [heading.as_str()]);
+                        saved.push("Independent user edit".into());
+                    }
+                    TitleSave::ProviderRefused => unreachable!(),
+                }
+            }
+        } else if let Some(display) = question_display {
             let writes = display.writes.borrow();
             if interpreting {
                 assert!(
@@ -2343,12 +2384,12 @@ impl crate::LLMEngine for PageFirstModel {
                 request["context"]["request_context"]["request"]["text"],
                 QUESTION
             );
-            let heading = if self.fresh_page {
-                "ReMarkableBuddies\n\n"
-            } else {
-                ""
-            };
-            let question_was_written = question_display.is_some();
+            let new = self.fresh_page && self.title_save.is_none();
+            let heading = if new { "ReMarkableBuddies\n\n" } else { "" };
+            let question_was_written = question_display.is_some()
+                && self
+                    .title_save
+                    .is_none_or(|timing| timing == TitleSave::BeforeAnswer);
             let body = if question_was_written {
                 "\nA: \n".to_owned()
             } else {
@@ -2376,7 +2417,7 @@ impl crate::LLMEngine for PageFirstModel {
                             center,
                             about: None,
                         },
-                        self.fresh_page,
+                        new,
                     )
                 }
             };
@@ -2455,6 +2496,7 @@ enum SubmissionFailure {
     AnswerTooLong,
     LegacyAnswerTooLong,
     UpgradedBinding(UpgradeEdit),
+    EarlyTitle(TitleSave),
     AnswerWriteUncertain,
     OpeningRefused,
     NotebookHeading(NotebookHeading),
@@ -2474,6 +2516,14 @@ enum SubmissionFailure {
     UnclearSelection,
     UnclearWebIntent,
     ReadableQuestionWithoutSelection,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TitleSave {
+    BeforeAnswer,
+    DuringAnswer,
+    ProviderRefused,
+    Edited,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2736,6 +2786,30 @@ fn installed_reader_appends_after_the_final_page_and_preserves_the_prefix() -> R
         }),
         false,
         None,
+    )
+}
+
+#[test]
+fn installed_reader_titles_a_blank_conversation_without_waiting_for_save() -> Result<()> {
+    check_ordinary_submissions(
+        [
+            TitleSave::BeforeAnswer,
+            TitleSave::DuringAnswer,
+            TitleSave::ProviderRefused,
+            TitleSave::Edited,
+        ]
+        .map(|timing| {
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::EarlyTitle(timing)),
+                None,
+            )
+        }),
+        false,
+        Some(SavedReadback::Exact),
     )
 }
 
@@ -3201,6 +3275,10 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::UpgradedBinding(edit)) => Some(edit),
             _ => None,
         };
+        let title_save = match failure {
+            Some(SubmissionFailure::EarlyTitle(timing)) => Some(timing),
+            _ => None,
+        };
         let long_answer = match failure {
             Some(SubmissionFailure::AnswerTooLong) => Some(oversized_reader_answer()),
             Some(SubmissionFailure::LegacyAnswerTooLong) => {
@@ -3211,6 +3289,7 @@ fn check_ordinary_submissions(
         let uncertain_answer = matches!(failure, Some(SubmissionFailure::AnswerWriteUncertain));
         let refuse_at = match failure {
             Some(Provider(step)) => Some(step),
+            Some(SubmissionFailure::EarlyTitle(TitleSave::ProviderRefused)) => Some(0),
             _ => None,
         };
         let readback_fault = match failure {
@@ -3533,6 +3612,7 @@ fn check_ordinary_submissions(
                 },
             ),
             rendered_text: Some(written.clone()),
+            stage_early_title: title_save.is_some(),
             saved_reader_scene: scene.clone(),
             fail_after_answer_input: uncertain_answer,
             legacy_answer_binding,
@@ -3575,6 +3655,7 @@ fn check_ordinary_submissions(
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
         let model = PageFirstModel {
+            title_save,
             question_display: scene.clone().map(|scene| QuestionDisplay {
                 writes: written.clone(),
                 scene,
@@ -3648,6 +3729,66 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if let Some(timing) = title_save {
+            let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+            let writes = written.borrow();
+            assert_eq!(writes.first(), Some(&heading));
+            assert_eq!(writes.concat().matches(&heading).count(), 1);
+            let attempts = super::super::super::resident_client::attempts(&store)?;
+            let [attempt] = attempts.as_slice() else {
+                anyhow::bail!("expected exactly one inserted conversation");
+            };
+            let opened = ConversationId::parse_str(&std::fs::read_to_string(observed_open_page)?)?;
+            assert_ne!(opened, page);
+            let scene = scene.context("expected a saved Reader scene fixture")?;
+            match timing {
+                TitleSave::BeforeAnswer | TitleSave::DuringAnswer => {
+                    result?;
+                    assert_eq!(steps.get(), 2);
+                    assert_eq!(
+                        writes.concat(),
+                        format!("{heading}Q: {QUESTION}\n\nA: Four.\n")
+                    );
+                    scene.borrow_mut().push(writes.concat());
+                    let mut workflow = service.into_workflow();
+                    workflow
+                        .resident_source
+                        .as_mut()
+                        .unwrap()
+                        .progress_idle(workflow.service_health.as_mut().unwrap())?;
+                    assert!(ledger.inspect(attempt.conversation, false)?.iter().any(|record| {
+                        matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
+                            && turn.outcome == Outcome::Completed && turn.completion.is_some())
+                    }));
+                    drop(workflow);
+                }
+                TitleSave::ProviderRefused => {
+                    assert!(result.is_err(), "the provider refused recognition");
+                    assert_eq!(writes.len(), 2);
+                    assert!(writes[1].starts_with("A: "));
+                    assert!(!writes[1].contains(QUESTION));
+                    drop(service);
+                }
+                TitleSave::Edited => {
+                    assert!(
+                        result.is_ok()
+                            || result.is_err_and(|error| {
+                                format!("{error:#}")
+                                    .contains("could not confirm the submitted text")
+                            })
+                    );
+                    assert_eq!(writes.as_slice(), [heading]);
+                    assert_eq!(
+                        scene.borrow().last().map(String::as_str),
+                        Some("Independent user edit")
+                    );
+                    drop(service);
+                }
+            }
+            drop((live, dispatch, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if upgraded_binding == Some(UpgradeEdit::AfterBaseline) {
             let error = result.expect_err("a scene edit after the prewrite baseline must refuse");
             assert!(

@@ -57,7 +57,12 @@ pub trait ReaderSaveObservation {
     fn observe(&mut self, expected: &str)
         -> Result<Option<crate::conversation::SourceObservation>>;
 
-    /// Confirm the exact question on this visit before appending to it.
+    /// Check the exact already-submitted prefix without waiting for a save.
+    fn check_prefix(&mut self, expected: &str) -> Result<bool> {
+        Ok(self.observe(expected)?.is_some())
+    }
+
+    /// Confirm the exact prefix on this visit before appending to it.
     fn confirm_question(
         &mut self,
         expected: &str,
@@ -176,6 +181,11 @@ pub trait ResidentOutputBackend {
     }
 
     /// A reused page also needs a baseline for the text and ink already on it.
+    #[cfg(feature = "installed-resident-output")]
+    fn can_stage_title(&self, _target: &ReaderFacts) -> bool {
+        false
+    }
+
     #[cfg(feature = "installed-resident-output")]
     fn watch_reused_reader_save(
         &self,
