@@ -5557,7 +5557,16 @@ fn check_ordinary_submissions(
                 SavedReadback::DuringRender | SavedReadback::FirstScene(_)
             ) {
                 assert_eq!(answer.outcome, Outcome::Completed);
-                assert!(answer.completion.is_some());
+                if cleanup_settled {
+                    let completion = answer
+                        .completion
+                        .as_ref()
+                        .context("settled Reader cleanup case has no saved answer evidence")?;
+                    assert_eq!(completion.observation.document, document);
+                    assert_eq!(completion.observation.page, opened);
+                } else {
+                    assert!(answer.completion.is_some());
+                }
                 assert!(workflow
                     .resident_source
                     .as_ref()
@@ -5659,14 +5668,7 @@ fn check_ordinary_submissions(
                 readback,
                 SavedReadback::DuringRender | SavedReadback::FirstScene(_) | SavedReadback::Exact
             );
-            if cleanup_settled {
-                let completion = answer
-                    .completion
-                    .as_ref()
-                    .context("settled Reader cleanup case has no saved answer evidence")?;
-                assert_eq!(completion.observation.document, document);
-                assert_eq!(completion.observation.page, opened);
-            } else if !confirms_deletion_writes {
+            if !cleanup_settled && !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,
                     &config,
