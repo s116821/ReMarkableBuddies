@@ -180,12 +180,13 @@ pub trait ResidentOutputBackend {
         Ok(None)
     }
 
-    /// A reused page also needs a baseline for the text and ink already on it.
+    /// This request has a verified newly created Blank notebook target.
     #[cfg(feature = "installed-resident-output")]
     fn can_stage_title(&self, _target: &ReaderFacts) -> bool {
         false
     }
 
+    /// A reused page also needs a baseline for the text and ink already on it.
     #[cfg(feature = "installed-resident-output")]
     fn watch_reused_reader_save(
         &self,

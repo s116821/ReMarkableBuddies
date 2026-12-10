@@ -3612,7 +3612,7 @@ fn check_ordinary_submissions(
                 },
             ),
             rendered_text: Some(written.clone()),
-            stage_early_title: title_save.is_some(),
+            stage_early_title: title_save.is_some() || reuse,
             saved_reader_scene: scene.clone(),
             fail_after_answer_input: uncertain_answer,
             legacy_answer_binding,
@@ -3747,7 +3747,7 @@ fn check_ordinary_submissions(
                     assert_eq!(steps.get(), 2);
                     assert_eq!(
                         writes.concat(),
-                        format!("{heading}Q: {QUESTION}\n\nA: Four.\n")
+                        format!("{heading}About: 24 / 6\nQ: {QUESTION}\n\nA: Four.\n")
                     );
                     scene.borrow_mut().push(writes.concat());
                     let mut workflow = service.into_workflow();

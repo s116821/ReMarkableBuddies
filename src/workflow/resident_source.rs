@@ -1842,7 +1842,10 @@ impl ResidentSourceOwner {
             reopened_watch,
         });
         if stage_title {
-            let binding = self.opened_association().unwrap().clone();
+            let binding = self
+                .opened_association()
+                .context("opened notebook binding absent")?
+                .clone();
             let result = self.render_answer(
                 health,
                 backend,
@@ -1948,8 +1951,10 @@ impl ResidentSourceOwner {
             .prefix
             .as_ref()
             .filter(|shown| {
-                shown.question.is_some()
-                    && attempt.user.text.as_deref() == shown.question.as_deref()
+                shown
+                    .question
+                    .as_deref()
+                    .is_some_and(|text| attempt.user.text.as_deref() == Some(text))
             })
             .and_then(|shown| shown.prewrite.as_ref().ok())
             .and_then(|revision| revision.as_deref());
@@ -2870,7 +2875,9 @@ impl ResidentSourceOwner {
                 watch,
                 prewrite: Ok(None),
             });
-            opened.initial_display = false;
+            if showing_title {
+                opened.initial_display = false;
+            }
             opened.render_started = false;
             return Ok(Outcome::SubmittedUnverified);
         }
