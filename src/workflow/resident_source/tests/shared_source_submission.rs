@@ -2170,6 +2170,7 @@ struct PageFirstModel {
     preference_file: Option<std::path::PathBuf>,
     skip_question_display_while_away: Option<std::path::PathBuf>,
     replacement_history: Option<bool>,
+    target_geometry: bool,
 }
 
 const NEXT_WRITER_PREFERENCE: &str = "Keep the original units.\nUse α.";
@@ -2525,7 +2526,11 @@ impl crate::LLMEngine for PageFirstModel {
             let prompt = &self.inner.text[0];
             assert!(prompt.contains("When a separate question is written nearby"));
             assert!(prompt.contains("A marked equation, label, or passage is source material"));
-            assert!(prompt.contains("Describe the selected subject"));
+            if self.target_geometry {
+                assert!(prompt.contains(crate::conversation::target::GEOMETRY_CONTRACT));
+            } else {
+                assert!(prompt.contains("Describe the selected subject"));
+            }
             assert!(!prompt.contains(QUESTION));
             if self.writer_enabled
                 && (self.replacement_history == Some(true)
@@ -2554,7 +2559,19 @@ impl crate::LLMEngine for PageFirstModel {
             if self.writer_enabled {
                 let reading = self.reader_proposal.map(str::to_owned).unwrap_or_else(|| {
                     let intent = serde_json::json!({"version":1,"intent":"no-restriction"});
-                    format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\nSELECTION_SUBJECT: 24 / 6\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred")
+                    let subject = if self.target_geometry {
+                        let target = serde_json::json!({
+                            "subject": "24 / 6",
+                            "geometry": {
+                                "components": [[[450000,180000],[550000,180000],[550000,270000],[450000,270000]]]
+                            },
+                            "understanding": {"status": "interpreted"}
+                        });
+                        format!("TARGET_JSON: {target}")
+                    } else {
+                        "SELECTION_SUBJECT: 24 / 6".to_owned()
+                    };
+                    format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\n{subject}\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred")
                 });
                 assert_eq!(
                     self.inner.images.len(),
@@ -4235,6 +4252,7 @@ fn check_ordinary_submissions(
             preference_file: edit_preference.then(|| config_path.clone()),
             skip_question_display_while_away: resume_unwritten.then(|| switch.clone()),
             replacement_history: deletion_case.map(|_| false),
+            target_geometry: store.source_target_generation()?.is_some(),
         };
         assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
         let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
@@ -5750,6 +5768,7 @@ fn check_reopened_replacement(
         preference_file: None,
         skip_question_display_while_away: None,
         replacement_history: Some(true),
+        target_geometry: store.source_target_generation()?.is_some(),
     };
     let dispatch = Dispatch::local(config, &ledger)?.with_regional_writer_model("fixture".into());
     assert!(workflow.wait_for_idle_batch(None, Some(config))?);
