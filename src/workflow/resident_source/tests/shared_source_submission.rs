@@ -5603,17 +5603,19 @@ fn check_reopened_replacement(
     };
     let dispatch = Dispatch::local(config, &ledger)?.with_regional_writer_model("fixture".into());
     assert!(workflow.wait_for_idle_batch(None, Some(config))?);
-    Orchestrator::new(workflow, model, Ledger::new(store.clone())).run_iteration_with_trigger(
-        false,
-        Some(&dispatch),
-        Some(config),
-    )?;
+    let mut service = Orchestrator::new(workflow, model, Ledger::new(store.clone()));
+    service.run_iteration_with_trigger(false, Some(&dispatch), Some(config))?;
     assert_eq!(steps.get(), 2);
     assert_eq!(selected.get(), Some(conversation));
-    assert_eq!(std::fs::read_to_string(observed)?, target.to_string());
+    assert_eq!(
+        std::fs::read_to_string(observed).context("read the observed reopened replacement page")?,
+        target.to_string()
+    );
     assert_eq!(&*swipes.borrow(), &[LogicalDirection::Next]);
     assert_eq!(
-        std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
+        std::fs::read_dir(store.paths.data.join("stock-notebook-append"))
+            .context("read retained stock claims after reopening the replacement")?
+            .count(),
         claims
     );
     assert_eq!(
