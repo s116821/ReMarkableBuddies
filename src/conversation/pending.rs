@@ -133,7 +133,7 @@ pub(super) fn new_record(
     let envelope = Envelope {
         envelope_version: FORMAT,
         namespace: Namespace::Conversation,
-        domain_schema_version: if matches!(&record, Record::Receipt(_))
+        domain_schema_version: if matches!(&record, Record::Receipt(receipt) if receipt.admitted_intent.is_some())
             || matches!(&record, Record::OutcomeFact(fact) if fact.settlement.is_some())
         {
             INTENT_SCHEMA

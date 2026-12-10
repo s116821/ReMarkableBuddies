@@ -117,6 +117,49 @@ impl ResidentPrepared {
         )
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn into_request_failure(
+        mut self,
+        actor: Uuid,
+        reason: &AttemptReason,
+    ) -> Result<Self> {
+        use super::selected_reader_output::feedback::request_failure_records;
+
+        let [root_record, user_record, _, receipt_record] = self.records.as_mut_slice() else {
+            bail!("selected failure capture closure differs");
+        };
+        let (Record::Root(mut root), Record::Turn(mut user), Record::Receipt(mut receipt)) = (
+            Ledger::decode(root_record)?,
+            Ledger::decode(user_record)?,
+            Ledger::decode(receipt_record)?,
+        ) else {
+            bail!("selected failure capture records differ");
+        };
+        ensure!(
+            user.outcome == Outcome::Prepared,
+            "recognition failure had an interpreted request"
+        );
+        let terminal = request_failure_records(actor, &mut root, &mut user, reason)?;
+        root_record.payload = serde_json::to_value(Record::Root(root))?;
+        user_record.payload = serde_json::to_value(Record::Turn(user))?;
+        self.acknowledgment.root = pending::pin(root_record)?;
+        self.acknowledgment.user = pending::pin(user_record)?;
+        receipt.fingerprint = Ledger::fingerprint(&(
+            "selected-reader-recognition-failure-v1",
+            &receipt.fingerprint,
+            &self.acknowledgment.root,
+            &self.acknowledgment.user,
+            &terminal,
+        ))?;
+        receipt
+            .acknowledgment
+            .records
+            .extend(terminal.iter().map(|record| record.record_id));
+        receipt_record.payload = serde_json::to_value(Record::Receipt(receipt))?;
+        self.records.extend(terminal);
+        Ok(self)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
         store: &Store,

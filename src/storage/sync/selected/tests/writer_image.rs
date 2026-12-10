@@ -1089,6 +1089,68 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+struct SharedReaderFixture {
+    store: Arc<Store>,
+    document: Uuid,
+    group_binding: Binding,
+    storage: Fixture,
+    scope: SelectionScope,
+    path: PathBuf,
+}
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn shared_reader_fixture() -> Result<SharedReaderFixture> {
+    let mut f = CorrectionFixture::new();
+    crate::storage::target_generation::prepare(
+        Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+        &digest(b"selected first page fixture"),
+        crate::storage::target_generation::BaseKind::CompoundSelected,
+        |_| Ok(()),
+    )?;
+    let identity = catalog::Identity {
+        group: f.binding.group,
+        profile: f.owner.profile,
+        binding_sha256: f.binding.digest.clone(),
+    };
+    let owner = catalog::Owner::Document {
+        document: f.document,
+    };
+    let scope = identity.aggregate_scope(&owner)?;
+    let genesis = f
+        .engine(&f.a)
+        .refresh_root_catalog(&mut 32)?
+        .unwrap()
+        .root_sha;
+    drop(fixture_defer_pending_for_worker(
+        f.a.clone(),
+        scope.clone(),
+        f.document,
+        genesis_base(&genesis, &scope.key_sha256),
+    ));
+    super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+    let path = f.storage.0.join("shared-reader.json");
+    let settings = json!({"reader_enabled":true,"writer_enabled":false});
+    files::atomic_json(
+        &path,
+        &json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings}),
+    )?;
+    preference_command::set_fixture_preference(
+        f.a.clone(),
+        &path,
+        f.binding.clone(),
+        &f.wire,
+        json!({"product_settings":settings}),
+    )?;
+    Ok(SharedReaderFixture {
+        store: f.a,
+        document: f.document,
+        group_binding: f.binding,
+        storage: f.storage,
+        scope,
+        path,
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     check_installed_selected_first_page(None)
@@ -1240,74 +1302,15 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
         }
     }
 
-    struct Setup {
-        store: Arc<Store>,
-        document: Uuid,
-        group_binding: Binding,
-        storage: Fixture,
-        scope: SelectionScope,
-        path: PathBuf,
-    }
-    let setup = || -> Result<Setup> {
-        let mut f = CorrectionFixture::new();
-        crate::storage::target_generation::prepare(
-            Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
-            &digest(b"selected first page fixture"),
-            crate::storage::target_generation::BaseKind::CompoundSelected,
-            |_| Ok(()),
-        )?;
-        let identity = catalog::Identity {
-            group: f.binding.group,
-            profile: f.owner.profile,
-            binding_sha256: f.binding.digest.clone(),
-        };
-        let owner = catalog::Owner::Document {
-            document: f.document,
-        };
-        let scope = identity.aggregate_scope(&owner)?;
-        let genesis = f
-            .engine(&f.a)
-            .refresh_root_catalog(&mut 32)?
-            .unwrap()
-            .root_sha;
-        drop(fixture_defer_pending_for_worker(
-            f.a.clone(),
-            scope.clone(),
-            f.document,
-            genesis_base(&genesis, &scope.key_sha256),
-        ));
-        super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
-        let path = f.storage.0.join("shared-reader.json");
-        let settings = json!({"reader_enabled":true,"writer_enabled":false});
-        files::atomic_json(
-            &path,
-            &json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings}),
-        )?;
-        preference_command::set_fixture_preference(
-            f.a.clone(),
-            &path,
-            f.binding.clone(),
-            &f.wire,
-            json!({"product_settings":settings}),
-        )?;
-        Ok(Setup {
-            store: f.a,
-            document: f.document,
-            group_binding: f.binding,
-            storage: f.storage,
-            scope,
-            path,
-        })
-    };
-    for confirms_append in [true, false] {
-        let Setup {
+    for confirms_append in [true, false].into_iter().filter(|_| timing.is_none()) {
+        let SharedReaderFixture {
             mut store,
             document,
             group_binding,
             storage,
             scope,
             path,
-        } = setup()?;
+        } = shared_reader_fixture()?;
         let source = Uuid::new_v4();
         let target = Uuid::new_v4();
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -1350,6 +1353,7 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
                     calls: calls.clone(),
                     selected: selected.clone(),
                     follow_up: false,
+                    recognition_timing: None,
                     prior_outcome: Outcome::Completed,
                     parts: Vec::new(),
                 },
@@ -1423,14 +1427,14 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
         drop((store, storage));
     }
 
-    let Setup {
+    let SharedReaderFixture {
         mut store,
         document,
         group_binding,
         storage,
         scope,
         path,
-    } = setup()?;
+    } = shared_reader_fixture()?;
 
     let source = Uuid::new_v4();
     let observed = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -1759,14 +1763,14 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
     }
 
     drop((store, storage));
-    let Setup {
+    let SharedReaderFixture {
         mut store,
         document,
         group_binding,
         storage,
         scope,
         path,
-    } = setup()?;
+    } = shared_reader_fixture()?;
     let recovery_source = Uuid::new_v4();
     let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
     let (policy, token) = ReaderPreferences::from_binding(
@@ -1863,14 +1867,14 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
     );
     drop((reader, store, storage));
 
-    let Setup {
+    let SharedReaderFixture {
         mut store,
         document,
         group_binding,
         storage,
         scope,
         path,
-    } = setup()?;
+    } = shared_reader_fixture()?;
     let source = Uuid::new_v4();
     let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let calls = std::rc::Rc::new(std::cell::Cell::new(0));
@@ -2038,5 +2042,219 @@ fn check_installed_selected_first_page(timing: Option<FirstRecognitionTiming>) -
     assert!(answer.completion.is_none());
     assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 1);
     drop((store, storage));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()> {
+    use crate::conversation::{
+        AttemptReason, Mode, Outcome, Record, Role, SelectedDomainProjection,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct FailingReader {
+        observation: PathBuf,
+        opened: Rc<Cell<Option<Uuid>>>,
+        calls: Rc<Cell<usize>>,
+        fail_at: usize,
+        switch_page: bool,
+        local_failure: bool,
+        provider_calls: Rc<Cell<usize>>,
+    }
+
+    impl LLMEngine for FailingReader {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, _: &str) {}
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {}
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded shared Reader")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get() + 1;
+            handoff(&mut || {
+                let page = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
+                if let Some(first) = self.opened.replace(Some(page)) {
+                    assert_eq!(first, page);
+                }
+                self.calls.set(call);
+                Ok(())
+            })?;
+            if call == self.fail_at && self.local_failure {
+                anyhow::bail!("private predispatch setup error");
+            }
+            self.provider_calls.set(self.provider_calls.get() + 1);
+            if call == self.fail_at {
+                if self.switch_page {
+                    std::fs::write(
+                        self.observation.with_file_name("source-switch"),
+                        serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
+                    )?;
+                }
+                return Err(crate::llm::ProviderRefused.into());
+            }
+            assert_eq!(call, 1);
+            let geometry = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+            let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+            Ok(json!({"intent":"reader","reading":format!(
+                "QUESTION: 24 / 6\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{geometry}\n{web}\n---\nANSWER: Deferred"
+            )}).to_string())
+        }
+    }
+
+    for (fail_at, switch_page, local_failure) in [
+        (1, false, false),
+        (2, false, false),
+        (2, true, false),
+        (1, false, true),
+    ] {
+        let SharedReaderFixture {
+            store,
+            document,
+            group_binding,
+            storage,
+            scope,
+            path,
+        } = shared_reader_fixture()?;
+        let source = Uuid::new_v4();
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path,
+            &reader,
+            Instant::now(),
+            group_binding,
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = Rc::new(Cell::new(0));
+        let provider_calls = Rc::new(Cell::new(0));
+        let opened = Rc::new(Cell::new(None));
+        let fixture = crate::workflow::FirstAnswerFixture {
+            writes: Default::default(),
+            saved: Some(Default::default()),
+        };
+        let failed = crate::workflow::bound_writer_fixture_using(
+            reader,
+            policy,
+            token,
+            document,
+            &[source],
+            (true, None),
+            Some(fixture.clone()),
+            |observation| FailingReader {
+                observation,
+                opened: opened.clone(),
+                calls: calls.clone(),
+                fail_at,
+                switch_page,
+                local_failure,
+                provider_calls: provider_calls.clone(),
+            },
+        )
+        .expect_err("provider failure was treated as a successful Reader reply");
+        assert_eq!(calls.get(), fail_at);
+        assert_eq!(
+            provider_calls.get(),
+            if local_failure { fail_at - 1 } else { fail_at }
+        );
+        let target = opened
+            .get()
+            .context("conversation did not open before provider dispatch")?;
+        let paths = store.paths.clone();
+        drop(store);
+        let store = Arc::new(Store::open(paths)?);
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("expected one original insertion");
+        };
+        let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        let records =
+            SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+        let context = SelectedAdmission::new(store.clone(), scope.clone())?.context_range(
+            &snapshot.token,
+            attempt.conversation,
+            None,
+            &crate::conversation::ContextBudget {
+                max_turns: 4,
+                max_text_bytes: 512,
+                provider_token_limit: Some(128),
+            },
+            |_| Ok(0),
+        )?;
+        let turns = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [user, reply] = turns.as_slice() else {
+            panic!(
+                "expected one failed exchange, found {} turns: {failed:#}",
+                turns.len()
+            );
+        };
+        assert!(
+            format!("{failed:#}").contains("admitted Reader request did not return a reply"),
+            "{failed:#}"
+        );
+        assert_eq!(user.exchange, reply.exchange);
+        assert_eq!(user.role, Role::User);
+        assert_eq!(reply.role, Role::Assistant);
+        for turn in [user, reply] {
+            assert_eq!(turn.mode, Mode::Reader);
+            assert_eq!(turn.outcome, Outcome::Failed);
+            assert!(turn.completion.is_none());
+        }
+        assert!(
+            context.turns.is_empty(),
+            "failure leaked into provider history"
+        );
+        assert_eq!(user.text.as_deref(), (fail_at == 2).then_some("24 / 6"));
+        let (reason, message) = if local_failure {
+            (
+                AttemptReason::RequestFailed,
+                "This request could not be completed.",
+            )
+        } else {
+            (
+                AttemptReason::ProviderFailure,
+                "The response service could not complete this request.",
+            )
+        };
+        assert_eq!(reply.text.as_deref(), Some(message));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::ResidentCapture(capture)
+            if capture.turn == user.id && user.sources == [capture.id])));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Binding(binding)
+            if binding.receipt.observed_order == [source, target])));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::OutcomeFact(fact)
+            if fact.turn == user.id && fact.reason == reason)));
+        let writes = fixture.writes.borrow();
+        if switch_page {
+            assert!(writes.is_empty());
+        } else {
+            let text = if fail_at == 1 {
+                format!("ReMarkableBuddies\n\nA: {message}\n")
+            } else {
+                format!("ReMarkableBuddies\n\nQ: 24 / 6\n\nA: {message}\n")
+            };
+            assert_eq!(writes.as_slice(), [text]);
+        }
+        drop((store, storage));
+    }
     Ok(())
 }
