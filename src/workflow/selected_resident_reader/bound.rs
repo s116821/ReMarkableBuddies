@@ -72,6 +72,7 @@ pub(in crate::workflow) struct Opened {
     target: ReaderFacts,
     history: Option<String>,
     first_backend: Option<Box<dyn super::super::resident_output::ResidentOutputBackend>>,
+    context_only: bool,
 }
 
 pub(super) fn open(
@@ -117,7 +118,7 @@ pub(in crate::workflow) fn open_using(
     let mut reads = policy.reads(ReaderPhase::Acquisition)?;
     let [catalog, preference] = policy.gates();
     let gates = [reader, catalog, preference];
-    let Some((binding, history)) = SelectedAdmission::with_gates(&gates, |store| {
+    let Some((binding, history, context_only)) = SelectedAdmission::with_gates(&gates, |store| {
         policy.verify_locked(store, reader, token, &mut reads)?;
         policy.require_acquisition_time()?;
         reader.selected_successor_locked(store, token, source, &mut reads)
@@ -167,6 +168,7 @@ pub(in crate::workflow) fn open_using(
         target,
         history,
         first_backend: None,
+        context_only,
     }))
 }
 
@@ -181,6 +183,7 @@ impl Opened {
             target,
             history: None,
             first_backend: Some(backend),
+            context_only: false,
         }
     }
 
@@ -330,6 +333,10 @@ impl Opened {
         ensure!(reply.len() <= 8192, "selected source intent exceeds bound");
         match parse_source_submission(&reply)? {
             (SourceIntent::WriterCurrentPage { request }, guidance) => {
+                ensure!(
+                    !self.context_only,
+                    "earlier active pending intent unresolved"
+                );
                 ensure!(
                     policy.config().admits_writer(false),
                     "selected Writer disabled"

@@ -193,8 +193,69 @@ pub(crate) fn validate_document_with_reads(
     snapshot: &SelectedSnapshot,
     document: Uuid,
     own: Option<&HistoricalIntent>,
-    mut reads: Option<&mut SelectedReadBudget>,
+    reads: Option<&mut SelectedReadBudget>,
 ) -> Result<()> {
+    check_document(store, snapshot, document, own, PendingRead::Strict, reads).map(|_| ())
+}
+
+#[derive(Clone, Copy)]
+enum PendingRead<'a> {
+    Strict,
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "installed-resident-output")),
+        allow(dead_code)
+    )]
+    InstalledReader {
+        binding: Option<&'a BindingReceipt>,
+    },
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn reader_discovery(
+    store: &Store,
+    snapshot: &SelectedSnapshot,
+    document: Uuid,
+    reads: &mut SelectedReadBudget,
+) -> Result<bool> {
+    check_document(
+        store,
+        snapshot,
+        document,
+        None,
+        PendingRead::InstalledReader { binding: None },
+        Some(reads),
+    )
+}
+
+/// The existing-bound Reader can read past one exact local pending output.
+/// This check cannot grant an effect or settle the original write.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(super) fn bound_reader_context(
+    store: &Store,
+    snapshot: &SelectedSnapshot,
+    binding: &BindingReceipt,
+    reads: &mut SelectedReadBudget,
+) -> Result<bool> {
+    check_document(
+        store,
+        snapshot,
+        binding.observed_document,
+        None,
+        PendingRead::InstalledReader {
+            binding: Some(binding),
+        },
+        Some(reads),
+    )
+}
+
+fn check_document(
+    store: &Store,
+    snapshot: &SelectedSnapshot,
+    document: Uuid,
+    own: Option<&HistoricalIntent>,
+    pending_read: PendingRead<'_>,
+    mut reads: Option<&mut SelectedReadBudget>,
+) -> Result<bool> {
     let scope = snapshot.token.scope();
     let mut pairs = BTreeMap::new();
     collect_pairs(
@@ -220,6 +281,7 @@ pub(crate) fn validate_document_with_reads(
     );
 
     let mut foreign = Vec::new();
+    let mut context_only = false;
     for (operation, pair) in pairs {
         if pair.actor != store.actor_id {
             ensure!(
@@ -255,6 +317,20 @@ pub(crate) fn validate_document_with_reads(
             else {
                 bail!("active selected Reader output fact deleted");
             };
+            if let PendingRead::InstalledReader { binding } = pending_read {
+                let intent = original.receipt.admitted_intent.as_ref().unwrap();
+                if !context_only
+                    && fact.reason == AttemptReason::OutputPending
+                    && fact.outcome == Outcome::ReconcileRequired
+                    && fact.settlement.is_none()
+                    && head.actor_id == store.actor_id
+                    && pending::pin(head)?.object == *pair.fact
+                    && installed_reader_output(&projection, intent, store.actor_id, binding)?
+                {
+                    context_only = true;
+                    continue;
+                }
+            }
             ensure!(
                 settlement::installed_first_reader_settled(
                     store,
@@ -278,7 +354,43 @@ pub(crate) fn validate_document_with_reads(
             "earlier retained pending intent unresolved"
         );
     }
-    crate::storage::sync::selected::verify_received_intents(store, scope, &foreign, reads)
+    ensure!(
+        !context_only || foreign.is_empty(),
+        "foreign pending intent conflicts with bound Reader continuation"
+    );
+    crate::storage::sync::selected::verify_received_intents(store, scope, &foreign, reads)?;
+    Ok(context_only)
+}
+
+fn installed_reader_output(
+    projection: &SelectedDomainProjection,
+    intent: &AdmittedIntent,
+    local_actor: Uuid,
+    expected: Option<&BindingReceipt>,
+) -> Result<bool> {
+    let [pin] = intent.evidence.as_slice() else {
+        return Ok(false);
+    };
+    let Some((head, Some(Record::Binding(binding)))) =
+        projection.head(Namespace::Conversation, pin.record_id)
+    else {
+        return Ok(false);
+    };
+    Ok(pending::pin(head)? == *pin
+        && head.actor_id == local_actor
+        && expected.is_none_or(|expected| binding.receipt == *expected)
+        && binding.receipt.acquisition.is_inserted()
+        && binding.receipt.evidence_origin == "installed-native-guarded-v1"
+        && intent.conversation == binding.conversation
+        && intent.source == binding.receipt.source
+        && intent.media.is_empty()
+        && projection.current_reference(Namespace::Conversation, intent.turn)?
+            == intent.turn_revision
+        && matches!(projection.exact_reference(&intent.turn_revision)?, Record::Turn(turn)
+            if turn.mode == Mode::Reader && turn.role == Role::Assistant
+                && turn.outcome == Outcome::ReconcileRequired
+                && turn.text.as_deref().is_some_and(|text| !text.trim().is_empty())
+                && turn.completion.is_none()))
 }
 
 #[cfg(test)]

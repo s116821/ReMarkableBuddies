@@ -72,7 +72,7 @@ impl SelectedAdmission {
         token: &SelectionToken,
         source: &remarkable_open_sdk::native_adapter::ReaderFacts,
         reads: &mut crate::storage::selection::SelectedReadBudget,
-    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>)>> {
+    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
         ensure!(
             self.uses_store_ref(store) && token.scope() == self.scope(),
             "foreign selection"
@@ -127,13 +127,8 @@ impl SelectedAdmission {
         {
             return Ok(None);
         }
-        super::reader_uncertainty::validate_document_with_reads(
-            store,
-            &snapshot,
-            document,
-            None,
-            Some(reads),
-        )?;
+        let context_only =
+            super::reader_uncertainty::bound_reader_context(store, &snapshot, receipt, reads)?;
         let records = projection.inspect(receipt.conversation)?;
         const HISTORY_BYTES: usize = 24 * 1024;
         let history = Ledger::recent_bound_reader_turns(
@@ -153,7 +148,7 @@ impl SelectedAdmission {
                     .sum())
             },
         )?;
-        Ok(Some((*candidate, history)))
+        Ok(Some((*candidate, history, context_only)))
     }
 }
 
