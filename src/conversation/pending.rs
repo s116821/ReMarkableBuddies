@@ -3,7 +3,7 @@ use super::*;
 use crate::storage::selection::{SelectionPublication, SelectionToken};
 use crate::storage::{Kind, MAX_RECORD};
 use serde::{Deserialize, Serialize};
-// No qualified production source adapter exists; retain execution in recording tests.
+// The general multi-step effect context remains confined to recording tests.
 #[cfg(test)]
 mod reader_context;
 #[cfg(test)]

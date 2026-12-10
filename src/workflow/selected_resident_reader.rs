@@ -1,4 +1,4 @@
-//! Installed input-only selected Reader. The resident Session retains native custody.
+//! Installed selected Reader. The resident Session retains native custody.
 use super::*;
 use crate::{
     config::{self, Environment, Overrides},

@@ -5566,7 +5566,10 @@ pub(crate) mod tests {
                 source: SourceObservation {
                     document,
                     page: stored(insertion.source.page().page),
-                    session: runtime_session(&frame.scope.runtime),
+                    session: self
+                        .admitted_session
+                        .clone()
+                        .context("fixture must bind with the current admitted runtime")?,
                     visit: operation.to_string(),
                     content_revision: None,
                     order_revision: None,
