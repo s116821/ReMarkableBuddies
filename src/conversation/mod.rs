@@ -2548,7 +2548,7 @@ impl Ledger {
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<Vec<Turn>> {
         ensure!(budget.max_turns > 0, "empty recent context budget");
-        let purpose = ContextPurpose::BoundReader(binding.receipt());
+        let purpose = ContextPurpose::BoundReader(binding.receipt(), None);
         let records = self.inspect(binding.receipt().conversation, false)?;
         let selection = {
             let mut recent = records.iter().rev().filter_map(|record| match record {
@@ -2587,8 +2587,33 @@ impl Ledger {
             records
                 .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));
         }
+        // Reconciliation by itself does not identify a generated answer.
+        // Only an ordinary output outcome can make that text prior context.
+        let unconfirmed_outputs = if binding.is_some() {
+            records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::OutcomeFact(fact)
+                        if fact.conversation == conversation
+                            && fact.outcome == Outcome::ReconcileRequired
+                            && fact.settlement.is_none()
+                            && matches!(
+                                fact.reason,
+                                AttemptReason::OutputPending
+                                    | AttemptReason::SubmittedUnverified
+                                    | AttemptReason::DeviceUncertain
+                            ) =>
+                    {
+                        Some(fact.turn)
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let purpose = binding.map_or(ContextPurpose::Model, |page| {
-            ContextPurpose::BoundReader(page.receipt())
+            ContextPurpose::BoundReader(page.receipt(), Some(&unconfirmed_outputs))
         });
         if !binding.is_some_and(HistoricalPageAssociation::uses_installed_reader_source) {
             return self.context_with_sources(records, selection, budget, token_count, purpose);
@@ -2992,7 +3017,7 @@ mod append_replay_tests;
 #[derive(Clone, Copy)]
 enum ContextPurpose<'a> {
     Model,
-    BoundReader(&'a BindingReceipt),
+    BoundReader(&'a BindingReceipt, Option<&'a BTreeSet<Uuid>>),
     Presentation,
     Pair(&'a Turn),
 }
@@ -3003,12 +3028,26 @@ impl ContextPurpose<'_> {
             (Outcome::Completed | Outcome::Interpreted | Outcome::Clarification, _) => true,
             (_, Self::Pair(draft)) if turn == draft => true,
             (Outcome::AwaitingPage { .. }, Self::Presentation) => true,
-            (Outcome::AwaitingPage { document, page, .. }, Self::BoundReader(binding)) => {
+            (Outcome::AwaitingPage { document, page, .. }, Self::BoundReader(binding, _)) => {
                 turn.mode == Mode::Reader
                     && turn.role == Role::Assistant
                     && turn.conversation == binding.conversation
                     && *document == binding.observed_document
                     && *page == binding.observed_page
+            }
+            (
+                Outcome::Generated | Outcome::ReconcileRequired,
+                Self::BoundReader(binding, Some(unconfirmed_outputs)),
+            ) => {
+                turn.mode == Mode::Reader
+                    && turn.role == Role::Assistant
+                    && turn.conversation == binding.conversation
+                    && turn
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| !text.trim().is_empty())
+                    && (turn.outcome == Outcome::Generated
+                        || unconfirmed_outputs.contains(&turn.id))
             }
             (Outcome::Generated, Self::Presentation | Self::Pair(_)) => {
                 turn.mode == Mode::Writer && turn.role == Role::Assistant

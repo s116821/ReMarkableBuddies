@@ -1855,13 +1855,13 @@ fn typed_provider_failure_remains_a_chat_reply_after_reopening() -> Result<()> {
 #[cfg(test)]
 fn submit_typed_question(
     ledger: &Ledger,
-    request: RequestScope,
+    request: &RequestScope,
     text: &str,
 ) -> Result<crate::conversation::SubmittedUser> {
-    let user = typed_question(&request, text);
+    let user = typed_question(request, text);
     let origin = &request.source;
     ledger.submit_composer_draft_at(
-        request.root,
+        request.root.clone(),
         user,
         text,
         origin.document,
@@ -1994,7 +1994,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
             let user = typed_question(&request, "double that");
             ledger.submit_composer_draft(request.root, user, "double that")?
         } else {
-            submit_typed_question(&ledger, request, "double that")?
+            submit_typed_question(&ledger, &request, "double that")?
         };
         let user = saved.turn().clone();
         let mut supplied = original.clone();
@@ -2316,7 +2316,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                         project(&reopened, target, &page.state.owner, "")?.exchanges;
                     let source = page.observe_source()?;
                     let request = scope(&reopened, target, &source)?;
-                    let submitted = submit_typed_question(&reopened, request, question)?;
+                    let submitted = submit_typed_question(&reopened, &request, question)?;
                     assert_eq!(
                         dispatch.answer_typed_followup(
                             &reopened,
@@ -2432,7 +2432,7 @@ fn exercise_typed_page(
         .exchanges;
         let original = page.state.content.clone();
         let request = scope(&ledger, conversation, &source)?;
-        let saved = submit_typed_question(&ledger, request, "double that")?;
+        let saved = submit_typed_question(&ledger, &request, "double that")?;
         let user = saved.turn().clone();
         if question_visible {
             page.state.content.exchanges.insert(
@@ -2916,6 +2916,153 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bound_reader_followup_keeps_generated_reply_and_explicit_correction() -> Result<()> {
+    let files = SimulatorLedger::new();
+    let ledger = files.open()?;
+    let (conversation, owner, ..) = super::exchange_history::seed(&ledger, 0)?;
+    let source = SourceObservation {
+        page: owner.page,
+        session: owner.session,
+        visit: owner.visit,
+        ..fixture_source(owner.document)
+    };
+    let config = Config::default();
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
+    let mut model = Model {
+        replies: ["4".into(), "10".into()].into(),
+        ..Default::default()
+    };
+    let first = scope(&ledger, conversation, &source)?;
+    let generated = dispatch.reader(&ledger, &mut model, "24 / 6", None, &first, &mut || {
+        Ok(source.clone())
+    })?;
+    let answer = generated.generated_turn(&ledger)?;
+    let correction_scope = scope(&ledger, conversation, &source)?;
+    let correction = Turn {
+        correction_of: Some(answer.id),
+        ..typed_question(&correction_scope, "Correction: use 5 as the earlier value.")
+    };
+    ledger.append(
+        correction_scope.operation,
+        correction_scope.root,
+        correction.clone(),
+        vec![],
+    )?;
+    let request = scope(&ledger, conversation, &source)?;
+    let submitted = submit_typed_question(&ledger, &request, "double that")?;
+    let followup =
+        dispatch.reader_submitted(&ledger, &mut model, submitted, None, &request, &mut || {
+            Ok(source.clone())
+        })?;
+    let [_, (parts, _)] = model.seen.as_slice() else {
+        anyhow::bail!("expected one model call per submitted question");
+    };
+    assert!(parts[0].contains("Give an explicit user correction priority"));
+    let payload: Value = serde_json::from_str(&parts[1])?;
+    assert_eq!(payload["request"], "double that");
+    let history = payload["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0]["text"], "24 / 6");
+    assert_eq!(history[1]["id"], json!(answer.id));
+    assert_eq!(history[1]["text"], "4");
+    assert_eq!(history[1]["outcome"], "generated");
+    assert!(history[1]["completion"].is_null());
+    assert_eq!(history[2]["id"], json!(correction.id));
+    assert_eq!(history[2]["correction_of"], json!(answer.id));
+    assert_eq!(
+        history[2]["text"],
+        "Correction: use 5 as the earlier value."
+    );
+    assert_eq!(
+        followup.generated_turn(&ledger)?.text.as_deref(),
+        Some("10")
+    );
+    assert!(ledger
+        .inspect(conversation, false)?
+        .iter()
+        .any(|record| { matches!(record, Record::Turn(turn) if *turn == answer) }));
+    Ok(())
+}
+
+#[test]
+fn later_reader_submission_keeps_both_questions_and_discards_a_stale_reply() -> Result<()> {
+    use std::{cell::RefCell, rc::Rc};
+
+    let files = SimulatorLedger::new();
+    let ledger = files.open()?;
+    let (conversation, owner, ..) = super::exchange_history::seed(&ledger, 0)?;
+    let source = SourceObservation {
+        page: owner.page,
+        session: owner.session,
+        visit: owner.visit,
+        ..fixture_source(owner.document)
+    };
+    let config = Config::default();
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
+    let accepted = Rc::new(RefCell::new(None));
+    let saved = accepted.clone();
+    let second_ledger = Ledger::new(ledger.store().clone());
+    let second_source = source.clone();
+    let mut model = Model {
+        // This adapter returns normally from the old call even after the new turn is saved.
+        // The ordinary completion guard must still reject the stale response.
+        replies: ["LATE".into(), "8".into()].into(),
+        after_execute: Some(Box::new(move || {
+            let request = scope(&second_ledger, conversation, &second_source)?;
+            let submitted = submit_typed_question(&second_ledger, &request, "double that")?;
+            saved.replace(Some((request, submitted)));
+            Ok(())
+        })),
+        ..Default::default()
+    };
+
+    let first = scope(&ledger, conversation, &source)?;
+    let submitted = submit_typed_question(&ledger, &first, "24 / 6")?;
+    assert!(dispatch
+        .reader_submitted(&ledger, &mut model, submitted, None, &first, &mut || {
+            Ok(source.clone())
+        })
+        .is_err());
+    assert!(ledger
+        .store()
+        .value(
+            Namespace::Conversation,
+            writer::stage(first.operation, "reader-draft")
+        )?
+        .is_none());
+
+    let (request, submitted) = accepted
+        .take()
+        .expect("second Submit accepted while the first call ran");
+    let next =
+        dispatch.reader_submitted(&ledger, &mut model, submitted, None, &request, &mut || {
+            Ok(source.clone())
+        })?;
+    let [_, (parts, _)] = model.seen.as_slice() else {
+        anyhow::bail!("expected one superseded call and one replacement");
+    };
+    let payload: Value = serde_json::from_str(&parts[1])?;
+    assert_eq!(payload["request"], "double that");
+    let history = payload["history"].as_array().unwrap();
+    let [question] = history.as_slice() else {
+        anyhow::bail!("expected the earlier unanswered question: {history:?}");
+    };
+    assert_eq!(question["role"], "user");
+    assert_eq!(question["text"], "24 / 6");
+    let records = ledger.inspect(conversation, false)?;
+    let texts: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => turn.text.as_deref(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, ["24 / 6", "double that", "8"]);
+    assert_eq!(next.generated_turn(&ledger)?.exchange, request.operation);
     Ok(())
 }
 

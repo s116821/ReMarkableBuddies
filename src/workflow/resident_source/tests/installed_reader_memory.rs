@@ -598,7 +598,7 @@ pub(super) fn check_typed_reader_on_bound_page(
     conversation: ConversationId,
     document: ConversationId,
     buddy: ConversationId,
-    prior: (&str, Option<(&str, bool)>),
+    prior: (&str, Option<(&str, &str)>),
     original_images: Option<&[String]>,
 ) -> Result<()> {
     use crate::conversation::{Mode, Outcome, Role, Turn};
@@ -688,14 +688,18 @@ pub(super) fn check_typed_reader_on_bound_page(
             .context("Expected prior Reader history")?;
         assert!(history.iter().all(|turn| turn["id"] != json!(user)));
         assert!(history.iter().any(|turn| turn["text"] == prior.0));
-        if let Some((answer, included)) = prior.1 {
-            assert_eq!(
-                history
-                    .iter()
-                    .filter(|turn| turn["role"] == "assistant" && turn["text"] == answer)
-                    .count(),
-                usize::from(included)
-            );
+        if let Some((answer, expected_outcome)) = prior.1 {
+            let replies: Vec<_> = history
+                .iter()
+                .filter(|turn| turn["role"] == "assistant" && turn["text"] == answer)
+                .collect();
+            let [reply] = replies.as_slice() else {
+                anyhow::bail!(
+                    "expected one prior Reader reply with outcome {expected_outcome}: {history:?}"
+                );
+            };
+            assert_eq!(reply["outcome"], expected_outcome);
+            assert!(reply["completion"].is_null());
         }
         assert_eq!(frame["archived_sources"], json!([]));
         assert_eq!(frame["normalized_text"], json!([]));
