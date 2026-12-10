@@ -1643,14 +1643,16 @@ impl Ledger {
         original: &PendingResidentReaderOutput,
         binding_revision: Uuid,
         render_session: &str,
+        render_profile: &str,
         observation: SourceObservation,
         answer: &str,
     ) -> Result<()> {
         // The page binding survives a restart. Each new answer belongs to the
         // session that rendered it and must be observed in that same session.
         ensure!(
-            observation.session == render_session,
-            "Reader save came from a different render session"
+            observation.session == render_session
+                && observation.capability_revision == render_profile,
+            "Reader save came from a different render session or profile"
         );
         let pending = &original.acknowledgment;
         let (draft_revision, fact_revision) = original
@@ -1685,7 +1687,6 @@ impl Ledger {
                         && saved.receipt.evidence_origin == "installed-native-guarded-v1"
                         && saved.receipt.observed_document == observation.document
                         && saved.receipt.observed_page == observation.page
-                        && saved.receipt.source.capability_revision == observation.capability_revision
                         && observation.content_revision.as_ref().is_some_and(|revision| revision != &saved.receipt.persisted_revision)),
             "Reader save binding changed"
         );

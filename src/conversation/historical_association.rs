@@ -22,10 +22,15 @@ pub enum HistoricalPageAssociationUnresolved {
 pub struct HistoricalPageAssociation {
     root_revision: Uuid,
     binding_revision: Uuid,
+    authored_here: bool,
     receipt: BindingReceipt,
 }
 
 impl BindingReceipt {
+    pub(crate) fn matches_resident_producer(&self, adapter: &str, profile: &str) -> bool {
+        self.adapter_fingerprint == adapter && self.source.capability_revision == profile
+    }
+
     /// An installed source and its answer can stay adjacent across visits even
     /// when other pages change. The caller still verifies the live visit and order.
     pub(crate) fn matches_resident_placement(
@@ -73,6 +78,10 @@ impl HistoricalPageAssociation {
     }
     pub fn receipt(&self) -> &BindingReceipt {
         &self.receipt
+    }
+
+    pub(crate) fn locally_installed(&self) -> bool {
+        self.authored_here && self.uses_installed_reader_source()
     }
 
     pub(crate) fn uses_installed_reader_source(&self) -> bool {
@@ -240,6 +249,7 @@ impl Ledger {
         Ok(HistoricalCandidate(Box::new(HistoricalPageAssociation {
             root_revision: roots[0].revision_id,
             binding_revision: bindings[0].revision_id,
+            authored_here: bindings[0].actor_id == self.store.actor_id,
             receipt: binding.receipt,
         })))
     }

@@ -1956,6 +1956,7 @@ fn composed_actual_orchestrator_publishes_owned_draft_and_stops_on_replacement_o
                 OperationId(sdk_id(Uuid::new_v4())),
                 facts.clone(),
                 HistoricalCapture::new(facts.clone(), facts, [12, 20], 1.0, png, hash).unwrap(),
+                false,
             )
             .unwrap();
             let prepared = ledger
