@@ -2241,19 +2241,23 @@ mod saved_reader {
             return Ok(text == expected);
         };
         let before = previous.text();
-        if let Some(added) = text
-            .strip_prefix(&before)
-            .filter(|added| expected.starts_with(*added))
-        {
-            if crate::workflow::history::preserves_prior(previous, saved) {
-                return Ok(added == expected);
-            }
-        }
-        // On newest-first pages the whole new exchange sits directly below
-        // the title. The retained earlier paragraphs include their formatting.
         let (_, history) = before
             .split_once("\n\n")
             .context("Reader save title absent")?;
+        if history.is_empty() {
+            // A title-only baseline has no earlier exchanges to order.
+            let added = text
+                .strip_prefix(&before)
+                .filter(|added| expected.starts_with(*added))
+                .context("Reader save changed the submitted text")?;
+            ensure!(
+                crate::workflow::history::preserves_prior(previous, saved),
+                "Reader save changed the prior scene"
+            );
+            return Ok(added == expected);
+        }
+        // A distinct exchange must precede older history. The same watch and
+        // original baseline also witness cumulative saves of this exchange.
         let title = &before[..before.len() - history.len()];
         let (heading_paragraphs, older_paragraphs) = previous
             .paragraphs
@@ -2276,6 +2280,11 @@ mod saved_reader {
         ensure!(
             expected.ends_with('\n') && saved.paragraphs.ends_with(older_paragraphs),
             "Reader save changed earlier paragraph formatting"
+        );
+        ensure!(
+            text.strip_prefix(&before) != Some(expected)
+                || !crate::workflow::history::preserves_prior(previous, saved),
+            "Reader save cannot distinguish insertion from an appended exchange"
         );
         Ok(true)
     }
@@ -2368,35 +2377,90 @@ mod saved_reader {
     #[cfg(test)]
     #[test]
     fn reused_reader_save_preserves_the_whole_prior_scene() -> Result<()> {
-        let before = native_text::read(include_bytes!(
-            "../../../tests/fixtures/native-history/ink-before.rm"
-        ))?;
-        let applied = native_text::read(include_bytes!(
-            "../../../tests/fixtures/native-history/ink-applied.rm"
-        ))?;
+        let before_bytes = include_bytes!("../../../tests/fixtures/native-history/ink-before.rm");
+        let appended_bytes =
+            include_bytes!("../../../tests/fixtures/native-history/ink-applied.rm");
         let added = "Q: REM15?\n\nA: a+b=c; x^2 +/- 1.\n---\n";
-        assert!(matches_saved_exchange(Some(&before), &applied, added)?);
-        assert!(!matches_saved_exchange(Some(&before), &before, added)?);
-        assert!(matches_saved_exchange(Some(&before), &applied, "Q: Another question\n").is_err());
+        let root = std::env::temp_dir().join(format!("reader-reused-scene-{}", Uuid::new_v4()));
+        std::fs::create_dir(&root)?;
+        let path = root.join("page.rm");
+        let result = (|| {
+            let metadata = std::fs::metadata(&root)?;
+            let owner = (metadata.uid(), metadata.gid());
+            std::fs::write(&path, before_bytes)?;
+            // Use the captured scene as the witness baseline. The source
+            // fixture predates the unified heading used by live admission.
+            let revision = crate::storage::digest(before_bytes);
+            let before = native_text::read(before_bytes)?;
+            assert!(
+                read_revision(&path, owner, Some(&revision), Some(&before), added, false)?
+                    .is_none()
+            );
+            std::fs::write(&path, appended_bytes)?;
+            assert!(
+                read_revision(&path, owner, Some(&revision), Some(&before), added, false).is_err()
+            );
+            assert_eq!(std::fs::read(&path)?, appended_bytes.as_slice());
+            Ok::<_, anyhow::Error>(())
+        })();
+        std::fs::remove_dir_all(&root)?;
+        result?;
 
-        // Use the same paragraphs at the start of history to exercise newest-first placement.
-        let start = before.paragraphs.len() - 1;
-        let inserted = &applied.paragraphs[start..applied.paragraphs.len() - 1];
+        let before = native_text::read(before_bytes)?;
+        let applied = native_text::read(appended_bytes)?;
+        let inserted =
+            &applied.paragraphs[before.paragraphs.len() - 1..applied.paragraphs.len() - 1];
+        let mut partial = before.clone();
+        partial
+            .paragraphs
+            .splice(2..2, inserted[..2].iter().cloned());
+        assert!(!matches_saved_exchange(Some(&before), &partial, added)?);
+        assert!(matches_saved_exchange(
+            Some(&before),
+            &partial,
+            "Q: REM15?\n\n"
+        )?);
+
         let mut newest = before.clone();
         newest.paragraphs.splice(2..2, inserted.iter().cloned());
         assert!(matches_saved_exchange(Some(&before), &newest, added)?);
-        newest.paragraphs[2 + inserted.len()].style ^= 1;
-        assert!(matches_saved_exchange(Some(&before), &newest, added).is_err());
-
-        let mut partial = applied.clone();
-        partial.paragraphs.pop();
-        assert!(!matches_saved_exchange(Some(&before), &partial, added)?);
-        let mut edited = applied.clone();
+        assert!(matches_saved_exchange(Some(&before), &newest, "Q: Another question\n").is_err());
+        let mut edited = newest.clone();
+        edited.paragraphs[2 + inserted.len()].style ^= 1;
+        assert!(matches_saved_exchange(Some(&before), &edited, added).is_err());
+        let mut edited = newest.clone();
+        edited.paragraphs[2 + inserted.len()].characters.clear();
+        assert!(matches_saved_exchange(Some(&before), &edited, added).is_err());
+        let mut edited = newest.clone();
         edited.scene_records.pop();
         assert!(matches_saved_exchange(Some(&before), &edited, added).is_err());
-        let mut moved = applied;
+        let mut moved = newest;
         moved.root_layout.push(1);
         assert!(matches_saved_exchange(Some(&before), &moved, added).is_err());
+
+        let mut title_only = before.clone();
+        title_only.paragraphs.truncate(3);
+        title_only.paragraphs[2].characters.clear();
+        assert!(matches_saved_exchange(
+            None,
+            &title_only,
+            &title_only.text()
+        )?);
+        let mut first_exchange = title_only.clone();
+        first_exchange
+            .paragraphs
+            .splice(2..2, inserted.iter().cloned());
+        assert!(matches_saved_exchange(
+            Some(&title_only),
+            &first_exchange,
+            added
+        )?);
+
+        let mut indistinguishable = first_exchange.clone();
+        indistinguishable
+            .paragraphs
+            .splice(2..2, inserted.iter().cloned());
+        assert!(matches_saved_exchange(Some(&first_exchange), &indistinguishable, added).is_err());
         Ok(())
     }
 
