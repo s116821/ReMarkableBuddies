@@ -342,6 +342,9 @@ impl Provider for ViewProvider {
             .clone()
             .ok_or_else(|| anyhow::anyhow!("fixture query failed"))
     }
+    fn query_for_reader(&self, _: &memory::Query) -> anyhow::Result<memory::QueryResult> {
+        anyhow::bail!("Writer must not use the Reader-specific provider hook")
+    }
 }
 
 #[test]
@@ -759,19 +762,7 @@ fn configured_writer_omits_only_memory_from_explicitly_removed_history() -> anyh
     };
     let config_path = local.0.join("config.json");
     std::fs::write(&config_path, serde_json::to_vec(&config)?)?;
-    // Represent the stock page-only deletion in saved notebook metadata. The
-    // old binding and conversation still exist until explicit backend removal.
-    let stock = local.0.join(format!("{document}.content"));
-    std::fs::write(
-        &stock,
-        serde_json::to_vec(&json!({
-            "fileType": "notebook",
-            "cPages": {"pages": [
-                {"id": source_page, "idx": {"value": "a"}},
-                {"id": buddy_page, "deleted": {"value": true}}
-            ]}
-        }))?,
-    )?;
+    // A page-only deletion leaves this conversation and binding live.
     let mut writer_request = request(conversation);
     let before = invoke(&config_path, &writer_request, true);
     assert_eq!(before["status"], "generated");

@@ -383,11 +383,11 @@ pub trait Provider: Send + Sync {
     fn query(&self, query: &Query) -> Result<QueryResult>;
     /// Retrieve facts for an ordinary Reader or Writer conversation.
     fn query_for_conversation(&self, query: &Query) -> Result<QueryResult> {
-        self.query_for_reader(query)
-    }
-    /// Earlier context hook, retained for providers that already override it.
-    fn query_for_reader(&self, query: &Query) -> Result<QueryResult> {
         self.query(query)
+    }
+    /// Reader-specific context hook, retained for providers that override it.
+    fn query_for_reader(&self, query: &Query) -> Result<QueryResult> {
+        self.query_for_conversation(query)
     }
     /// Current CLI inspection keeps its admission through the consuming writer.
     /// Plain inspect returns a historical read and does not grant handoff authority.
@@ -569,7 +569,7 @@ impl Provider for LocalMemory {
         self.query_context(query, None)
     }
 
-    fn query_for_reader(&self, query: &Query) -> Result<QueryResult> {
+    fn query_for_conversation(&self, query: &Query) -> Result<QueryResult> {
         self.query_context(query, Some(&self.store))
     }
 }
