@@ -1344,6 +1344,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             };
             let error = reader
                 .activate(&token, competing, BTreeMap::new())
+                .map(|_| ())
                 .expect_err("effect pin allowed a selection replacement");
             assert!(
                 format!("{error:#}").contains("active native effect"),
