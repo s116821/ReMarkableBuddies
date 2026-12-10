@@ -1,9 +1,8 @@
 //! Fixed RM2 vendor-pair admission. Read-only: never starts or stops a service.
 //! Serialized baselines are historical evidence, not independent launch authority.
 use super::{baseline::ServiceBaseline, *};
-use crate::workflow::resident_supervisor::{
-    recovery::{firmware_version, verify_process, Pinned},
-    text,
+use crate::workflow::resident_supervisor::recovery::{
+    resident_platform_current, verify_process, Pinned,
 };
 use std::path::Path;
 
@@ -71,9 +70,7 @@ impl OriginalCompanion {
     }
     pub fn pins_current(&self) -> Result<()> {
         ensure!(
-            firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == "3.28.0.172"
-                && text(Path::new("/proc/sys/kernel/osrelease"), 1024)?.trim()
-                    == "5.4.70-v1.6.3-rm11x",
+            resident_platform_current(1024)?,
             "unqualified vendor firmware/kernel"
         );
         for pin in &self.pins {
@@ -112,15 +109,7 @@ impl OriginalCompanion {
 
     pub fn policy(&self, deadline: Instant) -> Result<()> {
         before(deadline)?;
-        ensure!(
-            firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == "3.28.0.172"
-                && text(Path::new("/proc/sys/kernel/osrelease"), 1024)?.trim()
-                    == "5.4.70-v1.6.3-rm11x",
-            "unqualified vendor firmware/kernel"
-        );
-        for pin in &self.pins {
-            pin.current()?;
-        }
+        self.pins_current()?;
         for unit in ["xochitl.service", UNIT] {
             let expected = policy(unit);
             let properties = expected.keys().copied().collect::<Vec<_>>().join(",");
