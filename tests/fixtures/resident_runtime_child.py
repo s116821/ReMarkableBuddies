@@ -17,6 +17,7 @@ mode = sys.argv[1]
 delayed_reader_save = mode == "reconnect-source-handoff-open-first-delayed-save"
 stock_notebook = mode == "reconnect-source-handoff-open-first-stock-notebook"
 bound_notebook = mode == "reconnect-source-handoff-open-first-bound-notebook"
+applied_indeterminate = mode == "reconnect-source-handoff-current-applied-indeterminate"
 if delayed_reader_save or stock_notebook or bound_notebook:
     mode = "reconnect-source-handoff-open-first"
 assert sys.argv[2:] == ["--system", "two words", "", "$(not-a-command); *", "λ"]
@@ -188,7 +189,7 @@ while True:
             (root / "idle-retired").touch()
             continue
         while True:
-            request = frame(wait_for_start=stock_notebook or bound_notebook)
+            request = frame(wait_for_start=stock_notebook or bound_notebook or applied_indeterminate)
             if mode == "reconnect-idle":
                 with (root / "commands").open("ab") as commands:
                     commands.write(request[202:204])
@@ -235,7 +236,7 @@ while True:
                 continue
             if mode in ("reconnect-source-handoff-current-rejected", "reconnect-source-handoff-current-indeterminate", "reconnect-source-handoff-current-applied-indeterminate") and request[202:204] == b"\x02\x01":
                 assert request[204:-16] == source_facts and request[-16:] != source_page
-                if mode.endswith("-applied-indeterminate"):
+                if applied_indeterminate:
                     inserted_target = request[-16:]
                 reply = b"\x03\x02" if mode.endswith("-rejected") else b"\x04"
                 send(request[:202] + b"\x03" + digest + reply)

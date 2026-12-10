@@ -1252,7 +1252,8 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 follow_up,
                 parts: Vec::new(),
             },
-        )?;
+        )
+        .with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
         assert_eq!(calls.get(), 2);
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let binding = snapshot
@@ -1368,7 +1369,8 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             follow_up: false,
             parts: Vec::new(),
         },
-    )?;
+    )
+    .context("middle insertion while selection replacement is attempted")?;
     assert_eq!(calls.get(), 2);
     assert!(race_seen.get());
     let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
@@ -1416,7 +1418,13 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
                 follow_up: false,
                 parts: Vec::new(),
             },
-        )?;
+        )
+        .with_context(|| {
+            format!(
+                "uncertain insertion with source order of {} pages",
+                uncertain_order.len()
+            )
+        })?;
         assert_eq!(calls.get(), 0);
         assert_eq!(
             store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
@@ -1466,7 +1474,11 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             parts: Vec::new(),
         },
     );
-    assert!(failed.is_err());
+    let error = failed.expect_err("binding publication fault was ignored");
+    assert!(
+        format!("{error:#}").contains("injected storage interruption"),
+        "{error:#}"
+    );
     assert_eq!(calls.get(), 0);
     assert_eq!(
         store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
@@ -1507,7 +1519,8 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             follow_up: false,
             parts: Vec::new(),
         },
-    )?;
+    )
+    .context("recover the acknowledged insertion after reopening the Store")?;
     assert_eq!(selected.get(), Some(recovery_target));
     assert_eq!(calls.get(), 2);
     assert_eq!(
