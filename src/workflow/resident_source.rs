@@ -4959,32 +4959,43 @@ pub(crate) mod tests {
                 .as_ref()
                 .filter(|fixture| !fixture.writes.borrow().is_empty())
             {
-                let saved = fixture
-                    .saved
-                    .as_ref()
-                    .context("successful fixture output lacked a save")?;
-                assert!(
-                    workflow
+                if let Some(saved) = &fixture.saved {
+                    assert!(
+                        workflow
+                            .resident_source
+                            .as_ref()
+                            .unwrap()
+                            .reader_save
+                            .is_some(),
+                        "finalization claimed an unsaved reply"
+                    );
+                    wait_for_release_using(&mut workflow, |progress| {
+                        saved.replace(fixture.writes.borrow().clone());
+                        progress()
+                    })?;
+                    assert!(
+                        workflow
+                            .resident_source
+                            .as_ref()
+                            .unwrap()
+                            .reader_save
+                            .is_none(),
+                        "idle save was not consumed"
+                    );
+                } else {
+                    let writes = fixture.writes.borrow();
+                    assert!(matches!(
+                        writes.as_slice(),
+                        [text] if text.lines().any(|line| line.starts_with("Q: "))
+                            && text.lines().all(|line| !line.starts_with("A: "))
+                    ));
+                    assert!(workflow
                         .resident_source
                         .as_ref()
                         .unwrap()
                         .reader_save
-                        .is_some(),
-                    "finalization claimed an unsaved reply"
-                );
-                wait_for_release_using(&mut workflow, |progress| {
-                    saved.replace(fixture.writes.borrow().clone());
-                    progress()
-                })?;
-                assert!(
-                    workflow
-                        .resident_source
-                        .as_ref()
-                        .unwrap()
-                        .reader_save
-                        .is_none(),
-                    "idle save was not consumed"
-                );
+                        .is_none());
+                }
             }
         }
         if observe_after_navigation {

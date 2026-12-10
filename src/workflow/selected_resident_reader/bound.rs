@@ -22,10 +22,24 @@ use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
 use std::{cell::RefCell, time::Instant};
 
 pub(in crate::workflow) struct BoundReading {
-    analysis: AnalysisResult,
+    analysis: BoundAnalysis,
     history: Option<String>,
     handwriting: Option<crate::handwriting::ConfirmedContext>,
     first_answer: Option<FirstAnswerPage>,
+}
+
+pub(in crate::workflow) enum BoundAnalysis {
+    Answer(AnalysisResult),
+    MarkedOnly(String),
+}
+
+impl BoundAnalysis {
+    pub(in crate::workflow) fn question(&self) -> &str {
+        match self {
+            Self::Answer(result) => &result.question,
+            Self::MarkedOnly(question) => question,
+        }
+    }
 }
 
 pub(in crate::workflow) struct FirstAnswerPage {
@@ -39,7 +53,7 @@ impl BoundReading {
     pub(in crate::workflow) fn into_parts(
         self,
     ) -> (
-        AnalysisResult,
+        BoundAnalysis,
         Option<String>,
         Option<crate::handwriting::ConfirmedContext>,
         Option<FirstAnswerPage>,

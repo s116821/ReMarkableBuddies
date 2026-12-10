@@ -592,7 +592,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             retain_mark.then_some(marked.region),
         )?;
         let current = head.capture_interpreted(&self.ledger, &attempt.user)?;
-        if self.workflow.opened_submission().is_some() {
+        if retain_mark && self.workflow.opened_submission().is_some() {
             return Err(RefusedSubmission(reason).into());
         }
         self.present_ordinary_outcome(
