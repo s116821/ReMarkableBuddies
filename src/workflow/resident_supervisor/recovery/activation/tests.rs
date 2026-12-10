@@ -21,33 +21,39 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
         fields.insert(key.into(), json!(digest));
     }
     installed["version"] = json!(6);
-    installed["native_profile_sha256"] = json!(hex_digest(
-        "f49f297717cc09cf21fad47e52d47a4faad0c84f4fed4f98ca69ddb41b96b146"
-    ));
-    installed["adapter_sha256"] = json!(hex_digest(
-        "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c"
-    ));
+    installed["native_profile_sha256"] = json!(hex_digest(PACKAGED_OUTPUT.native_profile_sha256));
+    installed["adapter_sha256"] = json!(hex_digest(PACKAGED_OUTPUT.adapter_sha256));
     let fixture_digest = [1_u8; 32];
     for key in ["app_sha256", "buddy_unit_sha256", "helper_unit_sha256"] {
         installed[key] = json!(fixture_digest);
     }
     let mut definition = parse_profile(&serde_json::to_vec(&installed)?)?;
-    let firmware = InstalledOutput::expected_firmware(&definition)?;
-    assert_eq!(installed["firmware"].as_str(), Some(firmware.as_str()));
+    let firmware = installed["firmware"].as_str().context("package firmware")?;
+    let approved = InstalledOutput::expected_firmware(&definition)?;
+    assert_eq!(approved, firmware);
     let release = format!("IMG_VERSION=\"{firmware}\"\n");
+    let (series, build) = firmware
+        .rsplit_once('.')
+        .context("package firmware build number")?;
+    let other_firmware = format!("{series}.{}", if build == "0" { "1" } else { "0" });
+    let other_release = format!("IMG_VERSION=\"{other_firmware}\"\n");
+    assert_eq!(firmware_version(&other_release)?, other_firmware);
     let matches =
-        |model, observed: &str| InstalledOutput::platform_matches(&firmware, model, observed);
+        |model, observed: &str| InstalledOutput::platform_matches(&approved, model, observed);
     assert!(matches(Remarkable2, &release));
     assert!(!matches(RemarkablePaperPro, &release));
-    assert!(!matches(Remarkable2, "IMG_VERSION=3.29.2.1\n"));
+    assert!(!matches(Remarkable2, &other_release));
     assert!(!matches(Remarkable2, &format!("{release}{release}")));
-    assert!(!matches(Remarkable2, "IMG_VERSION=\"3.28.0.172\n"));
+    assert!(!matches(
+        Remarkable2,
+        &format!("IMG_VERSION=\"{firmware}\n")
+    ));
 
     let approved_adapter = definition.adapter_sha256;
     definition.adapter_sha256 = [2; 32];
     assert!(InstalledOutput::expected_firmware(&definition).is_err());
     definition.adapter_sha256 = approved_adapter;
-    definition.firmware = "3.29.2.1".into();
+    definition.firmware = other_firmware;
     // Evaluate the output policy itself, even if recovery later accepts this OS.
     assert!(InstalledOutput::expected_firmware(&definition).is_err());
     let fixture = crate::workflow::resident_supervisor::tests::Fixture::new();
