@@ -1246,6 +1246,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     let mut pages = vec![source];
     let mut original = None;
     let visible = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     for follow_up in [false, true] {
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
@@ -1264,7 +1265,10 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             document,
             &pages,
             (true, None),
-            Some((visible.clone(), false)),
+            (!follow_up).then(|| crate::workflow::FirstAnswerFixture {
+                writes: visible.clone(),
+                saved: Some(saved.clone()),
+            }),
             |observation| ReaderModel {
                 observation,
                 calls: calls.clone(),
@@ -1313,7 +1317,35 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
             };
             assert_eq!(first_user.exchange, first_answer.exchange);
             assert_eq!(first_answer.outcome, Outcome::Completed);
-            assert!(first_answer.completion.is_some());
+            let completion = first_answer
+                .completion
+                .as_ref()
+                .context("reopened save evidence absent")?;
+            let reopened_reader = SelectedAdmission::new(store.clone(), scope.clone())?;
+            let original = reopened_reader
+                .recover_original_intent(completion.native_operation)?
+                .context("reopened original output intent absent")?;
+            let intent = original
+                .receipt
+                .admitted_intent
+                .as_ref()
+                .context("reopened pending pins absent")?;
+            assert_eq!(intent.turn, first_answer.id);
+            let settlement = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::OutcomeFact(fact) if fact.turn == first_answer.id => {
+                        fact.settlement.as_ref()
+                    }
+                    _ => None,
+                })
+                .context("reopened output settlement absent")?;
+            assert_eq!(
+                settlement.state,
+                crate::conversation::IntentSettlementState::VerifiedSubmitted
+            );
+            assert_eq!(settlement.original_receipt, original.receipt_reference);
+            assert_eq!(settlement.original_turn, intent.turn_revision);
             assert_eq!(user.exchange, answer.exchange);
             assert_eq!(user.text.as_deref(), Some("double that"));
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
@@ -1611,7 +1643,10 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         document,
         &[source],
         (true, None),
-        Some((wrote.clone(), true)),
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: wrote.clone(),
+            saved: None,
+        }),
         make_model,
     )
     .expect_err("lost output acknowledgment was treated as success");
@@ -1654,7 +1689,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
         document,
         &[source, target],
         (true, None),
-        Some((wrote.clone(), false)),
+        None,
         make_model,
     )
     .expect_err("later hold passed an unconfirmed selected output");

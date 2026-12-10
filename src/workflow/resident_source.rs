@@ -4551,7 +4551,11 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(crate) type FirstAnswerFixture = (Rc<RefCell<Vec<String>>>, bool);
+    #[derive(Clone)]
+    pub(crate) struct FirstAnswerFixture {
+        pub writes: Rc<RefCell<Vec<String>>>,
+        pub saved: Option<Rc<RefCell<Vec<String>>>>,
+    }
 
     #[cfg(feature = "installed-resident-output")]
     pub(crate) fn bound_writer_fixture<E: crate::LLMEngine>(
@@ -4703,6 +4707,25 @@ pub(crate) mod tests {
             Err(error) => Err(error),
         };
         let finish = finish_selected_request(&mut workflow);
+        if result.is_ok() && finish.is_ok() {
+            if let Some(fixture) = first_answer
+                .as_ref()
+                .filter(|fixture| !fixture.writes.borrow().is_empty())
+            {
+                let saved = fixture
+                    .saved
+                    .as_ref()
+                    .context("successful fixture output lacked a save")?;
+                let owner = workflow.resident_source.as_mut().unwrap();
+                assert!(
+                    owner.reader_save.is_some(),
+                    "finalization claimed an unsaved reply"
+                );
+                saved.replace(fixture.writes.borrow().clone());
+                owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
+                assert!(owner.reader_save.is_none(), "idle save was not consumed");
+            }
+        }
         if observe_after_navigation {
             if position.is_file() && !has_prior {
                 assert_eq!(
@@ -5460,11 +5483,11 @@ pub(crate) mod tests {
             binding: &crate::conversation::BindingReceipt,
             _text: ResidentOutputText<'_>,
         ) -> Result<Option<crate::workflow::resident_output::SelectedFirstRenderer>> {
-            let Some((writes, lose_ack)) = &self.selected_first_answer else {
+            let Some(fixture) = &self.selected_first_answer else {
                 return Ok(None);
             };
             assert!(
-                writes.borrow().is_empty(),
+                fixture.writes.borrow().is_empty(),
                 "first selected answer already dispatched"
             );
             assert_eq!(
@@ -5475,14 +5498,14 @@ pub(crate) mod tests {
                 crate::workflow::resident_output::SelectedFirstRenderer {
                     renderer: Box::new(RecordedFirstAnswer {
                         output: RecordedOutput {
-                            text: writes.clone(),
+                            text: fixture.writes.clone(),
                             pages: None,
                             target: target.page(),
                         },
-                        lose_ack: *lose_ack,
+                        lose_ack: fixture.saved.is_none(),
                     }),
                     watch: Box::new(shared_source_submission::SavedScene {
-                        scene: writes.clone(),
+                        scene: fixture.saved.clone().unwrap_or_default(),
                         immediate_writes: true,
                         previous: String::new(),
                         session: runtime_session(runtime),
