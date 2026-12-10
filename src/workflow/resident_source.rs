@@ -2481,9 +2481,10 @@ impl ResidentSourceOwner {
         let already_open = opened.is_some();
         let bound_answer = already_open && matches!(text, ResidentOutputText::Reader { .. });
         #[cfg(feature = "installed-resident-output")]
-        let append = self.displayed_reader_question().is_some();
+        let question_on_page = self.displayed_reader_question();
         #[cfg(not(feature = "installed-resident-output"))]
-        let append = false;
+        let question_on_page: Option<&str> = None;
+        let append = question_on_page.is_some();
         #[cfg(feature = "installed-resident-output")]
         let reopened = opened
             .as_ref()
@@ -2497,17 +2498,6 @@ impl ResidentSourceOwner {
                 ),
             "upgraded page requires a Reader exchange"
         );
-        #[cfg(feature = "installed-resident-output")]
-        let reopened_watch = if reopened && !append {
-            Some(
-                self.opened_output
-                    .as_mut()
-                    .and_then(|opened| opened.reopened_watch.take())
-                    .context("upgraded Reader scene watch already used")?,
-            )
-        } else {
-            None
-        };
         let showing_question =
             already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
         #[cfg(feature = "installed-resident-output")]
@@ -2523,10 +2513,6 @@ impl ResidentSourceOwner {
         };
         before(end)?;
         let reply;
-        #[cfg(feature = "installed-resident-output")]
-        let question_on_page = self.displayed_reader_question();
-        #[cfg(not(feature = "installed-resident-output"))]
-        let question_on_page: Option<&str> = None;
         let output = match (question_on_page, text) {
             (
                 Some(shown),
@@ -2639,6 +2625,17 @@ impl ResidentSourceOwner {
                 &binding.receipt().persisted_revision,
             )?;
         }
+        #[cfg(feature = "installed-resident-output")]
+        let reopened_watch = if reopened && !append {
+            Some(
+                self.opened_output
+                    .as_mut()
+                    .and_then(|opened| opened.reopened_watch.take())
+                    .context("upgraded Reader scene watch already used")?,
+            )
+        } else {
+            None
+        };
         #[cfg(feature = "installed-resident-output")]
         let mut watch = match (reopened_watch, text, association) {
             (Some(watch), _, _) => Some(watch),
