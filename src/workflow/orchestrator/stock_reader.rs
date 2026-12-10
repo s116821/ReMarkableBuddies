@@ -202,11 +202,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             .into_iter()
             .map(|bytes| STANDARD.encode(bytes))
             .collect::<Vec<_>>();
-        require_target(&mut self.workflow, notebook, &opened, &mut input)?;
-        ensure!(
-            Instant::now() < deadline,
-            "Stock Reader acquisition expired"
-        );
+        // The confirmed binding owns this captured request even after navigation.
+        self.workflow.check_request_progress()?;
         let source_id = Uuid::new_v4();
         let media = Media {
             sha256: digest(&png),
