@@ -1105,15 +1105,19 @@ enum FirstRecognitionTiming {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_first_reader_uses_the_original_parent_after_recognition() -> Result<()> {
-    for timing in [
-        FirstRecognitionTiming::CrossAcquisition,
-        FirstRecognitionTiming::ExpireParent,
-        FirstRecognitionTiming::ChangeTarget,
-    ] {
-        check_installed_selected_first_page(Some(timing))
-            .with_context(|| format!("recognition timing {timing:?}"))?;
-    }
-    Ok(())
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::CrossAcquisition))
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ExpireParent))
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_rejects_a_changed_target_after_recognition() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ChangeTarget))
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
