@@ -4,7 +4,7 @@
 pub(super) mod original_pdf;
 
 #[cfg(feature = "installed-resident-output")]
-use super::resident_output::runtime_session;
+use super::resident_output::{runtime_session, StockAppendSource};
 #[cfg(test)]
 use super::resident_runtime::ReadOnlyAdmission;
 #[cfg(all(
@@ -2556,9 +2556,11 @@ impl ResidentSourceOwner {
                     let input = self.input.take().context("stock navigation guard absent")?;
                     let (input, target, operation) = match backend.append_stock_notebook(
                         input,
-                        &original,
+                        StockAppendSource {
+                            facts: &original,
+                            after_deleted,
+                        },
                         &ledger.store().paths.data,
-                        after_deleted,
                         &runtime,
                         end,
                         &mut StockNotebookRequest {
@@ -5259,18 +5261,20 @@ pub(crate) mod tests {
         fn append_stock_notebook(
             &mut self,
             input: RequestInput,
-            source: &ReaderFacts,
+            source: StockAppendSource<'_>,
             data: &std::path::Path,
-            after_deleted: Option<ConversationId>,
             _: &RuntimeIdentity,
             _: Instant,
             observation: &mut dyn super::super::resident_output::StockNotebookObservation,
         ) -> Result<(RequestInput, Uuid, ConversationId)> {
             observation.progress()?;
             let probe = self.stock_notebook_page.as_ref().unwrap();
-            assert_eq!(source, &self.early_source.as_ref().unwrap().0);
-            let operation =
-                crate::device::stock_notebook::fixture_dispatch_claim(data, source, after_deleted)?;
+            assert_eq!(source.facts, &self.early_source.as_ref().unwrap().0);
+            let operation = crate::device::stock_notebook::fixture_dispatch_claim(
+                data,
+                source.facts,
+                source.after_deleted,
+            )?;
             if let Some(order) = &probe.observed_order {
                 if let Some((path, content)) = &self.stock_content_after_append {
                     std::fs::write(path, content)?;

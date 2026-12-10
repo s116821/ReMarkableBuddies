@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     storage::{files, Uuid},
-    workflow::resident_output::StockNotebookObservation,
+    workflow::resident_output::{StockAppendSource, StockNotebookObservation},
 };
 use anyhow::{ensure, Context, Result};
 use remarkable_open_sdk::{
@@ -202,10 +202,9 @@ pub(crate) fn matches_firmware() -> Result<bool> {
 /// retains the normal source and target scene checks and binds the live result.
 pub(crate) fn append(
     input: RequestInput,
-    source: &ReaderFacts,
+    source: StockAppendSource<'_>,
     data: &Path,
     source_scene_sha256: &str,
-    after_deleted: Option<Uuid>,
     end: Instant,
     observation: &mut dyn StockNotebookObservation,
     next: impl FnMut(
@@ -218,6 +217,10 @@ pub(crate) fn append(
         matches_firmware()?,
         "stock append requires RM2 firmware 3.29.2.1"
     );
+    let StockAppendSource {
+        facts: source,
+        after_deleted,
+    } = source;
     let page = source.page();
     ensure!(
         source.order().last() == Some(&page.page),

@@ -166,6 +166,13 @@ pub trait StockNotebookObservation {
     fn observe(&mut self, input: &mut RequestInput, end: Instant) -> Result<ReaderFacts>;
 }
 
+/// The captured source page and its previously deleted Buddy target, if any.
+#[cfg(feature = "installed-resident-output")]
+pub struct StockAppendSource<'a> {
+    pub facts: &'a ReaderFacts,
+    pub after_deleted: Option<Uuid>,
+}
+
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must resolve page ownership through existing Ledger bindings.
@@ -313,9 +320,8 @@ pub trait ResidentOutputBackend {
     fn append_stock_notebook(
         &mut self,
         _input: RequestInput,
-        _source: &ReaderFacts,
+        _source: StockAppendSource<'_>,
         _data: &std::path::Path,
-        _after_deleted: Option<Uuid>,
         _runtime: &RuntimeIdentity,
         _deadline: Instant,
         _observation: &mut dyn StockNotebookObservation,
