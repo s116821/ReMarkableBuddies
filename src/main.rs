@@ -748,14 +748,21 @@ fn main() -> Result<()> {
         remarkable_reader_buddy::simulator::run_any_file(&path)?;
         return Ok(());
     }
-    let config = Config::load(std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into))?;
+    let mut config = Config::load(std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into))?;
     use remarkable_reader_buddy::workflow::conversation_dispatch::{Dispatch, RuntimeRoute};
-    if args.stock_notebook_reader {
-        anyhow::ensure!(
-            config.reader_enabled() && config.reader.selection.is_none(),
-            "Stock notebook Reader requires the ordinary Reader setting"
-        );
-    }
+    let saved_stock_config = if args.stock_notebook_reader {
+        anyhow::ensure!(config.reader_enabled(), "Stock notebook Reader is disabled");
+        let saved = config.clone();
+        // This package selects the stock Reader in memory. The ordinary Store
+        // admission still verifies the existing source family and sync mode.
+        config.reader.selection = None;
+        if config.memory.selection.take().is_some() {
+            config.memory.enabled = false;
+        }
+        Some(saved)
+    } else {
+        None
+    };
     let route = RuntimeRoute::for_config(&config);
     anyhow::ensure!(
         route.admits_startup(&config),
@@ -835,7 +842,7 @@ fn main() -> Result<()> {
             )?),
         ),
     };
-    store.snapshot_config(&config)?;
+    store.snapshot_config(saved_stock_config.as_ref().unwrap_or(&config))?;
     files::atomic_json(
         &store.paths.data.join("effective-config.json"),
         &effective.sources,
