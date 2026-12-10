@@ -741,6 +741,7 @@ impl<'a> Dispatch<'a> {
             Some(head),
             notebook,
             crate::conversation::receiving::FollowupMedia::All,
+            None,
         )?;
         check_visit()?;
         check_source()?;

@@ -499,6 +499,15 @@ fn answer_with_dispatch(
     } else {
         INSTRUCTIONS.to_owned()
     };
+    if context
+        .source_memory_context()
+        .source_context()
+        .history()
+        .iter()
+        .any(|turn| !super::ContextPurpose::Model.admits(turn))
+    {
+        instructions.push_str(" A generated, awaiting-page, or reconcile-required Reader answer in this history is the exact prior reply with delivery unconfirmed. Use it without assuming it was shown. Give an explicit user correction priority and do not infer a reply to an unanswered question.");
+    }
     if let Some(space) = attachments.and_then(|images| images.display_answer_space) {
         append_tablet_answer_limit(&mut instructions, context, space);
     }

@@ -333,6 +333,7 @@ fn actually_inconsistent_imported_pairs_remain_refused() {
             root: p.root.clone(),
             turns: p.turns.clone(),
             sources: p.sources.clone(),
+            bound_history: None,
         };
         let record = if receipt_only {
             Record::Receipt(Receipt {

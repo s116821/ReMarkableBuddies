@@ -2544,12 +2544,15 @@ impl Ledger {
     pub(crate) fn recent_model_turns(
         &self,
         binding: &HistoricalPageAssociation,
+        include_unconfirmed: bool,
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<Vec<Turn>> {
         ensure!(budget.max_turns > 0, "empty recent context budget");
-        let purpose = ContextPurpose::BoundReader(binding.receipt(), None);
-        let records = self.inspect(binding.receipt().conversation, false)?;
+        let binding = binding.receipt();
+        let records = self.inspect(binding.conversation, false)?;
+        let unconfirmed = include_unconfirmed.then(|| unconfirmed_reader_turns(&records, binding));
+        let purpose = ContextPurpose::BoundReader(binding, unconfirmed.as_ref());
         let selection = {
             let mut recent = records.iter().rev().filter_map(|record| match record {
                 Record::Turn(turn) if purpose.admits(turn) => Some(turn.sequence),
@@ -2587,31 +2590,9 @@ impl Ledger {
             records
                 .retain(|record| !matches!(record, Record::Turn(turn) if turn.sequence >= before));
         }
-        // Reconciliation by itself does not identify a generated answer.
-        // Only an ordinary output outcome can make that text prior context.
-        let unconfirmed_outputs = if binding.is_some() {
-            records
-                .iter()
-                .filter_map(|record| match record {
-                    Record::OutcomeFact(fact)
-                        if fact.conversation == conversation
-                            && fact.outcome == Outcome::ReconcileRequired
-                            && fact.settlement.is_none()
-                            && matches!(
-                                fact.reason,
-                                AttemptReason::OutputPending
-                                    | AttemptReason::SubmittedUnverified
-                                    | AttemptReason::DeviceUncertain
-                            ) =>
-                    {
-                        Some(fact.turn)
-                    }
-                    _ => None,
-                })
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        let unconfirmed_outputs = binding
+            .map(|binding| unconfirmed_reader_turns(&records, binding.receipt()))
+            .unwrap_or_default();
         let purpose = binding.map_or(ContextPurpose::Model, |page| {
             ContextPurpose::BoundReader(page.receipt(), Some(&unconfirmed_outputs))
         });
@@ -3013,6 +2994,32 @@ impl Ledger {
 
 #[cfg(test)]
 mod append_replay_tests;
+
+// Reconciliation alone is insufficient. Only ordinary page output facts
+// can identify a reconciled turn as an already-generated answer.
+fn reader_output_pending(fact: &OutcomeFact, conversation: Uuid) -> bool {
+    fact.conversation == conversation
+        && fact.outcome == Outcome::ReconcileRequired
+        && fact.settlement.is_none()
+        && matches!(
+            fact.reason,
+            AttemptReason::OutputPending
+                | AttemptReason::SubmittedUnverified
+                | AttemptReason::DeviceUncertain
+        )
+}
+
+fn unconfirmed_reader_turns(records: &[Record], binding: &BindingReceipt) -> BTreeSet<Uuid> {
+    records
+        .iter()
+        .filter_map(|record| match record {
+            Record::OutcomeFact(fact) if reader_output_pending(fact, binding.conversation) => {
+                Some(fact.turn)
+            }
+            _ => None,
+        })
+        .collect()
+}
 
 #[derive(Clone, Copy)]
 enum ContextPurpose<'a> {

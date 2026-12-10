@@ -2416,6 +2416,48 @@ impl crate::LLMEngine for PageFirstModel {
                 request["context"]["request_context"]["request"]["text"],
                 QUESTION
             );
+            if self
+                .skip_question_display_while_away
+                .as_ref()
+                .is_some_and(|switch| !switch.exists())
+            {
+                let history = request["context"]["request_context"]["history"]
+                    .as_array()
+                    .context("second handwritten request has no answer history")?;
+                let [question, answer] = history.as_slice() else {
+                    anyhow::bail!("expected exactly one prior exchange in the answer frame");
+                };
+                assert_eq!(question["text"], QUESTION);
+                assert_eq!(answer["text"], "Four.");
+                assert_eq!(answer["role"], "assistant");
+                assert!(answer["outcome"].get("awaiting-page").is_some());
+                assert_ne!(
+                    question["id"],
+                    request["context"]["request_context"]["request"]["id"]
+                );
+                assert!(instructions.contains("delivery unconfirmed"));
+                let descriptor: serde_json::Value = serde_json::from_str(
+                    self.inner
+                        .text
+                        .last()
+                        .context("answer attachment descriptor absent")?,
+                )?;
+                let attachments = descriptor["historical_images"]
+                    .as_array()
+                    .context("answer source images absent")?;
+                assert_eq!(
+                    self.inner.images.len(),
+                    4,
+                    "the overview and three detail images"
+                );
+                assert_eq!(attachments.len(), self.inner.images.len());
+                let current_source =
+                    &request["context"]["request_context"]["request"]["sources"][0];
+                assert!(current_source.is_string());
+                assert!(attachments
+                    .iter()
+                    .all(|image| &image["source"] == current_source));
+            }
             let new = self.fresh_page
                 && self.title_save.is_none_or(|timing| {
                     matches!(timing, TitleSave::NoWatch | TitleSave::PartialInput)
@@ -4262,7 +4304,7 @@ fn check_ordinary_submissions(
                 matches!(&answer.outcome, Outcome::AwaitingPage { document: saved_doc, page: saved_page, prewrite: None }
                 if *saved_doc == document && *saved_page == target)
             );
-            if resume_unwritten {
+            let second_evidence = if resume_unwritten {
                 let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
                     ledger.inspect_page_association(conversation, document, target)?
                 else {
@@ -4300,6 +4342,17 @@ fn check_ordinary_submissions(
                 assert!(after
                     .iter()
                     .any(|record| matches!(record, Record::Turn(turn) if turn == *answer)));
+                let fact = after
+                    .iter()
+                    .find_map(|record| match record {
+                        Record::RequestEvidence(fact) if fact.request_turn != question.id => {
+                            Some(fact)
+                        }
+                        _ => None,
+                    })
+                    .context("second handwritten answer evidence missing")?;
+                assert_eq!(fact.evidence_version, 2);
+                let evidence_ids = (fact.request_turn, fact.operation, question.id, answer.id);
                 assert!(after
                     .iter()
                     .any(|record| matches!(record, Record::Turn(turn)
@@ -4318,8 +4371,44 @@ fn check_ordinary_submissions(
                 );
                 assert_eq!(steps.get(), model_calls);
                 assert_eq!(written.borrow().len(), 2);
+                Some(evidence_ids)
+            } else {
+                None
+            };
+            drop((live, dispatch, service, ledger));
+            assert_eq!(Arc::strong_count(&store), 1, "fixture still owns the Store");
+            drop(store);
+            if let Some((request, operation, prior_question, prior_answer)) = second_evidence {
+                let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
+                let records = reopened.inspect(conversation, false)?;
+                let original = records
+                    .iter()
+                    .find_map(|record| match record {
+                        Record::RequestEvidence(evidence)
+                            if evidence.request_turn == prior_question =>
+                        {
+                            Some(evidence)
+                        }
+                        _ => None,
+                    })
+                    .context("first handwritten answer evidence missing after Store reopened")?;
+                assert_eq!(original.evidence_version, 1);
+                assert!(serde_json::to_value(original)?
+                    .get("bound_history")
+                    .is_none());
+                let replay = reopened
+                    .request_evidence(conversation, request, operation)?
+                    .context("second handwritten answer evidence could not reopen")?;
+                assert_eq!(replay.record.evidence_version, 2);
+                let frame: serde_json::Value = serde_json::from_str(&replay.record.frame_json)?;
+                let history = frame["history"]
+                    .as_array()
+                    .context("frozen answer history absent")?;
+                assert_eq!(history.len(), 2);
+                assert_eq!(history[0]["id"], serde_json::json!(prior_question));
+                assert_eq!(history[1]["id"], serde_json::json!(prior_answer));
+                assert_eq!(history[1]["text"], "Four.");
             }
-            drop((service, ledger, store));
             std::fs::remove_dir_all(base)?;
             continue;
         }

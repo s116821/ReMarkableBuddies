@@ -730,6 +730,15 @@ impl<M: LLMEngine> Orchestrator<M> {
         let user = attempt.user.id;
         let expected = head.expected_root();
         let generation = head.generation();
+        let history_binding = self
+            .workflow
+            .opened_submission()
+            .cloned()
+            .filter(|binding| {
+                source.book.is_none()
+                    && attempt.current_reader_answer_page().is_none()
+                    && binding.uses_installed_reader_source()
+            });
         let prepared = {
             let mut progress = || {
                 source.check_deadline()?;
@@ -797,6 +806,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 } else {
                     crate::conversation::receiving::FollowupMedia::All
                 },
+                history_binding.as_ref(),
             )?
         };
         ensure!(
