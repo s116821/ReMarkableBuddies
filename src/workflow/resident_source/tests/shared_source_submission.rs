@@ -2151,6 +2151,7 @@ struct NotebookSwitch {
 
 struct PageFirstModel {
     inner: SubmissionModel,
+    case: String,
     title_save: Option<TitleSave>,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
@@ -2291,11 +2292,13 @@ impl crate::LLMEngine for PageFirstModel {
             let opened = std::fs::read_to_string(&self.observed_open_page)
                 .context("provider reached before a Buddy page was observed")?;
             assert!(ConversationId::parse_str(&opened).is_ok());
-            if self.inner.steps.get() == 0 && self.replacement_history != Some(true) {
+            if self.inner.steps.get() == 0 {
                 let digest = crate::storage::digest(&STANDARD.decode(&self.inner.images[0])?);
                 assert_eq!(
                     self.source_digest.borrow().as_deref(),
-                    Some(digest.as_str())
+                    Some(digest.as_str()),
+                    "{}: shared source recognition must receive the original PNG",
+                    self.case,
                 );
             }
         }
@@ -4037,6 +4040,7 @@ fn check_ordinary_submissions(
                 }) as Box<dyn FnOnce() -> Result<()>>
             });
         let model = PageFirstModel {
+            case: case.clone(),
             title_save,
             question_display: scene.clone().map(|scene| QuestionDisplay {
                 writes: written.clone(),
@@ -5542,6 +5546,7 @@ fn check_reopened_replacement(
     );
     let steps = Rc::new(Cell::new(0));
     let model = PageFirstModel {
+        case: "cold reopened replacement".into(),
         inner: SubmissionModel {
             guidance: None,
             submission: Submission::Reader,
@@ -5571,7 +5576,7 @@ fn check_reopened_replacement(
         skip_question_display_while_away: None,
         replacement_history: Some(true),
     };
-    let dispatch = Dispatch::local(config, &ledger)?;
+    let dispatch = Dispatch::local(config, &ledger)?.with_regional_writer_model("fixture".into());
     assert!(workflow.wait_for_idle_batch(None, Some(config))?);
     Orchestrator::new(workflow, model, Ledger::new(store.clone())).run_iteration_with_trigger(
         false,
