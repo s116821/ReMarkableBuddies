@@ -4252,9 +4252,13 @@ pub(crate) mod tests {
                 .context("receive the selected bound submission")
         })();
         let result = match result {
-            Ok(Some((policy, token, prepared))) => {
+            Ok(Some((policy, token, prepared, reading))) => {
                 let mut receiver = Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
-                let result = receiver.receive_resident_prepared(token, prepared, policy);
+                let result = if let Some(reading) = reading {
+                    receiver.receive_bound_prepared(token, prepared, policy, reading)
+                } else {
+                    receiver.receive_resident_prepared(token, prepared, policy)
+                };
                 workflow = receiver.into_workflow();
                 result.context("complete the selected Reader turn")
             }

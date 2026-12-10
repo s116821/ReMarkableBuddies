@@ -145,7 +145,7 @@ pub(in crate::workflow) fn routing_prompt(destination: ExportDestination) -> Str
     format!("{ROUTING_PROMPT}\n{GUIDANCE_PROMPT}\nConfigured destination: {destination:?}.\nFor writer-circled and writer-export-circled, the target field uses this geometry contract: {}", target::candidate_geometry_contract())
 }
 
-pub(super) fn routing_with_reader_prompt(
+pub(in crate::workflow) fn routing_with_reader_prompt(
     destination: ExportDestination,
     reading_prompt: &str,
 ) -> String {

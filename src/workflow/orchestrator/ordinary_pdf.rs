@@ -40,7 +40,11 @@ type Acquisition = (AcquiredEvidence, Result<Option<OrdinaryBookSource>>);
 
 const QUESTION_VERIFICATION_SCOPE: &str = "Use the page layout to distinguish the handwritten request from its subject. A circle, outline, or highlight can mark the material the request refers to. When a separate question is written nearby, transcribe only that question, even when it refers to the marked content as 'this'. A marked equation, label, or passage is source material even when handwritten. If the request itself is inside the outline, transcribe only the writing that forms the request. Report unclear if you cannot distinguish the request from its subject.";
 
-pub(super) fn analysis_prompt(source_page: bool, targets: bool, single_pass: bool) -> String {
+pub(in crate::workflow) fn analysis_prompt(
+    source_page: bool,
+    targets: bool,
+    single_pass: bool,
+) -> String {
     let mut prompt = format!(
         "{}\n{INTENT_INSTRUCTIONS}\nTranscribe and locate the request only. Use ANSWER: Deferred as the format placeholder. The actual answer is generated later.",
         ANALYSIS_PROMPT.replace(

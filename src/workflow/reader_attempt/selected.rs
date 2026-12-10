@@ -189,6 +189,8 @@ pub(super) struct Selected {
     resident: Option<ReaderPreferences>,
     #[cfg(any(target_os = "linux", test))]
     model_stage: std::cell::Cell<u8>,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    bound_question: Option<String>,
     #[cfg(any(target_os = "linux", test))]
     handwriting: Option<crate::handwriting::ConfirmedContext>,
     #[cfg(target_os = "linux")]
@@ -251,6 +253,8 @@ impl Selected {
             resident: None,
             #[cfg(any(target_os = "linux", test))]
             model_stage: std::cell::Cell::new(0),
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            bound_question: None,
             #[cfg(any(target_os = "linux", test))]
             handwriting: None,
             #[cfg(target_os = "linux")]
@@ -551,6 +555,26 @@ impl Selected {
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn is_resident(&self) -> bool {
         self.resident.is_some()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn accept_bound_interpretation(
+        &mut self,
+        question: String,
+        context: Option<crate::handwriting::ConfirmedContext>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.resident.is_some()
+                && !self.researched()
+                && self.model_stage.get() == 0
+                && self.bound_question.is_none()
+                && self.handwriting.is_none(),
+            "selected Reader bound interpretation already consumed"
+        );
+        self.check()?;
+        self.bound_question = Some(question);
+        self.handwriting = context;
+        Ok(())
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -1206,6 +1230,15 @@ impl Selected {
             let verified = self.model_stage.get() >= 2;
             #[cfg(target_os = "linux")]
             let verified = verified || research_intent.is_some();
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            let verified = verified
+                || self.bound_question.as_ref().is_some_and(|question| {
+                    if generated {
+                        self.interpretation.is_some() && self.model_stage.get() == 1
+                    } else {
+                        text == question && self.model_stage.get() == 0
+                    }
+                });
             anyhow::ensure!(verified, "selected Reader verification not submitted");
             let handwriting = self.handwriting_owner()?;
             let mut checkpoint = None;

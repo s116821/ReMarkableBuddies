@@ -765,11 +765,10 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             })?;
             Ok(match call {
                 0 if self.writer => r#"{"intent":"writer-current-page","request":"make a note from this page"}"#,
-                0 => r#"{"intent":"reader"}"#,
+                0 => r#"{"intent":"reader","reading":"QUESTION: What is x?\nQUESTION_BOX: 10,10,100,100\nSELECTION_CENTER: 100,100\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred"}"#,
                 1 if self.writer => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#,
-                1 => "QUESTION: What is x?\nQUESTION_BOX: 10,10,100,100\nSELECTION_CENTER: 100,100\n---\nANSWER: x = 7",
+                1 => "x = 7",
                 2 if self.writer => "# Draft\n\nx = 7",
-                2 => "TRANSCRIPTION: What is x?",
                 _ => panic!("duplicate selected handoff"),
             }
             .into())
@@ -872,7 +871,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
             assert_eq!(snapshot.token, token);
             continue;
         }
-        assert_eq!(calls.get(), 3);
+        assert_eq!(calls.get(), if writer { 3 } else { 2 });
         let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
         let records = projection.inspect(original_conversation)?;
         if !writer {

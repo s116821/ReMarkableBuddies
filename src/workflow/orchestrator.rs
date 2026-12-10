@@ -17,7 +17,7 @@ mod circled_writer;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod current_page_writer;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-mod ordinary_pdf;
+pub(super) mod ordinary_pdf;
 #[cfg(target_os = "linux")]
 mod researched;
 #[cfg(any(test, all(target_os = "linux", feature = "installed-resident-output")))]
@@ -176,6 +176,36 @@ impl<M: LLMEngine> Orchestrator<M> {
         let mut attempt =
             Attempt::prepare_resident(&self.ledger, &self.workflow, token, acknowledgment, policy)?;
         self.run_prepared(&mut attempt)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn receive_bound_prepared(
+        &mut self,
+        token: crate::storage::selection::SelectionToken,
+        acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        reading: super::selected_resident_reader::bound::BoundReading,
+    ) -> Result<()> {
+        let mut attempt =
+            Attempt::prepare_resident(&self.ledger, &self.workflow, token, acknowledgment, policy)?;
+        let (text, context) = reading.into_parts();
+        let separator =
+            Self::analysis_separator(&text).context("bound Reader question header absent")?;
+        let header = super::reader_intent::parse_ordinary_pdf_header(&text[..separator])?;
+        let result =
+            Self::parse_analysis_response(&text).context("bound Reader question unavailable")?;
+        anyhow::ensure!(
+            header.question() == result.question
+                && header.intent() != super::reader_intent::Intent::Unclear
+                && result
+                    ._question_box
+                    .as_ref()
+                    .is_some_and(|bounds| (0..1024).contains(&bounds.y) && bounds.height > 0),
+            "bound Reader interpretation unclear"
+        );
+        attempt.accept_bound_interpretation(result.question.clone(), context)?;
+        self.workflow.deliver_reader_acquisition()?;
+        self.run_prepared_with(&mut attempt, Some(result))
     }
 
     #[cfg(target_os = "linux")]
@@ -1067,6 +1097,15 @@ impl<M: LLMEngine> Orchestrator<M> {
     }
 
     fn run_prepared(&mut self, attempt: &mut Attempt) -> Result<()> {
+        self.run_prepared_with(attempt, None)
+    }
+
+    fn run_prepared_with(
+        &mut self,
+        attempt: &mut Attempt,
+        bound_reading: Option<AnalysisResult>,
+    ) -> Result<()> {
+        let shared_interpretation = bound_reading.is_some();
         let personalization = self.personalization.clone();
         let images = self.load_model_images(attempt)?;
         // Selected memory publication may read a legacy capture but does not
@@ -1083,20 +1122,18 @@ impl<M: LLMEngine> Orchestrator<M> {
         } else {
             None
         };
-        self.prepare_handwriting_context(attempt, &images)?;
-        let encoded = encode_model_images(images);
-        let confirmed_context = self
-            .handwriting_operation
-            .as_ref()
-            .and_then(|c| c.context.clone());
-
-        // Read the retained source, then independently verify the question
-        // before writing:
-        // - Detect outlined or highlighted region
-        // - Extract question text
-        // - Generate answer
-        let (result, marked) =
-            self.analyze_and_answer(attempt, encoded, confirmed_context.as_deref())?;
+        let (result, marked, confirmed_context, retained) = if let Some(result) = bound_reading {
+            (Some(result), None, None, Some(images))
+        } else {
+            self.prepare_handwriting_context(attempt, &images)?;
+            let context = self
+                .handwriting_operation
+                .as_ref()
+                .and_then(|c| c.context.clone());
+            let (result, marked) =
+                self.analyze_and_answer(attempt, encode_model_images(images), context.as_deref())?;
+            (result, marked, context, None)
+        };
 
         match result {
             None => {
@@ -1135,16 +1172,22 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             Some(mut result) => {
                 // Re-read the acknowledged stored batch; never query the device again.
-                let verification = encode_model_images(attempt.images(&self.ledger)?);
-                if let Some(failure) = self.verify_question(
-                    attempt,
-                    &result,
-                    &verification,
-                    confirmed_context.as_deref(),
-                )? {
-                    info!(
-                        "Independent question reading disagreed or was uncertain; no answer written"
-                    );
+                let verification = encode_model_images(match retained {
+                    Some(images) => images,
+                    None => attempt.images(&self.ledger)?,
+                });
+                let failure = if shared_interpretation {
+                    None
+                } else {
+                    self.verify_question(
+                        attempt,
+                        &result,
+                        &verification,
+                        confirmed_context.as_deref(),
+                    )?
+                };
+                if let Some(failure) = failure {
+                    info!("Independent question reading disagreed or was uncertain; no answer written");
                     self.workflow.report_failure(failure)?;
                     attempt.outcome(
                         &self.ledger,
@@ -1190,9 +1233,17 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 let preserve_marked_user = fresh.is_some();
                 let mut memory_view = None;
-                if self.memory.is_some() || personalization.effective_text().is_some() {
-                    let enriched =
-                        self.enrich_answer(attempt, &mut result, &verification, &personalization);
+                if shared_interpretation
+                    || self.memory.is_some()
+                    || personalization.effective_text().is_some()
+                {
+                    let enriched = self.enrich_answer(
+                        attempt,
+                        &mut result,
+                        &verification,
+                        &personalization,
+                        shared_interpretation,
+                    );
                     if let Err(error) = enriched {
                         log::warn!("Contextual answer was not completed");
                         self.workflow.report_failure(Failure::Provider)?;
@@ -1911,6 +1962,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         result: &mut AnalysisResult,
         images: &[String],
         preference: &crate::config::PersonalizationSnapshot,
+        require_answer: bool,
     ) -> Result<Option<crate::memory::QueryResult>> {
         attempt.check_selected()?;
         self.workflow.check_request_progress()?;
@@ -1936,7 +1988,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         if let Some(view) = &retrieved {
             match view.status {
                 Status::Disabled | Status::CompleteEmpty
-                    if preference.effective_text().is_none() =>
+                    if !require_answer && preference.effective_text().is_none() =>
                 {
                     return Ok(retrieved)
                 }

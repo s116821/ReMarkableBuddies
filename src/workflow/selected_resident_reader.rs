@@ -24,6 +24,10 @@ use std::{
 
 #[cfg(feature = "installed-resident-output")]
 pub(super) mod bound;
+#[cfg(feature = "installed-resident-output")]
+use bound::BoundReading;
+#[cfg(not(feature = "installed-resident-output"))]
+type BoundReading = ();
 
 pub(super) fn finish_selected_request(workflow: &mut Workflow) -> Result<()> {
     let result = workflow.finish_request();
@@ -263,64 +267,65 @@ pub(crate) fn run(
             #[cfg(not(feature = "installed-resident-output"))]
             let opened: Option<()> = None;
 
-            let (policy, token, acknowledgment) = if let Some(opened) = opened {
-                #[cfg(feature = "installed-resident-output")]
-                {
-                    let effective = config::resolve(
-                        policy.config(),
-                        Overrides::default(),
-                        Environment::current(),
+            let (policy, token, acknowledgment, bound_reading): (_, _, _, Option<BoundReading>) =
+                if let Some(opened) = opened {
+                    #[cfg(feature = "installed-resident-output")]
+                    {
+                        let effective = config::resolve(
+                            policy.config(),
+                            Overrides::default(),
+                            Environment::current(),
+                        )?;
+                        let model = effective.model.clone();
+                        let mut engine = OpenAI::new(
+                            effective.model,
+                            effective.key.into_string(),
+                            effective.base_url,
+                        )
+                        .with_single_request();
+                        let Some(reader_request) = opened.receive(
+                            &mut workflow,
+                            policy,
+                            &reader,
+                            &capture,
+                            timestamp,
+                            model,
+                            &mut engine,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        reader_request
+                    }
+                    #[cfg(not(feature = "installed-resident-output"))]
+                    {
+                        let () = opened;
+                        unreachable!()
+                    }
+                } else {
+                    let prepared =
+                        ResidentPrepared::new(&store, &token, &capture, Uuid::new_v4(), timestamp)?;
+                    let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+                    let [catalog, preference] = policy.gates();
+                    let (token, acknowledgment) = SelectedAdmission::with_gates(
+                        &[reader.as_ref(), catalog, preference],
+                        |store| {
+                            policy.verify_locked(store, &reader, &token, &mut reads)?;
+                            policy.require_acquisition_time()?;
+                            workflow
+                                .resident_source
+                                .as_mut()
+                                .unwrap()
+                                .acquisition_current(workflow.service_health.as_mut().unwrap())?;
+                            if let Some(source) = &mut pdf {
+                                source.pin.check(policy.acquisition_deadline())?;
+                            }
+                            prepared.publish_locked(store, &token, &mut reads)
+                        },
                     )?;
-                    let model = effective.model.clone();
-                    let mut engine = OpenAI::new(
-                        effective.model,
-                        effective.key.into_string(),
-                        effective.base_url,
-                    )
-                    .with_single_request();
-                    let Some(reader_request) = opened.receive(
-                        &mut workflow,
-                        policy,
-                        &reader,
-                        &capture,
-                        timestamp,
-                        model,
-                        &mut engine,
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    reader_request
-                }
-                #[cfg(not(feature = "installed-resident-output"))]
-                {
-                    let () = opened;
-                    unreachable!()
-                }
-            } else {
-                let prepared =
-                    ResidentPrepared::new(&store, &token, &capture, Uuid::new_v4(), timestamp)?;
-                let mut reads = policy.reads(ReaderPhase::Acquisition)?;
-                let [catalog, preference] = policy.gates();
-                let (token, acknowledgment) = SelectedAdmission::with_gates(
-                    &[reader.as_ref(), catalog, preference],
-                    |store| {
-                        policy.verify_locked(store, &reader, &token, &mut reads)?;
-                        policy.require_acquisition_time()?;
-                        workflow
-                            .resident_source
-                            .as_mut()
-                            .unwrap()
-                            .acquisition_current(workflow.service_health.as_mut().unwrap())?;
-                        if let Some(source) = &mut pdf {
-                            source.pin.check(policy.acquisition_deadline())?;
-                        }
-                        prepared.publish_locked(store, &token, &mut reads)
-                    },
-                )?;
-                drop(reads);
-                (policy, token, acknowledgment)
-            };
+                    drop(reads);
+                    (policy, token, acknowledgment, None)
+                };
             let check = |expected| verify_acquisition(&policy, &reader, expected);
             check(&token)?;
             workflow
@@ -386,6 +391,7 @@ pub(crate) fn run(
                 personalization,
                 pdf,
                 researched,
+                bound_reading,
             )))
         })();
 
@@ -399,6 +405,7 @@ pub(crate) fn run(
                 personalization,
                 pdf,
                 researched,
+                bound_reading,
             ))) => {
                 let mut receiver =
                     orchestrator::Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
@@ -406,16 +413,20 @@ pub(crate) fn run(
                     receiver.set_selected_subject_memory(memory);
                 }
                 receiver.set_personalization(personalization);
-                let result = match (pdf, researched) {
-                    (Some(pdf), Some(models)) => receiver.receive_researched_resident(
+                let result = match (pdf, researched, bound_reading) {
+                    (Some(pdf), Some(models), None) => receiver.receive_researched_resident(
                         token,
                         acknowledgment,
                         policy,
                         pdf,
                         models,
                     ),
-                    (None, None) => {
+                    (None, None, None) => {
                         receiver.receive_resident_prepared(token, acknowledgment, policy)
+                    }
+                    #[cfg(feature = "installed-resident-output")]
+                    (None, None, Some(reading)) => {
+                        receiver.receive_bound_prepared(token, acknowledgment, policy, reading)
                     }
                     _ => Err(anyhow::anyhow!(
                         "researched Reader request ownership unavailable"

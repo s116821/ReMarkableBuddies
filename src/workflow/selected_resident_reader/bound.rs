@@ -1,7 +1,10 @@
 //! One already-bound adjacent conversation, opened before intent recognition.
 use super::super::{
     conversation_dispatch::followup_research,
-    orchestrator::source_recognition::{parse_source_submission, routing_prompt, SourceIntent},
+    orchestrator::{
+        ordinary_pdf::analysis_prompt,
+        source_recognition::{parse_source_submission, routing_with_reader_prompt, SourceIntent},
+    },
     resident_output::development::NativeOutputBackend,
 };
 use super::*;
@@ -16,6 +19,34 @@ use crate::{
 };
 use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey};
 use std::{cell::RefCell, time::Instant};
+
+pub(in crate::workflow) struct BoundReading {
+    text: String,
+    handwriting: Option<crate::handwriting::ConfirmedContext>,
+}
+
+impl BoundReading {
+    pub(in crate::workflow) fn into_parts(
+        self,
+    ) -> (String, Option<crate::handwriting::ConfirmedContext>) {
+        (self.text, self.handwriting)
+    }
+}
+
+pub(in crate::workflow) type ReaderInput = (
+    ReaderPreferences,
+    SelectionToken,
+    ResidentPreparedAcknowledgment,
+    Option<BoundReading>,
+);
+
+enum Intent {
+    Reader(Option<BoundReading>),
+    Writer {
+        request: String,
+        guidance: Option<String>,
+    },
+}
 
 pub(in crate::workflow) struct Opened {
     binding: SelectedBindingCandidate,
@@ -102,41 +133,39 @@ impl Opened {
         timestamp: u64,
         model_profile: String,
         engine: &mut impl LLMEngine,
-    ) -> Result<
-        Option<(
-            ReaderPreferences,
-            SelectionToken,
-            ResidentPreparedAcknowledgment,
-        )>,
-    > {
+    ) -> Result<Option<ReaderInput>> {
         let operation = Uuid::new_v4();
-        let intent = self.writer_intent(workflow, &policy, reader, capture, engine)?;
-        let prepared = self.publish(
+        let intent = self.interpret(workflow, &policy, reader, capture, engine)?;
+        let writer_request = match &intent {
+            Intent::Writer { request, .. } => Some(request.clone()),
+            Intent::Reader(_) => None,
+        };
+        let (token, acknowledgment) = self.publish(
             workflow,
             &policy,
             reader,
             capture,
             operation,
             timestamp,
-            intent.as_ref().map(|(request, _)| request.clone()),
+            writer_request,
         )?;
-        if let Some((request, guidance)) = intent {
-            self.draft(
-                workflow,
-                reader,
-                policy.into_writer(),
-                capture,
-                prepared,
-                operation,
-                request,
-                guidance,
-                model_profile,
-                engine,
-            )?;
-            Ok(None)
-        } else {
-            let (token, acknowledgment) = prepared;
-            Ok(Some((policy, token, acknowledgment)))
+        match intent {
+            Intent::Reader(reading) => Ok(Some((policy, token, acknowledgment, reading))),
+            Intent::Writer { request, guidance } => {
+                self.draft(
+                    workflow,
+                    reader,
+                    policy.into_writer(),
+                    capture,
+                    (token, acknowledgment),
+                    operation,
+                    request,
+                    guidance,
+                    model_profile,
+                    engine,
+                )?;
+                Ok(None)
+            }
         }
     }
 
@@ -152,32 +181,71 @@ impl Opened {
         owner.confirm_selected_neighbor(health, &self.target, deadline)
     }
 
-    fn writer_intent(
+    fn interpret(
         &self,
         workflow: &mut Workflow,
         policy: &ReaderPreferences,
         reader: &SelectedAdmission,
         capture: &ResidentSourceCapture,
         engine: &mut impl LLMEngine,
-    ) -> Result<Option<(String, Option<String>)>> {
+    ) -> Result<Intent> {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
         let token = self.binding.selection();
+        let png = capture.original_source_png();
+        let handwriting = policy
+            .capture_handwriting(
+                reader,
+                token,
+                &[crate::storage::digest(png)].into_iter().collect(),
+            )?
+            .map(|captured| captured.context);
+        let handwriting_owner = handwriting
+            .as_ref()
+            .map(crate::handwriting::ConfirmedContext::selected_owner)
+            .transpose()?;
         let workflow = RefCell::new(workflow);
         let submit = |send: &mut dyn FnMut() -> Result<()>| {
             let mut reads = policy.reads(ReaderPhase::Submission)?;
             let [catalog, preference] = policy.gates();
-            SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+            let mut gates = vec![reader, catalog, preference];
+            if let Some(owner) = handwriting_owner {
+                owner.join_gates(&mut gates);
+            }
+            SelectedAdmission::with_gates(&gates, |store| {
+                let _checkpoint = handwriting_owner
+                    .map(|owner| owner.verify_locked(store, &mut reads))
+                    .transpose()?;
                 policy.verify_locked(store, reader, token, &mut reads)?;
                 self.check_target(&mut workflow.borrow_mut(), policy.acquisition_deadline())?;
                 send()
             })
         };
+        let targets = reader.writer_store().source_target_generation()?.is_some();
+        let mut reading_prompt = analysis_prompt(true, targets, true);
+        if targets {
+            reading_prompt.push('\n');
+            reading_prompt.push_str(crate::conversation::target::GEOMETRY_CONTRACT);
+        }
+        let prompt =
+            routing_with_reader_prompt(policy.config().export_destination(), &reading_prompt);
         engine.clear_content();
-        engine.add_text_content(&routing_prompt(policy.config().export_destination()));
-        engine.add_png_content(capture.original_source_png());
+        if let Some(context) = &handwriting {
+            let parts = crate::handwriting::runtime::researched_reader_payload(
+                &prompt,
+                false,
+                &[STANDARD.encode(png)],
+                context,
+            )?;
+            crate::handwriting::runtime::send_parts(engine, &parts);
+        } else {
+            engine.add_text_content(&prompt);
+            engine.add_png_content(png);
+        }
+        policy.start_model_wait()?;
         let reply = followup_research::once(&submit, |handoff| {
             engine.execute_with_deadline(
                 &mut || {
-                    // Model work may take longer than the acquisition phase.
                     policy.check_progress(reader, token)?;
                     workflow.borrow_mut().check_request_progress()
                 },
@@ -185,17 +253,24 @@ impl Opened {
                 policy.deadline(),
             )
         });
+        policy.finish_model_wait();
         engine.clear_content();
         let reply = reply?;
         ensure!(reply.len() <= 8192, "selected source intent exceeds bound");
         match parse_source_submission(&reply)? {
             (SourceIntent::WriterCurrentPage { request }, guidance) => {
                 crate::writer::validate_request(&request)?;
-                Ok(Some((request, guidance)))
+                Ok(Intent::Writer { request, guidance })
             }
-            // The established Reader independently verifies the handwritten
-            // question. Router uncertainty alone must not discard a valid one.
-            (SourceIntent::Reader { .. } | SourceIntent::Unresolved, _) => Ok(None),
+            (
+                SourceIntent::Reader {
+                    reading: Some(text),
+                },
+                _,
+            ) => Ok(Intent::Reader(Some(BoundReading { text, handwriting }))),
+            (SourceIntent::Reader { reading: None } | SourceIntent::Unresolved, _) => {
+                Ok(Intent::Reader(None))
+            }
             _ => anyhow::bail!("selected handwritten intent is unavailable"),
         }
     }
