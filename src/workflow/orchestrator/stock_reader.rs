@@ -19,12 +19,17 @@ use crate::{
     storage::{digest, Media, Namespace, Uuid},
     workflow::resident_output::{
         development::saved_reader::{read_revision, SceneEvents},
-        format_exchange,
+        format_answer_after_question, format_exchange, format_question,
     },
 };
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
 impl<M: LLMEngine> Orchestrator<M> {
     /// Dedicated stock package entry. Native payloads and their profile are separate.
@@ -255,6 +260,13 @@ impl<M: LLMEngine> Orchestrator<M> {
         question = stored_turn;
         let mut expected_turn = ExpectedHeads([stored.revision_id].into());
         let mut root = ExpectedHeads([prepared.historical.applied_root_revision].into());
+        let target = StockOutputTarget {
+            notebook,
+            opened: &opened,
+            baseline: initial_scene.as_deref(),
+            inserted: operation.is_some(),
+        };
+        let mut staged_question = None;
         let result = (|| -> Result<String> {
             let response = {
                 let model = super::ModelContent(&mut self.llm);
@@ -286,6 +298,36 @@ impl<M: LLMEngine> Orchestrator<M> {
             )?;
             root = ExpectedHeads([interpreted.historical.applied_root_revision].into());
             expected_turn = self.ledger.expected(Namespace::Conversation, question.id)?;
+            if target.inserted {
+                let prefix = stock_page_text(
+                    true,
+                    &format_question(
+                        question
+                            .text
+                            .as_deref()
+                            .context("Stock Reader question missing")?,
+                    ),
+                );
+                let staged = (|| {
+                    ensure!(
+                        target.previous()?.is_none(),
+                        "Stock Reader first page was edited"
+                    );
+                    let mut output = StockWrite::prepare(&target, &mut input, &prefix)?;
+                    output.write(
+                        &mut self.workflow,
+                        &target,
+                        &mut input,
+                        &prefix,
+                        target.revision().as_deref(),
+                    )?;
+                    Ok::<_, anyhow::Error>((output, prefix))
+                })();
+                if let Err(error) = &staged {
+                    log::warn!("Stock Reader question could not be displayed: {error:#}");
+                }
+                staged_question = Some(staged);
+            }
             let memory = self
                 .memory
                 .as_ref()
@@ -334,19 +376,34 @@ impl<M: LLMEngine> Orchestrator<M> {
                     question.clone(),
                     failure.0.clone(),
                 )?;
-                let target = StockOutputTarget {
-                    notebook,
-                    opened: &opened,
-                    baseline: initial_scene.as_deref(),
-                    inserted: operation.is_some(),
+                let delivery = match staged_question {
+                    Some(Ok((mut output, prefix))) => (|| {
+                        let revision = output.wait_for_text(
+                            &target,
+                            None,
+                            &prefix,
+                            Instant::now() + SAVE_BUDGET,
+                            &mut || {
+                                require_target(&mut self.workflow, notebook, &opened, &mut input)
+                            },
+                        )?;
+                        output.write(
+                            &mut self.workflow,
+                            &target,
+                            &mut input,
+                            &format_answer_after_question(message),
+                            Some(&revision),
+                        )
+                    })(),
+                    Some(Err(error)) => Err(error),
+                    None => present_stock_failure(
+                        &mut self.workflow,
+                        &target,
+                        &mut input,
+                        question.text.as_deref(),
+                        message,
+                    ),
                 };
-                let delivery = present_stock_failure(
-                    &mut self.workflow,
-                    &target,
-                    &mut input,
-                    question.text.as_deref(),
-                    message,
-                );
                 if let Err(error) = delivery {
                     log::warn!(
                         "Stock Reader failure reply remains in conversation history: {error:#}"
@@ -366,48 +423,50 @@ impl<M: LLMEngine> Orchestrator<M> {
             .append(Uuid::new_v4(), root, result.clone(), vec![])?;
         // Keep the answer durable before input, including if the user has moved on.
         require_target(&mut self.workflow, notebook, &opened, &mut input)?;
-        ensure!(
-            notebook.scene(&opened)? == initial_scene,
-            "Stock Reader answer page was edited"
-        );
-        let target = StockOutputTarget {
-            notebook,
-            opened: &opened,
-            baseline: initial_scene.as_deref(),
-            inserted: operation.is_some(),
-        };
         let previous = target.previous()?;
-        let text = stock_page_text(
-            previous.is_none(),
-            &format_exchange(
-                question
-                    .text
-                    .as_deref()
-                    .context("Stock Reader question missing")?,
-                crate::conversation_layout::normalize_line_endings(&answer),
-            ),
-        );
-        ensure!(
-            text.chars().count() <= 512,
-            "Saved answer exceeds the stock page writer's bound"
-        );
-        let mut keyboard = Keyboard::new(false, true);
-        ensure!(
-            keyboard.supports_text(&text),
-            "Saved answer has unsupported stock keyboard characters"
-        );
-        let keyboard_path = keyboard
-            .owned_sysfs()?
-            .context("Stock Reader keyboard unavailable")?;
-        input.bind_owned_keyboard(&keyboard_path)?;
+        let mut save_budget = SAVE_BUDGET;
+        let (mut output, text, expected, before) = match staged_question {
+            Some(staged) => {
+                let (mut output, prefix) = staged?;
+                let tail = format_answer_after_question(&answer);
+                let expected = prefix.clone() + &tail;
+                output.check_text(&expected)?;
+                let started = Instant::now();
+                let revision = output.wait_for_text(
+                    &target,
+                    None,
+                    &prefix,
+                    started + save_budget,
+                    &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
+                )?;
+                save_budget = save_budget.saturating_sub(started.elapsed());
+                (output, tail, expected, Some(revision))
+            }
+            None => {
+                ensure!(
+                    notebook.scene(&opened)? == initial_scene,
+                    "Stock Reader answer page was edited"
+                );
+                let text = stock_page_text(
+                    previous.is_none(),
+                    &format_exchange(
+                        question
+                            .text
+                            .as_deref()
+                            .context("Stock Reader question missing")?,
+                        crate::conversation_layout::normalize_line_endings(&answer),
+                    ),
+                );
+                let output = StockWrite::prepare(&target, &mut input, &text)?;
+                (output, text.clone(), text, target.revision())
+            }
+        };
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = self
             .ledger
             .inspect_page_association(conversation, opened.document(), opened.page())?
         else {
             anyhow::bail!("Stock Reader answer binding changed");
         };
-        let path = notebook.scene_path(&opened)?;
-        let mut watch = SceneEvents::new(path.clone())?;
         let current = self
             .ledger
             .store()
@@ -426,30 +485,21 @@ impl<M: LLMEngine> Orchestrator<M> {
             self.ledger.expected(Namespace::Conversation, result.id)?,
             result,
         )?;
-        ensure!(
-            !watch.ready()? && notebook.scene(&opened)? == initial_scene,
-            "Stock Reader target changed before typing"
-        );
+        output.write(
+            &mut self.workflow,
+            &target,
+            &mut input,
+            &text,
+            before.as_deref(),
+        )?;
         let mut guard = || require_target(&mut self.workflow, notebook, &opened, &mut input);
-        write_stock(&mut keyboard, &text, &mut guard)?;
-        let baseline_revision = initial_scene.as_deref().map(digest);
-        let end = Instant::now() + Duration::from_secs(5);
-        let saved = loop {
-            guard()?;
-            let revision = read_revision(
-                &path,
-                (0, 0),
-                baseline_revision.as_deref(),
-                previous.as_ref(),
-                &text,
-                previous.is_none(),
-            );
-            let revision = if watch.stable()? { revision? } else { None };
-            if let Some(revision) = revision {
-                break revision;
-            }
-            watch.wait_for_save(end, &mut guard)?;
-        };
+        let saved = output.wait_for_text(
+            &target,
+            previous.as_ref(),
+            &expected,
+            Instant::now() + save_budget,
+            &mut guard,
+        )?;
         guard()?;
         self.ledger.complete_saved_reader_output(
             &pending,
@@ -486,6 +536,10 @@ struct StockOutputTarget<'a> {
 }
 
 impl StockOutputTarget<'_> {
+    fn revision(&self) -> Option<String> {
+        self.baseline.map(digest)
+    }
+
     fn previous(&self) -> Result<Option<native_text::NativeText>> {
         let Some(bytes) = self.baseline else {
             return Ok(None);
@@ -502,6 +556,100 @@ impl StockOutputTarget<'_> {
             "Selected successor contains unrelated content"
         );
         Ok(Some(prior))
+    }
+}
+
+struct StockWrite {
+    keyboard: Keyboard,
+    path: PathBuf,
+    watch: SceneEvents,
+}
+
+impl StockWrite {
+    fn prepare(
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+        text: &str,
+    ) -> Result<Self> {
+        let keyboard = Keyboard::new(false, true);
+        let path = target.notebook.scene_path(target.opened)?;
+        let watch = SceneEvents::new(path.clone())?;
+        let mut output = Self {
+            keyboard,
+            path,
+            watch,
+        };
+        output.check_text(text)?;
+        let keyboard_path = output
+            .keyboard
+            .owned_sysfs()?
+            .context("Stock Reader keyboard unavailable")?;
+        input.bind_owned_keyboard(&keyboard_path)?;
+        Ok(output)
+    }
+
+    fn check_text(&self, text: &str) -> Result<()> {
+        ensure!(
+            text.chars().count() <= 512 && self.keyboard.supports_text(text),
+            "Stock Reader output exceeds the keyboard's bounds"
+        );
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        workflow: &mut Workflow,
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+        text: &str,
+        before: Option<&str>,
+    ) -> Result<()> {
+        self.check_text(text)?;
+        let mut guard = || require_target(workflow, target.notebook, target.opened, input);
+        guard()?;
+        ensure!(
+            !self.watch.ready()?
+                && target
+                    .notebook
+                    .scene(target.opened)?
+                    .as_deref()
+                    .map(digest)
+                    .as_deref()
+                    == before,
+            "Stock Reader target changed before typing"
+        );
+        write_stock(&mut self.keyboard, text, &mut guard)
+    }
+
+    fn wait_for_text(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        previous: Option<&native_text::NativeText>,
+        expected: &str,
+        end: Instant,
+        guard: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<String> {
+        let baseline = target.revision();
+        loop {
+            guard()?;
+            let revision = read_revision(
+                &self.path,
+                (0, 0),
+                baseline.as_deref(),
+                previous,
+                expected,
+                previous.is_none(),
+            );
+            let revision = if self.watch.stable()? {
+                revision?
+            } else {
+                None
+            };
+            if let Some(revision) = revision {
+                return Ok(revision);
+            }
+            self.watch.wait_for_save(end, guard)?;
+        }
     }
 }
 
