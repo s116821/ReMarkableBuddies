@@ -288,7 +288,7 @@ pub(crate) fn assert_installed_orphan_cleanup(
                     scope: memory::Scope::Global,
                     fact: Uuid::new_v4(),
                 },
-                claim: value.into(),
+                claim: memory::canonical_claim(value)?,
                 value: value.into(),
                 subject: "arithmetic".into(),
                 tags: vec![],
