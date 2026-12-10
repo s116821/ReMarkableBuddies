@@ -3524,7 +3524,9 @@ fn check_ordinary_submissions(
             depart_after_opening && matches!(saved_readback, Some(SavedReadback::FirstScene(_)));
         let mode = if opening_refused {
             "reconnect-source-handoff-current-rejected"
-        } else if notebook_heading.is_some() && !native_deleted {
+        } else if native_deleted {
+            "reconnect-source-handoff-open-first-saved-notebook"
+        } else if notebook_heading.is_some() {
             "reconnect-source-handoff-open-first-stock-notebook"
         } else if saved_readback.is_some() {
             "reconnect-source-handoff-open-first-delayed-save"
@@ -5506,7 +5508,7 @@ fn check_reopened_replacement(
     source_page: ConversationId,
     target: ConversationId,
 ) -> Result<()> {
-    let mode = "reconnect-source-handoff-open-first";
+    let mode = "reconnect-source-handoff-open-first-saved-notebook";
     let store = Arc::new(Store::open(config.paths.clone())?);
     let ledger = Ledger::new(store.clone());
     let before = ledger.expected(
