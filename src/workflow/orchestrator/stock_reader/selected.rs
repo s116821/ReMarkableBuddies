@@ -388,6 +388,7 @@ fn receive<M: LLMEngine>(
     let provider = stock_memory(&reader, &policy)?;
     let preference = policy.config().personalization_snapshot()?;
     let captured = notebook.capture(&mut input)?;
+    super::require_unbound_stock_source(ledger.store(), &captured.selection)?;
     let (mut input, opened, mut observation) = open_bound(
         workflow, notebook, &policy, &reader, &token, &captured, input,
     )?;

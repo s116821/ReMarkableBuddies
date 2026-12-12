@@ -126,6 +126,15 @@ impl SelectedAdmission {
             .snapshot;
         ensure!(&snapshot.token == token, "selected document changed");
         let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        if origin == crate::device::stock_reader::PROCEDURE {
+            let page = Uuid::from_bytes(*source.page().page.as_bytes());
+            ensure!(
+                projection
+                    .head(Namespace::Conversation, Ledger::binding_id(document, page))
+                    .is_none(),
+                "Selected stock Reader source is already a bound conversation page"
+            );
+        }
         let Some((_, Some(Record::Binding(binding)))) = projection.head(
             Namespace::Conversation,
             Ledger::binding_id(document, target),

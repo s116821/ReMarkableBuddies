@@ -147,6 +147,7 @@ impl Selection {
 pub(crate) struct CapturedSource {
     pub(crate) selection: Selection,
     pub(crate) scene: Vec<u8>,
+    pub(crate) default_text_layout: bool,
     pub(crate) pdf: Option<Vec<u8>>,
 }
 
@@ -169,6 +170,20 @@ impl CapturedSource {
             ink,
         ))?))
     }
+}
+
+fn has_default_text_layout(content: &serde_json::Value) -> bool {
+    let number = |name, value| {
+        content
+            .get(name)
+            .is_none_or(|saved| saved.as_f64() == Some(value))
+    };
+    content.get("fontName").is_none_or(|font| font == "")
+        && content
+            .get("textAlignment")
+            .is_none_or(|alignment| alignment == "justify" || alignment == "left")
+        && number("textScale", 1.0)
+        && number("lineHeight", 100.0)
 }
 
 pub(crate) struct Notebook {
@@ -266,7 +281,7 @@ impl Notebook {
         session: String,
         read: impl FnMut(&Path, usize) -> Result<T>,
     ) -> Result<Selection> {
-        let (selection, ()) = self.read_between_selection_samples(session, read, |_| Ok(()))?;
+        let (selection, _, ()) = self.read_between_selection_samples(session, read, |_| Ok(()))?;
         Ok(selection)
     }
 
@@ -275,9 +290,10 @@ impl Notebook {
         session: String,
         mut read: impl FnMut(&Path, usize) -> Result<T>,
         read_page: impl FnOnce(&NavigationMetadata) -> Result<R>,
-    ) -> Result<(Selection, R)> {
+    ) -> Result<(Selection, bool, R)> {
         let sample = |session, read: &mut _| -> Result<_> {
             let mut template = None;
+            let mut default_text_layout = false;
             let navigation = native_page::observed_navigation_with(
                 &self.root,
                 &self.settings,
@@ -286,19 +302,21 @@ impl Notebook {
                 |saved, meta, content| {
                     template =
                         Some(self.stock_page(&saved.owner.page, &saved.order, meta, content)?);
+                    default_text_layout = has_default_text_layout(content);
                     Ok(())
                 },
             )?;
             Ok((
                 navigation,
                 template.context("Saved stock template unavailable")?,
+                default_text_layout,
             ))
         };
         let saved = sample(session.clone(), &mut read)?;
         let result = read_page(&saved.0)?;
         let current = sample(session, &mut read)?;
         ensure!(current == saved, "Saved notebook selection changed");
-        Ok((Selection::from_saved(saved.0, saved.1)?, result))
+        Ok((Selection::from_saved(saved.0, saved.1)?, saved.2, result))
     }
 
     fn stock_page(
@@ -472,30 +490,49 @@ impl Notebook {
         input.require_quiet()?;
         let proc_root = Path::new("/proc");
         let session = native_page::xochitl_session(proc_root)?;
-        let captured = self.read_saved_capture(&session)?;
+        let captured = self.read_saved_capture_with(&session, || {
+            ensure!(
+                native_page::xochitl_session(proc_root)? == session,
+                "Stock notebook session changed"
+            );
+            Ok(())
+        })?;
         self.check_session(&session)?;
         input.require_quiet()?;
         Ok(captured)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_saved_capture(&self, session: &str) -> Result<CapturedSource> {
-        let (selection, (scene, pdf)) = self.read_between_selection_samples(
+        self.read_saved_capture_with(session, || Ok(()))
+    }
+
+    fn read_saved_capture_with(
+        &self,
+        session: &str,
+        check_session: impl FnOnce() -> Result<()>,
+    ) -> Result<CapturedSource> {
+        let (selection, default_text_layout, (scene, pdf)) = self.read_between_selection_samples(
             session.to_owned(),
             read_stock_metadata,
             |source| {
                 let scene = self
                     .read_scene(Selection::page_key(source)?)?
                     .context("Saved source scene unavailable")?;
-                ensure!(
-                    native_text::recognizes_ink_only(&scene)?,
-                    "Saved source contains managed text"
-                );
-                let pdf = source
+                let original_pdf = source
                     .order
                     .iter()
-                    .any(|row| row.id == source.owner.page && row.redirect.is_some())
-                    .then(|| self.pdf_bytes(&source.owner.document))
-                    .transpose()?;
+                    .any(|row| row.id == source.owner.page && row.redirect.is_some());
+                let pdf = if original_pdf {
+                    ensure!(
+                        native_text::recognizes_ink_only(&scene)?,
+                        "Saved PDF source contains managed text"
+                    );
+                    Some(self.pdf_bytes(&source.owner.document)?)
+                } else {
+                    None
+                };
+                check_session()?;
                 Ok((scene, pdf))
             },
         )?;
@@ -507,6 +544,7 @@ impl Notebook {
             selection,
             scene,
             pdf,
+            default_text_layout,
         })
     }
 
