@@ -60,14 +60,25 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
     use crate::device::stock_reader::PROCEDURE;
     use std::time::Instant;
 
+    #[derive(Clone, Copy)]
+    enum Answer {
+        Valid,
+        Refused,
+        Invalid(&'static str),
+    }
+
     struct StockModel<'a> {
         parts: Vec<String>,
         images: usize,
         submissions: usize,
         memory_expected: bool,
+        answer: Answer,
         after_answer_handoff: Option<&'a dyn Fn()>,
     }
     impl LLMEngine for StockModel<'_> {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
         fn add_text_content(&mut self, text: &str) {
             self.parts.push(text.into());
         }
@@ -113,18 +124,26 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     if let Some(change) = self.after_answer_handoff {
                         change();
                     }
-                    Ok("ANSWER: Use the alpha convention.".into())
+                    match self.answer {
+                        Answer::Valid => Ok("ANSWER: Use the alpha convention.".into()),
+                        Answer::Refused => Err(crate::llm::ProviderRefused.into()),
+                        Answer::Invalid(raw) => Ok(raw.into()),
+                    }
                 }
                 _ => panic!("unexpected additional selected stock model handoff"),
             }
         }
     }
 
-    for (enabled, stale, foreign) in [
-        (true, false, false),
-        (false, false, false),
-        (true, true, false),
-        (true, false, true),
+    use crate::conversation::AttemptReason;
+    for (enabled, stale, foreign, answer) in [
+        (true, false, false, Answer::Valid),
+        (false, false, false, Answer::Valid),
+        (true, true, false, Answer::Valid),
+        (true, false, true, Answer::Valid),
+        (true, false, false, Answer::Refused),
+        (true, false, false, Answer::Invalid("ANSWER: NONE")),
+        (true, false, false, Answer::Invalid("invalid reply frame")),
     ] {
         let mode = if enabled {
             MemoryMode::Global
@@ -176,6 +195,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             images: 0,
             submissions: 0,
             memory_expected: enabled,
+            answer,
             after_answer_handoff: stale.then_some(&change as &dyn Fn()),
         };
         let result = ReaderPreferences::from_binding(
@@ -220,7 +240,29 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 _ => None,
             })
             .context("stock interpreted question missing")?;
-        assert_eq!(user.outcome, Outcome::Interpreted);
+        assert_eq!(
+            user.text.as_deref(),
+            Some("What is the alpha acceleration convention?")
+        );
+        let failure = match answer {
+            Answer::Valid => None,
+            Answer::Refused => Some((
+                AttemptReason::ProviderFailure,
+                "The response service could not complete this request.",
+            )),
+            Answer::Invalid(_) => Some((
+                AttemptReason::RequestFailed,
+                "This request could not be completed.",
+            )),
+        };
+        assert_eq!(
+            user.outcome,
+            if failure.is_some() {
+                Outcome::Failed
+            } else {
+                Outcome::Interpreted
+            }
+        );
         assert!(records
             .iter()
             .any(|record| matches!(record, Record::Source(used)
@@ -236,6 +278,16 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             .collect::<Vec<_>>();
         assert_eq!(generated.len(), usize::from(!stale));
         if let [reply] = generated.as_slice() {
+            assert_eq!(reply.exchange, user.exchange);
+            if let Some((reason, message)) = failure {
+                assert_eq!(reply.outcome, Outcome::Failed);
+                assert_eq!(reply.text.as_deref(), Some(message));
+                assert!(records
+                    .iter()
+                    .any(|record| matches!(record, Record::OutcomeFact(fact)
+                    if fact.turn == user.id && fact.reason == reason)));
+                continue;
+            }
             assert_eq!(
                 reply.outcome,
                 Outcome::AwaitingPage {
@@ -244,7 +296,6 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     prewrite: None
                 }
             );
-            assert_eq!(reply.exchange, user.exchange);
             assert!(reply
                 .text
                 .as_deref()
