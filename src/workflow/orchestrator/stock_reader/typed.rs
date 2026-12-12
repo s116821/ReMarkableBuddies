@@ -434,9 +434,9 @@ fn confirm_started_prefix(
     emitted: &str,
 ) -> Result<()> {
     ensure!(
-        crate::workflow::resident_output::development::saved_reader::matches_stock_typed_prefix(
-            previous, saved, emitted
-        )?,
+        crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
+            previous, saved,
+        )? == emitted,
         "Typed stock prefix changed"
     );
     Ok(())
@@ -616,6 +616,56 @@ mod tests {
         );
         edit.expected.exchanges[0].turns[0].text.push('!');
         assert!(StockTypedPage::delta(&before, exchange, &edit).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stock_typed_insertion_keeps_exact_new_text_and_rejects_other_edits() -> Result<()> {
+        use crate::workflow::resident_output::development::saved_reader::stock_typed_insertion;
+
+        let previous = native_text::read(include_bytes!(
+            "../../../../tests/fixtures/native-history/ink-before.rm"
+        ))?;
+        let appended = native_text::read(include_bytes!(
+            "../../../../tests/fixtures/native-history/ink-applied.rm"
+        ))?;
+        assert!(stock_typed_insertion(&previous, &appended).is_err());
+
+        let text = "  déjà vu  ";
+        let characters = || {
+            text.chars().map(|value| native_text::Character {
+                value,
+                bold: false,
+                italic: false,
+            })
+        };
+        let mut inline = previous.clone();
+        inline.paragraphs[2].characters.splice(0..0, characters());
+        assert_eq!(stock_typed_insertion(&previous, &inline)?, text);
+
+        let mut separated = previous.clone();
+        separated.paragraphs.insert(
+            2,
+            native_text::Paragraph {
+                style: 0,
+                characters: characters().collect(),
+            },
+        );
+        assert_eq!(
+            stock_typed_insertion(&previous, &separated)?,
+            format!("{text}\n")
+        );
+
+        let mut stale = inline.clone();
+        let old_character = stale.paragraphs[3..]
+            .iter_mut()
+            .flat_map(|paragraph| &mut paragraph.characters)
+            .next()
+            .context("prior text absent")?;
+        old_character.value = if old_character.value == '!' { '?' } else { '!' };
+        assert!(stock_typed_insertion(&previous, &stale).is_err());
+        inline.root_layout.push(0);
+        assert!(stock_typed_insertion(&previous, &inline).is_err());
         Ok(())
     }
 
