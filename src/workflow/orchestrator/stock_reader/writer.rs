@@ -1,4 +1,7 @@
 //! Save an ordinary Writer draft from the captured stock notebook page.
+mod circled;
+pub(super) use circled::generate_circled;
+
 use super::{clock_ms, stock_binding, Orchestrator, PROCEDURE};
 use crate::{
     conversation::{
@@ -30,6 +33,10 @@ pub(super) struct DraftInput<'a> {
 
 impl DraftInput<'_> {
     fn retain_source(&self, ledger: &Ledger) -> Result<ExpectedHeads> {
+        self.retain_source_for(ledger, writer::stage(self.operation, "source-capture"))
+    }
+
+    fn retain_source_for(&self, ledger: &Ledger, turn: Uuid) -> Result<ExpectedHeads> {
         let binding = stock_binding(ledger, self.source.document, self.answer_page)?
             .context("Stock Writer conversation page has no binding")?;
         let receipt = binding.receipt();
@@ -44,7 +51,6 @@ impl DraftInput<'_> {
                 && self.expected_root.0.contains(&binding.root_revision()),
             "Stock Writer source or conversation changed"
         );
-        let turn = writer::stage(self.operation, "source-capture");
         ensure!(
             ledger.expected(Namespace::Conversation, turn)?.0.is_empty(),
             "Stock Writer already started this submission"
@@ -233,6 +239,9 @@ pub(super) fn generate<M: LLMEngine>(
 }
 
 #[cfg(test)]
+mod circled_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::conversation::{target_source::tests::fixture, BindingReceipt, Record};
@@ -245,7 +254,7 @@ mod tests {
     const DIAGRAM: &[u8] =
         include_bytes!("../../../../tests/fixtures/writer-current-page-labeled-diagram.png");
 
-    fn bind(ledger: &Ledger, conversation: Uuid) -> Result<(SourceObservation, Uuid)> {
+    pub(super) fn bind(ledger: &Ledger, conversation: Uuid) -> Result<(SourceObservation, Uuid)> {
         let mut receipt: BindingReceipt =
             serde_json::from_slice(include_bytes!("../../../../tests/fixtures/binding-v1.json"))?;
         receipt.conversation = conversation;

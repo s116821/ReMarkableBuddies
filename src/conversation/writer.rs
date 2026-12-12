@@ -213,7 +213,21 @@ impl Ledger {
     ) -> Result<()> {
         crate::writer::validate_request(request)?;
         let (_, root) = self.live_root(conversation, Some(&expected))?;
-        let id = crate::writer::stage(exchange, "source-capture");
+        let evidence = crate::writer::stage(exchange, "source-evidence");
+        let saved = self
+            .store
+            .value(Namespace::Source, evidence)?
+            .context("stock Writer original absent")?;
+        let Record::Source(image) = Self::decode(&saved)? else {
+            bail!("stock Writer original is not image evidence")
+        };
+        let id = image.turn;
+        let circled = id == crate::writer::stage(exchange, "user");
+        ensure!(
+            image.conversation == conversation
+                && (circled || id == crate::writer::stage(exchange, "source-capture")),
+            "stock Writer original belongs to another submission"
+        );
         let head = self
             .store
             .value(Namespace::Conversation, id)?
@@ -228,8 +242,12 @@ impl Ledger {
                 && user.exchange == exchange
                 && user.role == Role::User
                 && user.mode == Mode::Writer
-                && user.outcome == Outcome::Prepared
-                && user.sources == [crate::writer::stage(exchange, "source-evidence")],
+                && (user.outcome == Outcome::Prepared
+                    || (circled
+                        && clarification.is_none()
+                        && user.outcome == Outcome::Interpreted
+                        && user.text.as_deref() == Some(request)))
+                && user.sources == [evidence],
             "stock Writer capture is no longer pending"
         );
         user.updated_ms = now;

@@ -145,19 +145,43 @@ pub fn run<E: LLMEngine>(
             personalization: &personalization,
             model_profile,
             owner: &owner,
-            deadline,
+            limits: StageLimits::with_reserves(deadline),
             accepted: None,
             installed_region: None,
         },
         &mut produced,
     )
 }
+
+pub(crate) struct StageLimits {
+    recognition: Instant,
+    work: Instant,
+}
+
+impl StageLimits {
+    /// Reserve time for generation and delivery in the five-minute Writer flow.
+    pub(crate) fn with_reserves(deadline: Instant) -> Self {
+        Self {
+            recognition: deadline - Duration::from_secs(150),
+            work: deadline - Duration::from_secs(60),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn shared(deadline: Instant) -> Self {
+        Self {
+            recognition: deadline,
+            work: deadline,
+        }
+    }
+}
+
 pub(crate) struct TargetRun<'a, 'store> {
     pub(crate) config: &'a Config,
     pub(crate) personalization: &'a crate::config::PersonalizationSnapshot,
     pub(crate) model_profile: &'a str,
     pub(crate) owner: &'a Owner<'store>,
-    pub(crate) deadline: Instant,
+    pub(crate) limits: StageLimits,
     pub(crate) accepted: Option<&'a Turn>,
     pub(crate) installed_region: Option<&'a target::InstalledRegionCapture>,
 }
@@ -174,7 +198,7 @@ pub(crate) fn run_owned<E: LLMEngine>(
         personalization,
         model_profile,
         owner,
-        deadline,
+        limits,
         accepted,
         installed_region,
     } = context;
@@ -237,7 +261,7 @@ pub(crate) fn run_owned<E: LLMEngine>(
         );
         let mut progress = || -> Result<()> {
             ensure!(
-                !canceled() && Instant::now() < deadline - Duration::from_secs(60),
+                !canceled() && Instant::now() < limits.work,
                 "target Writer expired"
             );
             frame.check(ledger)
@@ -301,14 +325,14 @@ pub(crate) fn run_owned<E: LLMEngine>(
         frame.acknowledge(ledger, &prepared)?;
         let mut progress = || -> Result<()> {
             ensure!(
-                !canceled() && Instant::now() < deadline - Duration::from_secs(60),
+                !canceled() && Instant::now() < limits.work,
                 "target Writer expired"
             );
             frame.check(ledger)
         };
         let document = ledger.target_document(&target)?;
         let (normalized, _) = {
-            let mut recognition = ModelStage::new(engine, deadline - Duration::from_secs(150));
+            let mut recognition = ModelStage::new(engine, limits.recognition);
             notebook::normalize_admitted(
                 document,
                 &admitted,
@@ -374,8 +398,8 @@ pub(crate) fn run_owned<E: LLMEngine>(
         // Writer's own preparation advances root and pins its exact regional source.
         // From this point its existing currentness guard owns root progression.
         let expected = frame.expected_root();
-        let mut canceled = || canceled() || Instant::now() >= deadline - Duration::from_secs(60);
-        let mut generation = ModelStage::new(engine, deadline - Duration::from_secs(60));
+        let mut canceled = || canceled() || Instant::now() >= limits.work;
+        let mut generation = ModelStage::new(engine, limits.work);
         Ok(super::run_owned_source(
             ledger,
             &mut generation,

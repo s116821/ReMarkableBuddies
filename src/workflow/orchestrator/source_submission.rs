@@ -4,10 +4,9 @@ use super::source_recognition::{
 };
 use super::{Dispatch, ModelContent, Orchestrator};
 use crate::{
-    conversation::{target, AttemptReason, ContextBudget, Outcome, ResidentSourceCapture},
+    conversation::{AttemptReason, ContextBudget, Outcome, ResidentSourceCapture},
     llm::LLMEngine,
     storage::Namespace,
-    writer,
 };
 use anyhow::{ensure, Context, Result};
 
@@ -235,48 +234,11 @@ impl<M: LLMEngine> Orchestrator<M> {
             );
         }
         ensure!(reply.len() <= 8192, "Source intent result exceeds bound");
-        let (mut intent, guidance) = parse_source_submission(&reply)?;
+        let (intent, guidance) = parse_source_submission(&reply)?;
         if interpret_reader && matches!(intent, SourceIntent::Reader { .. }) {
             progress(&mut self.workflow)?;
         } else {
             self.require_same_resident_source(deadline)?;
-        }
-        match &mut intent {
-            SourceIntent::WriterCurrentPage { request }
-            | SourceIntent::WriterWholeNotebook { request }
-            | SourceIntent::WriterExportCurrentPage { request, .. }
-            | SourceIntent::WriterExportWholeNotebook { request, .. }
-            | SourceIntent::ClarifyExport { request } => writer::validate_request(request)?,
-            SourceIntent::WriterCircled {
-                request, target, ..
-            }
-            | SourceIntent::WriterExportCircled {
-                request, target, ..
-            } => {
-                writer::validate_request(request)?;
-                let missing_target = || SourceIntent::MissingCircledTarget {
-                    request: request.clone(),
-                };
-                let Ok(candidate) = target.clone().canonicalize() else {
-                    return Ok((missing_target(), None));
-                };
-                if !matches!(candidate.understanding, target::Understanding::Interpreted)
-                    || !candidate.geometry.as_ref().is_some_and(|geometry| {
-                        geometry.components.len() == 1
-                            && geometry.components[0].iter().all(|point| {
-                                point
-                                    .iter()
-                                    .all(|edge| (1..target::geometry::SCALE).contains(edge))
-                            })
-                    })
-                {
-                    return Ok((missing_target(), None));
-                }
-                *target = candidate;
-            }
-            SourceIntent::Reader { .. }
-            | SourceIntent::Unresolved
-            | SourceIntent::MissingCircledTarget { .. } => {}
         }
         Ok((intent, guidance))
     }

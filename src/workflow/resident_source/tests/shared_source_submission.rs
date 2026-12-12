@@ -458,17 +458,32 @@ pub(in crate::workflow) fn diagram_draft_model(
     } else {
         PageVisual::Unreadable
     };
-    let model = SubmissionModel {
+    let model = routed_draft_model(png, Submission::PageVisual(case));
+    (model, case.request(), case.draft())
+}
+
+pub(in crate::workflow) fn circled_draft_model(png: &[u8]) -> impl crate::LLMEngine {
+    routed_draft_model(
+        png,
+        Submission::SaveRegion(
+            RegionAction::Review,
+            RegionShape::Left,
+            INITIAL_CIRCLED_SAVE,
+        ),
+    )
+}
+
+fn routed_draft_model(png: &[u8], submission: Submission) -> SubmissionModel {
+    SubmissionModel {
         guidance: None,
-        submission: Submission::PageVisual(case),
+        submission,
         last_visible_text: None,
         expect_reopened_history: false,
         steps: Rc::new(Cell::new(1)),
         source: Rc::new(RefCell::new(Some(STANDARD.encode(png)))),
         images: vec![],
         text: vec![],
-    };
-    (model, case.request(), case.draft())
+    }
 }
 
 impl crate::LLMEngine for SubmissionModel {
