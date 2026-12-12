@@ -23,6 +23,7 @@ use crate::{
 use anyhow::{bail, ensure, Result};
 pub(crate) use followup_research::FollowupResearch;
 use std::sync::Arc;
+const CHOOSE_DRAFT: &str = "Which draft should I export?";
 pub use typed_reader::TypedReplyDelivery;
 
 /// The original editor visit ended in the same live session. Detecting this
@@ -78,7 +79,7 @@ pub struct Dispatch<'a> {
     regional_writer_model: Option<String>,
     input_events: std::collections::BTreeSet<Uuid>,
     #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
-    pub(super) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
+    pub(crate) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
 }
 
 enum ReaderInput<'a> {
@@ -256,7 +257,7 @@ impl<'a> Dispatch<'a> {
         ensure!(self.admits(Mode::Writer, true), "Writer export disabled");
         admitted.check(ledger, observe)?;
         let Some(request @ Request::ExportDraft { .. }) = request else {
-            return Ok(ExportDecision::Clarify("Which draft should I export?"));
+            return Ok(ExportDecision::Clarify(CHOOSE_DRAFT));
         };
         ensure!(
             request.conversation() == admitted.conversation

@@ -14,6 +14,8 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::time::{Duration, Instant};
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+mod reviewed_note;
 
 /// Whether the original conversation page confirmed an answer write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +177,19 @@ impl Dispatch<'_> {
         } else {
             None
         };
+
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if composer_bound && reviewed_note::is_save_command(text) {
+            return reviewed_note::save(
+                self,
+                ledger,
+                &scope,
+                &submitted,
+                binding_head,
+                shown,
+                page,
+            );
+        }
 
         let received = match self.receive_reader(
             ledger,
