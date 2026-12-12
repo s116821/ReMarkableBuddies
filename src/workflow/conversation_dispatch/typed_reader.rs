@@ -195,16 +195,12 @@ impl Dispatch<'_> {
                     preference,
                     refine,
                 } = *writer;
-                let memory = self
-                    .memory
-                    .as_deref()
-                    .map(|memory| memory as &dyn crate::memory::Provider);
                 let reply = writer::run_submitted(
                     ledger,
                     engine,
                     (&submission, refine),
                     history,
-                    (&preference, memory),
+                    (&preference, self.memory.as_deref()),
                     deadline,
                     &mut || {
                         scope
@@ -255,6 +251,7 @@ impl Dispatch<'_> {
                             .first()
                             .context("disabled module reply revision absent")?,
                     ),
+                    notebook_user_revision: None,
                     text: text.into(),
                     failed: true,
                 };
@@ -509,11 +506,17 @@ impl RequestScope {
                 crate::conversation_feedback::refinement_notice_id(self.operation),
             ]
             .contains(&reply.head.0);
+        let prepared_user = match reply.notebook_user_revision {
+            Some(expected) => revision.revision_id == expected,
+            None => revision.parents.contains(&submitted.turn_revision()),
+        };
         ensure!(
             (notice && revision.revision_id == submitted.turn_revision())
-                || (revision.parents.contains(&submitted.turn_revision())
+                || (prepared_user
                     && matches!(Ledger::decode(&revision)?, Record::Turn(turn)
-                    if turn.mode == Mode::Writer && turn.exchange == self.operation
+                    if turn.id == user.id && turn.conversation == user.conversation
+                    && turn.role == Role::User && turn.mode == Mode::Writer
+                    && turn.exchange == self.operation && turn.sequence == user.sequence
                     && turn.text == user.text)),
             "submitted Writer turn changed"
         );

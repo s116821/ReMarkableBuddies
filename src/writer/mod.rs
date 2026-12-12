@@ -595,8 +595,15 @@ pub(crate) const CONVERSATION_SOURCE: &str = "writer-bound-conversation-v1";
 pub(crate) struct SubmittedReply {
     pub(crate) root: Uuid,
     pub(crate) head: (Uuid, Uuid),
+    pub(crate) notebook_user_revision: Option<Uuid>,
     pub(crate) text: String,
     pub(crate) failed: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SubmittedRefinement {
+    Inline(Uuid),
+    Notebook(Uuid),
 }
 
 pub(crate) fn latest_draft_id(
@@ -627,30 +634,28 @@ fn latest_draft(records: &[Record], before: Option<u64>) -> Option<&Turn> {
 pub(crate) fn submitted_refinement(
     ledger: &Ledger,
     user: &Turn,
-) -> Result<std::result::Result<Uuid, &'static str>> {
-    use crate::conversation_feedback::{MISSING_DRAFT, WHOLE_NOTEBOOK_DRAFT};
-
+) -> Result<Option<SubmittedRefinement>> {
     let records = ledger.inspect(user.conversation, false)?;
     let Some(draft) = latest_draft(&records, Some(user.sequence)) else {
-        return Ok(Err(MISSING_DRAFT));
+        return Ok(None);
     };
     if records.iter().any(|record| {
         matches!(record, Record::ArchivedNormalizedSource(archive)
             if draft.sources == [archive.id] && archive.conversation == user.conversation)
     }) {
-        return Ok(Err(WHOLE_NOTEBOOK_DRAFT));
+        return Ok(Some(SubmittedRefinement::Notebook(draft.id)));
     }
-    Ok(Ok(draft.id))
+    Ok(Some(SubmittedRefinement::Inline(draft.id)))
 }
 
 pub(crate) fn run_submitted(
     ledger: &Ledger,
     engine: &mut dyn LLMEngine,
-    (submitted, refine): (&SubmittedUser, Option<Uuid>),
+    (submitted, refine): (&SubmittedUser, Option<SubmittedRefinement>),
     history: crate::conversation::ContextView,
     (personalization, memory): (
         &PersonalizationSnapshot,
-        Option<&dyn crate::memory::Provider>,
+        Option<&crate::memory::LocalMemory>,
     ),
     deadline: Instant,
     canceled: &mut dyn FnMut() -> bool,
@@ -667,7 +672,17 @@ pub(crate) fn run_submitted(
         .text
         .clone()
         .context("Writer composer request absent")?;
-    let request = if let Some(draft) = refine {
+    if let Some(SubmittedRefinement::Notebook(draft)) = refine {
+        return notebook::command::refine_submitted(
+            ledger,
+            engine,
+            (submitted, draft),
+            (&history, personalization, memory),
+            (&owner, deadline),
+            canceled,
+        );
+    }
+    let request = if let Some(SubmittedRefinement::Inline(draft)) = refine {
         Request::Refine {
             conversation: user.conversation,
             operation: user.exchange,
@@ -709,7 +724,7 @@ pub(crate) fn run_submitted(
         &request,
         ReceivingPreferences {
             personalization,
-            memory,
+            memory: memory.map(|provider| provider as &dyn crate::memory::Provider),
         },
         canceled,
         OwnedRun {
@@ -736,6 +751,7 @@ pub(crate) fn run_submitted(
                 .first()
                 .context("Submitted Writer root absent")?,
             head: (id, selection.draft_revision()),
+            notebook_user_revision: None,
             text: draft.text.context("Submitted Writer draft text absent")?,
             failed: false,
         });
@@ -777,6 +793,7 @@ pub(crate) fn run_submitted(
     Ok(SubmittedReply {
         root: acknowledgment.applied_root_revision,
         head: (id, saved.revision_id),
+        notebook_user_revision: None,
         text: message.into(),
         failed: true,
     })

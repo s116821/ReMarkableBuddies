@@ -72,15 +72,37 @@ impl FrozenNotebookPayloads {
         reducer_images: crate::conversation::receiving::images::Images,
         memory: Option<crate::memory::receiving::OrdinarySnapshot>,
     ) -> Result<Self> {
-        Self::new_with_memory_part(
+        Self::freeze(
             source,
             archive,
             context,
             reducer_images,
             memory
                 .as_ref()
-                .and_then(|snapshot| snapshot.part())
+                .and_then(|state| state.part())
                 .map(str::to_owned),
+            false,
+        )
+    }
+
+    /// Only the bound composer receiver supplies its already admitted prior turns.
+    pub(super) fn new_with_bound_history(
+        source: &ValidatedNotebook,
+        archive: &ArchivedNormalizedSource,
+        context: PayloadContext<'_>,
+        reducer_images: crate::conversation::receiving::images::Images,
+        memory: Option<crate::memory::receiving::OrdinarySnapshot>,
+    ) -> Result<Self> {
+        Self::freeze(
+            source,
+            archive,
+            context,
+            reducer_images,
+            memory
+                .as_ref()
+                .and_then(|state| state.part())
+                .map(str::to_owned),
+            true,
         )
     }
 
@@ -90,6 +112,17 @@ impl FrozenNotebookPayloads {
         context: PayloadContext<'_>,
         reducer_images: crate::conversation::receiving::images::Images,
         memory: Option<String>,
+    ) -> Result<Self> {
+        Self::freeze(source, archive, context, reducer_images, memory, false)
+    }
+
+    fn freeze(
+        source: &ValidatedNotebook,
+        archive: &ArchivedNormalizedSource,
+        context: PayloadContext<'_>,
+        reducer_images: crate::conversation::receiving::images::Images,
+        memory: Option<String>,
+        bound_history: bool,
     ) -> Result<Self> {
         archive.validate_bytes(source.canonical_bytes())?;
         ensure!(
@@ -105,7 +138,16 @@ impl FrozenNotebookPayloads {
                     .history
                     .iter()
                     .all(|t| t.conversation == archive.conversation
-                        && matches!(t.outcome, Outcome::Completed | Outcome::Interpreted)),
+                        && (matches!(t.outcome, Outcome::Completed | Outcome::Interpreted)
+                            || (bound_history
+                                && t.mode == crate::conversation::Mode::Reader
+                                && t.role == crate::conversation::Role::Assistant
+                                && matches!(
+                                    t.outcome,
+                                    Outcome::Generated
+                                        | Outcome::AwaitingPage { .. }
+                                        | Outcome::ReconcileRequired
+                                )))),
             "notebook history selection required"
         );
         let coverage = source.coverage(&archive.selection, context.max_model_calls)?;

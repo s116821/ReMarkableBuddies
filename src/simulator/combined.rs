@@ -2599,7 +2599,8 @@ pub(crate) fn submit_modeled_note(
     let writer_input = model
         .0
         .seen
-        .get(1)
+        .last()
+        .filter(|_| model.0.seen.len() > 1)
         .map(|(parts, _)| {
             Ok::<Value, anyhow::Error>(serde_json::from_str(
                 parts.last().context("Writer frame absent")?,
@@ -2758,8 +2759,9 @@ fn typed_writer_refinement_cleanup_accepts_only_settled_lineage() -> Result<()> 
 
 #[cfg(target_os = "linux")]
 #[test]
-fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> Result<()> {
+fn typed_writer_refines_the_latest_archived_notebook_draft_after_reopen() -> Result<()> {
     use super::exchange_history::seed_conversation;
+    use crate::workflow::conversation_dispatch::TypedReplyDelivery;
     use crate::{
         conversation::TextScope,
         retrieval::{NormalizedDocument, SourceFormat, SourceUnit},
@@ -2767,6 +2769,8 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
     };
     use anyhow::Context as _;
 
+    const REQUEST: &str = "  Make that note shorter.  ";
+    const REFINEMENT: &str = "# Force\n\n10 N.";
     let files = SimulatorLedger::new();
     let ledger = files.open()?;
     let (conversation, owner, ..) = seed_conversation(&ledger, 1)?;
@@ -2802,7 +2806,7 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
         document_file: files.0.join("unused-frozen-input.json"),
         document_sha256: fingerprint,
         selection: TextScope::SuppliedNotebook,
-        guidance: None,
+        guidance: Some("Retain the original measurement.".into()),
         max_model_calls: 2,
         history_range: None,
     }));
@@ -2836,21 +2840,68 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
         .draft
         .context("archived notebook draft absent")?;
     drop(generated);
+    let original = ledger.writer_turn(latest, conversation)?;
+    let source = original.sources[0];
+    let archive = ledger
+        .store()
+        .value(Namespace::Source, source)?
+        .context("saved notebook archive absent")?;
+    let Record::ArchivedNormalizedSource(archived) = Ledger::decode(&archive)? else {
+        anyhow::bail!("saved notebook source is not an archive");
+    };
+    let canonical = archived.load(ledger.store())?.canonical_bytes().to_vec();
+    drop(ledger);
+    let ledger = files.open()?;
 
     let note = submit_modeled_note(
         &ledger,
         conversation,
-        owner,
-        "Make that note shorter.",
-        &[r#"{"kind":"conversation-refinement"}"#],
+        owner.clone(),
+        REQUEST,
+        &[
+            r#"{"kind":"conversation-refinement"}"#,
+            "Force = 10 N. (page 1).",
+            REFINEMENT,
+        ],
     )?;
-    let message = crate::conversation_feedback::WHOLE_NOTEBOOK_DRAFT;
-    assert_eq!(note.delivery.unwrap_err().to_string(), message);
-    assert_eq!(note.visible, message);
+    assert_eq!(note.delivery?, TypedReplyDelivery::Confirmed);
+    assert_eq!(note.visible, "Force\n\n10 N.");
+    let input = note.writer_input.context("notebook reducer input absent")?;
+    assert_eq!(input["request"], REQUEST);
+    assert_eq!(input["selected_draft"], original.text.as_deref().unwrap());
+    assert_eq!(input["source_provenance"]["archive_id"], json!(source));
     assert_eq!(
-        writer::latest_draft_id(&ledger, conversation, None)?,
-        Some(latest)
+        input["source_provenance"]["selection"],
+        json!(TextScope::SuppliedNotebook)
     );
+    assert_eq!(
+        input["explicit_guidance"],
+        "Retain the original measurement."
+    );
+    assert!(input["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|turn| turn["text"] != REQUEST));
+
+    let failed = submit_modeled_note(
+        &ledger,
+        conversation,
+        owner,
+        "Polish that original notebook note.",
+        &[
+            r#"{"kind":"conversation-refinement"}"#,
+            TYPED_WRITER_REFUSAL,
+        ],
+    )?;
+    assert!(failed.delivery.is_err());
+    assert_eq!(
+        failed.visible,
+        crate::conversation_feedback::draft_failure_message()
+    );
+    drop(ledger);
+
+    let ledger = files.open()?;
     let records = ledger.inspect(conversation, false)?;
     assert!(!records
         .iter()
@@ -2865,13 +2916,64 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
                 _ => None,
             })
             .collect::<std::collections::BTreeSet<_>>(),
-        [earlier, latest].into(),
+        [earlier, latest, writer::stage(note.operation, "draft")].into(),
     );
+    let exchange = |operation| {
+        records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.exchange == operation => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let turns = exchange(note.operation);
+    let [user, draft] = turns.as_slice() else {
+        anyhow::bail!("notebook refinement did not keep one user and one draft");
+    };
+    assert_eq!(user.id, writer::stage(note.operation, "composer-user"));
+    assert_eq!(user.role, Role::User);
+    assert_eq!(user.text.as_deref(), Some(REQUEST));
+    assert_eq!(user.correction_of, Some(latest));
+    assert_eq!(user.sources, [source]);
+    assert_eq!(draft.sources, [source]);
+    assert_eq!(draft.text.as_deref(), Some(REFINEMENT));
+    assert_eq!(draft.outcome, Outcome::Generated);
+    assert!(draft.completion.is_none());
+    assert_eq!(ledger.writer_turn(latest, conversation)?, original);
+    let failure = exchange(failed.operation);
+    let [failed_user, feedback] = failure.as_slice() else {
+        anyhow::bail!("failed notebook refinement lost the original user or feedback");
+    };
+    assert_eq!(
+        failed_user.id,
+        writer::stage(failed.operation, "composer-user")
+    );
+    assert_eq!(failed_user.correction_of, Some(draft.id));
+    assert_eq!(feedback.outcome, Outcome::Failed);
+    assert_eq!(feedback.sources, [source]);
+    let retained = ledger
+        .store()
+        .value(Namespace::Source, source)?
+        .context("archive lost after refinement")?;
+    assert_eq!(retained.payload, archive.payload);
+    assert_eq!(archived.load(ledger.store())?.canonical_bytes(), canonical);
+    let published = records
+        .iter()
+        .find_map(|record| match record {
+            Record::NotebookPlan(plan) if plan.operation == note.operation => Some(plan),
+            _ => None,
+        })
+        .context("notebook refinement plan absent")?;
+    assert_eq!(published.archive_id, source);
+    assert_eq!(published.prior.as_ref().map(|prior| prior.0), Some(latest));
+    let prep = writer::stage(note.operation, "prepare-composer-notebook");
     assert!(records
         .iter()
-        .any(|record| matches!(record, Record::Turn(turn)
-        if turn.exchange == note.operation && turn.role == Role::User
-            && turn.text.as_deref() == Some("Make that note shorter."))));
+        .any(|record| matches!(record, Record::Receipt(receipt)
+        if receipt.acknowledgment.operation == prep
+            && receipt.acknowledgment.records.contains(&user.id)
+            && receipt.acknowledgment.records.contains(&published.id))));
     Ok(())
 }
 
