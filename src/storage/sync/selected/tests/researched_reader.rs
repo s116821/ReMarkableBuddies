@@ -64,6 +64,8 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
     enum Answer {
         Valid,
         Refused,
+        Long,
+        Math,
         Invalid(&'static str),
     }
 
@@ -123,6 +125,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 1 => match self.recognition {
                     Answer::Valid => Ok("QUESTION: What is the alpha acceleration convention?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
                     Answer::Refused => Err(crate::llm::ProviderRefused.into()),
+                    Answer::Long | Answer::Math => unreachable!("fixture recognition variant"),
                     Answer::Invalid(raw) => Ok(raw.into()),
                 },
                 2 => {
@@ -131,6 +134,8 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     }
                     match self.answer {
                         Answer::Valid => Ok("ANSWER: Use the alpha convention.".into()),
+                        Answer::Long => Ok(format!("ANSWER: {}", "a".repeat(513))),
+                        Answer::Math => Ok("ANSWER: 2 × 3 = 6.".into()),
                         Answer::Refused => Err(crate::llm::ProviderRefused.into()),
                         Answer::Invalid(raw) => Ok(raw.into()),
                     }
@@ -143,6 +148,8 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
     use crate::conversation::AttemptReason;
     for (enabled, stale, foreign, recognition, answer) in [
         (true, false, false, Answer::Valid, Answer::Valid),
+        (true, false, false, Answer::Valid, Answer::Long),
+        (true, false, false, Answer::Valid, Answer::Math),
         (false, false, false, Answer::Valid, Answer::Valid),
         (true, true, false, Answer::Valid, Answer::Valid),
         (true, false, true, Answer::Valid, Answer::Valid),
@@ -183,10 +190,14 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             files::atomic_json(&setup.path, &saved)?;
         }
         let before = setup.snapshot().token;
-        let settle_reused = enabled
+        let stage_reused = enabled
             && !stale
             && !foreign
-            && matches!((recognition, answer), (Answer::Valid, Answer::Valid));
+            && matches!(
+                (recognition, answer),
+                (Answer::Valid, Answer::Valid | Answer::Long | Answer::Math)
+            );
+        let settle_reused = stage_reused && matches!(answer, Answer::Valid);
         let document = setup.f.document;
         let source = Uuid::new_v4();
         let target = Uuid::new_v4();
@@ -244,7 +255,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 receipt,
                 &mut model,
                 &mut || Ok(()),
-                settle_reused,
+                stage_reused,
             )
         });
         if foreign {
@@ -277,7 +288,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             recognized.then_some("What is the alpha acceleration convention?")
         );
         let failure = match if recognized { answer } else { recognition } {
-            Answer::Valid => None,
+            Answer::Valid | Answer::Long | Answer::Math => None,
             Answer::Refused => Some((
                 AttemptReason::ProviderFailure,
                 "The response service could not complete this request.",
@@ -339,10 +350,18 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     }
                 );
             }
+            let expected = match answer {
+                Answer::Long => "a".repeat(513),
+                Answer::Math => "2 × 3 = 6.".into(),
+                _ => "Use the alpha convention.".into(),
+            };
             assert!(reply
                 .text
                 .as_deref()
-                .is_some_and(|text| text.ends_with("Use the alpha convention.")));
+                .is_some_and(|text| text.ends_with(&expected)));
+            if stage_reused && !settle_reused {
+                assert!(reply.completion.is_none());
+            }
         }
     }
     Ok(())

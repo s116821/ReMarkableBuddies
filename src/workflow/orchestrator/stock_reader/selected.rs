@@ -558,9 +558,6 @@ fn answer<M: LLMEngine>(
     } else {
         None
     };
-    if staged.is_none() {
-        attempt.defer_selected_stock_answer()?;
-    }
     let answer = compose_answer(
         ledger,
         engine,
@@ -574,6 +571,11 @@ fn answer<M: LLMEngine>(
             opened.history.as_deref(),
         ),
         provider,
+        |text| {
+            staged
+                .as_ref()
+                .is_some_and(|(output, _)| output.keyboard.supports_text(text))
+        },
         &mut || {
             workflow.check_request_progress()?;
             notebook.check_session(&opened.selection.session)
@@ -581,7 +583,7 @@ fn answer<M: LLMEngine>(
     )?;
     if let Some((mut output, prefix)) = staged {
         let display = match answer {
-            StockAnswer::Generated(answer) => finish_page(
+            StockAnswer::Generated { tail, notice } => finish_page(
                 workflow,
                 &target,
                 input,
@@ -589,7 +591,7 @@ fn answer<M: LLMEngine>(
                 &opened.binding,
                 output,
                 &prefix,
-                &answer,
+                (&tail, notice),
             ),
             StockAnswer::Failed(failed) => (|| {
                 ensure!(
@@ -771,7 +773,7 @@ fn pin_stock_feedback<'a>(
 }
 
 enum StockAnswer {
-    Generated(String),
+    Generated { tail: String, notice: bool },
     Failed(FailureReply),
 }
 
@@ -785,6 +787,7 @@ fn compose_answer<M: LLMEngine>(
     images: &[String],
     (document, preference, history): (Uuid, &crate::config::PersonalizationSnapshot, Option<&str>),
     provider: Option<&dyn crate::memory::Provider>,
+    supports: impl FnOnce(&str) -> bool,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<StockAnswer> {
     let memory = provider
@@ -848,9 +851,13 @@ fn compose_answer<M: LLMEngine>(
         return Ok(StockAnswer::Failed(failed));
     }
     let answer = answer?;
-    let text = Workflow::with_source_description(answer.clone(), reading.about.as_deref());
+    let (tail, notice) = stock_answer_tail(&answer, supports);
+    if notice {
+        attempt.defer_selected_stock_answer()?;
+    }
+    let text = Workflow::with_source_description(answer, reading.about.as_deref());
     attempt.generated_with_memory(ledger, text, memory)?;
-    Ok(StockAnswer::Generated(answer))
+    Ok(StockAnswer::Generated { tail, notice })
 }
 
 fn stage_question(
@@ -924,21 +931,31 @@ fn finish_page(
     binding: &SelectedBindingCandidate,
     mut output: StockWrite,
     prefix: &str,
-    answer: &str,
+    (tail, notice): (&str, bool),
 ) -> Result<()> {
     use crate::workflow::resident_source::SelectedFirstOutputTarget;
     let selected = attempt.selected_first_answer()?;
     let end = selected
         .output_deadline()?
         .min(Instant::now() + SAVE_BUDGET);
-    let tail = format_answer_after_question(answer);
     let full = format!("{prefix}{tail}");
-    output.check_text(&tail)?;
+    output.check_text(tail)?;
     let previous = target.previous()?;
     let before = output.wait_for_text(target, previous.as_ref(), prefix, end, &mut || {
         workflow.check_request_progress()?;
         confirm_stock(target.notebook, target.opened, input)
     })?;
+    if notice {
+        let pin = selected.pin_stock_answer_notice()?;
+        confirm_stock(target.notebook, target.opened, input)?;
+        output.write(workflow, target, input, tail, Some(&before))?;
+        drop(pin);
+        output.wait_for_text(target, previous.as_ref(), &full, end, &mut || {
+            workflow.check_request_progress()?;
+            confirm_stock(target.notebook, target.opened, input)
+        })?;
+        return Ok(());
+    }
     let (proof, procedure) = if target.inserted {
         (
             SelectedFirstOutputTarget::for_stock(binding, target.opened)?,
@@ -952,7 +969,7 @@ fn finish_page(
     };
     let (pin, pending) = selected.start_first_output(binding, &proof)?;
     confirm_stock(target.notebook, target.opened, input)?;
-    output.write(workflow, target, input, &tail, Some(&before))?;
+    output.write(workflow, target, input, tail, Some(&before))?;
     let saved = output.wait_for_text(target, previous.as_ref(), &full, end, &mut || {
         workflow.check_request_progress()?;
         confirm_stock(target.notebook, target.opened, input)
@@ -982,7 +999,7 @@ pub(crate) fn run_selected_stock_fixture(
     receipt: BindingReceipt,
     engine: &mut impl LLMEngine,
     validate_handoff: &mut dyn FnMut() -> Result<()>,
-    settle_reused: bool,
+    stage_reused: bool,
 ) -> Result<()> {
     let store = reader.writer_store().clone();
     let ledger = Ledger::new(store);
@@ -1082,7 +1099,7 @@ pub(crate) fn run_selected_stock_fixture(
             anyhow::bail!("fixture did not recognize a question with a target")
         }
     };
-    if settle_reused {
+    if stage_reused {
         use crate::workflow::resident_source::SelectedFirstOutputTarget;
         let display = SelectedFirstOutputTarget::for_reused_stock(
             &binding,
@@ -1094,10 +1111,8 @@ pub(crate) fn run_selected_stock_fixture(
             .start_first_question(&binding, &display)?;
         drop(pin);
         attempt.accept_selected_first_question(token)?;
-    } else {
-        attempt.defer_selected_stock_answer()?;
     }
-    compose_answer(
+    let answer = compose_answer(
         &ledger,
         engine,
         &mut attempt,
@@ -1106,9 +1121,21 @@ pub(crate) fn run_selected_stock_fixture(
         &images,
         (source.document, &preference, None),
         provider.as_deref(),
+        |tail| stage_reused && tail.is_ascii(),
         &mut || Ok(()),
     )?;
-    if settle_reused {
+    if stage_reused {
+        if let StockAnswer::Generated { tail, notice: true } = &answer {
+            assert_eq!(
+                *tail,
+                format_answer_after_question(
+                    crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+                )
+            );
+            let pin = attempt.selected_first_answer()?.pin_stock_answer_notice()?;
+            drop(pin);
+            return Ok(());
+        }
         use crate::workflow::resident_source::SelectedFirstOutputTarget;
         let prewrite = SelectedFirstOutputTarget::for_reused_stock(
             &binding,
