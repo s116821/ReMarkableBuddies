@@ -277,44 +277,58 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
         })
         .unwrap();
     };
-    let export =
-        |journal: &SelectedNoteExport<'_>, supersede: bool, observed: &mut ExportObservation| {
-            let mut after_admission = |phase: ExportPhase, ledger: &Ledger| {
-                if !matches!(phase, ExportPhase::AfterAdmission) {
-                    return;
-                }
-                assert_eq!(api.count("POST"), 0);
-                assert_eq!(
-                    ledger
-                        .export_association(conversation, association)
-                        .unwrap()
-                        .unwrap()
-                        .outcome,
-                    Outcome::Prepared
-                );
-                if supersede {
-                    fixture.change(Change::Source);
-                }
-                step_worker();
-            };
-            let mut control = ExportControl {
-                input: None,
-                guard: None,
-                selected: Some(journal),
-                observation: observed,
-                event: &mut after_admission,
-                deadline: Some(journal.deadline()),
-            };
-            runtime.block_on(destination.export_owned(
-                &ledger,
-                journal.note(),
-                canceled.clone(),
-                &owner,
-                Some(&mut control),
-            ))
+    let export = |journal: &SelectedNoteExport<'_>,
+                  supersede: bool,
+                  observed: &mut ExportObservation| {
+        let started = Instant::now();
+        let mut phases = Vec::new();
+        let mut after_admission = |phase: ExportPhase, ledger: &Ledger| {
+            phases.push((phase, started.elapsed()));
+            if !matches!(phase, ExportPhase::AfterAdmission) {
+                return;
+            }
+            assert_eq!(api.count("POST"), 0);
+            assert_eq!(
+                ledger
+                    .export_association(conversation, association)
+                    .unwrap()
+                    .unwrap()
+                    .outcome,
+                Outcome::Prepared
+            );
+            if supersede {
+                fixture.change(Change::Source);
+            }
+            step_worker();
+            phases.push((phase, started.elapsed()));
         };
+        let mut control = ExportControl {
+            input: None,
+            guard: None,
+            selected: Some(journal),
+            observation: observed,
+            event: &mut after_admission,
+            deadline: Some(journal.deadline()),
+        };
+        let report = runtime.block_on(destination.export_owned(
+            &ledger,
+            journal.note(),
+            canceled.clone(),
+            &owner,
+            Some(&mut control),
+        ));
+        eprintln!(
+                "selected export: backend={backend}, superseded={supersede}, lose_ack={lose_ack}, report={report:?}, phases (including Worker completion)={phases:?}, elapsed={:?}, destination_polled={}, selection_changed={}, no_send_recorded={:?}",
+                started.elapsed(), observed.destination_polled, observed.selection_changed,
+                observed.no_send_recorded,
+            );
+        report
+    };
     let report = export(&journal, superseded, &mut observed);
-    assert_eq!(observed.write_polled, !superseded);
+    assert_eq!(
+        observed.write_polled, !superseded,
+        "export report: {report:?}"
+    );
     assert_eq!(observed.destination_polled, !superseded);
     assert_eq!(api.count("POST"), usize::from(!superseded));
     let persisted = ledger
