@@ -29,15 +29,28 @@ pub(in crate::workflow) struct BoundReading {
 }
 
 pub(in crate::workflow) enum BoundAnalysis {
-    Answer(AnalysisResult),
-    MarkedOnly { question: String, region: [i32; 4] },
+    Answer {
+        reading: AnalysisResult,
+        marked_region: Option<[i32; 4]>,
+    },
+    MarkedOnly {
+        question: String,
+        region: [i32; 4],
+    },
 }
 
 impl BoundAnalysis {
     pub(in crate::workflow) fn question(&self) -> &str {
         match self {
-            Self::Answer(result) => &result.question,
+            Self::Answer { reading, .. } => &reading.question,
             Self::MarkedOnly { question, .. } => question,
+        }
+    }
+
+    pub(in crate::workflow) fn marked_region(&self) -> Option<[i32; 4]> {
+        match self {
+            Self::Answer { marked_region, .. } => *marked_region,
+            Self::MarkedOnly { region, .. } => Some(*region),
         }
     }
 }

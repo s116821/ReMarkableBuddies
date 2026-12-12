@@ -617,7 +617,7 @@ fn answer<M: LLMEngine>(
         mut heading,
     } = display;
     let (reading, intent) = match interpretation {
-        StockRecognition::Read(BoundAnalysis::Answer(reading), intent) => (reading, intent),
+        StockRecognition::Read(BoundAnalysis::Answer { reading, .. }, intent) => (reading, intent),
         StockRecognition::Read(BoundAnalysis::MarkedOnly { .. }, _) => {
             let failure = attempt
                 .selected_first_answer()?
@@ -869,19 +869,16 @@ fn recognize_for_display<M: LLMEngine>(
     engine.clear_content();
     match response.and_then(|raw| stock_interpretation::<M>(&raw)) {
         Ok((interpretation, intent)) => {
-            match &interpretation {
-                BoundAnalysis::Answer(reading) => {
-                    attempt.interpret_with_selection(ledger, &reading.question, None)?;
-                }
-                BoundAnalysis::MarkedOnly { question, region } => {
-                    let overview = images
-                        .first()
-                        .context("stock recognition overview absent")?;
-                    let overview = crate::conversation::StockMarkedOverview::from_png(
-                        STANDARD.decode(overview)?,
-                    )?;
-                    attempt.interpret_selected_marked(question, *region, Some(overview))?;
-                }
+            let question = interpretation.question();
+            if let Some(region) = interpretation.marked_region() {
+                let overview = images
+                    .first()
+                    .context("stock recognition overview absent")?;
+                let overview =
+                    crate::conversation::StockMarkedOverview::from_png(STANDARD.decode(overview)?)?;
+                attempt.interpret_selected_marked(question, region, Some(overview))?;
+            } else {
+                attempt.interpret_with_selection(ledger, question, None)?;
             }
             Ok(StockRecognition::Read(interpretation, intent))
         }
@@ -1404,7 +1401,7 @@ pub(crate) fn run_selected_stock_fixture(
     )
     .context("recognize stock fixture question")?
     {
-        StockRecognition::Read(BoundAnalysis::Answer(reading), intent) => (reading, intent),
+        StockRecognition::Read(BoundAnalysis::Answer { reading, .. }, intent) => (reading, intent),
         StockRecognition::Failed(failure) => {
             assert!(failure.locally_owned_binding);
             assert!(failure.question.is_none());

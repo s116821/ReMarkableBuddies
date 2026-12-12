@@ -94,12 +94,24 @@ fn stock_fixture_binding(
 #[cfg(feature = "installed-resident-output")]
 #[test]
 fn selected_stock_reader_retains_the_marked_region_on_reopen() -> Result<()> {
+    check_selected_stock_marked_question(false)
+}
+
+#[cfg(feature = "installed-resident-output")]
+#[test]
+fn selected_stock_reader_retains_the_answerable_marked_region_on_reopen() -> Result<()> {
+    check_selected_stock_marked_question(true)
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn check_selected_stock_marked_question(answerable: bool) -> Result<()> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
 
     const QUESTION: &str = "G? unc. here";
+    const ANSWER: &str = "Use the alpha convention.";
 
-    #[derive(Default)]
     struct Marked {
+        answerable: bool,
         handoffs: usize,
         overview: Option<String>,
     }
@@ -126,14 +138,26 @@ fn selected_stock_reader_retains_the_marked_region_on_reopen() -> Result<()> {
             progress()?;
             handoff(&mut || {
                 self.handoffs += 1;
-                assert_eq!(
-                    self.handoffs, 1,
-                    "marked-only question called the answer model"
-                );
+                assert!(self.handoffs <= if self.answerable { 2 } else { 1 });
                 assert!(self.overview.is_some());
                 Ok(())
             })?;
-            Ok(format!("QUESTION: {QUESTION}\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\n---\nANSWER: NONE"))
+            if self.handoffs == 2 {
+                return Ok(format!("ANSWER: {ANSWER}"));
+            }
+            let header = format!("QUESTION: {QUESTION}\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present");
+            if self.answerable {
+                Ok(format!(
+                    r#"{header}
+SELECTION_CENTER: 36,25
+SELECTION_SUBJECT: acceleration
+REQUEST_WEB_JSON: {{"version":1,"intent":"no-restriction"}}
+---
+ANSWER: Deferred"#
+                ))
+            } else {
+                Ok(format!("{header}\n---\nANSWER: NONE"))
+            }
         }
     }
 
@@ -153,7 +177,11 @@ fn selected_stock_reader_retains_the_marked_region_on_reopen() -> Result<()> {
         f.binding.clone(),
         |_| panic!("stock marked Reader fixture requires no activation transport"),
     )?;
-    let mut model = Marked::default();
+    let mut model = Marked {
+        answerable,
+        handoffs: 0,
+        overview: None,
+    };
     crate::workflow::run_selected_stock_fixture(
         setup.reader.clone(),
         policy,
@@ -163,7 +191,7 @@ fn selected_stock_reader_retains_the_marked_region_on_reopen() -> Result<()> {
         &mut || Ok(()),
         false,
     )?;
-    assert_eq!(model.handoffs, 1);
+    assert_eq!(model.handoffs, if answerable { 2 } else { 1 });
     let sent_overview = STANDARD.decode(model.overview.context("model overview missing")?)?;
 
     let Setup { f, reader, .. } = setup;
@@ -183,6 +211,15 @@ fn selected_stock_reader_retains_the_marked_region_on_reopen() -> Result<()> {
         })
         .context("stock interpreted question missing")?;
     assert_eq!(user.text.as_deref(), Some(QUESTION));
+    if answerable {
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Turn(answer)
+            if answer.role == crate::conversation::Role::Assistant
+            && answer.exchange == user.exchange && answer.sequence > user.sequence
+            && matches!(answer.outcome, Outcome::AwaitingPage { .. } | Outcome::Generated)
+            && answer.text.as_deref().is_some_and(|text| text.ends_with(ANSWER)))));
+    }
     let capture = records
         .iter()
         .find_map(|record| match record {
