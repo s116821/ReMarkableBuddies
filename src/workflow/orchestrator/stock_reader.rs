@@ -251,6 +251,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         handwriting: Option<&crate::handwriting::runtime::Capture>,
         history: Option<&str>,
         routing: Option<crate::config::product::ExportDestination>,
+        display: StockRecognitionDisplay<'_, '_>,
     ) -> Result<String> {
         self.workflow.check_request_progress()?;
         if handwriting.is_some_and(|capture| capture.failure.is_some()) {
@@ -265,10 +266,23 @@ impl<M: LLMEngine> Orchestrator<M> {
             routing,
         )
         .map_err(|_| RequestFailure(AttemptReason::RequestFailed))?;
-        model
-            .0
-            .execute_with_progress(&mut || self.workflow.check_request_progress())
-            .map_err(|err| RequestFailure::after_handoff(&err).into())
+        let StockRecognitionDisplay {
+            target,
+            input,
+            heading,
+            deadline,
+        } = display;
+        let output = std::cell::RefCell::new((&mut self.workflow, input, heading));
+        recognize_with_heading(
+            model.0,
+            deadline,
+            || output.borrow_mut().0.check_request_progress(),
+            || {
+                let (workflow, input, heading) = &mut *output.borrow_mut();
+                **heading = StockWrite::start_heading(workflow, target, input);
+            },
+        )
+        .map_err(|err| RequestFailure::after_handoff(&err).into())
     }
 
     fn stock_question(
@@ -375,6 +389,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             baseline: initial_scene.as_deref(),
             inserted,
         };
+        let mut heading = None;
         let expected_root = self
             .ledger
             .expected(Namespace::Conversation, conversation)?;
@@ -388,6 +403,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                     handwriting.as_ref(),
                     history.as_deref(),
                     Some(config.export_destination()),
+                    StockRecognitionDisplay {
+                        target: &target,
+                        input: &mut input,
+                        heading: &mut heading,
+                        deadline,
+                    },
                 )
                 .and_then(|reply| submission::parse(&reply));
             match routed {
@@ -426,10 +447,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                         ),
                         submission::NoteAction::Clarify(message) => {
                             writer::decline(&self.ledger, &note, message)?;
-                            return present_stock_failure(
+                            return present_stock_result_failure(
                                 &mut self.workflow,
                                 &target,
                                 &mut input,
+                                heading,
+                                deadline,
                                 Some(&request),
                                 message,
                             );
@@ -439,10 +462,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                         Ok(selection) => selection,
                         Err(err) => {
                             self.workflow.check_request_progress()?;
-                            if let Err(display) = present_stock_failure(
+                            if let Err(display) = present_stock_result_failure(
                                 &mut self.workflow,
                                 &target,
                                 &mut input,
+                                heading,
+                                deadline,
                                 Some(&request),
                                 writer::draft_failure_message(),
                             ) {
@@ -479,10 +504,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                             Ok((selection, status)) => (selection, Some(status)),
                             Err(err) => {
                                 self.workflow.check_request_progress()?;
-                                present_stock_failure(
+                                present_stock_result_failure(
                                     &mut self.workflow,
                                     &target,
                                     &mut input,
+                                    heading,
+                                    deadline,
                                     Some(&request),
                                     "Your draft is saved. Check the note destination before trying to save it again.",
                                 )?;
@@ -497,6 +524,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         &mut self.workflow,
                         &target,
                         &mut input,
+                        heading,
                         &selection,
                         &request,
                         status,
@@ -571,6 +599,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                     handwriting.as_ref(),
                     history.as_deref(),
                     None,
+                    StockRecognitionDisplay {
+                        target: &target,
+                        input: &mut input,
+                        heading: &mut heading,
+                        deadline,
+                    },
                 )?,
             };
             self.workflow.check_request_progress()?;
@@ -590,31 +624,28 @@ impl<M: LLMEngine> Orchestrator<M> {
             if target.inserted || target.baseline.is_some() {
                 let staged = (|| {
                     let previous = target.previous()?;
-                    let (mut output, prefix) = StockWrite::prepare_reader(
-                        &target,
-                        &mut input,
-                        previous.is_none(),
-                        ResidentOutputText::ReaderQuestion {
-                            question: &reading.question,
-                            about: reading.resident_about(true),
-                        },
-                    )?;
-                    if let Some(previous) = &previous {
-                        output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
+                    // A pending heading save must not hold up the answer request.
+                    if let Some(Ok(output)) = heading.as_mut() {
+                        require_target(&mut self.workflow, notebook, &opened, &mut input)?;
+                        if !output.observe_heading(&target)? {
+                            return Ok(None);
+                        }
                     }
-                    output.write(
-                        &mut self.workflow,
+                    StockWrite::stage_question(
                         &target,
+                        &mut self.workflow,
                         &mut input,
-                        &prefix,
-                        target.revision().as_deref(),
-                    )?;
-                    Ok::<_, anyhow::Error>((output, prefix))
+                        previous.as_ref(),
+                        heading.take(),
+                        &reading,
+                        deadline,
+                    )
+                    .map(Some)
                 })();
                 if let Err(error) = &staged {
                     log::warn!("Stock Reader question could not be displayed: {error:#}");
                 }
-                staged_question = Some(staged);
+                staged_question = staged.transpose();
             }
             if let Some((answer, evidence)) =
                 research::if_required(local, research_policy, intent, |dispatch| {
@@ -716,10 +747,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                         )
                     })(),
                     Some(Err(error)) => Err(error),
-                    None => present_stock_failure(
+                    None => present_stock_result_failure(
                         &mut self.workflow,
                         &target,
                         &mut input,
+                        heading,
+                        deadline,
                         question.text.as_deref(),
                         message,
                     ),
@@ -765,6 +798,20 @@ impl<M: LLMEngine> Orchestrator<M> {
             require_target(&mut self.workflow, notebook, &opened, &mut input)?;
             let previous = target.previous()?;
             let mut save_budget = SAVE_BUDGET;
+            // Research may legitimately finish after the acquisition deadline.
+            let publication_deadline = Instant::now() + save_budget;
+            let staged_question = match (staged_question, heading) {
+                (None, Some(heading)) => Some(StockWrite::stage_question(
+                    &target,
+                    &mut self.workflow,
+                    &mut input,
+                    previous.as_ref(),
+                    Some(heading),
+                    &reading,
+                    publication_deadline,
+                )),
+                (staged, _) => staged,
+            };
             let prepared = match staged_question {
                 Some(staged) => {
                     let (mut output, prefix) = staged?;
@@ -784,22 +831,21 @@ impl<M: LLMEngine> Orchestrator<M> {
                     (output, tail, expected, Some(revision), notice)
                 }
                 None => {
-                    ensure!(
-                        notebook.scene(&opened)? == initial_scene,
-                        "Stock Reader answer page was edited"
-                    );
-                    let (output, text) = StockWrite::prepare_reader(
+                    let (output, text, revision) = StockWrite::prepare_result(
                         &target,
+                        &mut self.workflow,
                         &mut input,
-                        previous.is_none(),
+                        previous.as_ref(),
+                        None,
                         ResidentOutputText::Reader {
                             question: &reading.question,
                             answer: &reading.answer,
                             center: reading.selection.center,
                             about: reading.resident_about(true),
                         },
+                        publication_deadline,
                     )?;
-                    (output, text.clone(), text, target.revision(), false)
+                    (output, text.clone(), text, revision, false)
                 }
             };
             Ok((previous, save_budget, prepared))
@@ -1167,11 +1213,42 @@ fn stock_answer_tail(answer: &str, supports: impl FnOnce(&str) -> bool) -> (Stri
     }
 }
 
+fn recognize_with_heading(
+    model: &mut dyn LLMEngine,
+    deadline: Instant,
+    progress: impl Fn() -> Result<()>,
+    start_heading: impl Fn(),
+) -> Result<String> {
+    let submit = |call: &mut dyn FnMut() -> Result<()>| {
+        progress()?;
+        call()?;
+        // The model owns the working request before we send any title keys.
+        // The save is verified only when trying to publish on this page.
+        start_heading();
+        Ok(())
+    };
+    super::super::conversation_dispatch::followup_research::once(&submit, |handoff| {
+        model.execute_with_deadline(&mut || progress(), handoff, deadline)
+    })
+}
+
+// None allows the ordinary first write. An error means title keys may
+// already have reached the page, so never fall back to a second heading.
+type EarlyStockHeading = Option<Result<StockWrite>>;
+
+struct StockRecognitionDisplay<'request, 'page> {
+    target: &'request StockOutputTarget<'page>,
+    input: &'request mut RequestInput,
+    heading: &'request mut EarlyStockHeading,
+    deadline: Instant,
+}
+
 struct StockWrite {
     keyboard: Keyboard,
     path: PathBuf,
     watch: SceneEvents,
     cursor: StockCursor,
+    heading: Option<(String, native_text::NativeText)>,
 }
 
 #[derive(Clone, Copy)]
@@ -1196,6 +1273,162 @@ fn history_heading_steps(previous: &native_text::NativeText) -> Result<usize> {
 }
 
 impl StockWrite {
+    fn start_heading(
+        workflow: &mut Workflow,
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+    ) -> EarlyStockHeading {
+        if !target.inserted {
+            return None;
+        }
+        let prepared = target.previous().and_then(|previous| {
+            ensure!(
+                previous.is_none(),
+                "New conversation contains unrelated content"
+            );
+            Self::prepare_reader(target, input, true, ResidentOutputText::Plain(""))
+        });
+        let (mut output, text) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                log::debug!("Stock heading was unavailable before writing: {error:#}");
+                return None;
+            }
+        };
+        let mut started = false;
+        let sent = output.write_with_start(
+            workflow,
+            target,
+            input,
+            &text,
+            target.revision().as_deref(),
+            || started = true,
+        );
+        if let Err(error) = sent {
+            log::debug!("Stock heading write did not finish: {error:#}");
+            return started.then_some(Err(error));
+        }
+        output.cursor = StockCursor::AfterOwnedPrefix;
+        Some(Ok(output))
+    }
+
+    fn remember_heading(&mut self, target: &StockOutputTarget<'_>, revision: String) -> Result<()> {
+        let scene = target
+            .notebook
+            .scene(target.opened)?
+            .context("Saved heading disappeared")?;
+        ensure!(
+            digest(&scene) == revision,
+            "Saved heading changed before publication"
+        );
+        let heading = native_text::read(&scene)?;
+        ensure!(
+            heading.text() == stock_page_text(true, ""),
+            "Saved heading differs"
+        );
+        self.heading = Some((revision, heading));
+        Ok(())
+    }
+
+    fn observe_heading(&mut self, target: &StockOutputTarget<'_>) -> Result<bool> {
+        if self.heading.is_some() {
+            return Ok(true);
+        }
+        let revision = self.observe_text(target, None, &stock_page_text(true, ""))?;
+        let Some(revision) = revision else {
+            return Ok(false);
+        };
+        self.remember_heading(target, revision)?;
+        Ok(true)
+    }
+
+    fn resume_heading(
+        mut self,
+        target: &StockOutputTarget<'_>,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        deadline: Instant,
+    ) -> Result<(Self, String)> {
+        let mut guard = || require_target(workflow, target.notebook, target.opened, input);
+        guard()?;
+        if self.heading.is_none() {
+            let revision = self.wait_for_text(
+                target,
+                None,
+                &stock_page_text(true, ""),
+                deadline.min(Instant::now() + SAVE_BUDGET),
+                &mut guard,
+            )?;
+            self.remember_heading(target, revision)?;
+        }
+        let (revision, _) = self
+            .heading
+            .as_ref()
+            .context("Stock heading save missing")?;
+        let revision = revision.clone();
+        Ok((self, revision))
+    }
+
+    fn stage_question(
+        target: &StockOutputTarget<'_>,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        previous: Option<&native_text::NativeText>,
+        heading: EarlyStockHeading,
+        reading: &AnalysisResult,
+        deadline: Instant,
+    ) -> Result<(Self, String)> {
+        let (mut output, prefix, revision) = Self::prepare_result(
+            target,
+            workflow,
+            input,
+            previous,
+            heading,
+            ResidentOutputText::ReaderQuestion {
+                question: &reading.question,
+                about: reading.resident_about(true),
+            },
+            deadline,
+        )?;
+        output.write(workflow, target, input, &prefix, revision.as_deref())?;
+        Ok((output, prefix))
+    }
+
+    fn prepare_result(
+        target: &StockOutputTarget<'_>,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        previous: Option<&native_text::NativeText>,
+        heading: EarlyStockHeading,
+        content: ResidentOutputText<'_>,
+        deadline: Instant,
+    ) -> Result<(Self, String, Option<String>)> {
+        ensure!(
+            Instant::now() < deadline,
+            "Stock request expired before publication"
+        );
+        let (mut output, text, revision) = match heading {
+            Some(heading) => {
+                let (output, revision) =
+                    heading?.resume_heading(target, workflow, input, deadline)?;
+                let text = unified_stock_reader_text(false, content, |text| {
+                    output.check_text(text).is_ok()
+                });
+                (output, text, Some(revision))
+            }
+            None => {
+                let (output, text) =
+                    Self::prepare_reader(target, input, previous.is_none(), content)?;
+                (output, text, target.revision())
+            }
+        };
+        if let Some(previous) = previous {
+            output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
+        }
+        output.check_text(&text)?;
+        Ok((output, text, revision))
+    }
+
     fn prepare_reader(
         target: &StockOutputTarget<'_>,
         input: &mut RequestInput,
@@ -1226,6 +1459,7 @@ impl StockWrite {
             path,
             watch,
             cursor: StockCursor::Body,
+            heading: None,
         };
         output.check_text(&text)?;
         let keyboard_path = output
@@ -1252,6 +1486,18 @@ impl StockWrite {
         text: &str,
         before: Option<&str>,
     ) -> Result<()> {
+        self.write_with_start(workflow, target, input, text, before, || {})
+    }
+
+    fn write_with_start(
+        &mut self,
+        workflow: &mut Workflow,
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+        text: &str,
+        before: Option<&str>,
+        starting: impl FnOnce(),
+    ) -> Result<()> {
         self.check_text(text)?;
         let mut metadata = StockMetadataCache::default();
         let mut guard = || {
@@ -1277,6 +1523,7 @@ impl StockWrite {
             Ok(())
         };
         require_revision()?;
+        starting();
         if let StockCursor::AfterHeading(steps) = self.cursor {
             self.keyboard.move_after_stock_heading(steps, &mut guard)?;
             guard()?;
@@ -1302,26 +1549,37 @@ impl StockWrite {
         end: Instant,
         guard: &mut dyn FnMut() -> Result<()>,
     ) -> Result<String> {
-        let baseline = target.revision();
         loop {
             guard()?;
-            let revision = read_revision(
-                &self.path,
-                (0, 0),
-                baseline.as_deref(),
-                previous,
-                expected,
-                previous.is_none(),
-            );
-            let revision = if self.watch.stable()? {
-                revision?
-            } else {
-                None
-            };
-            if let Some(revision) = revision {
+            if let Some(revision) = self.observe_text(target, previous, expected)? {
                 return Ok(revision);
             }
             self.watch.wait_for_save(end, guard)?;
+        }
+    }
+
+    fn observe_text(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        previous: Option<&native_text::NativeText>,
+        expected: &str,
+    ) -> Result<Option<String>> {
+        let (baseline, previous) = match &self.heading {
+            Some((revision, heading)) => (Some(revision.clone()), Some(heading)),
+            None => (target.revision(), previous),
+        };
+        let revision = read_revision(
+            &self.path,
+            (0, 0),
+            baseline.as_deref(),
+            previous,
+            expected,
+            previous.is_none(),
+        );
+        if self.watch.stable()? {
+            revision
+        } else {
+            Ok(None)
         }
     }
 }
@@ -1349,6 +1607,38 @@ fn present_source_failure(
     let message =
         crate::conversation_feedback::describe_reason(&AttemptReason::RequestFailed, false).2;
     present_stock_failure(workflow, target, input, None, message)
+}
+
+fn present_stock_result_failure(
+    workflow: &mut Workflow,
+    target: &StockOutputTarget<'_>,
+    input: &mut RequestInput,
+    heading: EarlyStockHeading,
+    deadline: Instant,
+    question: Option<&str>,
+    message: &str,
+) -> Result<()> {
+    let Some(heading) = heading else {
+        return present_stock_failure(workflow, target, input, question, message);
+    };
+    let started = Instant::now();
+    let (mut output, revision) = heading?.resume_heading(target, workflow, input, deadline)?;
+    let save_budget = SAVE_BUDGET.saturating_sub(started.elapsed());
+    let reply = format!("A: {message}\n");
+    let exchange = question.map(|question| format_exchange(question, message));
+    let text = exchange
+        .as_deref()
+        .filter(|text| output.check_text(text).is_ok())
+        .unwrap_or(&reply);
+    output.write(workflow, target, input, text, Some(&revision))?;
+    output.wait_for_text(
+        target,
+        None,
+        text,
+        deadline.min(Instant::now() + save_budget),
+        &mut || require_target(workflow, target.notebook, target.opened, input),
+    )?;
+    Ok(())
 }
 
 fn present_stock_failure(
@@ -1497,6 +1787,65 @@ mod tests {
         assert_eq!(actual.views.len(), 4);
         assert!(actual.views == expected);
         Ok(())
+    }
+
+    #[test]
+    fn stock_recognition_submits_before_the_optional_heading() {
+        use crate::llm::{ModelHandoff, ProviderRefused};
+        use std::cell::Cell;
+
+        struct Recognition<'a> {
+            state: &'a Cell<u8>,
+            start: bool,
+            refuse: bool,
+        }
+
+        impl LLMEngine for Recognition<'_> {
+            fn add_text_content(&mut self, _: &str) {}
+            fn add_image_content(&mut self, _: &str) {}
+            fn clear_content(&mut self) {}
+            fn execute(&mut self) -> Result<String> {
+                panic!("recognition must use the owned request handoff");
+            }
+            fn execute_with_deadline(
+                &mut self,
+                progress: &mut dyn FnMut() -> Result<()>,
+                handoff: &mut ModelHandoff<'_>,
+                _: Instant,
+            ) -> Result<String> {
+                progress()?;
+                handoff(&mut || {
+                    ensure!(self.start, "worker was not started");
+                    assert_eq!(self.state.replace(1), 0);
+                    Ok(())
+                })?;
+                assert_eq!(self.state.get(), 2, "heading runs during recognition");
+                if self.refuse {
+                    return Err(ProviderRefused.into());
+                }
+                Ok("recognized".into())
+            }
+        }
+
+        for (start, refuse) in [(true, false), (true, true), (false, false)] {
+            let state = Cell::new(0);
+            let result = recognize_with_heading(
+                &mut Recognition {
+                    state: &state,
+                    start,
+                    refuse,
+                },
+                Instant::now() + SAVE_BUDGET,
+                || Ok(()),
+                || assert_eq!(state.replace(2), 1),
+            );
+            assert_eq!(state.get(), if start { 2 } else { 0 });
+            match (start, refuse) {
+                (true, false) => assert_eq!(result.unwrap(), "recognized"),
+                (true, true) => assert!(result.unwrap_err().is::<ProviderRefused>()),
+                (false, _) => assert!(result.is_err()),
+            }
+        }
     }
 
     #[test]
