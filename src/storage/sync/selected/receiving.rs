@@ -443,6 +443,15 @@ impl Engine {
                         && r.bytes == receive.descriptor.bytes),
             "applied receiving checkpoint differs from original receipt"
         );
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let previous = if self.store.selected_winner_observed() {
+            self.store
+                .historical_predecessor_token(&scope, receive.operation)?
+        } else {
+            None
+        };
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let mut original_won = false;
         if let Some(original) = receive.original_attempt {
             let pending = self.checkpoint.scopes[key]
                 .pending
@@ -479,6 +488,13 @@ impl Engine {
                         && attempt.request.descriptor.bytes == descriptor.bytes.len() as u64,
                     "receiving original outbox differs"
                 );
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                {
+                    original_won = previous.as_ref() == Some(&token)
+                        && descriptor.sha256 == receive.descriptor.sha256
+                        && descriptor.descriptor_id == receive.descriptor.descriptor_id
+                        && shared::same_membership(&selected.selected, manifest);
+                }
                 self.store.withdraw_selected_attempt(original)?;
             } else {
                 ensure!(
@@ -508,20 +524,31 @@ impl Engine {
         if current.token.accepted_base_sha256() != receive.descriptor.sha256 {
             return Ok(Status::RecoveryRequired);
         }
-        if !shared::same_membership(&current.transaction.selected, manifest) {
+        let exact = shared::same_membership(&current.transaction.selected, manifest);
+        let incomplete = manifest
+            .media_coverage
+            .iter()
+            .any(|c| matches!(c, Coverage::Omitted { .. }));
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if let Some(previous) = previous {
+            self.store
+                .notify_selected_winner(crate::storage::selection::SelectedWinnerEvent {
+                    previous,
+                    current: current.token,
+                    original_won: original_won
+                        && exact
+                        && !incomplete
+                        && current.transaction.operation == receive.operation,
+                });
+        }
+        if !exact {
             return Ok(Status::Pending);
         }
-        Ok(
-            if manifest
-                .media_coverage
-                .iter()
-                .any(|c| matches!(c, Coverage::Omitted { .. }))
-            {
-                Status::IncompleteMedia
-            } else {
-                Status::Current
-            },
-        )
+        Ok(if incomplete {
+            Status::IncompleteMedia
+        } else {
+            Status::Current
+        })
     }
 }
 pub(super) fn membership(manifest: &Manifest) -> Result<String> {

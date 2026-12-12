@@ -299,6 +299,13 @@ pub(crate) struct SavedRevision {
 }
 
 impl SavedRevision {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn from_observed_digest(path: PathBuf, sha256: String) -> Self {
+        Self {
+            source: SourceSnapshot::observed_digest(path, Some(sha256)),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn current(&self) -> bool {
         self.source.current()

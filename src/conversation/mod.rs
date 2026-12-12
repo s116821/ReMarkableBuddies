@@ -33,6 +33,8 @@ pub(crate) mod reader_uncertainty;
 pub mod receiving;
 pub mod resolution;
 mod selected;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) mod selected_note_export;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod selected_reader_prepare;
 mod selected_reader_write;
@@ -2469,7 +2471,7 @@ impl Ledger {
         association.validate_attempt()?;
         let fingerprint = match &selection {
             Some(input) => input.fingerprint(self, &association)?,
-            None => Self::fingerprint(&("export", &association))?,
+            None => Self::export_fingerprint(&association)?,
         };
         if let Some(prior) = self.replay(operation, &fingerprint)? {
             return Ok((prior, false, None));

@@ -322,6 +322,7 @@ pub(crate) fn run_destination_with_events<E: crate::LLMEngine>(
             observation: &mut report.observation,
             event: &mut event,
             deadline: Some(started + Duration::from_secs(600)),
+            selected: None,
         };
         let export = runtime.block_on(destination.export_owned(
             ledger,

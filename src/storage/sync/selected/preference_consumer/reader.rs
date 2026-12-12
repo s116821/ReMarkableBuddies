@@ -203,6 +203,15 @@ impl ReaderPreferences {
         &self.inner
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn saved_config_revision(&self) -> crate::config::SavedRevision {
+        let capture = &self.inner.capture;
+        crate::config::SavedRevision::from_observed_digest(
+            capture.path.clone(),
+            capture.sha.clone(),
+        )
+    }
+
     pub(crate) fn config(&self) -> &Config {
         self.inner.config()
     }
@@ -345,6 +354,12 @@ impl ReaderPreferences {
             "Reader result time exhausted"
         );
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn result_deadline(&self) -> Instant {
+        self.deadline()
+            .min(Instant::now() + RESULT_WINDOW.saturating_sub(self.result_elapsed()))
     }
 
     pub(crate) fn start_model_wait(&self) -> Result<()> {
