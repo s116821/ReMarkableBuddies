@@ -198,7 +198,7 @@ fn selected_stock_reader_uses_only_other_confirmed_handwriting_examples() -> Res
         command["corrected_text"] = json!(text);
         command["confirmed_ms"] = json!(index + 1);
         observed(f.command(&f.a, &command, true));
-        correction_scopes.insert(owner.domain()?.key_sha256);
+        correction_scopes.insert(owner.domain()?.key_sha256());
     }
     let mut worker = f.engine(&f.a);
     let mut corrections_registered = false;
