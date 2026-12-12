@@ -1590,6 +1590,7 @@ fn stored_target_cli_sends_only_exact_mask_then_reopens_original_regional_source
             capability_revision: "synthetic-cli".into(),
             evidence_procedure: "synthetic-retained-original".into(),
         },
+        stock_page_order: None,
         width: 2,
         height: 2,
         purpose: "overview".into(),

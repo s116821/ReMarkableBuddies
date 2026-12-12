@@ -631,6 +631,7 @@ fn mixed_document_edit_preserves_exact_other_profile_and_noncanonical_conversati
             turn: turn_id,
             image: media.clone(),
             observation: binding_record.receipt.source.clone(),
+            stock_page_order: None,
             width: 1,
             height: 1,
             purpose: "historical-fixture".into(),

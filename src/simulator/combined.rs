@@ -164,6 +164,7 @@ fn seed_image_bytes(
             turn,
             image,
             observation: source.clone(),
+            stock_page_order: None,
             width,
             height,
             purpose: purpose.into(),
