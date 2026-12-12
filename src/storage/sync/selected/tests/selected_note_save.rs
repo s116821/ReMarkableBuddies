@@ -279,7 +279,10 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
     };
     let export =
         |journal: &SelectedNoteExport<'_>, supersede: bool, observed: &mut ExportObservation| {
+            let started = Instant::now();
+            let mut phases = Vec::new();
             let mut after_admission = |phase: ExportPhase, ledger: &Ledger| {
+                phases.push((phase, started.elapsed()));
                 if !matches!(phase, ExportPhase::AfterAdmission) {
                     return;
                 }
@@ -296,6 +299,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
                     fixture.change(Change::Source);
                 }
                 step_worker();
+                phases.push((phase, started.elapsed()));
             };
             let mut control = ExportControl {
                 input: None,
@@ -305,16 +309,21 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
                 event: &mut after_admission,
                 deadline: Some(journal.deadline()),
             };
-            runtime.block_on(destination.export_owned(
+            let report = runtime.block_on(destination.export_owned(
                 &ledger,
                 journal.note(),
                 canceled.clone(),
                 &owner,
                 Some(&mut control),
-            ))
+            ));
+            (report, phases, started.elapsed())
         };
-    let report = export(&journal, superseded, &mut observed);
-    assert_eq!(observed.write_polled, !superseded);
+    let (report, phases, elapsed) = export(&journal, superseded, &mut observed);
+    assert_eq!(
+        observed.write_polled, !superseded,
+        "backend={backend}, superseded={superseded}, lose_ack={lose_ack}, report={report:?}, +         phases (including Worker completion)={phases:?}, elapsed={elapsed:?}, +         destination_polled={}, selection_changed={}, no_send_recorded={:?}",
+        observed.destination_polled, observed.selection_changed, observed.no_send_recorded,
+    );
     assert_eq!(observed.destination_polled, !superseded);
     assert_eq!(api.count("POST"), usize::from(!superseded));
     let persisted = ledger
@@ -364,9 +373,12 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
             (correlation, writer::stage(fresh, "save-note-effect")),
         )?;
         let mut fresh_observation = ExportObservation::default();
-        let report = export(&journal, false, &mut fresh_observation);
+        let (report, phases, elapsed) = export(&journal, false, &mut fresh_observation);
         if superseded {
-            assert_eq!(report.status, ExportStatus::VerifiedCurrent);
+            assert_eq!(
+                report.status, ExportStatus::VerifiedCurrent,
+                "fresh save after supersession: report={report:?}, phases={phases:?}, elapsed={elapsed:?}",
+            );
             assert!(fresh_observation.write_polled);
         } else {
             assert_eq!(report.status, ExportStatus::ReconcileRequired);
