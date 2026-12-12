@@ -388,6 +388,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
     };
     let export = |journal: &SelectedNoteExport<'_>,
                   supersede: bool,
+                  expect_write: bool,
                   observed: &mut ExportObservation| {
         let started = Instant::now();
         let mut phases = Vec::new();
@@ -419,6 +420,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
             event: &mut after_admission,
             deadline: Some(journal.deadline()),
         };
+        let entry_remaining = journal.deadline().saturating_duration_since(Instant::now());
         let report = runtime.block_on(destination.export_owned(
             &ledger,
             journal.note(),
@@ -426,14 +428,15 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
             &owner,
             Some(&mut control),
         ));
-        eprintln!(
-                "selected export: backend={backend}, superseded={supersede}, lose_ack={lose_ack}, report={report:?}, phases (including Worker completion)={phases:?}, elapsed={:?}, destination_polled={}, selection_changed={}, no_send_recorded={:?}",
-                started.elapsed(), observed.destination_polled, observed.selection_changed,
-                observed.no_send_recorded,
+        if observed.write_polled != expect_write {
+            eprintln!(
+                "selected export: backend={backend}, circled={circled}, superseded={supersede}, lose_ack={lose_ack}, remaining_at_entry={entry_remaining:?}, report={report:?}, phases (including Worker completion)={phases:?}, elapsed={:?}, destination_polled={}, selection_changed={}, no_send_recorded={:?}",
+                started.elapsed(), observed.destination_polled, observed.selection_changed, observed.no_send_recorded,
             );
+        }
         report
     };
-    let report = export(&journal, superseded, &mut observed);
+    let report = export(&journal, superseded, !superseded, &mut observed);
     assert_eq!(
         observed.write_polled, !superseded,
         "export report: {report:?}"
@@ -498,7 +501,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
             );
         }
         let mut fresh_observation = ExportObservation::default();
-        let report = export(&fresh_journal, false, &mut fresh_observation);
+        let report = export(&fresh_journal, false, superseded, &mut fresh_observation);
         if superseded {
             assert_eq!(report.status, ExportStatus::VerifiedCurrent);
             assert!(fresh_observation.write_polled);
