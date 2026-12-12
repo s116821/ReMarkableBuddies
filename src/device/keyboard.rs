@@ -33,26 +33,30 @@ pub struct Keyboard {
 #[cfg(target_os = "linux")]
 impl Keyboard {
     pub fn new(no_draw: bool, no_draw_progress: bool) -> Self {
+        Self::try_new(no_draw, no_draw_progress).expect("create virtual keyboard")
+    }
+
+    pub(crate) fn try_new(no_draw: bool, no_draw_progress: bool) -> Result<Self> {
         let device = if no_draw {
             None
         } else {
-            Some(Self::create_virtual_device())
+            Some(Self::create_virtual_device()?)
         };
 
         let rm2_keyboard = matches!(
             super::DeviceModel::detect(),
             super::DeviceModel::Remarkable2
         );
-        Self {
+        Ok(Self {
             device,
             rm2_keyboard,
             key_map: Self::create_key_map(rm2_keyboard),
             progress_count: 0,
             no_draw_progress,
-        }
+        })
     }
 
-    fn create_virtual_device() -> evdev::uinput::VirtualDevice {
+    fn create_virtual_device() -> Result<evdev::uinput::VirtualDevice> {
         debug!("Creating virtual keyboard");
         let mut keys = AttributeSet::<EvdevKey>::new();
 
@@ -125,13 +129,10 @@ impl Keyboard {
         keys.insert(EvdevKey::KEY_LEFTCTRL);
         keys.insert(EvdevKey::KEY_LEFTALT);
 
-        VirtualDevice::builder()
-            .unwrap()
+        Ok(VirtualDevice::builder()?
             .name("Virtual Keyboard")
-            .with_keys(&keys)
-            .unwrap()
-            .build()
-            .unwrap()
+            .with_keys(&keys)?
+            .build()?)
     }
 
     fn create_key_map(rm2_keyboard: bool) -> HashMap<char, (EvdevKey, bool)> {
