@@ -212,24 +212,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
         let png = png.into_inner();
         let target_images = Screenshot::reader_images_from_owned_png(&png)?;
-        let handwriting = self.handwriting.as_ref().map(|runtime| {
-            let targets = std::iter::once(digest(&png))
-                .chain(target_images.iter().map(|image| digest(image)))
-                .collect();
-            runtime.capture(self.ledger.store(), &targets, &mut || {
-                self.workflow
-                    .check_request_progress()
-                    .map_err(|_| crate::handwriting::ContextFailure::Canceled)
-            })
-        });
-        ensure!(
-            handwriting
-                .as_ref()
-                .is_none_or(|capture| capture.failure.is_none()),
-            "Stock Reader handwriting context unavailable"
-        );
         let images = target_images
-            .into_iter()
+            .iter()
             .map(|bytes| STANDARD.encode(bytes))
             .collect::<Vec<_>>();
         // The confirmed binding owns this captured request even after navigation.
@@ -240,6 +224,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             bytes: png.len() as u64,
             media_type: "image/png".into(),
         };
+        let original_digest = media.sha256.clone();
         self.ledger.stage_image(&media, png.as_slice())?;
         let mut question = turn(
             conversation,
@@ -295,6 +280,24 @@ impl<M: LLMEngine> Orchestrator<M> {
         };
         let mut staged_question = None;
         let result = (|| -> Result<AnalysisResult> {
+            let handwriting = self.handwriting.as_ref().map(|runtime| {
+                let targets = std::iter::once(original_digest.clone())
+                    .chain(target_images.iter().map(|image| digest(image)))
+                    .collect();
+                runtime.capture(self.ledger.store(), &targets, &mut || {
+                    self.workflow
+                        .check_request_progress()
+                        .map_err(|_| crate::handwriting::ContextFailure::Canceled)
+                })
+            });
+            if handwriting
+                .as_ref()
+                .is_some_and(|capture| capture.failure.is_some())
+            {
+                self.workflow.check_request_progress()?;
+                return Err(RequestFailure(AttemptReason::RequestFailed).into());
+            }
+
             let response = {
                 let model = super::ModelContent(&mut self.llm);
                 model.0.clear_content();
@@ -309,7 +312,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                         false,
                         &images,
                         context,
-                    )?;
+                    )
+                    .map_err(|_| RequestFailure(AttemptReason::RequestFailed))?;
                     crate::handwriting::runtime::send_parts(model.0, &parts);
                 } else {
                     model.0.add_text_content(&prompt);
