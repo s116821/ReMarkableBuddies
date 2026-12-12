@@ -798,6 +798,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             require_target(&mut self.workflow, notebook, &opened, &mut input)?;
             let previous = target.previous()?;
             let mut save_budget = SAVE_BUDGET;
+            // Research may legitimately finish after the acquisition deadline.
+            let publication_deadline = Instant::now() + save_budget;
             let staged_question = match (staged_question, heading) {
                 (None, Some(heading)) => Some(StockWrite::stage_question(
                     &target,
@@ -806,7 +808,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     previous.as_ref(),
                     Some(heading),
                     &reading,
-                    deadline,
+                    publication_deadline,
                 )),
                 (staged, _) => staged,
             };
@@ -841,7 +843,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                             center: reading.selection.center,
                             about: reading.resident_about(true),
                         },
-                        deadline,
+                        publication_deadline,
                     )?;
                     (output, text.clone(), text, revision, false)
                 }
