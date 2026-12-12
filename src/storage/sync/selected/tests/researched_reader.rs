@@ -1008,9 +1008,10 @@ ANSWER: Deferred",
         };
         let result = run(&mut model, &mut confirm_opened).with_context(|| {
             format!(
-                "stock fixture research case disabled={disabled}, opt_out={opt_out}, revoke={revoke} after {} model handoffs and {} lookup constructions",
+                "stock fixture research case disabled={disabled}, opt_out={opt_out}, revoke={revoke} after {} model handoffs, {} lookup constructions and {} received web requests",
                 model.handoffs,
                 search.constructions(),
+                peer.requests.lock().unwrap().len(),
             )
         });
         if revoke {

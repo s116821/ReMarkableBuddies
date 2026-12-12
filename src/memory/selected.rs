@@ -58,12 +58,18 @@ const MEMORY_READ_METADATA: u64 = 8 * 1024 * 1024;
 const MEMORY_READ_MEDIA: u64 = 32 * 1024 * 1024;
 
 #[cfg(any(target_os = "linux", test))]
-pub(crate) fn reserve_reader_query(parent: &mut SelectedReadBudget) -> Result<SelectedReadBudget> {
+pub(crate) fn reserve_reader_query(
+    parent: &mut SelectedReadBudget,
+    web_lookup: bool,
+) -> Result<SelectedReadBudget> {
+    // A required stock lookup joins the same memory pins once before search
+    // and again before answering. Reserve both from the original request.
+    let units = if web_lookup { 2 } else { 1 };
     parent.reserve(
-        MEMORY_READ_AGGREGATES,
-        MEMORY_READ_ITEMS,
-        MEMORY_READ_METADATA,
-        MEMORY_READ_MEDIA,
+        MEMORY_READ_AGGREGATES * units,
+        MEMORY_READ_ITEMS * units,
+        MEMORY_READ_METADATA * units,
+        MEMORY_READ_MEDIA * units,
     )
 }
 #[derive(Clone, serde::Deserialize)]
@@ -714,7 +720,8 @@ impl SelectedMemory {
         handles.push(writer);
         handles.extend_from_slice(additional);
         let handoff = |store: &Store| {
-            pins.validate_current(store)?;
+            pins.validate_current(store)
+                .context("verify selected memory at provider handoff")?;
             verify(store)?;
             submit()
         };

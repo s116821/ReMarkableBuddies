@@ -526,17 +526,18 @@ impl Selected {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    pub(super) fn query_memory(
+    pub(in crate::workflow) fn query_memory(
         &self,
         memory: &dyn crate::memory::Provider,
         query: &crate::memory::Query,
+        web_lookup: bool,
     ) -> Result<crate::memory::QueryResult> {
         let Some(policy) = &self.resident else {
             return memory.query(query);
         };
         let reserved = {
             let mut reads = policy.reads(ReaderPhase::Result)?;
-            crate::memory::selected::reserve_reader_query(&mut reads)?
+            crate::memory::selected::reserve_reader_query(&mut reads, web_lookup)?
         };
         #[cfg(target_os = "linux")]
         if let Some(research) = &self.research {

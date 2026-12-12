@@ -959,11 +959,16 @@ fn compose_answer<M: LLMEngine>(
     supports: impl FnOnce(&str) -> bool,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<StockAnswer> {
+    let selected = attempt.selected_first_answer()?;
+    let (policy, _) = selected.first_output_admission()?;
+    let saved = policy.config().research_policy_snapshot()?.policy();
+    let research = research::requires_lookup(saved, intent);
+    let web_lookup = matches!(&research, Ok(true));
     let memory = provider
         .map(|provider| {
             let mut query = crate::memory::Query::new(reading.question.clone(), clock_ms()?);
             query.document = Some(document);
-            let view = attempt.query_memory(provider, &query)?;
+            let view = selected.query_memory(provider, &query, web_lookup)?;
             ensure!(
                 view.selected()
                     && match view.status {
@@ -985,9 +990,7 @@ fn compose_answer<M: LLMEngine>(
         .map(|(_, view)| view)
         .filter(|view| !view.context.facts.is_empty());
     let mut request_failure = None;
-    let (policy, _) = attempt.selected_first_answer()?.first_output_admission()?;
-    let saved = policy.config().research_policy_snapshot()?.policy();
-    let answer = match research::requires_lookup(saved, intent) {
+    let answer = match research {
         Ok(true) => research::answer_selected(
             ledger,
             engine,
