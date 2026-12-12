@@ -474,7 +474,7 @@ fn answer<M: LLMEngine>(
         engine,
         &mut attempt,
         &opened.binding,
-        images,
+        (images, opened.history.as_deref()),
         &mut || workflow.check_request_progress(),
         // The Prepare commit already verified the exact destination. A later
         // foreground move affects display, while owning-session loss stops work.
@@ -608,16 +608,11 @@ fn recognize<M: LLMEngine>(
     engine: &mut M,
     attempt: &mut Attempt,
     binding: &SelectedBindingCandidate,
-    images: &[String],
+    (images, history): (&[String], Option<&str>),
     progress: &mut dyn FnMut() -> Result<()>,
     confirm: &mut dyn FnMut() -> Result<()>,
 ) -> Result<StockRecognition> {
-    engine.clear_content();
-    engine.add_text_content(&ordinary_pdf::analysis_prompt(true, true, true));
-    engine.add_text_content(crate::conversation::target::GEOMETRY_CONTRACT);
-    for image in images {
-        engine.add_image_content(image);
-    }
+    stock_recognition_inputs(engine, images, None, history)?;
     let response = attempt.selected_first_answer()?.execute_model_with_guard(
         engine,
         &mut || {
@@ -1052,7 +1047,7 @@ pub(crate) fn run_selected_stock_fixture(
         engine,
         &mut attempt,
         &binding,
-        &images,
+        (&images, None),
         &mut || Ok(()),
         validate_handoff,
     )? {

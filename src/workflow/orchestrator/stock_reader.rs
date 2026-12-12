@@ -400,28 +400,15 @@ impl<M: LLMEngine> Orchestrator<M> {
 
             let response = {
                 let model = super::ModelContent(&mut self.llm);
-                model.0.clear_content();
-                let prompt = ordinary_pdf::analysis_prompt(true, true, true);
-                let geometry = crate::conversation::target::GEOMETRY_CONTRACT;
-                if let Some(context) = handwriting
-                    .as_ref()
-                    .and_then(|capture| capture.context.as_deref())
-                {
-                    let parts = crate::handwriting::runtime::researched_reader_payload(
-                        &format!("{prompt}\n{geometry}"),
-                        false,
-                        &images,
-                        context,
-                    )
-                    .map_err(|_| RequestFailure(AttemptReason::RequestFailed))?;
-                    crate::handwriting::runtime::send_parts(model.0, &parts);
-                } else {
-                    model.0.add_text_content(&prompt);
-                    model.0.add_text_content(geometry);
-                    for image in &images {
-                        model.0.add_image_content(image);
-                    }
-                }
+                stock_recognition_inputs(
+                    model.0,
+                    &images,
+                    handwriting
+                        .as_ref()
+                        .and_then(|capture| capture.context.as_deref()),
+                    history.as_deref(),
+                )
+                .map_err(|_| RequestFailure(AttemptReason::RequestFailed))?;
                 // The request already owns its retained source. A later page turn
                 // affects the final write, while health still bounds provider work.
                 model
@@ -879,6 +866,36 @@ fn report_stock_source_failure<T>(
             log::debug!("Stock Reader could not show saved-source failure: {error:#}");
         }
     })
+}
+
+pub(crate) fn stock_recognition_inputs(
+    engine: &mut dyn LLMEngine,
+    images: &[String],
+    handwriting: Option<&crate::handwriting::ConfirmedContext>,
+    history: Option<&str>,
+) -> Result<()> {
+    engine.clear_content();
+    let prompt = ordinary_pdf::analysis_prompt(true, true, true);
+    let geometry = crate::conversation::target::GEOMETRY_CONTRACT;
+    if let Some(context) = handwriting {
+        let parts = crate::handwriting::runtime::researched_reader_payload(
+            &format!("{prompt}\n{geometry}"),
+            false,
+            images,
+            context,
+        )?;
+        crate::handwriting::runtime::send_parts(engine, &parts);
+    } else {
+        engine.add_text_content(&prompt);
+        engine.add_text_content(geometry);
+        for image in images {
+            engine.add_image_content(image);
+        }
+    }
+    if let Some(history) = history {
+        engine.add_text_content(history);
+    }
+    Ok(())
 }
 
 fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, Option<Intent>)> {
