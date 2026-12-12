@@ -2143,7 +2143,7 @@ impl Ledger {
                 vec![],
             )?);
         }
-        if let Some((marked_question, ordinary)) = marked_question {
+        if let Some((marked_question, erase_lease)) = marked_question {
             let mut marked_records = Vec::new();
             let (result, fresh) = self.publish_with_capture(
                 operation,
@@ -2177,14 +2177,14 @@ impl Ledger {
                 &mut crate::storage::captured::ReadBudget::default(),
             )?;
             current.with_current(&self.store, || Ok(()))?;
-            let fresh = marked_question::FreshMarkedQuestion {
+            let fresh = erase_lease.map(|ordinary| marked_question::FreshMarkedQuestion {
                 current,
                 operation,
                 root_revision: result.historical.applied_root_revision,
                 mark,
                 ordinary,
-            };
-            Ok((result, Some(fresh)))
+            });
+            Ok((result, fresh))
         } else if target.is_some() {
             let (result, fresh) = self.publish_with_capture(
                 operation,
