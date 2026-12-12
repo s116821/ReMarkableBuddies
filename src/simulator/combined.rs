@@ -2028,6 +2028,7 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         (INPUT, Some(DRAFT), true, false),
         (INPUT, Some(UNRENDERABLE), true, true),
         (INPUT, Some(REFUSAL), true, true),
+        ("What does this mean?", None, false, true),
         ("Why do my notes use this notation?", None, true, true),
         ("Don't write a note. Explain the answer.", None, true, true),
     ] {
@@ -2113,14 +2114,13 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         };
         let mut dispatch = Dispatch::local(&config, &ledger)?;
         let mut model = DraftModel::default();
-        model
-            .0
-            .replies
-            .push_back(if enabled && draft_reply.is_some() {
-                r#"{"kind":"conversation-draft"}"#.into()
-            } else {
-                "An ordinary Reader reply.".into()
-            });
+        model.0.replies.push_back(if draft_reply.is_some() {
+            r#"{"kind":"conversation-draft"}"#.into()
+        } else if !reader_enabled {
+            r#"{"kind":"reader-request"}"#.into()
+        } else {
+            "An ordinary Reader reply.".into()
+        });
         if enabled {
             if let Some(reply) = draft_reply {
                 model.0.replies.push_back(reply.into());
@@ -2128,7 +2128,45 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         }
         let delivery =
             dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
-        let draft_reply = draft_reply.filter(|_| enabled);
+        let disabled = if !enabled && draft_reply.is_some() {
+            Some(Mode::Writer)
+        } else if !reader_enabled && draft_reply.is_none() {
+            Some(Mode::Reader)
+        } else {
+            None
+        };
+        if let Some(disabled) = disabled {
+            let text = crate::conversation_feedback::disabled_buddy_reply(&disabled);
+            assert!(format!("{:#}", delivery.unwrap_err()).contains(text));
+            assert_eq!(model.0.seen.len(), 1);
+            if disabled == Mode::Reader {
+                assert!(model.0.seen[0].0[0].contains("Do not generate a Reader answer."));
+            }
+            assert_eq!(page.calls, 2);
+            let [question, reply] = page.state.content.exchanges[0].turns.as_slice() else {
+                anyhow::bail!("expected one question and its disabled-mode reply");
+            };
+            assert_eq!((question.id, question.text.as_str()), (user_id, input));
+            assert_eq!(reply.text, text);
+            drop((dispatch, ledger));
+            let reopened = files.open_targets()?;
+            assert_eq!(
+                project(&reopened, conversation, &owner, "")?.exchanges[0].turns[1].text,
+                text
+            );
+            assert!(reopened
+                .expected(Namespace::Conversation, writer::stage(exchange, "draft"))?
+                .0
+                .is_empty());
+            assert!(reopened
+                .expected(
+                    Namespace::Conversation,
+                    writer::stage(exchange, "reader-draft")
+                )?
+                .0
+                .is_empty());
+            continue;
+        }
         match draft_reply {
             Some(REFUSAL) => {
                 assert!(format!("{:#}", delivery.unwrap_err()).contains("could not generate"))
@@ -2220,6 +2258,21 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         );
         assert_eq!(user.mode, Mode::Writer);
         let (outcome, text) = if draft_reply == REFUSAL {
+            let presentation = project(&reopened, conversation, &owner, "")?;
+            assert_eq!(
+                presentation.exchanges[0].turns[1].text,
+                crate::conversation_feedback::draft_failure_message()
+            );
+            let context = reopened.context(
+                conversation,
+                &crate::conversation::ContextBudget {
+                    max_text_bytes: 4096,
+                    max_turns: 32,
+                    provider_token_limit: Some(4096),
+                },
+                |turns| Ok(turns.len()),
+            )?;
+            assert!(!context.turns.iter().any(|turn| turn.id == draft_id));
             (
                 Outcome::Failed,
                 crate::conversation_feedback::draft_failure_message(),

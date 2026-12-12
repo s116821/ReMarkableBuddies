@@ -53,6 +53,10 @@ impl Dispatch<'_> {
             source,
         };
         let composer_bound = submitted.composer_visit().is_some();
+        ensure!(
+            composer_bound || self.admits(Mode::Reader, false),
+            "Reader disabled"
+        );
         let observed = page.observe_source();
         if let (true, Ok(current)) = (composer_bound, &observed) {
             // The editor binds the draft to its page. Adopt a new notebook order
@@ -177,7 +181,7 @@ impl Dispatch<'_> {
             engine,
             super::ReaderInput::Submitted {
                 submission: Box::new(submitted),
-                route_writer: composer_bound && self.admits(Mode::Writer, false),
+                route_composer: composer_bound,
             },
             None,
             &scope,
@@ -208,7 +212,7 @@ impl Dispatch<'_> {
                     },
                 )?;
                 let failed = reply.failed;
-                let delivery = scope.present_submitted_draft(
+                let delivery = scope.present_saved_reply(
                     ledger,
                     &submission,
                     binding_head,
@@ -218,6 +222,41 @@ impl Dispatch<'_> {
                 )?;
                 ensure!(!failed, "Submitted Writer could not generate a draft");
                 return Ok(delivery);
+            }
+            Ok(super::ReceivedReply::Disabled(disabled)) => {
+                let (submission, mode) = *disabled;
+                submission.check_current(ledger)?;
+                let user = submission.turn();
+                let text = crate::conversation_feedback::disabled_buddy_reply(&mode);
+                let id = crate::conversation_feedback::disabled_reply_id(user.exchange);
+                let saved = ledger.append(
+                    writer::stage(user.exchange, "composer-module-outcome"),
+                    submission.heads().0,
+                    Turn {
+                        id,
+                        role: crate::conversation::Role::Assistant,
+                        mode,
+                        outcome: Outcome::Failed,
+                        text: Some(text.into()),
+                        ..user.clone()
+                    },
+                    vec![],
+                )?;
+                let revision = ledger.expected(Namespace::Conversation, id)?;
+                let reply = writer::SubmittedReply {
+                    root: saved.historical.applied_root_revision,
+                    head: (
+                        id,
+                        *revision
+                            .0
+                            .first()
+                            .context("disabled module reply revision absent")?,
+                    ),
+                    text: text.into(),
+                    failed: true,
+                };
+                scope.present_saved_reply(ledger, &submission, binding_head, shown, reply, page)?;
+                bail!("{text}");
             }
             Err(error) => Err(error),
         };
@@ -432,7 +471,7 @@ impl Dispatch<'_> {
 }
 
 impl RequestScope {
-    fn present_submitted_draft(
+    fn present_saved_reply(
         &self,
         ledger: &Ledger,
         submitted: &SubmittedUser,
@@ -461,11 +500,14 @@ impl RequestScope {
             .store()
             .value(Namespace::Conversation, user.id)?
             .context("submitted Writer turn missing")?;
+        let disabled_reply = reply.failed
+            && reply.head.0 == crate::conversation_feedback::disabled_reply_id(self.operation);
         ensure!(
-            revision.parents.contains(&submitted.turn_revision())
-                && matches!(Ledger::decode(&revision)?, Record::Turn(turn)
+            (disabled_reply && revision.revision_id == submitted.turn_revision())
+                || (revision.parents.contains(&submitted.turn_revision())
+                    && matches!(Ledger::decode(&revision)?, Record::Turn(turn)
                     if turn.mode == Mode::Writer && turn.exchange == self.operation
-                    && turn.text == user.text),
+                    && turn.text == user.text)),
             "submitted Writer turn changed"
         );
         let mut expected = before.content.clone();
@@ -520,7 +562,7 @@ impl RequestScope {
             }
             Ok((_, None)) if !supported || reply.failed => Ok(TypedReplyDelivery::AwaitingPage),
             Err(PageFailure::Refused) => Ok(TypedReplyDelivery::AwaitingPage),
-            _ => bail!("draft saved, but its page write could not be confirmed"),
+            _ => bail!("Writer reply saved, but its page write could not be confirmed"),
         }
     }
 

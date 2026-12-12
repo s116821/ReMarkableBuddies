@@ -1,5 +1,5 @@
 //! Static descriptions of historical facts, never rendering or cancellation authority.
-use crate::conversation::{AttemptReason, Outcome, OutcomeFact, Role, Turn};
+use crate::conversation::{AttemptReason, Mode, Outcome, OutcomeFact, Role, Turn};
 use crate::storage::Uuid;
 use anyhow::{ensure, Result};
 use serde::Serialize;
@@ -10,6 +10,17 @@ pub(crate) const SAVED_DRAFT_NOTICE: &str = "Full draft saved in Buddy history."
 
 pub(crate) fn draft_failure_message() -> &'static str {
     describe_reason(&AttemptReason::RequestFailed, false).2
+}
+
+pub(crate) fn disabled_buddy_reply(mode: &Mode) -> &'static str {
+    match mode {
+        Mode::Reader => "Reader is turned off.",
+        Mode::Writer => "Writer is turned off.",
+    }
+}
+
+pub(crate) fn disabled_reply_id(exchange: Uuid) -> Uuid {
+    crate::writer::stage(exchange, "composer-module-unavailable")
 }
 
 pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
@@ -52,6 +63,25 @@ pub(crate) fn opened_failure_reply(turn: &Turn, reason: &AttemptReason) -> Turn 
 
 /// A canned reply belongs to displayable history, outside model context.
 pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
+    if turn.role == Role::Assistant
+        && turn.outcome == Outcome::Failed
+        && turn.correction_of.is_none()
+        && turn.completion.is_none()
+    {
+        if turn.id == disabled_reply_id(turn.exchange)
+            && turn.sources.is_empty()
+            && turn.text.as_deref() == Some(disabled_buddy_reply(&turn.mode))
+        {
+            return true;
+        }
+        if turn.mode == Mode::Writer
+            && turn.id == crate::writer::stage(turn.exchange, "draft")
+            && turn.sources.len() == 1
+            && turn.text.as_deref() == Some(draft_failure_message())
+        {
+            return true;
+        }
+    }
     if turn.role != Role::Assistant
         || turn.id != opened_reply_id(turn.exchange)
         || !turn.sources.is_empty()

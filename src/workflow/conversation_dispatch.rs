@@ -85,7 +85,7 @@ enum ReaderInput<'a> {
     Text(&'a str),
     Submitted {
         submission: Box<SubmittedUser>,
-        route_writer: bool,
+        route_composer: bool,
     },
 }
 
@@ -98,13 +98,16 @@ struct RoutedDraft {
 enum ReceivedReply {
     Reader(Box<PendingOutput>),
     Draft(Box<RoutedDraft>),
+    Disabled(Box<(SubmittedUser, Mode)>),
 }
 
 impl ReceivedReply {
     fn into_reader(self) -> Result<PendingOutput> {
         match self {
             Self::Reader(output) => Ok(*output),
-            Self::Draft(_) => bail!("unexpected Writer route outside the typed receiver"),
+            Self::Draft(_) | Self::Disabled(_) => {
+                bail!("unexpected route outside the typed receiver")
+            }
         }
     }
 }
@@ -382,7 +385,7 @@ impl<'a> Dispatch<'a> {
             engine,
             ReaderInput::Submitted {
                 submission: Box::new(submission),
-                route_writer: false,
+                route_composer: false,
             },
             history_range,
             admitted,
@@ -408,14 +411,14 @@ impl<'a> Dispatch<'a> {
 
         self.require_ledger(ledger)?;
         let reader_enabled = self.admits(Mode::Reader, false);
-        let route_writer = matches!(
+        let route_composer = matches!(
             &input,
             ReaderInput::Submitted {
-                route_writer: true,
+                route_composer: true,
                 ..
             }
         );
-        ensure!(reader_enabled || route_writer, "Reader disabled");
+        ensure!(reader_enabled || route_composer, "Reader disabled");
         let (before, page) = match &input {
             ReaderInput::Text(request) => {
                 ensure!(
@@ -542,7 +545,7 @@ impl<'a> Dispatch<'a> {
                 request,
                 bound_page.as_ref(),
                 &preference,
-                route_writer,
+                (route_composer, reader_enabled),
                 self.memory
                     .as_deref()
                     .map(|provider| (provider, memory_document, persisted_user.created_ms)),
@@ -589,14 +592,28 @@ impl<'a> Dispatch<'a> {
                 return Err(error);
             }
         };
-        let FollowupAnswer::ReaderAnswer { text } = answer else {
-            return Ok(ReceivedReply::Draft(Box::new(RoutedDraft {
-                submission,
-                history,
-                preference,
-            })));
+        let text = match answer {
+            FollowupAnswer::ConversationDraft if self.admits(Mode::Writer, false) => {
+                return Ok(ReceivedReply::Draft(Box::new(RoutedDraft {
+                    submission,
+                    history,
+                    preference,
+                })));
+            }
+            FollowupAnswer::ConversationDraft => {
+                return Ok(ReceivedReply::Disabled(Box::new((
+                    submission,
+                    Mode::Writer,
+                ))));
+            }
+            FollowupAnswer::ReaderAnswer { text } if reader_enabled => text,
+            FollowupAnswer::ReaderAnswer { .. } | FollowupAnswer::ReaderRequest => {
+                return Ok(ReceivedReply::Disabled(Box::new((
+                    submission,
+                    Mode::Reader,
+                ))));
+            }
         };
-        ensure!(reader_enabled, "Reader disabled");
         let draft = Turn {
             id: writer::stage(admitted.operation, "reader-draft"),
             sequence: 0,
