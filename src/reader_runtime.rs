@@ -544,12 +544,10 @@ pub fn run_installed_selected(
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub fn run_installed_selected_stock(
     config: Config,
+    notification: Option<crate::workflow::resident_supervisor::health::NotificationEnvironment>,
     initialize_logging: impl FnOnce(),
 ) -> Result<()> {
-    use crate::{
-        storage::sync::selected::ReaderPreferences,
-        workflow::resident_supervisor::health::NotificationEnvironment,
-    };
+    use crate::storage::sync::selected::ReaderPreferences;
     use std::time::Instant;
 
     let scope = config
@@ -570,9 +568,7 @@ pub fn run_installed_selected_stock(
         Instant::now(),
     )?;
     let (store, reader, policy, token) = policy.promote_targets(store, reader, token)?;
-    let health = NotificationEnvironment::capture()
-        .connect()?
-        .context("selected stock Reader service health unavailable")?;
+    let health = notification.map(|env| env.connect()).transpose()?.flatten();
     crate::workflow::run_selected_stock_reader(store, reader, config_path, health, policy, token)
 }
 

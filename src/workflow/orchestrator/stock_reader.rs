@@ -35,6 +35,8 @@ use std::{
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
 mod selected;
+#[cfg(test)]
+pub(crate) use selected::run_selected_stock_fixture;
 pub(crate) use selected::run_selected_stock_reader;
 
 impl<M: LLMEngine> Orchestrator<M> {

@@ -25,7 +25,7 @@ pub(crate) fn run_selected_stock_reader(
     store: Arc<Store>,
     reader: Arc<SelectedAdmission>,
     config_path: &Path,
-    health: ServiceHealth,
+    health: Option<ServiceHealth>,
     startup: ReaderPreferences,
     startup_token: SelectionToken,
 ) -> Result<()> {
@@ -40,7 +40,9 @@ pub(crate) fn run_selected_stock_reader(
         effective.trigger_corner,
         effective.debug_dump,
     )?;
-    workflow.enable_service_health(health)?;
+    if let Some(health) = health {
+        workflow.enable_service_health(health)?;
+    }
     let notebook = Notebook::installed()?;
     let _worker = Worker::google(store.clone(), startup.config().sync.clone())?;
     let mode = startup.mode_token().clone();
@@ -295,34 +297,16 @@ fn receive<M: LLMEngine>(
     let mut png = std::io::Cursor::new(Vec::new());
     image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
     let png = png.into_inner();
-    let images = Screenshot::reader_images_from_owned_png(&png)?
-        .into_iter()
-        .map(|bytes| STANDARD.encode(bytes))
-        .collect::<Vec<_>>();
-    let png_sha256 = digest(&png);
-    let (token, acknowledgment) = {
-        let token = opened.binding.selection();
-        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
-        let [catalog, preference] = policy.gates();
-        SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
-            policy.verify_locked(store, &reader, token, &mut reads)?;
-            policy.require_acquisition_time()?;
-            workflow.check_request_progress()?;
-            confirm_stock(notebook, &opened.selection, &mut input)?;
-            ResidentPrepared::new_stock_bound(
-                store,
-                token,
-                (&observation, png),
-                &opened.binding,
-                Uuid::new_v4(),
-                clock_ms()?,
-                &mut reads,
-            )?
-            .publish_locked(store, token, &mut reads)
-        })?
-    };
-    let attempt =
-        Attempt::prepare_stock(ledger, workflow, token, acknowledgment, policy, &png_sha256)?;
+    let (attempt, images) = prepare(
+        workflow,
+        ledger,
+        &reader,
+        policy,
+        &opened.binding,
+        &observation,
+        png,
+        &mut || confirm_stock(notebook, &opened.selection, &mut input),
+    )?;
     answer(
         workflow,
         ledger,
@@ -334,6 +318,48 @@ fn receive<M: LLMEngine>(
         &preference,
         provider.as_deref(),
     )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare(
+    workflow: &mut Workflow,
+    ledger: &Ledger,
+    reader: &SelectedAdmission,
+    policy: ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    png: Vec<u8>,
+    confirm: &mut dyn FnMut() -> Result<()>,
+) -> Result<(Attempt, Vec<String>)> {
+    let images = Screenshot::reader_images_from_owned_png(&png)?
+        .into_iter()
+        .map(|bytes| STANDARD.encode(bytes))
+        .collect::<Vec<_>>();
+    let png_sha256 = digest(&png);
+    let (token, acknowledgment) = {
+        let token = binding.selection();
+        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        let [catalog, preference] = policy.gates();
+        SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+            policy.verify_locked(store, reader, token, &mut reads)?;
+            policy.require_acquisition_time()?;
+            workflow.check_request_progress()?;
+            confirm()?;
+            ResidentPrepared::new_stock_bound(
+                store,
+                token,
+                (observation, png),
+                binding,
+                Uuid::new_v4(),
+                clock_ms()?,
+                &mut reads,
+            )?
+            .publish_locked(store, token, &mut reads)
+        })?
+    };
+    let attempt =
+        Attempt::prepare_stock(ledger, workflow, token, acknowledgment, policy, &png_sha256)?;
+    Ok((attempt, images))
 }
 
 fn confirm_stock(notebook: &Notebook, target: &Selection, input: &mut RequestInput) -> Result<()> {
@@ -357,24 +383,14 @@ fn answer<M: LLMEngine>(
     preference: &crate::config::PersonalizationSnapshot,
     provider: Option<&dyn crate::memory::Provider>,
 ) -> Result<()> {
-    engine.clear_content();
-    engine.add_text_content(&ordinary_pdf::analysis_prompt(true, true, true));
-    engine.add_text_content(crate::conversation::target::GEOMETRY_CONTRACT);
-    for image in images {
-        engine.add_image_content(image);
-    }
-    let response = attempt.selected_first_answer()?.execute_model_with_guard(
+    let reading = recognize(
+        ledger,
         engine,
-        &mut || {
-            attempt.model_progress()?;
-            workflow.check_request_progress()
-        },
-        None,
+        &mut attempt,
+        images,
+        &mut || workflow.check_request_progress(),
         &mut || confirm_stock(notebook, &opened.selection, input),
-    );
-    engine.clear_content();
-    let reading = stock_recognition::<M>(&response?)?;
-    attempt.interpret_with_selection(ledger, &reading.question, None)?;
+    )?;
     let initial = notebook.scene(&opened.selection)?;
     let target = StockOutputTarget {
         notebook,
@@ -398,10 +414,81 @@ fn answer<M: LLMEngine>(
     } else {
         None
     };
+    let answer = compose_answer(
+        ledger,
+        engine,
+        &mut attempt,
+        &reading,
+        images,
+        (
+            opened.selection.document(),
+            preference,
+            opened.history.as_deref(),
+        ),
+        provider,
+        &mut || workflow.check_request_progress(),
+    )?;
+    if let Some((output, prefix)) = staged {
+        if let Err(error) = finish_page(
+            workflow,
+            &target,
+            input,
+            &attempt,
+            &opened.binding,
+            output,
+            &prefix,
+            &answer,
+        ) {
+            log::debug!("Selected stock answer retained without confirmed page save: {error:#}");
+        }
+    }
+    Ok(())
+}
+
+fn recognize<M: LLMEngine>(
+    ledger: &Ledger,
+    engine: &mut M,
+    attempt: &mut Attempt,
+    images: &[String],
+    progress: &mut dyn FnMut() -> Result<()>,
+    confirm: &mut dyn FnMut() -> Result<()>,
+) -> Result<AnalysisResult> {
+    engine.clear_content();
+    engine.add_text_content(&ordinary_pdf::analysis_prompt(true, true, true));
+    engine.add_text_content(crate::conversation::target::GEOMETRY_CONTRACT);
+    for image in images {
+        engine.add_image_content(image);
+    }
+    let response = attempt.selected_first_answer()?.execute_model_with_guard(
+        engine,
+        &mut || {
+            attempt.model_progress()?;
+            progress()
+        },
+        None,
+        confirm,
+    );
+    engine.clear_content();
+    let reading = stock_recognition::<M>(&response?)?;
+    attempt.interpret_with_selection(ledger, &reading.question, None)?;
+    Ok(reading)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_answer<M: LLMEngine>(
+    ledger: &Ledger,
+    engine: &mut M,
+    attempt: &mut Attempt,
+    reading: &AnalysisResult,
+    images: &[String],
+    (document, preference, history): (Uuid, &crate::config::PersonalizationSnapshot, Option<&str>),
+    provider: Option<&dyn crate::memory::Provider>,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
     let memory = provider
         .map(|provider| {
             let mut query = crate::memory::Query::new(reading.question.clone(), clock_ms()?);
-            query.document = Some(opened.selection.document());
+            query.document = Some(document);
             let view = attempt.query_memory(provider, &query)?;
             ensure!(
                 view.selected()
@@ -424,10 +511,10 @@ fn answer<M: LLMEngine>(
         images,
         usable,
         preference,
-        opened.history.as_deref(),
+        history,
         &mut || {
             attempt.model_progress()?;
-            workflow.check_request_progress()
+            progress()
         },
         &mut |engine, progress| {
             attempt.selected_first_answer()?.execute_model_with_guard(
@@ -440,21 +527,7 @@ fn answer<M: LLMEngine>(
     )?;
     let text = Workflow::with_source_description(answer.clone(), reading.about.as_deref());
     attempt.generated_with_memory(ledger, text, memory)?;
-    if let Some((output, prefix)) = staged {
-        if let Err(error) = finish_page(
-            workflow,
-            &target,
-            input,
-            &attempt,
-            &opened.binding,
-            output,
-            &prefix,
-            &answer,
-        ) {
-            log::debug!("Selected stock answer retained without confirmed page save: {error:#}");
-        }
-    }
-    Ok(())
+    Ok(answer)
 }
 
 fn stage_question(
@@ -535,6 +608,9 @@ fn finish_page(
         confirm_stock(target.notebook, target.opened, input)
     })?;
     confirm_stock(target.notebook, target.opened, input)?;
+    // The live effect pin admits only the Pending operation. Settlement
+    // rechecks the exact Pending token and original turn before its own commit.
+    drop(pin);
     pending.complete(SourceObservation {
         document: target.opened.document(),
         page: target.opened.page(),
@@ -545,6 +621,76 @@ fn finish_page(
         capability_revision: PROCEDURE.into(),
         evidence_procedure: SAVE_PROCEDURE.into(),
     })?;
-    drop(pin);
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn run_selected_stock_fixture(
+    reader: Arc<SelectedAdmission>,
+    policy: ReaderPreferences,
+    token: SelectionToken,
+    receipt: BindingReceipt,
+    engine: &mut impl LLMEngine,
+    validate_handoff: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    let store = reader.writer_store().clone();
+    let ledger = Ledger::new(store);
+    let mut workflow = Workflow::selected_owned_reader_fixture(reader.clone());
+    let source = receipt.source.clone();
+    let preference = policy.config().personalization_snapshot()?;
+    let provider =
+        crate::memory::configured(reader.writer_store().clone(), &policy.config().memory)?;
+    provider.require_selected_reader(&reader)?;
+    let binding = {
+        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        let [catalog, preference] = policy.gates();
+        SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
+            let snapshot = policy.verify_snapshot_locked(store, &reader, &token, &mut reads)?;
+            reader.publish_stock_first_page_locked(
+                store,
+                snapshot,
+                receipt,
+                &mut reads,
+                &mut || Ok(()),
+            )
+        })?
+    };
+    let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    ensure!(
+        source.content_revision.as_deref() == Some(digest(scene).as_str()),
+        "fixture stock scene revision differs"
+    );
+    let mut png = std::io::Cursor::new(Vec::new());
+    let image =
+        crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
+    image::DynamicImage::ImageRgba8(image).write_to(&mut png, image::ImageFormat::Png)?;
+    let (mut attempt, images) = prepare(
+        &mut workflow,
+        &ledger,
+        &reader,
+        policy,
+        &binding,
+        &source,
+        png.into_inner(),
+        &mut || Ok(()),
+    )?;
+    let reading = recognize(
+        &ledger,
+        engine,
+        &mut attempt,
+        &images,
+        &mut || Ok(()),
+        validate_handoff,
+    )?;
+    compose_answer(
+        &ledger,
+        engine,
+        &mut attempt,
+        &reading,
+        &images,
+        (source.document, &preference, None),
+        Some(provider.as_ref()),
+        &mut || Ok(()),
+    )?;
     Ok(())
 }

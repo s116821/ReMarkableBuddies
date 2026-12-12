@@ -756,6 +756,7 @@ fn main() -> Result<()> {
         if config.reader.selection.is_some() {
             return remarkable_reader_buddy::reader_runtime::run_installed_selected_stock(
                 config,
+                notification_environment,
                 || {
                     let mut logger =
                         logging(args.log_level, std::env::var("RUST_LOG").ok().as_deref());
