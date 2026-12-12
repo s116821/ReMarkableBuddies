@@ -2694,25 +2694,65 @@ fn typed_writer_refinement_cleanup_accepts_only_settled_lineage() -> Result<()> 
     let ledger = files.open()?;
     // The modeled page has acknowledged exact display for each draft. Supply
     // the ordinary completion fact to exercise cleanup of fully settled rows.
-    for (mut draft, observed) in visible {
+    for (draft, observed) in &mut visible {
         draft.outcome = Outcome::Completed;
         draft.completion = Some(CompletionEvidence {
             native_operation: draft.exchange,
             exact_text: draft.text.clone().context("displayed draft absent")?,
-            observation: observed,
+            observation: observed.clone(),
             procedure: "modeled-readback".into(),
         });
         ledger.advance(
             Uuid::new_v4(),
             ledger.expected(Namespace::Conversation, conversation)?,
             ledger.expected(Namespace::Conversation, draft.id)?,
-            draft,
+            draft.clone(),
         )?;
     }
     drop(ledger);
     let eligible = cleanup()?;
     assert_eq!(eligible.summary.turns, 10);
     assert_eq!(eligible.summary.export_associations, 0);
+
+    let ledger = files.open()?;
+    let records = ledger.inspect(conversation, false)?;
+    let wrong_parent = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.mode == Mode::Reader && turn.role == Role::Assistant => {
+                Some(turn.id)
+            }
+            _ => None,
+        })
+        .context("Reader control turn absent")?;
+    let original = &visible[0].0;
+    let exchange = Uuid::new_v4();
+    ledger.append(
+        Uuid::new_v4(),
+        ledger.expected(Namespace::Conversation, conversation)?,
+        Turn {
+            id: writer::stage(exchange, "composer-user"),
+            exchange,
+            role: Role::User,
+            sequence: 0,
+            outcome: Outcome::Interpreted,
+            text: Some("Refine the wrong source.".into()),
+            correction_of: Some(wrong_parent),
+            completion: None,
+            ..(*original).clone()
+        },
+        vec![],
+    )?;
+    drop(ledger);
+    let Err(refusal) = cleanup() else {
+        anyhow::bail!("cleanup accepted a source without its Writer lineage");
+    };
+    assert!(
+        refusal
+            .to_string()
+            .contains("inherited Writer source lacks a verified earlier draft"),
+        "{refusal:#}"
+    );
     Ok(())
 }
 
@@ -2824,8 +2864,8 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
                     Some(turn.id),
                 _ => None,
             })
-            .collect::<Vec<_>>(),
-        [earlier, latest],
+            .collect::<std::collections::BTreeSet<_>>(),
+        [earlier, latest].into(),
     );
     assert!(records
         .iter()
