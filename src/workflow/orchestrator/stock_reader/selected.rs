@@ -6,6 +6,7 @@ use crate::{
         selected_reader_output::feedback::FailureReply, selected_reader_prepare::ResidentPrepared,
         SelectedAdmission, SelectedBindingCandidate,
     },
+    handwriting::ConfirmedContext,
     llm::openai::OpenAI,
     storage::{
         selection::SelectionToken,
@@ -376,6 +377,8 @@ fn receive<M: LLMEngine>(
     if let Some(revision) = paper_revision {
         observation.content_revision = Some(revision);
     }
+    let handwriting =
+        capture_stock_handwriting(&page, &policy, &reader, opened.binding.selection())?;
     let StockSourceImages { png, views } = page;
     let images = views
         .into_iter()
@@ -383,7 +386,13 @@ fn receive<M: LLMEngine>(
         .collect::<Vec<_>>();
     let routed = if policy.config().admits_writer(false) {
         match writer::recognize(
-            workflow, &policy, &reader, notebook, &opened, engine, &images,
+            workflow,
+            &policy,
+            &reader,
+            notebook,
+            &opened,
+            engine,
+            (&images, handwriting.as_ref()),
         ) {
             Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
             Ok(submission::Routed::Note {
@@ -419,7 +428,7 @@ fn receive<M: LLMEngine>(
         workflow,
         ledger,
         &reader,
-        policy,
+        (policy, handwriting),
         &opened.binding,
         &observation,
         (png, routed.is_some()),
@@ -437,11 +446,35 @@ fn receive<M: LLMEngine>(
     )
 }
 
+fn capture_stock_handwriting(
+    page: &StockSourceImages,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+) -> Result<Option<ConfirmedContext>> {
+    if !policy.config().handwriting.enabled {
+        return Ok(None);
+    }
+    let targets = std::iter::once(digest(&page.png))
+        .chain(page.views.iter().map(|view| digest(view)))
+        .collect();
+    policy
+        .capture_handwriting(reader, token, &targets)?
+        .map(|capture| {
+            ensure!(
+                capture.selection.status() != "partial-empty",
+                "selected handwriting context incomplete"
+            );
+            Ok(capture.context)
+        })
+        .transpose()
+}
+
 fn prepare(
     workflow: &mut Workflow,
     ledger: &Ledger,
     reader: &SelectedAdmission,
-    policy: ReaderPreferences,
+    (policy, handwriting): (ReaderPreferences, Option<ConfirmedContext>),
     binding: &SelectedBindingCandidate,
     observation: &SourceObservation,
     (png, routed): (Vec<u8>, bool),
@@ -482,6 +515,7 @@ fn prepare(
         acknowledgment,
         policy,
         (&png_sha256, routed),
+        handwriting,
     )
 }
 
@@ -664,7 +698,13 @@ fn recognize<M: LLMEngine>(
     let response = if let Some(routed) = routed {
         routed
     } else {
-        stock_recognition_inputs(engine, images, None, history, None)?;
+        stock_recognition_inputs(
+            engine,
+            images,
+            attempt.selected_handwriting(),
+            history,
+            None,
+        )?;
         attempt.selected_first_answer()?.execute_model_with_guard(
             engine,
             &mut || {
@@ -1121,7 +1161,9 @@ pub(crate) fn run_selected_stock_fixture(
         source.content_revision.as_deref() == Some(digest(scene).as_str()),
         "fixture stock scene revision differs"
     );
-    let StockSourceImages { png, views } = StockSourceImages::from_blank(scene)?;
+    let page = StockSourceImages::from_blank(scene)?;
+    let handwriting = capture_stock_handwriting(&page, &policy, &reader, binding.selection())?;
+    let StockSourceImages { png, views } = page;
     let images = views
         .into_iter()
         .map(|bytes| STANDARD.encode(bytes))
@@ -1130,7 +1172,7 @@ pub(crate) fn run_selected_stock_fixture(
         &mut workflow,
         &ledger,
         &reader,
-        policy,
+        (policy, handwriting),
         &binding,
         &source,
         (png, false),

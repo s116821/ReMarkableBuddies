@@ -17,16 +17,26 @@ pub(super) fn recognize(
     notebook: &Notebook,
     opened: &Opened,
     engine: &mut dyn LLMEngine,
-    images: &[String],
+    (images, handwriting): (&[String], Option<&ConfirmedContext>),
 ) -> Result<submission::Routed> {
     let token = opened.binding.selection();
+    let handwriting_owner = handwriting
+        .map(ConfirmedContext::selected_owner)
+        .transpose()?;
     let submitted = Cell::new(false);
     let interrupted = Cell::new(false);
     let runtime = RefCell::new(workflow);
     let submit = |send: &mut dyn FnMut() -> Result<()>| {
         let mut reads = policy.reads(ReaderPhase::Submission)?;
         let [catalog, preferences] = policy.gates();
-        SelectedAdmission::with_gates(&[reader, catalog, preferences], |store| {
+        let mut gates = vec![reader, catalog, preferences];
+        if let Some(owner) = handwriting_owner {
+            owner.join_gates(&mut gates);
+        }
+        SelectedAdmission::with_gates(&gates, |store| {
+            let _checkpoint = handwriting_owner
+                .map(|owner| owner.verify_locked(store, &mut reads))
+                .transpose()?;
             policy.verify_locked(store, reader, token, &mut reads)?;
             policy.require_acquisition_time()?;
             notebook.check_session(&opened.selection.session)?;
@@ -40,7 +50,7 @@ pub(super) fn recognize(
     stock_recognition_inputs(
         engine,
         images,
-        None,
+        handwriting.filter(|context| !context.identity().examples.is_empty()),
         opened.history.as_deref(),
         Some(policy.config().export_destination()),
     )?;

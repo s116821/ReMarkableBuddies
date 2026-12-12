@@ -626,6 +626,7 @@ impl Selected {
         acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
         policy: ReaderPreferences,
         (png_sha256, routed): (&str, bool),
+        handwriting: Option<crate::handwriting::ConfirmedContext>,
     ) -> Result<(Self, Turn)> {
         let (mut selected, turn) = Self::new_resident_with_source(
             ledger,
@@ -649,6 +650,7 @@ impl Selected {
             },
         )?;
         selected.stock = true;
+        selected.handwriting = handwriting;
         if routed {
             selected.model_stage.set(1);
         }
