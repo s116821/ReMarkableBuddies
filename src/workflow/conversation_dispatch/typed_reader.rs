@@ -520,12 +520,13 @@ fn apply_edit<const N: usize>(
     page: &mut impl SubmittedReaderPage,
     edit: &Edit,
 ) -> Result<Result<VerifiedEdit, PageFailure>> {
-    let effect =
+    let accepted =
         ledger
             .store()
             .with_current_heads(generation, Namespace::Conversation, heads, || {
-                page.apply(edit)
+                page.begin_typed_edit(edit)
             })?;
+    let effect = accepted.finish();
     Ok(match verify_edit_result(page, edit, effect) {
         Ok(Some(saved)) => Ok(saved),
         Ok(None) => Err(PageFailure::Refused),

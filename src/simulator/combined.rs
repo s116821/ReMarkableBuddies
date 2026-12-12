@@ -1953,6 +1953,8 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
             (true, Some(Case::Refused)),
             (false, Some(Case::ChangedReadback)),
             (true, Some(Case::ChangedReadback)),
+            (false, Some(Case::Unknown)),
+            (true, Some(Case::Unknown)),
         ],
     )
 }
@@ -2090,6 +2092,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
                 seal: "original".into(),
             },
             on_source_read: None,
+            on_typed_save: None,
             receipt: None,
             fault: None,
             calls: 0,
@@ -2488,7 +2491,8 @@ fn exercise_typed_page(
 ) -> Result<()> {
     use super::exchange_history::{seed, Case, ModeledPage};
     use crate::workflow::exchange_history::{
-        project, Content, PageState, PresentedExchange, PresentedTurn, SubmittedReaderPage,
+        project, Content, EditAction, PageState, PresentedExchange, PresentedTurn,
+        SubmittedReaderPage,
     };
 
     for &(question_visible, fault) in cases {
@@ -2497,6 +2501,7 @@ fn exercise_typed_page(
         let (conversation, owner, ..) = seed(&ledger, 0)?;
         let mut page = ModeledPage {
             on_source_read: None,
+            on_typed_save: None,
             order_revision: None,
             state: PageState {
                 owner,
@@ -2552,6 +2557,7 @@ fn exercise_typed_page(
         let request = scope(&ledger, conversation, &source)?;
         let saved = submit_typed_question(&ledger, &request, "double that")?;
         let user = saved.turn().clone();
+        let answer_id = writer::stage(user.exchange, "reader-draft");
         if question_visible {
             page.state.content.exchanges.insert(
                 0,
@@ -2587,8 +2593,56 @@ fn exercise_typed_page(
             assert_eq!(earlier.turns[1].text, "4");
             Ok(())
         }));
+        let observe_save = !provider_fails && matches!(fault, None | Some(Case::Unknown));
+        let (observed, saves) = std::sync::mpsc::channel();
+        if observe_save {
+            let store = ledger.store().clone();
+            let user_id = user.id;
+            let exchange = user.exchange;
+            page.on_typed_save = Some(Box::new(move |edit| {
+                let (id, text, outcome) = match edit.action {
+                    EditAction::PresentUser => (user_id, "double that", Outcome::Interpreted),
+                    EditAction::PresentAnswer => (answer_id, "8", Outcome::Generated),
+                    action => panic!("unexpected typed save: {action:?}"),
+                };
+                let (send, result) = std::sync::mpsc::sync_channel(1);
+                let store = store.clone();
+                let read = std::thread::spawn(move || {
+                    let _ = send.send(store.value(Namespace::Conversation, id));
+                });
+                // Wait for an actual Store read while save observation is still
+                // in progress. A held Store lock must fail the test, not hang it.
+                let stored = result
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("typed save observation could not read the Store")
+                    .expect("read typed turn during save observation")
+                    .expect("typed turn persisted before save observation");
+                read.join().expect("typed save Store reader");
+                let presented = edit.expected.exchanges[0]
+                    .turns
+                    .iter()
+                    .find(|turn| turn.id == id)
+                    .expect("accepted edit contains its current turn");
+                assert_eq!(presented.revision, stored.revision_id);
+                let Record::Turn(turn) = Ledger::decode(&stored).expect("read stored typed turn")
+                else {
+                    panic!("typed save did not retain a turn")
+                };
+                assert_eq!((turn.conversation, turn.exchange), (conversation, exchange));
+                assert_eq!(turn.outcome, outcome);
+                assert_eq!(turn.text.as_deref(), Some(text));
+                observed.send(edit.action).expect("record typed save");
+            }));
+        }
         let result = dispatch.answer_typed_followup(&ledger, &mut model, saved, source, &mut page);
-        let answer_id = writer::stage(user.exchange, "reader-draft");
+        if observe_save {
+            let expected = match (question_visible, fault) {
+                (false, Some(Case::Unknown)) => &[EditAction::PresentUser][..],
+                (true, _) => &[EditAction::PresentAnswer],
+                (false, _) => &[EditAction::PresentUser, EditAction::PresentAnswer],
+            };
+            assert_eq!(saves.try_iter().collect::<Vec<_>>(), expected);
+        }
         drop((dispatch, ledger));
         let reopened = files.open()?;
         let answer = reopened.store().value(Namespace::Conversation, answer_id)?;
@@ -2654,6 +2708,13 @@ fn exercise_typed_page(
         if let Some(fault) = fault {
             use crate::conversation::AttemptReason;
             assert!(result.is_err());
+            assert_eq!(page.calls, 1, "uncertain or refused edit was retried");
+            if matches!(fault, Case::Unknown) {
+                let displayed = &page.state.content.exchanges[0];
+                assert_eq!(displayed.id, user.exchange);
+                assert_eq!(displayed.turns.len(), if question_visible { 2 } else { 1 });
+                assert_eq!(page.state.content.exchanges[1], original.exchanges[0]);
+            }
             let (failed_id, head) = if question_visible {
                 assert_eq!(model.seen.len(), 2);
                 (answer_id, answer.expect("saved model response"))
