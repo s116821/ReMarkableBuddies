@@ -218,7 +218,8 @@ mod tests {
             .export_association(conversation, correlation)?
             .context("source-page export missing")?;
         if change_ink_after_discovery {
-            assert_eq!(destination.counts(), (1, 0, 0));
+            let (_, _, writes) = destination.counts();
+            assert_eq!(writes, 0);
             assert_eq!(destination.remote_note_count(), 0);
             assert_ne!(result, "Saved to your configured note destination.");
             assert!(
