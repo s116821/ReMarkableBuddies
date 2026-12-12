@@ -16,6 +16,43 @@ pub(crate) fn writer_draft_text(markdown: &str, about: Option<&str>) -> Result<S
     Ok(plain_markdown(markdown))
 }
 
+/// Older stock exchanges are plain text. Compare a positively identified
+/// draft; another exchange or a compact history notice may follow it.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn stock_draft_matches(
+    history: &str,
+    request: &str,
+    rendered: &str,
+    plain: &str,
+) -> bool {
+    let question = format!("Q: {request}\n\nA: ");
+    let answer = history.strip_prefix(&question).or_else(|| {
+        history
+            .split_once(&format!("\n{question}"))
+            .map(|(_, answer)| answer)
+    });
+    let Some(answer) = answer else { return true };
+    const RECEIPT: &str = "Saved to your configured note destination.";
+    // The ordinary presentation puts the export status above the draft. Shared
+    // presentation appends it after the draft.
+    let answer = answer
+        .strip_prefix(&format!("{RECEIPT}\n\n"))
+        .unwrap_or(answer);
+    [
+        rendered,
+        plain,
+        crate::conversation_feedback::SAVED_DRAFT_NOTICE,
+    ]
+    .iter()
+    .filter_map(|text| answer.strip_prefix(*text))
+    .any(|suffix| {
+        let suffix = suffix
+            .strip_prefix(&format!("\n\n{RECEIPT}"))
+            .unwrap_or(suffix);
+        suffix == "\n" || suffix.starts_with("\nQ: ")
+    })
+}
+
 fn plain_markdown(markdown: &str) -> String {
     let options = Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS

@@ -1,5 +1,7 @@
 //! Selected publication for the existing configured note exporter.
 use super::*;
+mod reviewed;
+use super::selected_reviewed_save::{reviewed_archived_note, SelectedReviewedSave};
 use crate::{
     note_export::{PreparedNote, SelectedExportView},
     storage::{
@@ -20,7 +22,7 @@ pub(crate) struct SelectedNoteExport<'a> {
     deadline: Instant,
     dependencies: [SelectionScope; 2],
     note: PreparedNote,
-    pins: [IntentRecordRef; 4],
+    pins: Vec<IntentRecordRef>,
     head: Mutex<Head>,
     events: Mutex<Option<broadcast::Receiver<SelectedWinnerEvent>>>,
 }
@@ -31,6 +33,7 @@ struct Head {
     winner: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum SelectedNoteScope {
     Page(Uuid),
     Region { separate: bool },
@@ -142,6 +145,12 @@ fn selected_region_association(
     Ok(matched)
 }
 
+#[derive(Clone, Copy)]
+enum ExportPurpose<'a> {
+    Generated(&'a SelectedWriterAcknowledgment, SelectedNoteScope, Uuid),
+    Reviewed(&'a SelectedReviewedSave),
+}
+
 impl<'a> SelectedNoteExport<'a> {
     pub(crate) fn new(
         reader: &'a SelectedAdmission,
@@ -151,8 +160,31 @@ impl<'a> SelectedNoteExport<'a> {
         acknowledgment: &SelectedWriterAcknowledgment,
         (scope, effect): (SelectedNoteScope, Uuid),
     ) -> Result<Self> {
+        Self::prepare(
+            reader,
+            policy,
+            binding,
+            token,
+            ExportPurpose::Generated(acknowledgment, scope, effect),
+        )
+    }
+
+    fn prepare(
+        reader: &'a SelectedAdmission,
+        policy: &'a ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        token: SelectionToken,
+        purpose: ExportPurpose<'_>,
+    ) -> Result<Self> {
+        let (root, turn, draft) = match purpose {
+            ExportPurpose::Generated(ack, _, _) => (&ack.root, &ack.turn, &ack.written),
+            ExportPurpose::Reviewed(submitted) => {
+                let draft = submitted.draft().context("Shared note draft absent")?;
+                (submitted.root(), &draft.turn, &draft.written)
+            }
+        };
         let events = reader.writer_store().selected_winner_events();
-        let (note, binding_ref, source) = policy.writer_preferences().with_document_phase(
+        let (note, pins) = policy.writer_preferences().with_document_phase(
             reader,
             Some(&token),
             NotebookPhase::Publication,
@@ -160,7 +192,7 @@ impl<'a> SelectedNoteExport<'a> {
             None,
             |store, reads| {
                 policy.require_result_time()?;
-                let selected = store
+                let mut selected = store
                     .selected_snapshot_with_budget(token.scope(), MAX_ITEMS, reads)?
                     .context("selected note draft absent")?
                     .snapshot;
@@ -173,14 +205,13 @@ impl<'a> SelectedNoteExport<'a> {
                     Namespace::Conversation,
                     Ledger::binding_id(document, receipt.observed_page),
                 )?;
-                let draft = &acknowledgment.written;
                 ensure!(
                     binding_ref.revision_id == binding.binding_revision()
                         && p.current_reference(Namespace::Conversation, conversation)?
-                            == acknowledgment.root
+                            == *root
                         && p.current_reference(Namespace::Conversation, draft.id)?
-                            == acknowledgment.turn
-                        && matches!(p.exact_reference(&acknowledgment.turn)?, Record::Turn(stored) if stored == draft)
+                            == *turn
+                        && matches!(p.exact_reference(turn)?, Record::Turn(stored) if stored == draft)
                         && p.document_ownership()?.get(&conversation)
                             == Some(&DocumentOwnership::Document(document))
                         && draft.conversation == conversation
@@ -193,18 +224,45 @@ impl<'a> SelectedNoteExport<'a> {
                     bail!("selected note source cardinality differs");
                 };
                 let source_ref = p.current_reference(Namespace::Source, *source)?;
-                let source = WriterSource::decode(
-                    p.head(Namespace::Source, *source)
-                        .and_then(|(_, record)| record)
-                        .context("selected note source absent")?
-                        .clone(),
-                )?;
+                let source_record = p.exact_reference(&source_ref)?;
+                let mut pins = vec![root.clone(), binding_ref.clone(), turn.clone(), source_ref.clone()];
+                let (scope, effect) = match purpose {
+                    ExportPurpose::Generated(_, scope, effect) => (Some(scope), effect),
+                    ExportPurpose::Reviewed(submitted) => {
+                        let reviewed = submitted.draft().context("Shared reviewed note absent")?;
+                        let user = submitted.user();
+                        ensure!(
+                            submitted.binding() == &binding_ref
+                                && binding.root_revision() == submitted.prior_root().revision_id
+                                && reviewed.source == source_ref
+                                && p.current_reference(Namespace::Conversation, user.id)? == *submitted.user_ref()
+                                && matches!(p.exact_reference(submitted.user_ref())?, Record::Turn(value) if value == user)
+                                && user.conversation == conversation
+                                && user.sequence > draft.sequence,
+                            "Shared typed Save or reviewed source changed"
+                        );
+                        pins.push(submitted.user_ref().clone());
+                        let effect = crate::writer::stage(user.exchange, "save-note-effect");
+                        if let Record::ArchivedNormalizedSource(archive) = source_record {
+                            let (note, plan) = reviewed_archived_note(&p, &mut selected, reads, draft, archive, effect)?;
+                            pins.push(plan);
+                            return Ok((note, pins));
+                        }
+                        (None, effect)
+                    }
+                };
+                let source = WriterSource::decode(source_record.clone())?;
                 ensure!(
                     source.conversation == conversation
                         && source.document.document == document
-                        && matches!(source.selection, TextScope::Page { .. }),
+                        && (matches!(source.selection, TextScope::Page { .. })
+                            || matches!(purpose, ExportPurpose::Reviewed(_))),
                     "selected note source changed"
                 );
+                let scope = match scope {
+                    Some(scope) => scope,
+                    None => reviewed::scope(&p, &source, receipt)?,
+                };
                 let note = match scope {
                     SelectedNoteScope::Page(correlation) => {
                         ensure!(source.region.is_none(), "expected a whole-page draft");
@@ -245,7 +303,7 @@ impl<'a> SelectedNoteExport<'a> {
                         note
                     }
                 };
-                Ok((note, binding_ref, source_ref))
+                Ok((note, pins))
             },
         )?;
         Ok(Self {
@@ -254,12 +312,7 @@ impl<'a> SelectedNoteExport<'a> {
             deadline: policy.result_deadline(),
             dependencies: policy.gates().map(|gate| gate.scope().clone()),
             note,
-            pins: [
-                acknowledgment.root.clone(),
-                binding_ref,
-                acknowledgment.turn.clone(),
-                source,
-            ],
+            pins,
             head: Mutex::new(Head {
                 token,
                 prepared: None,

@@ -24,6 +24,8 @@ use crate::{
 use std::{cell::RefCell, path::Path, sync::Arc};
 
 mod save;
+mod typed;
+pub use typed::SharedStockSave;
 mod writer;
 
 pub(crate) fn run_selected_stock_reader(

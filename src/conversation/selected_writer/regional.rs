@@ -99,20 +99,21 @@ impl SelectedAdmission {
             .context("regional geometry absent")?;
         let dimensions = origin.target.source.dimensions;
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        let captured = if for_export {
-            Some(target::InstalledRegionCapture::from_png(
-                origin.document,
-                origin
-                    .stock_page
-                    .context("regional export needs a stock capture")?,
-                dimensions,
-                &original,
-                geometry.clone(),
-                progress,
-            )?)
-        } else {
-            None
-        };
+        let captured =
+            if for_export || (origin.stock_page.is_some() && geometry.components.len() == 1) {
+                Some(target::InstalledRegionCapture::from_png(
+                    origin.document,
+                    origin
+                        .stock_page
+                        .context("regional export needs a stock capture")?,
+                    dimensions,
+                    &original,
+                    geometry.clone(),
+                    progress,
+                )?)
+            } else {
+                None
+            };
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let captured: Option<target::InstalledRegionCapture> = {
             ensure!(!for_export, "stock regional export is unavailable");

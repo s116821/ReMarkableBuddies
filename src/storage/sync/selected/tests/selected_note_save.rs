@@ -25,6 +25,7 @@ use crate::{
 )]
 #[path = "../../../../../tests/support/note_export_http.rs"]
 mod http;
+mod reviewed;
 
 #[test]
 fn selected_stock_note_export_uses_only_the_original_verified_worker_winner() -> Result<()> {
@@ -51,6 +52,21 @@ fn selected_stock_circled_save_sends_the_masked_draft_and_respects_an_uncertain_
 }
 
 fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -> Result<()> {
+    exercise_with_reviewed(superseded, lose_ack, capacities, circled, false)
+}
+
+#[test]
+fn selected_typed_reviewed_save_uses_the_existing_draft_and_destination() -> Result<()> {
+    exercise_with_reviewed(false, false, true, false, true)
+}
+
+fn exercise_with_reviewed(
+    superseded: bool,
+    lose_ack: bool,
+    capacities: bool,
+    circled: bool,
+    reviewed: bool,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let fixture = WriterFixture::with_targets(false, circled);
     let fixture_store = &fixture.correction.a;
@@ -338,39 +354,6 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         }
     };
     let destination = open_destination(fixture_store)?;
-    let scope = || {
-        if circled {
-            SelectedNoteScope::Region { separate }
-        } else {
-            SelectedNoteScope::Page(correlation)
-        }
-    };
-    let journal = SelectedNoteExport::new(
-        &fixture.writer,
-        &policy,
-        &binding,
-        draft_token,
-        &acknowledgment,
-        (scope(), effect),
-    )?;
-    let correlation = journal.note().correlation;
-    let association = destination.association_id(conversation, correlation);
-    assert_eq!(destination.backend(), backend);
-    assert!(ledger
-        .export_association(conversation, association)?
-        .is_none());
-    assert!(api.state.lock().unwrap().requests.is_empty());
-    if circled {
-        assert!(journal.note().source_scope.starts_with(&format!(
-            "normalized-document:{document}:installed-region:{source}:"
-        )));
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let owner = ExportOwner::acquire(&ledger).context("fixture exporter busy")?;
-    let (_cancel, canceled) = tokio::sync::watch::channel(false);
-    let mut observed = ExportObservation::default();
     let step_worker = |regional_prepared: Option<SelectionToken>| {
         std::thread::scope(|threads| {
             threads
@@ -411,6 +394,58 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         })
         .unwrap()
     };
+    if reviewed {
+        return reviewed::exercise(
+            reviewed::ReviewedCase {
+                fixture: &fixture,
+                api: &api,
+                destination: &destination,
+                draft: &acknowledgment,
+                observation: SourceObservation {
+                    page: target,
+                    visit: "verified-typed-save-visit".into(),
+                    content_revision: Some(digest(b"verified post-clear Buddy scene")),
+                    ..observation
+                },
+            },
+            || {
+                step_worker(None);
+            },
+        );
+    }
+    let scope = || {
+        if circled {
+            SelectedNoteScope::Region { separate }
+        } else {
+            SelectedNoteScope::Page(correlation)
+        }
+    };
+    let journal = SelectedNoteExport::new(
+        &fixture.writer,
+        &policy,
+        &binding,
+        draft_token,
+        &acknowledgment,
+        (scope(), effect),
+    )?;
+    let correlation = journal.note().correlation;
+    let association = destination.association_id(conversation, correlation);
+    assert_eq!(destination.backend(), backend);
+    assert!(ledger
+        .export_association(conversation, association)?
+        .is_none());
+    assert!(api.state.lock().unwrap().requests.is_empty());
+    if circled {
+        assert!(journal.note().source_scope.starts_with(&format!(
+            "normalized-document:{document}:installed-region:{source}:"
+        )));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let owner = ExportOwner::acquire(&ledger).context("fixture exporter busy")?;
+    let (_cancel, canceled) = tokio::sync::watch::channel(false);
+    let mut observed = ExportObservation::default();
     let export = |journal: &SelectedNoteExport<'_>,
                   supersede: bool,
                   expect_write: bool,

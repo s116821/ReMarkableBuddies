@@ -47,6 +47,7 @@ mod writer_display;
 #[cfg(test)]
 pub(crate) use selected::run_selected_stock_fixture;
 pub(crate) use selected::run_selected_stock_reader;
+pub use selected::SharedStockSave;
 #[cfg(test)]
 pub(crate) use submission::selected_stock_note_fixture;
 
