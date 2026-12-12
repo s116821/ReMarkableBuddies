@@ -36,8 +36,17 @@ const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
 impl<M: LLMEngine> Orchestrator<M> {
     /// Dedicated stock package entry. Native payloads and their profile are separate.
-    pub fn run_stock_notebook_reader(&mut self, config: &Config) -> Result<()> {
+    pub fn run_stock_notebook_reader(
+        &mut self,
+        config: &Config,
+        local: Option<&super::Dispatch<'_>>,
+    ) -> Result<()> {
         ensure!(config.reader_enabled(), "Stock notebook Reader is disabled");
+        if config.handwriting.enabled {
+            self.set_local_handwriting(
+                local.context("Stock Reader handwriting requires ordinary local dispatch")?,
+            )?;
+        }
         let notebook = Notebook::installed()?;
         log::info!("RM2 stock notebook Reader ready");
         loop {
@@ -202,7 +211,24 @@ impl<M: LLMEngine> Orchestrator<M> {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
         let png = png.into_inner();
-        let images = Screenshot::reader_images_from_owned_png(&png)?
+        let target_images = Screenshot::reader_images_from_owned_png(&png)?;
+        let handwriting = self.handwriting.as_ref().map(|runtime| {
+            let targets = std::iter::once(digest(&png))
+                .chain(target_images.iter().map(|image| digest(image)))
+                .collect();
+            runtime.capture(self.ledger.store(), &targets, &mut || {
+                self.workflow
+                    .check_request_progress()
+                    .map_err(|_| crate::handwriting::ContextFailure::Canceled)
+            })
+        });
+        ensure!(
+            handwriting
+                .as_ref()
+                .is_none_or(|capture| capture.failure.is_none()),
+            "Stock Reader handwriting context unavailable"
+        );
+        let images = target_images
             .into_iter()
             .map(|bytes| STANDARD.encode(bytes))
             .collect::<Vec<_>>();
@@ -272,14 +298,25 @@ impl<M: LLMEngine> Orchestrator<M> {
             let response = {
                 let model = super::ModelContent(&mut self.llm);
                 model.0.clear_content();
-                model
-                    .0
-                    .add_text_content(&ordinary_pdf::analysis_prompt(true, true, true));
-                model
-                    .0
-                    .add_text_content(crate::conversation::target::GEOMETRY_CONTRACT);
-                for image in &images {
-                    model.0.add_image_content(image);
+                let prompt = ordinary_pdf::analysis_prompt(true, true, true);
+                let geometry = crate::conversation::target::GEOMETRY_CONTRACT;
+                if let Some(context) = handwriting
+                    .as_ref()
+                    .and_then(|capture| capture.context.as_deref())
+                {
+                    let parts = crate::handwriting::runtime::researched_reader_payload(
+                        &format!("{prompt}\n{geometry}"),
+                        false,
+                        &images,
+                        context,
+                    )?;
+                    crate::handwriting::runtime::send_parts(model.0, &parts);
+                } else {
+                    model.0.add_text_content(&prompt);
+                    model.0.add_text_content(geometry);
+                    for image in &images {
+                        model.0.add_image_content(image);
+                    }
                 }
                 // The request already owns its retained source. A later page turn
                 // affects the final write, while health still bounds provider work.
