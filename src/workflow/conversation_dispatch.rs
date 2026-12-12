@@ -20,7 +20,7 @@ use crate::{
     storage::{Namespace, Uuid},
     writer, LLMEngine,
 };
-use anyhow::{ensure, Result};
+use anyhow::{bail, ensure, Result};
 pub(crate) use followup_research::FollowupResearch;
 use std::sync::Arc;
 pub use typed_reader::TypedReplyDelivery;
@@ -83,7 +83,33 @@ pub struct Dispatch<'a> {
 
 enum ReaderInput<'a> {
     Text(&'a str),
-    Submitted(Box<SubmittedUser>),
+    Submitted {
+        submission: Box<SubmittedUser>,
+        route_composer: bool,
+    },
+}
+
+struct RoutedDraft {
+    submission: SubmittedUser,
+    history: crate::conversation::ContextView,
+    preference: crate::config::PersonalizationSnapshot,
+}
+
+enum ReceivedReply {
+    Reader(Box<PendingOutput>),
+    Draft(Box<RoutedDraft>),
+    Disabled(Box<(SubmittedUser, Mode)>),
+}
+
+impl ReceivedReply {
+    fn into_reader(self) -> Result<PendingOutput> {
+        match self {
+            Self::Reader(output) => Ok(*output),
+            Self::Draft(_) | Self::Disabled(_) => {
+                bail!("unexpected route outside the typed receiver")
+            }
+        }
+    }
 }
 
 impl<'a> Dispatch<'a> {
@@ -339,10 +365,12 @@ impl<'a> Dispatch<'a> {
             history_range,
             admitted,
             observe,
-        )
+        )?
+        .into_reader()
     }
 
     /// The application input owner hands over one freshly committed turn.
+    #[cfg(test)]
     pub(crate) fn reader_submitted(
         &mut self,
         ledger: &Ledger,
@@ -355,11 +383,15 @@ impl<'a> Dispatch<'a> {
         self.receive_reader(
             ledger,
             engine,
-            ReaderInput::Submitted(Box::new(submission)),
+            ReaderInput::Submitted {
+                submission: Box::new(submission),
+                route_composer: false,
+            },
             history_range,
             admitted,
             observe,
-        )
+        )?
+        .into_reader()
     }
 
     fn receive_reader(
@@ -370,12 +402,23 @@ impl<'a> Dispatch<'a> {
         history_range: Option<TurnRange>,
         admitted: &RequestScope,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
-    ) -> Result<PendingOutput> {
-        use crate::conversation::{receiving::answer::AnswerRefusal, AttemptReason};
+    ) -> Result<ReceivedReply> {
+        use crate::conversation::{
+            receiving::answer::{AnswerRefusal, FollowupAnswer},
+            AttemptReason,
+        };
         use anyhow::Context;
 
         self.require_ledger(ledger)?;
-        ensure!(self.admits(Mode::Reader, false), "Reader disabled");
+        let reader_enabled = self.admits(Mode::Reader, false);
+        let route_composer = matches!(
+            &input,
+            ReaderInput::Submitted {
+                route_composer: true,
+                ..
+            }
+        );
+        ensure!(reader_enabled || route_composer, "Reader disabled");
         let (before, page) = match &input {
             ReaderInput::Text(request) => {
                 ensure!(
@@ -387,7 +430,7 @@ impl<'a> Dispatch<'a> {
                 admitted.check(ledger, observe)?;
                 (None, OutputPage::Unchanged(admitted.source.clone()))
             }
-            ReaderInput::Submitted(submission) => {
+            ReaderInput::Submitted { submission, .. } => {
                 SubmittedUser::require_reader(submission.turn())?;
                 submission.check_scope(
                     admitted.conversation,
@@ -461,7 +504,7 @@ impl<'a> Dispatch<'a> {
                 let submission = ledger.append_reader_submission(admitted.root.clone(), user)?;
                 (submission, Ok(prepared))
             }
-            ReaderInput::Submitted(submission) => (*submission, prepared),
+            ReaderInput::Submitted { submission, .. } => (*submission, prepared),
         };
         let (root, user_heads) = submission.heads();
         let persisted_user = submission.turn();
@@ -477,7 +520,7 @@ impl<'a> Dispatch<'a> {
                 .check_current(ledger)
                 .context(AnswerRefusal::ProgressFailed)
         };
-        let answer = (|| {
+        let answer = (|| -> Result<_> {
             let (preference, installed_binding, context) = prepared?;
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let bound_page = installed_binding
@@ -495,20 +538,22 @@ impl<'a> Dispatch<'a> {
                 Some(page) if page.resident_captures.is_empty() && page.sources.is_empty() => None,
                 _ => Some(admitted.source.document),
             };
-            crate::conversation::receiving::answer::follow_up(
+            let answer = crate::conversation::receiving::answer::follow_up(
                 ledger,
                 engine,
                 &context,
                 request,
                 bound_page.as_ref(),
                 &preference,
+                (route_composer, reader_enabled),
                 self.memory
                     .as_deref()
                     .map(|provider| (provider, memory_document, persisted_user.created_ms)),
                 &mut progress,
-            )
+            )?;
+            Ok((answer, context, preference))
         })();
-        let answer = match answer {
+        let (answer, history, preference) = match answer {
             Ok(answer) => answer,
             Err(error) => {
                 let refusal = error.downcast_ref::<AnswerRefusal>();
@@ -547,12 +592,34 @@ impl<'a> Dispatch<'a> {
                 return Err(error);
             }
         };
+        let text = match answer {
+            FollowupAnswer::ConversationDraft if self.admits(Mode::Writer, false) => {
+                return Ok(ReceivedReply::Draft(Box::new(RoutedDraft {
+                    submission,
+                    history,
+                    preference,
+                })));
+            }
+            FollowupAnswer::ConversationDraft => {
+                return Ok(ReceivedReply::Disabled(Box::new((
+                    submission,
+                    Mode::Writer,
+                ))));
+            }
+            FollowupAnswer::ReaderAnswer { text } if reader_enabled => text,
+            FollowupAnswer::ReaderAnswer { .. } | FollowupAnswer::ReaderRequest => {
+                return Ok(ReceivedReply::Disabled(Box::new((
+                    submission,
+                    Mode::Reader,
+                ))));
+            }
+        };
         let draft = Turn {
             id: writer::stage(admitted.operation, "reader-draft"),
             sequence: 0,
             role: Role::Assistant,
             outcome: Outcome::Generated,
-            text: Some(answer),
+            text: Some(text),
             ..persisted_user.clone()
         };
         let saved = ledger.append(
@@ -561,7 +628,7 @@ impl<'a> Dispatch<'a> {
             draft.clone(),
             vec![],
         )?;
-        Ok(PendingOutput {
+        Ok(ReceivedReply::Reader(Box::new(PendingOutput {
             id: draft.id,
             revision: ledger.expected(Namespace::Conversation, draft.id)?,
             mode: Mode::Reader,
@@ -575,7 +642,7 @@ impl<'a> Dispatch<'a> {
             ),
             page,
             followup: None,
-        })
+        })))
     }
 
     /// The trusted owner supplies the independently observed PDF or EPUB

@@ -48,7 +48,9 @@ pub(crate) fn eligible(
             e.domain_schema_version == SCHEMA
                 || (e.namespace == Namespace::Source
                     && e.domain_schema_version == TEXT_SOURCE_SCHEMA
-                    && matches!(record.as_ref(), Some(Record::ResidentCapture(_)))),
+                    && (matches!(record.as_ref(), Some(Record::ResidentCapture(_)))
+                        || matches!(record.as_ref(), Some(Record::NormalizedText(source))
+                            if source.document.extractor_revision == crate::writer::CONVERSATION_SOURCE))),
             "selected/future history excluded"
         );
         if let Some(r) = record {
@@ -172,6 +174,21 @@ pub(crate) fn eligible(
                     );
                     validate_source_link(record, owner.context("Reader source owner absent")?)?;
                 }
+                Record::NormalizedText(source) if source.turn != turn.id => {
+                    let owner = turns_by_id.get(&source.turn).filter(|owner| {
+                        owner.role == Role::User
+                            && owner.mode == Mode::Writer
+                            && owner.exchange == turn.exchange
+                            && owner.sequence < turn.sequence
+                    });
+                    ensure!(
+                        turn.mode == Mode::Writer
+                            && turn.sources == [source.id]
+                            && crate::conversation_feedback::typed_reply_operation(turn).is_some(),
+                        "foreign inherited Writer source"
+                    );
+                    validate_source_link(record, owner.context("Writer source owner absent")?)?;
+                }
                 _ => validate_source_link(record, turn)?,
             }
         }
@@ -208,7 +225,9 @@ pub(crate) fn eligible(
         let (ue, user) = *users[0];
         if let Some((_, a)) = assistants.first() {
             ensure!(
-                a.sequence > user.sequence && a.mode == user.mode,
+                a.sequence > user.sequence
+                    && (a.mode == user.mode
+                        || a.id == crate::conversation_feedback::disabled_reply_id(user.exchange)),
                 "foreign response"
             );
         }
@@ -249,6 +268,19 @@ pub(crate) fn eligible(
                             && matches!(manifests.as_slice(), [m] if m.transaction_id == *transaction),
                         "opened failure differs from the terminal request"
                     );
+                }
+                Outcome::Failed
+                    if crate::conversation_feedback::typed_reply_operation(a).is_some() =>
+                {
+                    verify_typed_reply(
+                        snapshot,
+                        (ue, user),
+                        (e, a),
+                        root.binding,
+                        &by_hash,
+                        &membership,
+                        budget,
+                    )?;
                 }
                 Outcome::Failed | Outcome::Canceled => {
                     terminal(snapshot, e, a, &by_hash, &membership, budget)?;
@@ -414,6 +446,87 @@ pub(crate) fn eligible(
         requires_deleted_page,
     })
 }
+fn verify_typed_reply(
+    snapshot: &Snapshot,
+    (user_envelope, user): (&Envelope, &Turn),
+    (reply_envelope, reply): (&Envelope, &Turn),
+    binding: Option<Uuid>,
+    by_hash: &BTreeMap<String, &Envelope>,
+    membership: &BTreeMap<String, Vec<&crate::storage::Manifest>>,
+    budget: &mut crate::storage::conversation_cleanup::Budget,
+) -> Result<()> {
+    let operation = crate::conversation_feedback::typed_reply_operation(reply)
+        .context("typed reply operation missing")?;
+    let disabled = reply.id == crate::conversation_feedback::disabled_reply_id(user.exchange);
+    ensure!(
+        binding.is_some()
+            && user.id == crate::writer::stage(user.exchange, "composer-user")
+            && user.outcome == Outcome::Interpreted
+            && user.sources == reply.sources
+            && user.mode == if disabled { Mode::Reader } else { Mode::Writer }
+            && user_envelope.actor_id == reply_envelope.actor_id
+            && reply_envelope.parents.is_empty(),
+        "typed reply differs from its submitted turn"
+    );
+    let hash = snapshot
+        .raw_hashes
+        .get(&reply_envelope.revision_id)
+        .context("typed reply identity absent")?;
+    let manifests = membership
+        .get(hash)
+        .context("typed reply manifest absent")?;
+    let [manifest] = manifests.as_slice() else {
+        bail!("ambiguous typed reply manifest");
+    };
+    let mut receipt = None;
+    let mut root = None;
+    for record in &manifest.records {
+        budget.charge(0, 1)?;
+        let Some(envelope) = by_hash.get(&record.sha256) else {
+            continue;
+        };
+        if envelope.namespace != Namespace::Conversation
+            || envelope.actor_id != reply_envelope.actor_id
+        {
+            continue;
+        }
+        if envelope.record_id == Ledger::receipt_id(operation) {
+            ensure!(
+                receipt.replace(*envelope).is_none(),
+                "ambiguous typed reply receipt"
+            );
+        } else if envelope.record_id == user.conversation {
+            ensure!(
+                root.replace(*envelope).is_none(),
+                "ambiguous typed reply root"
+            );
+        }
+    }
+    let root = root.context("typed reply root absent")?;
+    let receipt = receipt.context("typed reply receipt absent")?;
+    let Record::Receipt(receipt_record) = Ledger::decode(receipt)? else {
+        bail!("invalid typed reply receipt");
+    };
+    let ack = receipt_record.acknowledgment;
+    ensure!(
+        ack.operation == operation
+            && ack.conversation == user.conversation
+            && ack.binding == binding
+            && ack.records.contains(&reply.id)
+            && ack.records.len() == 1 + user.sources.len()
+            && user
+                .sources
+                .iter()
+                .all(|source| ack.records.contains(source))
+            && ack.applied_root_revision == root.revision_id
+            && root.parents.len() == 1
+            && receipt.parents.is_empty()
+            && original_root(root, user.conversation)? == binding,
+        "typed reply receipt differs"
+    );
+    Ok(())
+}
+
 fn terminal(
     snapshot: &Snapshot,
     envelope: &Envelope,
@@ -638,6 +751,11 @@ fn source_link(record: &Record) -> Option<(Uuid, Uuid, Uuid)> {
         Record::LegacyCapture(s) => Some((s.id, s.conversation, s.turn)),
         Record::DevelopmentCapture(s) => Some((s.id, s.conversation, s.turn)),
         Record::ResidentCapture(s) => Some((s.id, s.conversation, s.turn)),
+        Record::NormalizedText(s)
+            if s.document.extractor_revision == crate::writer::CONVERSATION_SOURCE =>
+        {
+            Some((s.id, s.conversation, s.turn))
+        }
         _ => None,
     }
 }

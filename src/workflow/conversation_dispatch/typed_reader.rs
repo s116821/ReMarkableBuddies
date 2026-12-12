@@ -13,6 +13,7 @@ use crate::{
     writer, LLMEngine,
 };
 use anyhow::{bail, ensure, Context, Result};
+use std::time::{Duration, Instant};
 
 /// Whether the original conversation page confirmed an answer write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +23,7 @@ pub enum TypedReplyDelivery {
 }
 
 impl Dispatch<'_> {
-    /// Answer a freshly saved composer turn and present it only on its bound page.
+    /// Receive a freshly saved composer turn and present its reply on its bound page.
     /// The caller owns the actual Submit event and clearing the input field.
     pub fn answer_typed_followup(
         &mut self,
@@ -33,7 +34,6 @@ impl Dispatch<'_> {
         page: &mut impl SubmittedReaderPage,
     ) -> Result<TypedReplyDelivery> {
         self.require_ledger(ledger)?;
-        ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         let user = submitted.turn();
         SubmittedUser::require_reader(user)?;
         ensure!(
@@ -41,6 +41,11 @@ impl Dispatch<'_> {
             "composer submission required"
         );
         submitted.check_current(ledger)?;
+        let text = user.text.as_deref().context("submitted request missing")?;
+        ensure!(
+            self.admits(Mode::Writer, false) || self.admits(Mode::Reader, false),
+            "no enabled buddy"
+        );
         let mut scope = RequestScope {
             conversation: user.conversation,
             operation: user.exchange,
@@ -48,6 +53,10 @@ impl Dispatch<'_> {
             source,
         };
         let composer_bound = submitted.composer_visit().is_some();
+        ensure!(
+            composer_bound || self.admits(Mode::Reader, false),
+            "Reader disabled"
+        );
         let observed = page.observe_source();
         if let (true, Ok(current)) = (composer_bound, &observed) {
             // The editor binds the draft to its page. Adopt a new notebook order
@@ -91,8 +100,8 @@ impl Dispatch<'_> {
         let user_head = (user.id, submitted.turn_revision());
         let generation = submitted.generation();
         let operation = user.exchange;
+        let deadline = Instant::now() + Duration::from_secs(90);
         let shown = if let Some(before) = before {
-            let text = user.text.as_deref().context("submitted question missing")?;
             let question = PresentedTurn {
                 id: user.id,
                 revision: user_head.1,
@@ -167,9 +176,92 @@ impl Dispatch<'_> {
             None
         };
 
-        let received = self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
-            page.observe_source()
-        });
+        let received = match self.receive_reader(
+            ledger,
+            engine,
+            super::ReaderInput::Submitted {
+                submission: Box::new(submitted),
+                route_composer: composer_bound,
+            },
+            None,
+            &scope,
+            &mut || page.observe_source(),
+        ) {
+            Ok(super::ReceivedReply::Reader(output)) => Ok(*output),
+            Ok(super::ReceivedReply::Draft(writer)) => {
+                let super::RoutedDraft {
+                    submission,
+                    history,
+                    preference,
+                } = *writer;
+                let memory = self
+                    .memory
+                    .as_deref()
+                    .map(|memory| memory as &dyn crate::memory::Provider);
+                let reply = writer::run_submitted(
+                    ledger,
+                    engine,
+                    &submission,
+                    history,
+                    (&preference, memory),
+                    deadline,
+                    &mut || {
+                        scope
+                            .submitted_page_changed(&submission, page.observe_source())
+                            .is_err()
+                    },
+                )?;
+                let failed = reply.failed;
+                let delivery = scope.present_saved_reply(
+                    ledger,
+                    &submission,
+                    binding_head,
+                    shown,
+                    reply,
+                    page,
+                )?;
+                ensure!(!failed, "Submitted Writer could not generate a draft");
+                return Ok(delivery);
+            }
+            Ok(super::ReceivedReply::Disabled(disabled)) => {
+                let (submission, mode) = *disabled;
+                submission.check_current(ledger)?;
+                let user = submission.turn();
+                let text = crate::conversation_feedback::disabled_buddy_reply(&mode);
+                let id = crate::conversation_feedback::disabled_reply_id(user.exchange);
+                let saved = ledger.append(
+                    writer::stage(user.exchange, "composer-module-outcome"),
+                    submission.heads().0,
+                    Turn {
+                        id,
+                        sequence: 0,
+                        role: crate::conversation::Role::Assistant,
+                        mode,
+                        outcome: Outcome::Failed,
+                        text: Some(text.into()),
+                        ..user.clone()
+                    },
+                    vec![],
+                )?;
+                let revision = ledger.expected(Namespace::Conversation, id)?;
+                let reply = writer::SubmittedReply {
+                    root: saved.historical.applied_root_revision,
+                    head: (
+                        id,
+                        *revision
+                            .0
+                            .first()
+                            .context("disabled module reply revision absent")?,
+                    ),
+                    text: text.into(),
+                    failed: true,
+                };
+                scope.present_saved_reply(ledger, &submission, binding_head, shown, reply, page)?;
+                bail!("{text}");
+            }
+            Err(error) => Err(error),
+        };
+
         let mut pending = match received {
             Ok(answer) => answer,
             Err(error) => {
@@ -380,6 +472,101 @@ impl Dispatch<'_> {
 }
 
 impl RequestScope {
+    fn present_saved_reply(
+        &self,
+        ledger: &Ledger,
+        submitted: &SubmittedUser,
+        binding: (Uuid, Uuid),
+        shown: Option<PageState>,
+        reply: writer::SubmittedReply,
+        page: &mut impl SubmittedReaderPage,
+    ) -> Result<TypedReplyDelivery> {
+        let Some(before) = shown else {
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        };
+        if self.submitted_page_changed(submitted, page.observe_source())? {
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        }
+        let Some(current) = self.submitted_foreground(true, page.observe())? else {
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        };
+        ensure!(current == before, "submitted draft page changed");
+        let rendered = if reply.failed {
+            reply.text
+        } else {
+            crate::conversation_layout::writer_draft_text(&reply.text, None)?
+        };
+        let user = submitted.turn();
+        let revision = ledger
+            .store()
+            .value(Namespace::Conversation, user.id)?
+            .context("submitted Writer turn missing")?;
+        let disabled_reply = reply.failed
+            && reply.head.0 == crate::conversation_feedback::disabled_reply_id(self.operation);
+        ensure!(
+            (disabled_reply && revision.revision_id == submitted.turn_revision())
+                || (revision.parents.contains(&submitted.turn_revision())
+                    && matches!(Ledger::decode(&revision)?, Record::Turn(turn)
+                    if turn.mode == Mode::Writer && turn.exchange == self.operation
+                    && turn.text == user.text)),
+            "submitted Writer turn changed"
+        );
+        let mut expected = before.content.clone();
+        let supported = page.supports_typed_answer(&rendered);
+        let (operation, action) = if supported {
+            expected.exchanges[0].turns.push(PresentedTurn {
+                id: reply.head.0,
+                revision: reply.head.1,
+                text: rendered.clone(),
+                about: None,
+            });
+            if reply.failed {
+                (reply.head.0, EditAction::PresentFeedback)
+            } else {
+                (self.operation, EditAction::PresentAnswer)
+            }
+        } else {
+            let notice = crate::conversation_feedback::SAVED_DRAFT_NOTICE;
+            if reply.failed || !expected.status.is_empty() || !page.supports_typed_answer(notice) {
+                return Ok(TypedReplyDelivery::AwaitingPage);
+            }
+            expected.status = notice.into();
+            (
+                writer::stage(self.operation, "composer-saved-draft-notice"),
+                EditAction::PresentFeedback,
+            )
+        };
+        let edit = Edit {
+            operation,
+            action,
+            before,
+            expected,
+        };
+        match apply_edit(
+            ledger,
+            submitted.generation(),
+            [
+                (self.conversation, reply.root),
+                binding,
+                (user.id, revision.revision_id),
+                reply.head,
+            ],
+            page,
+            &edit,
+        )? {
+            Ok((saved, Some(evidence)))
+                if evidence.exact_text == rendered
+                    && saved.matches_source(&evidence.observation)
+                    && !evidence.procedure.is_empty() =>
+            {
+                Ok(TypedReplyDelivery::Confirmed)
+            }
+            Ok((_, None)) if !supported || reply.failed => Ok(TypedReplyDelivery::AwaitingPage),
+            Err(PageFailure::Refused) => Ok(TypedReplyDelivery::AwaitingPage),
+            _ => bail!("Writer reply saved, but its page write could not be confirmed"),
+        }
+    }
+
     pub(super) fn submitted_page_changed(
         &self,
         submitted: &SubmittedUser,

@@ -147,7 +147,6 @@ impl Candidate {
 }
 
 /// Recover the literal label from the bound Markdown About line for tablet display.
-#[cfg(target_os = "linux")]
 pub(crate) fn about_display_text(markdown_about: &str) -> String {
     let mut text = String::with_capacity(markdown_about.len());
     let mut chars = markdown_about.chars().peekable();

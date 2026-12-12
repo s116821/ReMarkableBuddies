@@ -106,44 +106,55 @@ impl StockTypedPage<'_> {
         })
     }
 
-    fn delta(&self, edit: &Edit) -> Result<String> {
-        ensure!(
-            edit.before == self.state,
-            "Typed stock edit baseline differs"
-        );
+    fn delta(state: &PageState, exchange_id: Uuid, edit: &Edit) -> Result<String> {
+        ensure!(edit.before == *state, "Typed stock edit baseline differs");
         let [exchange] = edit.expected.exchanges.as_slice() else {
             anyhow::bail!("Typed stock edit changed earlier exchanges")
         };
         ensure!(
-            exchange.id == self.exchange
-                && self.state.content.header == edit.expected.header
-                && self.state.content.composer == edit.expected.composer
-                && self.state.content.unrelated == edit.expected.unrelated,
+            exchange.id == exchange_id
+                && state.content.header == edit.expected.header
+                && state.content.composer == edit.expected.composer
+                && state.content.unrelated == edit.expected.unrelated,
             "Typed stock edit exceeded its exchange"
         );
-        if edit.action == EditAction::PresentFeedback
-            && edit.operation == crate::writer::stage(self.exchange, "composer-saved-answer-notice")
-        {
-            let notice = crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE;
+        let notice = match (&edit.action, edit.expected.status.as_str()) {
+            (
+                EditAction::PresentFeedback,
+                crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+            ) if edit.operation
+                == crate::writer::stage(exchange_id, "composer-saved-answer-notice") =>
+            {
+                Some(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE)
+            }
+            (EditAction::PresentFeedback, crate::conversation_feedback::SAVED_DRAFT_NOTICE)
+                if edit.operation
+                    == crate::writer::stage(exchange_id, "composer-saved-draft-notice") =>
+            {
+                Some(crate::conversation_feedback::SAVED_DRAFT_NOTICE)
+            }
+            _ => None,
+        };
+        if let Some(notice) = notice {
             ensure!(
                 edit.expected.status == notice
-                    && self.state.content.status != notice
-                    && self.state.content.exchanges == edit.expected.exchanges
+                    && state.content.status != notice
+                    && state.content.exchanges == edit.expected.exchanges
                     && exchange.turns.len() == 1,
-                "Typed stock answer notice changed the exchange"
+                "Typed stock saved reply notice changed the exchange"
             );
             return Ok(format_answer_after_question(notice));
         }
         ensure!(
-            self.state.content.status == edit.expected.status,
+            state.content.status == edit.expected.status,
             "Typed stock status changed"
         );
         match (&edit.action, exchange.turns.as_slice()) {
-            (EditAction::PresentUser, [question]) if self.state.content.exchanges.is_empty() => {
+            (EditAction::PresentUser, [question]) if state.content.exchanges.is_empty() => {
                 Ok(format_question(&question.text))
             }
             (EditAction::PresentAnswer | EditAction::PresentFeedback, [question, reply]) => {
-                let [shown] = self.state.content.exchanges.as_slice() else {
+                let [shown] = state.content.exchanges.as_slice() else {
                     anyhow::bail!("Typed stock question was not shown")
                 };
                 let [original] = shown.turns.as_slice() else {
@@ -168,7 +179,7 @@ impl StockTypedPage<'_> {
         edit: &Edit,
         started: &mut bool,
     ) -> Result<(Selection, StockWrite, String)> {
-        let delta = self.delta(edit)?;
+        let delta = Self::delta(&self.state, self.exchange, edit)?;
         let selected = self.notebook.select_in(&self.state.owner.session)?;
         ensure!(
             selected.document() == self.state.owner.document
@@ -456,6 +467,51 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_saved_writer_notice_edits_only_the_current_exchange_status() -> Result<()> {
+        use crate::workflow::exchange_history::{PresentedExchange, PresentedTurn};
+        let exchange = Uuid::new_v4();
+        let before = PageState {
+            owner: PageOwner {
+                document: Uuid::new_v4(),
+                page: Uuid::new_v4(),
+                session: "fixture-session".into(),
+                visit: "fixture-visit".into(),
+            },
+            content: Content {
+                header: "ReMarkableBuddies".into(),
+                composer: String::new(),
+                status: String::new(),
+                unrelated: "earlier turns and edits".into(),
+                exchanges: vec![PresentedExchange {
+                    id: exchange,
+                    turns: vec![PresentedTurn {
+                        id: Uuid::new_v4(),
+                        revision: Uuid::new_v4(),
+                        text: "Make a note based on this conversation.".into(),
+                        about: None,
+                    }],
+                }],
+            },
+            seal: "question-save".into(),
+        };
+        let mut expected = before.content.clone();
+        expected.status = crate::conversation_feedback::SAVED_DRAFT_NOTICE.into();
+        let mut edit = Edit {
+            operation: crate::writer::stage(exchange, "composer-saved-draft-notice"),
+            action: EditAction::PresentFeedback,
+            before: before.clone(),
+            expected,
+        };
+        assert_eq!(
+            StockTypedPage::delta(&before, exchange, &edit)?,
+            "\nA: Full draft saved in Buddy history.\n"
+        );
+        edit.expected.exchanges[0].turns[0].text.push('!');
+        assert!(StockTypedPage::delta(&before, exchange, &edit).is_err());
+        Ok(())
+    }
 
     #[test]
     fn typed_stock_partial_save_preserves_old_history_and_ink() -> Result<()> {

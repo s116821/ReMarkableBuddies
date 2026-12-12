@@ -5718,6 +5718,7 @@ pub(crate) mod tests {
             &crate::config::Personalization::default()
                 .snapshot()
                 .unwrap(),
+            (false, true),
             None,
             &mut || Ok(()),
         )

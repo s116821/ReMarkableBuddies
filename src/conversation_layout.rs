@@ -6,9 +6,7 @@ use anyhow::{ensure, Result};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[cfg(target_os = "linux")]
 mod writer_draft;
-#[cfg(target_os = "linux")]
 pub(crate) use writer_draft::writer_draft_text;
 
 pub(crate) const CONVERSATION_TITLE: &str = "ReMarkableBuddies";
