@@ -53,9 +53,19 @@ impl LLMEngine for Model {
         if let Some(action) = self.after_execute.take() {
             action()?;
         }
-        self.replies
+        let reply = self
+            .replies
             .pop_front()
-            .ok_or_else(|| anyhow::anyhow!("scripted reply exhausted"))
+            .ok_or_else(|| anyhow::anyhow!("scripted reply exhausted"))?;
+        if self
+            .text
+            .iter()
+            .any(|part| part.contains(r#"{"kind":"reader-answer","text":"#))
+            && !reply.starts_with(r#"{"kind":"#)
+        {
+            return Ok(json!({"kind": "reader-answer", "text": reply}).to_string());
+        }
+        Ok(reply)
     }
 }
 
@@ -1972,6 +1982,9 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
     const INPUT: &str = "  Make a note based on this conversation.  ";
     const PRIOR: &str = "Answer 0.\nPreserve newlines.";
     const DRAFT: &str = "# Conversation note\n\nPreserve newlines.";
+    const UNRENDERABLE: &str = "# Conversation note\n\n2 × 3 = 6";
+    const REFUSAL: &str = "fixture-provider-refusal";
+    const ACCEPT: &str = "Yes, go ahead.";
 
     #[derive(Default)]
     struct DraftModel(Model);
@@ -1987,7 +2000,9 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             self.0.clear_content();
         }
         fn execute(&mut self) -> Result<String> {
-            self.0.execute()
+            let text = self.0.execute()?;
+            ensure!(text != REFUSAL, "fixture provider refused");
+            Ok(text)
         }
         fn execute_with_deadline(
             &mut self,
@@ -2006,16 +2021,59 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         }
     }
 
-    for (input, wants_draft, reader_enabled, enabled) in [
-        (INPUT, true, true, true),
-        ("Turn our discussion into a note.", true, false, true),
-        (INPUT, true, true, false),
-        ("Why do my notes use this notation?", false, true, true),
-        ("Don't write a note. Explain the answer.", false, true, true),
+    for (input, draft_reply, reader_enabled, enabled) in [
+        (INPUT, Some(DRAFT), true, true),
+        ("Turn our discussion into a note.", Some(DRAFT), false, true),
+        (ACCEPT, Some(DRAFT), true, true),
+        (INPUT, Some(DRAFT), true, false),
+        (INPUT, Some(UNRENDERABLE), true, true),
+        (INPUT, Some(REFUSAL), true, true),
+        ("Why do my notes use this notation?", None, true, true),
+        ("Don't write a note. Explain the answer.", None, true, true),
     ] {
         let files = SimulatorLedger::new();
         let ledger = files.open_targets()?;
         let (conversation, owner, source_image, export, _) = seed(&ledger, 1)?;
+        let earlier_exchange = Uuid::new_v4();
+        let awaiting_id = writer::stage(earlier_exchange, "reader-draft");
+        let earlier = RequestScope {
+            conversation,
+            operation: earlier_exchange,
+            root: ledger.expected(Namespace::Conversation, conversation)?,
+            source: fixture_source(owner.document),
+        };
+        let prior_user = typed_question(&earlier, "What is 24 / 6?");
+        ledger.append(Uuid::new_v4(), earlier.root, prior_user.clone(), vec![])?;
+        let earlier_reply = if input == ACCEPT {
+            "4. I can turn our conversation into a note if you like."
+        } else {
+            "4"
+        };
+        let mut awaiting = Turn {
+            id: awaiting_id,
+            role: Role::Assistant,
+            outcome: Outcome::Generated,
+            text: Some(earlier_reply.into()),
+            ..prior_user
+        };
+        ledger.append(
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, conversation)?,
+            awaiting.clone(),
+            vec![],
+        )?;
+        let awaiting_page = Outcome::AwaitingPage {
+            document: owner.document,
+            page: owner.page,
+            prewrite: None,
+        };
+        awaiting.outcome = awaiting_page.clone();
+        ledger.advance(
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, conversation)?,
+            ledger.expected(Namespace::Conversation, awaiting_id)?,
+            awaiting,
+        )?;
         let history = project(&ledger, conversation, &owner, "")?.exchanges;
         let mut page = ModeledPage {
             state: PageState {
@@ -2042,7 +2100,6 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         let request = scope(&ledger, conversation, &source)?;
         let submitted = submit_typed_question(&ledger, &request, input)?;
         let user_id = submitted.turn().id;
-        let user_revision = submitted.turn_revision();
         let exchange = submitted.turn().exchange;
         let sequence = submitted.turn().sequence;
         let config = Config {
@@ -2056,37 +2113,31 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         };
         let mut dispatch = Dispatch::local(&config, &ledger)?;
         let mut model = DraftModel::default();
-        model.0.replies.push_back(if wants_draft {
-            "\"conversation-draft\"".into()
-        } else {
-            "\"reader\"".into()
-        });
-        model.0.replies.push_back(if wants_draft {
-            DRAFT.into()
-        } else {
-            "An ordinary Reader reply.".into()
-        });
+        model
+            .0
+            .replies
+            .push_back(if enabled && draft_reply.is_some() {
+                r#"{"kind":"conversation-draft"}"#.into()
+            } else {
+                "An ordinary Reader reply.".into()
+            });
+        if enabled {
+            if let Some(reply) = draft_reply {
+                model.0.replies.push_back(reply.into());
+            }
+        }
         let delivery =
             dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
-        if !enabled {
-            assert!(format!("{:#}", delivery.unwrap_err()).contains("Writer disabled"));
-            assert_eq!(model.0.seen.len(), 1);
-            assert_eq!(page.calls, 0);
-            assert_eq!(
-                ledger.expected(Namespace::Conversation, user_id)?.0,
-                [user_revision].into()
-            );
-            continue;
+        let draft_reply = draft_reply.filter(|_| enabled);
+        match draft_reply {
+            Some(REFUSAL) => {
+                assert!(format!("{:#}", delivery.unwrap_err()).contains("could not generate"))
+            }
+            Some(UNRENDERABLE) => assert_eq!(delivery?, TypedReplyDelivery::AwaitingPage),
+            _ => assert_eq!(delivery?, TypedReplyDelivery::Confirmed),
         }
-        assert_eq!(delivery?, TypedReplyDelivery::Confirmed);
-        let [(routing, routing_images), (parts, images)] = model.0.seen.as_slice() else {
-            anyhow::bail!("expected one classification and one receiving request");
-        };
-        assert!(routing_images.is_empty());
-        let classification: Value =
-            serde_json::from_str(routing.last().context("classification input missing")?)?;
-        assert_eq!(classification, json!({"request": input}));
-        if !wants_draft {
+        let Some(draft_reply) = draft_reply else {
+            assert_eq!(model.0.seen.len(), 1);
             let [question, reply] = page.state.content.exchanges[0].turns.as_slice() else {
                 anyhow::bail!("expected one visible Reader exchange");
             };
@@ -2097,14 +2148,21 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
                 .0
                 .is_empty());
             continue;
-        }
+        };
+        let [(routing, _), (parts, images)] = model.0.seen.as_slice() else {
+            anyhow::bail!("expected one routing and one Writer request");
+        };
+        let route: Value = serde_json::from_str(routing.last().context("routing input missing")?)?;
+        assert_eq!(route["request"], input);
         assert!(images.is_empty());
         let frame: Value = serde_json::from_str(parts.last().context("Writer input missing")?)?;
         assert_eq!(frame["request"], input);
         let history_frame = frame["history"].as_array().context("history missing")?;
-        assert_eq!(history_frame.len(), 2);
+        assert_eq!(history_frame.len(), 4);
         assert_eq!(history_frame[0]["text"], "Question 0?");
         assert_eq!(history_frame[1]["text"], PRIOR);
+        assert_eq!(history_frame[3]["text"], earlier_reply);
+        assert_eq!(route["history"], frame["history"]);
         assert!(history_frame
             .iter()
             .all(|turn| turn["id"] != json!(user_id)));
@@ -2113,13 +2171,36 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         assert_eq!(page.state.owner, owner);
         assert_eq!(page.state.content.unrelated, "owner annotation");
         assert_eq!(page.state.content.exchanges[1..], history);
-        let [question, reply] = page.state.content.exchanges[0].turns.as_slice() else {
-            anyhow::bail!("expected one visible note exchange");
-        };
+        let exchange_page = &page.state.content.exchanges[0];
+        let question = &exchange_page.turns[0];
         assert_eq!(question.id, user_id);
         assert_eq!(question.text, input);
-        assert_eq!(reply.text, "Conversation note\n\nPreserve newlines.");
-        let draft_id = reply.id;
+        let draft_id = writer::stage(exchange, "draft");
+        match draft_reply {
+            UNRENDERABLE => {
+                assert_eq!(exchange_page.turns.len(), 1);
+                assert_eq!(
+                    page.state.content.status,
+                    crate::conversation_feedback::SAVED_DRAFT_NOTICE
+                );
+                assert!(page.pair_operation.is_none());
+            }
+            REFUSAL => {
+                assert_eq!(exchange_page.turns[1].id, draft_id);
+                assert_eq!(
+                    exchange_page.turns[1].text,
+                    crate::conversation_feedback::draft_failure_message()
+                );
+                assert!(page.pair_operation.is_none());
+            }
+            _ => {
+                assert_eq!(exchange_page.turns[1].id, draft_id);
+                assert_eq!(
+                    exchange_page.turns[1].text,
+                    "Conversation note\n\nPreserve newlines."
+                );
+            }
+        }
         drop((dispatch, ledger));
         let reopened = files.open_targets()?;
         let records = reopened.inspect(conversation, false)?;
@@ -2138,11 +2219,23 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             (user_id, sequence, Some(input))
         );
         assert_eq!(user.mode, Mode::Writer);
+        let (outcome, text) = if draft_reply == REFUSAL {
+            (
+                Outcome::Failed,
+                crate::conversation_feedback::draft_failure_message(),
+            )
+        } else {
+            (Outcome::Generated, draft_reply)
+        };
         assert_eq!(
             (draft.id, &draft.outcome, draft.text.as_deref()),
-            (draft_id, &Outcome::Generated, Some(DRAFT))
+            (draft_id, &outcome, Some(text))
         );
         assert!(draft.completion.is_none());
+        assert!(records.iter().any(|record| matches!(record,
+            Record::Turn(turn) if turn.id == awaiting_id && turn.outcome == awaiting_page
+                && turn.text.as_deref() == Some(earlier_reply) && turn.completion.is_none()
+        )));
         assert_eq!(draft.sources, user.sources);
         assert!(records.iter().any(|record| matches!(record,
             Record::NormalizedText(source) if draft.sources == [source.id]

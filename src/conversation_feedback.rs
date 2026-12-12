@@ -6,6 +6,11 @@ use serde::Serialize;
 const CANCELED_REQUEST: &str = "This request was canceled.";
 pub(crate) const SAVED_ANSWER_UNDISPLAYABLE: &str =
     "I saved the answer, but couldn't display it on this page.";
+pub(crate) const SAVED_DRAFT_NOTICE: &str = "Full draft saved in Buddy history.";
+
+pub(crate) fn draft_failure_message() -> &'static str {
+    describe_reason(&AttemptReason::RequestFailed, false).2
+}
 
 pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
     crate::writer::stage(exchange, "installed-submission-feedback")

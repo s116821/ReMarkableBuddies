@@ -65,7 +65,7 @@ impl Dispatch<'_> {
                 scope.source = reordered;
             }
         }
-        let mut before = if scope.submitted_page_changed(&submitted, observed)? {
+        let before = if scope.submitted_page_changed(&submitted, observed)? {
             None
         } else {
             match scope.submitted_foreground(composer_bound, page.observe())? {
@@ -97,25 +97,6 @@ impl Dispatch<'_> {
         let generation = submitted.generation();
         let operation = user.exchange;
         let deadline = Instant::now() + Duration::from_secs(90);
-        let intent = if composer_bound && may_request_note(text) {
-            let intent = typed_intent(engine, text, deadline, &mut || {
-                submitted.check_current(ledger)?;
-                scope.submitted_page_changed(&submitted, page.observe_source())?;
-                Ok(())
-            })?;
-            if scope.submitted_page_changed(&submitted, page.observe_source())? {
-                before = None;
-            }
-            intent
-        } else {
-            TypedIntent::Reader
-        };
-        let mode = match intent {
-            TypedIntent::Reader => Mode::Reader,
-            TypedIntent::ConversationDraft => Mode::Writer,
-        };
-        ensure!(self.admits(mode.clone(), false), "{mode:?} disabled");
-
         let shown = if let Some(before) = before {
             let question = PresentedTurn {
                 id: user.id,
@@ -191,37 +172,56 @@ impl Dispatch<'_> {
             None
         };
 
-        if intent == TypedIntent::ConversationDraft {
-            let personalization = self.config.request_personalization()?;
-            let memory = self
-                .memory
-                .as_deref()
-                .map(|memory| memory as &dyn crate::memory::Provider);
-            let selection = writer::run_submitted(
-                ledger,
-                engine,
-                &submitted,
-                (&personalization, memory),
-                deadline,
-                &mut || {
-                    scope
-                        .submitted_page_changed(&submitted, page.observe_source())
-                        .is_err()
-                },
-            )?;
-            return scope.present_submitted_draft(
-                ledger,
-                &submitted,
-                binding_head,
-                shown,
-                selection,
-                page,
-            );
-        }
+        let received = match self.receive_reader(
+            ledger,
+            engine,
+            super::ReaderInput::Submitted {
+                submission: Box::new(submitted),
+                route_writer: composer_bound && self.admits(Mode::Writer, false),
+            },
+            None,
+            &scope,
+            &mut || page.observe_source(),
+        ) {
+            Ok(super::ReceivedReply::Reader(output)) => Ok(*output),
+            Ok(super::ReceivedReply::Draft(writer)) => {
+                let super::RoutedDraft {
+                    submission,
+                    history,
+                    preference,
+                } = *writer;
+                let memory = self
+                    .memory
+                    .as_deref()
+                    .map(|memory| memory as &dyn crate::memory::Provider);
+                let reply = writer::run_submitted(
+                    ledger,
+                    engine,
+                    &submission,
+                    history,
+                    (&preference, memory),
+                    deadline,
+                    &mut || {
+                        scope
+                            .submitted_page_changed(&submission, page.observe_source())
+                            .is_err()
+                    },
+                )?;
+                let failed = reply.failed;
+                let delivery = scope.present_submitted_draft(
+                    ledger,
+                    &submission,
+                    binding_head,
+                    shown,
+                    reply,
+                    page,
+                )?;
+                ensure!(!failed, "Submitted Writer could not generate a draft");
+                return Ok(delivery);
+            }
+            Err(error) => Err(error),
+        };
 
-        let received = self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
-            page.observe_source()
-        });
         let mut pending = match received {
             Ok(answer) => answer,
             Err(error) => {
@@ -431,57 +431,6 @@ impl Dispatch<'_> {
     }
 }
 
-// Vocabulary only decides whether a model route is useful. It cannot select
-// Writer. Keep direct Reader for requests without a possible note intent.
-fn may_request_note(text: &str) -> bool {
-    text.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .any(|word| {
-            matches!(
-                word,
-                "note"
-                    | "notes"
-                    | "draft"
-                    | "writeup"
-                    | "recap"
-                    | "minutes"
-                    | "conversation"
-                    | "discussion"
-                    | "chat"
-                    | "transcript"
-                    | "summary"
-            )
-        })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum TypedIntent {
-    Reader,
-    ConversationDraft,
-}
-
-fn typed_intent(
-    engine: &mut dyn LLMEngine,
-    text: &str,
-    deadline: Instant,
-    progress: &mut dyn FnMut() -> Result<()>,
-) -> Result<TypedIntent> {
-    let mut model = writer::ModelStage::new(engine, deadline);
-    model.clear_content();
-    model.add_text_content(
-        "Classify the user's exact typed request. Return only the JSON string \"conversation-draft\" if the user wants a new local note based on this Buddy conversation. Return \"reader\" for questions about notes, denials, quotations, ambiguous requests, refinement of an existing note, or any request for export or an external destination. A request can be phrased in any way. Never return text from the request, a draft or an answer.",
-    );
-    model.add_text_content(&serde_json::to_string(
-        &serde_json::json!({"request": text}),
-    )?);
-    let reply = model.execute_with_progress(progress);
-    model.clear_content();
-    let reply = reply?;
-    ensure!(reply.len() <= 64, "typed route response exceeds bound");
-    serde_json::from_str(&reply).context("invalid typed route response")
-}
-
 impl RequestScope {
     fn present_submitted_draft(
         &self,
@@ -489,7 +438,7 @@ impl RequestScope {
         submitted: &SubmittedUser,
         binding: (Uuid, Uuid),
         shown: Option<PageState>,
-        selection: crate::conversation::WriterSelection,
+        reply: writer::SubmittedReply,
         page: &mut impl SubmittedReaderPage,
     ) -> Result<TypedReplyDelivery> {
         let Some(before) = shown else {
@@ -502,20 +451,11 @@ impl RequestScope {
             return Ok(TypedReplyDelivery::AwaitingPage);
         };
         ensure!(current == before, "submitted draft page changed");
-        let (draft, source) = selection.values()?;
-        ensure!(
-            draft.conversation == self.conversation
-                && draft.exchange == self.operation
-                && source.document.document == self.source.document,
-            "submitted draft belongs to another conversation"
-        );
-        let rendered = crate::conversation_layout::writer_draft_text(
-            draft.text.as_deref().context("generated draft missing")?,
-            None,
-        )?;
-        if !page.supports_typed_answer(&rendered) {
-            return Ok(TypedReplyDelivery::AwaitingPage);
-        }
+        let rendered = if reply.failed {
+            reply.text
+        } else {
+            crate::conversation_layout::writer_draft_text(&reply.text, None)?
+        };
         let user = submitted.turn();
         let revision = ledger
             .store()
@@ -529,27 +469,44 @@ impl RequestScope {
             "submitted Writer turn changed"
         );
         let mut expected = before.content.clone();
-        expected.exchanges[0].turns.push(PresentedTurn {
-            id: draft.id,
-            revision: selection.draft_revision(),
-            text: rendered.clone(),
-            about: None,
-        });
+        let supported = page.supports_typed_answer(&rendered);
+        let (operation, action) = if supported {
+            expected.exchanges[0].turns.push(PresentedTurn {
+                id: reply.head.0,
+                revision: reply.head.1,
+                text: rendered.clone(),
+                about: None,
+            });
+            if reply.failed {
+                (reply.head.0, EditAction::PresentFeedback)
+            } else {
+                (self.operation, EditAction::PresentAnswer)
+            }
+        } else {
+            let notice = crate::conversation_feedback::SAVED_DRAFT_NOTICE;
+            if reply.failed || !expected.status.is_empty() || !page.supports_typed_answer(notice) {
+                return Ok(TypedReplyDelivery::AwaitingPage);
+            }
+            expected.status = notice.into();
+            (
+                writer::stage(self.operation, "composer-saved-draft-notice"),
+                EditAction::PresentFeedback,
+            )
+        };
         let edit = Edit {
-            operation: self.operation,
-            action: EditAction::PresentAnswer,
+            operation,
+            action,
             before,
             expected,
         };
-        let root = *selection.root.0.first().context("draft root missing")?;
         match apply_edit(
             ledger,
             submitted.generation(),
             [
-                (self.conversation, root),
+                (self.conversation, reply.root),
                 binding,
                 (user.id, revision.revision_id),
-                (draft.id, selection.draft_revision()),
+                reply.head,
             ],
             page,
             &edit,
@@ -561,6 +518,7 @@ impl RequestScope {
             {
                 Ok(TypedReplyDelivery::Confirmed)
             }
+            Ok((_, None)) if !supported || reply.failed => Ok(TypedReplyDelivery::AwaitingPage),
             Err(PageFailure::Refused) => Ok(TypedReplyDelivery::AwaitingPage),
             _ => bail!("draft saved, but its page write could not be confirmed"),
         }

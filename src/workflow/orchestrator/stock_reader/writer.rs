@@ -118,13 +118,7 @@ impl DraftInput<'_> {
     }
 }
 
-pub(super) fn draft_failure_message() -> &'static str {
-    crate::conversation_feedback::describe_reason(
-        &crate::conversation::AttemptReason::RequestFailed,
-        false,
-    )
-    .2
-}
+pub(super) use crate::conversation_feedback::draft_failure_message;
 
 pub(super) fn decline(ledger: &Ledger, input: &DraftInput<'_>, message: &str) -> Result<()> {
     writer::validate_request(&input.request)?;

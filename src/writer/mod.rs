@@ -9,7 +9,7 @@ use crate::{
     config::PersonalizationSnapshot,
     conversation::{
         Ledger, Mode, NormalizedTextSource, Outcome, Record, Role, SubmittedUser, TextScope, Turn,
-        WriterSelection, WriterUser,
+        WriterUser,
     },
     llm::LLMEngine,
     note_export::{CorrelationLocation, PreparedNote},
@@ -570,23 +570,31 @@ enum ReceivedInput<'a> {
     Regional(Box<RegionalInput<'a>>),
     Composer {
         submitted: &'a SubmittedUser,
-        history: crate::conversation::ContextView,
+        history: &'a crate::conversation::ContextView,
     },
 }
 
 pub(crate) const CONVERSATION_SOURCE: &str = "writer-bound-conversation-v1";
 
+pub(crate) struct SubmittedReply {
+    pub(crate) root: Uuid,
+    pub(crate) head: (Uuid, Uuid),
+    pub(crate) text: String,
+    pub(crate) failed: bool,
+}
+
 pub(crate) fn run_submitted(
     ledger: &Ledger,
     engine: &mut dyn LLMEngine,
     submitted: &SubmittedUser,
+    history: crate::conversation::ContextView,
     (personalization, memory): (
         &PersonalizationSnapshot,
         Option<&dyn crate::memory::Provider>,
     ),
     deadline: Instant,
     canceled: &mut dyn FnMut() -> bool,
-) -> Result<WriterSelection> {
+) -> Result<SubmittedReply> {
     use crate::retrieval::{SourceFormat, SourceUnit};
 
     submitted.check_current(ledger)?;
@@ -595,7 +603,6 @@ pub(crate) fn run_submitted(
     let (document, _, _) = submitted
         .composer_visit()
         .context("Writer composer visit absent")?;
-    let history = history(ledger, user.conversation, Some(user.sequence))?;
     let transcript = crate::conversation::receiving::model_history(&history.turns);
     let units = history
         .turns
@@ -641,14 +648,68 @@ pub(crate) fn run_submitted(
             historical_images: false,
             produced: &mut produced,
         },
-        Some(ReceivedInput::Composer { submitted, history }),
+        Some(ReceivedInput::Composer {
+            submitted,
+            history: &history,
+        }),
     );
+    let id = report
+        .draft
+        .context("Submitted Writer did not save a reply")?;
+    if let Some(selection) = produced {
+        let draft = selection.draft_value()?;
+        ensure!(draft.id == id, "Submitted Writer draft differs");
+        return Ok(SubmittedReply {
+            root: *selection
+                .root
+                .0
+                .first()
+                .context("Submitted Writer root absent")?,
+            head: (id, selection.draft_revision()),
+            text: draft.text.context("Submitted Writer draft text absent")?,
+            failed: false,
+        });
+    }
     ensure!(
-        report.status == Status::Generated,
-        "Submitted Writer did not generate a fresh draft: {:?}",
+        report.status == Status::Failed,
+        "Submitted Writer stopped: {:?}",
         report.status
     );
-    produced.context("Submitted Writer draft selection missing")
+    let finish = stage(user.exchange, "finish");
+    let receipt = ledger
+        .store()
+        .value(Namespace::Conversation, Ledger::receipt_id(finish))?
+        .context("Submitted Writer failure receipt absent")?;
+    let Record::Receipt(receipt) = Ledger::decode(&receipt)? else {
+        anyhow::bail!("Submitted Writer failure receipt differs");
+    };
+    let saved = ledger
+        .store()
+        .value(Namespace::Conversation, id)?
+        .context("Submitted Writer failure reply absent")?;
+    let Record::Turn(failure) = Ledger::decode(&saved)? else {
+        anyhow::bail!("Submitted Writer failure reply differs");
+    };
+    let acknowledgment = receipt.acknowledgment;
+    let message = crate::conversation_feedback::draft_failure_message();
+    ensure!(
+        acknowledgment.operation == finish
+            && acknowledgment.conversation == user.conversation
+            && acknowledgment.records.contains(&id)
+            && failure.conversation == user.conversation
+            && failure.exchange == user.exchange
+            && failure.mode == Mode::Writer
+            && failure.role == Role::Assistant
+            && failure.outcome == Outcome::Failed
+            && failure.text.as_deref() == Some(message),
+        "Submitted Writer failure changed"
+    );
+    Ok(SubmittedReply {
+        root: acknowledgment.applied_root_revision,
+        head: (id, saved.revision_id),
+        text: message.into(),
+        failed: true,
+    })
 }
 
 fn run_owned_source<E: LLMEngine>(
@@ -769,19 +830,23 @@ fn run_owned_source<E: LLMEngine>(
             }
             _ => unreachable!(),
         };
+        let loaded_history;
         let history = match submitted_history {
             Some(history) => history,
-            None => history(
-                ledger,
-                conversation,
-                match accepted {
-                    WriterUser::Regional(turn) => Some(turn.sequence),
-                    _ => None,
-                },
-            )?,
+            None => {
+                loaded_history = history(
+                    ledger,
+                    conversation,
+                    match accepted {
+                        WriterUser::Regional(turn) => Some(turn.sequence),
+                        _ => None,
+                    },
+                )?;
+                &loaded_history
+            }
         };
         let images = if control.historical_images && source.region.is_none() {
-            crate::conversation::receiving::images::resolve(ledger, &history)?
+            crate::conversation::receiving::images::resolve(ledger, history)?
         } else {
             crate::conversation::receiving::images::Images::default()
         };
@@ -1022,6 +1087,11 @@ fn run_owned_source<E: LLMEngine>(
                 Status::Failed,
             ),
         }
+    };
+    let body = if outcome == Outcome::Failed && matches!(accepted, WriterUser::Composer(_)) {
+        Some(crate::conversation_feedback::draft_failure_message().to_owned())
+    } else {
+        body
     };
     let mut draft = turn(
         conversation,

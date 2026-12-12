@@ -3,11 +3,16 @@ use super::{
     HistoricalPageAssociationInspection, Ledger, RequestInput, ResidentOutputText,
     StockOutputTarget, StockWrite, Workflow, PROCEDURE, SAVE_BUDGET,
 };
-use crate::{conversation::WriterSelection, conversation_layout::writer_draft_text};
+use crate::{
+    conversation::WriterSelection, conversation_feedback::SAVED_DRAFT_NOTICE,
+    conversation_layout::writer_draft_text,
+};
 use anyhow::{ensure, Context, Result};
 use std::time::Instant;
 
-const SAVED_NOTICE: &str = "Full draft saved in Buddy history.\n";
+fn saved_notice() -> String {
+    format!("{SAVED_DRAFT_NOTICE}\n")
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn present(
@@ -29,7 +34,7 @@ pub(super) fn present(
     require_target(workflow, target.notebook, target.opened, input)?;
     let previous = target.previous()?;
     let first = previous.is_none() && heading.is_none();
-    let receipt = with_export_result(export_result, SAVED_NOTICE);
+    let receipt = with_export_result(export_result, &saved_notice());
     let (mut output, notice, revision) = StockWrite::prepare_result(
         target,
         workflow,
@@ -100,7 +105,8 @@ fn display_text(
     }
     if let Some(about) = about {
         let label = crate::conversation::target::about_display_text(about);
-        let short_body = with_export_result(export_result, &format!("{label}\n\n{SAVED_NOTICE}"));
+        let short_body =
+            with_export_result(export_result, &format!("{label}\n\n{}", saved_notice()));
         let short = stock_page_text(first, &short_body);
         if can_type(&short) {
             return Ok(short);
@@ -113,6 +119,8 @@ fn display_text(
 mod tests {
     use super::*;
     use crate::workflow::resident_output::development::KEYBOARD_MAX_CHARACTERS;
+
+    const SAVED_NOTICE: &str = "Full draft saved in Buddy history.\n";
 
     #[test]
     fn first_and_reused_pages_display_the_exact_saved_draft_or_the_short_notice() -> Result<()> {
