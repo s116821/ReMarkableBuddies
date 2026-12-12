@@ -517,7 +517,7 @@ impl<'a> Dispatch<'a> {
                 .check_current(ledger)
                 .context(AnswerRefusal::ProgressFailed)
         };
-        let answer = (|| {
+        let answer = (|| -> Result<_> {
             let (preference, installed_binding, context) = prepared?;
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let bound_page = installed_binding
