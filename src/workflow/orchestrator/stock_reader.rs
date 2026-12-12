@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const MAX_KEYBOARD_WRITE: usize = 512;
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
 mod selected;
@@ -504,12 +505,12 @@ impl<M: LLMEngine> Orchestrator<M> {
         require_target(&mut self.workflow, notebook, &opened, &mut input)?;
         let previous = target.previous()?;
         let mut save_budget = SAVE_BUDGET;
-        let (mut output, text, expected, before) = match staged_question {
+        let (mut output, text, expected, before, notice) = match staged_question {
             Some(staged) => {
                 let (mut output, prefix) = staged?;
-                let tail = format_answer_after_question(&reading.answer);
+                let (tail, notice) =
+                    stock_answer_tail(&reading.answer, |text| output.keyboard.supports_text(text));
                 let expected = prefix.clone() + &tail;
-                output.check_text(&tail)?;
                 let started = Instant::now();
                 let revision = output.wait_for_text(
                     &target,
@@ -519,7 +520,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
                 )?;
                 save_budget = save_budget.saturating_sub(started.elapsed());
-                (output, tail, expected, Some(revision))
+                (output, tail, expected, Some(revision), notice)
             }
             None => {
                 ensure!(
@@ -537,7 +538,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         about: reading.resident_about(true),
                     },
                 )?;
-                (output, text.clone(), text, target.revision())
+                (output, text.clone(), text, target.revision(), false)
             }
         };
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = self
@@ -554,6 +555,28 @@ impl<M: LLMEngine> Orchestrator<M> {
         let Record::Turn(saved) = Ledger::decode(&current)? else {
             anyhow::bail!("Saved answer record changed");
         };
+        if notice {
+            ensure!(
+                saved.outcome == Outcome::Generated
+                    && saved.text.as_deref() == Some(stored_answer.as_str()),
+                "Saved stock answer changed before its display notice"
+            );
+            output.write(
+                &mut self.workflow,
+                &target,
+                &mut input,
+                &text,
+                before.as_deref(),
+            )?;
+            output.wait_for_text(
+                &target,
+                previous.as_ref(),
+                &expected,
+                Instant::now() + save_budget,
+                &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
+            )?;
+            return Ok(());
+        }
         result = saved;
         result.outcome = Outcome::ReconcileRequired;
         result.updated_ms = clock_ms()?;
@@ -685,6 +708,18 @@ impl StockOutputTarget<'_> {
     }
 }
 
+fn stock_answer_tail(answer: &str, supports: impl FnOnce(&str) -> bool) -> (String, bool) {
+    let tail = format_answer_after_question(answer);
+    if tail.chars().count() <= MAX_KEYBOARD_WRITE && supports(&tail) {
+        (tail, false)
+    } else {
+        (
+            format_answer_after_question(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE),
+            true,
+        )
+    }
+}
+
 struct StockWrite {
     keyboard: Keyboard,
     path: PathBuf,
@@ -722,7 +757,7 @@ impl StockWrite {
     ) -> Result<(Self, String)> {
         let keyboard = Keyboard::new(false, true);
         let text = unified_stock_reader_text(new, reader, |text| {
-            text.chars().count() <= 512 && keyboard.supports_text(text)
+            text.chars().count() <= MAX_KEYBOARD_WRITE && keyboard.supports_text(text)
         });
         let path = target.notebook.scene_path(target.opened)?;
         let watch = SceneEvents::new(path.clone())?;
@@ -743,7 +778,7 @@ impl StockWrite {
 
     fn check_text(&self, text: &str) -> Result<()> {
         ensure!(
-            text.chars().count() <= 512 && self.keyboard.supports_text(text),
+            text.chars().count() <= MAX_KEYBOARD_WRITE && self.keyboard.supports_text(text),
             "Stock Reader output exceeds the keyboard's bounds"
         );
         Ok(())
@@ -865,7 +900,7 @@ fn present_stock_failure(
         question.map(|question| stock_page_text(first, &format_exchange(question, message)));
     let text = exchange
         .as_deref()
-        .filter(|text| text.chars().count() <= 512 && keyboard.supports_text(text))
+        .filter(|text| text.chars().count() <= MAX_KEYBOARD_WRITE && keyboard.supports_text(text))
         .unwrap_or(&reply);
     ensure!(
         keyboard.supports_text(text),
@@ -970,6 +1005,24 @@ fn write_stock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_answer_tail_uses_the_saved_answer_notice_only_for_keyboard_refusal() {
+        let notice =
+            format_answer_after_question(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE);
+        let fits = "a".repeat(507);
+        let supported = |text: &str| text.is_ascii();
+        assert_eq!(
+            stock_answer_tail(&fits, supported),
+            (format_answer_after_question(&fits), false)
+        );
+        for rejected in ["a".repeat(508), "2 × 3 = 6".into()] {
+            assert_eq!(
+                stock_answer_tail(&rejected, supported),
+                (notice.clone(), true)
+            );
+        }
+    }
 
     #[test]
     fn stock_reader_counts_only_the_saved_heading_and_its_two_breaks() -> Result<()> {

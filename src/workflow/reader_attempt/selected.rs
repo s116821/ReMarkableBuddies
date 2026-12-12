@@ -375,6 +375,31 @@ impl Selected {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn pin_stock_answer_notice(
+        &self,
+    ) -> Result<crate::storage::selection::SelectedEffectPin<'_>> {
+        anyhow::ensure!(
+            self.stock_awaiting_page
+                && self
+                    .generation
+                    .as_ref()
+                    .and_then(|generation| generation.acknowledged.as_ref())
+                    .is_some(),
+            "selected stock notice requires a saved, undisplayed answer"
+        );
+        let (policy, admission) = self.first_output_admission()?;
+        self.with_resident(policy, ReaderPhase::Result, |_, reads| {
+            let [catalog, preference] = policy.gates();
+            admission.writer_store().pin_selected_effect(
+                &self.token,
+                Uuid::new_v4(),
+                &[catalog.scope(), preference.scope()],
+                reads,
+            )
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(in crate::workflow) fn start_first_question<'a>(
         &'a self,
         opening: &crate::conversation::SelectedBindingCandidate,
