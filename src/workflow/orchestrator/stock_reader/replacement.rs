@@ -84,6 +84,7 @@ fn ordinary_stock_starts_separate_chats_after_confirmed_answer_page_deletion() -
         let source = ReaderFacts::new(page, vec![page.page])
             .map_err(|err| anyhow::anyhow!("invalid fixture order: {err:?}"))?;
         let first_chat = receipt.conversation;
+        let mut first_binding = None;
         let mut previous = None;
         let mut pages = vec![serde_json::json!({
             "id": receipt.source.page, "idx": {"value": "a"}, "template": {"value": "Blank"}
@@ -111,14 +112,13 @@ fn ordinary_stock_starts_separate_chats_after_confirmed_answer_page_deletion() -
             receipt.observed_page = Uuid::new_v4();
             receipt.intended_target = Some(receipt.observed_page);
             receipt.observed_order = vec![receipt.source.page, receipt.observed_page];
+            let binding_id = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+            first_binding.get_or_insert(binding_id);
             ledger.create(receipt.conversation, Uuid::new_v4(), clock_ms()?)?;
             ledger.bind(
                 receipt.operation,
                 ledger.expected(Namespace::Conversation, receipt.conversation)?,
-                ledger.expected(
-                    Namespace::Conversation,
-                    Ledger::binding_id(receipt.observed_document, receipt.observed_page),
-                )?,
+                ledger.expected(Namespace::Conversation, binding_id)?,
                 receipt.clone(),
             )?;
             let user = turn(
@@ -153,6 +153,13 @@ fn ordinary_stock_starts_separate_chats_after_confirmed_answer_page_deletion() -
             assert_eq!(old_text, ["First question"]);
             receipt.conversation = Uuid::new_v4();
         }
+        ledger.delete(
+            first_chat,
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, first_chat)?,
+            Some(ledger.expected(Namespace::Conversation, first_binding.unwrap())?),
+        )?;
+        assert_eq!(predecessor(&pages)?, previous);
         Ok(())
     })();
     std::fs::remove_dir_all(path)?;
