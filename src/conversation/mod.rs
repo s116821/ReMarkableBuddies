@@ -55,6 +55,7 @@ pub(crate) mod target_source;
 pub use target_source::TargetChange;
 mod types;
 mod writer;
+pub(crate) use writer::WriterUser;
 mod writer_flow;
 use crate::storage::{
     digest, Conflict, Envelope, Kind, Media, Namespace, ObjectRef, Store, Uuid, FORMAT, MAX_ITEMS,

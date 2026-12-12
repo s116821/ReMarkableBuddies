@@ -418,10 +418,12 @@ pub(crate) fn run_owned<E: LLMEngine>(
                 historical_images: false,
                 produced,
             },
-            Some(super::RegionalInput {
-                proof: regional,
-                accepted,
-            }),
+            Some(super::ReceivedInput::Regional(Box::new(
+                super::RegionalInput {
+                    proof: regional,
+                    accepted,
+                },
+            ))),
         ))
     })();
     result.unwrap_or_else(|_| report(input, Status::Refused, Some(Failure::Storage)))

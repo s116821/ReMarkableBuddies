@@ -7,7 +7,10 @@ mod subject_memory;
 pub mod target;
 use crate::{
     config::PersonalizationSnapshot,
-    conversation::{Ledger, Mode, NormalizedTextSource, Outcome, Record, Role, TextScope, Turn},
+    conversation::{
+        Ledger, Mode, NormalizedTextSource, Outcome, Record, Role, SubmittedUser, TextScope, Turn,
+        WriterSelection, WriterUser,
+    },
     llm::LLMEngine,
     note_export::{CorrelationLocation, PreparedNote},
     retrieval::NormalizedDocument,
@@ -23,13 +26,13 @@ use std::{
 /// A model slot under an admitted Writer operation. An attempted submission
 /// consumes its slot. The notebook runner opens a fresh slot for each batch or
 /// stage when it replaces the content, under the same operation deadline.
-pub(crate) struct ModelStage<'a, E> {
+pub(crate) struct ModelStage<'a, E: ?Sized> {
     engine: &'a mut E,
     deadline: Instant,
     used: bool,
     successive_inputs: bool,
 }
-impl<'a, E> ModelStage<'a, E> {
+impl<'a, E: ?Sized> ModelStage<'a, E> {
     pub(crate) fn new(engine: &'a mut E, deadline: Instant) -> Self {
         Self {
             engine,
@@ -46,7 +49,7 @@ impl<'a, E> ModelStage<'a, E> {
         }
     }
 }
-impl<E: LLMEngine> LLMEngine for ModelStage<'_, E> {
+impl<E: LLMEngine + ?Sized> LLMEngine for ModelStage<'_, E> {
     fn guarded_timeout(&self) -> Option<Duration> {
         self.engine.guarded_timeout()
     }
@@ -563,6 +566,91 @@ struct RegionalInput<'a> {
     accepted: Option<&'a Turn>,
 }
 
+enum ReceivedInput<'a> {
+    Regional(Box<RegionalInput<'a>>),
+    Composer {
+        submitted: &'a SubmittedUser,
+        history: crate::conversation::ContextView,
+    },
+}
+
+pub(crate) const CONVERSATION_SOURCE: &str = "writer-bound-conversation-v1";
+
+pub(crate) fn run_submitted(
+    ledger: &Ledger,
+    engine: &mut dyn LLMEngine,
+    submitted: &SubmittedUser,
+    (personalization, memory): (
+        &PersonalizationSnapshot,
+        Option<&dyn crate::memory::Provider>,
+    ),
+    deadline: Instant,
+    canceled: &mut dyn FnMut() -> bool,
+) -> Result<WriterSelection> {
+    use crate::retrieval::{SourceFormat, SourceUnit};
+
+    submitted.check_current(ledger)?;
+    let owner = Owner::acquire(ledger.store()).context("Writer is busy")?;
+    let user = submitted.turn();
+    let (document, _, _) = submitted
+        .composer_visit()
+        .context("Writer composer visit absent")?;
+    let history = history(ledger, user.conversation, Some(user.sequence))?;
+    let transcript = crate::conversation::receiving::model_history(&history.turns);
+    let units = history
+        .turns
+        .iter()
+        .filter_map(|turn| {
+            Some(SourceUnit {
+                page: None,
+                section: Some(format!("Conversation turn {}", turn.id)),
+                text: turn.text.as_ref()?.clone(),
+            })
+        })
+        .collect();
+    let request = Request::Generate {
+        conversation: user.conversation,
+        operation: user.exchange,
+        request: user
+            .text
+            .clone()
+            .context("Writer composer request absent")?,
+        document: NormalizedDocument {
+            document,
+            format: SourceFormat::Notebook,
+            source_sha256: digest(&serde_json::to_vec(&transcript)?),
+            extractor_revision: CONVERSATION_SOURCE.into(),
+            units,
+        },
+        selection: TextScope::SuppliedNotebook,
+        guidance: None,
+    };
+    let mut produced = None;
+    let report = run_owned_source(
+        ledger,
+        &mut ModelStage::new(engine, deadline),
+        &request,
+        ReceivingPreferences {
+            personalization,
+            memory,
+        },
+        canceled,
+        OwnedRun {
+            owner: &owner,
+            expected_root: Some(submitted.heads().0),
+            historical_images: false,
+            produced: &mut produced,
+        },
+        Some(ReceivedInput::Composer { submitted, history }),
+    );
+    ensure!(
+        report.status == Status::Generated,
+        "Submitted Writer did not generate a fresh draft: {:?}",
+        report.status
+    );
+    produced.context("Submitted Writer draft selection missing")
+}
+
 fn run_owned_source<E: LLMEngine>(
     ledger: &Ledger,
     engine: &mut E,
@@ -570,10 +658,21 @@ fn run_owned_source<E: LLMEngine>(
     preferences: ReceivingPreferences<'_>,
     canceled: &mut dyn FnMut() -> bool,
     control: OwnedRun<'_, '_>,
-    regional: Option<RegionalInput<'_>>,
+    received: Option<ReceivedInput<'_>>,
 ) -> Report {
-    let accepted = regional.as_ref().and_then(|input| input.accepted);
-    let regional = regional.map(|input| input.proof);
+    let (accepted, regional, submitted_history) = match received {
+        Some(ReceivedInput::Regional(input)) => (
+            input
+                .accepted
+                .map_or(WriterUser::Fresh, WriterUser::Regional),
+            Some(input.proof),
+            None,
+        ),
+        Some(ReceivedInput::Composer { submitted, history }) => {
+            (WriterUser::Composer(submitted), None, Some(history))
+        }
+        None => (WriterUser::Fresh, None, None),
+    };
     let ReceivingPreferences {
         personalization,
         memory,
@@ -629,6 +728,10 @@ fn run_owned_source<E: LLMEngine>(
             Some(expected) => expected.clone(),
             None => ledger.expected(Namespace::Conversation, conversation)?,
         };
+        let user_id = match accepted {
+            WriterUser::Composer(submitted) => submitted.turn().id,
+            _ => stage(operation, "user"),
+        };
         let (text, source, prior) = match request {
             Request::Generate {
                 request,
@@ -652,7 +755,7 @@ fn run_owned_source<E: LLMEngine>(
                 } else {
                     crate::conversation::WriterSource::ordinary(NormalizedTextSource::new(
                         conversation,
-                        stage(operation, "user"),
+                        user_id,
                         document.clone(),
                         selection.clone(),
                         guidance.clone(),
@@ -666,7 +769,17 @@ fn run_owned_source<E: LLMEngine>(
             }
             _ => unreachable!(),
         };
-        let history = history(ledger, conversation, accepted.map(|turn| turn.sequence))?;
+        let history = match submitted_history {
+            Some(history) => history,
+            None => history(
+                ledger,
+                conversation,
+                match accepted {
+                    WriterUser::Regional(turn) => Some(turn.sequence),
+                    _ => None,
+                },
+            )?,
+        };
         let images = if control.historical_images && source.region.is_none() {
             crate::conversation::receiving::images::resolve(ledger, &history)?
         } else {
@@ -674,6 +787,14 @@ fn run_owned_source<E: LLMEngine>(
         };
         let model_history = crate::conversation::receiving::model_history(&history.turns);
         let mut payload = serde_json::json!({"history":model_history,"request":text,"explicit_guidance":source.guidance,"source_provenance":{"document":source.document.document,"source_sha256":source.document.source_sha256,"extractor_revision":source.document.extractor_revision,"normalized_sha256":digest(&serde_json::to_vec(&source.document.units)?),"selection":source.selection,"coverage":"all selected supplied units; original notebook completeness unverified"},"source_units":source.selected(),"selected_draft":prior.as_ref().and_then(|t|t.text.as_deref())});
+        if source.document.extractor_revision == CONVERSATION_SOURCE {
+            payload["source_provenance"]["coverage"] = serde_json::json!(
+                "bounded saved conversation transcript; no separate notebook extraction"
+            );
+            if matches!(accepted, WriterUser::Composer(_)) {
+                payload["source_units"] = serde_json::json!([]);
+            }
+        }
         if let Some(region) = &source.region {
             payload["source_provenance"] = serde_json::json!({"coverage":"all text recognized from exact masked region; unverified", "source_units_page_labels":"Regional normalization canvas labels only, not physical notebook page numbers", "region":region});
         }
@@ -730,6 +851,9 @@ fn run_owned_source<E: LLMEngine>(
         source.id,
     );
     user.correction_of = prior.as_ref().map(|t| t.id);
+    if let WriterUser::Composer(submitted) = accepted {
+        user.id = submitted.turn().id;
+    }
     let prepared =
         ledger.prepare_writer(operation, expected, user, source.clone(), prior, accepted);
     let Ok(prepared) = prepared else {
@@ -822,8 +946,13 @@ fn run_owned_source<E: LLMEngine>(
         if let Some(context) = context {
             content.0.add_text_content(&context);
         }
-        if accepted.is_some() {
+        if matches!(accepted, WriterUser::Regional(_)) {
             content.0.add_text_content("Ground the note only in source_units from the masked region. Use conversation history and preferences to understand the request and format. They do not supply facts about the selected content.");
+        }
+        if matches!(accepted, WriterUser::Composer(_)) {
+            content.0.add_text_content(
+                "Use the supplied conversation history as the source for this note. Keep any distinctions between what the user said and what a prior assistant inferred. Do not invent page numbers or imply that an additional notebook page was read.",
+            );
         }
         use crate::retrieval::notebook::{VISUAL_SECTION, WRITER_DISPLAYED_VISUAL_REVISION};
         if source

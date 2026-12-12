@@ -140,6 +140,9 @@ impl WriterSource {
         }
     }
     pub(crate) fn scope(&self) -> String {
+        if self.document.extractor_revision == crate::writer::CONVERSATION_SOURCE {
+            return format!("conversation:{}", self.conversation);
+        }
         if let Some(region) = self
             .region
             .as_ref()
@@ -166,6 +169,13 @@ pub(crate) struct WriterPreparation {
     pub fresh: bool,
     pub root: ExpectedHeads,
     pub guards: Vec<Envelope>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WriterUser<'a> {
+    Fresh,
+    Regional(&'a Turn),
+    Composer(&'a SubmittedUser),
 }
 
 impl Ledger {
@@ -329,7 +339,7 @@ impl Ledger {
         mut turn: Turn,
         source: WriterSource,
         selected: Option<Turn>,
-        accepted: Option<&Turn>,
+        accepted: WriterUser<'_>,
     ) -> Result<WriterPreparation> {
         source.validate()?;
         if let Some(region) = &source.region {
@@ -345,17 +355,30 @@ impl Ledger {
                 && turn.conversation == source.conversation,
             "invalid Writer preparation"
         );
-        let fingerprint = if let Some(accepted) = accepted {
-            Self::fingerprint(&("prepare-fresh-regional-writer-v1", &turn, &source, accepted))?
-        } else {
-            Self::fingerprint(&(
+        let publication = match accepted {
+            WriterUser::Composer(_) => crate::writer::stage(operation, "prepare-composer-writer"),
+            _ => operation,
+        };
+        let fingerprint = match accepted {
+            WriterUser::Regional(accepted) => {
+                Self::fingerprint(&("prepare-fresh-regional-writer-v1", &turn, &source, accepted))?
+            }
+            WriterUser::Composer(accepted) => Self::fingerprint(&(
+                "prepare-composer-writer-v1",
+                accepted.turn_revision(),
+                &source,
+            ))?,
+            WriterUser::Fresh => Self::fingerprint(&(
                 "prepare-writer-v1",
                 &turn,
                 &source,
                 selected.as_ref().map(|draft| draft.id),
-            ))?
+            ))?,
         };
-        if let Some(prior) = self.replay(operation, &fingerprint)? {
+        if let WriterUser::Composer(submitted) = accepted {
+            submitted.check_current(self)?;
+        }
+        if let Some(prior) = self.replay(publication, &fingerprint)? {
             return Ok(WriterPreparation {
                 fresh: false,
                 root: ExpectedHeads(BTreeSet::from([prior.historical.applied_root_revision])),
@@ -363,7 +386,7 @@ impl Ledger {
             });
         }
         let (_, mut root) = self.live_root(turn.conversation, Some(&expected))?;
-        let prior_user = if let Some(accepted) = accepted {
+        let prior_user = if let WriterUser::Regional(accepted) = accepted {
             let region = source
                 .region
                 .as_ref()
@@ -394,6 +417,31 @@ impl Ledger {
             turn = saved;
             turn.sources.push(source.id);
             Some(ExpectedHeads(BTreeSet::from([current.revision_id])))
+        } else if let WriterUser::Composer(submitted) = accepted {
+            let saved = submitted.turn();
+            SubmittedUser::require_reader(saved)?;
+            let (submitted_root, submitted_user) = submitted.heads();
+            ensure!(
+                expected == submitted_root
+                    && selected.is_none()
+                    && source.region.is_none()
+                    && source.turn == saved.id
+                    && saved.id == turn.id
+                    && saved.exchange == operation
+                    && saved.conversation == turn.conversation
+                    && saved.text == turn.text
+                    && submitted
+                        .composer_visit()
+                        .is_some_and(|(document, page, _)| {
+                            source.document.document == document
+                                && root.binding == Some(Self::binding_id(document, page))
+                        }),
+                "composer Writer request changed"
+            );
+            turn.sequence = saved.sequence;
+            turn.created_ms = saved.created_ms;
+            turn.updated_ms = saved.updated_ms;
+            Some(submitted_user)
         } else {
             // Publication time is assigned after replay comparison.
             turn.created_ms = std::time::SystemTime::now()
@@ -502,7 +550,7 @@ impl Ledger {
         )?;
         let root_heads = ExpectedHeads(BTreeSet::from([root_envelope.revision_id]));
         let (_, fresh) =
-            self.publish_observed(operation, fingerprint, root_envelope, records, binding)?;
+            self.publish_observed(publication, fingerprint, root_envelope, records, binding)?;
         Ok(WriterPreparation {
             fresh,
             root: root_heads,

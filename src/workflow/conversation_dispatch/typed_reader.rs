@@ -13,6 +13,7 @@ use crate::{
     writer, LLMEngine,
 };
 use anyhow::{bail, ensure, Context, Result};
+use std::time::{Duration, Instant};
 
 /// Whether the original conversation page confirmed an answer write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,7 +23,7 @@ pub enum TypedReplyDelivery {
 }
 
 impl Dispatch<'_> {
-    /// Answer a freshly saved composer turn and present it only on its bound page.
+    /// Receive a freshly saved composer turn and present its reply on its bound page.
     /// The caller owns the actual Submit event and clearing the input field.
     pub fn answer_typed_followup(
         &mut self,
@@ -33,7 +34,6 @@ impl Dispatch<'_> {
         page: &mut impl SubmittedReaderPage,
     ) -> Result<TypedReplyDelivery> {
         self.require_ledger(ledger)?;
-        ensure!(self.admits(Mode::Reader, false), "Reader disabled");
         let user = submitted.turn();
         SubmittedUser::require_reader(user)?;
         ensure!(
@@ -41,6 +41,11 @@ impl Dispatch<'_> {
             "composer submission required"
         );
         submitted.check_current(ledger)?;
+        let text = user.text.as_deref().context("submitted request missing")?;
+        ensure!(
+            self.admits(Mode::Writer, false) || self.admits(Mode::Reader, false),
+            "no enabled buddy"
+        );
         let mut scope = RequestScope {
             conversation: user.conversation,
             operation: user.exchange,
@@ -60,7 +65,7 @@ impl Dispatch<'_> {
                 scope.source = reordered;
             }
         }
-        let before = if scope.submitted_page_changed(&submitted, observed)? {
+        let mut before = if scope.submitted_page_changed(&submitted, observed)? {
             None
         } else {
             match scope.submitted_foreground(composer_bound, page.observe())? {
@@ -91,8 +96,27 @@ impl Dispatch<'_> {
         let user_head = (user.id, submitted.turn_revision());
         let generation = submitted.generation();
         let operation = user.exchange;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let intent = if composer_bound && may_request_note(text) {
+            let intent = typed_intent(engine, text, deadline, &mut || {
+                submitted.check_current(ledger)?;
+                scope.submitted_page_changed(&submitted, page.observe_source())?;
+                Ok(())
+            })?;
+            if scope.submitted_page_changed(&submitted, page.observe_source())? {
+                before = None;
+            }
+            intent
+        } else {
+            TypedIntent::Reader
+        };
+        let mode = match intent {
+            TypedIntent::Reader => Mode::Reader,
+            TypedIntent::ConversationDraft => Mode::Writer,
+        };
+        ensure!(self.admits(mode, false), "{mode:?} disabled");
+
         let shown = if let Some(before) = before {
-            let text = user.text.as_deref().context("submitted question missing")?;
             let question = PresentedTurn {
                 id: user.id,
                 revision: user_head.1,
@@ -166,6 +190,34 @@ impl Dispatch<'_> {
         } else {
             None
         };
+
+        if intent == TypedIntent::ConversationDraft {
+            let personalization = self.config.request_personalization()?;
+            let memory = self
+                .memory
+                .as_deref()
+                .map(|memory| memory as &dyn crate::memory::Provider);
+            let selection = writer::run_submitted(
+                ledger,
+                engine,
+                &submitted,
+                (&personalization, memory),
+                deadline,
+                &mut || {
+                    scope
+                        .submitted_page_changed(&submitted, page.observe_source())
+                        .is_err()
+                },
+            )?;
+            return scope.present_submitted_draft(
+                ledger,
+                &submitted,
+                binding_head,
+                shown,
+                selection,
+                page,
+            );
+        }
 
         let received = self.reader_submitted(ledger, engine, submitted, None, &scope, &mut || {
             page.observe_source()
@@ -379,7 +431,141 @@ impl Dispatch<'_> {
     }
 }
 
+// Vocabulary only decides whether a model route is useful. It cannot select
+// Writer. Keep direct Reader for requests without a possible note intent.
+fn may_request_note(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .any(|word| {
+            matches!(
+                word,
+                "note"
+                    | "notes"
+                    | "draft"
+                    | "writeup"
+                    | "recap"
+                    | "minutes"
+                    | "conversation"
+                    | "discussion"
+                    | "chat"
+                    | "transcript"
+                    | "summary"
+            )
+        })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum TypedIntent {
+    Reader,
+    ConversationDraft,
+}
+
+fn typed_intent(
+    engine: &mut dyn LLMEngine,
+    text: &str,
+    deadline: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<TypedIntent> {
+    let mut model = writer::ModelStage::new(engine, deadline);
+    model.clear_content();
+    model.add_text_content(
+        "Classify the user's exact typed request. Return only the JSON string \"conversation-draft\" if the user wants a new local note based on this Buddy conversation. Return \"reader\" for questions about notes, denials, quotations, ambiguous requests, refinement of an existing note, or any request for export or an external destination. A request can be phrased in any way. Never return text from the request, a draft or an answer.",
+    );
+    model.add_text_content(&serde_json::to_string(
+        &serde_json::json!({"request": text}),
+    )?);
+    let reply = model.execute_with_progress(progress);
+    model.clear_content();
+    let reply = reply?;
+    ensure!(reply.len() <= 64, "typed route response exceeds bound");
+    serde_json::from_str(&reply).context("invalid typed route response")
+}
+
 impl RequestScope {
+    fn present_submitted_draft(
+        &self,
+        ledger: &Ledger,
+        submitted: &SubmittedUser,
+        binding: (Uuid, Uuid),
+        shown: Option<PageState>,
+        selection: crate::conversation::WriterSelection,
+        page: &mut impl SubmittedReaderPage,
+    ) -> Result<TypedReplyDelivery> {
+        let Some(before) = shown else {
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        };
+        if self.submitted_page_changed(submitted, page.observe_source())? {
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        }
+        let Some(current) = self.submitted_foreground(true, page.observe())? else {
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        };
+        ensure!(current == before, "submitted draft page changed");
+        let (draft, source) = selection.values()?;
+        ensure!(
+            draft.conversation == self.conversation
+                && draft.exchange == self.operation
+                && source.document.document == self.source.document,
+            "submitted draft belongs to another conversation"
+        );
+        let rendered = crate::conversation_layout::writer_draft_text(
+            draft.text.as_deref().context("generated draft missing")?,
+            None,
+        )?;
+        if !page.supports_typed_answer(&rendered) {
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        }
+        let user = submitted.turn();
+        let revision = ledger
+            .store()
+            .value(Namespace::Conversation, user.id)?
+            .context("submitted Writer turn missing")?;
+        ensure!(
+            revision.parents.contains(&submitted.turn_revision())
+                && matches!(Ledger::decode(&revision)?, Record::Turn(turn)
+                    if turn.mode == Mode::Writer && turn.exchange == self.operation
+                    && turn.text == user.text),
+            "submitted Writer turn changed"
+        );
+        let mut expected = before.content.clone();
+        expected.exchanges[0].turns.push(PresentedTurn {
+            id: draft.id,
+            revision: selection.draft_revision(),
+            text: rendered.clone(),
+            about: None,
+        });
+        let edit = Edit {
+            operation: self.operation,
+            action: EditAction::PresentAnswer,
+            before,
+            expected,
+        };
+        let root = *selection.root.0.first().context("draft root missing")?;
+        match apply_edit(
+            ledger,
+            submitted.generation(),
+            [
+                (self.conversation, root),
+                binding,
+                (user.id, revision.revision_id),
+                (draft.id, selection.draft_revision()),
+            ],
+            page,
+            &edit,
+        )? {
+            Ok((saved, Some(evidence)))
+                if evidence.exact_text == rendered
+                    && saved.matches_source(&evidence.observation)
+                    && !evidence.procedure.is_empty() =>
+            {
+                Ok(TypedReplyDelivery::Confirmed)
+            }
+            Err(PageFailure::Refused) => Ok(TypedReplyDelivery::AwaitingPage),
+            _ => bail!("draft saved, but its page write could not be confirmed"),
+        }
+    }
+
     pub(super) fn submitted_page_changed(
         &self,
         submitted: &SubmittedUser,

@@ -1959,6 +1959,214 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
     )
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note() -> Result<()> {
+    use super::exchange_history::{seed, ModeledPage};
+    use crate::workflow::{
+        conversation_dispatch::TypedReplyDelivery,
+        exchange_history::{project, Content, PageState, SubmittedReaderPage},
+    };
+    use anyhow::Context as _;
+
+    const INPUT: &str = "  Make a note based on this conversation.  ";
+    const PRIOR: &str = "Answer 0.\nPreserve newlines.";
+    const DRAFT: &str = "# Conversation note\n\nPreserve newlines.";
+
+    #[derive(Default)]
+    struct DraftModel(Model);
+
+    impl LLMEngine for DraftModel {
+        fn add_text_content(&mut self, text: &str) {
+            self.0.add_text_content(text);
+        }
+        fn add_image_content(&mut self, image: &str) {
+            self.0.add_image_content(image);
+        }
+        fn clear_content(&mut self) {
+            self.0.clear_content();
+        }
+        fn execute(&mut self) -> Result<String> {
+            self.0.execute()
+        }
+        fn execute_with_deadline(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut crate::llm::ModelHandoff<'_>,
+            _deadline: std::time::Instant,
+        ) -> Result<String> {
+            progress()?;
+            let mut result = None;
+            handoff(&mut || {
+                result = Some(self.execute()?);
+                Ok(())
+            })?;
+            progress()?;
+            result.context("draft model was not submitted")
+        }
+    }
+
+    for (input, wants_draft, reader_enabled, enabled) in [
+        (INPUT, true, true, true),
+        ("Turn our discussion into a note.", true, false, true),
+        (INPUT, true, true, false),
+        ("Why do my notes use this notation?", false, true, true),
+        ("Don't write a note. Explain the answer.", false, true, true),
+    ] {
+        let files = SimulatorLedger::new();
+        let ledger = files.open_targets()?;
+        let (conversation, owner, source_image, export, _) = seed(&ledger, 1)?;
+        let history = project(&ledger, conversation, &owner, "")?.exchanges;
+        let mut page = ModeledPage {
+            state: PageState {
+                owner: owner.clone(),
+                content: Content {
+                    header: "ReMarkableBuddies".into(),
+                    composer: String::new(),
+                    status: String::new(),
+                    unrelated: "owner annotation".into(),
+                    exchanges: history.clone(),
+                },
+                seal: "post-clear".into(),
+            },
+            order_revision: None,
+            receipt: None,
+            fault: None,
+            calls: 0,
+            pair_operation: None,
+            on_source_read: None,
+            on_typed_save: None,
+            supports_answer: Some(str::is_ascii),
+        };
+        let source = page.observe_source()?;
+        let request = scope(&ledger, conversation, &source)?;
+        let submitted = submit_typed_question(&ledger, &request, input)?;
+        let user_id = submitted.turn().id;
+        let user_revision = submitted.turn_revision();
+        let exchange = submitted.turn().exchange;
+        let sequence = submitted.turn().sequence;
+        let config = Config {
+            product_settings: Some(Some(serde_json::from_value(json!({
+                "schema_version": 1,
+                "reader_enabled": reader_enabled,
+                "writer_enabled": enabled,
+                "export_destination": "disabled"
+            }))?)),
+            ..Default::default()
+        };
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let mut model = DraftModel::default();
+        model.0.replies.push_back(if wants_draft {
+            "\"conversation-draft\"".into()
+        } else {
+            "\"reader\"".into()
+        });
+        model.0.replies.push_back(if wants_draft {
+            DRAFT.into()
+        } else {
+            "An ordinary Reader reply.".into()
+        });
+        let delivery =
+            dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
+        if !enabled {
+            assert!(format!("{:#}", delivery.unwrap_err()).contains("Writer disabled"));
+            assert_eq!(model.0.seen.len(), 1);
+            assert_eq!(page.calls, 0);
+            assert_eq!(
+                ledger.expected(Namespace::Conversation, user_id)?.0,
+                [user_revision].into()
+            );
+            continue;
+        }
+        assert_eq!(delivery?, TypedReplyDelivery::Confirmed);
+        let [(routing, routing_images), (parts, images)] = model.0.seen.as_slice() else {
+            anyhow::bail!("expected one classification and one receiving request");
+        };
+        assert!(routing_images.is_empty());
+        let classification: Value =
+            serde_json::from_str(routing.last().context("classification input missing")?)?;
+        assert_eq!(classification, json!({"request": input}));
+        if !wants_draft {
+            let [question, reply] = page.state.content.exchanges[0].turns.as_slice() else {
+                anyhow::bail!("expected one visible Reader exchange");
+            };
+            assert_eq!((question.id, question.text.as_str()), (user_id, input));
+            assert_eq!(reply.text, "An ordinary Reader reply.");
+            assert!(ledger
+                .expected(Namespace::Conversation, writer::stage(exchange, "draft"))?
+                .0
+                .is_empty());
+            continue;
+        }
+        assert!(images.is_empty());
+        let frame: Value = serde_json::from_str(parts.last().context("Writer input missing")?)?;
+        assert_eq!(frame["request"], input);
+        let history_frame = frame["history"].as_array().context("history missing")?;
+        assert_eq!(history_frame.len(), 2);
+        assert_eq!(history_frame[0]["text"], "Question 0?");
+        assert_eq!(history_frame[1]["text"], PRIOR);
+        assert!(history_frame
+            .iter()
+            .all(|turn| turn["id"] != json!(user_id)));
+        assert_eq!(frame["source_units"], json!([]));
+        assert_eq!(page.calls, 2);
+        assert_eq!(page.state.owner, owner);
+        assert_eq!(page.state.content.unrelated, "owner annotation");
+        assert_eq!(page.state.content.exchanges[1..], history);
+        let [question, reply] = page.state.content.exchanges[0].turns.as_slice() else {
+            anyhow::bail!("expected one visible note exchange");
+        };
+        assert_eq!(question.id, user_id);
+        assert_eq!(question.text, input);
+        assert_eq!(reply.text, "Conversation note\n\nPreserve newlines.");
+        let draft_id = reply.id;
+        drop((dispatch, ledger));
+        let reopened = files.open_targets()?;
+        let records = reopened.inspect(conversation, false)?;
+        let turns: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.exchange == exchange => Some(turn),
+                _ => None,
+            })
+            .collect();
+        let [user, draft] = turns.as_slice() else {
+            anyhow::bail!("expected the original submitted User and one durable draft");
+        };
+        assert_eq!(
+            (user.id, user.sequence, user.text.as_deref()),
+            (user_id, sequence, Some(input))
+        );
+        assert_eq!(user.mode, Mode::Writer);
+        assert_eq!(
+            (draft.id, &draft.outcome, draft.text.as_deref()),
+            (draft_id, &Outcome::Generated, Some(DRAFT))
+        );
+        assert!(draft.completion.is_none());
+        assert_eq!(draft.sources, user.sources);
+        assert!(records.iter().any(|record| matches!(record,
+            Record::NormalizedText(source) if draft.sources == [source.id]
+                && source.turn == user.id && source.document.document == owner.document
+                && source.document.extractor_revision == "writer-bound-conversation-v1"
+                && source.document.units.iter().any(|unit| unit.text == PRIOR && unit.page.is_none())
+        )));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Source(source) if source.id == source_image)));
+        assert_eq!(
+            records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Export(record) => Some(record.id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            [export]
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<()> {
     use super::exchange_history::{seed, ModeledPage};
