@@ -265,6 +265,14 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
         assert_eq!(observed.no_send_recorded, Some(true));
         assert_eq!(persisted.outcome, Outcome::Failed);
         assert!(persisted.attempt.as_ref().unwrap().no_send);
+        assert_ne!(
+            journal.token()?,
+            fixture_store
+                .selected_snapshot(&fixture.scope, MAX_ITEMS)?
+                .unwrap()
+                .token,
+            "recording no-send must not renew the superseded page writer",
+        );
     } else if lose_ack {
         assert_eq!(report.status, ExportStatus::ReconcileRequired);
         assert_eq!(persisted.outcome, Outcome::ReconcileRequired);

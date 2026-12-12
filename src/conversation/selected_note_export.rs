@@ -349,7 +349,7 @@ impl<'a> SelectedNoteExport<'a> {
             .reader
             .reader_mode_lease()?
             .context("shared export mode absent")?;
-        let (next, _) = SelectedAdmission::with_gates(&[self.reader], |store| {
+        let output_token = SelectedAdmission::with_gates(&[self.reader], |store| {
             let mut reads =
                 SelectedReadBudget::new(16, MAX_ITEMS as u64, 8 * (MAX_METADATA as u64), 0);
             let snapshot = store
@@ -382,19 +382,22 @@ impl<'a> SelectedNoteExport<'a> {
                     == self.pins[1],
                 "selected note page binding changed"
             );
-            self.commit(
+            let (settled, _) = self.commit(
                 (store, &snapshot.token, &mut reads),
                 association,
                 ExpectedHeads(BTreeSet::from([prior.revision_id])),
                 root.revision_id,
                 &mut || Ok(()),
-            )
+            )?;
+            Ok((snapshot.token == original_token).then_some(settled))
         })?;
         let mut head = self
             .head
             .lock()
             .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?;
-        head.token = next;
+        if let Some(token) = output_token {
+            head.token = token;
+        }
         head.winner = false;
         Ok(true)
     }
