@@ -14,10 +14,12 @@ use remarkable_open_sdk::{
     native_adapter::ReaderFacts, navigation::LogicalDirection, PageKey, Uuid as SdkUuid,
 };
 use std::{
+    borrow::Borrow,
     fs::{self, OpenOptions},
     io::{ErrorKind, Read},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    rc::Rc,
     time::Instant,
 };
 
@@ -72,6 +74,14 @@ impl Selection {
         Uuid::from_bytes(*self.facts.page().page.as_bytes())
     }
 
+    pub(crate) fn require_same_visit(&self, current: &Self) -> Result<()> {
+        ensure!(
+            current.facts.page() == self.facts.page() && current.visit == self.visit,
+            "Stock Reader destination changed"
+        );
+        Ok(())
+    }
+
     pub(crate) fn order(&self) -> Vec<Uuid> {
         self.facts
             .order()
@@ -109,12 +119,28 @@ impl Notebook {
     }
 
     pub(crate) fn select_in(&self, session: &str) -> Result<Selection> {
+        self.select_in_with(session, read_stock_metadata)
+    }
+
+    pub(crate) fn select_in_for_write(
+        &self,
+        session: &str,
+        cache: &mut StockMetadataCache,
+    ) -> Result<Selection> {
+        self.select_in_with(session, |path, limit| cache.read(path, limit))
+    }
+
+    fn select_in_with<T: Borrow<serde_json::Value>>(
+        &self,
+        session: &str,
+        read: impl FnMut(&Path, usize) -> Result<T>,
+    ) -> Result<Selection> {
         let proc = Path::new("/proc");
         ensure!(
             native_page::session_matches(proc, session)?,
             "Stock session changed"
         );
-        let selection = self.saved_selection(session.to_owned())?;
+        let selection = self.saved_selection_with(session.to_owned(), read)?;
         ensure!(
             native_page::session_matches(proc, session)?,
             "Stock session changed during saved selection"
@@ -135,14 +161,15 @@ impl Notebook {
         regular(&path, 1024 * 1024)
     }
 
+    #[cfg(test)]
     fn saved_selection(&self, session: String) -> Result<Selection> {
         self.saved_selection_with(session, read_stock_metadata)
     }
 
-    fn saved_selection_with(
+    fn saved_selection_with<T: Borrow<serde_json::Value>>(
         &self,
         session: String,
-        mut read: impl FnMut(&Path, usize) -> Result<serde_json::Value>,
+        mut read: impl FnMut(&Path, usize) -> Result<T>,
     ) -> Result<Selection> {
         let sample = |session, read: &mut _| -> Result<_> {
             let mut template = None;
@@ -385,11 +412,63 @@ impl StockNotebookObservation for SavedObservation<'_> {
     }
 }
 
+/// One output's two decoded files. Equality uses fresh file bytes on every read.
+#[derive(Default)]
+pub(crate) struct StockMetadataCache {
+    metadata: Option<CachedMetadata>,
+    content: Option<CachedMetadata>,
+    scratch: Vec<u8>,
+    #[cfg(test)]
+    decodes: usize,
+}
+
+struct CachedMetadata {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    parsed: Rc<serde_json::Value>,
+}
+
+impl StockMetadataCache {
+    fn read(&mut self, path: &Path, limit: usize) -> Result<Rc<serde_json::Value>> {
+        let slot = match path.extension().and_then(|ext| ext.to_str()) {
+            Some("metadata") => &mut self.metadata,
+            Some("content") => &mut self.content,
+            _ => anyhow::bail!("Unknown stock metadata file"),
+        };
+        regular_into(path, limit, &mut self.scratch)?;
+        if let Some(cached) = slot
+            .as_ref()
+            .filter(|cached| cached.path == path && cached.bytes == self.scratch)
+        {
+            return Ok(Rc::clone(&cached.parsed));
+        }
+        let parsed = Rc::new(strict_json(&self.scratch)?);
+        #[cfg(test)]
+        {
+            self.decodes += 1;
+        }
+        if let Some(old) = slot.replace(CachedMetadata {
+            path: path.to_owned(),
+            bytes: std::mem::take(&mut self.scratch),
+            parsed: Rc::clone(&parsed),
+        }) {
+            self.scratch = old.bytes;
+        }
+        Ok(parsed)
+    }
+}
+
 fn read_stock_metadata(path: &Path, limit: usize) -> Result<serde_json::Value> {
     Ok(strict_json(&regular(path, limit)?)?)
 }
 
 fn regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    regular_into(path, limit, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn regular_into(path: &Path, limit: usize, bytes: &mut Vec<u8>) -> Result<()> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
@@ -399,8 +478,8 @@ fn regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
         before.is_file() && before.len() <= limit as u64,
         "Unsupported saved file"
     );
-    let mut bytes = Vec::new();
-    (&mut file).take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    bytes.clear();
+    (&mut file).take(limit as u64 + 1).read_to_end(bytes)?;
     let current = fs::symlink_metadata(path)?;
     ensure!(
         current.is_file()
@@ -424,7 +503,7 @@ fn regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
             ),
         "Saved notebook file changed during read"
     );
-    Ok(bytes)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -478,6 +557,33 @@ mod tests {
             assert_eq!(selected.order(), [source, successor]);
             assert_eq!(selected.page(), source);
 
+            // Exercise the output cache through both complete selection samples.
+            let mut cache = StockMetadataCache::default();
+            for _ in 0..128 {
+                let current = notebook
+                    .saved_selection_with("17:2".into(), |path, limit| cache.read(path, limit))?;
+                selected.require_same_visit(&current)?;
+            }
+            assert_eq!(cache.decodes, 2);
+
+            // A same-owner byte change is decoded but can still be admitted.
+            let mut revision = active(source);
+            revision["fixtureChange"] = json!(true);
+            fs::write(&content, serde_json::to_vec(&revision)?)?;
+            let current = notebook
+                .saved_selection_with("17:2".into(), |path, limit| cache.read(path, limit))?;
+            selected.require_same_visit(&current)?;
+            assert_eq!(cache.decodes, 3);
+
+            // A changed visit revokes the exact write predicate even on the same page.
+            revision["cPages"]["lastOpened"]["timestamp"] = json!("1:3");
+            fs::write(&content, serde_json::to_vec(&revision)?)?;
+            let current = notebook
+                .saved_selection_with("17:2".into(), |path, limit| cache.read(path, limit))?;
+            assert!(selected.require_same_visit(&current).is_err());
+            assert_eq!(cache.decodes, 4);
+
+            fs::write(&content, serde_json::to_vec(&active(source))?)?;
             let mut files_read = 0;
             let changed = notebook.saved_selection_with("17:2".into(), |path, limit| {
                 files_read += 1;

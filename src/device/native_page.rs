@@ -566,28 +566,29 @@ pub(crate) fn observed_navigation(
         root,
         settings,
         session,
-        &mut |path, limit| Ok(serde_json::from_slice(&bounded(path, limit)?)?),
+        &mut |path, limit| -> Result<Value> { Ok(serde_json::from_slice(&bounded(path, limit)?)?) },
         |_, _, _| Ok(()),
     )
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn observed_navigation_with(
+pub(super) fn observed_navigation_with<T: std::borrow::Borrow<Value>>(
     root: &Path,
     settings: &Path,
     session: String,
-    read: &mut impl FnMut(&Path, usize) -> Result<Value>,
+    read: &mut impl FnMut(&Path, usize) -> Result<T>,
     inspect: impl FnOnce(&NavigationMetadata, &Value, &Value) -> Result<()>,
 ) -> Result<NavigationMetadata> {
     let document = last_open(settings)?.context("No open navigation document")?;
     let metadata = read(&root.join(format!("{document}.metadata")), META_LIMIT)?;
     let content = read(&root.join(format!("{document}.content")), META_LIMIT)?;
-    let result = navigation_metadata(document.clone(), session, &metadata, &content)?;
+    let (metadata, content) = (metadata.borrow(), content.borrow());
+    let result = navigation_metadata(document.clone(), session, metadata, content)?;
     ensure!(
         last_open(settings)?.as_ref() == Some(&document),
         "Navigation document changed during metadata read"
     );
-    inspect(&result, &metadata, &content)?;
+    inspect(&result, metadata, content)?;
     Ok(result)
 }
 
