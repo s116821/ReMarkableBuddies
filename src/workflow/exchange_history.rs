@@ -117,6 +117,11 @@ pub trait PageBackend {
     /// Prior completed-exchange receipt for history admission.
     fn take_presentation(&mut self) -> Option<PresentationReceipt>;
     fn observe(&mut self) -> Result<PageState>;
+    /// Recheck a verified answer without acquiring any new write authority.
+    fn observe_verified_pair(&mut self, _evidence: &CompletionEvidence) -> Result<PageState> {
+        self.observe()
+    }
+
     /// Compare the complete before-state and active owner at the effect boundary.
     /// Refuse actions the owner does not support before applying any mutation.
     /// Pair acceptance is synchronous and cannot call Store or wait for readback.
@@ -137,6 +142,14 @@ pub trait PageBackend {
 /// The input owner supplies fresh observations of the active conversation page.
 pub trait SubmittedReaderPage: PageBackend {
     fn observe_source(&mut self) -> Result<SourceObservation>;
+
+    /// Recheck the observation used to settle a completed typed answer.
+    fn observe_typed_answer(
+        &mut self,
+        _evidence: &CompletionEvidence,
+    ) -> Result<SourceObservation> {
+        self.observe_source()
+    }
 
     /// Whether the page can represent the complete generated answer.
     fn supports_typed_answer(&self, _answer: &str) -> bool {
@@ -399,8 +412,14 @@ pub(super) fn verify_edit_result(
         || page.content != edit.expected
         || page.seal.is_empty()
         || page.seal == edit.before.seal
-        || !backend.observe().is_ok_and(|current| current == **page)
     {
+        return Err(OutcomeStatus::ReconcileRequired);
+    }
+    let observed = match &verified.1 {
+        Some(evidence) => backend.observe_verified_pair(evidence),
+        None => backend.observe(),
+    };
+    if !observed.is_ok_and(|current| current == **page) {
         return Err(OutcomeStatus::ReconcileRequired);
     }
     Ok(Some(verified))

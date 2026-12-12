@@ -346,8 +346,8 @@ impl Dispatch<'_> {
                 saved.matches_source(&evidence.observation) && !evidence.procedure.is_empty(),
                 "typed reply readback differs from the saved page"
             );
-            self.record_output(ledger, &scope, &pending, *evidence, &mut || {
-                page.observe_source()
+            self.record_output(ledger, &scope, &pending, (*evidence).clone(), &mut || {
+                page.observe_typed_answer(&evidence)
             })
         };
         confirmed().map_err(|error| {
