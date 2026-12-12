@@ -138,6 +138,11 @@ pub trait PageBackend {
 pub trait SubmittedReaderPage: PageBackend {
     fn observe_source(&mut self) -> Result<SourceObservation>;
 
+    /// Whether the page can represent the complete generated answer.
+    fn supports_typed_answer(&self, _answer: &str) -> bool {
+        true
+    }
+
     /// Accept the edit against its current owner and revision. The conversation
     /// store is locked here. A tablet backend can start the edit now and return
     /// a one-shot readback to finish after the store lock is released.
