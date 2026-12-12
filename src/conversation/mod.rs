@@ -479,10 +479,13 @@ impl Ledger {
                 .as_ref()
                 .map(|i| i.media.clone())
                 .unwrap_or_else(|| {
-                    marked_question::selected_overview_media(receipt)
-                        .cloned()
-                        .into_iter()
-                        .collect()
+                    marked_question::receipt_overview_media(
+                        receipt,
+                        !envelope.media_descriptors.is_empty(),
+                    )
+                    .cloned()
+                    .into_iter()
+                    .collect()
                 }),
             Record::OutcomeFact(fact) => fact
                 .settlement
@@ -606,7 +609,7 @@ impl Ledger {
         binding: Option<Uuid>,
         captured: Option<&crate::storage::captured::Captured>,
         published: Option<&mut Vec<Envelope>>,
-        marked_question: Option<marked_question::MarkedQuestion>,
+        marked_question: Option<marked_question::MarkPublication>,
     ) -> Result<(WriteResult, bool)> {
         if self.store.source_target_generation()?.is_some() {
             let users = records
@@ -648,10 +651,13 @@ impl Ledger {
         };
         let root_revision = root.revision_id;
         let fingerprint = if let Some(marked) = &marked_question {
-            marked.fingerprint(&ack)?
+            marked.evidence.fingerprint(&ack)?
         } else {
             fingerprint
         };
+        let (mark, overview) = marked_question.map_or((None, None), |marked| {
+            (Some(Box::new(marked.evidence)), marked.owned_overview)
+        });
         let receipt = self.envelope(
             Namespace::Conversation,
             Self::receipt_id(operation),
@@ -660,9 +666,9 @@ impl Ledger {
                 fingerprint: fingerprint.clone(),
                 acknowledgment: ack,
                 admitted_intent: None,
-                marked_question: marked_question.map(Box::new),
+                marked_question: mark,
             }),
-            vec![],
+            overview.into_iter().collect(),
         )?;
         records.push(root);
         records.push(receipt);

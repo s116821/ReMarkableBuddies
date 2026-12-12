@@ -30,7 +30,13 @@ pub(crate) struct PreparedMark {
     source: SourceObservation,
     overview: Media,
     region: [i32; 4],
+    owns_overview: bool,
     ordinary: OrdinaryModeLease,
+}
+
+pub(super) struct MarkPublication {
+    pub(super) evidence: MarkedQuestion,
+    pub(super) owned_overview: Option<Media>,
 }
 
 pub(crate) struct FreshMarkedQuestion {
@@ -406,14 +412,17 @@ impl PreparedMark {
     pub(super) fn bind(
         self,
         interpreted: &Envelope,
-    ) -> Result<(MarkedQuestion, OrdinaryModeLease)> {
+    ) -> Result<(MarkPublication, OrdinaryModeLease)> {
         Ok((
-            MarkedQuestion {
-                interpreted_turn: reference(interpreted)?,
-                capture: self.capture,
-                source: self.source,
-                overview: self.overview,
-                region: self.region,
+            MarkPublication {
+                owned_overview: self.owns_overview.then(|| self.overview.clone()),
+                evidence: MarkedQuestion {
+                    interpreted_turn: reference(interpreted)?,
+                    capture: self.capture,
+                    source: self.source,
+                    overview: self.overview,
+                    region: self.region,
+                },
             },
             self.ordinary,
         ))
@@ -477,6 +486,11 @@ impl MarkedQuestion {
         Ok(())
     }
 
+    fn stock_overview(&self) -> Option<&Media> {
+        (self.source.evidence_procedure == super::settlement::STOCK_READER_ORIGIN)
+            .then_some(&self.overview)
+    }
+
     pub(super) fn fingerprint(&self, acknowledgment: &Acknowledgment) -> Result<String> {
         Ledger::fingerprint(&("interpret-marked-question-v1", acknowledgment, self))
     }
@@ -508,23 +522,9 @@ fn selected_capture_frame(
     user: &Turn,
     stock_overview: Option<&Media>,
 ) -> Result<(SourceObservation, Media)> {
-    if let Record::Source(source) = capture {
+    if matches!(capture, Record::Source(_)) {
         let overview = stock_overview.context("stock marked question model overview absent")?;
-        ensure!(
-            source.purpose == "reader-saved-source"
-                && source.observation.evidence_procedure == super::settlement::STOCK_READER_ORIGIN
-                && source.conversation == user.conversation
-                && source.turn == user.id
-                && user.sources == [source.id]
-                && [source.width, source.height] == [1404, 1872]
-                && source.parent.is_none()
-                && source.crop.is_none()
-                && source.image.media_type == "image/png"
-                && overview.media_type == "image/png"
-                && overview.sha256 != source.image.sha256,
-            "selected marked question stock frame differs"
-        );
-        return Ok((source.observation.clone(), overview.clone()));
+        return stock_capture_frame(capture, user, overview);
     }
     ensure!(
         matches!(capture, Record::ResidentCapture(_)) && stock_overview.is_none(),
@@ -533,12 +533,37 @@ fn selected_capture_frame(
     capture_overview(capture, user)
 }
 
-pub(super) fn selected_overview_media(receipt: &Receipt) -> Option<&Media> {
-    let mark = receipt.marked_question.as_deref()?;
+fn stock_capture_frame(
+    capture: &Record,
+    user: &Turn,
+    overview: &Media,
+) -> Result<(SourceObservation, Media)> {
+    let Record::Source(source) = capture else {
+        anyhow::bail!("stock marked question needs its original saved source");
+    };
+    ensure!(
+        source.purpose == "reader-saved-source"
+            && source.observation.evidence_procedure == super::settlement::STOCK_READER_ORIGIN
+            && source.conversation == user.conversation
+            && source.turn == user.id
+            && user.sources == [source.id]
+            && [source.width, source.height] == [1404, 1872]
+            && source.parent.is_none()
+            && source.crop.is_none()
+            && source.image.media_type == "image/png"
+            && overview.media_type == "image/png"
+            && overview.sha256 != source.image.sha256,
+        "marked question stock frame differs"
+    );
+    Ok((source.observation.clone(), overview.clone()))
+}
+
+pub(super) fn receipt_overview_media(receipt: &Receipt, declares_media: bool) -> Option<&Media> {
     let ack = &receipt.acknowledgment;
-    (ack.records.contains(&ack.conversation)
-        && mark.source.evidence_procedure == super::settlement::STOCK_READER_ORIGIN)
-        .then_some(&mark.overview)
+    if declares_media || ack.records.contains(&ack.conversation) {
+        return receipt.marked_question.as_deref()?.stock_overview();
+    }
+    None
 }
 
 pub(super) fn validate_receipt_shape(envelope: &Envelope, receipt: &Receipt) -> Result<()> {
@@ -684,7 +709,7 @@ impl Ledger {
     ) -> Result<(super::WriteResult, FreshMarkedQuestion)> {
         ensure!(!operation.is_nil(), "marked question operation absent");
         let (expected_turn, mark) =
-            self.prepare_marked_question(&turn, captured, capture, region, Some(source))?;
+            self.prepare_marked_question(&turn, captured, capture, region, Some(source), None)?;
         let (result, fresh) = self.advance_with_capture(
             operation,
             expected_root,
@@ -711,8 +736,51 @@ impl Ledger {
         capture: Uuid,
         region: [i32; 4],
     ) -> Result<PreparedMark> {
-        self.prepare_marked_question(turn, captured, capture, region, None)
+        self.prepare_marked_question(turn, captured, capture, region, None, None)
             .map(|(_, mark)| mark)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn interpret_stock_marked_question(
+        &self,
+        operation: Uuid,
+        turn: Turn,
+        expected_root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        region: [i32; 4],
+        png: Vec<u8>,
+    ) -> Result<super::WriteResult> {
+        let [capture] = turn.sources.as_slice() else {
+            anyhow::bail!("stock marked question needs its original saved source");
+        };
+        let overview = super::StockMarkedOverview::from_png(png)?;
+        let captured = self.capture_marked_question(turn.conversation)?;
+        let (original, mark) = self.prepare_marked_question(
+            &turn,
+            &captured,
+            *capture,
+            region,
+            None,
+            Some(&overview.media),
+        )?;
+        ensure!(
+            original == expected_turn,
+            "stock marked question prepared turn changed"
+        );
+        self.stage_image(&overview.media, overview.png.as_ref())?;
+        let (write, _) = self.advance_with_capture(
+            operation,
+            expected_root,
+            expected_turn,
+            turn,
+            None,
+            None,
+            None,
+            Some(&captured),
+            Some(mark),
+            None,
+        )?;
+        Ok(write)
     }
 
     fn prepare_marked_question(
@@ -722,6 +790,7 @@ impl Ledger {
         capture: Uuid,
         region: [i32; 4],
         expected_source: Option<&SourceObservation>,
+        stock_overview: Option<&Media>,
     ) -> Result<(ExpectedHeads, PreparedMark)> {
         self.complete_store()?;
         let mode = self.store.sync_mode_snapshot()?;
@@ -765,22 +834,29 @@ impl Ledger {
                 envelope.namespace == Namespace::Source && envelope.record_id == capture
             })
             .context("marked question capture absent")?;
-        let (source, overview) = capture_overview(&Self::decode(evidence)?, turn)?;
+        let frame = Self::decode(evidence)?;
+        let (source, overview) = if let Some(stock_overview) = stock_overview {
+            stock_capture_frame(&frame, turn, stock_overview)?
+        } else {
+            let (source, overview) = capture_overview(&frame, turn)?;
+            ensure!(
+                evidence.media_descriptors.contains(&overview),
+                "marked question overview absent from capture media"
+            );
+            checked_overview(self, &overview)?;
+            (source, overview)
+        };
         Self::validate_observation(&source)?;
         ensure!(
             expected_source.is_none_or(|expected| expected == &source),
             "marked question capture source differs"
         );
-        ensure!(
-            evidence.media_descriptors.contains(&overview),
-            "marked question overview absent from capture media"
-        );
-        checked_overview(self, &overview)?;
         let mark = PreparedMark {
             capture: reference.clone(),
             source,
             overview,
             region,
+            owns_overview: stock_overview.is_some(),
             ordinary,
         };
         // Keep the prepared turn's exact capture relation and CAS its revision.
@@ -863,11 +939,22 @@ impl Ledger {
             roots == 1 && records == acknowledged && members.contains(&interpreted),
             "marked question transaction membership differs"
         );
+        let (frame, owner) = if envelope.media_descriptors.is_empty() {
+            (capture_overview(&capture_record, &user)?, &capture)
+        } else {
+            let overview = mark
+                .stock_overview()
+                .context("stock marked overview differs")?;
+            (
+                stock_capture_frame(&capture_record, &user, overview)?,
+                envelope,
+            )
+        };
+        let (source, overview) = frame;
         ensure!(
-            capture.media_descriptors.contains(&mark.overview),
-            "marked question overview absent from capture media"
+            owner.media_descriptors.contains(&overview),
+            "marked question overview absent from its owning record"
         );
-        let (source, overview) = capture_overview(&capture_record, &user)?;
         ensure!(
             source == mark.source && overview == mark.overview,
             "marked question overview differs"
