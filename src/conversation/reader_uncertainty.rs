@@ -384,7 +384,7 @@ fn installed_reader_output(
         && binding.receipt.acquisition.is_inserted()
         && settlement::installed_reader_origin(&binding.receipt.evidence_origin)
         && intent.conversation == binding.conversation
-        && intent.source == binding.receipt.source
+        && settlement::matches_reader_output_source(&binding.receipt, &intent.source)
         && intent.media.is_empty()
         && projection.current_reference(Namespace::Conversation, intent.turn)?
             == intent.turn_revision
