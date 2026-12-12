@@ -17,6 +17,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[path = "selected_note_save.rs"]
+mod selected_note_save;
+
 struct Model<'a> {
     writer: &'a SelectedAdmission,
     store: &'a Store,

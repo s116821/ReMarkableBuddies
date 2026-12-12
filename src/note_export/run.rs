@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    conversation::{ExportAction, ExportAttempt, ExportBaseline, Ledger, Outcome},
+    conversation::{ExpectedHeads, ExportAction, ExportAttempt, ExportBaseline, Ledger, Outcome},
     storage::{digest, Namespace},
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,42 @@ pub(crate) struct ExportControl<'a> {
     pub observation: &'a mut ExportObservation,
     pub event: &'a mut (dyn FnMut(ExportPhase, &Ledger) + Send),
     pub deadline: Option<std::time::Instant>,
+    pub selected: Option<&'a dyn SelectedExportJournal>,
+}
+
+pub(crate) type WinnerWait<'a> = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+/// The selected Store owns durable attempt phases and the live Worker admission.
+pub(crate) trait SelectedExportJournal: Sync {
+    fn matches(&self, note: &PreparedNote) -> bool;
+    fn publish(
+        &self,
+        association: ExportAssociation,
+        expected: Option<ExpectedHeads>,
+    ) -> Result<bool>;
+    fn wait_for_winner(&self, deadline: Instant) -> WinnerWait<'_>;
+    fn current(&self) -> bool;
+    fn pin_write(&self) -> Result<Box<dyn Send + '_>>;
+}
+
+impl ExportControl<'_> {
+    pub(super) fn matches(&self, note: &PreparedNote) -> bool {
+        if let Some(selected) = self.selected {
+            return selected.matches(note);
+        }
+        self.input
+            .as_ref()
+            .is_some_and(|input| input.matches(note).unwrap_or(false))
+    }
+
+    pub(super) fn current(&self, ledger: &Ledger) -> bool {
+        if let Some(selected) = self.selected {
+            return selected.current();
+        }
+        self.guard
+            .as_ref()
+            .is_some_and(|guard| guard.current(ledger).unwrap_or(false))
+    }
 }
 pub(super) fn event(
     control: &mut Option<&mut ExportControl<'_>>,
@@ -57,10 +93,7 @@ pub(super) fn selection_current(
     let Some(control) = control.as_deref_mut() else {
         return true;
     };
-    let current = control
-        .guard
-        .as_ref()
-        .is_some_and(|guard| guard.current(ledger).unwrap_or(false));
+    let current = control.current(ledger);
     control.observation.selection_changed |= !current;
     current
 }
@@ -141,8 +174,20 @@ pub(super) fn store_state(ledger: &Ledger, a: ExportAssociation) -> Result<bool>
         .map(|(_, fresh)| fresh)
         .map_err(|_| Failure::Storage)
 }
+
+pub(super) fn store_export_state(
+    ledger: &Ledger,
+    selected: Option<&dyn SelectedExportJournal>,
+    association: ExportAssociation,
+) -> Result<bool> {
+    if let Some(selected) = selected {
+        return selected.publish(association, None);
+    }
+    store_state(ledger, association)
+}
 fn finish_no_send_recorded(
     ledger: &Ledger,
+    selected: Option<&dyn SelectedExportJournal>,
     mut a: ExportAssociation,
     status: ExportStatus,
     failure: Option<Failure>,
@@ -165,7 +210,7 @@ fn finish_no_send_recorded(
     });
     let mut result = report(&a, status);
     result.failure = failure;
-    let recorded = store_state(ledger, a).is_ok();
+    let recorded = store_export_state(ledger, selected, a).is_ok();
     if !recorded {
         result.status = ExportStatus::Refused;
         result.failure = Some(Failure::Storage);
@@ -179,13 +224,19 @@ fn no_send(
     status: ExportStatus,
     failure: Option<Failure>,
 ) -> ExportReport {
-    let (report, recorded) = finish_no_send_recorded(ledger, a, status, failure);
+    let selected = control.as_deref().and_then(|c| c.selected);
+    let (report, recorded) = finish_no_send_recorded(ledger, selected, a, status, failure);
     if let Some(control) = control.as_deref_mut() {
         control.observation.no_send_recorded = Some(recorded);
     }
     report
 }
-fn uncertain(ledger: &Ledger, mut a: ExportAssociation, failure: Option<Failure>) -> ExportReport {
+fn uncertain(
+    ledger: &Ledger,
+    selected: Option<&dyn SelectedExportJournal>,
+    mut a: ExportAssociation,
+    failure: Option<Failure>,
+) -> ExportReport {
     let mut result = report(&a, ExportStatus::ReconcileRequired);
     result.failure = failure;
     if a.outcome == Outcome::Prepared {
@@ -193,7 +244,7 @@ fn uncertain(ledger: &Ledger, mut a: ExportAssociation, failure: Option<Failure>
         if let Some(attempt) = &a.attempt {
             a.operation = attempt.stage_id("uncertain");
         }
-        if store_state(ledger, a).is_err() {
+        if store_export_state(ledger, selected, a).is_err() {
             result.failure = Some(Failure::Storage);
         }
     }
@@ -201,6 +252,7 @@ fn uncertain(ledger: &Ledger, mut a: ExportAssociation, failure: Option<Failure>
 }
 fn complete(
     ledger: &Ledger,
+    selected: Option<&dyn SelectedExportJournal>,
     destination: &impl NoteDestination,
     mut a: ExportAssociation,
     note: RemoteNote,
@@ -221,7 +273,7 @@ fn complete(
     let attempt = a.attempt.as_mut().ok_or(Failure::Unsupported)?;
     attempt.confirmed_version = Some(note.version);
     a.operation = attempt.stage_id("completed");
-    store_state(ledger, a.clone())?;
+    store_export_state(ledger, selected, a.clone())?;
     Ok(report(&a, ExportStatus::VerifiedCurrent))
 }
 
@@ -263,7 +315,7 @@ async fn reconcile_owned(
         destination.read(&attempt.target, budget).await
     };
     match pending(read, canceled, budget).await {
-        Ok(Some(Some(note))) => match complete(ledger, destination, a.clone(), note) {
+        Ok(Some(Some(note))) => match complete(ledger, None, destination, a.clone(), note) {
             Ok(result) => result,
             Err(failure) => {
                 let mut result = report(
@@ -366,15 +418,9 @@ pub(crate) async fn export_with_owner(
         refusal.failure = Some(Failure::Storage);
         return refusal;
     }
-    if let Some(c) = control.as_deref_mut() {
-        if !c
-            .input
-            .as_ref()
-            .is_some_and(|input| input.matches(note).unwrap_or(false))
-        {
-            refusal.failure = Some(Failure::Storage);
-            return refusal;
-        }
+    if control.as_deref().is_some_and(|c| !c.matches(note)) {
+        refusal.failure = Some(Failure::Storage);
+        return refusal;
     }
     let budget = Budget::default();
     let budget = match control.as_deref().and_then(|control| control.deadline) {
@@ -524,17 +570,21 @@ pub(crate) async fn export_with_owner(
     if control.is_some() && *canceled.borrow() {
         return report(&a, ExportStatus::CanceledNoEffect);
     }
-    let admission = if let Some(c) = control.as_deref_mut() {
+    let selected = control.as_deref().and_then(|c| c.selected);
+    let fresh = if let Some(selected) = selected {
+        selected.publish(a.clone(), Some(heads))
+    } else if let Some(c) = control.as_deref_mut() {
         let Some(input) = c.input.take() else {
             refusal.failure = Some(Failure::Storage);
             return refusal;
         };
         ledger
             .associate_writer_export_observed(a.operation, heads, a.clone(), input)
-            .map(|(result, fresh, guard)| {
+            .map(|(_, fresh, guard)| {
                 c.guard = guard;
-                (result, fresh)
+                fresh
             })
+            .map_err(|_| Failure::Storage)
     } else {
         let root = match ledger.expected(Namespace::Conversation, a.conversation) {
             Ok(root) => root,
@@ -543,11 +593,14 @@ pub(crate) async fn export_with_owner(
                 return refusal;
             }
         };
-        ledger.associate_export_observed(a.operation, root, heads, a.clone())
+        ledger
+            .associate_export_observed(a.operation, root, heads, a.clone())
+            .map(|(_, fresh)| fresh)
+            .map_err(|_| Failure::Storage)
     };
-    match admission {
-        Ok((_, true)) => {}
-        Ok((_, false)) => {
+    match fresh {
+        Ok(true) => {}
+        Ok(false) => {
             if control.is_some() {
                 refusal.status = ExportStatus::ReconcileRequired;
                 return refusal;
@@ -568,6 +621,29 @@ pub(crate) async fn export_with_owner(
         }
     }
     event(&mut control, ExportPhase::AfterAdmission, ledger);
+    if let Some(selected) = selected {
+        match pending(selected.wait_for_winner(budget.end), &mut canceled, budget).await {
+            Ok(Some(())) => {}
+            Ok(None) => {
+                return no_send(
+                    &mut control,
+                    ledger,
+                    a,
+                    ExportStatus::CanceledNoEffect,
+                    None,
+                )
+            }
+            Err(failure) => {
+                return no_send(
+                    &mut control,
+                    ledger,
+                    a,
+                    ExportStatus::Refused,
+                    Some(failure),
+                )
+            }
+        }
+    }
     if *canceled.borrow() {
         return no_send(
             &mut control,
@@ -657,7 +733,7 @@ pub(crate) async fn export_with_owner(
     match preflight {
         Ok(Some(Preflight::Ready)) => {}
         Ok(Some(Preflight::Current(current))) => {
-            return match complete(ledger, destination, a.clone(), current) {
+            return match complete(ledger, selected, destination, a.clone(), current) {
                 Ok(result) => result,
                 Err(failure) => no_send(
                     &mut control,
@@ -712,9 +788,11 @@ pub(crate) async fn export_with_owner(
             Some(failure),
         );
     }
+    let mut write_pin = None;
     let mut before_poll = || {
         event(&mut control, ExportPhase::BeforeWritePoll, ledger);
         if selection_current(&mut control, ledger) {
+            write_pin = selected.map(|journal| journal.pin_write()).transpose()?;
             Ok(())
         } else {
             Err(Failure::Storage)
@@ -746,6 +824,7 @@ pub(crate) async fn export_with_owner(
             .await
         }
     };
+    drop(write_pin);
     if let Some(c) = control.as_deref_mut() {
         c.observation.write_polled = polled;
     }
@@ -775,11 +854,11 @@ pub(crate) async fn export_with_owner(
         };
     }
     match result {
-        Ok(Some(remote)) => match complete(ledger, destination, a.clone(), remote) {
+        Ok(Some(remote)) => match complete(ledger, selected, destination, a.clone(), remote) {
             Ok(result) => result,
-            Err(failure) => uncertain(ledger, a, Some(failure)),
+            Err(failure) => uncertain(ledger, selected, a, Some(failure)),
         },
-        Ok(None) => uncertain(ledger, a, None),
-        Err(failure) => uncertain(ledger, a, Some(failure)),
+        Ok(None) => uncertain(ledger, selected, a, None),
+        Err(failure) => uncertain(ledger, selected, a, Some(failure)),
     }
 }

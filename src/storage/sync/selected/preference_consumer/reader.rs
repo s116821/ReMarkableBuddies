@@ -347,6 +347,12 @@ impl ReaderPreferences {
         Ok(())
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn result_deadline(&self) -> Instant {
+        self.deadline()
+            .min(Instant::now() + RESULT_WINDOW.saturating_sub(self.result_elapsed()))
+    }
+
     pub(crate) fn start_model_wait(&self) -> Result<()> {
         let elapsed = self.result_elapsed();
         ensure!(elapsed < RESULT_WINDOW, "Reader result time exhausted");

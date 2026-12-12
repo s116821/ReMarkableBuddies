@@ -23,6 +23,7 @@ use crate::{
 };
 use std::{cell::RefCell, path::Path, sync::Arc};
 
+mod save;
 mod writer;
 
 pub(crate) fn run_selected_stock_reader(
@@ -451,7 +452,7 @@ fn receive<M: LLMEngine>(
             Ok(submission::Routed::Note {
                 request,
                 guidance,
-                action: submission::NoteAction::Page { export: None },
+                action: submission::NoteAction::Page { export },
             }) => {
                 return writer::draft(
                     workflow,
@@ -467,6 +468,10 @@ fn receive<M: LLMEngine>(
                     request,
                     guidance,
                     handwriting.as_ref(),
+                    export.map(|choice| save::Save {
+                        choice,
+                        capture: &captured,
+                    }),
                 );
             }
             Ok(submission::Routed::Note { .. }) => {

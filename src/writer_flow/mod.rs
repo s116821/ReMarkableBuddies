@@ -635,6 +635,7 @@ fn run_with_configuration<E: LLMEngine>(
     let mut control = ExportControl {
         input: Some(input),
         guard: None,
+        selected: None,
         observation: &mut result.observation,
         event: &mut export_event,
         deadline: request

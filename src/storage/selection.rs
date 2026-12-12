@@ -159,6 +159,33 @@ pub struct SelectionToken {
     accepted_base_sha256: String,
     selection_sha256: String,
 }
+
+/// A live notification from the shared Worker after it applies a verified slot.
+/// Receiving it never renews a request or makes a historical receipt actionable.
+#[derive(Clone, Debug)]
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) struct SelectedWinnerEvent {
+    pub(crate) previous: SelectionToken,
+    pub(crate) current: SelectionToken,
+    pub(crate) original_won: bool,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl Store {
+    pub(crate) fn selected_winner_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<SelectedWinnerEvent> {
+        self.selected_winners.subscribe()
+    }
+
+    pub(crate) fn notify_selected_winner(&self, event: SelectedWinnerEvent) {
+        let _ = self.selected_winners.send(event);
+    }
+
+    pub(crate) fn selected_winner_observed(&self) -> bool {
+        self.selected_winners.receiver_count() != 0
+    }
+}
 impl Store {
     pub(crate) fn read_selected_proof_record(
         &self,

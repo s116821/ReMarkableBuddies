@@ -125,6 +125,7 @@ pub(super) fn draft(
     request: String,
     guidance: Option<String>,
     handwriting: Option<&ConfirmedContext>,
+    save: Option<super::save::Save<'_>>,
 ) -> Result<()> {
     policy.require_unfenced_document()?;
     crate::writer::validate_request(&request)?;
@@ -231,7 +232,7 @@ pub(super) fn draft(
     else {
         return Ok(());
     };
-    let draft = acknowledgment.written;
+    let draft = &acknowledgment.written;
     ensure!(
         !publication.replayed
             && draft.conversation == opened.binding.receipt().conversation
@@ -241,6 +242,20 @@ pub(super) fn draft(
             && draft.outcome == Outcome::Generated,
         "selected stock Writer publication differs from the original operation"
     );
+    let (token, message) = if let Some(save) = save {
+        let (token, message) = super::save::current_page(
+            ledger,
+            (reader, policy),
+            &opened.binding,
+            publication.token,
+            &acknowledgment,
+            notebook,
+            save,
+        );
+        (token, Some(message))
+    } else {
+        (publication.token, None)
+    };
     let Some(target) = target else {
         return Ok(());
     };
@@ -248,7 +263,14 @@ pub(super) fn draft(
         .text
         .as_deref()
         .context("selected stock Writer draft text missing")?;
-    let body = crate::conversation_layout::writer_draft_text(markdown, None)?;
+    let mut body = crate::conversation_layout::writer_draft_text(markdown, None)?;
+    let mut fallback = String::from("Full draft saved in Buddy history.\n");
+    if let Some(message) = message {
+        body.push_str("\n\n");
+        body.push_str(message);
+        fallback.push_str(message);
+        fallback.push('\n');
+    }
     if let Err(error) = present(
         workflow,
         reader,
@@ -256,8 +278,8 @@ pub(super) fn draft(
         opened,
         target,
         (input, heading),
-        (publication.token, operation),
-        (&request, &body, "Full draft saved in Buddy history.\n"),
+        (token, operation),
+        (&request, &body, &fallback),
     ) {
         log::info!("Selected stock Writer draft retained without a confirmed page save: {error:#}");
     }
