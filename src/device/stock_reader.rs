@@ -134,7 +134,7 @@ impl Notebook {
     }
 
     fn saved_selection(&self, session: String) -> Result<Selection> {
-        self.saved_selection_with(session, |path, limit| strict_json(&regular(path, limit)?))
+        self.saved_selection_with(session, read_stock_metadata)
     }
 
     fn saved_selection_with(
@@ -370,6 +370,10 @@ impl StockNotebookObservation for SavedObservation<'_> {
     }
 }
 
+fn read_stock_metadata(path: &Path, limit: usize) -> Result<serde_json::Value> {
+    Ok(strict_json(&regular(path, limit)?)?)
+}
+
 fn regular(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -449,7 +453,7 @@ mod tests {
             let mut reads = Vec::new();
             let selected = notebook.saved_selection_with("17:2".into(), |path, limit| {
                 reads.push(path.to_owned());
-                strict_json(&regular(path, limit)?)
+                read_stock_metadata(path, limit)
             })?;
             assert_eq!(
                 reads,
@@ -467,7 +471,7 @@ mod tests {
                     changed["customZoomOrientation"] = json!("portrait");
                     fs::write(&content, serde_json::to_vec(&changed)?)?;
                 }
-                strict_json(&regular(path, limit)?)
+                read_stock_metadata(path, limit)
             });
             assert_eq!(files_read, 4);
             assert_eq!(
@@ -485,7 +489,7 @@ mod tests {
                     changed["cPages"]["pages"][1]["template"]["value"] = json!("Grid");
                     fs::write(&content, serde_json::to_vec(&changed)?)?;
                 }
-                strict_json(&regular(path, limit)?)
+                read_stock_metadata(path, limit)
             });
             assert!(wrong_shape.is_err());
 
