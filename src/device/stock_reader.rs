@@ -39,7 +39,7 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    fn from_saved(saved: NavigationMetadata, template: String) -> Result<Self> {
+    fn page_key(saved: &NavigationMetadata) -> Result<PageKey> {
         ensure!(
             saved.index_matches,
             "Saved notebook page and index disagree"
@@ -49,14 +49,18 @@ impl Selection {
             saved.order.iter().all(|entry| entry.redirect.is_none()),
             "Only ordinary notebook pages are supported"
         );
-        let page = PageKey {
+        Ok(PageKey {
             document: id(&saved.owner.document)?,
             page: id(&saved.owner.page)?,
-        };
+        })
+    }
+
+    fn from_saved(saved: NavigationMetadata, template: String) -> Result<Self> {
+        let page = Self::page_key(&saved)?;
         let order = saved
             .order
             .iter()
-            .map(|entry| id(&entry.id))
+            .map(|entry| SdkUuid::parse(&entry.id).context("Invalid saved page identity"))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             facts: ReaderFacts::new(page, order).map_err(|err| anyhow::anyhow!("{err:?}"))?,
@@ -164,8 +168,18 @@ impl Notebook {
     fn saved_selection_with<T: Borrow<serde_json::Value>>(
         &self,
         session: String,
-        mut read: impl FnMut(&Path, usize) -> Result<T>,
+        read: impl FnMut(&Path, usize) -> Result<T>,
     ) -> Result<Selection> {
+        let (selection, ()) = self.read_between_selection_samples(session, read, |_| Ok(()))?;
+        Ok(selection)
+    }
+
+    fn read_between_selection_samples<T: Borrow<serde_json::Value>, R>(
+        &self,
+        session: String,
+        mut read: impl FnMut(&Path, usize) -> Result<T>,
+        read_page: impl FnOnce(&NavigationMetadata) -> Result<R>,
+    ) -> Result<(Selection, R)> {
         let sample = |session, read: &mut _| -> Result<_> {
             let mut template = None;
             let navigation = native_page::observed_navigation_with(
@@ -184,9 +198,10 @@ impl Notebook {
             ))
         };
         let saved = sample(session.clone(), &mut read)?;
+        let result = read_page(&saved.0)?;
         let current = sample(session, &mut read)?;
         ensure!(current == saved, "Saved notebook selection changed");
-        Selection::from_saved(saved.0, saved.1)
+        Ok((Selection::from_saved(saved.0, saved.1)?, result))
     }
 
     fn stock_template(
@@ -219,16 +234,24 @@ impl Notebook {
     }
 
     pub(crate) fn scene_path(&self, selection: &Selection) -> Result<PathBuf> {
-        let directory = self.root.join(selection.document().to_string());
+        self.page_scene_path(selection.facts.page())
+    }
+
+    fn page_scene_path(&self, page: PageKey) -> Result<PathBuf> {
+        let directory = self.root.join(page.document.to_string());
         ensure!(
             fs::symlink_metadata(&directory)?.is_dir(),
             "Notebook scene directory is not regular"
         );
-        Ok(directory.join(format!("{}.rm", selection.page())))
+        Ok(directory.join(format!("{}.rm", page.page)))
     }
 
     pub(crate) fn scene(&self, selection: &Selection) -> Result<Option<Vec<u8>>> {
-        let path = self.scene_path(selection)?;
+        self.read_scene(selection.facts.page())
+    }
+
+    fn read_scene(&self, page: PageKey) -> Result<Option<Vec<u8>>> {
+        let path = self.page_scene_path(page)?;
         match regular(&path, SCENE_LIMIT) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(error)
@@ -244,19 +267,26 @@ impl Notebook {
 
     pub(crate) fn capture(&self, input: &mut RequestInput) -> Result<CapturedSource> {
         input.require_quiet()?;
-        let source = self.select()?;
-        let scene = self
-            .scene(&source)?
-            .context("Saved source scene unavailable")?;
-        ensure!(
-            native_text::recognizes_ink_only(&scene)? && self.select()? == source,
-            "Saved source changed or contains managed text"
-        );
+        let proc_root = Path::new("/proc");
+        let session = native_page::xochitl_session(proc_root)?;
+        let (selection, scene) =
+            self.read_between_selection_samples(session.clone(), read_stock_metadata, |source| {
+                let scene = self
+                    .read_scene(Selection::page_key(source)?)?
+                    .context("Saved source scene unavailable")?;
+                ensure!(
+                    native_text::recognizes_ink_only(&scene)?,
+                    "Saved source contains managed text"
+                );
+                ensure!(
+                    native_page::xochitl_session(proc_root)? == session,
+                    "Stock notebook session changed"
+                );
+                Ok(scene)
+            })?;
+        self.check_session(&session)?;
         input.require_quiet()?;
-        Ok(CapturedSource {
-            selection: source,
-            scene,
-        })
+        Ok(CapturedSource { selection, scene })
     }
 
     pub(crate) fn observe_blank_start(
@@ -638,17 +668,26 @@ mod tests {
             assert_eq!(cache.decodes, 4);
 
             fs::write(&content, serde_json::to_vec(&active(source))?)?;
-            let mut files_read = 0;
-            let changed = notebook.saved_selection_with("17:2".into(), |path, limit| {
-                files_read += 1;
-                if files_read == 4 {
+            let files_read = std::cell::Cell::new(0);
+            let changed = notebook.read_between_selection_samples(
+                "17:2".into(),
+                |path, limit| {
+                    files_read.set(files_read.get() + 1);
+                    read_stock_metadata(path, limit)
+                },
+                |selection| {
+                    assert_eq!(
+                        Selection::page_key(selection)?.page.as_bytes(),
+                        source.as_bytes()
+                    );
+                    assert_eq!(files_read.get(), 2);
                     let mut changed = active(source);
                     changed["customZoomOrientation"] = json!("portrait");
                     fs::write(&content, serde_json::to_vec(&changed)?)?;
-                }
-                read_stock_metadata(path, limit)
-            });
-            assert_eq!(files_read, 4);
+                    Ok(())
+                },
+            );
+            assert_eq!(files_read.get(), 4);
             assert_eq!(
                 changed
                     .expect_err("changed navigation sample was admitted")
