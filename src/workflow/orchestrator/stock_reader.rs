@@ -1280,14 +1280,14 @@ impl StockWrite {
         if !target.inserted {
             return None;
         }
-        let prepare = || -> Result<_> {
+        let prepared = target.previous().and_then(|previous| {
             ensure!(
-                target.previous()?.is_none(),
+                previous.is_none(),
                 "New conversation contains unrelated content"
             );
             Self::prepare_reader(target, input, true, ResidentOutputText::Plain(""))
-        };
-        let (mut output, text) = match prepare() {
+        });
+        let (mut output, text) = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 log::debug!("Stock heading was unavailable before writing: {error:#}");
@@ -1628,11 +1628,7 @@ fn present_stock_result_failure(
         .as_deref()
         .filter(|text| output.check_text(text).is_ok())
         .unwrap_or(&reply);
-    let before = output
-        .heading
-        .as_ref()
-        .map(|(revision, _)| revision.clone());
-    output.write(workflow, target, input, text, before.as_deref())?;
+    output.write(workflow, target, input, text, Some(&revision))?;
     output.wait_for_text(target, None, text, end, &mut || {
         require_target(workflow, target.notebook, target.opened, input)
     })?;
