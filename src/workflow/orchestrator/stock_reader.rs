@@ -2165,12 +2165,28 @@ LastOpen=@ByteArray({document})
                 heading: None,
             };
 
-            let answer = include_bytes!("../../../tests/fixtures/native-history/applied.rm");
-            let expected = native_text::read(answer)?.text();
+            let ink_and_answer =
+                include_bytes!("../../../tests/fixtures/native-history/applied.rm");
+            // The retained capture also contains strokes. Use its complete text
+            // root and PageInfo to model the same write on a previously blank page.
+            let header = b"reMarkable .lines file, version=6          ";
+            let mut answer = header.to_vec();
+            let mut remaining = ink_and_answer
+                .strip_prefix(header)
+                .context("fixture header absent")?;
+            while !remaining.is_empty() {
+                let length = u32::from_le_bytes(remaining[..4].try_into()?) as usize;
+                let (block, rest) = remaining.split_at(8 + length);
+                if matches!(block[7], 7 | 10) {
+                    answer.extend_from_slice(block);
+                }
+                remaining = rest;
+            }
+            let expected = native_text::read(&answer)?.text();
             foreground(b)?;
             let other = notebook.saved_selection(opened.session.clone())?;
             let other_path = notebook.scene_path(&other)?;
-            fs::write(&other_path, answer)?;
+            fs::write(&other_path, &answer)?;
             let mut original_guard =
                 || opened.require_same_visit(&notebook.saved_selection(opened.session.clone())?);
             assert_eq!(
@@ -2199,7 +2215,7 @@ LastOpen=@ByteArray({document})
                 "only B saved"
             );
 
-            fs::write(&path, answer)?;
+            fs::write(&path, &answer)?;
             let saved = output.wait_for_submitted_answer(
                 &target,
                 None,
@@ -2214,7 +2230,7 @@ LastOpen=@ByteArray({document})
                 saved.evidence_procedure,
                 crate::conversation::STOCK_SUBMITTED_READBACK
             );
-            assert_eq!(saved.content_revision, Some(digest(answer)));
+            assert_eq!(saved.content_revision, Some(digest(&answer)));
 
             fs::write(&path, b"interrupted scene save")?;
             assert!(output
@@ -2226,14 +2242,13 @@ LastOpen=@ByteArray({document})
                     &mut || Ok(()),
                 )
                 .is_err());
-            let ink = include_bytes!("../../../tests/fixtures/native-history/ink-applied.rm");
-            fs::write(&path, ink)?;
+            fs::write(&path, ink_and_answer)?;
             assert!(
                 output
                     .wait_for_submitted_answer(
                         &target,
                         None,
-                        &native_text::read(ink)?.text(),
+                        &expected,
                         Instant::now() + SAVE_BUDGET,
                         &mut || Ok(()),
                     )
@@ -2241,7 +2256,7 @@ LastOpen=@ByteArray({document})
                 "matching text cannot verify newly added ink against an empty baseline"
             );
 
-            fs::write(&path, answer)?;
+            fs::write(&path, &answer)?;
             fs::write(
                 root.join(format!("{a}.metadata")),
                 br#"{"type":"DocumentType","deleted":true,"lastOpenedPage":1}"#,
