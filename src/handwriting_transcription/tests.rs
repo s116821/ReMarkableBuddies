@@ -394,6 +394,72 @@ fn exercise_literal_vectors(local: &Local) {
 }
 
 mod ready_notebook;
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn stock_reader_recognition_includes_bound_history_once_with_or_without_examples() {
+    let local = Local::new();
+    let correction = Uuid::new_v4();
+    let vector = fixture();
+    let sample = vector["cases"][1]["selected"][0]["sample_png"]
+        .as_str()
+        .unwrap();
+    let target = vector["target_png"].as_str().unwrap();
+    let (_, revision) = local.confirm(correction, &STANDARD.decode(sample).unwrap(), "rn", "m");
+    let store = Arc::new(Store::open(local.config.paths.clone()).unwrap());
+    let confirmed = LocalCorrections::new(store, &local.config)
+        .unwrap()
+        .capture_context(
+            profile(),
+            &[ExampleSelection {
+                correction,
+                revision,
+            }],
+            &mut || Ok(()),
+        )
+        .map_err(|(failure, _)| failure)
+        .unwrap();
+
+    let prior =
+        r#"PRIOR_CONVERSATION: [{"role":"user","text":"24 / 6"},{"role":"assistant","text":"4"}]"#;
+    let mut engine = Engine::new();
+    for examples in [None, Some(&confirmed)] {
+        for history in [None, Some(prior)] {
+            crate::workflow::stock_recognition_inputs(
+                &mut engine,
+                &[target.to_owned()],
+                examples,
+                history,
+            )
+            .unwrap();
+            let text = engine
+                .parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                text.matches("PRIOR_CONVERSATION:").count(),
+                usize::from(history.is_some())
+            );
+            if history.is_some() {
+                assert!(text.contains(prior));
+            }
+            let images = engine
+                .parts
+                .iter()
+                .filter_map(|part| part["image_url"].as_str())
+                .collect::<Vec<_>>();
+            if examples.is_some() {
+                assert!(text.contains(r#""corrected_text":"m""#));
+                assert_eq!(images, [sample, target]);
+            } else {
+                assert_eq!(images, [target]);
+            }
+        }
+    }
+}
+
 #[test]
 fn real_current_capture_is_owned_through_provider_report_write_failure_and_drop() {
     let local = Local::new();
