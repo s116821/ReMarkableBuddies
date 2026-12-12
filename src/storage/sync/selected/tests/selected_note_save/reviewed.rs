@@ -11,7 +11,7 @@ pub(super) struct ReviewedCase<'a> {
     pub(super) observation: SourceObservation,
 }
 
-pub(super) fn exercise(case: ReviewedCase<'_>, step_worker: impl Fn()) -> Result<()> {
+pub(super) fn exercise(case: ReviewedCase<'_>, step_worker: impl Fn() + Sync) -> Result<()> {
     let ReviewedCase {
         fixture,
         api,
