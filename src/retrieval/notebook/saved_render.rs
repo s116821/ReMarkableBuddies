@@ -353,15 +353,18 @@ fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
                     strict_value_end(value)?;
                     Ok(line)
                 })?;
-                ensure!(
-                    stroke.deleted_length == 0 && item_ids.insert(stroke.item_id),
-                    "ambiguous saved stroke"
-                );
-                let line = stroke.value.as_ref().context("missing saved stroke")?;
-                points += line.points.len();
-                ensure!(points <= MAX_POINTS, "saved scene exceeds point budget");
-                bottom = bottom.max(ink_bottom(line)?);
-                lines.entry(stroke.parent_id).or_default().push(stroke);
+                let siblings = lines.entry(stroke.parent_id).or_default();
+                if let Some(line) = &stroke.value {
+                    ensure!(
+                        stroke.deleted_length == 0 && item_ids.insert(stroke.item_id),
+                        "ambiguous saved stroke"
+                    );
+                    points += line.points.len();
+                    ensure!(points <= MAX_POINTS, "saved scene exceeds point budget");
+                    siblings.push(stroke);
+                } else {
+                    add_deleted_stroke_slots(stroke, siblings, &mut item_ids)?;
+                }
             }
             (BlockType::SceneInfo, 1) => {
                 ensure!(!has_size, "ambiguous saved scene geometry");
@@ -370,6 +373,10 @@ fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
             }
             _ => bail!("saved scene record or version is outside the supported profile"),
         }
+        ensure!(
+            item_ids.len() <= MAX_BLOCKS,
+            "saved scene exceeds item budget"
+        );
         ensure!(body.is_eof(), "uninterpreted saved scene data");
     }
     nodes.remove(&CrdtId::ROOT);
@@ -385,11 +392,21 @@ fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
     );
     let mut ordered_layers = Vec::with_capacity(layers.len());
     for id in paint_order(groups)? {
+        let strokes = lines.remove(&id).unwrap_or_default();
+        let deleted: BTreeSet<_> = strokes
+            .iter()
+            .filter(|item| item.value.is_none())
+            .map(|item| item.item_id)
+            .collect();
+        let strokes = paint_order(strokes)?;
+        for line in &strokes {
+            bottom = bottom.max(ink_bottom(line, Some(&deleted))?);
+        }
         ordered_layers.push(Layer {
             node_id: id,
             name: nodes.remove(&id).context("missing saved layer")?,
             visible: true,
-            lines: paint_order(lines.remove(&id).unwrap_or_default())?,
+            lines: strokes,
             glyphs: Vec::new(),
         });
     }
@@ -401,6 +418,46 @@ fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
         },
         bottom.ceil() as u32,
     ))
+}
+
+// A deleted run still occupies consecutive sequence IDs. Later edits can
+// reference any of them as a neighbour, even though none contributes ink.
+fn add_deleted_stroke_slots(
+    run: ItemEnvelope<Line>,
+    strokes: &mut Vec<ItemEnvelope<Line>>,
+    item_ids: &mut BTreeSet<CrdtId>,
+) -> Result<()> {
+    ensure!(
+        run.deleted_length > 0
+            && run.deleted_length as usize <= MAX_BLOCKS.saturating_sub(item_ids.len()),
+        "invalid or excessive saved stroke deletion"
+    );
+    let mut left = run.left_id;
+    for offset in 0..run.deleted_length {
+        let id = CrdtId {
+            author: run.item_id.author,
+            seq: run
+                .item_id
+                .seq
+                .checked_add(u64::from(offset))
+                .context("invalid saved deletion range")?,
+        };
+        ensure!(item_ids.insert(id), "overlapping saved stroke IDs");
+        strokes.push(ItemEnvelope {
+            parent_id: run.parent_id,
+            item_id: id,
+            left_id: left,
+            right_id: if offset + 1 == run.deleted_length {
+                run.right_id
+            } else {
+                CrdtId::SENTINEL
+            },
+            deleted_length: 1,
+            value: None,
+        });
+        left = id;
+    }
+    Ok(())
 }
 
 fn portrait_scene_info(body: &mut Reader<'_>) -> Result<()> {
@@ -487,7 +544,9 @@ fn paint_order<T>(mut items: Vec<ItemEnvelope<T>>) -> Result<Vec<T>> {
         .collect();
     let mut values = Vec::with_capacity(items.len());
     while let Some((_, _, i)) = ready.pop_first() {
-        values.push(items[i].value.take().context("missing saved paint item")?);
+        if let Some(value) = items[i].value.take() {
+            values.push(value);
+        }
         for &j in &next[i] {
             pending[j] -= 1;
             if pending[j] == 0 {
@@ -495,7 +554,10 @@ fn paint_order<T>(mut items: Vec<ItemEnvelope<T>>) -> Result<Vec<T>> {
             }
         }
     }
-    ensure!(values.len() == items.len(), "cyclic saved paint order");
+    ensure!(
+        pending.iter().all(|&degree| degree == 0),
+        "cyclic saved paint order"
+    );
     Ok(values)
 }
 
@@ -509,11 +571,16 @@ fn strict_value_end(value: &Reader<'_>) -> Result<(), remarkable_rm::ParseError>
     }
 }
 
-fn ink_bottom(line: &Line) -> Result<f32> {
+fn ink_bottom(line: &Line, deleted: Option<&BTreeSet<CrdtId>>) -> Result<f32> {
+    // A split solid ballpoint segment keeps its final points and widths.
+    // A moved segment names the erased original in the same layer.
+    let edited_ballpoint = line.tool == Pen::BallpointV2
+        && line.starting_length.is_finite()
+        && line.starting_length >= 0.0
+        && deleted.is_some_and(|ids| line.move_id.is_none_or(|id| ids.contains(&id)));
     ensure!(
         (0.5..=12.0).contains(&line.thickness_scale)
-            && line.starting_length == 0.0
-            && line.move_id.is_none()
+            && ((line.starting_length == 0.0 && line.move_id.is_none()) || edited_ballpoint)
             && !line.points.is_empty(),
         "saved stroke is outside the supported ink profile"
     );
