@@ -1362,6 +1362,7 @@ mod selected_media_admission_tests {
                 turn: request.turn,
                 image: media.clone(),
                 observation: request.source.clone(),
+                stock_page_order: None,
                 width: 2,
                 height: 3,
                 purpose: "synthetic omission check".into(),

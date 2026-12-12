@@ -629,8 +629,10 @@ impl SelectedWriterModelPermit {
 pub(crate) fn selected_stock_page_number(
     source: &SourceObservation,
     binding: &BindingReceipt,
+    order: &[Uuid],
 ) -> Result<u32> {
     use crate::device::stock_reader::PROCEDURE;
+    let order_revision = digest(&serde_json::to_vec(order)?);
     ensure!(
         source.document == binding.source.document
             && source.page == binding.source.page
@@ -638,23 +640,25 @@ pub(crate) fn selected_stock_page_number(
             && source.capability_revision == PROCEDURE
             && binding.evidence_origin == PROCEDURE
             && binding.observed_document == source.document
+            && source.order_revision.as_deref() == Some(order_revision.as_str())
             && source
                 .content_revision
                 .as_deref()
                 .is_some_and(crate::storage::valid_digest),
         "selected stock Writer lacks exact bound source evidence"
     );
-    for order in [&binding.expected_order, &binding.observed_order] {
-        let revision = digest(&serde_json::to_vec(order)?);
-        if source.order_revision.as_deref() == Some(revision.as_str()) {
-            let index = order
-                .iter()
-                .position(|page| *page == source.page)
-                .context("selected stock Writer source is absent from the retained order")?;
-            return Ok((index + 1).try_into()?);
-        }
-    }
-    bail!("selected stock Writer source order has no retained numeric page proof")
+    let index = order
+        .iter()
+        .position(|page| *page == source.page)
+        .context("selected stock Writer source is absent from the captured order")?;
+    ensure!(
+        match order.get(index + 1) {
+            Some(successor) => *successor == binding.observed_page,
+            None => !order.contains(&binding.observed_page),
+        },
+        "selected stock Writer conversation is not adjacent in the captured order"
+    );
+    Ok((index + 1).try_into()?)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -691,7 +695,14 @@ fn stock_capture_page(
             && source.purpose == "writer-saved-source",
         "selected stock Writer capture differs"
     );
-    selected_stock_page_number(&source.observation, &binding.receipt)
+    selected_stock_page_number(
+        &source.observation,
+        &binding.receipt,
+        source
+            .stock_page_order
+            .as_deref()
+            .context("stock Writer capture order absent")?,
+    )
 }
 
 impl SelectedAdmission {

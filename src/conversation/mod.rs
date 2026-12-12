@@ -95,6 +95,7 @@ pub(crate) use writer_flow::{
 type TurnCounter<'a> = dyn Fn(&[Turn]) -> Result<usize> + 'a;
 pub(crate) const MAX_REQUEST_BYTES: usize = 4096;
 const TEXT_SOURCE_SCHEMA: u32 = 2;
+const STOCK_PAGE_ORDER_SCHEMA: u32 = 2;
 
 struct AppendBatch {
     root: Envelope,
@@ -224,6 +225,9 @@ impl Ledger {
                 }
                 Record::NormalizedText(_) => TEXT_SOURCE_SCHEMA,
                 Record::ResidentCapture(_) => TEXT_SOURCE_SCHEMA,
+                Record::Source(source) if source.stock_page_order.is_some() => {
+                    STOCK_PAGE_ORDER_SCHEMA
+                }
                 Record::ArchivedNormalizedSource(_) => notebook::NOTEBOOK_SOURCE_SCHEMA,
                 Record::NotebookPlan(_) | Record::NotebookStage(_) => {
                     notebook::NOTEBOOK_PROCESSING_SCHEMA
@@ -314,6 +318,16 @@ impl Ledger {
                 envelope.namespace == Namespace::Source
                     && envelope.domain_schema_version == TEXT_SOURCE_SCHEMA,
                 "text source schema/shape mismatch"
+            );
+        } else if let Record::Source(source) = &record {
+            let schema = if source.stock_page_order.is_some() {
+                STOCK_PAGE_ORDER_SCHEMA
+            } else {
+                SCHEMA
+            };
+            ensure!(
+                envelope.domain_schema_version == schema,
+                "stock source order schema mismatch"
             );
         } else if let Record::Export(export) = &record {
             let schema = if export.attempt.is_some() || export.capacities.is_some() {
@@ -1366,6 +1380,20 @@ impl Ledger {
             "nil source use identity"
         );
         Self::validate_observation(&source.observation)?;
+        if let Some(order) = &source.stock_page_order {
+            let revision = digest(&serde_json::to_vec(order)?);
+            ensure!(
+                source.purpose == "writer-saved-source"
+                    && source.observation.evidence_procedure == settlement::STOCK_READER_ORIGIN
+                    && source.observation.capability_revision == settlement::STOCK_READER_ORIGIN
+                    && order.len() <= 17
+                    && order.contains(&source.observation.page)
+                    && order.iter().all(|page| !page.is_nil())
+                    && order.iter().collect::<BTreeSet<_>>().len() == order.len()
+                    && source.observation.order_revision.as_deref() == Some(revision.as_str()),
+                "stock Writer source page order differs"
+            );
+        }
         ensure!(
             source.width > 0 && source.height > 0 && !source.purpose.is_empty(),
             "invalid source image geometry"

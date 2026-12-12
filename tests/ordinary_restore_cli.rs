@@ -242,6 +242,7 @@ fn replacement_restore_cli_keeps_original_history_under_a_new_local_actor() {
             capability_revision: "synthetic".into(),
             evidence_procedure: "fixture".into(),
         },
+        stock_page_order: None,
         width: 2,
         height: 2,
         purpose: "overview".into(),

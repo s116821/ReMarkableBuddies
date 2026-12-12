@@ -259,6 +259,7 @@ pub(super) fn seed(
                 turn: user.id,
                 image: media.clone(),
                 observation: source.clone(),
+                stock_page_order: None,
                 width: 2,
                 height: 2,
                 purpose: "overview".into(),

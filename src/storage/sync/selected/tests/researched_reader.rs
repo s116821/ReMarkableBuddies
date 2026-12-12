@@ -513,6 +513,7 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
                 turn: id,
                 image: media.clone(),
                 observation: binding.source.clone(),
+                stock_page_order: None,
                 width: 1404,
                 height: 1872,
                 purpose: "reader-saved-source".into(),

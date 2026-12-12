@@ -383,7 +383,7 @@ fn receive<M: LLMEngine>(
         .collect::<Vec<_>>();
     let routed = if policy.config().admits_writer(false) {
         match writer::recognize(
-            workflow, &policy, &reader, notebook, &opened, &mut input, engine, &images,
+            workflow, &policy, &reader, notebook, &opened, engine, &images,
         ) {
             Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
             Ok(submission::Routed::Note {
@@ -399,7 +399,7 @@ fn receive<M: LLMEngine>(
                     notebook,
                     &opened,
                     &mut input,
-                    (&observation, png),
+                    (&observation, png, captured.selection.order()),
                     engine,
                     model,
                     request,

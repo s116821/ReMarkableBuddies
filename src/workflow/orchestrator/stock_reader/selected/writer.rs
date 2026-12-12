@@ -2,21 +2,20 @@
 use super::*;
 use crate::{
     conversation::{
-        selected_stock_page_number, Mode, SelectedWriterImage, SelectedWriterPublication,
+        selected_stock_page_number, Mode, SelectedDomainProjection, SelectedWriterImage,
+        SelectedWriterPublication,
     },
     storage::sync::selected::NotebookPhase,
     writer::selected::{run_fresh_capture, Selection as WriterSelection, WriterImageRequest},
 };
 use std::cell::{Cell, RefCell};
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn recognize(
     workflow: &mut Workflow,
     policy: &ReaderPreferences,
     reader: &SelectedAdmission,
     notebook: &Notebook,
     opened: &Opened,
-    input: &mut RequestInput,
     engine: &mut dyn LLMEngine,
     images: &[String],
 ) -> Result<submission::Routed> {
@@ -24,14 +23,13 @@ pub(super) fn recognize(
     let submitted = Cell::new(false);
     let interrupted = Cell::new(false);
     let runtime = RefCell::new(workflow);
-    let input = RefCell::new(input);
     let submit = |send: &mut dyn FnMut() -> Result<()>| {
         let mut reads = policy.reads(ReaderPhase::Submission)?;
         let [catalog, preferences] = policy.gates();
         SelectedAdmission::with_gates(&[reader, catalog, preferences], |store| {
             policy.verify_locked(store, reader, token, &mut reads)?;
             policy.require_acquisition_time()?;
-            confirm_stock(notebook, &opened.selection, &mut input.borrow_mut())?;
+            notebook.check_session(&opened.selection.session)?;
             runtime.borrow_mut().check_request_progress()?;
             policy.start_model_wait()?;
             send()?;
@@ -84,7 +82,7 @@ pub(super) fn draft(
     notebook: &Notebook,
     opened: &Opened,
     input: &mut RequestInput,
-    (observation, png): (&SourceObservation, Vec<u8>),
+    (observation, png, order): (&SourceObservation, Vec<u8>, Vec<Uuid>),
     engine: &mut impl LLMEngine,
     model: &str,
     request: String,
@@ -92,7 +90,7 @@ pub(super) fn draft(
 ) -> Result<()> {
     policy.require_unfenced_document()?;
     crate::writer::validate_request(&request)?;
-    let page = selected_stock_page_number(observation, opened.binding.receipt())?;
+    let page = selected_stock_page_number(observation, opened.binding.receipt(), &order)?;
     let scene = notebook.scene(&opened.selection).ok();
     let token = opened.binding.selection();
     let operation = Uuid::new_v4();
@@ -101,7 +99,7 @@ pub(super) fn draft(
         let mut reads = policy.reads(ReaderPhase::Result)?;
         SelectedAdmission::with_gates(&[reader, catalog, preferences], |store| {
             policy.verify_locked(store, reader, token, &mut reads)?;
-            confirm_stock(notebook, &opened.selection, input)?;
+            notebook.check_session(&opened.selection.session)?;
             workflow.check_request_progress()?;
             policy.require_result_time()?;
             ResidentPrepared::new_stock_bound(
@@ -111,7 +109,7 @@ pub(super) fn draft(
                 &opened.binding,
                 operation,
                 clock_ms()?,
-                Some(request.clone()),
+                Some((request.clone(), order)),
                 &mut reads,
             )?
             .publish_locked(store, token, &mut reads)
@@ -154,12 +152,30 @@ pub(super) fn draft(
             runtime.borrow_mut().check_request_progress()?;
             notebook.check_session(&opened.selection.session)
         },
-    )?;
-    let workflow = runtime.into_inner();
-    ensure!(
-        matches!(report.report.status, crate::writer::Status::Generated),
-        "selected stock Writer ended without a draft"
     );
+    let workflow = runtime.into_inner();
+    let target = scene.as_ref().map(|scene| StockOutputTarget {
+        notebook,
+        opened: &opened.selection,
+        baseline: scene.as_deref(),
+        inserted: opened.fresh,
+    });
+    let report = match report {
+        Ok(report) if report.report.status == crate::writer::Status::Generated => report,
+        report => {
+            if let Some(target) = &target {
+                if let Err(error) = present_failure(
+                    workflow, reader, policy, opened, target, input, operation, &request,
+                ) {
+                    log::debug!(
+                        "Selected stock Writer request retained without page feedback: {error:#}"
+                    );
+                }
+            }
+            report?;
+            return Ok(());
+        }
+    };
     let Some(SelectedWriterPublication::Published {
         publication,
         acknowledgment,
@@ -177,15 +193,14 @@ pub(super) fn draft(
             && draft.outcome == Outcome::Generated,
         "selected stock Writer publication differs from the original operation"
     );
-    let Some(scene) = scene else {
+    let Some(target) = target else {
         return Ok(());
     };
-    let target = StockOutputTarget {
-        notebook,
-        opened: &opened.selection,
-        baseline: scene.as_deref(),
-        inserted: opened.fresh,
-    };
+    let markdown = draft
+        .text
+        .as_deref()
+        .context("selected stock Writer draft text missing")?;
+    let body = crate::conversation_layout::writer_draft_text(markdown, None)?;
     if let Err(error) = present(
         workflow,
         reader,
@@ -193,13 +208,65 @@ pub(super) fn draft(
         opened,
         &target,
         input,
-        publication.token,
-        &request,
-        &draft,
+        (publication.token, operation),
+        (&request, &body, "Full draft saved in Buddy history.\n"),
     ) {
         log::info!("Selected stock Writer draft retained without a confirmed page save: {error:#}");
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_failure(
+    workflow: &mut Workflow,
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    opened: &Opened,
+    target: &StockOutputTarget<'_>,
+    input: &mut RequestInput,
+    operation: Uuid,
+    request: &str,
+) -> Result<()> {
+    confirm_stock(target.notebook, target.opened, input)?;
+    let token = policy.writer_preferences().with_document_phase(
+        reader, None, NotebookPhase::Publication, None, None, |store, reads| {
+            let snapshot = store.selected_snapshot_with_budget(reader.scope(), crate::storage::MAX_ITEMS, reads)?
+                .context("selected stock Writer conversation absent after failure")?.snapshot;
+            let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+            let receipt = opened.binding.receipt();
+            let binding_id = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+            ensure!(
+                projection.current_reference(Namespace::Conversation, binding_id)?.revision_id
+                    == opened.binding.binding_revision(),
+                "selected stock Writer binding changed"
+            );
+            let records = projection.inspect(receipt.conversation)?;
+            let latest_request = records.iter().filter_map(|record| match record {
+                Record::Turn(turn) if turn.role == Role::User => Some(turn),
+                _ => None,
+            }).max_by_key(|turn| turn.sequence);
+            ensure!(
+                latest_request.is_some_and(|turn| turn.exchange == operation && turn.mode == Mode::Writer
+                    && turn.text.as_deref() == Some(request))
+                    && !records.iter().any(|record| matches!(record, Record::Turn(turn)
+                        if turn.exchange == operation && turn.role == Role::Assistant && turn.outcome == Outcome::Generated)),
+                "selected stock Writer failure was superseded or already saved a draft"
+            );
+            Ok(snapshot.token)
+        },
+    )?;
+    let message = super::super::writer::draft_failure_message();
+    let notice = format!("A: {message}\n");
+    present(
+        workflow,
+        reader,
+        policy,
+        opened,
+        target,
+        input,
+        (token, operation),
+        (request, message, &notice),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -210,9 +277,8 @@ fn present(
     opened: &Opened,
     target: &StockOutputTarget<'_>,
     input: &mut RequestInput,
-    token: SelectionToken,
-    request: &str,
-    draft: &Turn,
+    (token, operation): (SelectionToken, Uuid),
+    (request, body, notice): (&str, &str, &str),
 ) -> Result<()> {
     confirm_stock(target.notebook, target.opened, input)?;
     let previous = target.previous()?;
@@ -236,19 +302,12 @@ fn present(
                 .context("selected stock Writer scene absent")?,
         )?;
     }
-    let body = crate::conversation_layout::writer_draft_text(
-        draft
-            .text
-            .as_deref()
-            .context("selected stock Writer draft text missing")?,
-        None,
-    )?;
     let full = stock_page_text(target.inserted, &format_exchange(request, body));
     let (mut output, notice) = StockWrite::prepare_reader(
         target,
         input,
         target.inserted,
-        ResidentOutputText::WriterSourceDraft("Full draft saved in Buddy history.\n"),
+        ResidentOutputText::WriterSourceDraft(notice),
     )?;
     if let Some(previous) = previous.as_ref() {
         output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
@@ -268,7 +327,7 @@ fn present(
         |_, reads| {
             reader.writer_store().pin_selected_effect(
                 &token,
-                crate::writer::stage(draft.exchange, "selected-stock-writer-output"),
+                crate::writer::stage(operation, "selected-stock-writer-output"),
                 &[catalog.scope(), preference.scope()],
                 reads,
             )

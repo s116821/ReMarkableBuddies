@@ -306,6 +306,7 @@ impl Dispatch<'_> {
                 id: source_id,
                 turn: stage,
                 purpose: "retained image for source normalization; historical derivative".into(),
+                stock_page_order: None,
                 ..original_source
             };
             let prepared = ledger.append(

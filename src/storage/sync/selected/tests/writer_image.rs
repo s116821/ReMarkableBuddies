@@ -69,7 +69,7 @@ impl LLMEngine for Model<'_> {
             change();
         }
         if ordinal == 0 {
-            Ok(r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#.into())
+            Ok(json!({"pages":[{"page":self.input.image.page,"status":"transcribed","text":"x = 7"}]}).to_string())
         } else {
             assert!(self
                 .store
@@ -3061,6 +3061,7 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
     };
     use crate::device::stock_reader::PROCEDURE;
     use crate::writer::selected::run_fresh_capture;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let fixture = WriterFixture::new(false);
     let store = &fixture.correction.a;
@@ -3103,99 +3104,140 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
         evidence_origin: PROCEDURE.into(),
         acquisition: BindingAcquisition::Inserted,
     };
-    let operation = Uuid::new_v4();
-    let request = "Make a note from this page".to_owned();
-    let (accepted, prepared) = SelectedAdmission::with_gates(&[&fixture.writer], |store| {
-        let mut reads = route::allowance();
-        let binding = fixture.writer.publish_stock_first_page_locked(
+    SelectedAdmission::with_gates(&[&fixture.writer], |store| {
+        fixture.writer.publish_stock_first_page_locked(
             store,
             before,
             receipt,
             &[],
-            &mut reads,
+            &mut route::allowance(),
             &mut || Ok(()),
-        )?;
-        ResidentPrepared::new_stock_bound(
-            store,
-            binding.selection(),
-            (&observation, png.clone()),
-            &binding,
-            operation,
-            4,
-            Some(request.clone()),
-            &mut reads,
-        )?
-        .publish_locked(store, binding.selection(), &mut reads)
+        )
     })?;
-    let selection = Selection {
-        accepted,
-        root: prepared.root,
-        refine: None,
-    };
-    let mut input = WriterImageRequest {
-        operation,
-        request: request.clone(),
-        image: SelectedWriterImage {
-            source: prepared.capture,
-            turn: prepared.user,
-            ordinal: 0,
-            page: 2,
-        },
-        guidance: None,
-        model_profile: "fixture".into(),
-    };
-    let mut wrong_page = fixture.model(&input);
-    assert!(run_fresh_capture(
-        &fixture.writer,
-        &selection,
-        &input,
-        &mut wrong_page,
-        &fixture.policy(),
-        None,
-        &mut || false,
-        &|| Ok(()),
-    )
-    .is_err());
-    assert!(wrong_page.calls.is_empty());
-    input.image.page = 1;
-    let mut model = fixture.model(&input);
-    let report = run_fresh_capture(
-        &fixture.writer,
-        &selection,
-        &input,
-        &mut model,
-        &fixture.policy(),
-        None,
-        &mut || false,
-        &|| Ok(()),
-    )?;
-    let Some(SelectedWriterPublication::Published { acknowledgment, .. }) = report.publication
-    else {
-        anyhow::bail!("stock note was not published");
-    };
-    assert_eq!(acknowledgment.written.outcome, Outcome::Generated);
-    assert_eq!(
-        acknowledgment.written.text.as_deref(),
-        Some("# Draft\n\nx = 7")
-    );
-    assert_eq!(model.calls.len(), 2);
-    assert_eq!(model.calls[0], vec![STANDARD.encode(&png)]);
-    let snapshot = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
-    let records = SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
-    assert_eq!(
-        records
+    use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as SdkUuid};
+    let sdk = |id: Uuid| SdkUuid::parse(&id.to_string()).unwrap();
+    let other = Uuid::new_v4();
+    let mut expected_notes = 0;
+    for (order, page) in [
+        (vec![source, answer], 1),
+        (vec![source, answer, other], 1),
+        (vec![other, source, answer], 2),
+    ] {
+        let facts = ReaderFacts::new(
+            PageKey {
+                document: sdk(document),
+                page: sdk(source),
+            },
+            order.iter().copied().map(sdk).collect(),
+        )
+        .map_err(|error| anyhow::anyhow!("stock fixture facts: {error:?}"))?;
+        let observation = SourceObservation {
+            order_revision: Some(digest(&serde_json::to_vec(&order)?)),
+            visit: Uuid::new_v4().to_string(),
+            ..observation.clone()
+        };
+        let operation = Uuid::new_v4();
+        let request = "Make a note from this page".to_owned();
+        let (accepted, prepared) = SelectedAdmission::with_gates(&[&fixture.writer], |store| {
+            let mut reads = route::allowance();
+            let token = store
+                .selected_snapshot_with_budget(&fixture.scope, MAX_ITEMS, &mut reads)?
+                .unwrap()
+                .snapshot
+                .token;
+            let (binding, _, _) = fixture
+                .writer
+                .stock_successor_locked(store, &token, &facts, &mut reads)?
+                .context("intact pair did not resolve to the original conversation")?;
+            assert_eq!(binding.receipt().conversation, conversation);
+            assert_eq!(binding.receipt().observed_page, answer);
+            ResidentPrepared::new_stock_bound(
+                store,
+                &token,
+                (&observation, png.clone()),
+                &binding,
+                operation,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?,
+                Some((request.clone(), order.clone())),
+                &mut reads,
+            )?
+            .publish_locked(store, &token, &mut reads)
+        })?;
+        let selection = Selection {
+            accepted,
+            root: prepared.root,
+            refine: None,
+        };
+        let mut input = WriterImageRequest {
+            operation,
+            request: request.clone(),
+            image: SelectedWriterImage {
+                source: prepared.capture,
+                turn: prepared.user,
+                ordinal: 0,
+                page: page + 1,
+            },
+            guidance: None,
+            model_profile: "fixture".into(),
+        };
+        let mut wrong_page = fixture.model(&input);
+        assert!(run_fresh_capture(
+            &fixture.writer,
+            &selection,
+            &input,
+            &mut wrong_page,
+            &fixture.policy(),
+            None,
+            &mut || false,
+            &|| Ok(()),
+        )
+        .is_err());
+        assert!(wrong_page.calls.is_empty());
+        input.image.page = page;
+        let mut model = fixture.model(&input);
+        let report = run_fresh_capture(
+            &fixture.writer,
+            &selection,
+            &input,
+            &mut model,
+            &fixture.policy(),
+            None,
+            &mut || false,
+            &|| Ok(()),
+        )?;
+        let Some(SelectedWriterPublication::Published { acknowledgment, .. }) = report.publication
+        else {
+            anyhow::bail!("stock note was not published");
+        };
+        assert_eq!(acknowledgment.written.outcome, Outcome::Generated);
+        assert_eq!(
+            acknowledgment.written.text.as_deref(),
+            Some("# Draft\n\nx = 7")
+        );
+        assert_eq!(model.calls.len(), 2);
+        assert_eq!(model.calls[0], vec![STANDARD.encode(&png)]);
+        let snapshot = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
+        let records = SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
+        expected_notes += 1;
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, Record::Turn(turn)
+            if turn.role == Role::User && turn.text.as_deref() == Some(request.as_str())))
+                .count(),
+            expected_notes
+        );
+        assert!(records
             .iter()
-            .filter(|record| matches!(record, Record::Turn(turn)
-        if turn.role == Role::User && turn.text.as_deref() == Some(request.as_str())))
-            .count(),
-        1
-    );
-    assert!(records
-        .iter()
-        .any(|record| matches!(record, Record::Source(image)
-        if image.observation == observation && image.image.sha256 == digest(&png))));
-    assert!(records
-        .iter()
-        .all(|record| !matches!(record, Record::Export(_))));
+            .any(|record| matches!(record, Record::Source(image)
+            if image.observation == observation && image.image.sha256 == digest(&png)
+                && image.stock_page_order.as_ref() == Some(&order))));
+        assert!(records
+            .iter()
+            .all(|record| !matches!(record, Record::Export(_))));
+    }
     Ok(())
 }

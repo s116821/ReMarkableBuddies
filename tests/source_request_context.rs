@@ -141,6 +141,7 @@ fn with_source(ledger: &Ledger, mut turn: Turn, document: Uuid) -> (Turn, ImageU
         turn: turn.id,
         image: media,
         observation: observed(document),
+        stock_page_order: None,
         width: 2,
         height: 3,
         purpose: "current request image".into(),
