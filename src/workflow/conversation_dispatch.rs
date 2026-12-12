@@ -93,7 +93,7 @@ struct RoutedDraft {
     submission: SubmittedUser,
     history: crate::conversation::ContextView,
     preference: crate::config::PersonalizationSnapshot,
-    refine: Option<Uuid>,
+    refine: Option<writer::SubmittedRefinement>,
 }
 
 enum ReceivedReply {
@@ -599,12 +599,12 @@ impl<'a> Dispatch<'a> {
             {
                 let refine = if matches!(answer, FollowupAnswer::ConversationRefinement) {
                     match writer::submitted_refinement(ledger, persisted_user)? {
-                        Ok(draft) => Some(draft),
-                        Err(message) => {
+                        Some(draft) => Some(draft),
+                        None => {
                             return Ok(ReceivedReply::Notice(Box::new((
                                 submission,
                                 Mode::Writer,
-                                message,
+                                crate::conversation_feedback::MISSING_DRAFT,
                             ))));
                         }
                     }
