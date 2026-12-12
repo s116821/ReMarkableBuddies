@@ -375,6 +375,7 @@ impl<'a> FreshOperation<'a> {
             submitted: Cell::new(0),
             fresh_user: Some(&prepared.user),
             runtime_progress: Some(runtime_progress),
+            regional_slots: true,
         };
         continue_prepared(
             writer,

@@ -625,13 +625,12 @@ impl SelectedWriterModelPermit {
         Ok(())
     }
 }
-#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) fn selected_stock_page_number(
     source: &SourceObservation,
     binding: &BindingReceipt,
     order: &[Uuid],
 ) -> Result<u32> {
-    use crate::device::stock_reader::PROCEDURE;
+    use super::settlement::STOCK_READER_ORIGIN as PROCEDURE;
     let order_revision = digest(&serde_json::to_vec(order)?);
     ensure!(
         source.document == binding.source.document
@@ -661,7 +660,6 @@ pub(crate) fn selected_stock_page_number(
     Ok((index + 1).try_into()?)
 }
 
-#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn stock_capture_page(
     projection: &SelectedDomainProjection,
     turn: &Turn,
@@ -1493,7 +1491,6 @@ fn validate_fresh_user(
             && user.id == target.introduced_by
             && user.id == target.source.turn
             && user.id == crate::writer::stage(user.exchange, "user")
-            && user.sequence == 0
             && user.conversation == region.conversation
             && user.conversation == target.conversation
             && user.correction_of.is_none()
@@ -1512,13 +1509,7 @@ fn validate_fresh_user(
         revision_id: target.source.record.revision,
         object: target.source.record.object.clone(),
     };
-    let Record::ResidentCapture(capture) = current(p, &source_pin)? else {
-        bail!("fresh Writer requires resident capture")
-    };
-    ensure!(
-        capture.turn == user.id && capture.conversation == user.conversation,
-        "fresh capture owner differs"
-    );
+    validate_fresh_region_capture(p, user, current(p, &source_pin)?)?;
     let state = p.current_reference(
         Namespace::Conversation,
         target::TargetState::id(user.conversation),
@@ -1540,6 +1531,28 @@ fn validate_fresh_user(
         used.target.as_ref() == Some(&region.target) && used.turn == user.id,
         "fresh target no longer current"
     );
+    Ok(())
+}
+
+fn validate_fresh_region_capture(
+    projection: &SelectedDomainProjection,
+    user: &Turn,
+    source: &Record,
+) -> Result<()> {
+    match source {
+        Record::ResidentCapture(capture) => ensure!(
+            user.sequence == 0
+                && capture.turn == user.id
+                && capture.conversation == user.conversation,
+            "fresh capture owner differs"
+        ),
+        // Stock provenance is stored, so validate it on every host that reads
+        // shared conversations, including hosts that cannot drive the tablet.
+        Record::Source(capture) => {
+            stock_capture_page(projection, user, capture)?;
+        }
+        _ => bail!("fresh Writer requires a resident or bound stock capture"),
+    }
     Ok(())
 }
 

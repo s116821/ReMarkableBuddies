@@ -98,6 +98,7 @@ pub(super) struct Continuation<'a> {
     submitted: Cell<u8>,
     fresh_user: Option<&'a IntentRecordRef>,
     runtime_progress: Option<&'a dyn Fn() -> Result<()>>,
+    regional_slots: bool,
 }
 
 impl Continuation<'_> {
@@ -116,7 +117,7 @@ impl Continuation<'_> {
     }
 
     fn check_cutoff(&self, offset: u64) -> Result<()> {
-        if self.source.regional() {
+        if self.regional_slots {
             ensure!(
                 !self.canceled.is_some_and(|c| c()),
                 "regional Writer canceled"
@@ -130,7 +131,7 @@ impl Continuation<'_> {
     }
 
     fn check_storage_time(&self, phase: NotebookPhase) -> Result<()> {
-        if self.source.regional() {
+        if self.regional_slots {
             self.check_phase_time(Some(phase))
         } else {
             ensure!(!self.canceled.is_some_and(|c| c()), "Writer image canceled");
@@ -230,7 +231,7 @@ impl Continuation<'_> {
             "selected Writer model stage out of order"
         );
         self.check_time()?;
-        let deadline = if self.source.regional() {
+        let deadline = if self.regional_slots {
             self.preferences
                 .regional_cutoff(if stage == 0 { 150 } else { 240 })?
                 .min(regional::now() + Duration::from_secs(90))
@@ -282,7 +283,7 @@ impl Continuation<'_> {
             self.submitted.get() == stage + 1,
             "selected Writer result has no guarded handoff"
         );
-        if self.source.regional() {
+        if self.regional_slots {
             ensure!(
                 regional::now() < deadline,
                 "regional Writer model slot expired"
@@ -391,6 +392,30 @@ pub(crate) fn run_fresh_capture<E: LLMEngine>(
     )
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_fresh_stock_target<E: LLMEngine>(
+    writer: &SelectedAdmission,
+    selection: &Selection,
+    (input, user): (&WriterTargetRequest, &IntentRecordRef),
+    engine: &mut E,
+    preferences: &RequestPreferences,
+    memory: Option<&dyn crate::memory::Provider>,
+    canceled: &mut dyn FnMut() -> bool,
+    progress: &dyn Fn() -> Result<()>,
+) -> Result<SelectedReport> {
+    run_input(
+        writer,
+        selection,
+        Input::Regional(input),
+        engine,
+        preferences,
+        memory,
+        canceled,
+        Some((user, progress)),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_input<E: LLMEngine>(
     writer: &SelectedAdmission,
@@ -407,7 +432,10 @@ fn run_input<E: LLMEngine>(
     let mut canceled = || is_canceled();
     let fields = input.fields();
     input.validate(&selection.root)?;
-    if input.regional() {
+    // A stock hold already chose its region inside the original Reader request
+    // window. Standalone regional requests retain their own staged cutoffs.
+    let regional_slots = input.regional() && fresh_capture.is_none();
+    if regional_slots {
         ensure!(
             regional::now() < preferences.regional_cutoff(60)?,
             "regional admission expired"
@@ -452,7 +480,7 @@ fn run_input<E: LLMEngine>(
                 reads,
                 &mut || {
                     ensure!(!canceled(), "regional Writer canceled");
-                    if input.regional() {
+                    if regional_slots {
                         ensure!(
                             regional::now() < preferences.regional_cutoff(60)?,
                             "regional admission expired"
@@ -463,6 +491,13 @@ fn run_input<E: LLMEngine>(
             )
         },
     )?;
+    if let (SourceProof::Regional(region), Some((user, _))) = (&frozen, fresh_capture) {
+        ensure!(
+            region.target.introduced_by == user.record_id
+                && user.record_id == stage(fields.operation, "user"),
+            "stock region does not belong to the submitted turn"
+        );
+    }
     let document_id = frozen.document();
     let page_number = frozen.page();
     let target = notebook::admit_target(page_number, frozen.png().to_vec(), &mut |_| {
@@ -510,6 +545,7 @@ fn run_input<E: LLMEngine>(
         submitted: Cell::new(0),
         fresh_user: fresh_capture.map(|(turn, _)| turn),
         runtime_progress: fresh_capture.map(|(_, progress)| progress),
+        regional_slots,
     };
     let memory_pin = memory.zip(receiving.memory_view.as_ref());
     let fingerprint = input.preparation_fingerprint(
@@ -648,17 +684,18 @@ fn continue_prepared<E: LLMEngine>(
         memory_pin,
         |store, reads| {
             if let SourceProof::Regional(proof) = &receiving.source {
-                ensure!(
-                    regional::now() < preferences.regional_cutoff(150)?,
-                    "regional normalization result expired"
-                );
+                receiving.check_storage_time(NotebookPhase::Publication)?;
+                receiving.check_cutoff(150)?;
                 writer.prepare_regional_writer_locked(
                     store,
                     &token,
                     &prepare,
                     (&proof.png, now()),
                     reads,
-                    &mut || receiving.check_cutoff(150),
+                    &mut || {
+                        receiving.check_storage_time(NotebookPhase::Publication)?;
+                        receiving.check_cutoff(150)
+                    },
                 )
             } else {
                 writer.prepare_normalized_writer_locked(
