@@ -356,7 +356,7 @@ impl<'a> FreshOperation<'a> {
                 .identity()
                 .examples
                 .iter()
-                .all(|e| e.sample_sha256 != digest(&regional.png))),
+                .all(|e| e.sample_sha256 != regional.derived().sha256)),
             "fresh mask matches a frozen example"
         );
         let source = SourceProof::Regional(Box::new(regional));

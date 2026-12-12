@@ -784,7 +784,7 @@ fn run(fault: Fault, resident: bool) {
     .unwrap();
     assert_eq!(
         model.calls[1].1.last().unwrap(),
-        &STANDARD.encode(&proof.png)
+        &STANDARD.encode(proof.png())
     );
     if fault == Fault::Context {
         assert_eq!(

@@ -154,7 +154,7 @@ impl SourceProof {
     pub fn document(&self) -> Uuid {
         match self {
             Self::Capture { document, .. } => *document,
-            Self::Regional(r) => r.document,
+            Self::Regional(r) => r.document(),
         }
     }
     pub fn page(&self) -> u32 {
@@ -166,16 +166,19 @@ impl SourceProof {
     pub fn png(&self) -> &[u8] {
         match self {
             Self::Capture { png, .. } => png,
-            Self::Regional(r) => &r.png,
+            Self::Regional(r) => r.png(),
         }
     }
     pub fn image_sha(&self) -> String {
-        digest(self.png())
+        match self {
+            Self::Capture { png, .. } => digest(png),
+            Self::Regional(r) => r.derived().sha256.clone(),
+        }
     }
     pub fn exclusions(&self) -> BTreeSet<String> {
         let mut hashes = BTreeSet::from([self.image_sha()]);
         if let Self::Regional(r) = self {
-            hashes.insert(r.target.source.original.sha256.clone());
+            hashes.insert(r.target().source.original.sha256.clone());
         }
         hashes
     }
@@ -202,14 +205,10 @@ impl SourceProof {
                     "selected Writer normalization source changed"
                 );
             }
-            Self::Regional(r) => r.matches(&writer.selected_writer_region_locked(
-                store,
-                token,
-                root,
-                &r.reference,
-                reads,
-                progress,
-            )?)?,
+            Self::Regional(r) => {
+                writer
+                    .check_selected_writer_region_locked(store, token, root, r, reads, progress)?;
+            }
         }
         Ok(())
     }
@@ -227,18 +226,14 @@ impl SourceProof {
             id: normalized.id,
             conversation: normalized.conversation,
             turn: normalized.turn,
-            target: r.reference.clone(),
-            original: r.target.source.original.clone(),
-            derived: crate::storage::Media {
-                sha256: self.image_sha(),
-                bytes: r.png.len() as u64,
-                media_type: "image/png".into(),
-            },
-            dimensions: r.target.source.dimensions,
+            target: r.reference().clone(),
+            original: r.target().source.original.clone(),
+            derived: r.derived().clone(),
+            dimensions: r.target().source.dimensions,
             recipe: target::geometry::RECIPE.into(),
             normalization_profile: profile.into(),
             normalized_sha256: digest(&serde_json::to_vec(&normalized.document.units)?),
-            about: r.target.candidate.about()?,
+            about: r.target().candidate.about()?,
             normalized,
             installed_region: None,
             normalization_proof: target::NormalizationProof {
