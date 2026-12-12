@@ -1,39 +1,87 @@
 use super::*;
 use crate::{
     conversation::{
-        selected_note_export::SelectedNoteExport, BindingAcquisition, BindingReceipt, Ledger,
-        Outcome, Record, SelectedBindingInspection, SelectedDomainProjection,
-        SelectedWriterPublication, SourceObservation,
+        selected_note_export::SelectedNoteExport, BindingAcquisition, BindingReceipt,
+        CapacitiesAttempt, Ledger, Outcome, Record, SelectedBindingInspection,
+        SelectedDomainProjection, SelectedWriterPublication, SourceObservation,
     },
     device::stock_reader::PROCEDURE,
     note_export::{
-        dispatch::OwnedDestination, ExportControl, ExportObservation, ExportOwner, ExportPhase,
-        ExportStatus,
+        capacities::CapacitiesDestination,
+        dispatch::{ConfiguredDestination, OwnedDestination},
+        mem::MemDestination,
+        ExportControl, ExportObservation, ExportOwner, ExportPhase, ExportStatus,
     },
-    storage::selection::SelectionMutation,
+    storage::{selection::SelectionMutation, Fault},
     writer::selected::run_fresh_capture,
 };
 
-#[path = "selected_note_save_mem.rs"]
-mod mem;
+#[allow(
+    dead_code,
+    reason = "the standalone exporter tests exercise the other shared HTTP fixture controls"
+)]
+#[path = "../../../../../tests/support/note_export_http.rs"]
+mod http;
 
 #[test]
 fn selected_stock_note_export_uses_only_the_original_verified_worker_winner() -> Result<()> {
     for superseded in [false, true] {
-        exercise(superseded, false)?;
+        exercise(superseded, false, false)?;
     }
-    exercise(false, true)
+    exercise(false, true, false)
 }
 
-fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
+#[test]
+fn selected_stock_configured_capacities_save_verifies_content_and_reopens_without_replay(
+) -> Result<()> {
+    exercise(false, false, true)
+}
+
+fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let fixture = WriterFixture::new(false);
     let fixture_store = &fixture.correction.a;
     let document = fixture.correction.document;
-    let settings = json!({"reader_enabled": true, "writer_enabled": true});
+    let api = http::Api::new();
+    api.state.lock().unwrap().lose_ack = lose_ack;
+    let connection = if capacities {
+        let remote = http::CapacitiesApi::fixture();
+        let grant = Uuid::new_v4();
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            + 900;
+        let mut credentials =
+            crate::config::capacities::tests::grant_fixture(grant, remote.space, expires);
+        credentials["access_token"] = json!("fixture-token");
+        let path = fixture_store
+            .paths
+            .credentials
+            .join(format!("capacities-grant-{grant}.json"));
+        std::fs::set_permissions(
+            &fixture_store.paths.credentials,
+            std::fs::Permissions::from_mode(0o700),
+        )?;
+        files::atomic_json(&path, &credentials)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let config = crate::config::capacities::ExportConnection {
+            schema_version: 1,
+            space_id: remote.space,
+            grant_id: grant,
+            tags: vec![remote.tag],
+        };
+        api.state.lock().unwrap().capacities = Some(remote);
+        Some(config)
+    } else {
+        None
+    };
+    let backend = if capacities { "capacities" } else { "mem" };
+    let settings =
+        json!({"reader_enabled": true, "writer_enabled": true, "export_destination": backend});
     files::atomic_json(
         &fixture.path,
         &json!({"paths": fixture_store.paths, "reader": {"selection": fixture.scope},
-            "product_settings": settings}),
+            "product_settings": settings, "capacities_export": connection}),
     )?;
     let (policy, token) = ReaderPreferences::from_binding(
         fixture_store.clone(),
@@ -169,12 +217,27 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
     let ledger = Ledger::new(fixture_store.clone());
     let correlation = Uuid::new_v4();
     let effect = writer::stage(operation, "save-note-effect");
+    let config = policy.config().clone();
+    let saved = policy.saved_config_revision();
+    assert!(saved.current());
+    let open_destination = |store: &Store| -> Result<_> {
+        if capacities {
+            Ok(
+                ConfiguredDestination::selected(&config, Some(&saved), Some(store))
+                    .map_err(|error| anyhow::anyhow!("configured Capacities admission: {error:?}"))?
+                    .capacities_loopback(&api.origin),
+            )
+        } else {
+            Ok(ConfiguredDestination::Mem(api.client()))
+        }
+    };
+    let destination = open_destination(fixture_store)?;
+    let association = destination.association_id(conversation, correlation);
+    assert_eq!(destination.backend(), backend);
     assert!(ledger
-        .export_association(conversation, correlation)?
+        .export_association(conversation, association)?
         .is_none());
-    let remote = mem::Mem::new(lose_ack);
-    let destination = remote.destination();
-    assert!(policy.saved_config_revision().current());
+    assert!(api.state.lock().unwrap().requests.is_empty());
     let journal = SelectedNoteExport::new(
         &fixture.writer,
         &policy,
@@ -220,10 +283,10 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
                 if !matches!(phase, ExportPhase::AfterAdmission) {
                     return;
                 }
-                assert_eq!(remote.writes(), 0);
+                assert_eq!(api.count("POST"), 0);
                 assert_eq!(
                     ledger
-                        .export_association(conversation, correlation)
+                        .export_association(conversation, association)
                         .unwrap()
                         .unwrap()
                         .outcome,
@@ -253,9 +316,9 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
     let report = export(&journal, superseded, &mut observed);
     assert_eq!(observed.write_polled, !superseded);
     assert_eq!(observed.destination_polled, !superseded);
-    assert_eq!(remote.writes(), usize::from(!superseded));
+    assert_eq!(api.count("POST"), usize::from(!superseded));
     let persisted = ledger
-        .export_association(conversation, correlation)?
+        .export_association(conversation, association)?
         .context("save fact missing")?;
     if superseded {
         assert!(matches!(
@@ -281,7 +344,7 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
         assert_eq!(persisted.outcome, Outcome::Completed);
     }
     if superseded || lose_ack {
-        let requests = remote.requests();
+        let requests = api.state.lock().unwrap().requests.len();
         let (policy, token) = ReaderPreferences::from_binding(
             fixture_store.clone(),
             fixture.path.clone(),
@@ -307,30 +370,71 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
             assert!(fresh_observation.write_polled);
         } else {
             assert_eq!(report.status, ExportStatus::ReconcileRequired);
-            assert_eq!(remote.requests(), requests);
+            assert_eq!(api.state.lock().unwrap().requests.len(), requests);
         }
     }
-    assert_eq!(remote.writes(), 1);
-    assert!(remote.note().unwrap()["content"]
-        .as_str()
-        .unwrap()
-        .contains("x = 7"));
+    assert_eq!(api.count("POST"), 1);
+    let requests = {
+        let state = api.state.lock().unwrap();
+        if let Some(remote) = &state.capacities {
+            assert_ne!(association, correlation);
+            assert_eq!(
+                association,
+                CapacitiesAttempt::association_id(conversation, remote.space, correlation)
+            );
+            let attempt = persisted
+                .capacities
+                .as_ref()
+                .context("Capacities receipt missing")?;
+            assert_eq!(attempt.space, remote.space);
+            assert_eq!(attempt.correlation, correlation);
+            assert_eq!(attempt.candidate, Some(remote.object));
+            assert_eq!(
+                attempt.grant_id,
+                connection.as_ref().map(|connection| connection.grant_id)
+            );
+            assert_eq!(attempt.verified_body_block.as_deref(), Some("body-id"));
+            assert!(state
+                .requests
+                .iter()
+                .any(|(method, path, _)| method == "GET" && path == "/space"));
+            assert!(state
+                .requests
+                .iter()
+                .any(|(method, path, _)| method == "GET"
+                    && path == &format!("/object?id={}", remote.object)));
+            let page = remote.page.as_ref().context("provider page absent")?;
+            assert_eq!(page["id"], json!(remote.object));
+            assert_eq!(
+                page["properties"]["tags"]["entity"],
+                json!([{"id": remote.tag}])
+            );
+            assert!(page["blocks"]["content"][1].to_string().contains("x = 7"));
+        } else {
+            assert!(state.notes.values().next().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("x = 7"));
+        }
+        state.requests.len()
+    };
     let selected = fixture_store
         .selected_snapshot(&fixture.scope, MAX_ITEMS)?
         .unwrap();
     assert!(SelectedDomainProjection::from_snapshot(&selected)?
         .inspect(conversation)?
         .iter()
-        .any(|record| matches!(record, Record::Export(found) if found.id == correlation)));
+        .any(|record| matches!(record, Record::Export(found) if found.id == association)));
     let original = journal.note().clone();
     let current = ledger
-        .export_association(conversation, correlation)?
+        .export_association(conversation, association)?
         .unwrap();
     let paths = fixture_store.paths.clone();
     drop(owner);
     drop(journal);
     drop(policy);
     drop(ledger);
+    drop(destination);
     let WriterFixture {
         correction, writer, ..
     } = fixture;
@@ -343,15 +447,16 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
     let reopened = Ledger::new(Arc::new(Store::open(paths)?));
     assert_eq!(
         reopened
-            .export_association(conversation, correlation)?
+            .export_association(conversation, association)?
             .unwrap(),
         current,
     );
     assert_eq!(
-        reopened.historical_export_attempt(conversation, correlation, effect)?,
+        reopened.historical_export_attempt(conversation, association, effect)?,
         Some(persisted),
     );
     let reopened_owner = ExportOwner::acquire(&reopened).context("reopened exporter busy")?;
+    let destination = open_destination(reopened.store())?;
     let recovered = runtime.block_on(destination.export_owned(
         &reopened,
         &original,
@@ -369,6 +474,9 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
             ExportStatus::HistoricalCompleted
         }
     );
-    assert_eq!(remote.writes(), 1);
+    assert_eq!(api.count("POST"), 1);
+    if capacities {
+        assert_eq!(api.state.lock().unwrap().requests.len(), requests);
+    }
     Ok(())
 }

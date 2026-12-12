@@ -29,6 +29,23 @@ pub(crate) const REST_VERSION_HEADER: &str = "x-capacities-api-version";
 pub(crate) const REST_VERSION: &str = "1.0.0";
 const MAX_RESPONSE: usize = 1024 * 1024;
 
+fn parse_origin(origin: &str, fixture: bool) -> Result<Url> {
+    let origin = Url::parse(origin).map_err(|_| Failure::InvalidInput)?;
+    if fixture
+        && (origin.scheme() != "http"
+            || origin.host_str() != Some("127.0.0.1")
+            || origin.port().is_none()
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || !origin.username().is_empty()
+            || origin.password().is_some())
+    {
+        return Err(Failure::InvalidInput);
+    }
+    Ok(origin)
+}
+
 pub struct CapacitiesDestination {
     client: Option<Client>,
     origin: Url,
@@ -120,6 +137,14 @@ impl CapacitiesDestination {
         })
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn with_loopback_origin(mut self, origin: Option<&str>) -> Result<Self> {
+        if let Some(origin) = origin {
+            self.origin = parse_origin(origin, true)?;
+        }
+        Ok(self)
+    }
+
     pub(super) fn enrolled(
         token: &str,
         space: Uuid,
@@ -127,11 +152,18 @@ impl CapacitiesDestination {
         tags: BTreeSet<Uuid>,
         deadline: std::time::Instant,
     ) -> Result<Self> {
-        if grant_id.is_nil() {
-            return Err(Failure::MissingCapacitiesCredentials);
-        }
-        let mut destination = Self::new(token, space, tags)?;
-        destination.grant_id = Some(grant_id);
+        Self::configured(space, grant_id, tags)?.authorize(token, deadline)
+    }
+
+    fn authorize(&self, token: &str, deadline: std::time::Instant) -> Result<Self> {
+        let mut destination = Self::build(
+            self.origin.as_str(),
+            token,
+            self.space,
+            self.tags.clone(),
+            cfg!(test) && self.origin.scheme() == "http",
+        )?;
+        destination.grant_id = self.grant_id;
         destination.deadline = Some(deadline);
         Ok(destination)
     }
@@ -154,19 +186,7 @@ impl CapacitiesDestination {
         tags: BTreeSet<Uuid>,
         fixture: bool,
     ) -> Result<Self> {
-        let origin = Url::parse(origin).map_err(|_| Failure::InvalidInput)?;
-        if fixture
-            && (origin.scheme() != "http"
-                || origin.host_str() != Some("127.0.0.1")
-                || origin.port().is_none()
-                || origin.path() != "/"
-                || origin.query().is_some()
-                || origin.fragment().is_some()
-                || !origin.username().is_empty()
-                || origin.password().is_some())
-        {
-            return Err(Failure::InvalidInput);
-        }
+        let origin = parse_origin(origin, fixture)?;
         if space.is_nil() || tags.len() > 16 || tags.iter().any(Uuid::is_nil) {
             return Err(Failure::InvalidInput);
         }
@@ -617,13 +637,7 @@ impl CapacitiesDestination {
                     return no_send(ledger, association, failure, &mut control);
                 }
             };
-            authorized = match Self::enrolled(
-                token.expose(),
-                self.space,
-                self.grant_id.expect("configured grant"),
-                self.tags.clone(),
-                budget.end,
-            ) {
+            authorized = match self.authorize(token.expose(), budget.end) {
                 Ok(destination) => destination,
                 Err(failure) => return no_send(ledger, association, Some(failure), &mut control),
             };
