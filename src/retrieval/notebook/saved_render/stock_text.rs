@@ -55,7 +55,7 @@ pub(super) fn scene(bytes: &[u8], default_layout: bool) -> Result<Option<Page>> 
     );
     for line in lines {
         ensure!(
-            ink_bottom(line)? <= DEFAULT_HEIGHT as f32,
+            ink_bottom(line, None)? <= DEFAULT_HEIGHT as f32,
             "saved scene extends outside the portrait page"
         );
     }
