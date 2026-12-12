@@ -1,35 +1,145 @@
 //! Static descriptions of historical facts, never rendering or cancellation authority.
-use crate::conversation::{AttemptReason, Outcome, OutcomeFact, Role, Turn};
+use crate::conversation::{AttemptReason, Mode, Outcome, OutcomeFact, Role, Turn};
 use crate::storage::Uuid;
 use anyhow::{ensure, Result};
 use serde::Serialize;
+const CANCELED_REQUEST: &str = "This request was canceled.";
+pub(crate) const SAVED_ANSWER_UNDISPLAYABLE: &str =
+    "I saved the answer, but couldn't display it on this page.";
+pub(crate) const SAVED_DRAFT_NOTICE: &str = "Full draft saved in Buddy history.";
+pub(crate) const MISSING_DRAFT: &str = "There is no saved draft to refine in this conversation.";
+const RETIRED_NOTEBOOK_NOTICE: &str =
+    "This is a whole-notebook draft. Use Writer's notebook refinement to update it.";
+
+pub(crate) fn draft_failure_message() -> &'static str {
+    describe_reason(&AttemptReason::RequestFailed, false).2
+}
+
+pub(crate) fn disabled_buddy_reply(mode: &Mode) -> &'static str {
+    match mode {
+        Mode::Reader => "Reader is turned off.",
+        Mode::Writer => "Writer is turned off.",
+    }
+}
+
+pub(crate) fn disabled_reply_id(exchange: Uuid) -> Uuid {
+    crate::writer::stage(exchange, "composer-module-unavailable")
+}
+
+pub(crate) fn refinement_notice_id(exchange: Uuid) -> Uuid {
+    crate::writer::stage(exchange, "composer-refinement-notice")
+}
+
+pub(crate) fn is_refinement_notice(text: &str) -> bool {
+    matches!(text, MISSING_DRAFT | RETIRED_NOTEBOOK_NOTICE)
+}
+
+pub(crate) fn is_composer_notice(turn: &Turn) -> bool {
+    turn.role == Role::Assistant
+        && turn.outcome == Outcome::Failed
+        && turn.sources.is_empty()
+        && turn.correction_of.is_none()
+        && turn.completion.is_none()
+        && ((turn.id == disabled_reply_id(turn.exchange)
+            && turn.text.as_deref() == Some(disabled_buddy_reply(&turn.mode)))
+            || (turn.id == refinement_notice_id(turn.exchange)
+                && turn.mode == Mode::Writer
+                && turn.text.as_deref().is_some_and(is_refinement_notice)))
+}
 
 pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
     crate::writer::stage(exchange, "installed-submission-feedback")
 }
 
-pub(crate) fn opened_reader_message(reason: &AttemptReason) -> &'static str {
-    if *reason == AttemptReason::NativeOutputUnavailable {
-        "I saved the answer, but couldn't display it on this page."
-    } else {
-        describe_reason(reason, false).2
+/// Keep the typed question and its friendly failure reply in the same commit.
+pub(crate) fn composer_provider_reply(
+    operation: Uuid,
+    previous: &Outcome,
+    turn: &Turn,
+    reason: Option<&AttemptReason>,
+) -> Option<Turn> {
+    if reason != Some(&AttemptReason::ProviderFailure)
+        || previous != &Outcome::Interpreted
+        || turn.outcome != Outcome::Failed
+        || turn.role != Role::User
+        || turn.mode != crate::conversation::Mode::Reader
+        || turn.id != crate::writer::stage(turn.exchange, "composer-user")
+        || operation != crate::writer::stage(turn.exchange, "reader-failure")
+    {
+        return None;
+    }
+    Some(opened_failure_reply(turn, &AttemptReason::ProviderFailure))
+}
+
+pub(crate) fn opened_failure_reply(turn: &Turn, reason: &AttemptReason) -> Turn {
+    Turn {
+        id: opened_reply_id(turn.exchange),
+        sequence: 0,
+        role: Role::Assistant,
+        text: Some(describe_reason(reason, false).2.to_owned()),
+        created_ms: turn.updated_ms,
+        sources: vec![],
+        correction_of: None,
+        completion: None,
+        ..turn.clone()
     }
 }
 
-pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
-    turn.role == Role::Assistant
-        && turn.id == opened_reply_id(turn.exchange)
+/// A canned reply belongs to displayable history, outside model context.
+pub(crate) fn typed_reply_operation(turn: &Turn) -> Option<Uuid> {
+    if turn.role == Role::Assistant
         && turn.outcome == Outcome::Failed
-        && turn.sources.is_empty()
         && turn.correction_of.is_none()
-        && [
-            AttemptReason::NoSelection,
-            AttemptReason::TranscriptionDisagreement,
-            AttemptReason::ProviderFailure,
-            AttemptReason::NativeOutputUnavailable,
-        ]
-        .iter()
-        .any(|reason| turn.text.as_deref() == Some(opened_reader_message(reason)))
+        && turn.completion.is_none()
+        && turn.mode == Mode::Writer
+        && turn.id == crate::writer::stage(turn.exchange, "draft")
+        && turn.sources.len() == 1
+        && turn.text.as_deref() == Some(draft_failure_message())
+    {
+        return Some(crate::writer::stage(turn.exchange, "finish"));
+    }
+    if is_composer_notice(turn) {
+        let stage = if turn.id == refinement_notice_id(turn.exchange) {
+            "composer-refinement-unavailable"
+        } else {
+            "composer-module-outcome"
+        };
+        return Some(crate::writer::stage(turn.exchange, stage));
+    }
+    None
+}
+
+pub(crate) fn is_presented_reply(turn: &Turn) -> bool {
+    is_opened_reply(turn) || typed_reply_operation(turn).is_some()
+}
+
+pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
+    if turn.role != Role::Assistant
+        || turn.id != opened_reply_id(turn.exchange)
+        || !turn.sources.is_empty()
+        || turn.correction_of.is_some()
+    {
+        return false;
+    }
+    if turn.outcome == Outcome::Canceled {
+        return turn.text.as_deref() == Some(CANCELED_REQUEST);
+    }
+    turn.outcome == Outcome::Failed
+        && (turn.text.as_deref() == Some(SAVED_ANSWER_UNDISPLAYABLE)
+            || [
+                AttemptReason::NoSelection,
+                AttemptReason::UnclearRequest,
+                AttemptReason::ReaderDisabled,
+                AttemptReason::TranscriptionDisagreement,
+                AttemptReason::ProviderFailure,
+                AttemptReason::NativeOutputUnavailable,
+                AttemptReason::NoSuccessor,
+                AttemptReason::InvalidSuccessor,
+                AttemptReason::RequestFailed,
+                AttemptReason::DeviceUncertain,
+            ]
+            .iter()
+            .any(|reason| turn.text.as_deref() == Some(describe_reason(reason, false).2)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -85,7 +195,7 @@ pub fn describe(fact: &OutcomeFact) -> Result<Option<FeedbackDescription>> {
         (
             FeedbackKind::Canceled,
             "RMB-REQUEST-CANCELED",
-            "This request was canceled.",
+            CANCELED_REQUEST,
         )
     } else {
         let (_, code, text) = describe_reason(&fact.reason, false);
@@ -114,7 +224,15 @@ pub(crate) fn describe_reason(
         );
     }
     let (code, text) = match reason {
+        AttemptReason::ReaderDisabled => (
+            "RMB-READER-DISABLED",
+            "Reader is turned off. Enable it in Manager to ask a reading question.",
+        ),
         AttemptReason::NoSelection => ("RMB-NO-SELECTION", "No usable source selection was found."),
+        AttemptReason::UnclearRequest => (
+            "RMB-REQUEST-UNCLEAR",
+            "I couldn't tell what you wanted. Clarify your request on the source page and try again.",
+        ),
         AttemptReason::TranscriptionDisagreement => (
             "RMB-READ-UNCERTAIN",
             "The selected text could not be read reliably.",

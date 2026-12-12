@@ -1,7 +1,7 @@
 //! Late retained facts and uncertainty. Historical state never grants an effect.
 use super::*;
 use crate::storage::selection::{
-    RetainedCommit, SelectionPublication, SelectionToken, SelectionTransaction,
+    RetainedCommit, SelectedReadBudget, SelectionPublication, SelectionToken, SelectionTransaction,
 };
 use crate::storage::MAX_RECORD;
 use serde::{Deserialize, Serialize};
@@ -42,6 +42,188 @@ pub enum IntentUncertainty {
     VerifiedSubmitted,
     VerifiedNoEffect,
 }
+pub(super) const INSTALLED_FIRST_READER_READBACK: &str =
+    "installed-quiet-fresh-scene-exact-readback-v1";
+pub(crate) const STOCK_READER_ORIGIN: &str = "rm2-3.29-stock-saved-notebook-v1";
+pub(crate) const STOCK_READER_READBACK: &str = "rm2-3.29-stock-exact-scene-readback-v1";
+// This observation records the original write visit, not the foreground at save.
+pub(crate) const STOCK_SUBMITTED_READBACK: &str = "rm2-3.29-stock-submitted-scene-readback-v1";
+pub(crate) const STOCK_REUSED_PREWRITE: &str = "rm2-3.29-stock-reused-prewrite-v1";
+pub(crate) const STOCK_REUSED_READBACK: &str = "rm2-3.29-stock-reused-exact-readback-v1";
+
+pub(super) fn matches_reader_output_source(
+    binding: &BindingReceipt,
+    source: &SourceObservation,
+) -> bool {
+    source == &binding.source
+        || (binding.acquisition.is_inserted()
+            && binding.evidence_origin == STOCK_READER_ORIGIN
+            && source.evidence_procedure == STOCK_REUSED_PREWRITE
+            && source.document == binding.observed_document
+            && source.page == binding.observed_page
+            && source.capability_revision == binding.source.capability_revision
+            && source
+                .content_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest)
+            && source
+                .order_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest))
+}
+
+pub(super) fn installed_reader_origin(origin: &str) -> bool {
+    matches!(origin, "installed-native-guarded-v1" | STOCK_READER_ORIGIN)
+}
+
+fn installed_reader_readback(procedure: &str) -> bool {
+    matches!(
+        procedure,
+        INSTALLED_FIRST_READER_READBACK
+            | STOCK_READER_READBACK
+            | STOCK_REUSED_READBACK
+            | STOCK_SUBMITTED_READBACK
+    )
+}
+
+pub(super) fn matches_installed_first_readback(
+    binding: &BindingReceipt,
+    source: &SourceObservation,
+    saved: &SourceObservation,
+) -> bool {
+    if source.evidence_procedure == STOCK_REUSED_PREWRITE {
+        return matches_reader_output_source(binding, source)
+            && matches!(
+                saved.evidence_procedure.as_str(),
+                STOCK_REUSED_READBACK | STOCK_SUBMITTED_READBACK
+            )
+            && saved.document == source.document
+            && saved.page == source.page
+            && saved.session == source.session
+            && saved.visit == source.visit
+            && saved.order_revision == source.order_revision
+            && saved.capability_revision == source.capability_revision
+            && saved
+                .content_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest)
+            && saved.content_revision != source.content_revision;
+    }
+    let procedure_matches = match binding.evidence_origin.as_str() {
+        "installed-native-guarded-v1" => {
+            saved.evidence_procedure == INSTALLED_FIRST_READER_READBACK
+        }
+        STOCK_READER_ORIGIN => {
+            matches!(
+                saved.evidence_procedure.as_str(),
+                STOCK_READER_READBACK | STOCK_SUBMITTED_READBACK
+            ) && saved.order_revision.as_deref().is_some_and(|revision| {
+                serde_json::to_vec(&binding.observed_order)
+                    .is_ok_and(|order| digest(&order) == revision)
+            })
+        }
+        _ => false,
+    };
+    binding.acquisition.is_inserted()
+        && procedure_matches
+        && saved.document == binding.observed_document
+        && saved.page == binding.observed_page
+        && saved.session == binding.source.session
+        && saved.capability_revision == binding.source.capability_revision
+        && saved.content_revision.as_ref().is_some_and(|revision| {
+            crate::storage::valid_digest(revision) && revision != &binding.persisted_revision
+        })
+}
+
+// A selected save clears the original fence only with its own local Commit,
+// exact Pending predecessor and verified assistant revision in that closure.
+pub(super) fn installed_first_reader_settled(
+    store: &Store,
+    scope: &crate::storage::selection::SelectionScope,
+    original: &HistoricalIntent,
+    head: &Envelope,
+    outcome: &OutcomeFact,
+    mut reads: Option<&mut SelectedReadBudget>,
+) -> Result<bool> {
+    let Some(settlement) = outcome
+        .settlement
+        .as_ref()
+        .filter(|settlement| installed_reader_readback(&settlement.procedure))
+    else {
+        return Ok(false);
+    };
+    let intent = original
+        .receipt
+        .admitted_intent
+        .as_ref()
+        .context("original output intent absent")?;
+    let Some([binding_pin, completion_pin]) =
+        <&[IntentRecordRef; 2]>::try_from(settlement.evidence.as_slice()).ok()
+    else {
+        bail!("installed Reader save lacks its binding and completion");
+    };
+    ensure!(
+        head.actor_id == store.actor_id
+            && settlement.state == IntentSettlementState::VerifiedSubmitted
+            && installed_reader_origin(&settlement.origin)
+            && outcome.outcome == Outcome::Completed
+            && outcome.reason == AttemptReason::OutputPending
+            && outcome.id == pending::pending_id(intent.operation)
+            && intent.evidence.contains(binding_pin),
+        "installed Reader save does not settle this local output"
+    );
+    let publication = store
+        .selected_receipt_inner(scope, head.operation_id, reads.as_deref_mut())?
+        .context("installed Reader save publication absent")?;
+    ensure!(
+        publication.mutation == crate::storage::selection::SelectionMutation::Commit
+            && publication.previous_sha256.as_deref()
+                == Some(digest(&serde_json::to_vec(&original.transaction)?).as_str()),
+        "installed Reader save predecessor differs"
+    );
+    let projection = pinned(store, original, &publication.selected.records, reads)?;
+    let settled = projection.current_reference(Namespace::Conversation, outcome.id)?;
+    ensure!(
+        settled == pending::pin(head)?,
+        "installed Reader save fact differs"
+    );
+    let Record::Binding(binding) = projection.exact_reference(binding_pin)? else {
+        bail!("installed Reader save binding variant differs");
+    };
+    let Record::Turn(previous) = projection.exact_reference(&intent.turn_revision)? else {
+        bail!("installed Reader save original turn differs");
+    };
+    let Record::Turn(completed) = projection.exact_reference(completion_pin)? else {
+        bail!("installed Reader save completion variant differs");
+    };
+    let evidence = completed
+        .completion
+        .as_ref()
+        .context("installed Reader save omitted evidence")?;
+    ensure!(
+        projection.current_reference(Namespace::Conversation, intent.turn)? == *completion_pin
+            && previous.outcome == Outcome::ReconcileRequired
+            && completed.outcome == Outcome::Completed
+            && evidence.native_operation == intent.operation
+            && settlement.origin == binding.receipt.evidence_origin
+            && evidence.procedure == settlement.procedure
+            && matches_installed_first_readback(
+                &binding.receipt,
+                &intent.source,
+                &evidence.observation
+            ),
+        "installed Reader completion differs from its write"
+    );
+    let mut previous = previous.clone();
+    previous.outcome = Outcome::Completed;
+    previous.completion = completed.completion.clone();
+    ensure!(
+        previous == *completed,
+        "installed Reader saved answer changed"
+    );
+    Ok(true)
+}
+
 fn outcome(state: &IntentSettlementState) -> Outcome {
     match state {
         IntentSettlementState::Unknown => Outcome::ReconcileRequired,
@@ -49,7 +231,10 @@ fn outcome(state: &IntentSettlementState) -> Outcome {
         IntentSettlementState::VerifiedNoEffect => Outcome::Failed,
     }
 }
-fn fact(original: &HistoricalIntent, request: &RetainedSettlementRequest) -> Result<OutcomeFact> {
+pub(super) fn fact(
+    original: &HistoricalIntent,
+    request: &RetainedSettlementRequest,
+) -> Result<OutcomeFact> {
     let intent = original
         .receipt
         .admitted_intent
@@ -82,15 +267,20 @@ fn pinned(
     store: &Store,
     original: &HistoricalIntent,
     references: &[ObjectRef],
+    mut reads: Option<&mut SelectedReadBudget>,
 ) -> Result<SelectedDomainProjection> {
     let records = references
         .iter()
         .map(|reference| {
-            let bytes = store.read_object(reference)?;
+            let bytes = store.read_selected_proof_record(reference, reads.as_deref_mut())?;
             Ok(serde_json::from_slice::<Envelope>(&bytes)?)
         })
         .collect::<Result<Vec<_>>>()?;
-    let projection = SelectedDomainProjection::from_pinned_records(&records, references)?;
+    let projection = SelectedDomainProjection::from_mixed_records(
+        &records,
+        references,
+        &original.transaction.scope,
+    )?;
     projection.document_ownership()?;
     // Reject a substituted receipt even when other historical record IDs agree.
     ensure!(
@@ -104,6 +294,7 @@ fn current_fact(
     store: &Store,
     snapshot: &crate::storage::selection::SelectedSnapshot,
     original: &HistoricalIntent,
+    mut reads: Option<&mut SelectedReadBudget>,
 ) -> Result<(Envelope, OutcomeFact, Vec<ObjectRef>)> {
     ensure!(
         !snapshot
@@ -141,7 +332,7 @@ fn current_fact(
             refs.push(reference.clone());
         }
     }
-    let projection = pinned(store, original, &refs)?;
+    let projection = pinned(store, original, &refs, reads.as_deref_mut())?;
     let (head, Some(Record::OutcomeFact(fact))) = projection
         .head(Namespace::Conversation, id)
         .context("retained pending fact absent")?
@@ -174,10 +365,24 @@ fn current_fact(
                 "foreign verification cannot release local uncertainty"
             );
         }
+        if installed_first_reader_settled(
+            store,
+            snapshot.token.scope(),
+            original,
+            head,
+            fact,
+            reads.as_deref_mut(),
+        )? {
+            return Ok((head.clone(), fact.clone(), refs));
+        }
         let publication = store
-            .selected_receipt(snapshot.token.scope(), head.operation_id)?
+            .selected_receipt_inner(
+                snapshot.token.scope(),
+                head.operation_id,
+                reads.as_deref_mut(),
+            )?
             .context("retained settlement publication absent")?;
-        let reference = projection_reference(&projection, head, &refs, store)?;
+        let reference = projection_reference(&projection, head, &refs, store, reads)?;
         ensure!(
             publication.mutation == crate::storage::selection::SelectionMutation::Retained
                 && publication
@@ -200,9 +405,10 @@ fn projection_reference(
     envelope: &Envelope,
     refs: &[ObjectRef],
     store: &Store,
+    mut reads: Option<&mut SelectedReadBudget>,
 ) -> Result<IntentRecordRef> {
     for reference in refs {
-        let bytes = store.read_object(reference)?;
+        let bytes = store.read_selected_proof_record(reference, reads.as_deref_mut())?;
         let item: Envelope = serde_json::from_slice(&bytes)?;
         if item.revision_id == envelope.revision_id {
             let pin = IntentRecordRef {
@@ -253,8 +459,12 @@ impl SelectedAdmission {
                 admission::recover_original(store, self.scope(), request.original_operation)?
                     .context("original intent absent")?;
             let expected_fact = fact(&original, &request)?;
-            let original_projection =
-                pinned(store, &original, &original.transaction.selected.records)?;
+            let original_projection = pinned(
+                store,
+                &original,
+                &original.transaction.selected.records,
+                None,
+            )?;
             for reference in &request.evidence {
                 ensure!(
                     selected::conversation_id(original_projection.exact_reference(reference)?)
@@ -321,7 +531,7 @@ impl SelectedAdmission {
                 snapshot.token == *accepted,
                 "retained selection stale or replaced"
             );
-            let (prior, previous_fact, _) = current_fact(store, &snapshot, &original)?;
+            let (prior, previous_fact, _) = current_fact(store, &snapshot, &original, None)?;
             ensure!(
                 previous_fact
                     .settlement
@@ -388,7 +598,16 @@ pub(super) fn retained_uncertainty_in_store(
     snapshot: &crate::storage::selection::SelectedSnapshot,
     original: &HistoricalIntent,
 ) -> Result<IntentUncertainty> {
-    let (_, fact, _) = current_fact(store, snapshot, original)?;
+    retained_uncertainty_with_reads(store, snapshot, original, None)
+}
+
+pub(super) fn retained_uncertainty_with_reads(
+    store: &Store,
+    snapshot: &crate::storage::selection::SelectedSnapshot,
+    original: &HistoricalIntent,
+    reads: Option<&mut SelectedReadBudget>,
+) -> Result<IntentUncertainty> {
+    let (_, fact, _) = current_fact(store, snapshot, original, reads)?;
     Ok(match fact.settlement.map(|s| s.state) {
         None | Some(IntentSettlementState::Unknown) => IntentUncertainty::Unresolved,
         Some(IntentSettlementState::VerifiedSubmitted) => IntentUncertainty::VerifiedSubmitted,
@@ -467,6 +686,7 @@ mod tests {
                 operation: envelope.operation_id,
                 outcome: Outcome::ReconcileRequired,
                 attempt: None,
+                capacities: None,
             }))
             .unwrap();
             let pin = pending::pin(&envelope).unwrap();
@@ -835,7 +1055,7 @@ mod tests {
             .selected_snapshot(handle.scope(), MAX_ITEMS)
             .unwrap()
             .unwrap();
-        let (prior, _, _) = current_fact(&store, &snapshot, &original).unwrap();
+        let (prior, _, _) = current_fact(&store, &snapshot, &original, None).unwrap();
         let envelope = Envelope {
             envelope_version: FORMAT,
             namespace: Namespace::Conversation,

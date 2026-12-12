@@ -1,6 +1,8 @@
 //! Atomic historical association facts, never current native effect permission.
 use super::{BindingAcquisition, BindingReceipt, IncompleteStore, Ledger, Record};
 use crate::storage::{Kind, Namespace, Uuid, MAX_ITEMS};
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+use anyhow::Context;
 use anyhow::{ensure, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,10 +24,15 @@ pub enum HistoricalPageAssociationUnresolved {
 pub struct HistoricalPageAssociation {
     root_revision: Uuid,
     binding_revision: Uuid,
+    authored_here: bool,
     receipt: BindingReceipt,
 }
 
 impl BindingReceipt {
+    pub(crate) fn matches_resident_producer(&self, adapter: &str, profile: &str) -> bool {
+        self.adapter_fingerprint == adapter && self.source.capability_revision == profile
+    }
+
     /// An installed source and its answer can stay adjacent across visits even
     /// when other pages change. The caller still verifies the live visit and order.
     pub(crate) fn matches_resident_placement(
@@ -74,6 +81,24 @@ impl HistoricalPageAssociation {
     pub fn receipt(&self) -> &BindingReceipt {
         &self.receipt
     }
+
+    pub(crate) fn locally_installed(&self) -> bool {
+        self.authored_here && self.uses_installed_reader_source()
+    }
+
+    pub(crate) fn uses_installed_reader_source(&self) -> bool {
+        cfg!(all(
+            target_os = "linux",
+            feature = "installed-resident-output"
+        )) && self.receipt.evidence_origin == "installed-native-guarded-v1"
+    }
+
+    pub(crate) fn uses_bound_followup_source(&self) -> bool {
+        cfg!(all(
+            target_os = "linux",
+            feature = "installed-resident-output"
+        )) && super::settlement::installed_reader_origin(&self.receipt.evidence_origin)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,7 +107,176 @@ pub enum HistoricalPageAssociationInspection {
     Unresolved(HistoricalPageAssociationUnresolved),
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) struct RetainedInstalledBinding {
+    pub(crate) receipt: BindingReceipt,
+    pub(crate) replacement_restored: bool,
+}
+
 impl Ledger {
+    /// Acknowledged binding history survives logical history removal.
+    /// This read supplies no current page association or conversation context.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn retained_installed_binding(
+        &self,
+        conversation: Uuid,
+    ) -> Result<Option<RetainedInstalledBinding>> {
+        self.retained_binding_from(conversation, "installed-native-guarded-v1")
+    }
+
+    /// Resolve a local stock append journal to the exact acknowledged binding,
+    /// including after the user explicitly removed the old conversation.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn retained_stock_append(&self, operation: Uuid) -> Result<BindingReceipt> {
+        let record = self
+            .store
+            .value(Namespace::Conversation, Self::receipt_id(operation))?
+            .context("stock append has no binding acknowledgment")?;
+        let Record::Receipt(applied) = Self::decode(&record)? else {
+            anyhow::bail!("stock append acknowledgment is invalid");
+        };
+        ensure!(
+            record.actor_id == self.store.actor_id && applied.acknowledgment.operation == operation,
+            "stock append acknowledgment belongs to a different operation or actor"
+        );
+        let retained = self
+            .retained_binding_from(
+                applied.acknowledgment.conversation,
+                crate::device::stock_reader::PROCEDURE,
+            )?
+            .context("stock append binding is missing")?;
+        ensure!(
+            !retained.replacement_restored && retained.receipt.operation == operation,
+            "retained page binding does not match the local stock append"
+        );
+        Ok(retained.receipt)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn retained_binding_from(
+        &self,
+        conversation: Uuid,
+        origin: &str,
+    ) -> Result<Option<RetainedInstalledBinding>> {
+        self.complete_store()?;
+        let identity = conversation.to_string();
+        let retained =
+            self.store
+                .snapshot_revisions_matching(&[Namespace::Conversation], 2, |record| {
+                    record.payload["record_kind"] == "binding"
+                        && record.payload["record"]["conversation"] == identity
+                })?;
+        let original = match retained.as_slice() {
+            [] => return Ok(None),
+            [original] => original,
+            _ => anyhow::bail!("multiple retained conversation bindings"),
+        };
+        let Record::Binding(binding) = Self::decode(original)? else {
+            anyhow::bail!("retained binding variant mismatch");
+        };
+        let receipt = binding.receipt;
+        Self::validate_binding_receipt(&receipt)?;
+        let replacement_restored = original.actor_id != self.store.actor_id;
+        ensure!(
+            (!replacement_restored
+                || self
+                    .store
+                    .is_replacement_restored_revision(original.revision_id)?)
+                && receipt.evidence_origin == origin
+                && receipt.conversation == conversation
+                && binding.id == Self::binding_id(receipt.observed_document, receipt.observed_page)
+                && original.record_id == binding.id,
+            "retained binding lacks exact local or replacement-restored installed evidence"
+        );
+        let applied = self
+            .replay(receipt.operation, &Self::fingerprint(&("bind", &receipt))?)?
+            .context("retained binding has no original acknowledgment")?;
+        ensure!(
+            applied.historical.conversation == conversation
+                && applied.historical.binding == Some(binding.id)
+                && applied.historical.records.contains(&binding.id),
+            "retained binding acknowledgment belongs to another page"
+        );
+        match (
+            applied.current_root.as_slice(),
+            applied.current_binding.as_slice(),
+        ) {
+            ([root], [head])
+                if root.kind == Kind::Tombstone
+                    && head.kind == Kind::Tombstone
+                    && head.parents == [original.revision_id].into_iter().collect() => {}
+            ([root], [head])
+                if root.kind == Kind::Value && head.revision_id == original.revision_id =>
+            {
+                ensure!(
+                    matches!(Self::decode(root)?, Record::Root(root)
+                        if root.id == conversation && root.binding == Some(binding.id)),
+                    "retained binding root changed"
+                );
+            }
+            _ => anyhow::bail!("retained binding heads are unresolved"),
+        }
+        Ok(Some(RetainedInstalledBinding {
+            receipt,
+            replacement_restored,
+        }))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn notebook_page_associations(
+        &self,
+        document: Uuid,
+        pages: &[Uuid],
+        mut progress: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<HistoricalPageAssociation>> {
+        use std::collections::{BTreeMap, BTreeSet};
+        let ids: BTreeMap<_, _> = pages
+            .iter()
+            .map(|&page| (Self::binding_id(document, page), page))
+            .collect();
+        let (unavailable_commits, heads) = self.store.snapshot_heads_matching_with_status(
+            &[Namespace::Conversation],
+            MAX_ITEMS,
+            |head| ids.contains_key(&head.record_id),
+        )?;
+        if unavailable_commits != 0 {
+            return Err(IncompleteStore {
+                unavailable_commits,
+            }
+            .into());
+        }
+        let mut seen = BTreeSet::new();
+        let mut associations = Vec::new();
+        for head in heads {
+            progress()?;
+            ensure!(
+                seen.insert(head.record_id) && head.kind != Kind::Tombstone,
+                "Notebook Buddy ownership is unresolved"
+            );
+            let Record::Binding(binding) = Self::decode(&head)? else {
+                anyhow::bail!("Notebook ownership key does not contain a binding");
+            };
+            ensure!(
+                binding.receipt.evidence_origin == "installed-native-guarded-v1",
+                "Notebook Buddy ownership lacks installed evidence"
+            );
+            let Some(&page) = ids.get(&head.record_id) else {
+                anyhow::bail!("Notebook ownership key is outside the observed order");
+            };
+            let HistoricalPageAssociationInspection::HistoricalCandidate(association) =
+                self.inspect_page_association(binding.conversation, document, page)?
+            else {
+                anyhow::bail!("Notebook Buddy binding cannot be established");
+            };
+            ensure!(
+                association.binding_revision() == head.revision_id,
+                "Notebook Buddy ownership changed"
+            );
+            associations.push(*association);
+        }
+        Ok(associations)
+    }
+
     /// Read current stored heads once; matching IDs do not establish live state.
     pub fn inspect_page_association(
         &self,
@@ -178,6 +372,7 @@ impl Ledger {
         Ok(HistoricalCandidate(Box::new(HistoricalPageAssociation {
             root_revision: roots[0].revision_id,
             binding_revision: bindings[0].revision_id,
+            authored_here: bindings[0].actor_id == self.store.actor_id,
             receipt: binding.receipt,
         })))
     }

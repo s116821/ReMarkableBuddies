@@ -90,10 +90,92 @@ impl NormalizedTextSource {
     }
 }
 
+/// Typed regional provenance stays outside the legacy schema-2 wire shape.
+#[derive(Clone)]
+pub(crate) struct WriterSource {
+    pub normalized: NormalizedTextSource,
+    pub region: Option<target::RegionSource>,
+}
+impl Serialize for WriterSource {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match &self.region {
+            Some(region) => region.serialize(serializer),
+            None => self.normalized.serialize(serializer),
+        }
+    }
+}
+impl std::ops::Deref for WriterSource {
+    type Target = NormalizedTextSource;
+    fn deref(&self) -> &Self::Target {
+        &self.normalized
+    }
+}
+impl WriterSource {
+    pub(crate) fn ordinary(normalized: NormalizedTextSource) -> Self {
+        Self {
+            normalized,
+            region: None,
+        }
+    }
+    pub(crate) fn decode(record: Record) -> Result<Self> {
+        match record {
+            Record::NormalizedText(v) => Ok(Self::ordinary(*v)),
+            Record::RegionSource(v) => {
+                v.validate()?;
+                Ok(Self {
+                    normalized: v.normalized.clone(),
+                    region: Some(*v),
+                })
+            }
+            _ => bail!("not a Writer source"),
+        }
+    }
+    fn record(&self) -> Record {
+        match &self.region {
+            Some(v) => Record::RegionSource(Box::new(v.clone())),
+            None => Record::NormalizedText(Box::new(self.normalized.clone())),
+        }
+    }
+    pub(crate) fn scope(&self) -> String {
+        if self.document.extractor_revision == crate::writer::CONVERSATION_SOURCE {
+            return format!("conversation:{}", self.conversation);
+        }
+        if let Some(region) = self
+            .region
+            .as_ref()
+            .and_then(|r| r.installed_region.as_ref())
+        {
+            return region.scope();
+        }
+        format!(
+            "normalized-document:{}:{}",
+            self.document.document,
+            if let Some(region) = &self.region {
+                format!("target:{}", region.target.record)
+            } else {
+                match self.selection {
+                    TextScope::Page { page } => format!("page:{page}"),
+                    TextScope::SuppliedNotebook => "supplied-notebook".into(),
+                }
+            }
+        )
+    }
+}
+
 pub(crate) struct WriterPreparation {
     pub fresh: bool,
     pub root: ExpectedHeads,
     pub guards: Vec<Envelope>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WriterUser<'a> {
+    Fresh,
+    Regional(&'a Turn),
+    Composer(&'a SubmittedUser),
 }
 
 impl Ledger {
@@ -128,6 +210,113 @@ impl Ledger {
                     .all(|guard| current(guard.namespace, guard.record_id) == guard.parents),
         )
     }
+    /// Resolve the captured stock request and append its reply in one revision of the conversation.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn settle_stock_writer_capture(
+        &self,
+        conversation: Uuid,
+        exchange: Uuid,
+        expected: ExpectedHeads,
+        request: &str,
+        clarification: Option<&str>,
+        now: u64,
+    ) -> Result<()> {
+        crate::writer::validate_request(request)?;
+        let (_, root) = self.live_root(conversation, Some(&expected))?;
+        let evidence = crate::writer::stage(exchange, "source-evidence");
+        let saved = self
+            .store
+            .value(Namespace::Source, evidence)?
+            .context("stock Writer original absent")?;
+        let Record::Source(image) = Self::decode(&saved)? else {
+            bail!("stock Writer original is not image evidence")
+        };
+        let id = image.turn;
+        let circled = id == crate::writer::stage(exchange, "user");
+        ensure!(
+            image.conversation == conversation
+                && (circled || id == crate::writer::stage(exchange, "source-capture")),
+            "stock Writer original belongs to another submission"
+        );
+        let head = self
+            .store
+            .value(Namespace::Conversation, id)?
+            .context("stock Writer capture absent")?;
+        let Record::Turn(mut user) = Self::decode(&head)? else {
+            bail!("stock Writer capture is not a turn")
+        };
+        ensure!(
+            root.binding.is_some()
+                && user.id == id
+                && user.conversation == conversation
+                && user.exchange == exchange
+                && user.role == Role::User
+                && user.mode == Mode::Writer
+                && (user.outcome == Outcome::Prepared
+                    || (circled
+                        && clarification.is_none()
+                        && user.outcome == Outcome::Interpreted
+                        && user.text.as_deref() == Some(request)))
+                && user.sources == [evidence],
+            "stock Writer capture is no longer pending"
+        );
+        user.updated_ms = now;
+        user.text = Some(request.into());
+        let operation = crate::writer::stage(exchange, "stock-writer-feedback");
+        let fingerprint = Self::fingerprint(&(operation, &expected, request, clarification))?;
+        let reply = if let Some(message) = clarification {
+            user.outcome = Outcome::Interpreted;
+            Turn {
+                id: crate::writer::stage(exchange, "clarification"),
+                role: Role::Assistant,
+                outcome: Outcome::Clarification,
+                text: Some(message.into()),
+                sequence: 0,
+                sources: vec![],
+                created_ms: now,
+                ..user.clone()
+            }
+        } else {
+            user.outcome = Outcome::Failed;
+            crate::conversation_feedback::opened_failure_reply(&user, &AttemptReason::RequestFailed)
+        };
+        Self::validate_turn(&user)?;
+        Self::validate_append_input(&reply, &[])?;
+        let mut batch = self.prepare_append(expected, reply, vec![], root)?;
+        batch.records.push(self.envelope(
+            Namespace::Conversation,
+            id,
+            ExpectedHeads([head.revision_id].into()),
+            Record::Turn(user),
+            vec![],
+        )?);
+        if clarification.is_none() {
+            let fact_id = Self::attempt_outcome_id(operation);
+            batch.records.push(self.envelope(
+                Namespace::Conversation,
+                fact_id,
+                ExpectedHeads::default(),
+                Record::OutcomeFact(OutcomeFact {
+                    id: fact_id,
+                    conversation,
+                    turn: id,
+                    outcome: Outcome::Failed,
+                    reason: AttemptReason::RequestFailed,
+                    settlement: None,
+                }),
+                vec![],
+            )?);
+        }
+        self.publish(
+            operation,
+            fingerprint,
+            batch.root,
+            batch.records,
+            batch.binding,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn writer_turn(&self, id: Uuid, conversation: Uuid) -> Result<Turn> {
         self.live_root(conversation, None)?;
         let e = self
@@ -148,10 +337,14 @@ impl Ledger {
         operation: Uuid,
         expected: ExpectedHeads,
         mut turn: Turn,
-        source: NormalizedTextSource,
+        source: WriterSource,
         selected: Option<Turn>,
+        accepted: WriterUser<'_>,
     ) -> Result<WriterPreparation> {
         source.validate()?;
+        if let Some(region) = &source.region {
+            region.validate()?;
+        }
         Self::validate_turn(&turn)?;
         ensure!(
             turn.role == Role::User
@@ -162,13 +355,36 @@ impl Ledger {
                 && turn.conversation == source.conversation,
             "invalid Writer preparation"
         );
-        let fingerprint = Self::fingerprint(&(
-            "prepare-writer-v1",
-            &turn,
-            &source,
-            selected.as_ref().map(|draft| draft.id),
-        ))?;
-        if let Some(prior) = self.replay(operation, &fingerprint)? {
+        let publication = match accepted {
+            WriterUser::Composer(_) => crate::writer::stage(operation, "prepare-composer-writer"),
+            _ => operation,
+        };
+        let fingerprint = match accepted {
+            WriterUser::Regional(accepted) => {
+                Self::fingerprint(&("prepare-fresh-regional-writer-v1", &turn, &source, accepted))?
+            }
+            WriterUser::Composer(accepted) if selected.is_some() => Self::fingerprint(&(
+                "prepare-composer-writer-refinement-v1",
+                accepted.turn_revision(),
+                &turn,
+                &source,
+            ))?,
+            WriterUser::Composer(accepted) => Self::fingerprint(&(
+                "prepare-composer-writer-v1",
+                accepted.turn_revision(),
+                &source,
+            ))?,
+            WriterUser::Fresh => Self::fingerprint(&(
+                "prepare-writer-v1",
+                &turn,
+                &source,
+                selected.as_ref().map(|draft| draft.id),
+            ))?,
+        };
+        if let WriterUser::Composer(submitted) = accepted {
+            submitted.check_current(self)?;
+        }
+        if let Some(prior) = self.replay(publication, &fingerprint)? {
             return Ok(WriterPreparation {
                 fresh: false,
                 root: ExpectedHeads(BTreeSet::from([prior.historical.applied_root_revision])),
@@ -176,14 +392,75 @@ impl Ledger {
             });
         }
         let (_, mut root) = self.live_root(turn.conversation, Some(&expected))?;
-        // As with allocated sequence, publication time is assigned only after
-        // replay comparison; retry fingerprints keep their stable input shape.
-        turn.created_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
-        turn.updated_ms = turn.created_ms;
+        let prior_user = if let WriterUser::Regional(accepted) = accepted {
+            let region = source
+                .region
+                .as_ref()
+                .context("fresh regional source absent")?;
+            let current = self
+                .store
+                .value(Namespace::Conversation, accepted.id)?
+                .context("fresh regional Writer request absent")?;
+            let Record::Turn(saved) = Self::decode(&current)? else {
+                anyhow::bail!("fresh regional Writer request kind differs");
+            };
+            ensure!(
+                &saved == accepted
+                    && saved.id == turn.id
+                    && saved.conversation == turn.conversation
+                    && saved.exchange == turn.exchange
+                    && saved.role == turn.role
+                    && saved.mode == turn.mode
+                    && saved.outcome == turn.outcome
+                    && saved.text == turn.text
+                    && saved.sources.len() == 1
+                    && saved.correction_of.is_none()
+                    && selected.is_none()
+                    && self.current_target_reference(turn.conversation)?.as_ref()
+                        == Some(&region.target),
+                "fresh regional Writer request changed"
+            );
+            turn = saved;
+            turn.sources.push(source.id);
+            Some(ExpectedHeads(BTreeSet::from([current.revision_id])))
+        } else if let WriterUser::Composer(submitted) = accepted {
+            let saved = submitted.turn();
+            SubmittedUser::require_reader(saved)?;
+            let (submitted_root, submitted_user) = submitted.heads();
+            let exact_source = if let Some(prior) = &selected {
+                prior.sequence < saved.sequence && turn.correction_of == Some(prior.id)
+            } else {
+                source.region.is_none() && source.turn == saved.id
+            };
+            ensure!(
+                expected == submitted_root
+                    && exact_source
+                    && saved.id == turn.id
+                    && saved.exchange == operation
+                    && saved.conversation == turn.conversation
+                    && saved.text == turn.text
+                    && submitted
+                        .composer_visit()
+                        .is_some_and(|(document, page, _)| {
+                            source.document.document == document
+                                && root.binding == Some(Self::binding_id(document, page))
+                        }),
+                "composer Writer request changed"
+            );
+            turn.sequence = saved.sequence;
+            turn.created_ms = saved.created_ms;
+            turn.updated_ms = saved.updated_ms;
+            Some(submitted_user)
+        } else {
+            // Publication time is assigned after replay comparison.
+            turn.created_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            turn.updated_ms = turn.created_ms;
+            None
+        };
         let mut records = Vec::new();
         let source_parents = if source.turn == turn.id {
             ExpectedHeads::default()
@@ -193,7 +470,8 @@ impl Ledger {
                 .value(Namespace::Source, source.id)?
                 .context("source absent")?;
             ensure!(
-                matches!(Self::decode(&current)?, Record::NormalizedText(old) if *old == source),
+                serde_json::to_vec(&WriterSource::decode(Self::decode(&current)?)?)?
+                    == serde_json::to_vec(&source)?,
                 "source changed"
             );
             ExpectedHeads(BTreeSet::from([current.revision_id]))
@@ -202,8 +480,8 @@ impl Ledger {
             Namespace::Source,
             source.id,
             source_parents,
-            Record::NormalizedText(Box::new(source.clone())),
-            vec![],
+            source.record(),
+            source.region.as_ref().map_or_else(Vec::new, |r| r.media()),
         )?);
         if let Some(selected) = selected {
             let id = selected.id;
@@ -228,12 +506,32 @@ impl Ledger {
             )?);
         }
         self.validate_correction_target(&turn)?;
-        turn.sequence = root.next_sequence;
-        root.next_sequence = root
-            .next_sequence
-            .checked_add(1)
-            .context("sequence exhausted")?;
-        root.updated_ms = turn.updated_ms;
+        if prior_user.is_none() {
+            turn.sequence = root.next_sequence;
+            root.next_sequence = root
+                .next_sequence
+                .checked_add(1)
+                .context("sequence exhausted")?;
+            root.updated_ms = turn.updated_ms;
+        }
+        if let Some(region) = source.region.as_ref().filter(|_| prior_user.is_none()) {
+            let used = target::TargetUse {
+                id: target::TargetUse::id(turn.id),
+                conversation: turn.conversation,
+                turn: turn.id,
+                action: target::Action::Inherit,
+                target: Some(region.target.clone()),
+                about: None,
+                inline_body_sha256: None,
+            };
+            records.push(self.envelope(
+                Namespace::Conversation,
+                used.id,
+                ExpectedHeads::default(),
+                Record::TargetUse(Box::new(used)),
+                vec![],
+            )?);
+        }
         let guards = records
             .iter()
             .map(|e| {
@@ -247,7 +545,7 @@ impl Ledger {
         records.push(self.envelope(
             Namespace::Conversation,
             turn.id,
-            ExpectedHeads::default(),
+            prior_user.unwrap_or_default(),
             Record::Turn(turn),
             vec![],
         )?);
@@ -261,7 +559,7 @@ impl Ledger {
         )?;
         let root_heads = ExpectedHeads(BTreeSet::from([root_envelope.revision_id]));
         let (_, fresh) =
-            self.publish_observed(operation, fingerprint, root_envelope, records, binding)?;
+            self.publish_observed(publication, fingerprint, root_envelope, records, binding)?;
         Ok(WriterPreparation {
             fresh,
             root: root_heads,

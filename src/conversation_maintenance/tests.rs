@@ -264,38 +264,49 @@ pub(crate) fn assert_installed_orphan_cleanup(
 
     let profile = Uuid::new_v4();
     let other = Uuid::new_v4();
-    let value = "Retained arithmetic fact";
+    let removed_value = "Arithmetic fact from the deleted conversation";
+    let independent_value = "Arithmetic fact from a separate conversation";
     let query = memory::Query::new("arithmetic".into(), 10);
     let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone())?));
     let old_history = ledger.inspect(conversation, false)?;
     ledger.create(other, Uuid::new_v4(), 1)?;
+    ledger.append(
+        Uuid::new_v4(),
+        ledger.expected(Namespace::Conversation, other)?,
+        user(other, Uuid::new_v4()),
+        vec![],
+    )?;
+    let other_history = ledger.inspect(other, false)?;
     let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
-    memory.put(memory::Mutation {
-        operation: Uuid::new_v4(),
-        expected: Default::default(),
-        fact: memory::Fact {
-            key: memory::Key {
-                profile,
-                scope: memory::Scope::Global,
-                fact: Uuid::new_v4(),
+    for (owner, value) in [(conversation, removed_value), (other, independent_value)] {
+        memory.put(memory::Mutation {
+            operation: Uuid::new_v4(),
+            expected: Default::default(),
+            fact: memory::Fact {
+                key: memory::Key {
+                    profile,
+                    scope: memory::Scope::Global,
+                    fact: Uuid::new_v4(),
+                },
+                claim: memory::canonical_claim(value)?,
+                value: value.into(),
+                subject: "arithmetic".into(),
+                tags: vec![],
+                provenance: memory::Provenance {
+                    basis: memory::Basis::UserConfirmed,
+                    description: "Fixture assertion".into(),
+                    conversation: Some(owner),
+                    turn: None,
+                    source: None,
+                },
+                confidence_basis_points: 9000,
+                observed_ms: 1,
+                expires_ms: None,
             },
-            claim: "arithmetic fact".into(),
-            value: value.into(),
-            subject: "arithmetic".into(),
-            tags: vec![],
-            provenance: memory::Provenance {
-                basis: memory::Basis::UserConfirmed,
-                description: "Fixture assertion".into(),
-                conversation: Some(conversation),
-                turn: None,
-                source: None,
-            },
-            confidence_basis_points: 9000,
-            observed_ms: 1,
-            expires_ms: None,
-        },
-    })?;
-    assert!(memory.query_for_reader(&query)?.encoded()?.contains(value));
+        })?;
+    }
+    let before = memory.query_for_reader(&query)?.encoded()?;
+    assert!(before.contains(removed_value) && before.contains(independent_value));
     drop((memory, ledger));
 
     let mut inventory = Vec::new();
@@ -329,7 +340,9 @@ pub(crate) fn assert_installed_orphan_cleanup(
         drop(report);
         let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone())?));
         assert_eq!(ledger.inspect(conversation, false)?, old_history);
-        assert!(!ledger.inspect(other, false)?.is_empty());
+        assert_eq!(ledger.inspect(other, false)?, other_history);
+        let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
+        assert_eq!(memory.query_for_reader(&query)?.encoded()?, before);
         return Ok(());
     }
     assert_eq!(
@@ -368,8 +381,9 @@ pub(crate) fn assert_installed_orphan_cleanup(
     }
     let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone())?));
     assert_eq!(ledger.inspect(conversation, false)?, old_history);
+    assert_eq!(ledger.inspect(other, false)?, other_history);
     let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
-    assert!(memory.query_for_reader(&query)?.encoded()?.contains(value));
+    assert_eq!(memory.query_for_reader(&query)?.encoded()?, before);
     drop((memory, ledger));
 
     let native_before = f.state();
@@ -399,9 +413,10 @@ pub(crate) fn assert_installed_orphan_cleanup(
     drop(status);
     let ledger = Ledger::new(Arc::new(Store::open(f.paths.clone())?));
     assert!(Ledger::has_deleted_root(ledger.store(), conversation)?);
-    assert!(!ledger.inspect(other, false)?.is_empty());
+    assert_eq!(ledger.inspect(other, false)?, other_history);
     let memory = memory::LocalMemory::new_local(ledger.store().clone(), profile)?;
-    assert!(!memory.query_for_reader(&query)?.encoded()?.contains(value));
+    let after = memory.query_for_reader(&query)?.encoded()?;
+    assert!(!after.contains(removed_value) && after.contains(independent_value));
     assert_eq!(f.state(), native_before);
     Ok(())
 }
@@ -899,6 +914,7 @@ fn completed_export_associations_are_retained_and_unsettled_exports_refuse() {
                     operation,
                     outcome: outcome.clone(),
                     attempt: None,
+                    capacities: None,
                 },
             )
             .unwrap();
@@ -1283,6 +1299,7 @@ fn synthetic_used_image_survives_logical_deletion_byte_exact() {
         turn: u.id,
         image: image.clone(),
         observation: observation(),
+        stock_page_order: None,
         width: dimensions.0,
         height: dimensions.1,
         purpose: "synthetic overview".into(),
@@ -1618,6 +1635,7 @@ fn populated_variant(f: &Fixture, variant: &str) -> (Uuid, Uuid) {
             turn: u.id,
             image,
             observation: observation(),
+            stock_page_order: None,
             width: 2,
             height: 3,
             purpose: "synthetic variant".into(),

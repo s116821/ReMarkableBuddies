@@ -33,26 +33,30 @@ pub struct Keyboard {
 #[cfg(target_os = "linux")]
 impl Keyboard {
     pub fn new(no_draw: bool, no_draw_progress: bool) -> Self {
+        Self::try_new(no_draw, no_draw_progress).expect("create virtual keyboard")
+    }
+
+    pub(crate) fn try_new(no_draw: bool, no_draw_progress: bool) -> Result<Self> {
         let device = if no_draw {
             None
         } else {
-            Some(Self::create_virtual_device())
+            Some(Self::create_virtual_device()?)
         };
 
         let rm2_keyboard = matches!(
             super::DeviceModel::detect(),
             super::DeviceModel::Remarkable2
         );
-        Self {
+        Ok(Self {
             device,
             rm2_keyboard,
             key_map: Self::create_key_map(rm2_keyboard),
             progress_count: 0,
             no_draw_progress,
-        }
+        })
     }
 
-    fn create_virtual_device() -> evdev::uinput::VirtualDevice {
+    fn create_virtual_device() -> Result<evdev::uinput::VirtualDevice> {
         debug!("Creating virtual keyboard");
         let mut keys = AttributeSet::<EvdevKey>::new();
 
@@ -116,17 +120,19 @@ impl Keyboard {
         keys.insert(EvdevKey::KEY_ESC);
         keys.insert(EvdevKey::KEY_LEFT);
         keys.insert(EvdevKey::KEY_UP);
+        #[cfg(feature = "installed-resident-output")]
+        {
+            keys.insert(EvdevKey::KEY_HOME);
+            keys.insert(EvdevKey::KEY_RIGHT);
+        }
 
         keys.insert(EvdevKey::KEY_LEFTCTRL);
         keys.insert(EvdevKey::KEY_LEFTALT);
 
-        VirtualDevice::builder()
-            .unwrap()
+        Ok(VirtualDevice::builder()?
             .name("Virtual Keyboard")
-            .with_keys(&keys)
-            .unwrap()
-            .build()
-            .unwrap()
+            .with_keys(&keys)?
+            .build()?)
     }
 
     fn create_key_map(rm2_keyboard: bool) -> HashMap<char, (EvdevKey, bool)> {
@@ -274,6 +280,11 @@ impl Keyboard {
         ] {
             keys.insert(key.code());
         }
+        #[cfg(feature = "installed-resident-output")]
+        {
+            keys.insert(EvdevKey::KEY_HOME.code());
+            keys.insert(EvdevKey::KEY_RIGHT.code());
+        }
         let events = keys
             .into_iter()
             .map(|code| InputEvent::new(EvdevEventType::KEY.0, code, 0))
@@ -285,85 +296,117 @@ impl Keyboard {
     }
 
     pub fn string_to_keypresses(&mut self, input: &str) -> Result<()> {
-        if let Some(device) = &mut self.device {
-            // make sure we are synced before we start; this might be paranoia
-            device.emit(&[InputEvent::new(EvdevEventType::SYNCHRONIZATION.0, 0, 0)])?;
-            thread::sleep(time::Duration::from_millis(10));
-
+        if self.device.is_some() {
+            self.start_keypresses()?;
             for c in input.chars() {
-                if let Some(&(key, shift)) = self.key_map.get(&c) {
-                    if self.rm2_keyboard && c == '^' {
-                        // Inline xochitl composition can anchor the dead key
-                        // before a still-pending preceding character. Let that
-                        // character commit before starting caret composition.
-                        thread::sleep(time::Duration::from_millis(50));
-                    }
-                    // Firmware 3.28 maps the equals sign through Alt+Shift.
-                    if self.rm2_keyboard && c == '=' {
-                        device.emit(&[InputEvent::new(
-                            EvdevEventType::KEY.0,
-                            EvdevKey::KEY_LEFTALT.code(),
-                            1,
-                        )])?;
-                    }
-                    if shift {
-                        // Press Shift
-                        device.emit(&[InputEvent::new(
-                            EvdevEventType::KEY.0,
-                            EvdevKey::KEY_LEFTSHIFT.code(),
-                            1,
-                        )])?;
-                    }
-
-                    thread::sleep(time::Duration::from_millis(10));
-                    // Press key
-                    device.emit(&[InputEvent::new(EvdevEventType::KEY.0, key.code(), 1)])?;
-
-                    thread::sleep(time::Duration::from_millis(10));
-                    // Release key
-                    device.emit(&[InputEvent::new(EvdevEventType::KEY.0, key.code(), 0)])?;
-
-                    thread::sleep(time::Duration::from_millis(10));
-                    if shift {
-                        // Release Shift
-                        device.emit(&[InputEvent::new(
-                            EvdevEventType::KEY.0,
-                            EvdevKey::KEY_LEFTSHIFT.code(),
-                            0,
-                        )])?;
-                    }
-
-                    if self.rm2_keyboard && c == '=' {
-                        device.emit(&[InputEvent::new(
-                            EvdevEventType::KEY.0,
-                            EvdevKey::KEY_LEFTALT.code(),
-                            0,
-                        )])?;
-                    }
-                    if self.rm2_keyboard && c == '^' {
-                        // RM2 treats Shift+6 as a dead superscript key. Space
-                        // commits a literal caret instead of consuming the next
-                        // exponent character (e.g. turning ^-11 into superscript
-                        // minus followed by baseline 11).
-                        thread::sleep(time::Duration::from_millis(10));
-                        device.emit(&[InputEvent::new(
-                            EvdevEventType::KEY.0,
-                            EvdevKey::KEY_SPACE.code(),
-                            1,
-                        )])?;
-                        device.emit(&[InputEvent::new(
-                            EvdevEventType::KEY.0,
-                            EvdevKey::KEY_SPACE.code(),
-                            0,
-                        )])?;
-                        thread::sleep(time::Duration::from_millis(50));
-                    }
-                    // Sync event
-                    device.emit(&[InputEvent::new(EvdevEventType::SYNCHRONIZATION.0, 0, 0)])?;
-                    thread::sleep(time::Duration::from_millis(10));
-                }
+                self.character_to_keypresses(c, false)?;
             }
         }
+        Ok(())
+    }
+
+    pub(crate) fn start_keypresses(&mut self) -> Result<()> {
+        if let Some(device) = &mut self.device {
+            device.emit(&[InputEvent::new(EvdevEventType::SYNCHRONIZATION.0, 0, 0)])?;
+            thread::sleep(time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn character_to_keypresses(&mut self, c: char, installed_text: bool) -> Result<()> {
+        let (Some(device), Some(&(key, shift))) = (&mut self.device, self.key_map.get(&c)) else {
+            return Ok(());
+        };
+        if self.rm2_keyboard && c == '^' {
+            // Inline xochitl composition can anchor the dead key
+            // before a still-pending preceding character. Let that
+            // character commit before starting caret composition.
+            thread::sleep(time::Duration::from_millis(50));
+        }
+        // Firmware 3.28 maps the equals sign through Alt+Shift.
+        if self.rm2_keyboard && c == '=' {
+            device.emit(&[InputEvent::new(
+                EvdevEventType::KEY.0,
+                EvdevKey::KEY_LEFTALT.code(),
+                1,
+            )])?;
+        }
+        if shift {
+            // Press Shift
+            device.emit(&[InputEvent::new(
+                EvdevEventType::KEY.0,
+                EvdevKey::KEY_LEFTSHIFT.code(),
+                1,
+            )])?;
+        }
+
+        Self::press_and_release(
+            c,
+            shift,
+            installed_text,
+            |value| device.emit(&[InputEvent::new(EvdevEventType::KEY.0, key.code(), value)]),
+            || thread::sleep(time::Duration::from_millis(10)),
+        )?;
+        if shift {
+            // Release Shift
+            device.emit(&[InputEvent::new(
+                EvdevEventType::KEY.0,
+                EvdevKey::KEY_LEFTSHIFT.code(),
+                0,
+            )])?;
+        }
+
+        if self.rm2_keyboard && c == '=' {
+            device.emit(&[InputEvent::new(
+                EvdevEventType::KEY.0,
+                EvdevKey::KEY_LEFTALT.code(),
+                0,
+            )])?;
+        }
+        if self.rm2_keyboard && c == '^' {
+            // RM2 treats Shift+6 as a dead superscript key. Space
+            // commits a literal caret instead of consuming the next
+            // exponent character (e.g. turning ^-11 into superscript
+            // minus followed by baseline 11).
+            thread::sleep(time::Duration::from_millis(10));
+            device.emit(&[InputEvent::new(
+                EvdevEventType::KEY.0,
+                EvdevKey::KEY_SPACE.code(),
+                1,
+            )])?;
+            device.emit(&[InputEvent::new(
+                EvdevEventType::KEY.0,
+                EvdevKey::KEY_SPACE.code(),
+                0,
+            )])?;
+            thread::sleep(time::Duration::from_millis(50));
+        }
+        // Sync event
+        device.emit(&[InputEvent::new(EvdevEventType::SYNCHRONIZATION.0, 0, 0)])?;
+        thread::sleep(time::Duration::from_millis(10));
+        Ok(())
+    }
+
+    fn press_and_release(
+        c: char,
+        shifted: bool,
+        installed_text: bool,
+        mut emit: impl FnMut(i32) -> std::io::Result<()>,
+        mut wait: impl FnMut(),
+    ) -> std::io::Result<()> {
+        // Plain answer text uses the original pause between characters. Keep the
+        // transition timing for shortcuts, punctuation and modifier combinations.
+        let plain = installed_text && !shifted && matches!(c, 'a'..='z' | '0'..='9' | ' ');
+        let mut wait_for_transition = || {
+            if !plain {
+                wait();
+            }
+        };
+        wait_for_transition();
+        emit(1)?;
+        wait_for_transition();
+        emit(0)?;
+        wait_for_transition();
         Ok(())
     }
 
@@ -390,6 +433,31 @@ impl Keyboard {
             .as_mut()
             .map(|device| device.get_syspath().map_err(Into::into))
             .transpose()
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn move_after_stock_heading(
+        &mut self,
+        heading_steps: usize,
+        guard: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.device.is_some() && (1..=32).contains(&heading_steps),
+            "Stock Reader cursor navigation unavailable"
+        );
+        let moved = (|| {
+            for (key, down) in stock_heading_keys(heading_steps) {
+                guard()?;
+                if down {
+                    self.key_down(key)?;
+                } else {
+                    self.key_up(key)?;
+                }
+            }
+            guard()
+        })();
+        let released = self.release_all();
+        moved.and(released)
     }
 
     /// Only the guarded history backend may call this after proving ownership.
@@ -547,5 +615,78 @@ impl Keyboard {
         }
         self.progress_count = 0;
         Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn stock_heading_keys(heading_steps: usize) -> impl Iterator<Item = (EvdevKey, bool)> {
+    [
+        (EvdevKey::KEY_LEFTCTRL, true),
+        (EvdevKey::KEY_HOME, true),
+        (EvdevKey::KEY_HOME, false),
+        (EvdevKey::KEY_LEFTCTRL, false),
+    ]
+    .into_iter()
+    .chain(
+        (0..heading_steps)
+            .flat_map(|_| [(EvdevKey::KEY_RIGHT, true), (EvdevKey::KEY_RIGHT, false)]),
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::Keyboard;
+    use std::cell::Cell;
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn stock_history_positioning_emits_only_non_selecting_cursor_keys() {
+        use super::{stock_heading_keys, EvdevKey};
+        let keys = stock_heading_keys(2).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                (EvdevKey::KEY_LEFTCTRL, true),
+                (EvdevKey::KEY_HOME, true),
+                (EvdevKey::KEY_HOME, false),
+                (EvdevKey::KEY_LEFTCTRL, false),
+                (EvdevKey::KEY_RIGHT, true),
+                (EvdevKey::KEY_RIGHT, false),
+                (EvdevKey::KEY_RIGHT, true),
+                (EvdevKey::KEY_RIGHT, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn installed_plain_text_preserves_key_events_and_skips_transition_waits() {
+        let map = Keyboard::create_key_map(true);
+        let record = |c, shifted, installed| {
+            let waits = Cell::new(0);
+            let mut events = Vec::new();
+            Keyboard::press_and_release(
+                c,
+                shifted,
+                installed,
+                |value| {
+                    events.push((value, waits.get()));
+                    Ok(())
+                },
+                || waits.set(waits.get() + 1),
+            )
+            .unwrap();
+            (events, waits.get())
+        };
+
+        let paced = (vec![(1, 1), (0, 2)], 3);
+        let immediate = (vec![(1, 0), (0, 0)], 0);
+        for c in ['a', 'z', '0', '9', ' '] {
+            assert_eq!(record(c, map[&c].1, true), immediate);
+            assert_eq!(record(c, map[&c].1, false), paced);
+        }
+        for c in ['A', '=', '^', '+', '?', '.', '\n', '\t'] {
+            assert_eq!(record(c, map[&c].1, true), paced);
+        }
+        assert_eq!(record('a', true, true), paced);
     }
 }

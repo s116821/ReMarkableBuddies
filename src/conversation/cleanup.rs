@@ -18,6 +18,7 @@ pub(crate) fn eligible(
     evidence::validate_cleanup(snapshot)?;
     let mut by_hash = BTreeMap::new();
     let mut by_revision = BTreeMap::new();
+    let mut first_turns = BTreeMap::new();
     for e in &snapshot.history {
         budget.charge(0, 1)?;
         by_revision.insert(e.revision_id, e);
@@ -48,10 +49,21 @@ pub(crate) fn eligible(
             e.domain_schema_version == SCHEMA
                 || (e.namespace == Namespace::Source
                     && e.domain_schema_version == TEXT_SOURCE_SCHEMA
-                    && matches!(record.as_ref(), Some(Record::ResidentCapture(_)))),
+                    && (matches!(record.as_ref(), Some(Record::ResidentCapture(_)))
+                        || matches!(record.as_ref(), Some(Record::NormalizedText(source))
+                            if source.document.extractor_revision == crate::writer::CONVERSATION_SOURCE))),
             "selected/future history excluded"
         );
         if let Some(r) = record {
+            if e.parents.is_empty()
+                && matches!(&r, Record::Turn(turn) if turn.mode == Mode::Writer
+                    && turn.role == Role::Assistant && turn.outcome == Outcome::Generated)
+            {
+                ensure!(
+                    first_turns.insert(e.record_id, e).is_none(),
+                    "ambiguous turn origin"
+                );
+            }
             let payload = &e.payload["record"];
             let belongs = match &r {
                 Record::Root(r) => r.id == target,
@@ -151,8 +163,11 @@ pub(crate) fn eligible(
                 .and_then(|record| source_link(record).map(|(id, _, _)| (id, record)))
         })
         .collect();
+    turns.sort_by_key(|(_, turn)| turn.sequence);
     let turns_by_id: BTreeMap<_, _> = turns.iter().map(|(_, turn)| (turn.id, *turn)).collect();
-    for (_, turn) in &turns {
+    let mut writer_users = BTreeMap::<Uuid, &Turn>::new();
+    let mut writer_drafts = BTreeSet::new();
+    for (envelope, turn) in &turns {
         for source_id in &turn.sources {
             budget.charge(0, 1)?;
             let record = current_sources
@@ -171,6 +186,83 @@ pub(crate) fn eligible(
                         "foreign inherited Reader source"
                     );
                     validate_source_link(record, owner.context("Reader source owner absent")?)?;
+                }
+                Record::NormalizedText(source) => {
+                    ensure!(
+                        turn.mode == Mode::Writer && turn.sources == [source.id],
+                        "foreign inherited Writer source"
+                    );
+                    if turn.role == Role::User {
+                        if source.turn == turn.id {
+                            validate_source_link(record, turn)?;
+                        } else {
+                            let prior = turn
+                                .correction_of
+                                .and_then(|id| turns_by_id.get(&id))
+                                .filter(|draft| {
+                                    writer_drafts.contains(&draft.id)
+                                        && draft.exchange != turn.exchange
+                                        && draft.sources == [source.id]
+                                })
+                                .context(
+                                    "inherited Writer source lacks a verified earlier draft",
+                                )?;
+                            ensure!(
+                                root.binding.is_some()
+                                    && turn.id
+                                        == crate::writer::stage(turn.exchange, "composer-user")
+                                    && turn.outcome == Outcome::Interpreted
+                                    && envelope.parents.len() == 1,
+                                "inherited Writer source lacks a submitted refinement"
+                            );
+                            verify_typed_receipt(
+                                snapshot,
+                                (envelope, turn.conversation),
+                                (
+                                    crate::writer::stage(turn.exchange, "prepare-composer-writer"),
+                                    &[turn.id, source.id, prior.id],
+                                ),
+                                root.binding,
+                                &by_hash,
+                                &membership,
+                                budget,
+                            )?;
+                        }
+                        writer_users.insert(turn.exchange, turn);
+                    } else {
+                        let user = writer_users
+                            .get(&turn.exchange)
+                            .filter(|user| user.sources == [source.id])
+                            .context("Writer source owner absent")?;
+                        if crate::conversation_feedback::typed_reply_operation(turn).is_none() {
+                            let origin = first_turns
+                                .get(&turn.id)
+                                .context("Writer draft origin absent")?;
+                            ensure!(
+                                user.id == crate::writer::stage(turn.exchange, "composer-user")
+                                    && turn.id == crate::writer::stage(turn.exchange, "draft")
+                                    && matches!(
+                                        turn.outcome,
+                                        Outcome::Generated | Outcome::Completed
+                                    )
+                                    && matches!(decoded.get(&origin.revision_id), Some(Record::Turn(draft))
+                                        if draft.outcome == Outcome::Generated && draft.sources == turn.sources),
+                                "inherited Writer source lacks a typed draft"
+                            );
+                            let mut records = vec![turn.id, source.id];
+                            records.extend(user.correction_of);
+                            verify_typed_receipt(
+                                snapshot,
+                                (origin, turn.conversation),
+                                (crate::writer::stage(turn.exchange, "finish"), &records),
+                                root.binding,
+                                &by_hash,
+                                &membership,
+                                budget,
+                            )?;
+                            writer_drafts.insert(turn.id);
+                        }
+                    }
                 }
                 _ => validate_source_link(record, turn)?,
             }
@@ -208,7 +300,8 @@ pub(crate) fn eligible(
         let (ue, user) = *users[0];
         if let Some((_, a)) = assistants.first() {
             ensure!(
-                a.sequence > user.sequence && a.mode == user.mode,
+                a.sequence > user.sequence
+                    && (a.mode == user.mode || crate::conversation_feedback::is_composer_notice(a)),
                 "foreign response"
             );
         }
@@ -224,7 +317,7 @@ pub(crate) fn eligible(
         };
         for (e, a) in assistants {
             match a.outcome {
-                Outcome::Completed => {}
+                Outcome::Completed | Outcome::Clarification => {}
                 Outcome::Failed if crate::conversation_feedback::is_opened_reply(a) => {
                     let (reason, transaction) = user_terminal
                         .as_ref()
@@ -234,19 +327,34 @@ pub(crate) fn eligible(
                         .get(&e.revision_id)
                         .context("opened failure identity")?;
                     let manifests = membership.get(hash).context("opened failure manifest")?;
+                    let message = crate::conversation_feedback::describe_reason(reason, false).2;
+                    let matches_message = a.text.as_deref() == Some(message)
+                        || (*reason == AttemptReason::NativeOutputUnavailable
+                            && a.text.as_deref()
+                                == Some(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE));
                     ensure!(
                         user.mode == Mode::Reader
                             && user.outcome == Outcome::Failed
-                            && a.text.as_deref()
-                                == Some(crate::conversation_feedback::opened_reader_message(
-                                    reason
-                                ))
+                            && matches_message
                             && a.created_ms == user.updated_ms
                             && a.completion.is_none()
                             && e.parents.is_empty()
                             && matches!(manifests.as_slice(), [m] if m.transaction_id == *transaction),
                         "opened failure differs from the terminal request"
                     );
+                }
+                Outcome::Failed
+                    if crate::conversation_feedback::typed_reply_operation(a).is_some() =>
+                {
+                    verify_typed_reply(
+                        snapshot,
+                        (ue, user),
+                        (e, a),
+                        root.binding,
+                        &by_hash,
+                        &membership,
+                        budget,
+                    )?;
                 }
                 Outcome::Failed | Outcome::Canceled => {
                     terminal(snapshot, e, a, &by_hash, &membership, budget)?;
@@ -307,7 +415,7 @@ pub(crate) fn eligible(
                                 Some(Record::Turn(turn)) if turn.outcome == Outcome::Generated),
                         "missing original Reader output preparation"
                     );
-                    ancestry(snapshot, e, generated.revision_id, budget)?;
+                    ancestry(&by_revision, e, generated.revision_id, None, budget)?;
                     requires_deleted_page = true;
                 }
                 _ => bail!("unfinished response"),
@@ -318,10 +426,34 @@ pub(crate) fn eligible(
     for e in &snapshot.history {
         budget.charge(0, 1)?;
         if let Some(Record::OutcomeFact(f)) = decoded.get(&e.revision_id) {
-            let (current, _) = turns
+            let (current, latest) = turns
                 .iter()
                 .find(|(_, t)| t.id == f.turn)
                 .context("orphan outcome fact")?;
+            let completion = latest.completion.as_ref().filter(|proof| {
+                f.reason == AttemptReason::OutputPending
+                    && f.outcome == Outcome::ReconcileRequired
+                    && latest.outcome == Outcome::Completed
+                    && latest.mode == Mode::Reader
+                    && latest.role == Role::Assistant
+                    && Ledger::attempt_outcome_id(proof.native_operation) == f.id
+                    && proof.procedure == proof.observation.evidence_procedure
+                    && matches!(
+                        proof.procedure.as_str(),
+                        settlement::INSTALLED_FIRST_READER_READBACK
+                            | "installed-quiet-reused-scene-exact-readback-v1"
+                    )
+                    && proof
+                        .observation
+                        .content_revision
+                        .as_deref()
+                        .is_some_and(crate::storage::valid_digest)
+                    && root.binding
+                        == Some(Ledger::binding_id(
+                            proof.observation.document,
+                            proof.observation.page,
+                        ))
+            });
             let sha = snapshot
                 .raw_hashes
                 .get(&e.revision_id)
@@ -329,11 +461,22 @@ pub(crate) fn eligible(
             let ms = membership.get(sha).context("fact manifest absent")?;
             ensure!(ms.len() == 1, "ambiguous fact manifest");
             let mut related = Vec::new();
+            let mut pending_receipt = None;
             for r in &ms[0].records {
                 budget.charge(0, 1)?;
                 if let Some(x) = by_hash.get(&r.sha256) {
                     if x.record_id == f.turn && x.kind == Kind::Value {
                         related.push(*x);
+                    }
+                    if x.namespace == Namespace::Conversation
+                        && completion.is_some_and(|proof| {
+                            x.record_id == Ledger::receipt_id(proof.native_operation)
+                        })
+                    {
+                        ensure!(
+                            pending_receipt.replace(*x).is_none(),
+                            "ambiguous pending Reader receipt"
+                        );
                     }
                 }
             }
@@ -347,7 +490,24 @@ pub(crate) fn eligible(
                 t.outcome == f.outcome && t.conversation == f.conversation,
                 "contradictory outcome"
             );
-            ancestry(snapshot, current, original.revision_id, budget)?;
+            let saved_reader = completion.zip(pending_receipt).is_some_and(|(proof, receipt)| {
+                original.actor_id == e.actor_id
+                    && current.actor_id == e.actor_id
+                    && receipt.actor_id == e.actor_id
+                    && matches!(decoded.get(&receipt.revision_id), Some(Record::Receipt(receipt))
+                        if receipt.acknowledgment.operation == proof.native_operation
+                            && receipt.acknowledgment.conversation == f.conversation
+                            && receipt.acknowledgment.binding == root.binding
+                            && receipt.acknowledgment.records.contains(&f.id)
+                            && receipt.acknowledgment.records.contains(&f.turn))
+            });
+            ancestry(
+                &by_revision,
+                current,
+                original.revision_id,
+                saved_reader.then_some(original.revision_id),
+                budget,
+            )?;
         }
     }
     Ok(Eligibility {
@@ -360,6 +520,106 @@ pub(crate) fn eligible(
         requires_deleted_page,
     })
 }
+fn verify_typed_reply(
+    snapshot: &Snapshot,
+    (user_envelope, user): (&Envelope, &Turn),
+    (reply_envelope, reply): (&Envelope, &Turn),
+    binding: Option<Uuid>,
+    by_hash: &BTreeMap<String, &Envelope>,
+    membership: &BTreeMap<String, Vec<&crate::storage::Manifest>>,
+    budget: &mut crate::storage::conversation_cleanup::Budget,
+) -> Result<()> {
+    let operation = crate::conversation_feedback::typed_reply_operation(reply)
+        .context("typed reply operation missing")?;
+    let notice = crate::conversation_feedback::is_composer_notice(reply);
+    ensure!(
+        binding.is_some()
+            && user.id == crate::writer::stage(user.exchange, "composer-user")
+            && user.outcome == Outcome::Interpreted
+            && user.sources == reply.sources
+            && user.mode == if notice { Mode::Reader } else { Mode::Writer }
+            && user_envelope.actor_id == reply_envelope.actor_id
+            && reply_envelope.parents.is_empty(),
+        "typed reply differs from its submitted turn"
+    );
+    let mut records = vec![reply.id];
+    records.extend(&user.sources);
+    if !notice {
+        records.extend(user.correction_of);
+    }
+    verify_typed_receipt(
+        snapshot,
+        (reply_envelope, reply.conversation),
+        (operation, &records),
+        binding,
+        by_hash,
+        membership,
+        budget,
+    )
+}
+
+fn verify_typed_receipt(
+    snapshot: &Snapshot,
+    (record, conversation): (&Envelope, Uuid),
+    (operation, expected_records): (Uuid, &[Uuid]),
+    binding: Option<Uuid>,
+    by_hash: &BTreeMap<String, &Envelope>,
+    membership: &BTreeMap<String, Vec<&crate::storage::Manifest>>,
+    budget: &mut crate::storage::conversation_cleanup::Budget,
+) -> Result<()> {
+    let hash = snapshot
+        .raw_hashes
+        .get(&record.revision_id)
+        .context("typed reply identity absent")?;
+    let manifests = membership
+        .get(hash)
+        .context("typed reply manifest absent")?;
+    let [manifest] = manifests.as_slice() else {
+        bail!("ambiguous typed reply manifest");
+    };
+    let mut receipt = None;
+    let mut root = None;
+    for entry in &manifest.records {
+        budget.charge(0, 1)?;
+        let Some(envelope) = by_hash.get(&entry.sha256) else {
+            continue;
+        };
+        if envelope.namespace != Namespace::Conversation || envelope.actor_id != record.actor_id {
+            continue;
+        }
+        if envelope.record_id == Ledger::receipt_id(operation) {
+            ensure!(
+                receipt.replace(*envelope).is_none(),
+                "ambiguous typed reply receipt"
+            );
+        } else if envelope.record_id == conversation {
+            ensure!(
+                root.replace(*envelope).is_none(),
+                "ambiguous typed reply root"
+            );
+        }
+    }
+    let root = root.context("typed reply root absent")?;
+    let receipt = receipt.context("typed reply receipt absent")?;
+    let Record::Receipt(receipt_record) = Ledger::decode(receipt)? else {
+        bail!("invalid typed reply receipt");
+    };
+    let ack = receipt_record.acknowledgment;
+    ensure!(
+        ack.operation == operation
+            && ack.conversation == conversation
+            && ack.binding == binding
+            && ack.records.len() == expected_records.len()
+            && expected_records.iter().all(|id| ack.records.contains(id))
+            && ack.applied_root_revision == root.revision_id
+            && root.parents.len() == 1
+            && receipt.parents.is_empty()
+            && original_root(root, conversation)? == binding,
+        "typed reply receipt differs"
+    );
+    Ok(())
+}
+
 fn terminal(
     snapshot: &Snapshot,
     envelope: &Envelope,
@@ -416,16 +676,12 @@ fn terminal(
     Ok((facts.remove(0).reason, ms[0].transaction_id))
 }
 fn ancestry(
-    snapshot: &Snapshot,
+    by_revision: &BTreeMap<Uuid, &Envelope>,
     current: &Envelope,
     wanted: Uuid,
+    saved_predecessor: Option<Uuid>,
     budget: &mut crate::storage::conversation_cleanup::Budget,
 ) -> Result<()> {
-    let by_id: BTreeMap<_, _> = snapshot
-        .history
-        .iter()
-        .map(|e| (e.revision_id, e))
-        .collect();
     let mut e = current;
     let mut seen = BTreeSet::new();
     loop {
@@ -435,7 +691,7 @@ fn ancestry(
             return Ok(());
         }
         ensure!(e.parents.len() == 1, "ambiguous turn ancestry");
-        let parent = *by_id
+        let parent = *by_revision
             .get(e.parents.first().context("ancestry absent")?)
             .context("parent absent")?;
         ensure!(
@@ -479,7 +735,13 @@ fn ancestry(
                 Outcome::Failed | Outcome::ReconcileRequired
             )
         );
-        ensure!(permitted, "invalid outcome transition");
+        // A retained readback authorizes cleanup of only its exact pending predecessor.
+        let verified_save = saved_predecessor == Some(parent.revision_id)
+            && e.revision_id == current.revision_id
+            && old.outcome == Outcome::ReconcileRequired
+            && old.completion.is_none()
+            && new.outcome == Outcome::Completed;
+        ensure!(permitted || verified_save, "invalid outcome transition");
         if matches!(old.outcome, Outcome::Generated | Outcome::ReconcileRequired) {
             ensure!(old.text == new.text, "draft text changed");
         }
@@ -582,6 +844,11 @@ fn source_link(record: &Record) -> Option<(Uuid, Uuid, Uuid)> {
         Record::LegacyCapture(s) => Some((s.id, s.conversation, s.turn)),
         Record::DevelopmentCapture(s) => Some((s.id, s.conversation, s.turn)),
         Record::ResidentCapture(s) => Some((s.id, s.conversation, s.turn)),
+        Record::NormalizedText(s)
+            if s.document.extractor_revision == crate::writer::CONVERSATION_SOURCE =>
+        {
+            Some((s.id, s.conversation, s.turn))
+        }
         _ => None,
     }
 }

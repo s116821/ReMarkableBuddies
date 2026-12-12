@@ -7,8 +7,8 @@ use crate::{
     device::interaction::Interaction,
     storage::{digest, Media, Namespace, Uuid},
     workflow::exchange_history::{
-        self as history, Content, Edit, Effect, History, OutcomeStatus, PageBackend, PageOwner,
-        PageState, PresentationReceipt,
+        self as history, Content, Edit, EditAction, Effect, History, OutcomeStatus, PageBackend,
+        PageOwner, PageState, PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
     },
 };
 use anyhow::{ensure, Result};
@@ -17,7 +17,7 @@ use std::io::Cursor;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum Case {
+pub(super) enum Case {
     Repeat,
     Composer,
     Unrelated,
@@ -49,11 +49,70 @@ pub(super) struct Scenario {
     cases: Vec<Case>,
 }
 
-struct ModeledPage {
-    state: PageState,
-    receipt: Option<PresentationReceipt>,
-    fault: Option<Case>,
-    calls: usize,
+#[cfg(test)]
+type SourceRead = Box<dyn FnMut(&mut PageState, &mut Option<String>) -> Result<()> + Send>;
+
+#[cfg(test)]
+type TypedSave = Box<dyn FnMut(&Edit) + Send>;
+
+pub(super) struct ModeledPage {
+    pub(super) state: PageState,
+    pub(super) order_revision: Option<String>,
+    pub(super) receipt: Option<PresentationReceipt>,
+    pub(super) fault: Option<Case>,
+    pub(super) calls: usize,
+    pub(super) pair_operation: Option<Uuid>,
+    #[cfg(test)]
+    pub(super) on_source_read: Option<SourceRead>,
+    #[cfg(test)]
+    pub(super) on_typed_save: Option<TypedSave>,
+    #[cfg(test)]
+    pub(super) supports_answer: Option<fn(&str) -> bool>,
+}
+
+fn source_observation(page: &PageState, order_revision: Option<&str>) -> SourceObservation {
+    SourceObservation {
+        document: page.owner.document,
+        page: page.owner.page,
+        visit: page.owner.visit.clone(),
+        session: page.owner.session.clone(),
+        content_revision: Some(page.seal.clone()),
+        order_revision: order_revision.map(str::to_owned),
+        capability_revision: "modeled-conditional-page-edit".into(),
+        evidence_procedure: "modeled-page-owner-observation".into(),
+    }
+}
+
+impl SubmittedReaderPage for ModeledPage {
+    #[cfg(test)]
+    fn supports_typed_answer(&self, answer: &str) -> bool {
+        self.supports_answer.is_none_or(|supports| supports(answer))
+    }
+
+    fn observe_source(&mut self) -> Result<SourceObservation> {
+        #[cfg(test)]
+        if let Some(on_source_read) = &mut self.on_source_read {
+            on_source_read(&mut self.state, &mut self.order_revision)?;
+        }
+        Ok(source_observation(
+            &self.state,
+            self.order_revision.as_deref(),
+        ))
+    }
+
+    fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
+        let effect = self.apply(edit);
+        if matches!(effect, Effect::Refused) {
+            return TypedPageEdit::Immediate(effect);
+        }
+        TypedPageEdit::Pending(Box::new(move || {
+            #[cfg(test)]
+            if let Some(observe) = &mut self.on_typed_save {
+                observe(edit);
+            }
+            effect
+        }))
+    }
 }
 
 impl PageBackend for ModeledPage {
@@ -82,10 +141,57 @@ impl PageBackend for ModeledPage {
         if matches!(self.fault, Some(Case::ChangedReadback)) {
             self.state.content.unrelated.push('!');
         }
+        if edit.action == EditAction::PresentAnswer {
+            let Some([_, answer]) = page
+                .content
+                .exchanges
+                .first()
+                .map(|exchange| exchange.turns.as_slice())
+            else {
+                return Effect::Unknown;
+            };
+            self.pair_operation = Some(result);
+            return Effect::VerifiedPair {
+                evidence: Box::new(CompletionEvidence {
+                    native_operation: result,
+                    exact_text: answer.text.clone(),
+                    observation: source_observation(&page, self.order_revision.as_deref()),
+                    procedure: history::MODELED_PAIR_PROCEDURE.into(),
+                }),
+                page: Box::new(page),
+            };
+        }
         Effect::Verified {
             operation: result,
             page: Box::new(page),
         }
+    }
+
+    fn bind_completed_answer(
+        &mut self,
+        operation: Uuid,
+        verified: &PageState,
+        draft: Uuid,
+        completed: Uuid,
+    ) -> bool {
+        if self.pair_operation != Some(operation) || &self.state != verified || completed == draft {
+            return false;
+        }
+        let Some([_, answer]) = self
+            .state
+            .content
+            .exchanges
+            .first_mut()
+            .map(|exchange| exchange.turns.as_mut_slice())
+        else {
+            return false;
+        };
+        if answer.revision != draft {
+            return false;
+        }
+        answer.revision = completed;
+        self.pair_operation = None;
+        true
     }
 }
 
@@ -107,7 +213,37 @@ fn turn(conversation: Uuid, exchange: Uuid, role: Role, outcome: Outcome, text: 
     }
 }
 
-fn seed(ledger: &Ledger, exchanges: usize) -> Result<(Uuid, PageOwner, Uuid, Uuid, Vec<u8>)> {
+pub(super) fn seed(
+    ledger: &Ledger,
+    exchanges: usize,
+) -> Result<(Uuid, PageOwner, Uuid, Uuid, Vec<u8>)> {
+    let (conversation, owner, source_id, png) = seed_conversation(ledger, exchanges)?;
+    let export = ExportAssociation {
+        id: Uuid::new_v4(),
+        conversation,
+        backend: "modeled-external".into(),
+        native_note: Some("existing-note".into()),
+        source_scope: "fixture".into(),
+        source_revision: "original".into(),
+        operation: Uuid::new_v4(),
+        outcome: Outcome::Completed,
+        attempt: None,
+        capacities: None,
+    };
+    let export_id = export.id;
+    ledger.associate_export(
+        export.operation,
+        ledger.expected(Namespace::Conversation, conversation)?,
+        Default::default(),
+        export,
+    )?;
+    Ok((conversation, owner, source_id, export_id, png))
+}
+
+pub(super) fn seed_conversation(
+    ledger: &Ledger,
+    exchanges: usize,
+) -> Result<(Uuid, PageOwner, Uuid, Vec<u8>)> {
     let conversation = Uuid::new_v4();
     let owner = PageOwner {
         document: Uuid::new_v4(),
@@ -176,6 +312,7 @@ fn seed(ledger: &Ledger, exchanges: usize) -> Result<(Uuid, PageOwner, Uuid, Uui
                 turn: user.id,
                 image: media.clone(),
                 observation: source.clone(),
+                stock_page_order: None,
                 width: 2,
                 height: 2,
                 purpose: "overview".into(),
@@ -207,20 +344,7 @@ fn seed(ledger: &Ledger, exchanges: usize) -> Result<(Uuid, PageOwner, Uuid, Uui
         });
         ledger.append(Uuid::new_v4(), root()?, answer, vec![])?;
     }
-    let export = ExportAssociation {
-        id: Uuid::new_v4(),
-        conversation,
-        backend: "modeled-external".into(),
-        native_note: Some("existing-note".into()),
-        source_scope: "fixture".into(),
-        source_revision: "original".into(),
-        operation: Uuid::new_v4(),
-        outcome: Outcome::Completed,
-        attempt: None,
-    };
-    let export_id = export.id;
-    ledger.associate_export(export.operation, root()?, Default::default(), export)?;
-    Ok((conversation, owner, source_id, export_id, png))
+    Ok((conversation, owner, source_id, png))
 }
 
 fn run_case(case: Case, composer: &str, exchanges: usize) -> Result<()> {
@@ -258,7 +382,15 @@ fn run_case(case: Case, composer: &str, exchanges: usize) -> Result<()> {
     };
     let mut page = ModeledPage {
         state: before.clone(),
+        order_revision: None,
+        #[cfg(test)]
+        on_source_read: None,
+        #[cfg(test)]
+        on_typed_save: None,
+        #[cfg(test)]
+        supports_answer: None,
         calls: 0,
+        pair_operation: None,
         fault: None,
         receipt: Some(PresentationReceipt {
             operation: Uuid::new_v4(),

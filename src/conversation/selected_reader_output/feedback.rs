@@ -1,0 +1,196 @@
+//! One terminal reply on an admitted, newly opened selected Reader page.
+use super::*;
+
+pub(crate) struct FailureReply {
+    pub(crate) selection: SelectionToken,
+    pub(crate) question: Option<String>,
+    pub(crate) reason: AttemptReason,
+    pub(crate) locally_owned_binding: bool,
+}
+
+pub(in crate::conversation) fn request_failure_records(
+    actor: Uuid,
+    root: &mut Root,
+    user: &mut Turn,
+    reason: &AttemptReason,
+) -> Result<[Envelope; 2]> {
+    ensure!(
+        root.id == user.conversation
+            && root.binding.is_some()
+            && user.role == Role::User
+            && user.mode == Mode::Reader
+            && user.completion.is_none()
+            && matches!(
+                reason,
+                AttemptReason::UnclearRequest
+                    | AttemptReason::ProviderFailure
+                    | AttemptReason::RequestFailed
+            )
+            && matches!(user.outcome, Outcome::Prepared | Outcome::Interpreted),
+        "selected provider failure no longer owns its request"
+    );
+    let clarification = *reason == AttemptReason::UnclearRequest;
+    if clarification {
+        ensure!(
+            user.outcome == Outcome::Interpreted,
+            "clarification requires a retained question"
+        );
+    } else {
+        user.outcome = Outcome::Failed;
+    }
+    let mut reply = crate::conversation_feedback::opened_failure_reply(user, reason);
+    reply.outcome = Outcome::Failed;
+    reply.sequence = root.next_sequence;
+    root.next_sequence = root
+        .next_sequence
+        .checked_add(1)
+        .context("selected sequence exhausted")?;
+    let fact = OutcomeFact {
+        id: crate::writer::stage(user.exchange, "selected-reader-request-failure"),
+        conversation: user.conversation,
+        turn: if clarification { reply.id } else { user.id },
+        outcome: Outcome::Failed,
+        reason: reason.clone(),
+        settlement: None,
+    };
+    Ok([
+        pending::new_record(
+            actor,
+            reply.id,
+            BTreeSet::new(),
+            Record::Turn(reply),
+            vec![],
+        )?,
+        pending::new_record(
+            actor,
+            fact.id,
+            BTreeSet::new(),
+            Record::OutcomeFact(fact),
+            vec![],
+        )?,
+    ])
+}
+
+impl SelectedAdmission {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn retain_installed_reader_failure(
+        &self,
+        store: &Store,
+        accepted: &SelectionToken,
+        original_root: &IntentRecordRef,
+        original_user: &IntentRecordRef,
+        opening: &SelectedBindingCandidate,
+        reason: AttemptReason,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<FailureReply> {
+        ensure!(
+            self.uses_store_ref(store) && accepted.scope() == self.scope(),
+            "foreign selected failure Store"
+        );
+        let snapshot = store
+            .selected_snapshot_with_budget(self.scope(), MAX_ITEMS, reads)?
+            .context("selected failure document absent")?
+            .snapshot;
+        ensure!(
+            snapshot.token == *accepted,
+            "selected failure winner changed"
+        );
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let receipt = opening.receipt();
+        let binding = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+        ensure!(
+            original_root.record_id == receipt.conversation
+                && projection
+                    .current_reference(Namespace::Conversation, binding)?
+                    .revision_id
+                    == opening.binding_revision()
+                && projection
+                    .current_reference(Namespace::Conversation, original_root.record_id)?
+                    == *original_root
+                && projection
+                    .current_reference(Namespace::Conversation, original_user.record_id)?
+                    == *original_user,
+            "selected failure binding or request changed"
+        );
+        let Record::Root(root) = projection.exact_reference(original_root)? else {
+            bail!("selected failure root differs");
+        };
+        let Record::Turn(user) = projection.exact_reference(original_user)? else {
+            bail!("selected failure request differs");
+        };
+        ensure!(
+            root.binding == Some(binding)
+                && (user.outcome == Outcome::Interpreted
+                    || (receipt.evidence_origin == settlement::STOCK_READER_ORIGIN
+                        && user.outcome == Outcome::Prepared
+                        && user.text.is_none()
+                        && reason != AttemptReason::UnclearRequest)),
+            "selected failure requires the original admitted request"
+        );
+        let (mut root, mut user) = (root.clone(), user.clone());
+        let records = request_failure_records(store.actor_id, &mut root, &mut user, &reason)?;
+        let locally_owned_binding = matches!(
+            projection.head(Namespace::Conversation, binding),
+            Some((head, Some(Record::Binding(_)))) if head.actor_id == store.actor_id
+        );
+        let question = user.text.clone();
+        let root = pending::new_record(
+            store.actor_id,
+            root.id,
+            [original_root.revision_id].into(),
+            Record::Root(root),
+            vec![],
+        )?;
+        let user = pending::new_record(
+            store.actor_id,
+            user.id,
+            [original_user.revision_id].into(),
+            Record::Turn(user),
+            vec![],
+        )?;
+        let operation = Uuid::new_v4();
+        let acknowledgment = Acknowledgment {
+            operation,
+            conversation: original_root.record_id,
+            records: [user.record_id, records[0].record_id, records[1].record_id].into(),
+            applied_root_revision: root.revision_id,
+            binding: Some(binding),
+        };
+        let receipt = pending::new_record(
+            store.actor_id,
+            Ledger::receipt_id(operation),
+            BTreeSet::new(),
+            Record::Receipt(Receipt {
+                fingerprint: Ledger::fingerprint(&(
+                    "selected-reader-request-failure-v1",
+                    original_root,
+                    original_user,
+                    &root,
+                    &user,
+                    &records,
+                ))?,
+                acknowledgment,
+                admitted_intent: None,
+                marked_question: None,
+            }),
+            vec![],
+        )?;
+        let [assistant, fact] = records;
+        let publication = store.commit_selected(
+            accepted,
+            operation,
+            vec![root, user, assistant, fact, receipt],
+            BTreeMap::new(),
+        )?;
+        ensure!(
+            !publication.replayed,
+            "historical failure does not authorize a reply"
+        );
+        Ok(FailureReply {
+            selection: publication.token,
+            question,
+            reason,
+            locally_owned_binding,
+        })
+    }
+}

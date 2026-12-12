@@ -22,6 +22,11 @@ pub struct NotebookPreparedStage {
     cursor: NotebookRunCursor,
     prepared: Envelope,
 }
+
+pub(crate) struct NotebookStopped {
+    pub(crate) root: ExpectedHeads,
+    pub(crate) user_revision: Uuid,
+}
 /// Fresh final-publication witness, never reconstructed from retained history.
 pub struct NotebookFinalized {
     root: Envelope,
@@ -60,34 +65,41 @@ pub enum NotebookStagePublication {
 }
 impl NotebookRunCursor {
     pub fn map_outputs(&self) -> Result<Vec<crate::writer::notebook::NotebookMapOutput>> {
-        ensure!(
-            self.results.len() == self.plan.chunks.len(),
-            "notebook map coverage incomplete"
-        );
-        self.results
-            .iter()
-            .enumerate()
-            .map(|(ordinal, envelope)| {
-                let Record::NotebookStage(stage) = Ledger::decode(envelope)? else {
-                    bail!("notebook map result absent")
-                };
-                ensure!(
-                    stage.ordinal == ordinal
-                        && stage.kind == NotebookStageKind::Map
-                        && stage.outcome == Some(NotebookStageOutcome::Generated),
-                    "notebook map result unavailable"
-                );
-                Ok(crate::writer::notebook::NotebookMapOutput {
-                    stage_id: stage.id,
-                    result_revision: encoded_revision(envelope)?,
-                    output_digest: stage
-                        .observed_output_digest
-                        .context("notebook map digest absent")?,
-                    text: stage.output.context("notebook map text absent")?,
-                })
-            })
-            .collect()
+        map_outputs(&self.plan, &self.results)
     }
+}
+
+pub(super) fn map_outputs(
+    plan: &NotebookPlan,
+    results: &[Envelope],
+) -> Result<Vec<crate::writer::notebook::NotebookMapOutput>> {
+    ensure!(
+        results.len() == plan.chunks.len(),
+        "notebook map coverage incomplete"
+    );
+    results
+        .iter()
+        .enumerate()
+        .map(|(ordinal, envelope)| {
+            let Record::NotebookStage(stage) = Ledger::decode(envelope)? else {
+                bail!("notebook map result absent")
+            };
+            ensure!(
+                stage.ordinal == ordinal
+                    && stage.kind == NotebookStageKind::Map
+                    && stage.outcome == Some(NotebookStageOutcome::Generated),
+                "notebook map result unavailable"
+            );
+            Ok(crate::writer::notebook::NotebookMapOutput {
+                stage_id: stage.id,
+                result_revision: encoded_revision(envelope)?,
+                output_digest: stage
+                    .observed_output_digest
+                    .context("notebook map digest absent")?,
+                text: stage.output.context("notebook map text absent")?,
+            })
+        })
+        .collect()
 }
 impl NotebookPreparedStage {
     pub fn input_digest(&self) -> Result<String> {
@@ -105,7 +117,7 @@ pub struct NotebookResult {
     pub observed_output_bytes: Option<u64>,
     pub failure: Option<NotebookFailure>,
 }
-fn encoded_revision(envelope: &Envelope) -> Result<String> {
+pub(super) fn encoded_revision(envelope: &Envelope) -> Result<String> {
     Ok(digest(&serde_json::to_vec(envelope)?))
 }
 fn guarded(envelope: &Envelope) -> Envelope {
@@ -114,6 +126,89 @@ fn guarded(envelope: &Envelope) -> Envelope {
     next.revision_id = Uuid::new_v4();
     next.operation_id = Uuid::new_v4();
     next
+}
+
+pub(super) fn prepared_stage(
+    plan: &NotebookPlan,
+    plan_revision: &str,
+    results: &[Envelope],
+    kind: NotebookStageKind,
+    ordinal: usize,
+    input_digest: String,
+) -> Result<NotebookStage> {
+    let mut predecessors = Vec::new();
+    match kind {
+        NotebookStageKind::Map => ensure!(
+            ordinal == results.len()
+                && ordinal < plan.chunks.len()
+                && plan.map_input_digests[ordinal] == input_digest,
+            "invalid notebook map progression"
+        ),
+        NotebookStageKind::Reduce => {
+            ensure!(
+                ordinal == 0 && results.len() == plan.chunks.len(),
+                "incomplete notebook reduction"
+            );
+            for envelope in results {
+                let Record::NotebookStage(result) = Ledger::decode(envelope)? else {
+                    bail!("notebook map result absent")
+                };
+                ensure!(
+                    result.kind == NotebookStageKind::Map
+                        && result.outcome == Some(NotebookStageOutcome::Generated),
+                    "notebook map result unavailable"
+                );
+                predecessors.push((
+                    result.id,
+                    encoded_revision(envelope)?,
+                    result
+                        .observed_output_digest
+                        .context("notebook output digest absent")?,
+                ));
+            }
+        }
+    }
+    let stage = NotebookStage {
+        id: NotebookStage::identity(plan.operation, kind, ordinal),
+        conversation: plan.conversation,
+        operation: plan.operation,
+        plan_id: plan.id,
+        core_digest: plan.core_digest.clone(),
+        plan_revision: plan_revision.to_owned(),
+        kind,
+        ordinal,
+        archive_id: plan.archive_id,
+        source_revision: plan.source_revision.clone(),
+        input_digest,
+        predecessors,
+        prepared_revision: None,
+        outcome: None,
+        invoked: None,
+        output: None,
+        observed_output_digest: None,
+        observed_output_bytes: None,
+        failure: None,
+    };
+    stage.validate()?;
+    Ok(stage)
+}
+
+pub(super) fn finished_stage(
+    prepared: &Envelope,
+    result: NotebookResult,
+) -> Result<Box<NotebookStage>> {
+    let Record::NotebookStage(mut stage) = Ledger::decode(prepared)? else {
+        bail!("notebook preparation absent")
+    };
+    stage.prepared_revision = Some(encoded_revision(prepared)?);
+    stage.outcome = Some(result.outcome);
+    stage.invoked = Some(result.invoked);
+    stage.output = result.output;
+    stage.observed_output_digest = result.observed_output_digest;
+    stage.observed_output_bytes = result.observed_output_bytes;
+    stage.failure = result.failure;
+    stage.validate()?;
+    Ok(stage)
 }
 
 impl Ledger {
@@ -265,6 +360,14 @@ impl Ledger {
     /// Atomic user/source/plan admission through the existing Ledger receipt path.
     /// Historical replay returns no cursor, including a committed lost acknowledgment.
     pub fn admit_notebook(&self, input: NotebookAdmission) -> Result<Option<NotebookRunCursor>> {
+        self.admit_notebook_input(input, None)
+    }
+
+    pub(crate) fn admit_notebook_input(
+        &self,
+        input: NotebookAdmission,
+        submitted: Option<&SubmittedUser>,
+    ) -> Result<Option<NotebookRunCursor>> {
         let NotebookAdmission {
             mut plan,
             archive,
@@ -293,13 +396,34 @@ impl Ledger {
             "duplicate notebook history guard"
         );
         Self::validate_turn(&user)?;
+        let (publication, user_parent) = if let Some(submitted) = submitted {
+            let saved = submitted.turn();
+            SubmittedUser::require_reader(saved)?;
+            submitted.check_current(self)?;
+            let (submitted_root, submitted_user) = submitted.heads();
+            ensure!(
+                expected == submitted_root
+                    && user.id == saved.id
+                    && user.conversation == saved.conversation
+                    && user.exchange == saved.exchange
+                    && saved.exchange == plan.operation
+                    && user.text == saved.text
+                    && plan.prior.is_some(),
+                "submitted notebook refinement changed"
+            );
+            (
+                crate::writer::stage(plan.operation, "prepare-composer-notebook"),
+                submitted_user,
+            )
+        } else {
+            ensure!(
+                user.id == crate::writer::stage(plan.operation, "user"),
+                "invalid notebook user identity"
+            );
+            (plan.operation, ExpectedHeads::default())
+        };
         ensure!(
-            user.id
-                == Uuid::new_v5(
-                    &Uuid::NAMESPACE_URL,
-                    format!("urn:rmb:writer:v1:{}:user", plan.operation).as_bytes()
-                )
-                && user.conversation == plan.conversation
+            user.conversation == plan.conversation
                 && user.role == Role::User
                 && user.mode == Mode::Writer
                 && user.outcome == Outcome::Interpreted
@@ -325,16 +449,40 @@ impl Ledger {
                 .map(|e| (e.namespace, e.record_id, e.revision_id))
                 .collect::<Vec<_>>(),
         ))?;
-        if self.replay(plan.operation, &fingerprint)?.is_some() {
+        let fingerprint = match submitted {
+            Some(submitted) => Self::fingerprint(&(
+                "admit-composer-notebook-refinement-v1",
+                fingerprint,
+                submitted.turn_revision(),
+            ))?,
+            None => fingerprint,
+        };
+        if self.replay(publication, &fingerprint)?.is_some() {
             return Ok(None);
         }
         let (_, mut root) = self.live_root(plan.conversation, Some(&expected))?;
-        user.created_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
-        user.updated_ms = user.created_ms;
+        if let Some(submitted) = submitted {
+            ensure!(
+                submitted
+                    .composer_visit()
+                    .is_some_and(|(document, page, _)| {
+                        document == archive.document
+                            && root.binding == Some(Self::binding_id(document, page))
+                    }),
+                "submitted notebook binding changed"
+            );
+            let saved = submitted.turn();
+            user.sequence = saved.sequence;
+            user.created_ms = saved.created_ms;
+            user.updated_ms = saved.updated_ms;
+        } else {
+            user.created_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            user.updated_ms = user.created_ms;
+        }
         ensure!(
             (archive.turn == user.id) == plan.prior.is_none()
                 && user.correction_of == plan.prior.as_ref().map(|prior| prior.0),
@@ -350,7 +498,7 @@ impl Ledger {
                     && matches!(Self::decode(selected)?,Record::Turn(ref draft)
                     if draft.role == Role::Assistant && draft.mode == Mode::Writer
                     && draft.outcome == Outcome::Generated && draft.sources == vec![archive.id]
-                    && draft.sequence < root.next_sequence
+                    && draft.sequence < submitted.map_or(root.next_sequence, |s| s.turn().sequence)
                     && draft.text.as_ref().is_some_and(|body| digest(body.as_bytes()) == *text)),
                 "notebook prior draft mismatch"
             );
@@ -406,16 +554,18 @@ impl Ledger {
             guarded(&original)
         });
         records.push(plan_envelope);
-        user.sequence = root.next_sequence;
-        root.next_sequence = root
-            .next_sequence
-            .checked_add(1)
-            .context("notebook chronology exhausted")?;
-        root.updated_ms = user.updated_ms;
+        if submitted.is_none() {
+            user.sequence = root.next_sequence;
+            root.next_sequence = root
+                .next_sequence
+                .checked_add(1)
+                .context("notebook chronology exhausted")?;
+            root.updated_ms = user.updated_ms;
+        }
         let user_envelope = self.envelope(
             Namespace::Conversation,
             user.id,
-            ExpectedHeads::default(),
+            user_parent,
             Record::Turn(user),
             vec![],
         )?;
@@ -438,8 +588,7 @@ impl Ledger {
             },
             std::io::Cursor::new(canonical),
         )?;
-        let (_, fresh) =
-            self.publish_observed(plan.operation, fingerprint, root, records, binding)?;
+        let (_, fresh) = self.publish_observed(publication, fingerprint, root, records, binding)?;
         Ok(fresh.then_some(NotebookRunCursor {
             plan,
             root: root_heads,
@@ -457,61 +606,14 @@ impl Ledger {
         ordinal: usize,
         input_digest: String,
     ) -> Result<Option<NotebookPreparedStage>> {
-        let plan = &cursor.plan;
-        let mut predecessors = Vec::new();
-        match kind {
-            NotebookStageKind::Map => ensure!(
-                ordinal == cursor.results.len()
-                    && ordinal < plan.chunks.len()
-                    && plan.map_input_digests[ordinal] == input_digest,
-                "invalid notebook map progression"
-            ),
-            NotebookStageKind::Reduce => {
-                ensure!(
-                    ordinal == 0 && cursor.results.len() == plan.chunks.len(),
-                    "incomplete notebook reduction"
-                );
-                for envelope in &cursor.results {
-                    let Record::NotebookStage(result) = Self::decode(envelope)? else {
-                        bail!("notebook map result absent")
-                    };
-                    ensure!(
-                        result.kind == NotebookStageKind::Map
-                            && result.outcome == Some(NotebookStageOutcome::Generated),
-                        "notebook map result unavailable"
-                    );
-                    predecessors.push((
-                        result.id,
-                        encoded_revision(envelope)?,
-                        result
-                            .observed_output_digest
-                            .context("notebook output digest absent")?,
-                    ));
-                }
-            }
-        }
-        let stage = NotebookStage {
-            id: NotebookStage::identity(plan.operation, kind, ordinal),
-            conversation: plan.conversation,
-            operation: plan.operation,
-            plan_id: plan.id,
-            core_digest: plan.core_digest.clone(),
-            plan_revision: cursor.plan_revision.clone(),
+        let stage = prepared_stage(
+            &cursor.plan,
+            &cursor.plan_revision,
+            &cursor.results,
             kind,
             ordinal,
-            archive_id: plan.archive_id,
-            source_revision: plan.source_revision.clone(),
             input_digest,
-            predecessors,
-            prepared_revision: None,
-            outcome: None,
-            invoked: None,
-            output: None,
-            observed_output_digest: None,
-            observed_output_bytes: None,
-            failure: None,
-        };
-        stage.validate()?;
+        )?;
         let operation = stage.transition(false);
         let fingerprint = stage.prepare_fingerprint()?;
         if self.replay(operation, &fingerprint)?.is_some() {
@@ -551,25 +653,26 @@ impl Ledger {
         prepared: NotebookPreparedStage,
         result: NotebookResult,
     ) -> Result<NotebookStagePublication> {
+        Ok(self
+            .finish_notebook_stage_receiving(prepared, result, None)?
+            .0)
+    }
+
+    pub(crate) fn finish_notebook_stage_receiving(
+        &self,
+        prepared: NotebookPreparedStage,
+        result: NotebookResult,
+        failed_user: Option<Uuid>,
+    ) -> Result<(NotebookStagePublication, Option<NotebookStopped>)> {
         let NotebookPreparedStage {
             mut cursor,
             prepared,
         } = prepared;
-        let Record::NotebookStage(mut stage) = Self::decode(&prepared)? else {
-            bail!("notebook preparation absent")
-        };
-        stage.prepared_revision = Some(encoded_revision(&prepared)?);
-        stage.outcome = Some(result.outcome);
-        stage.invoked = Some(result.invoked);
-        stage.output = result.output;
-        stage.observed_output_digest = result.observed_output_digest;
-        stage.observed_output_bytes = result.observed_output_bytes;
-        stage.failure = result.failure;
-        stage.validate()?;
+        let stage = finished_stage(&prepared, result)?;
         let operation = stage.transition(true);
         let fingerprint = stage.finish_fingerprint()?;
         if self.replay(operation, &fingerprint)?.is_some() {
-            return Ok(NotebookStagePublication::Unobserved);
+            return Ok((NotebookStagePublication::Unobserved, None));
         }
         let generated = stage.outcome == Some(NotebookStageOutcome::Generated);
         let envelope = self.envelope(
@@ -584,13 +687,26 @@ impl Ledger {
         let Some(mut cursor) =
             self.publish_notebook_cursor(cursor, operation, fingerprint, envelope.clone())?
         else {
-            return Ok(NotebookStagePublication::Unobserved);
+            return Ok((NotebookStagePublication::Unobserved, None));
         };
         if !generated {
-            return Ok(NotebookStagePublication::Stopped);
+            let stopped = failed_user
+                .map(|user| {
+                    let envelope = cursor
+                        .guards
+                        .iter()
+                        .find(|e| e.namespace == Namespace::Conversation && e.record_id == user)
+                        .context("stopped notebook user guard absent")?;
+                    Ok::<_, anyhow::Error>(NotebookStopped {
+                        root: cursor.root,
+                        user_revision: envelope.revision_id,
+                    })
+                })
+                .transpose()?;
+            return Ok((NotebookStagePublication::Stopped, stopped));
         }
         cursor.results.push(envelope);
-        Ok(NotebookStagePublication::Generated(Box::new(cursor)))
+        Ok((NotebookStagePublication::Generated(Box::new(cursor)), None))
     }
     fn publish_notebook_cursor(
         &self,

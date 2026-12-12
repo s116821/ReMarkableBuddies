@@ -1,0 +1,552 @@
+//! Present one already-submitted typed turn on its existing stock conversation page.
+use super::*;
+use crate::{
+    conversation::{CompletionEvidence, SubmittedUser},
+    workflow::{
+        conversation_dispatch::{Dispatch, TypedReplyDelivery},
+        exchange_history::{
+            Content, Edit, EditAction, Effect, PageBackend, PageOwner, PageState,
+            PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
+        },
+        resident_output::format_question,
+    },
+};
+
+impl<M: LLMEngine> Orchestrator<M> {
+    /// The editor owns Submit and conditional clearing. Its verified post-clear
+    /// observation and scene are the baseline for this one exchange.
+    pub fn answer_stock_typed_followup(
+        &mut self,
+        dispatch: &mut Dispatch<'_>,
+        submitted: SubmittedUser,
+        cleared: SourceObservation,
+        cleared_scene: &[u8],
+        input: RequestInput,
+    ) -> Result<TypedReplyDelivery> {
+        ensure!(
+            submitted.composer_visit()
+                == Some((cleared.document, cleared.page, cleared.visit.as_str()))
+                && cleared.capability_revision == PROCEDURE
+                && cleared.evidence_procedure == PROCEDURE
+                && cleared.content_revision.as_deref() == Some(digest(cleared_scene).as_str()),
+            "Submitted stock visit or cleared scene differs"
+        );
+        let bound = stock_binding(&self.ledger, cleared.document, cleared.page)?
+            .context("Submitted stock page has no local binding")?;
+        ensure!(
+            bound.receipt().conversation == submitted.turn().conversation
+                && bound.receipt().evidence_origin == PROCEDURE,
+            "Submitted stock conversation binding differs"
+        );
+
+        let previous = native_text::read(cleared_scene)?;
+        history_heading_steps(&previous)?;
+        let text = previous.text();
+        let (header, history) = text
+            .split_once("\n\n")
+            .context("Cleared stock heading absent")?;
+        let state = PageState {
+            owner: PageOwner {
+                document: cleared.document,
+                page: cleared.page,
+                session: cleared.session.clone(),
+                visit: cleared.visit.clone(),
+            },
+            content: Content {
+                header: header.to_owned(),
+                composer: String::new(),
+                status: String::new(),
+                // Earlier text stays opaque. Its formatting, ink and layout
+                // are verified against the original scene on both saves.
+                unrelated: history.to_owned(),
+                exchanges: Vec::new(),
+            },
+            seal: digest(cleared_scene),
+        };
+        let mut page = StockTypedPage {
+            notebook: Notebook::installed()?.for_typed_reply(),
+            workflow: &mut self.workflow,
+            input,
+            baseline: cleared_scene,
+            previous,
+            state,
+            exchange: submitted.turn().exchange,
+            output: None,
+            prefix: String::new(),
+            submitted_answer: None,
+        };
+        dispatch.answer_typed_followup(&self.ledger, &mut self.llm, submitted, cleared, &mut page)
+    }
+}
+
+struct StockTypedPage<'a> {
+    notebook: Notebook,
+    workflow: &'a mut Workflow,
+    input: RequestInput,
+    baseline: &'a [u8],
+    previous: native_text::NativeText,
+    state: PageState,
+    exchange: Uuid,
+    output: Option<StockWrite>,
+    prefix: String,
+    submitted_answer: Option<(Selection, SourceObservation)>,
+}
+
+impl StockTypedPage<'_> {
+    fn observation(&self, selected: &Selection, seal: String) -> Result<SourceObservation> {
+        Ok(SourceObservation {
+            document: selected.document(),
+            page: selected.page(),
+            visit: selected.visit.clone(),
+            session: selected.session.clone(),
+            order_revision: Some(digest(&serde_json::to_vec(&selected.order())?)),
+            content_revision: Some(seal),
+            capability_revision: PROCEDURE.into(),
+            evidence_procedure: PROCEDURE.into(),
+        })
+    }
+
+    fn delta(state: &PageState, exchange_id: Uuid, edit: &Edit) -> Result<String> {
+        ensure!(edit.before == *state, "Typed stock edit baseline differs");
+        let [exchange] = edit.expected.exchanges.as_slice() else {
+            anyhow::bail!("Typed stock edit changed earlier exchanges")
+        };
+        ensure!(
+            exchange.id == exchange_id
+                && state.content.header == edit.expected.header
+                && state.content.composer == edit.expected.composer
+                && state.content.unrelated == edit.expected.unrelated,
+            "Typed stock edit exceeded its exchange"
+        );
+        let notice = match (&edit.action, edit.expected.status.as_str()) {
+            (
+                EditAction::PresentFeedback,
+                crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+            ) if edit.operation
+                == crate::writer::stage(exchange_id, "composer-saved-answer-notice") =>
+            {
+                Some(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE)
+            }
+            (EditAction::PresentFeedback, crate::conversation_feedback::SAVED_DRAFT_NOTICE)
+                if edit.operation
+                    == crate::writer::stage(exchange_id, "composer-saved-draft-notice") =>
+            {
+                Some(crate::conversation_feedback::SAVED_DRAFT_NOTICE)
+            }
+            _ => None,
+        };
+        if let Some(notice) = notice {
+            ensure!(
+                edit.expected.status == notice
+                    && state.content.status != notice
+                    && state.content.exchanges == edit.expected.exchanges
+                    && exchange.turns.len() == 1,
+                "Typed stock saved reply notice changed the exchange"
+            );
+            return Ok(format_answer_after_question(notice));
+        }
+        ensure!(
+            state.content.status == edit.expected.status,
+            "Typed stock status changed"
+        );
+        match (&edit.action, exchange.turns.as_slice()) {
+            (EditAction::PresentUser, [question]) if state.content.exchanges.is_empty() => {
+                Ok(format_question(&question.text))
+            }
+            (EditAction::PresentAnswer | EditAction::PresentFeedback, [question, reply]) => {
+                let [shown] = state.content.exchanges.as_slice() else {
+                    anyhow::bail!("Typed stock question was not shown")
+                };
+                let [original] = shown.turns.as_slice() else {
+                    anyhow::bail!("Typed stock answer was already shown")
+                };
+                ensure!(
+                    original.id == question.id
+                        && original.text == question.text
+                        && original.about == question.about
+                        && (edit.action == EditAction::PresentFeedback
+                            || original.revision == question.revision),
+                    "Typed stock edit replaced the question"
+                );
+                Ok(format_answer_after_question(&reply.text))
+            }
+            _ => anyhow::bail!("Unsupported typed stock edit"),
+        }
+    }
+
+    fn start(
+        &mut self,
+        edit: &Edit,
+        started: &mut bool,
+    ) -> Result<(Selection, StockWrite, String)> {
+        let delta = Self::delta(&self.state, self.exchange, edit)?;
+        let selected = self.notebook.select_in(&self.state.owner.session)?;
+        ensure!(
+            selected.document() == self.state.owner.document
+                && selected.page() == self.state.owner.page
+                && selected.visit == self.state.owner.visit,
+            "Typed stock destination changed"
+        );
+        let target = StockOutputTarget {
+            notebook: &self.notebook,
+            opened: &selected,
+            baseline: Some(self.baseline),
+            inserted: false,
+        };
+        let mut output = match self.output.take() {
+            Some(output) => output,
+            None => {
+                ensure!(
+                    edit.action == EditAction::PresentUser,
+                    "Typed stock prefix absent"
+                );
+                let (mut output, _) = StockWrite::prepare_reader(
+                    &target,
+                    &mut self.input,
+                    false,
+                    ResidentOutputText::Plain(&delta),
+                )?;
+                output.cursor = StockCursor::AfterHeading(history_heading_steps(&self.previous)?);
+                output
+            }
+        };
+        output.check_text(&delta)?;
+        // Both renderers start with a single ASCII byte. Start a real edit
+        // while its Store heads are held; the rest belongs to this same keyboard.
+        let first = delta.get(..1).context("Typed stock output prefix absent")?;
+        output.write_with_start(
+            self.workflow,
+            &target,
+            &mut self.input,
+            first,
+            Some(&self.state.seal),
+            || *started = true,
+        )?;
+        Ok((selected, output, delta))
+    }
+
+    fn finish(
+        &mut self,
+        edit: &Edit,
+        selected: Selection,
+        mut output: StockWrite,
+        delta: String,
+    ) -> Result<Effect> {
+        let target = StockOutputTarget {
+            notebook: &self.notebook,
+            opened: &selected,
+            baseline: Some(self.baseline),
+            inserted: false,
+        };
+        let expected = format!("{}{delta}", self.prefix);
+        // A normal save may already include the first character. Validate any
+        // observed update against just the character this keyboard emitted.
+        let until = Instant::now() + SAVE_BUDGET;
+        loop {
+            require_target(self.workflow, &self.notebook, &selected, &mut self.input)?;
+            output.watch.ready()?;
+            let scene = self
+                .notebook
+                .scene(&selected)?
+                .context("Typed stock scene disappeared")?;
+            if output.watch.stable()? {
+                if digest(&scene) != self.state.seal {
+                    confirm_started_prefix(
+                        &self.previous,
+                        &native_text::read(&scene)?,
+                        &expected[..self.prefix.len() + 1],
+                    )?;
+                }
+                break;
+            }
+            ensure!(Instant::now() < until, "Typed stock prefix kept changing");
+        }
+        let mut metadata = StockMetadataCache::default();
+        let mut guard = || {
+            require_target_with(self.workflow, &selected, &mut self.input, || {
+                self.notebook
+                    .select_in_for_write(&selected.session, &mut metadata)
+            })
+        };
+        let rest = write_stock_characters(&mut output.keyboard, &delta[1..], &mut guard);
+        let released = output.keyboard.release_all();
+        rest.and(released)?;
+        let end = Instant::now() + SAVE_BUDGET;
+        let (seal, submitted) = if edit.action == EditAction::PresentAnswer {
+            let observation = output.wait_for_submitted_answer(
+                &target,
+                Some(&self.previous),
+                &expected,
+                end,
+                &mut || {
+                    self.workflow.check_request_progress()?;
+                    self.notebook.check_session(&selected.session)
+                },
+            )?;
+            let seal = observation
+                .content_revision
+                .clone()
+                .context("Typed stock answer save has no revision")?;
+            (seal, Some(observation))
+        } else {
+            let seal =
+                output.wait_for_text(&target, Some(&self.previous), &expected, end, &mut || {
+                    require_target(self.workflow, &self.notebook, &selected, &mut self.input)
+                })?;
+            require_target(self.workflow, &self.notebook, &selected, &mut self.input)?;
+            (seal, None)
+        };
+        self.state.content = edit.expected.clone();
+        self.state.seal = seal;
+        self.prefix = expected;
+        self.output = Some(output);
+        let page = Box::new(self.state.clone());
+        if let Some(observation) = submitted {
+            self.submitted_answer = Some((selected, observation.clone()));
+            let answer = &edit.expected.exchanges[0].turns[1];
+            Ok(Effect::VerifiedPair {
+                page,
+                evidence: Box::new(CompletionEvidence {
+                    native_operation: edit.operation,
+                    exact_text: answer.text.clone(),
+                    observation,
+                    procedure: SAVE_PROCEDURE.into(),
+                }),
+            })
+        } else {
+            Ok(Effect::Verified {
+                operation: edit.operation,
+                page,
+            })
+        }
+    }
+}
+
+fn confirm_started_prefix(
+    previous: &native_text::NativeText,
+    saved: &native_text::NativeText,
+    emitted: &str,
+) -> Result<()> {
+    ensure!(
+        crate::workflow::resident_output::development::saved_reader::matches_stock_typed_prefix(
+            previous, saved, emitted
+        )?,
+        "Typed stock prefix changed"
+    );
+    Ok(())
+}
+
+impl PageBackend for StockTypedPage<'_> {
+    fn take_presentation(&mut self) -> Option<PresentationReceipt> {
+        None
+    }
+
+    fn observe(&mut self) -> Result<PageState> {
+        let current = self.observe_source()?;
+        let owner = &self.state.owner;
+        ensure!(
+            owner.document == current.document
+                && owner.page == current.page
+                && owner.session == current.session
+                && owner.visit == current.visit
+                && current.content_revision.as_deref() == Some(self.state.seal.as_str()),
+            "Typed stock page changed"
+        );
+        Ok(self.state.clone())
+    }
+
+    fn apply(&mut self, _: &Edit) -> Effect {
+        // This owner implements only the two-phase typed presentation contract.
+        Effect::Refused
+    }
+
+    fn observe_verified_pair(&mut self, evidence: &CompletionEvidence) -> Result<PageState> {
+        self.observe_typed_answer(evidence)?;
+        Ok(self.state.clone())
+    }
+
+    fn bind_completed_answer(
+        &mut self,
+        operation: Uuid,
+        verified: &PageState,
+        draft: Uuid,
+        completed: Uuid,
+    ) -> bool {
+        if operation != self.exchange || verified != &self.state {
+            return false;
+        }
+        let Some(answer) = self
+            .state
+            .content
+            .exchanges
+            .first_mut()
+            .and_then(|e| e.turns.get_mut(1))
+        else {
+            return false;
+        };
+        if answer.revision != draft {
+            return false;
+        }
+        answer.revision = completed;
+        true
+    }
+}
+
+impl SubmittedReaderPage for StockTypedPage<'_> {
+    fn observe_typed_answer(&mut self, evidence: &CompletionEvidence) -> Result<SourceObservation> {
+        let (selected, original) = self
+            .submitted_answer
+            .as_ref()
+            .context("Typed stock answer was not submitted")?;
+        ensure!(
+            original == &evidence.observation && self.state.matches_source(original),
+            "Typed stock answer evidence changed"
+        );
+        let target = StockOutputTarget {
+            notebook: &self.notebook,
+            opened: selected,
+            baseline: Some(self.baseline),
+            inserted: false,
+        };
+        self.workflow.check_request_progress()?;
+        self.notebook.check_session(&selected.session)?;
+        let revision = self
+            .output
+            .as_mut()
+            .context("Typed stock answer output absent")?
+            .observe_submitted_text(&target, Some(&self.previous), &self.prefix)?;
+        ensure!(
+            revision.as_deref() == Some(self.state.seal.as_str()),
+            "Typed stock answer save changed before settlement"
+        );
+        self.notebook.check_session(&selected.session)?;
+        Ok(original.clone())
+    }
+
+    fn supports_typed_answer(&self, answer: &str) -> bool {
+        self.output.as_ref().is_some_and(|output| {
+            output
+                .check_text(&format_answer_after_question(answer))
+                .is_ok()
+        })
+    }
+
+    fn observe_source(&mut self) -> Result<SourceObservation> {
+        let owner = &self.state.owner;
+        let (selected, scene) = self
+            .notebook
+            .submitted_scene(owner.document, owner.page, &owner.session, &owner.visit)?
+            .with_context(|| {
+                crate::workflow::conversation_dispatch::LeftSubmittedPage(owner.clone())
+            })?;
+        self.observation(&selected, digest(&scene))
+    }
+
+    fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
+        let mut started = false;
+        match self.start(edit, &mut started) {
+            Ok((selected, output, delta)) => TypedPageEdit::Pending(Box::new(move || {
+                self.finish(edit, selected, output, delta)
+                    .unwrap_or_else(|error| {
+                        log::debug!("Typed stock save unconfirmed: {error:#}");
+                        Effect::Unknown
+                    })
+            })),
+            Err(error) => {
+                log::debug!("Typed stock edit did not finish starting: {error:#}");
+                TypedPageEdit::Immediate(if started {
+                    Effect::Unknown
+                } else {
+                    Effect::Refused
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_saved_writer_notice_edits_only_the_current_exchange_status() -> Result<()> {
+        use crate::workflow::exchange_history::{PresentedExchange, PresentedTurn};
+        let exchange = Uuid::new_v4();
+        let before = PageState {
+            owner: PageOwner {
+                document: Uuid::new_v4(),
+                page: Uuid::new_v4(),
+                session: "fixture-session".into(),
+                visit: "fixture-visit".into(),
+            },
+            content: Content {
+                header: "ReMarkableBuddies".into(),
+                composer: String::new(),
+                status: String::new(),
+                unrelated: "earlier turns and edits".into(),
+                exchanges: vec![PresentedExchange {
+                    id: exchange,
+                    turns: vec![PresentedTurn {
+                        id: Uuid::new_v4(),
+                        revision: Uuid::new_v4(),
+                        text: "Make a note based on this conversation.".into(),
+                        about: None,
+                    }],
+                }],
+            },
+            seal: "question-save".into(),
+        };
+        let mut expected = before.content.clone();
+        expected.status = crate::conversation_feedback::SAVED_DRAFT_NOTICE.into();
+        let mut edit = Edit {
+            operation: crate::writer::stage(exchange, "composer-saved-draft-notice"),
+            action: EditAction::PresentFeedback,
+            before: before.clone(),
+            expected,
+        };
+        assert_eq!(
+            StockTypedPage::delta(&before, exchange, &edit)?,
+            "\nA: Full draft saved in Buddy history.\n"
+        );
+        edit.expected.exchanges[0].turns[0].text.push('!');
+        assert!(StockTypedPage::delta(&before, exchange, &edit).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn typed_stock_partial_save_preserves_old_history_and_ink() -> Result<()> {
+        let previous = native_text::read(include_bytes!(
+            "../../../../tests/fixtures/native-history/ink-before.rm"
+        ))?;
+        let mut partial = previous.clone();
+        // Stock can save the first character in the same paragraph as the
+        // previous exchange before the new question's newline is sent.
+        partial.paragraphs[2].characters.insert(
+            0,
+            native_text::Character {
+                value: 'Q',
+                bold: false,
+                italic: false,
+            },
+        );
+        confirm_started_prefix(&previous, &partial, "Q")?;
+        assert!(confirm_started_prefix(&previous, &partial, "Q:").is_err());
+
+        let mut edited = partial.clone();
+        let older = edited
+            .paragraphs
+            .iter_mut()
+            .skip(2)
+            .flat_map(|p| &mut p.characters)
+            .nth(1)
+            .context("missing earlier text in stock fixture")?;
+        older.bold = !older.bold;
+        assert!(confirm_started_prefix(&previous, &edited, "Q").is_err());
+        partial
+            .scene_records
+            .pop()
+            .context("missing scene data in stock ink fixture")?;
+        assert!(confirm_started_prefix(&previous, &partial, "Q").is_err());
+        Ok(())
+    }
+}

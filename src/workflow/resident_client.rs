@@ -396,17 +396,32 @@ pub(super) fn seed_unresolved_insertion(
     request: &Frame,
     reply_received: bool,
 ) -> Result<()> {
+    seed_insertion(
+        store,
+        conversation,
+        request,
+        reply_received.then_some(Reply::Indeterminate),
+    )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn seed_insertion(
+    store: &Store,
+    conversation: Uuid,
+    request: &Frame,
+    reply_received: Option<Reply>,
+) -> Result<()> {
     let request_sha256 = request
         .fingerprint()
         .map_err(|_| anyhow::anyhow!("invalid fixture insertion frame"))?;
     reserve(store, conversation, request, request_sha256)?;
-    if !reply_received {
+    let Some(reply) = reply_received else {
         return Ok(());
-    }
+    };
     let response = Frame {
         message: Message::Response {
             request_sha256,
-            reply: Reply::Indeterminate,
+            reply,
         },
         ..request.clone()
     };

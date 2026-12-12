@@ -52,11 +52,353 @@ fn report_value(report: Report) -> Value {
     report.write_to(&mut bytes).unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
+
+#[test]
+fn connected_backup_read_honors_the_installed_provider_gate_and_fixed_stdin() {
+    let operation = Uuid::new_v4();
+    let mut input = json!({
+        "control_version":1,"operation":operation,"action":"list",
+        "expected_mode":{"actor":Uuid::new_v4(),"sha256":"1".repeat(64)},"budget_ms":10_000,
+    });
+    let call = |path: &str, request: &Value| {
+        let bytes = serde_json::to_vec(request).unwrap();
+        report_value(run(
+            Operation::ReadIsolatedBackup,
+            Some(Path::new(path)),
+            None,
+            &mut bytes.as_slice(),
+        ))
+    };
+    let report = call("-", &input);
+    if isolated_provision::installed_eligible() {
+        assert_eq!(report["status"], "unavailable");
+    } else {
+        assert_eq!(report["status"], "unsupported");
+        assert_eq!(
+            report["isolated_backup_read"],
+            json!({
+                "action":"list","operation":operation,"outcome":"provider-binding-unqualified",
+            })
+        );
+    }
+    assert_eq!(call("input.json", &input)["status"], "invalid-input");
+    input["action"] = json!("select");
+    assert_eq!(call("-", &input)["status"], "invalid-input");
+    input["action"] = json!("download");
+    input["revision"] = json!("2".repeat(64));
+    input["marker_sha256"] = json!("3".repeat(64));
+    assert_eq!(call("-", &input)["status"], "invalid-input");
+    let bytes = serde_json::to_vec(&input).unwrap();
+    let report = admit_isolated_backup_read(
+        Operation::DownloadIsolatedBackup,
+        Some(Path::new("-")),
+        None,
+        &mut bytes.as_slice(),
+        isolated_provision::installed_eligible(),
+    )
+    .err()
+    .unwrap();
+    let report = report_value(*report);
+    assert_eq!(report["operation"], "download-isolated-backup");
+    if isolated_provision::installed_eligible() {
+        assert_eq!(report["status"], "unavailable");
+    } else {
+        assert_eq!(report["status"], "unsupported");
+        assert_eq!(
+            report["isolated_backup_read"]["outcome"],
+            "provider-binding-unqualified"
+        );
+    }
+}
+
+#[test]
+fn report_only_backup_download_validates_and_preserves_unqualified_receipt() {
+    let operation = Uuid::new_v4();
+    let mut request = json!({
+        "control_version":1, "operation":operation, "action":"download",
+        "expected_mode":{"actor":Uuid::new_v4(),"sha256":"1".repeat(64)},
+        "budget_ms":10_000, "revision":"2".repeat(64),
+    });
+    // The non-Linux CLI uses this report-only dispatcher.
+    let write = |request: &Value| {
+        let bytes = serde_json::to_vec(request).unwrap();
+        report_value(run(
+            Operation::DownloadIsolatedBackup,
+            Some(Path::new("-")),
+            None,
+            &mut bytes.as_slice(),
+        ))
+    };
+    let invalid = write(&request);
+    assert_eq!(invalid["status"], "invalid-input");
+    assert!(invalid.get("isolated_backup_read").is_none());
+    request["marker_sha256"] = json!("3".repeat(64));
+    let refused = write(&request);
+    assert_eq!(refused["operation"], "download-isolated-backup");
+    assert_eq!(refused["status"], "unsupported");
+    assert_eq!(
+        refused["isolated_backup_read"],
+        json!({
+            "action":"download", "operation":operation, "outcome":"provider-binding-unqualified"
+        })
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod download {
+    use super::*;
+    use nix::libc;
+    use std::{
+        io::{self, PipeWriter},
+        os::fd::{AsFd, AsRawFd},
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    fn admitted(fixture: &Fixture, deadline: Instant) -> IsolatedReadAdmission {
+        let store = fixture.store();
+        set(&store, choice(1));
+        let snapshot = store.sync_mode_snapshot().unwrap();
+        let request = isolated_read::Request::parse(
+            &serde_json::to_vec(&json!({
+                "control_version":1, "operation":Uuid::new_v4(), "expected_mode":snapshot.token,
+                "budget_ms":2000, "action":"download", "revision":"1".repeat(64),
+                "marker_sha256":"2".repeat(64),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        IsolatedReadAdmission {
+            operation: Operation::DownloadIsolatedBackup,
+            request,
+            deadline,
+            path: fixture.0.join("config.json"),
+            config: Config::default(),
+            lease: OutputLease::acquire(&store, &snapshot).unwrap(),
+            store,
+        }
+    }
+
+    fn capacity(pipe: &PipeWriter) -> usize {
+        let capacity = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETPIPE_SZ) };
+        assert!(capacity > 0);
+        capacity as usize
+    }
+
+    #[test]
+    fn paused_backup_reader_releases_store_while_the_pipe_is_still_open() {
+        let fixture = Fixture::new();
+        let paths = fixture.paths();
+        let observer_paths = paths.clone();
+        let (reader, writer) = io::pipe().unwrap();
+        let full = vec![7; capacity(&writer)];
+        let (result, done) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let value = download_output::write(
+                admitted(&fixture, deadline),
+                writer.as_fd(),
+                |_, output| {
+                    Ok((|| {
+                        output.write_all(&full)?;
+                        assert!(matches!(
+                            Store::open_existing_for_mode(observer_paths),
+                            Err(Refusal::Busy)
+                        ));
+                        output.write_all(b"blocked")?;
+                        output.flush()?;
+                        Ok(())
+                    })())
+                },
+            );
+            result.send((value, fixture)).unwrap();
+        });
+        // Keep the reader open without draining anything. On failure, close
+        // it before joining so a regression cannot hang the test runner.
+        let outcome = done.recv_timeout(Duration::from_secs(4));
+        if outcome.is_err() {
+            drop(reader);
+            worker.join().unwrap();
+            panic!("backup writer retained its lease behind a full pipe");
+        }
+        let (value, _fixture) = outcome.unwrap();
+        let error = value.unwrap_err().downcast::<io::Error>().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(Store::open_existing_for_mode(paths).is_ok());
+        drop(reader);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn slowly_drained_backup_pipe_completes_with_every_byte() {
+        let fixture = Fixture::new();
+        let (mut reader, writer) = io::pipe().unwrap();
+        let expected: Vec<u8> = (0..capacity(&writer) * 2 + 31)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let payload = expected.clone();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            download_output::write(admitted(&fixture, deadline), writer.as_fd(), |_, output| {
+                Ok((|| {
+                    output.write_all(&payload)?;
+                    output.flush()?;
+                    Ok(())
+                })())
+            })
+        });
+        let mut actual = Vec::new();
+        let mut chunk = [0; 4096];
+        loop {
+            thread::sleep(Duration::from_millis(8));
+            let read = reader.read(&mut chunk).unwrap();
+            if read == 0 {
+                break;
+            }
+            actual.extend_from_slice(&chunk[..read]);
+        }
+        worker.join().unwrap().unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn backup_output_preserves_file_redirection_and_bounds_flush() {
+        let fixture = Fixture::new();
+        fs::create_dir(&fixture.0).unwrap();
+        let path = fixture.0.join("download");
+        let file = fs::File::create(&path).unwrap();
+        let flags = || unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        let original = flags();
+        {
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut output = download_output::DeadlineOutput::new(file.as_fd(), deadline).unwrap();
+            output.write_all(b"backup bytes").unwrap();
+            output.flush().unwrap();
+        }
+        assert_eq!(flags(), original);
+        let mut expired =
+            download_output::DeadlineOutput::new(file.as_fd(), Instant::now()).unwrap();
+        assert_eq!(expired.flush().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(fs::read(path).unwrap(), b"backup bytes");
+    }
+}
 fn validated(value: &Value) -> Validated {
     serde_json::from_value::<Request>(value.clone())
         .unwrap()
         .validate()
         .unwrap()
+}
+
+#[test]
+fn provision_command_uses_original_and_preserves_the_inspect_shape() {
+    use crate::storage::drive::shared_fixture::Wire;
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let wire = Wire::new();
+    let group = Uuid::new_v4();
+    let credential = store.paths.credentials.join("drive.json");
+    let grant = wire.install_grant(credential.clone(), group);
+    let receipt = set(
+        &store,
+        SyncModeChoice::IsolatedBackup {
+            binding_sha256: grant,
+        },
+    );
+    let config = fixture.0.join("config.json");
+    files::atomic_json(&config, &json!({"paths":fixture.paths()})).unwrap();
+    let bytes = serde_json::to_vec(&json!({
+        "control_version":1, "operation":Uuid::new_v4(), "expected":store.sync_mode_snapshot().unwrap().token,
+    })).unwrap();
+    let operation = Operation::ProvisionIsolatedBackup;
+    let capture = |label: &str, report: Report| -> Value {
+        let mut frame = Vec::new();
+        report.write_to(&mut frame).unwrap();
+        assert!(frame.ends_with(b"\n"));
+        println!(
+            "isolated-wire {label} {}",
+            std::str::from_utf8(&frame).unwrap().trim_end_matches('\n')
+        );
+        serde_json::from_slice(&frame).unwrap()
+    };
+    println!(
+        "isolated-wire request {}",
+        std::str::from_utf8(&bytes).unwrap()
+    );
+    let invoke = |mut data: &[u8]| {
+        run_with_provision(
+            operation,
+            Some(Path::new("-")),
+            Some(config.clone()),
+            &mut data,
+            |store, request, config| {
+                isolated_provision::run_with(
+                    store,
+                    request,
+                    config,
+                    Ok(wire.client(credential.clone(), group)),
+                )
+            },
+        )
+    };
+    let busy = report_value(invoke(&bytes));
+    assert_eq!(busy["status"], "busy");
+    drop(store);
+    if !isolated_provision::installed_eligible() {
+        let gate = capture(
+            "unqualified",
+            run(
+                operation,
+                Some(Path::new("-")),
+                Some(config.clone()),
+                &mut bytes.as_slice(),
+            ),
+        );
+        assert_eq!(
+            gate["data"]["isolated_root"]["outcome"],
+            "provider-binding-unqualified"
+        );
+    }
+    assert!(wire.requests().is_empty());
+    assert_eq!(
+        report_value(invoke(br#"{"control_version":1,"control_version":1}"#))["status"],
+        "invalid-input"
+    );
+    let valid = capture("current", invoke(&bytes));
+    assert_eq!(valid["status"], "ok");
+    assert_eq!(valid["data"]["isolated_root"]["outcome"], "root-verified");
+    assert_eq!(
+        valid["data"]["isolated_root"]["epoch"],
+        receipt.epoch.to_string()
+    );
+    assert!(valid["data"]["receipt"].is_null());
+    assert_eq!(valid["activation_performed"], false);
+    assert!(!valid.to_string().contains("generated-1"));
+    let reopened = fixture.store();
+    set(&reopened, SyncModeChoice::LocalOnly);
+    drop(reopened);
+    let historical = capture("historical", invoke(&bytes));
+    assert_eq!(historical["status"], "ok");
+    assert_eq!(
+        historical["data"]["isolated_root"]["currency"],
+        "historical"
+    );
+    assert_eq!(
+        historical["data"]["current_snapshot"]["mode"]["kind"],
+        "local-only"
+    );
+    assert_eq!(wire.slot_posts().len(), 1);
+    let different = serde_json::to_vec(&json!({
+        "control_version":1,"operation":Uuid::new_v4(),
+        "expected":serde_json::from_slice::<Value>(&bytes).unwrap()["expected"],
+    }))
+    .unwrap();
+    let stale = report_value(invoke(&different));
+    assert_eq!(stale["status"], "conflict");
+    assert!(stale["data"].is_object() && stale["data"].get("isolated_root").is_none());
+    let inspect = report_value(run(Operation::Inspect, None, Some(config), &mut &[][..]));
+    assert!(inspect["data"].get("isolated_root").is_none());
+    assert_eq!(inspect["status"], "ok");
 }
 
 #[test]

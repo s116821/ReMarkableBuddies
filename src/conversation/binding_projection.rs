@@ -2,7 +2,7 @@
 use super::{
     BindingReceipt, DocumentOwnership, Ledger, Record, SelectedAdmission, SelectedDomainProjection,
 };
-use crate::storage::selection::SelectionToken;
+use crate::storage::selection::{SelectedSnapshot, SelectionToken};
 use crate::storage::{Namespace, Uuid};
 use anyhow::{ensure, Result};
 
@@ -23,6 +23,7 @@ pub struct SelectedBindingCandidate {
     selection: SelectionToken,
     root_revision: Uuid,
     binding_revision: Uuid,
+    binding_actor: Uuid,
     receipt: BindingReceipt,
 }
 impl SelectedBindingCandidate {
@@ -34,6 +35,10 @@ impl SelectedBindingCandidate {
     }
     pub fn binding_revision(&self) -> Uuid {
         self.binding_revision
+    }
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn binding_actor(&self) -> Uuid {
+        self.binding_actor
     }
     pub fn receipt(&self) -> &BindingReceipt {
         &self.receipt
@@ -56,66 +61,456 @@ impl SelectedAdmission {
         document: Uuid,
         page: Uuid,
     ) -> Result<SelectedBindingInspection> {
-        use SelectedBindingInspection::*;
-        use SelectedBindingUnresolved::*;
         ensure!(
             !conversation.is_nil() && !document.is_nil() && !page.is_nil(),
             "nil binding query identity"
         );
         self.with_current(accepted, |snapshot| {
-            let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
-            let ownership = projection.document_ownership()?;
-            let Some((root_envelope, root)) =
-                projection.head(Namespace::Conversation, conversation)
-            else {
-                return Ok(Unresolved(RootNotSelected));
-            };
-            let Some(root) = root else {
-                return Ok(Unresolved(RootDeleted));
-            };
-            let Record::Root(root) = root else {
-                anyhow::bail!("selected binding query root variant mismatch");
-            };
-            // Preserve complete live chronology, even when matching page IDs exist.
-            projection.inspect(conversation)?;
-            let binding_id = Ledger::binding_id(document, page);
-            let Some((binding_envelope, binding)) =
-                projection.head(Namespace::Conversation, binding_id)
-            else {
-                return Ok(Unresolved(BindingNotSelected));
-            };
-            let Some(binding) = binding else {
-                return Ok(Unresolved(BindingDeleted));
-            };
-            let Record::Binding(binding) = binding else {
-                anyhow::bail!("selected binding query binding variant mismatch");
-            };
-            if binding.conversation != conversation {
-                return Ok(Unresolved(OtherConversation));
-            }
-            match root.binding {
-                None => return Ok(Unresolved(RootUnbound)),
-                Some(id) if id != binding_id => return Ok(Unresolved(RootBoundElsewhere)),
-                Some(_) => {}
-            }
-            ensure!(
-                binding.receipt.conversation == conversation
-                    && binding.receipt.observed_document == document
-                    && binding.receipt.observed_page == page
-                    && binding.id == binding_id,
-                "selected binding query identity mismatch"
-            );
-            Ledger::validate_binding_receipt(&binding.receipt)?;
-            ensure!(
-                ownership.get(&conversation) == Some(&DocumentOwnership::Document(document)),
-                "selected binding document ownership unresolved"
-            );
-            Ok(HistoricalCandidate(Box::new(SelectedBindingCandidate {
-                selection: snapshot.token.clone(),
-                root_revision: root_envelope.revision_id,
-                binding_revision: binding_envelope.revision_id,
-                receipt: binding.receipt.clone(),
-            })))
+            inspect(snapshot, conversation, document, page)
         })
     }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn selected_successor_locked(
+        &self,
+        store: &crate::storage::Store,
+        token: &SelectionToken,
+        source: &remarkable_open_sdk::native_adapter::ReaderFacts,
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
+        self.successor_locked(store, token, source, "installed-native-guarded-v1", reads)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn stock_successor_locked(
+        &self,
+        store: &crate::storage::Store,
+        token: &SelectionToken,
+        source: &remarkable_open_sdk::native_adapter::ReaderFacts,
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
+        self.successor_locked(
+            store,
+            token,
+            source,
+            crate::device::stock_reader::PROCEDURE,
+            reads,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn successor_locked(
+        &self,
+        store: &crate::storage::Store,
+        token: &SelectionToken,
+        source: &remarkable_open_sdk::native_adapter::ReaderFacts,
+        origin: &str,
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
+        ensure!(
+            self.uses_store_ref(store) && token.scope() == self.scope(),
+            "foreign selection"
+        );
+        let document = Uuid::from_bytes(*source.page().document.as_bytes());
+        ensure!(
+            crate::memory::catalog::document_key(document)? == self.scope().key_sha256,
+            "foreign selected source document"
+        );
+        let source_index = source
+            .order()
+            .iter()
+            .position(|page| *page == source.page().page)
+            .ok_or_else(|| anyhow::anyhow!("selected source missing from order"))?;
+        let Some(target) = source.order().get(source_index + 1) else {
+            return Ok(None);
+        };
+        let target = Uuid::from_bytes(*target.as_bytes());
+        let snapshot = store
+            .selected_snapshot_with_budget(self.scope(), crate::storage::MAX_ITEMS, reads)?
+            .ok_or_else(|| anyhow::anyhow!("selected document absent"))?
+            .snapshot;
+        ensure!(&snapshot.token == token, "selected document changed");
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        if origin == crate::device::stock_reader::PROCEDURE {
+            let page = Uuid::from_bytes(*source.page().page.as_bytes());
+            ensure!(
+                projection
+                    .head(Namespace::Conversation, Ledger::binding_id(document, page))
+                    .is_none(),
+                "Selected stock Reader source is already a bound conversation page"
+            );
+        }
+        let Some((_, Some(Record::Binding(binding)))) = projection.head(
+            Namespace::Conversation,
+            Ledger::binding_id(document, target),
+        ) else {
+            return Ok(None);
+        };
+        let SelectedBindingInspection::HistoricalCandidate(candidate) = inspect_projection(
+            &snapshot,
+            &projection,
+            binding.conversation,
+            document,
+            target,
+        )?
+        else {
+            anyhow::bail!("selected successor binding unresolved");
+        };
+        let receipt = candidate.receipt();
+        if receipt.evidence_origin != origin
+            || receipt.source.document != document
+            || receipt.source.page != Uuid::from_bytes(*source.page().page.as_bytes())
+            || (origin != crate::device::stock_reader::PROCEDURE
+                && !receipt.matches_resident_placement(
+                    receipt.source.page,
+                    source
+                        .order()
+                        .iter()
+                        .map(|page| Uuid::from_bytes(*page.as_bytes())),
+                ))
+        {
+            return Ok(None);
+        }
+        let context_only =
+            super::reader_uncertainty::bound_reader_context(store, &snapshot, receipt, reads)?;
+        let records = projection.inspect(receipt.conversation)?;
+        const HISTORY_BYTES: usize = 24 * 1024;
+        let history = Ledger::recent_bound_reader_turns(
+            &records,
+            receipt,
+            true,
+            &super::ContextBudget {
+                max_text_bytes: HISTORY_BYTES,
+                max_turns: 6,
+                provider_token_limit: Some(HISTORY_BYTES),
+            },
+            |turns| {
+                Ok(turns
+                    .iter()
+                    .filter_map(|turn| turn.text.as_deref())
+                    .map(str::len)
+                    .sum())
+            },
+        )?;
+        Ok(Some((*candidate, history, context_only)))
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl SelectedAdmission {
+    /// The selected closure identifies historical source bindings. The
+    /// resident owner must reconcile any such binding before permitting an effect.
+    pub(crate) fn selected_first_page_locked(
+        &self,
+        store: &crate::storage::Store,
+        token: &SelectionToken,
+        snapshot: &SelectedSnapshot,
+        source: (Uuid, Uuid),
+        neighbor: Option<Uuid>,
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+    ) -> Result<(SelectedDomainProjection, Vec<BindingReceipt>)> {
+        let (document, page) = source;
+
+        ensure!(
+            self.uses_store_ref(store)
+                && token.scope() == self.scope()
+                && crate::memory::catalog::document_key(document)? == self.scope().key_sha256,
+            "foreign selected first page"
+        );
+        ensure!(
+            &snapshot.token == token,
+            "selected first-page document changed"
+        );
+        let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
+        ensure!(
+            projection
+                .head(Namespace::Conversation, Ledger::binding_id(document, page))
+                .is_none(),
+            "selected first-page source has a binding head"
+        );
+        if let Some(neighbor) = neighbor {
+            ensure!(
+                projection
+                    .head(
+                        Namespace::Conversation,
+                        Ledger::binding_id(document, neighbor)
+                    )
+                    .is_none(),
+                "selected first-page neighbor has a binding head"
+            );
+        }
+        let mut history = Vec::new();
+        for envelope in snapshot.selected_records.iter().filter(|record| {
+            record.namespace == Namespace::Conversation
+                && record.kind == crate::storage::Kind::Value
+                && record.payload["record_kind"] == "binding"
+        }) {
+            if let Record::Binding(binding) = Ledger::decode(envelope)? {
+                if binding.receipt.source.document == document
+                    && binding.receipt.source.page == page
+                    && !history.contains(&binding.receipt)
+                {
+                    history.push(binding.receipt);
+                }
+            }
+        }
+        super::reader_uncertainty::validate_document_with_reads(
+            store,
+            snapshot,
+            document,
+            None,
+            Some(reads),
+        )?;
+        Ok((projection, history))
+    }
+
+    pub(crate) fn publish_first_page_locked(
+        &self,
+        store: &crate::storage::Store,
+        snapshot: SelectedSnapshot,
+        receipt: BindingReceipt,
+        admitted_history: &[BindingReceipt],
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SelectedBindingCandidate> {
+        ensure!(
+            receipt.evidence_origin == "installed-native-guarded-v1",
+            "selected first page lacks verified insertion evidence"
+        );
+        self.publish_inserted_page_locked(store, snapshot, receipt, admitted_history, reads, check)
+    }
+
+    pub(crate) fn publish_stock_first_page_locked(
+        &self,
+        store: &crate::storage::Store,
+        snapshot: SelectedSnapshot,
+        receipt: BindingReceipt,
+        admitted_history: &[BindingReceipt],
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SelectedBindingCandidate> {
+        ensure!(
+            receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+                && receipt.source.evidence_procedure == receipt.evidence_origin
+                && receipt.expected_order.last() == Some(&receipt.source.page)
+                && receipt.observed_order.last() == Some(&receipt.observed_page),
+            "selected stock first page lacks verified append evidence"
+        );
+        self.publish_inserted_page_locked(store, snapshot, receipt, admitted_history, reads, check)
+    }
+
+    fn publish_inserted_page_locked(
+        &self,
+        store: &crate::storage::Store,
+        snapshot: SelectedSnapshot,
+        receipt: BindingReceipt,
+        admitted_history: &[BindingReceipt],
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SelectedBindingCandidate> {
+        use super::{pending, Acknowledgment, Binding, Receipt, Root, SCHEMA};
+        use crate::storage::{Envelope, Kind, FORMAT};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        Ledger::validate_binding_receipt(&receipt)?;
+        ensure!(
+            receipt.acquisition.is_inserted(),
+            "selected first page lacks verified insertion evidence"
+        );
+        let neighbor = receipt
+            .expected_order
+            .windows(2)
+            .find_map(|pair| (pair[0] == receipt.source.page).then_some(pair[1]));
+        let token = &snapshot.token;
+        let (projection, history) = self.selected_first_page_locked(
+            store,
+            token,
+            &snapshot,
+            (receipt.source.document, receipt.source.page),
+            neighbor,
+            reads,
+        )?;
+        ensure!(
+            history == admitted_history,
+            "selected source history changed"
+        );
+        let operation = receipt.operation;
+        let conversation = receipt.conversation;
+        let id = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+        ensure!(
+            [conversation, id, Ledger::receipt_id(operation)]
+                .iter()
+                .all(|id| projection.head(Namespace::Conversation, *id).is_none()),
+            "selected first-page identity already exists"
+        );
+        let record = |record_id: Uuid, record: Record| -> Result<Envelope> {
+            let envelope = Envelope {
+                envelope_version: FORMAT,
+                namespace: Namespace::Conversation,
+                domain_schema_version: SCHEMA,
+                record_id,
+                revision_id: Uuid::new_v5(
+                    &operation,
+                    format!("first-page-revision:{record_id}").as_bytes(),
+                ),
+                operation_id: Uuid::new_v5(
+                    &operation,
+                    format!("first-page-record:{record_id}").as_bytes(),
+                ),
+                actor_id: store.actor_id,
+                parents: BTreeSet::new(),
+                kind: Kind::Value,
+                payload: serde_json::to_value(record)?,
+                media_descriptors: vec![],
+            };
+            Ledger::decode(&envelope)?;
+            Ok(envelope)
+        };
+        let root = record(
+            conversation,
+            Record::Root(Root {
+                id: conversation,
+                next_sequence: 0,
+                binding: Some(id),
+                created_ms: receipt.observed_ms,
+                updated_ms: receipt.observed_ms,
+            }),
+        )?;
+        let binding = record(
+            id,
+            Record::Binding(Binding {
+                id,
+                conversation,
+                receipt: receipt.clone(),
+            }),
+        )?;
+        let root_revision = root.revision_id;
+        let binding_revision = binding.revision_id;
+        let original = record(
+            Ledger::receipt_id(operation),
+            Record::Receipt(Receipt {
+                fingerprint: Ledger::fingerprint(&(
+                    "selected-first-page-v1",
+                    token.selection_sha256(),
+                    &receipt,
+                ))?,
+                acknowledgment: Acknowledgment {
+                    operation,
+                    conversation,
+                    records: vec![conversation, id],
+                    applied_root_revision: root_revision,
+                    binding: Some(id),
+                },
+                admitted_intent: None,
+                marked_question: None,
+            }),
+        )?;
+        let addition = vec![root, binding, original];
+        let mut records = snapshot.selected_records;
+        records.extend_from_slice(&addition);
+        let mut references = snapshot.transaction.selected.records;
+        let pins = addition
+            .iter()
+            .map(pending::pin)
+            .collect::<Result<Vec<_>>>()?;
+        references.extend(pins.iter().map(|pin| pin.object.clone()));
+        SelectedDomainProjection::from_mixed_records(&records, &references, self.scope())?
+            .inspect(conversation)?;
+        let published = store.commit_selected_guarded(
+            token,
+            operation,
+            addition,
+            BTreeMap::new(),
+            reads,
+            &[],
+            check,
+        )?;
+        ensure!(
+            !published.replayed
+                && pins.iter().all(|pin| published
+                    .transaction
+                    .selected
+                    .records
+                    .contains(&pin.object)),
+            "selected first-page publication is not fresh"
+        );
+        Ok(SelectedBindingCandidate {
+            selection: published.token,
+            root_revision,
+            binding_revision,
+            binding_actor: store.actor_id,
+            receipt,
+        })
+    }
+}
+
+fn inspect(
+    snapshot: &SelectedSnapshot,
+    conversation: Uuid,
+    document: Uuid,
+    page: Uuid,
+) -> Result<SelectedBindingInspection> {
+    let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
+    inspect_projection(snapshot, &projection, conversation, document, page)
+}
+
+fn inspect_projection(
+    snapshot: &SelectedSnapshot,
+    projection: &SelectedDomainProjection,
+    conversation: Uuid,
+    document: Uuid,
+    page: Uuid,
+) -> Result<SelectedBindingInspection> {
+    use SelectedBindingInspection::*;
+    use SelectedBindingUnresolved::*;
+    let ownership = projection.document_ownership()?;
+    let Some((root_envelope, root)) = projection.head(Namespace::Conversation, conversation) else {
+        return Ok(Unresolved(RootNotSelected));
+    };
+    let Some(root) = root else {
+        return Ok(Unresolved(RootDeleted));
+    };
+    let Record::Root(root) = root else {
+        anyhow::bail!("selected binding query root variant mismatch");
+    };
+    // Preserve complete live chronology, even when matching page IDs exist.
+    projection.inspect(conversation)?;
+    let binding_id = Ledger::binding_id(document, page);
+    let Some((binding_envelope, binding)) = projection.head(Namespace::Conversation, binding_id)
+    else {
+        return Ok(Unresolved(BindingNotSelected));
+    };
+    let Some(binding) = binding else {
+        return Ok(Unresolved(BindingDeleted));
+    };
+    let Record::Binding(binding) = binding else {
+        anyhow::bail!("selected binding query binding variant mismatch");
+    };
+    if binding.conversation != conversation {
+        return Ok(Unresolved(OtherConversation));
+    }
+    match root.binding {
+        None => return Ok(Unresolved(RootUnbound)),
+        Some(id) if id != binding_id => return Ok(Unresolved(RootBoundElsewhere)),
+        Some(_) => {}
+    }
+    ensure!(
+        binding.receipt.conversation == conversation
+            && binding.receipt.observed_document == document
+            && binding.receipt.observed_page == page
+            && binding.id == binding_id,
+        "selected binding query identity mismatch"
+    );
+    Ledger::validate_binding_receipt(&binding.receipt)?;
+    ensure!(
+        ownership.get(&conversation) == Some(&DocumentOwnership::Document(document)),
+        "selected binding document ownership unresolved"
+    );
+    Ok(HistoricalCandidate(Box::new(SelectedBindingCandidate {
+        selection: snapshot.token.clone(),
+        root_revision: root_envelope.revision_id,
+        binding_revision: binding_envelope.revision_id,
+        binding_actor: binding_envelope.actor_id,
+        receipt: binding.receipt.clone(),
+    })))
 }

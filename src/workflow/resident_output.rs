@@ -12,7 +12,7 @@ use remarkable_open_sdk::{
     native_adapter::{HistoricalCapture, ReaderFacts, RuntimeIdentity},
     navigation::LogicalDirection,
 };
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 #[cfg(all(
     feature = "development-resident-bootstrap",
     feature = "development-input-diagnostics"
@@ -39,29 +39,109 @@ pub enum ResidentOutputOutcome {
     SubmittedUnverified,
 }
 
+#[cfg(all(
+    feature = "development-resident-bootstrap",
+    feature = "development-input-diagnostics"
+))]
+pub(super) fn runtime_session(runtime: &RuntimeIdentity) -> String {
+    format!("{}:{}:{}", runtime.boot, runtime.pid, runtime.start_ticks)
+}
+
+/// A nonblocking saved-scene observation armed before typing.
+#[cfg(feature = "installed-resident-output")]
+pub trait ReaderSaveObservation {
+    fn verify_prewrite(&mut self) -> Result<()> {
+        anyhow::bail!("Reader scene baseline unavailable")
+    }
+
+    fn observe(&mut self, expected: &str)
+        -> Result<Option<crate::conversation::SourceObservation>>;
+
+    /// Check the exact already-submitted prefix without waiting for a save.
+    fn check_prefix(&mut self, expected: &str) -> Result<bool> {
+        Ok(self.observe(expected)?.is_some())
+    }
+
+    /// Confirm the exact prefix on this visit before appending to it.
+    fn confirm_question(
+        &mut self,
+        expected: &str,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
+}
+
 pub enum SelectedConversationRequest {
     BlankStart(Option<Uuid>),
+    /// Ordinary installed receivers cannot consume fresh regional generation.
+    UnsupportedRegionalWriter,
+    WriterCurrentTarget(crate::writer::target::CurrentRequest),
     WriterRefinement {
         request: crate::writer::Request,
         require_current_draft: bool,
     },
 }
 
+impl SelectedConversationRequest {
+    pub(crate) fn installed_writer_memory(
+        &self,
+        store: &crate::storage::Store,
+        configured: Option<&Arc<dyn crate::memory::Provider>>,
+    ) -> Result<Option<Arc<dyn crate::memory::Provider>>> {
+        // Only the installed queue selects the current draft. Development plans
+        // keep their declared inputs, including when local memory is enabled.
+        let (
+            Self::WriterRefinement {
+                require_current_draft: true,
+                ..
+            },
+            Some(provider),
+        ) = (self, configured)
+        else {
+            return Ok(None);
+        };
+        provider.admit_ordinary_writer(store)?;
+        Ok(Some(Arc::clone(provider)))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum ReaderAbout<'a> {
+    /// The Markdown-escaped About line from the validated source-target record.
+    PreparedLine(&'a str),
+    Subject(&'a crate::analysis::ReaderSubject),
+}
+
+#[derive(Clone, Copy)]
 pub enum ResidentOutputText<'a> {
     Plain(&'a str),
-    ReaderFeedback {
-        question: Option<&'a str>,
-        message: &'static str,
+    WriterSourceDraft(&'a str),
+    ReaderQuestion {
+        question: &'a str,
+        about: Option<ReaderAbout<'a>>,
     },
     Reader {
         question: &'a str,
         answer: &'a str,
         center: crate::analysis::SelectionCenter,
-        subject: Option<&'a crate::analysis::ReaderSubject>,
+        about: Option<ReaderAbout<'a>>,
     },
 }
 
-/// The formatted answer cannot be entered by this page writer. No input was sent.
+pub(super) fn format_question(question: &str) -> String {
+    format!("Q: {question}\n")
+}
+
+pub(super) fn format_answer_after_question(answer: &str) -> String {
+    let answer = crate::conversation_layout::normalize_line_endings(answer);
+    format!("\nA: {answer}\n")
+}
+
+pub(super) fn format_exchange(request: &str, response: impl std::fmt::Display) -> String {
+    format!("Q: {request}\n\nA: {response}\n")
+}
+
+/// The open conversation's writer refused the completed answer before any input.
 #[derive(Debug)]
 pub(super) struct ReaderTextUnavailable;
 
@@ -73,17 +153,31 @@ impl std::fmt::Display for ReaderTextUnavailable {
 
 impl std::error::Error for ReaderTextUnavailable {}
 
-pub(super) fn format_reader_feedback(question: Option<&str>, message: &str) -> String {
-    question.map_or_else(
-        || format!("A: {message}\n"),
-        |question| format!("Q: {question}\n\nA: {message}\n"),
-    )
-}
-
 impl ResidentOutputText<'_> {
     pub(super) fn is_empty(&self) -> bool {
         matches!(self, Self::Plain(text) if text.is_empty())
     }
+}
+
+/// Read-only service checks during guarded stock navigation.
+#[cfg(feature = "installed-resident-output")]
+pub trait StockNotebookObservation {
+    fn progress(&mut self) -> Result<()>;
+    fn observe(&mut self, input: &mut RequestInput, end: Instant) -> Result<ReaderFacts>;
+}
+
+/// The captured source, any deleted predecessor, and an already reserved operation.
+#[cfg(feature = "installed-resident-output")]
+pub struct StockAppendSource<'a> {
+    pub facts: &'a ReaderFacts,
+    pub after_deleted: Option<Uuid>,
+    pub operation: Option<Uuid>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub struct SelectedFirstRenderer {
+    pub renderer: Box<dyn ResidentRenderer>,
+    pub watch: Box<dyn ReaderSaveObservation>,
 }
 
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
@@ -91,13 +185,114 @@ impl ResidentOutputText<'_> {
 /// Implementations must resolve page ownership through existing Ledger bindings.
 pub trait ResidentOutputBackend {
     #[cfg(feature = "installed-resident-output")]
+    fn prepare_selected_first_answer(
+        &mut self,
+        _runtime: &RuntimeIdentity,
+        _target: &ReaderFacts,
+        _binding: &crate::conversation::BindingReceipt,
+        _text: ResidentOutputText<'_>,
+    ) -> Result<Option<SelectedFirstRenderer>> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn watch_reader_save(
+        &self,
+        _runtime: &RuntimeIdentity,
+        _facts: &ReaderFacts,
+        _binding: &HistoricalPageAssociation,
+    ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
+        Ok(None)
+    }
+
+    /// This request has a verified newly created Blank notebook target.
+    #[cfg(feature = "installed-resident-output")]
+    fn can_stage_title(&self, _target: &ReaderFacts) -> bool {
+        false
+    }
+
+    /// A reused page also needs a baseline for the text and ink already on it.
+    #[cfg(feature = "installed-resident-output")]
+    fn watch_reused_reader_save(
+        &self,
+        _runtime: &RuntimeIdentity,
+        _facts: &ReaderFacts,
+        _binding: &HistoricalPageAssociation,
+    ) -> Result<Option<Box<dyn ReaderSaveObservation>>> {
+        Ok(None)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn opens_submission_page(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn bind_opened_page(
         &mut self,
         _ledger: &Ledger,
         _conversation: Uuid,
         _target: &ReaderFacts,
+        _stock_capture: Option<(&[u8], Uuid)>,
     ) -> Result<()> {
-        anyhow::bail!("early Reader page binding unavailable")
+        anyhow::bail!("early Buddy page binding unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn admit_selected_first_source(&mut self, _source: &ReaderFacts, _png: &[u8]) -> Result<()> {
+        anyhow::bail!("selected first-page source unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn selected_neighbor_is_ordinary(&self, _facts: &ReaderFacts, _png: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn selected_first_page_receipt(
+        &self,
+        _attempt: &super::resident_client::HistoricalAttempt,
+        _target: &ReaderFacts,
+        _recovered_png: Option<&[u8]>,
+    ) -> Result<crate::conversation::BindingReceipt> {
+        anyhow::bail!("selected first-page receipt unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn selected_stock_first_page_receipt(
+        &self,
+        _conversation: Uuid,
+        _target: &ReaderFacts,
+        _png: &[u8],
+        _operation: Uuid,
+    ) -> Result<crate::conversation::BindingReceipt> {
+        anyhow::bail!("selected stock first-page receipt unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn bind_recovered_opened_page(
+        &mut self,
+        _ledger: &Ledger,
+        _attempt: &super::resident_client::HistoricalAttempt,
+        _target: &ReaderFacts,
+        _pixels: &[u8],
+        _progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        anyhow::bail!("confirmed insertion recovery unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn require_recovered_opened_revision(
+        &self,
+        _target: &ReaderFacts,
+        _revision: &str,
+    ) -> Result<()> {
+        anyhow::bail!("confirmed insertion recovery unavailable")
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn observes_unwritten_scene(&self, _facts: &ReaderFacts) -> Result<bool> {
+        Ok(false)
     }
 
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
@@ -106,6 +301,24 @@ pub trait ResidentOutputBackend {
 
     fn validate_new_page_text(&self, _text: &str) -> Result<()> {
         Ok(())
+    }
+
+    /// Existing adapters retain their preliminary Writer check. The installed
+    /// backend also checks the fully formatted text before creating a page.
+    fn supports_page_text(&self, text: ResidentOutputText<'_>, new_page: bool) -> Result<bool> {
+        if let (false, ResidentOutputText::Plain(body)) = (new_page, text) {
+            self.validate_new_page_text(body)?;
+        }
+        Ok(true)
+    }
+
+    fn supports_bound_reader_text(
+        &self,
+        _binding: &crate::conversation::BindingReceipt,
+        text: ResidentOutputText<'_>,
+        new_page: bool,
+    ) -> Result<bool> {
+        self.supports_page_text(text, new_page)
     }
 
     /// Optional diagnostics from fresh native pixels after rendering. This is
@@ -137,11 +350,49 @@ pub trait ResidentOutputBackend {
         conversation: Uuid,
         runtime: &RuntimeIdentity,
         facts: &ReaderFacts,
-        pixels: &HistoricalCapture,
+        pixels: &[u8],
         blank_start_source: bool,
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<PageUse>;
+    #[cfg(feature = "installed-resident-output")]
+    fn uses_stock_notebook_navigation(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn confirms_notebook_page_deleted(&self, _source: &ReaderFacts, _target: Uuid) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn append_stock_notebook(
+        &mut self,
+        _input: RequestInput,
+        _source: StockAppendSource<'_>,
+        _data: &std::path::Path,
+        _runtime: &RuntimeIdentity,
+        _deadline: Instant,
+        _observation: &mut dyn StockNotebookObservation,
+    ) -> Result<(RequestInput, remarkable_open_sdk::Uuid, Uuid)> {
+        anyhow::bail!("stock notebook append unavailable")
+    }
+
+    /// Move once to a known adjacent stock notebook page, retaining the
+    /// accepted input observer. The caller verifies the exact live selections.
+    #[cfg(feature = "installed-resident-output")]
+    fn navigate_stock_adjacent(
+        &mut self,
+        _input: RequestInput,
+        _source: &ReaderFacts,
+        _direction: LogicalDirection,
+        _runtime: &RuntimeIdentity,
+        _deadline: Instant,
+        _pulse: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<RequestInput> {
+        anyhow::bail!("stock adjacent navigation unavailable")
+    }
+
     /// Exactly one supported relative gesture. Consume the old input guard and
     /// return a fresh guard only after release; pulse checks remain active during
     /// the explicitly owned physical window. No direct page-open/Select fallback.
@@ -175,26 +426,47 @@ pub trait ResidentOutputBackend {
 pub trait ResidentRenderer {
     fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()>;
 
+    #[cfg(feature = "installed-resident-output")]
+    fn render_reader_tail(
+        &mut self,
+        _text: &str,
+        _lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<Option<String>> {
+        anyhow::bail!("staged Reader continuation unavailable")
+    }
+
     fn render_output(
         &mut self,
         text: ResidentOutputText<'_>,
         lease: &mut DevelopmentTargetLease<'_>,
-    ) -> Result<()> {
+    ) -> Result<Option<String>> {
         match text {
-            ResidentOutputText::Plain(text) => self.render(text, lease),
-            ResidentOutputText::ReaderFeedback { question, message } => {
-                self.render(&format_reader_feedback(question, message), lease)
+            ResidentOutputText::Plain(text) | ResidentOutputText::WriterSourceDraft(text) => {
+                self.render(text, lease)
+            }
+            ResidentOutputText::ReaderQuestion { question, .. } => {
+                self.render(&format_question(question), lease)
             }
             ResidentOutputText::Reader {
                 question,
                 answer,
                 center,
-                ..
-            } => self.render(
-                &super::Workflow::compose_qa(question, answer, center),
-                lease,
-            ),
-        }
+                about,
+            } => {
+                let about = match about {
+                    Some(ReaderAbout::PreparedLine(line)) => {
+                        Some(crate::conversation::target::about_display_text(line))
+                    }
+                    _ => None,
+                };
+                let body = super::Workflow::compose_qa(question, answer, center);
+                self.render(
+                    &super::Workflow::with_source_description(body, about.as_deref()),
+                    lease,
+                )
+            }
+        }?;
+        Ok(None)
     }
 }
 pub(super) fn exact(actual: &ReaderFacts, expected: &ReaderFacts) -> Result<()> {

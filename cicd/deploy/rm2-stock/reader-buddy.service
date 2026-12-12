@@ -1,0 +1,16 @@
+[Unit]
+Description=ReMarkableBuddies (stock notebook Reader)
+After=home.mount xochitl.service network-online.target
+Wants=xochitl.service
+ConditionPathExists=/home/root/.config/reader-buddy/environment
+
+[Service]
+Type=simple
+WorkingDirectory=/home/root
+EnvironmentFile=/home/root/.config/reader-buddy/environment
+ExecStart=/home/root/.local/lib/remarkable-buddies/reader-buddy --stock-notebook-reader
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

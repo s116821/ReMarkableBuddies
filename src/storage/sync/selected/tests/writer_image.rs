@@ -1,0 +1,3643 @@
+use super::super::corrections as route;
+use super::corrections::{confirm, observed, png, CorrectionFixture};
+use super::*;
+use crate::{
+    conversation::{
+        fixture_defer_pending_for_worker, resident_capture::tests::capture_for,
+        selected_reader_prepare::ResidentPrepared, SelectedWriterImage,
+    },
+    llm::ModelHandoff,
+    writer::{
+        self,
+        selected::{run_image, Selection, WriterImageRequest},
+    },
+    LLMEngine,
+};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+
+struct Model<'a> {
+    writer: &'a SelectedAdmission,
+    store: &'a Store,
+    input: &'a WriterImageRequest,
+    before: Option<(usize, &'a dyn Fn())>,
+    after: Option<(usize, &'a dyn Fn())>,
+    calls: Vec<Vec<String>>,
+    current: Vec<String>,
+    sent_text: Vec<Vec<String>>,
+    text: Vec<String>,
+}
+
+impl LLMEngine for Model<'_> {
+    fn guarded_timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(1))
+    }
+    fn add_text_content(&mut self, value: &str) {
+        self.text.push(value.to_owned());
+    }
+    fn add_image_content(&mut self, value: &str) {
+        self.current.push(value.to_owned());
+    }
+    fn clear_content(&mut self) {
+        self.current.clear();
+        self.text.clear();
+    }
+    fn execute(&mut self) -> Result<String> {
+        panic!("unguarded selected Writer")
+    }
+    fn execute_with_handoff(
+        &mut self,
+        progress: &mut dyn FnMut() -> Result<()>,
+        handoff: &mut ModelHandoff<'_>,
+    ) -> Result<String> {
+        progress()?;
+        let ordinal = self.calls.len();
+        assert!(self
+            .store
+            .selected_receipt(self.writer.scope(), self.input.preparation())?
+            .is_some());
+        if let Some((_, change)) = self.before.filter(|(stage, _)| *stage == ordinal) {
+            change();
+        }
+        handoff(&mut || {
+            self.calls.push(self.current.clone());
+            self.sent_text.push(self.text.clone());
+            Ok(())
+        })?;
+        if let Some((_, change)) = self.after.filter(|(stage, _)| *stage == ordinal) {
+            change();
+        }
+        if ordinal == 0 {
+            Ok(json!({"pages":[{"page":self.input.image.page,"status":"transcribed","text":"x = 7"}]}).to_string())
+        } else {
+            assert!(self
+                .store
+                .selected_receipt(self.writer.scope(), self.input.operation)?
+                .is_some());
+            Ok("# Draft\n\nx = 7".into())
+        }
+    }
+}
+
+struct WriterFixture {
+    correction: CorrectionFixture,
+    writer: SelectedAdmission,
+    scope: SelectionScope,
+    path: PathBuf,
+    root: Uuid,
+    image: SelectedWriterImage,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Change {
+    Source,
+    Preference,
+}
+
+impl WriterFixture {
+    fn new(handwriting: bool) -> Self {
+        let f = CorrectionFixture::new();
+        let identity = catalog::Identity {
+            group: f.binding.group,
+            profile: f.owner.profile,
+            binding_sha256: f.binding.digest.clone(),
+        };
+        let document_owner = catalog::Owner::Document {
+            document: f.document,
+        };
+        let scope = identity.aggregate_scope(&document_owner).unwrap();
+        let mut items = 32;
+        let genesis = f
+            .engine(&f.a)
+            .refresh_root_catalog(&mut items)
+            .unwrap()
+            .unwrap()
+            .root_sha;
+        let (token, _, _) = fixture_defer_pending_for_worker(
+            f.a.clone(),
+            scope.clone(),
+            f.document,
+            genesis_base(&genesis, &scope.key_sha256),
+        );
+        super::recovery::register_document(f.a.clone(), &identity, document_owner, &genesis);
+        let capture =
+            ResidentPrepared::new(&f.a, &token, &capture_for(f.document), Uuid::new_v4(), 2)
+                .unwrap();
+        let writer = SelectedAdmission::new(f.a.clone(), scope.clone()).unwrap();
+        let (_, capture) = SelectedAdmission::with_gates(&[&writer], |store| {
+            capture.publish_locked(store, &token, &mut route::allowance())
+        })
+        .unwrap();
+        let path = f.storage.0.join("selected-recognition-writer.json");
+        files::atomic_json(
+        &path,
+        &json!({"paths":f.a.paths, "handwriting":{"enabled":handwriting,"profile":f.owner.profile}}),
+    )
+    .unwrap();
+        preference_command::set_fixture_preference(
+            f.a.clone(),
+            &path,
+            f.binding.clone(),
+            &f.wire,
+            json!({"product_settings":{"writer_enabled":true}}),
+        )
+        .unwrap();
+        Self {
+            correction: f,
+            writer,
+            scope,
+            path,
+            root: capture.root.record_id,
+            image: SelectedWriterImage {
+                source: capture.capture,
+                turn: capture.user,
+                ordinal: 0,
+                page: 1,
+            },
+        }
+    }
+
+    fn policy(&self) -> preference_consumer::RequestPreferences {
+        preference_consumer::RequestPreferences::writer_image_from_binding(
+            self.correction.a.clone(),
+            self.path.clone(),
+            self.correction.binding.clone(),
+            |_| panic!("selected Writer opened transport"),
+        )
+        .unwrap()
+    }
+
+    fn selection(&self) -> Selection {
+        let snapshot = self
+            .correction
+            .a
+            .selected_snapshot(&self.scope, MAX_ITEMS)
+            .unwrap()
+            .unwrap();
+        let root = crate::conversation::SelectedDomainProjection::from_snapshot(&snapshot)
+            .unwrap()
+            .current_reference(Namespace::Conversation, self.root)
+            .unwrap();
+        Selection {
+            accepted: snapshot.token,
+            root,
+            refine: None,
+        }
+    }
+
+    fn request(&self) -> WriterImageRequest {
+        WriterImageRequest {
+            operation: Uuid::new_v4(),
+            request: "Make a note".into(),
+            image: self.image.clone(),
+            guidance: None,
+            model_profile: "fixture".into(),
+        }
+    }
+
+    fn change(&self, kind: Change) {
+        match kind {
+            Change::Source => {
+                let snapshot = self
+                    .correction
+                    .a
+                    .selected_snapshot(&self.scope, MAX_ITEMS)
+                    .unwrap()
+                    .unwrap();
+                let projection =
+                    crate::conversation::SelectedDomainProjection::from_snapshot(&snapshot)
+                        .unwrap();
+                let mut capture = projection
+                    .head(Namespace::Source, self.image.source.record_id)
+                    .unwrap()
+                    .0
+                    .clone();
+                capture.parents = BTreeSet::from([capture.revision_id]);
+                capture.revision_id = Uuid::new_v4();
+                capture.operation_id = Uuid::new_v4();
+                SelectedAdmission::with_gates(&[&self.writer], |store| {
+                    store.commit_selected(
+                        &snapshot.token,
+                        Uuid::new_v4(),
+                        vec![capture],
+                        BTreeMap::new(),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            Change::Preference => {
+                let before = self.selection().accepted;
+                preference_command::set_fixture_preference(
+                    self.correction.a.clone(),
+                    &self.path,
+                    self.correction.binding.clone(),
+                    &self.correction.wire,
+                    json!({"product_settings":{"writer_enabled":false}}),
+                )
+                .unwrap();
+                assert_eq!(before, self.selection().accepted);
+            }
+        }
+    }
+
+    fn has_receipt(&self, operation: Uuid) -> bool {
+        self.correction
+            .a
+            .selected_receipt(&self.scope, operation)
+            .unwrap()
+            .is_some()
+    }
+
+    fn model<'a>(&'a self, input: &'a WriterImageRequest) -> Model<'a> {
+        Model {
+            writer: &self.writer,
+            store: &self.correction.a,
+            input,
+            before: None,
+            after: None,
+            calls: Vec::new(),
+            current: Vec::new(),
+            sent_text: Vec::new(),
+            text: Vec::new(),
+        }
+    }
+}
+
+#[test]
+fn selected_writer_image_stale_source_and_preference_refuse_submission_or_result() {
+    for (kind, stage, after, calls) in [
+        (Change::Source, 0, false, 0),
+        (Change::Source, 0, true, 1),
+        (Change::Preference, 1, false, 1),
+        (Change::Preference, 1, true, 2),
+    ] {
+        let fixture = WriterFixture::new(false);
+        let selection = fixture.selection();
+        let input = fixture.request();
+        let policy = fixture.policy();
+        let entered = std::cell::Cell::new(false);
+        let change = || {
+            assert!(!entered.replace(true));
+            fixture.change(kind);
+        };
+        let interlock = (stage, &change as &dyn Fn());
+        let mut model = fixture.model(&input);
+        model.before = (!after).then_some(interlock);
+        model.after = after.then_some(interlock);
+        let result = run_image(
+            &fixture.writer,
+            &selection,
+            &input,
+            &mut model,
+            policy,
+            None,
+            &mut || false,
+        );
+        assert!(entered.get(), "{kind:?} did not reach stage {stage}");
+        assert_eq!(
+            model.calls.len(),
+            calls,
+            "{kind:?} changed at stage {stage}"
+        );
+        assert!(result.is_err() || result.unwrap().publication.is_none());
+        assert!(fixture.has_receipt(input.preparation()));
+        assert_eq!(fixture.has_receipt(input.operation), stage == 1);
+        assert!(!fixture.has_receipt(writer::stage(input.operation, "finish")));
+    }
+}
+
+#[test]
+fn selected_writer_image_retains_one_joined_memory_view() {
+    for change_stage in [None, Some(0), Some(1)] {
+        let fixture = WriterFixture::new(false);
+        let f = &fixture.correction;
+        let identity = catalog::Identity {
+            group: f.binding.group,
+            profile: f.owner.profile,
+            binding_sha256: f.binding.digest.clone(),
+        };
+        let provider = selected_memory::SelectedMemory::new(f.a.clone(), identity.clone()).unwrap();
+        let mut original = fact(identity.profile);
+        original.claim = "note convention".into();
+        original.subject = "note".into();
+        original.value = "fixture original shared convention".into();
+        let registration = provider
+            .initialize_aggregate(selected_memory::InitializeAggregate {
+                operation: Uuid::new_v4(),
+                accepted_base_sha256: digest(b"independent Writer image memory"),
+                fact: original.clone(),
+            })
+            .unwrap()
+            .registration
+            .unwrap();
+        provider
+            .register_selection(selected_memory::RegisterSelection {
+                operation: Uuid::new_v4(),
+                registration,
+            })
+            .unwrap();
+        let mut config: serde_json::Value =
+            files::json(&fixture.path, MAX_METADATA as u64).unwrap();
+        config["memory"] = json!({"enabled":true,"profile":identity.profile,"selection":identity});
+        files::atomic_json(&fixture.path, &config).unwrap();
+        let input = fixture.request();
+        let entered = std::cell::Cell::new(false);
+        let change = || {
+            assert!(!entered.replace(true));
+            let document = fixture.selection().accepted;
+            let expected = provider
+                .inspect(&original.key)
+                .unwrap()
+                .into_iter()
+                .map(|record| record.revision_id)
+                .collect();
+            let mut edited = original.clone();
+            edited.value = "fixture independently changed convention".into();
+            provider
+                .put(memory::Mutation {
+                    operation: Uuid::new_v4(),
+                    expected,
+                    fact: edited,
+                })
+                .unwrap();
+            assert_eq!(fixture.selection().accepted, document);
+        };
+        let mut model = fixture.model(&input);
+        model.after = change_stage.map(|stage| (stage, &change as &dyn Fn()));
+        let result = run_image(
+            &fixture.writer,
+            &fixture.selection(),
+            &input,
+            &mut model,
+            fixture.policy(),
+            Some(&provider),
+            &mut || false,
+        );
+        assert_eq!(entered.get(), change_stage.is_some());
+        assert_eq!(
+            model.calls.len(),
+            if change_stage == Some(0) { 1 } else { 2 }
+        );
+        assert!(model.sent_text[0]
+            .iter()
+            .all(|part| !part.contains(&original.value)));
+        if model.calls.len() == 2 {
+            assert!(model.sent_text[1]
+                .iter()
+                .any(|part| part.contains(&original.value)));
+        }
+        assert!(fixture.has_receipt(input.preparation()));
+        assert_eq!(
+            fixture.has_receipt(input.operation),
+            change_stage != Some(0)
+        );
+        assert_eq!(
+            fixture.has_receipt(writer::stage(input.operation, "finish")),
+            change_stage.is_none()
+        );
+        if change_stage.is_none() {
+            assert_eq!(result.unwrap().report.status, writer::Status::Generated);
+        } else {
+            assert!(result.is_err() || result.unwrap().publication.is_none());
+        }
+    }
+}
+
+#[test]
+fn selected_writer_image_preparation_fault_recovers_only_exact_history() {
+    use crate::conversation::IntentSelectionEvidence;
+    use crate::writer::selected_command::{self, Operation};
+
+    for fault in [
+        Fault::BeforeActivation,
+        Fault::AfterCommit,
+        Fault::AfterActivation,
+    ] {
+        let fixture = WriterFixture::new(false);
+        let selection = fixture.selection();
+        let input = fixture.request();
+        let before = fixture
+            .correction
+            .a
+            .selected_snapshot_with_budget(&fixture.scope, MAX_ITEMS, &mut route::allowance())
+            .unwrap()
+            .unwrap();
+        let envelope = json!({
+            "wire_version":1,
+            "expected":{
+                "selection":IntentSelectionEvidence::from_token(&selection.accepted),
+                "raw_head_sha256":before.accepted_history[0].sha256,
+            },
+            "root":selection.root,
+            "request":input,
+        });
+        let policy = fixture.policy();
+        let mut model = fixture.model(&input);
+        fixture.correction.a.set_fault(fault).unwrap();
+        let result = run_image(
+            &fixture.writer,
+            &selection,
+            &input,
+            &mut model,
+            policy,
+            None,
+            &mut || false,
+        );
+        assert!(
+            format!("{:#}", result.err().expect("faulted preparation continued"))
+                .contains("injected storage interruption")
+        );
+        assert!(model.calls.is_empty(), "{fault:?}");
+        let durable = fault != Fault::BeforeActivation;
+        assert_eq!(
+            fixture.has_receipt(input.preparation()),
+            durable,
+            "{fault:?}"
+        );
+        assert!(!fixture.has_receipt(input.operation));
+        if !durable {
+            assert_eq!(fixture.selection().accepted, selection.accepted);
+            continue;
+        }
+        assert_ne!(fixture.selection().accepted, selection.accepted);
+        assert!(run_image(
+            &fixture.writer,
+            &fixture.selection(),
+            &input,
+            &mut model,
+            fixture.policy(),
+            None,
+            &mut || false,
+        )
+        .is_err());
+        assert!(model.calls.is_empty());
+        let WriterFixture {
+            correction,
+            writer,
+            path,
+            scope,
+            ..
+        } = fixture;
+        let CorrectionFixture {
+            a, wire, storage, ..
+        } = correction;
+        let before_network = wire.requests().len();
+        let paths = a.paths.clone();
+        let before_state = std::fs::read(paths.data.join("sync/state.json")).unwrap();
+        let selected_before = a
+            .selected_snapshot(&scope, MAX_ITEMS)
+            .unwrap()
+            .unwrap()
+            .token;
+        let credential = paths.credentials.join("drive.json");
+        let quarantined = paths.credentials.join("fixture-drive-unused.json");
+        assert!(credential.is_file());
+        std::fs::rename(&credential, &quarantined).unwrap();
+        let mut config: serde_json::Value = files::json(&path, MAX_METADATA as u64).unwrap();
+        config["model_credential"] = json!("missing-key");
+        files::atomic_json(&path, &config).unwrap();
+        drop(writer);
+        drop(a);
+
+        let command = |value: &serde_json::Value| {
+            let bytes = serde_json::to_vec(value).unwrap();
+            let mut report = selected_command::run(
+                Operation::GenerateImage,
+                Path::new("-"),
+                Some(path.clone()),
+                &mut bytes.as_slice(),
+            );
+            let mut bytes = Vec::new();
+            report.write_to(&mut bytes).unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        };
+        let report = command(&envelope);
+        assert_eq!(
+            report["status"], "historical-pending",
+            "{fault:?}: {report}"
+        );
+        assert_eq!(report["data"]["disposition"], "historical");
+        assert_eq!(report["native_authority"], false);
+        assert!(report["data"]["handles"].is_null());
+        assert_eq!(
+            report["data"]["preparation"]["operation"],
+            json!(input.preparation())
+        );
+        let mut altered = envelope.clone();
+        altered["request"]["request"] = json!("Altered instruction");
+        assert_eq!(command(&altered)["status"], "unavailable");
+        let mut altered = envelope;
+        altered["expected"]["raw_head_sha256"] = json!(digest(b"different predecessor"));
+        assert_eq!(command(&altered)["status"], "unavailable");
+        assert_eq!(wire.requests().len(), before_network);
+        assert!(!credential.exists() && quarantined.exists());
+        assert_eq!(
+            std::fs::read(paths.data.join("sync/state.json")).unwrap(),
+            before_state
+        );
+        let reopened = Store::open(paths).unwrap();
+        assert_eq!(
+            reopened
+                .selected_snapshot(&scope, MAX_ITEMS)
+                .unwrap()
+                .unwrap()
+                .token,
+            selected_before
+        );
+        assert!(reopened
+            .selected_receipt(&scope, input.operation)
+            .unwrap()
+            .is_none());
+        drop(reopened);
+        drop(storage);
+    }
+}
+
+#[test]
+fn selected_handwriting_writer_normalizes_only_current_images_and_never_replays() {
+    let fixture = WriterFixture::new(true);
+    let f = &fixture.correction;
+    let writer = &fixture.writer;
+    let scope = &fixture.scope;
+    let selection = || fixture.selection();
+    let policy = || fixture.policy();
+    let image = fixture.image.clone();
+    let target_png = match writer
+        .capture_images(&selection().accepted, image.source.record_id)
+        .unwrap()
+    {
+        crate::conversation::SelectedCaptureImages::Resident(capture) => capture.images[0].clone(),
+        _ => panic!("expected resident fixture capture"),
+    };
+    let mut target_correction = confirm(f.owner, Uuid::new_v4());
+    target_correction["sample_png_base64"] = json!(STANDARD.encode(&target_png));
+    let owner = HandwritingOwner::new(f.owner.profile, Uuid::new_v4());
+    let first = confirm(owner, Uuid::new_v4());
+    let mut revision = Uuid::nil();
+    for index in 0..6 {
+        match index {
+            0 => {
+                let target_revision = observed(f.command(&f.a, &target_correction, true));
+                f.drive(&mut f.engine(&f.a), target_revision);
+            }
+            1 => revision = observed(f.command(&f.a, &first, true)),
+            2 => {
+                let mut sender = f.engine(&f.a);
+                let key = owner.domain().unwrap().key_sha256().to_owned();
+                for _ in 0..16 {
+                    sender.step().unwrap();
+                    if sender.view().unwrap().unwrap().entries.contains_key(&key) {
+                        break;
+                    }
+                }
+                let mut items = 32;
+                assert!(sender
+                    .refresh_root_catalog(&mut items)
+                    .unwrap()
+                    .unwrap()
+                    .entries
+                    .contains_key(&key));
+            }
+            _ => {}
+        }
+        let selection = selection();
+        let input = WriterImageRequest {
+            operation: Uuid::new_v4(),
+            request: "Make a note".into(),
+            image: image.clone(),
+            guidance: None,
+            model_profile: "fixture".into(),
+        };
+        let next = std::cell::Cell::new(None);
+        let previous = revision;
+        let replace = || {
+            let mut update = first.clone();
+            update["command"] = json!("update");
+            update["operation"] = json!(Uuid::new_v4());
+            update["expected_heads"] = json!([previous]);
+            update["corrected_text"] = json!(format!("replacement {index}"));
+            next.set(Some(observed(f.command(&f.a, &update, false))));
+        };
+        let mut model = fixture.model(&input);
+        model.before = (index == 3).then_some((0, &replace as &dyn Fn()));
+        model.after = match index {
+            4 => Some((0, &replace as &dyn Fn())),
+            5 => Some((1, &replace as &dyn Fn())),
+            _ => None,
+        };
+        let report = run_image(
+            writer,
+            &selection,
+            &input,
+            &mut model,
+            policy(),
+            None,
+            &mut || false,
+        );
+        assert_eq!(model.calls.len(), [2, 0, 2, 0, 1, 2][index]);
+        assert_eq!(
+            f.a.selected_receipt(scope, input.preparation())
+                .unwrap()
+                .is_some(),
+            index != 1
+        );
+        if index == 0 || index == 2 {
+            let report = report.unwrap();
+            assert_eq!(report.report.status, writer::Status::Generated);
+            assert_eq!(model.calls[0].len(), if index == 0 { 1 } else { 2 });
+            if index == 2 {
+                assert!(model.calls[0][0].ends_with(&STANDARD.encode(png())));
+            }
+            assert!(model.calls[0]
+                .last()
+                .unwrap()
+                .ends_with(&STANDARD.encode(&target_png)));
+            assert!(model.calls[1].is_empty());
+        } else {
+            assert!(report.is_err() || report.unwrap().publication.is_none());
+            assert_eq!(
+                f.a.selected_receipt(scope, input.operation)
+                    .unwrap()
+                    .is_some(),
+                index == 5
+            );
+            assert!(f
+                .a
+                .selected_receipt(scope, writer::stage(input.operation, "finish"))
+                .unwrap()
+                .is_none());
+            if index == 1 {
+                continue;
+            }
+            revision = next.get().unwrap();
+            let before = model.calls.len();
+            let snapshot = f.a.selected_snapshot(scope, MAX_ITEMS).unwrap().unwrap();
+            let root = crate::conversation::SelectedDomainProjection::from_snapshot(&snapshot)
+                .unwrap()
+                .current_reference(Namespace::Conversation, selection.root.record_id)
+                .unwrap();
+            let latest = Selection {
+                accepted: snapshot.token,
+                root,
+                refine: None,
+            };
+            assert!(run_image(
+                writer,
+                &latest,
+                &input,
+                &mut model,
+                policy(),
+                None,
+                &mut || false
+            )
+            .is_err());
+            assert_eq!(model.calls.len(), before);
+        }
+    }
+    let selection = selection();
+    let input = WriterImageRequest {
+        operation: Uuid::new_v4(),
+        request: "Make a note".into(),
+        image: SelectedWriterImage { page: 2, ..image },
+        guidance: None,
+        model_profile: "fixture".into(),
+    };
+    let mut model = fixture.model(&input);
+    let error = run_image(
+        writer,
+        &selection,
+        &input,
+        &mut model,
+        policy(),
+        None,
+        &mut || false,
+    )
+    .err()
+    .expect("wrong page was admitted");
+    assert!(error.to_string().contains("capture page differs"));
+    assert!(model.calls.is_empty());
+    assert!(f
+        .a
+        .selected_receipt(scope, input.preparation())
+        .unwrap()
+        .is_none());
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Result<()> {
+    use crate::conversation::{
+        BindingAcquisition, Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection,
+    };
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum Request {
+        Unconfirmed,
+        SelectionChangedWhileWaiting,
+        InitialReader,
+        FollowUp,
+        MalformedReader,
+        Writer,
+    }
+
+    struct InstalledModel {
+        observed: PathBuf,
+        target: Uuid,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        request: Request,
+        context: Option<(Uuid, Uuid)>,
+        text: Vec<String>,
+    }
+    impl InstalledModel {
+        fn check_prior_exchange(&self) -> Result<()> {
+            let Some((question, answer)) = self.context else {
+                return Ok(());
+            };
+            if self.request != Request::FollowUp {
+                return Ok(());
+            }
+            let mut histories = self.text.iter().filter_map(|part| {
+                part.split_once("PRIOR_CONVERSATION: ")
+                    .map(|(_, history)| history)
+            });
+            let history: Vec<serde_json::Value> =
+                serde_json::from_str(histories.next().context("prior Reader history absent")?)?;
+            assert!(histories.next().is_none());
+            for (id, text) in [(question, "24 / 6"), (answer, "About: arithmetic\n4")] {
+                let matches: Vec<_> = history
+                    .iter()
+                    .filter(|turn| turn["id"] == json!(id))
+                    .collect();
+                let [turn] = matches.as_slice() else {
+                    panic!("original Reader turn missing or duplicated");
+                };
+                assert_eq!(turn["text"], text);
+            }
+            assert!(history.iter().all(|turn| turn["text"] != "double that"));
+            Ok(())
+        }
+    }
+
+    impl LLMEngine for InstalledModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, text: &str) {
+            self.text.push(text.into());
+        }
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {
+            self.text.clear();
+        }
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded selected request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                assert_eq!(
+                    std::fs::read_to_string(&self.observed)?,
+                    self.target.to_string()
+                );
+                self.check_prior_exchange()?;
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            let response = match (self.request, call) {
+                (Request::InitialReader | Request::FollowUp, 0) => {
+                    let question = if self.request == Request::FollowUp {
+                        "double that"
+                    } else {
+                        "24 / 6"
+                    };
+                    let center = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+                    return Ok(json!({"intent":"reader","reading":format!(
+                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{center}\n{web}\n---\nANSWER: Deferred"
+                    )}).to_string());
+                }
+                (Request::InitialReader, 1) => "ANSWER: 4",
+                (Request::FollowUp, 1) => "ANSWER: 8",
+                (Request::MalformedReader, 0) => {
+                    r#"{"intent":"reader","reading":"malformed reading"}"#
+                }
+                (Request::Writer, 0) => {
+                    r#"{"intent":"writer-current-page","request":"make a note from this page"}"#
+                }
+                (Request::Writer, 1) => {
+                    r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#
+                }
+                (Request::Writer, 2) => "# Draft\n\nx = 7",
+                _ => panic!("duplicate or unexpected selected model handoff"),
+            };
+            Ok(response.into())
+        }
+    }
+
+    let mut f = CorrectionFixture::new();
+    crate::storage::target_generation::prepare(
+        Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+        &digest(b"installed bound Reader fixture configuration"),
+        crate::storage::target_generation::BaseKind::CompoundSelected,
+        |_| Ok(()),
+    )?;
+    let identity = catalog::Identity {
+        group: f.binding.group,
+        profile: f.owner.profile,
+        binding_sha256: f.binding.digest.clone(),
+    };
+    let owner = catalog::Owner::Document {
+        document: f.document,
+    };
+    let scope = identity.aggregate_scope(&owner)?;
+    let genesis = f
+        .engine(&f.a)
+        .refresh_root_catalog(&mut 32)?
+        .unwrap()
+        .root_sha;
+    let (token, _, _) = fixture_defer_pending_for_worker(
+        f.a.clone(),
+        scope.clone(),
+        f.document,
+        genesis_base(&genesis, &scope.key_sha256),
+    );
+    super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+    let reader = Arc::new(SelectedAdmission::new(f.a.clone(), scope.clone())?);
+    let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let (mut envelope, mut binding) = snapshot
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+            Record::Binding(binding) => Some((entry.clone(), binding)),
+            _ => None,
+        })
+        .unwrap();
+    let original_conversation = binding.conversation;
+    let source = Uuid::new_v4();
+    let target = binding.receipt.observed_page;
+    // Model the historical shape produced by the installed backend. The
+    // fresh observation and modeled output owner remain separate below.
+    binding.receipt.evidence_origin = "installed-native-guarded-v1".into();
+    binding.receipt.acquisition = BindingAcquisition::Inserted;
+    binding.receipt.source.page = source;
+    binding.receipt.expected_order = vec![source];
+    binding.receipt.observed_order = vec![source, target];
+    envelope.parents = BTreeSet::from([envelope.revision_id]);
+    envelope.revision_id = Uuid::new_v4();
+    envelope.operation_id = Uuid::new_v4();
+    envelope.actor_id = f.a.actor_id;
+    envelope.payload = serde_json::to_value(Record::Binding(binding))?;
+    let binding_revision = envelope.revision_id;
+    SelectedAdmission::with_gates(&[&reader], |store| {
+        store.commit_selected(&token, Uuid::new_v4(), vec![envelope], BTreeMap::new())
+    })?;
+    let path = f.storage.0.join("installed-writer.json");
+    files::atomic_json(
+        &path,
+        &json!({"paths": f.a.paths,
+        "reader":{"selection":scope},
+        "product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+    )?;
+    preference_command::set_fixture_preference(
+        f.a.clone(),
+        &path,
+        f.binding.clone(),
+        &f.wire,
+        json!({"product_settings":{"reader_enabled":true,"writer_enabled":true}}),
+    )?;
+    let mut previous = None;
+    for request in [
+        Request::Unconfirmed,
+        Request::Writer,
+        Request::InitialReader,
+        Request::FollowUp,
+        Request::MalformedReader,
+        Request::SelectionChangedWhileWaiting,
+    ] {
+        let (policy, token) = ReaderPreferences::from_binding(
+            f.a.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            f.binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let after_navigation = (request == Request::SelectionChangedWhileWaiting).then(|| {
+            let reader = reader.clone();
+            let token = token.clone();
+            let scope = scope.clone();
+            Box::new(move || {
+                reader.fixture_require_idle_gate()?;
+                SelectedAdmission::with_gates(&[&reader], |store| {
+                    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                    let mut record = snapshot
+                        .selected_records
+                        .iter()
+                        .find(|e| e.revision_id == binding_revision)
+                        .unwrap()
+                        .clone();
+                    record.parents = BTreeSet::from([record.revision_id]);
+                    record.revision_id = Uuid::new_v4();
+                    record.operation_id = Uuid::new_v4();
+                    store.commit_selected(&token, Uuid::new_v4(), vec![record], BTreeMap::new())?;
+                    Ok(())
+                })
+            }) as Box<dyn FnOnce() -> Result<()>>
+        });
+        let result = crate::workflow::bound_writer_fixture(
+            reader.clone(),
+            policy,
+            token.clone(),
+            f.document,
+            &[source, target],
+            (request != Request::Unconfirmed, after_navigation),
+            |observed| InstalledModel {
+                observed,
+                target,
+                calls: calls.clone(),
+                request,
+                context: previous,
+                text: Vec::new(),
+            },
+        );
+        let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        if request == Request::SelectionChangedWhileWaiting {
+            let error = result.expect_err("stale selection was accepted");
+            assert!(
+                format!("{error:#}").contains("Reader registered document changed"),
+                "{error:#}"
+            );
+            assert_eq!(calls.get(), 0);
+            assert_ne!(snapshot.token, token, "{error:#}");
+            break;
+        }
+        if request == Request::MalformedReader {
+            let error = result.expect_err("malformed reading was accepted");
+            assert!(format!("{error:#}").contains("bound Reader question header absent"));
+            assert_eq!(calls.get(), 1);
+            assert_eq!(snapshot.token, token);
+            continue;
+        }
+        result?;
+        if request == Request::Unconfirmed {
+            assert_eq!(calls.get(), 0);
+            assert_eq!(snapshot.token, token);
+            continue;
+        }
+        assert_eq!(calls.get(), if request == Request::Writer { 3 } else { 2 });
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let records = projection.inspect(original_conversation)?;
+        if request != Request::Writer {
+            let (question, answer) = if request == Request::FollowUp {
+                ("double that", "About: arithmetic\n8")
+            } else {
+                ("24 / 6", "About: arithmetic\n4")
+            };
+            let user = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(t)
+                        if t.role == Role::User
+                            && t.mode == Mode::Reader
+                            && t.text.as_deref() == Some(question) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .context("Reader question absent")?;
+            let assistant = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Turn(t)
+                        if t.role == Role::Assistant
+                            && t.mode == Mode::Reader
+                            && t.outcome == Outcome::Generated
+                            && t.exchange == user.exchange
+                            && t.text.as_deref() == Some(answer) =>
+                    {
+                        Some(t)
+                    }
+                    _ => None,
+                })
+                .context("Reader answer absent")?;
+            if request == Request::InitialReader {
+                previous = Some((user.id, assistant.id));
+            }
+            continue;
+        }
+        let owners = projection.document_ownership()?;
+        assert_eq!(owners.len(), 1);
+        let users = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) if t.role == Role::User && t.mode == Mode::Writer => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [user, normalization] = users.as_slice() else {
+            panic!("expected the authored request and normalization admission: {users:?}");
+        };
+        assert_eq!(user.text.as_deref(), Some("make a note from this page"));
+        let [preparation, _] = crate::writer::selected::normalization_preparations(user.exchange);
+        assert_eq!(normalization.exchange, preparation);
+        assert_eq!(
+            normalization.id,
+            crate::writer::stage(preparation, "source-normalization")
+        );
+        assert_eq!(normalization.outcome, Outcome::Prepared);
+        assert!(normalization.text.is_none() && normalization.sources.is_empty());
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::ResidentCapture(capture)
+            if capture.turn == user.id && capture.before.page == source
+                && user.sources.contains(&capture.id))));
+        let drafts = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) if t.role == Role::Assistant && t.mode == Mode::Writer => Some(t),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [draft] = drafts.as_slice() else {
+            panic!("expected one Writer draft")
+        };
+        assert_eq!(draft.outcome, Outcome::Generated);
+        assert_eq!(draft.exchange, user.exchange);
+        assert_eq!(draft.text.as_deref(), Some("# Draft\n\nx = 7"));
+        let crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding) = reader
+            .inspect_buddy_binding(
+            &snapshot.token,
+            original_conversation,
+            f.document,
+            target,
+        )?
+        else {
+            panic!("selected binding was lost");
+        };
+        assert_eq!(binding.binding_revision(), binding_revision);
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+struct SharedReaderFixture {
+    store: Arc<Store>,
+    document: Uuid,
+    group_binding: Binding,
+    storage: Fixture,
+    scope: SelectionScope,
+    path: PathBuf,
+}
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn shared_reader_fixture() -> Result<SharedReaderFixture> {
+    shared_reader_fixture_with_writer(false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn shared_reader_fixture_with_writer(writer_enabled: bool) -> Result<SharedReaderFixture> {
+    shared_reader_fixture_with_handwriting(writer_enabled, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn shared_reader_fixture_with_handwriting(
+    writer_enabled: bool,
+    handwriting_enabled: bool,
+) -> Result<SharedReaderFixture> {
+    let mut f = CorrectionFixture::new();
+    crate::storage::target_generation::prepare(
+        Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
+        &digest(b"selected first page fixture"),
+        crate::storage::target_generation::BaseKind::CompoundSelected,
+        |_| Ok(()),
+    )?;
+    if handwriting_enabled {
+        let correction = confirm(f.owner, Uuid::new_v4());
+        let revision = observed(f.command(&f.a, &correction, true));
+        f.drive(&mut f.engine(&f.a), revision);
+    }
+    let identity = catalog::Identity {
+        group: f.binding.group,
+        profile: f.owner.profile,
+        binding_sha256: f.binding.digest.clone(),
+    };
+    let owner = catalog::Owner::Document {
+        document: f.document,
+    };
+    let scope = identity.aggregate_scope(&owner)?;
+    let genesis = f
+        .engine(&f.a)
+        .refresh_root_catalog(&mut 32)?
+        .unwrap()
+        .root_sha;
+    drop(fixture_defer_pending_for_worker(
+        f.a.clone(),
+        scope.clone(),
+        f.document,
+        genesis_base(&genesis, &scope.key_sha256),
+    ));
+    super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
+    let path = f.storage.0.join("shared-reader.json");
+    let settings = json!({"reader_enabled":true,"writer_enabled":writer_enabled});
+    let mut config =
+        json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings});
+    if handwriting_enabled {
+        config["handwriting"] = json!({"enabled": true, "profile": f.owner.profile});
+    }
+    files::atomic_json(&path, &config)?;
+    preference_command::set_fixture_preference(
+        f.a.clone(),
+        &path,
+        f.binding.clone(),
+        &f.wire,
+        json!({"product_settings":settings}),
+    )?;
+    Ok(SharedReaderFixture {
+        store: f.a,
+        document: f.document,
+        group_binding: f.binding,
+        storage: f.storage,
+        scope,
+        path,
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
+    use crate::conversation::{Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    const REQUEST: &str = "make a note from this page";
+
+    struct WriterModel<'a> {
+        observed: PathBuf,
+        target: Uuid,
+        calls: &'a Cell<usize>,
+        markdown: &'a str,
+    }
+
+    impl LLMEngine for WriterModel<'_> {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, _: &str) {}
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {}
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded selected Writer request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                assert_eq!(
+                    std::fs::read_to_string(&self.observed)?,
+                    self.target.to_string()
+                );
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            Ok(match call {
+                0 => json!({"intent": "writer-current-page", "request": REQUEST}).to_string(),
+                1 => r#"{"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}"#.into(),
+                2 => self.markdown.into(),
+                _ => panic!("unexpected Writer provider request"),
+            })
+        }
+    }
+
+    for oversized in [false, true] {
+        let markdown = if oversized {
+            format!("# Draft\n\n**{}**", "x ".repeat(800).trim_end())
+        } else {
+            "# Draft\n\n**x = 7**".into()
+        };
+        let SharedReaderFixture {
+            store,
+            document,
+            group_binding,
+            storage: _storage,
+            scope,
+            path,
+        } = shared_reader_fixture_with_writer(true)?;
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path,
+            &reader,
+            Instant::now(),
+            group_binding,
+            |_| panic!("unexpected transport"),
+        )?;
+        let source = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let calls = Cell::new(0);
+        let writes = Rc::new(RefCell::new(Vec::new()));
+        let saved = Rc::new(RefCell::new(Vec::new()));
+        crate::workflow::stock_first_fixture(
+            reader,
+            policy,
+            token,
+            document,
+            &[source],
+            crate::workflow::StockFirstFixture {
+                target,
+                confirms_append: true,
+                deleted_page: None,
+            },
+            Some(crate::workflow::FirstAnswerFixture {
+                writes: writes.clone(),
+                saved: Some(saved.clone()),
+                depart_during_question: false,
+            }),
+            |observed| WriterModel {
+                observed,
+                target,
+                calls: &calls,
+                markdown: &markdown,
+            },
+        )?;
+        assert_eq!(calls.get(), 3);
+        let expected = if oversized {
+            "ReMarkableBuddies\n\nFull draft saved in Buddy history.\n"
+        } else {
+            "ReMarkableBuddies\n\nQ: make a note from this page\n\nA: Draft\n\nx = 7\n"
+        };
+        assert_eq!(writes.borrow().as_slice(), &[expected]);
+        assert_eq!(saved.borrow().as_slice(), &[expected]);
+
+        let paths = store.paths.clone();
+        drop(store);
+        let reopened = Store::open(paths)?;
+        let selected = reopened.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        let projection = SelectedDomainProjection::from_snapshot(&selected)?;
+        let Some((_, Some(Record::Binding(binding)))) = projection.head(
+            Namespace::Conversation,
+            Ledger::binding_id(document, target),
+        ) else {
+            panic!("display target has no reopened binding");
+        };
+        assert_eq!(binding.receipt.source.page, source);
+        let records = projection.inspect(binding.conversation)?;
+        let mut turns: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect();
+        turns.sort_by_key(|turn| turn.sequence);
+        let [user, normalization, draft] = turns.as_slice() else {
+            panic!("expected an authored request, normalization admission, and draft: {turns:?}");
+        };
+        assert_eq!(user.role, Role::User);
+        assert_eq!(user.mode, Mode::Writer);
+        assert_eq!(user.outcome, Outcome::Interpreted);
+        assert_eq!(user.text.as_deref(), Some(REQUEST));
+        assert_eq!(user.id, writer::stage(user.exchange, "user"));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::ResidentCapture(capture)
+            if capture.turn == user.id && capture.before.page == source
+                && user.sources.contains(&capture.id))));
+
+        // Normalization owns its own textless admission, outside the authored exchange.
+        let [preparation, _] = writer::selected::normalization_preparations(user.exchange);
+        assert_eq!(normalization.exchange, preparation);
+        assert_eq!(
+            normalization.id,
+            writer::stage(preparation, "source-normalization")
+        );
+        assert_eq!(normalization.role, Role::User);
+        assert_eq!(normalization.mode, Mode::Writer);
+        assert_eq!(normalization.outcome, Outcome::Prepared);
+        assert!(normalization.text.is_none() && normalization.sources.is_empty());
+
+        assert_eq!(draft.role, Role::Assistant);
+        assert_eq!(draft.mode, Mode::Writer);
+        assert_eq!(draft.exchange, user.exchange);
+        assert_eq!(draft.id, writer::stage(user.exchange, "draft"));
+        assert_eq!(draft.outcome, Outcome::Generated);
+        assert_eq!(draft.text.as_deref(), Some(markdown.as_str()));
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Result<()> {
+    use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
+    use std::{cell::RefCell, rc::Rc};
+
+    struct MarkedModel {
+        observation: PathBuf,
+        target: Uuid,
+        question: &'static str,
+        prior_question: Option<&'static str>,
+        parts: Vec<String>,
+        submitted: bool,
+    }
+    impl LLMEngine for MarkedModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn add_text_content(&mut self, text: &str) {
+            self.parts.push(text.into());
+        }
+
+        fn add_image_content(&mut self, _: &str) {}
+
+        fn clear_content(&mut self) {
+            self.parts.clear();
+        }
+
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded marked Reader request")
+        }
+
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            handoff(&mut || {
+                assert!(
+                    !self.submitted,
+                    "a marked-only question invoked the answer model"
+                );
+                self.submitted = true;
+                let page = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
+                assert_eq!(page, self.target, "recognition preceded adjacent opening");
+                let mut history = self.parts.iter().filter_map(|part| {
+                    part.split_once("PRIOR_CONVERSATION: ")
+                        .map(|(_, history)| history)
+                });
+                if let Some(prior) = self.prior_question {
+                    let previous: Vec<serde_json::Value> = serde_json::from_str(
+                        history.next().context("reopened question context absent")?,
+                    )?;
+                    assert_eq!(previous.len(), 1);
+                    assert_eq!(previous[0]["text"], prior);
+                }
+                assert!(history.next().is_none());
+                Ok(())
+            })?;
+            Ok(json!({"intent":"reader","reading":format!(
+                "QUESTION: {}\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\nREQUEST_WEB_JSON: {{\"version\":1,\"intent\":\"no-restriction\"}}\n---\nANSWER: NONE",
+                self.question
+            )}).to_string())
+        }
+    }
+
+    const FIRST: &str = "G? unc. here";
+    const NEXT: &str = "And g? here";
+    let SharedReaderFixture {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = shared_reader_fixture()?;
+    let source = Uuid::new_v4();
+    let target = Uuid::new_v4();
+    let writer = |store: &Arc<Store>| -> Result<_> {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        Ok((reader, policy, token))
+    };
+    let (reader, policy, token) = writer(&store)?;
+    let writes = Rc::new(RefCell::new(Vec::new()));
+    crate::workflow::stock_first_fixture(
+        reader,
+        policy,
+        token,
+        document,
+        &[source],
+        crate::workflow::StockFirstFixture {
+            target,
+            confirms_append: true,
+            deleted_page: None,
+        },
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: writes.clone(),
+            saved: None,
+            depart_during_question: false,
+        }),
+        |observation| MarkedModel {
+            observation,
+            target,
+            question: FIRST,
+            prior_question: None,
+            parts: Vec::new(),
+            submitted: false,
+        },
+    )?;
+    let clarification =
+        "I couldn't tell what you wanted. Clarify your request on the source page and try again.";
+    assert_eq!(
+        writes.borrow().as_slice(),
+        [format!(
+            "ReMarkableBuddies\n\nQ: {FIRST}\n\nA: {clarification}\n"
+        )]
+    );
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let initial = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let binding = initial
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).ok()? {
+            Record::Binding(binding) if binding.receipt.observed_page == target => Some(binding),
+            _ => None,
+        })
+        .context("bound question page absent")?;
+    let projection = SelectedDomainProjection::from_snapshot(&initial)?;
+    let records = projection.inspect(binding.conversation)?;
+    let turns = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [question, reply] = turns.as_slice() else {
+        anyhow::bail!("marked question created an unexpected turn");
+    };
+    assert_eq!(question.role, Role::User);
+    assert_eq!(question.outcome, Outcome::Interpreted);
+    assert_eq!(question.text.as_deref(), Some(FIRST));
+    assert!(crate::conversation_feedback::is_opened_reply(reply));
+    assert_eq!(reply.text.as_deref(), Some(clarification));
+    assert!(reply.completion.is_none());
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::ResidentCapture(capture)
+        if capture.turn == question.id && question.sources == [capture.id])));
+    let old_turn = projection.current_reference(Namespace::Conversation, question.id)?;
+    let old_capture = projection.current_reference(Namespace::Source, question.sources[0])?;
+    let mark_for = |records: &[Record], user| -> Result<serde_json::Value> {
+        records
+            .iter()
+            .find_map(|record| match record {
+                Record::Receipt(receipt) if receipt.acknowledgment.records.contains(&user) => {
+                    receipt.marked_question.as_deref()
+                }
+                _ => None,
+            })
+            .map(serde_json::to_value)
+            .transpose()?
+            .context("selected marked-question evidence absent")
+    };
+    let first_mark = mark_for(&records, question.id)?;
+    assert_eq!(first_mark["region"], json!([12, 24, 48, 16]));
+    assert_eq!(first_mark["source"]["document"], json!(document));
+    assert_eq!(first_mark["source"]["page"], json!(source));
+    let interpreted: crate::storage::captured::RecordRef =
+        serde_json::from_value(first_mark["interpreted_turn"].clone())?;
+    assert_eq!(interpreted.record, old_turn.record_id);
+    // The clarification publishes a later User revision. The mark pins the
+    // interpretation that originally saved the region and wording together.
+    let original = projection.exact_reference(&crate::conversation::IntentRecordRef {
+        namespace: interpreted.namespace,
+        record_id: interpreted.record,
+        revision_id: interpreted.revision,
+        object: interpreted.object,
+    })?;
+    assert!(
+        matches!(original, Record::Turn(turn) if turn.text.as_deref() == Some(FIRST)
+        && turn.outcome == Outcome::Interpreted && turn.sources == [old_capture.record_id])
+    );
+    assert_eq!(first_mark["capture"]["object"], json!(old_capture.object));
+
+    let (reader, policy, token) = writer(&store)?;
+    let reused_writes = Rc::new(RefCell::new(Vec::new()));
+    crate::workflow::bound_writer_fixture_using(
+        reader,
+        policy,
+        token,
+        document,
+        &[source, target],
+        (true, None),
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: reused_writes.clone(),
+            saved: None,
+            depart_during_question: false,
+        }),
+        |observation| MarkedModel {
+            observation,
+            target,
+            question: NEXT,
+            prior_question: Some(FIRST),
+            parts: Vec::new(),
+            submitted: false,
+        },
+    )?;
+    assert!(reused_writes.borrow().is_empty());
+    let current = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let projection = SelectedDomainProjection::from_snapshot(&current)?;
+    assert_eq!(
+        projection.current_reference(Namespace::Conversation, old_turn.record_id)?,
+        old_turn
+    );
+    assert_eq!(
+        projection.current_reference(Namespace::Source, old_capture.record_id)?,
+        old_capture
+    );
+    let records = projection.inspect(binding.conversation)?;
+    let turns = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [_, reply, follow_up] = turns.as_slice() else {
+        anyhow::bail!("expected the two marked questions and the first page clarification");
+    };
+    assert!(crate::conversation_feedback::is_opened_reply(reply));
+    assert_eq!(follow_up.role, Role::User);
+    assert_eq!(follow_up.outcome, Outcome::Interpreted);
+    assert_eq!(follow_up.text.as_deref(), Some(NEXT));
+    assert_eq!(mark_for(&records, old_turn.record_id)?, first_mark);
+    let follow_up_mark = mark_for(&records, follow_up.id)?;
+    assert_eq!(follow_up_mark["region"], json!([12, 24, 48, 16]));
+    assert_ne!(follow_up_mark["capture"], first_mark["capture"]);
+    drop((store, storage));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
+    check_installed_selected_first_page(None, false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_reader_first_stock_append() -> Result<()> {
+    check_installed_selected_first_page(None, true, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_reader_replaces_only_a_confirmed_deleted_stock_page() -> Result<()> {
+    check_installed_selected_first_page(None, true, true)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstRecognitionTiming {
+    CrossAcquisition,
+    ExpireParent,
+    RemoveSource,
+    RemoveDestination,
+    ReturnToSource,
+    SwitchNotebook,
+    LeaveEditor,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl FirstRecognitionTiming {
+    fn leaves_foreground(self) -> bool {
+        matches!(
+            self,
+            Self::RemoveDestination
+                | Self::ReturnToSource
+                | Self::SwitchNotebook
+                | Self::LeaveEditor
+        )
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_uses_the_original_parent_after_recognition() -> Result<()> {
+    check_installed_selected_first_page(
+        Some(FirstRecognitionTiming::CrossAcquisition),
+        false,
+        false,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_rejects_recognition_after_parent_expiry() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ExpireParent), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_rejects_a_missing_source_after_recognition() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::RemoveSource), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_destination_deletion() -> Result<()> {
+    check_installed_selected_first_page(
+        Some(FirstRecognitionTiming::RemoveDestination),
+        false,
+        false,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_returning_to_source() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::ReturnToSource), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_switching_during_recognition(
+) -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::SwitchNotebook), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_first_reader_retains_the_reply_after_leaving_the_editor() -> Result<()> {
+    check_installed_selected_first_page(Some(FirstRecognitionTiming::LeaveEditor), false, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_installed_selected_first_page(
+    timing: Option<FirstRecognitionTiming>,
+    stock_append: bool,
+    replace_stock: bool,
+) -> Result<()> {
+    use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
+
+    struct ReaderModel {
+        observation: PathBuf,
+        calls: std::rc::Rc<std::cell::Cell<usize>>,
+        selected: std::rc::Rc<std::cell::Cell<Option<Uuid>>>,
+        follow_up: bool,
+        replacement: bool,
+        recognition_timing: Option<(FirstRecognitionTiming, Instant)>,
+        prior_outcome: Outcome,
+        first_question_output: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
+        parts: Vec<String>,
+    }
+    impl LLMEngine for ReaderModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn add_text_content(&mut self, text: &str) {
+            self.parts.push(text.into());
+        }
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {
+            self.parts.clear();
+        }
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded request")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get();
+            handoff(&mut || {
+                let observed = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
+                if let Some(expected) = self.selected.get() {
+                    assert_eq!(observed, expected);
+                } else {
+                    self.selected.set(Some(observed));
+                }
+                if call == 1
+                    && self
+                        .recognition_timing
+                        .is_some_and(|(timing, _)| timing == FirstRecognitionTiming::ReturnToSource)
+                {
+                    let (_, source): (Uuid, Uuid) = serde_json::from_slice(&std::fs::read(
+                        self.observation.with_file_name("declared-source.json"),
+                    )?)?;
+                    let foreground = std::fs::read_to_string(
+                        self.observation.with_file_name("last-observed-selection"),
+                    )?;
+                    assert_eq!(Uuid::parse_str(&foreground)?, source);
+                }
+                if call == 1
+                    && self.recognition_timing.is_some_and(|(timing, _)| {
+                        timing == FirstRecognitionTiming::RemoveDestination
+                    })
+                {
+                    assert!(self
+                        .observation
+                        .with_file_name("observed-source-after-removal")
+                        .is_file());
+                }
+                if let Some(output) = &self.first_question_output {
+                    let writes = output.borrow();
+                    if call == 0
+                        || self
+                            .recognition_timing
+                            .is_some_and(|(timing, _)| timing.leaves_foreground())
+                    {
+                        assert!(writes.is_empty());
+                    } else {
+                        let question = if self.replacement { "16 / 2" } else { "24 / 6" };
+                        assert_eq!(
+                            writes.as_slice(),
+                            [format!(
+                                "ReMarkableBuddies\n\nAbout: arithmetic\nQ: {question}\n"
+                            )]
+                        );
+                    }
+                }
+                if self.replacement {
+                    assert!(!self.parts.iter().any(|part| {
+                        part.contains("PRIOR_CONVERSATION: ")
+                            || part.contains("24 / 6")
+                            || part.contains("About: arithmetic\n4")
+                    }));
+                }
+                if self.follow_up {
+                    let transcript = self
+                        .parts
+                        .iter()
+                        .filter_map(|part| {
+                            part.split_once("PRIOR_CONVERSATION: ")
+                                .map(|(_, history)| history)
+                        })
+                        .collect::<Vec<_>>();
+                    let [history] = transcript.as_slice() else {
+                        panic!("prior transcript absent or duplicated");
+                    };
+                    let turns: Vec<serde_json::Value> = serde_json::from_str(history)?;
+                    assert_eq!(
+                        turns
+                            .iter()
+                            .filter(|turn| turn["text"] == "About: arithmetic\n4")
+                            .count(),
+                        1
+                    );
+                    let prior = turns
+                        .iter()
+                        .find(|turn| turn["text"] == "About: arithmetic\n4")
+                        .context("prior assistant text absent")?;
+                    assert_eq!(prior["outcome"], serde_json::to_value(&self.prior_outcome)?);
+                    assert!(prior["completion"].is_null());
+                }
+                self.calls.set(call + 1);
+                Ok(())
+            })?;
+            if let Some((timing, acquisition)) = self.recognition_timing {
+                let start = acquisition - Duration::from_secs(5);
+                eprintln!(
+                    "{timing:?}: provider handoff {} at {:?}",
+                    call + 1,
+                    start.elapsed()
+                );
+                if call == 0 {
+                    assert!(
+                        Instant::now() < acquisition,
+                        "first handoff was already late"
+                    );
+                    match timing {
+                        FirstRecognitionTiming::ReturnToSource => {
+                            std::fs::write(
+                                self.observation
+                                    .with_file_name("returned-to-insertion-source"),
+                                [],
+                            )?;
+                        }
+                        FirstRecognitionTiming::RemoveDestination => {
+                            std::fs::write(
+                                self.observation.with_file_name("deleted-insertion-target"),
+                                [],
+                            )?;
+                        }
+                        FirstRecognitionTiming::RemoveSource => {
+                            let (document, _): (Uuid, Uuid) =
+                                serde_json::from_slice(&std::fs::read(
+                                    self.observation.with_file_name("declared-source.json"),
+                                )?)?;
+                            let target = self.selected.get().context("opened page absent")?;
+                            std::fs::write(
+                                self.observation.with_file_name("temporary-source.json"),
+                                serde_json::to_vec(&(document, [target], false))?,
+                            )?;
+                        }
+                        FirstRecognitionTiming::SwitchNotebook => {
+                            std::fs::write(
+                                self.observation.with_file_name("source-switch"),
+                                serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
+                            )?;
+                        }
+                        FirstRecognitionTiming::LeaveEditor => {
+                            // The fixture returns the SDK's UnknownIdentity refusal.
+                            std::fs::write(
+                                self.observation.with_file_name("temporary-source.json"),
+                                serde_json::to_vec(&(Uuid::new_v4(), [Uuid::new_v4()], true))?,
+                            )?;
+                        }
+                        _ => {
+                            std::thread::sleep(
+                                acquisition.saturating_duration_since(Instant::now()),
+                            );
+                            assert!(Instant::now() >= acquisition);
+                        }
+                    }
+                    if timing.leaves_foreground() {
+                        progress()?;
+                    }
+                }
+                eprintln!(
+                    "{timing:?}: provider reply {} at {:?}",
+                    call + 1,
+                    start.elapsed()
+                );
+            }
+            let answer = if self.follow_up || self.replacement {
+                "8"
+            } else {
+                "4"
+            };
+            Ok(match call {
+                0 => {
+                    let question = if self.follow_up {
+                        "double that"
+                    } else if self.replacement {
+                        "16 / 2"
+                    } else {
+                        "24 / 6"
+                    };
+                    let target = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+                    json!({"intent":"reader","reading":format!(
+                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{target}\n{web}\n---\nANSWER: Deferred"
+                    )}).to_string()
+                }
+                1 => format!("ANSWER: {answer}"),
+                _ => panic!("multiple model submissions"),
+            })
+        }
+    }
+
+    if stock_append {
+        for confirms_append in [true, false]
+            .into_iter()
+            .filter(|confirms| !replace_stock || *confirms)
+        {
+            let SharedReaderFixture {
+                mut store,
+                document,
+                group_binding,
+                storage,
+                scope,
+                path,
+            } = shared_reader_fixture()?;
+            let source = Uuid::new_v4();
+            let target = Uuid::new_v4();
+            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+            let selected = std::rc::Rc::new(std::cell::Cell::new(Some(target)));
+            let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
+            let original_order = [source];
+            let after_order = [source, target];
+            let fixtures: &[&[Uuid]] = if confirms_append {
+                &[&original_order]
+            } else {
+                &[&original_order, &after_order]
+            };
+            for (round, pages) in fixtures.iter().enumerate() {
+                let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+                let (policy, token) = ReaderPreferences::from_binding(
+                    store.clone(),
+                    path.clone(),
+                    &reader,
+                    Instant::now(),
+                    group_binding.clone(),
+                    |_| panic!("unexpected transport"),
+                )?;
+                let result = crate::workflow::stock_first_fixture(
+                    reader,
+                    policy,
+                    token,
+                    document,
+                    pages,
+                    crate::workflow::StockFirstFixture {
+                        target,
+                        confirms_append,
+                        deleted_page: None,
+                    },
+                    Some(crate::workflow::FirstAnswerFixture {
+                        writes: writes.clone(),
+                        saved: Some(saved.clone()),
+                        depart_during_question: false,
+                    }),
+                    |observation| ReaderModel {
+                        observation,
+                        calls: calls.clone(),
+                        selected: selected.clone(),
+                        follow_up: false,
+                        replacement: false,
+                        recognition_timing: None,
+                        prior_outcome: Outcome::Completed,
+                        first_question_output: Some(writes.clone()),
+                        parts: Vec::new(),
+                    },
+                );
+                if confirms_append {
+                    result.context("selected stock append must open its assigned page")?;
+                } else {
+                    let error = result.expect_err("unconfirmed stock append was accepted");
+                    let expected = if round == 0 {
+                        "resident output source/order changed"
+                    } else {
+                        "already has stock append work"
+                    };
+                    assert!(format!("{error:#}").contains(expected), "{error:#}");
+                }
+                let paths = store.paths.clone();
+                drop(store);
+                store = Arc::new(Store::open(paths)?);
+                assert!(crate::workflow::resident_client::attempts(&store)?.is_empty());
+                assert_eq!(
+                    std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
+                    1
+                );
+                let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                if confirms_append {
+                    assert_eq!(calls.get(), 2);
+                    assert_eq!(
+                        writes.borrow().as_slice(),
+                        [
+                            "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n",
+                            "\nA: 4\n"
+                        ]
+                    );
+                    assert_eq!(
+                        saved.borrow().concat(),
+                        "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n"
+                    );
+                    let binding = snapshot
+                        .selected_records
+                        .iter()
+                        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                            Record::Binding(binding) if binding.receipt.source.page == source => {
+                                Some(binding)
+                            }
+                            _ => None,
+                        })
+                        .context("reopened shared stock binding absent")?;
+                    assert_eq!(binding.receipt.expected_order, original_order);
+                    assert_eq!(binding.receipt.observed_order, after_order);
+                    assert_eq!(binding.receipt.observed_page, target);
+                    let key = remarkable_open_sdk::PageKey {
+                        document: remarkable_open_sdk::Uuid::parse(&document.to_string()).unwrap(),
+                        page: remarkable_open_sdk::Uuid::parse(&source.to_string()).unwrap(),
+                    };
+                    let facts =
+                        remarkable_open_sdk::native_adapter::ReaderFacts::new(key, vec![key.page])
+                            .map_err(|error| anyhow::anyhow!("stock fixture facts: {error:?}"))?;
+                    assert_eq!(
+                        crate::device::stock_notebook::retained_operation(
+                            &store.paths.data,
+                            &facts,
+                            None
+                        )?,
+                        Some(Some(binding.receipt.operation))
+                    );
+                    let records = SelectedDomainProjection::from_snapshot(&snapshot)?
+                        .inspect(binding.conversation)?;
+                    assert!(records.iter().any(|record| matches!(record, Record::Turn(turn)
+                        if turn.role == Role::Assistant
+                            && turn.outcome == Outcome::Completed
+                            && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == target))));
+                    if replace_stock {
+                        let old_conversation = binding.conversation;
+                        let original_records = serde_json::to_value(&records)?;
+                        let replacement = Uuid::new_v4();
+                        for deleted_page in [None, Some(target)] {
+                            let reader =
+                                Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+                            let (policy, token) = ReaderPreferences::from_binding(
+                                store.clone(),
+                                path.clone(),
+                                &reader,
+                                Instant::now(),
+                                group_binding.clone(),
+                                |_| panic!("unexpected transport"),
+                            )?;
+                            let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+                            let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                            let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                            let result = crate::workflow::stock_first_fixture(
+                                reader,
+                                policy,
+                                token,
+                                document,
+                                &original_order,
+                                crate::workflow::StockFirstFixture {
+                                    target: replacement,
+                                    confirms_append: true,
+                                    deleted_page,
+                                },
+                                Some(crate::workflow::FirstAnswerFixture {
+                                    writes: writes.clone(),
+                                    saved: Some(saved.clone()),
+                                    depart_during_question: false,
+                                }),
+                                |observation| ReaderModel {
+                                    observation,
+                                    calls: calls.clone(),
+                                    selected: std::rc::Rc::new(std::cell::Cell::new(Some(
+                                        replacement,
+                                    ))),
+                                    follow_up: false,
+                                    replacement: true,
+                                    recognition_timing: None,
+                                    prior_outcome: Outcome::Completed,
+                                    first_question_output: Some(writes.clone()),
+                                    parts: Vec::new(),
+                                },
+                            );
+                            if deleted_page.is_some() {
+                                result.context(
+                                    "open a new selected conversation after confirmed deletion",
+                                )?;
+                                assert_eq!(calls.get(), 2);
+                                assert_eq!(
+                                    saved.borrow().concat(),
+                                    "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 16 / 2\n\nA: 8\n"
+                                );
+                            } else {
+                                let error =
+                                    result.expect_err("absence alone admitted a replacement");
+                                assert!(
+                                    format!("{error:#}")
+                                        .contains("deletion of the prior Buddy page"),
+                                    "{error:#}"
+                                );
+                                assert_eq!(calls.get(), 0);
+                                assert!(writes.borrow().is_empty());
+                                assert_eq!(
+                                    store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+                                    snapshot.token
+                                );
+                                assert_eq!(
+                                    crate::device::stock_notebook::retained_operation(
+                                        &store.paths.data,
+                                        &facts,
+                                        Some(target)
+                                    )?,
+                                    None
+                                );
+                            }
+                        }
+                        let paths = store.paths.clone();
+                        drop(store);
+                        let store = Store::open(paths)?;
+                        let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                        let Some((_, Some(Record::Binding(new_binding)))) = projection.head(
+                            crate::storage::Namespace::Conversation,
+                            Ledger::binding_id(document, replacement),
+                        ) else {
+                            panic!("replacement binding absent after reopening");
+                        };
+                        assert_ne!(new_binding.conversation, old_conversation);
+                        assert_eq!(
+                            crate::device::stock_notebook::retained_operation(
+                                &store.paths.data,
+                                &facts,
+                                Some(target)
+                            )?,
+                            Some(Some(new_binding.receipt.operation))
+                        );
+                        assert_eq!(
+                            serde_json::to_value(projection.inspect(old_conversation)?)?,
+                            original_records
+                        );
+                        let new_records = projection.inspect(new_binding.conversation)?;
+                        let texts = new_records
+                            .iter()
+                            .filter_map(|record| match record {
+                                Record::Turn(turn) => turn.text.as_deref(),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        assert_eq!(texts, ["16 / 2", "About: arithmetic\n8"]);
+                        assert!(new_records.iter().any(|record| matches!(record, Record::Turn(turn)
+                        if turn.outcome == Outcome::Completed
+                            && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == replacement))));
+                        return Ok(());
+                    }
+                } else {
+                    assert_eq!(calls.get(), 0);
+                    assert!(writes.borrow().is_empty() && saved.borrow().is_empty());
+                    assert_eq!(snapshot.token, accepted);
+                }
+            }
+            drop((store, storage));
+        }
+        return Ok(());
+    }
+
+    let SharedReaderFixture {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = shared_reader_fixture()?;
+
+    let source = Uuid::new_v4();
+    let observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let mut pages = vec![source];
+    let mut original = None;
+    let visible = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    for follow_up in [false, true] {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (mut policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let recognition_timing = timing.map(|timing| {
+            let parent = if timing == FirstRecognitionTiming::ExpireParent {
+                Duration::from_secs(5)
+            } else {
+                policy.deadline().saturating_duration_since(Instant::now())
+            };
+            policy.cap_fixture_windows(Duration::from_secs(5), parent);
+            (timing, policy.acquisition_deadline())
+        });
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let result = crate::workflow::bound_writer_fixture_using(
+            reader,
+            policy,
+            token,
+            document,
+            &pages,
+            (true, None),
+            (!follow_up).then(|| crate::workflow::FirstAnswerFixture {
+                writes: visible.clone(),
+                saved: Some(saved.clone()),
+                depart_during_question: false,
+            }),
+            |observation| ReaderModel {
+                observation,
+                calls: calls.clone(),
+                selected: observed.clone(),
+                follow_up,
+                replacement: false,
+                recognition_timing,
+                prior_outcome: Outcome::Completed,
+                first_question_output: (!follow_up).then(|| visible.clone()),
+                parts: Vec::new(),
+            },
+        );
+        if let Some((timing, acquisition)) = recognition_timing {
+            eprintln!(
+                "{timing:?}: request ended at {:?}, provider calls {}",
+                (acquisition - Duration::from_secs(5)).elapsed(),
+                calls.get()
+            );
+        }
+        if matches!(
+            timing,
+            Some(FirstRecognitionTiming::ExpireParent | FirstRecognitionTiming::RemoveSource)
+        ) {
+            let error = result.expect_err("invalid recognition response was accepted");
+            let expected = if timing == Some(FirstRecognitionTiming::ExpireParent) {
+                "expired"
+            } else {
+                "resident output source/order changed"
+            };
+            assert!(format!("{error:#}").contains(expected), "{error:#}");
+            assert_eq!(
+                calls.get(),
+                1,
+                "only the first interpretation was submitted"
+            );
+            assert!(visible.borrow().is_empty());
+            let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+            let conversation = snapshot
+                .selected_records
+                .iter()
+                .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                    Record::Binding(binding) if binding.receipt.source.page == source => {
+                        Some(binding.conversation)
+                    }
+                    _ => None,
+                })
+                .context("inserted shared binding absent")?;
+            let records =
+                SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
+            assert!(!records
+                .iter()
+                .any(|record| matches!(record, Record::Turn(_))));
+            return Ok(());
+        }
+        result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
+        assert_eq!(calls.get(), 2);
+        if timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
+            let paths = store.paths.clone();
+            drop(store);
+            store = Arc::new(Store::open(paths)?);
+        }
+        let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        let binding = snapshot
+            .selected_records
+            .iter()
+            .find_map(|entry| match Ledger::decode(entry).unwrap() {
+                Record::Binding(binding) if binding.receipt.source.page == source => Some(binding),
+                _ => None,
+            })
+            .context("inserted shared binding absent")?;
+        let target = observed.get().context("never observed selected target")?;
+        assert_eq!(binding.receipt.expected_order, [source]);
+        assert_eq!(binding.receipt.observed_order, [source, target]);
+        assert_eq!(binding.receipt.observed_page, target);
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("expected one resident insertion");
+        };
+        assert_eq!(attempt.conversation, binding.conversation);
+        assert_eq!(
+            binding.receipt.operation.as_bytes(),
+            attempt.request.frame().operation.0.as_bytes()
+        );
+        let records =
+            SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(binding.conversation)?;
+        let turns = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
+            assert!(visible.borrow().is_empty());
+            assert!(saved.borrow().is_empty());
+            let [user, answer] = turns.as_slice() else {
+                panic!("expected exactly one exchange in the original notebook");
+            };
+            assert_eq!(user.conversation, binding.conversation);
+            assert_eq!(answer.conversation, binding.conversation);
+            assert_eq!(user.exchange, answer.exchange);
+            assert_eq!(user.role, Role::User);
+            assert_eq!(user.outcome, Outcome::Interpreted);
+            assert_eq!(user.text.as_deref(), Some("24 / 6"));
+            assert!(!user.sources.is_empty());
+            assert_eq!(answer.role, Role::Assistant);
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            assert!(answer.completion.is_none());
+            return Ok(());
+        }
+        if follow_up {
+            assert_eq!(original, Some(binding.conversation));
+            let [first_user, first_answer, user, answer] = turns.as_slice() else {
+                panic!("expected two exchanges");
+            };
+            assert_eq!(first_user.exchange, first_answer.exchange);
+            assert_eq!(first_answer.outcome, Outcome::Completed);
+            let completion = first_answer
+                .completion
+                .as_ref()
+                .context("reopened save evidence absent")?;
+            let reopened_reader = SelectedAdmission::new(store.clone(), scope.clone())?;
+            let original = reopened_reader
+                .recover_original_intent(completion.native_operation)?
+                .context("reopened original output intent absent")?;
+            let intent = original
+                .receipt
+                .admitted_intent
+                .as_ref()
+                .context("reopened pending pins absent")?;
+            assert_eq!(intent.turn, first_answer.id);
+            let settlement = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::OutcomeFact(fact) if fact.turn == first_answer.id => {
+                        fact.settlement.as_ref()
+                    }
+                    _ => None,
+                })
+                .context("reopened output settlement absent")?;
+            assert_eq!(
+                settlement.state,
+                crate::conversation::IntentSettlementState::VerifiedSubmitted
+            );
+            assert_eq!(settlement.original_receipt, original.receipt_reference);
+            assert_eq!(settlement.original_turn, intent.turn_revision);
+            assert_eq!(user.exchange, answer.exchange);
+            assert_eq!(user.text.as_deref(), Some("double that"));
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
+        } else {
+            let [user, answer] = turns.as_slice() else {
+                panic!("expected first exchange");
+            };
+            assert_eq!(user.role, Role::User);
+            assert_eq!(user.text.as_deref(), Some("24 / 6"));
+            assert_eq!(answer.outcome, Outcome::Completed);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            let completion = answer
+                .completion
+                .as_ref()
+                .context("saved first answer evidence absent")?;
+            assert_eq!(completion.observation.page, target);
+            assert_eq!(completion.observation.document, document);
+            assert_eq!(
+                visible.borrow().as_slice(),
+                [
+                    "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n",
+                    "\nA: 4\n"
+                ]
+            );
+            if timing.is_some() {
+                return Ok(());
+            }
+            original = Some(binding.conversation);
+            pages.push(target);
+            let paths = store.paths.clone();
+            drop(store);
+            store = Arc::new(Store::open(paths)?);
+        }
+    }
+    let middle = Uuid::new_v4();
+    let target = observed.get().context("first target absent")?;
+    let prior_order = [middle, source, target];
+    let middle_observed = std::rc::Rc::new(std::cell::Cell::new(None));
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let race_seen = std::rc::Rc::new(std::cell::Cell::new(false));
+    let race = {
+        let reader = reader.clone();
+        let token = token.clone();
+        let race_seen = race_seen.clone();
+        move || {
+            reader.fixture_require_idle_gate()?;
+            let snapshot = reader
+                .writer_store()
+                .selected_snapshot(token.scope(), MAX_ITEMS)?
+                .unwrap();
+            let mut manifest = snapshot.transaction.selected;
+            manifest.transaction_id = Uuid::new_v4();
+            let competing = crate::storage::selection::SelectionChange {
+                operation: Uuid::new_v4(),
+                accepted_base_sha256: digest(b"competing selected activation"),
+                selected: manifest,
+                retained: vec![],
+            };
+            let error = reader
+                .activate(&token, competing, BTreeMap::new())
+                .map(|_| ())
+                .expect_err("effect pin allowed a selection replacement");
+            assert!(
+                format!("{error:#}").contains("active native effect"),
+                "{error:#}"
+            );
+            race_seen.set(true);
+            Ok(())
+        }
+    };
+    crate::workflow::bound_writer_fixture(
+        reader,
+        policy,
+        token,
+        document,
+        &prior_order,
+        (true, Some(Box::new(race))),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: middle_observed.clone(),
+            follow_up: false,
+            replacement: false,
+            recognition_timing: None,
+            prior_outcome: Outcome::Completed,
+            first_question_output: None,
+            parts: Vec::new(),
+        },
+    )
+    .context("middle insertion while selection replacement is attempted")?;
+    assert_eq!(calls.get(), 2);
+    assert!(race_seen.get());
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let middle_binding = snapshot
+        .selected_records
+        .iter()
+        .find_map(|entry| match Ledger::decode(entry).unwrap() {
+            Record::Binding(binding) if binding.receipt.source.page == middle => Some(binding),
+            _ => None,
+        })
+        .context("middle insertion binding absent")?;
+    assert_eq!(middle_binding.receipt.expected_order, prior_order);
+    assert_eq!(
+        middle_binding.receipt.observed_order,
+        [middle, middle_observed.get().unwrap(), source, target]
+    );
+
+    // The notebook now has an independent ordinary source. An unresolved
+    // insertion on it must never publish a binding or be sent a second time.
+    let uncertain_source = Uuid::new_v4();
+    let mut uncertain_order = vec![uncertain_source];
+    let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
+    for _ in 0..2 {
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            &reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        crate::workflow::bound_writer_fixture(
+            reader,
+            policy,
+            token,
+            document,
+            &uncertain_order,
+            (false, None),
+            |observation| ReaderModel {
+                observation,
+                calls: calls.clone(),
+                selected: observed.clone(),
+                follow_up: false,
+                replacement: false,
+                recognition_timing: None,
+                prior_outcome: Outcome::Completed,
+                first_question_output: None,
+                parts: Vec::new(),
+            },
+        )
+        .with_context(|| {
+            format!(
+                "uncertain insertion with source order of {} pages",
+                uncertain_order.len()
+            )
+        })?;
+        assert_eq!(calls.get(), 0);
+        assert_eq!(
+            store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+            accepted
+        );
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        assert_eq!(attempts.len(), 3);
+        if uncertain_order.len() == 1 {
+            use remarkable_open_sdk::native_adapter::{Command, Message};
+            let Message::Request(Command::InsertAfter(insertion)) =
+                &attempts.last().unwrap().request.frame().message
+            else {
+                panic!("unknown insertion attempt missing");
+            };
+            uncertain_order.push(Uuid::from_bytes(*insertion.target.as_bytes()));
+        }
+    }
+
+    drop((store, storage));
+    let SharedReaderFixture {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = shared_reader_fixture()?;
+    let recovery_source = Uuid::new_v4();
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let fail_publication = {
+        let store = store.clone();
+        move || store.set_fault(crate::storage::Fault::BeforeActivation)
+    };
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let selected = std::rc::Rc::new(std::cell::Cell::new(None));
+    let failed = crate::workflow::bound_writer_fixture(
+        reader,
+        policy,
+        token.clone(),
+        document,
+        &[recovery_source],
+        (true, Some(Box::new(fail_publication))),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: selected.clone(),
+            follow_up: false,
+            replacement: false,
+            recognition_timing: None,
+            prior_outcome: Outcome::Completed,
+            first_question_output: None,
+            parts: Vec::new(),
+        },
+    );
+    let error = failed.expect_err("binding publication fault was ignored");
+    assert!(
+        format!("{error:#}").contains("injected storage interruption"),
+        "{error:#}"
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+        token
+    );
+    let attempts = crate::workflow::resident_client::attempts(&store)?;
+    let acknowledged = attempts.last().context("acknowledged insertion absent")?;
+    let Some(remarkable_open_sdk::native_adapter::Reply::InsertionObserved { target, .. }) =
+        &acknowledged.reply
+    else {
+        panic!("binding publication fault discarded the native acknowledgment");
+    };
+    let recovery_target = Uuid::from_bytes(*target.page.as_bytes());
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, recovered_token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path,
+        &reader,
+        Instant::now(),
+        group_binding,
+        |_| panic!("unexpected transport"),
+    )?;
+    assert_eq!(recovered_token, token);
+    crate::workflow::bound_writer_fixture(
+        reader.clone(),
+        policy,
+        recovered_token,
+        document,
+        &[recovery_source, recovery_target],
+        (true, None),
+        |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: selected.clone(),
+            follow_up: false,
+            replacement: false,
+            recognition_timing: None,
+            prior_outcome: Outcome::Completed,
+            first_question_output: None,
+            parts: Vec::new(),
+        },
+    )
+    .context("recover the acknowledged insertion after reopening the Store")?;
+    assert_eq!(selected.get(), Some(recovery_target));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        crate::workflow::resident_client::attempts(&store)?.len(),
+        attempts.len()
+    );
+    let reopened = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    assert!(
+        matches!(reader.inspect_buddy_binding(&reopened.token, acknowledged.conversation, document, recovery_target)?,
+        crate::conversation::SelectedBindingInspection::HistoricalCandidate(binding)
+            if binding.receipt().operation.as_bytes() == acknowledged.request.frame().operation.0.as_bytes())
+    );
+    drop((reader, store, storage));
+
+    let SharedReaderFixture {
+        mut store,
+        document,
+        group_binding,
+        storage,
+        scope,
+        path,
+    } = shared_reader_fixture()?;
+    let source = Uuid::new_v4();
+    let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+    let selected = std::rc::Rc::new(std::cell::Cell::new(None));
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let make_model = |observation| ReaderModel {
+        observation,
+        calls: calls.clone(),
+        selected: selected.clone(),
+        follow_up: false,
+        replacement: false,
+        recognition_timing: None,
+        prior_outcome: Outcome::Completed,
+        first_question_output: None,
+        parts: Vec::new(),
+    };
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let interrupted = crate::workflow::bound_writer_fixture_using(
+        reader,
+        policy,
+        token,
+        document,
+        &[source],
+        (true, None),
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: wrote.clone(),
+            saved: None,
+            depart_during_question: false,
+        }),
+        make_model,
+    )
+    .expect_err("lost output acknowledgment was treated as success");
+    assert!(
+        format!("{interrupted:#}").contains("lost first output acknowledgment"),
+        "{interrupted:#}"
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(wrote.borrow().len(), 2);
+    let target = selected.get().context("uncertain output target absent")?;
+    let paths = store.paths.clone();
+    drop(store);
+    store = Arc::new(Store::open(paths)?);
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+    let attempt = crate::workflow::resident_client::attempts(&store)?
+        .pop()
+        .context("insertion absent")?;
+    let records = projection.inspect(attempt.conversation)?;
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Binding(binding)
+        if binding.receipt.observed_page == target && binding.receipt.source.page == source)));
+    let original_answer = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.role == Role::Assistant => Some(turn),
+            _ => None,
+        })
+        .context("pending answer absent")?;
+    assert_eq!(original_answer.outcome, Outcome::ReconcileRequired);
+    assert_eq!(
+        original_answer.text.as_deref(),
+        Some("About: arithmetic\n4")
+    );
+    assert!(original_answer.completion.is_none());
+    let pending = records
+        .iter()
+        .find_map(|record| match record {
+            Record::OutcomeFact(fact) if fact.turn == original_answer.id => Some(fact),
+            _ => None,
+        })
+        .context("pending output fact absent")?;
+    let answer_pin = projection.current_reference(Namespace::Conversation, original_answer.id)?;
+    let pending_pin = projection.current_reference(Namespace::Conversation, pending.id)?;
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path.clone(),
+        &reader,
+        Instant::now(),
+        group_binding.clone(),
+        |_| panic!("unexpected transport"),
+    )?;
+    let wrong_source = crate::workflow::bound_writer_fixture_using(
+        reader.clone(),
+        policy,
+        token.clone(),
+        document,
+        &[Uuid::new_v4(), target],
+        (true, None),
+        None,
+        make_model,
+    )
+    .expect_err("an unrelated source passed pending output admission");
+    assert!(
+        format!("{wrong_source:#}").contains("earlier active pending intent unresolved"),
+        "{wrong_source:#}"
+    );
+    assert_eq!(calls.get(), 2);
+    assert_eq!(
+        store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+        token
+    );
+    let (policy, token) = ReaderPreferences::from_binding(
+        store.clone(),
+        path,
+        &reader,
+        Instant::now(),
+        group_binding,
+        |_| panic!("unexpected transport"),
+    )?;
+    calls.set(0);
+    let new_writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    crate::workflow::bound_writer_fixture_using(
+        reader,
+        policy,
+        token.clone(),
+        document,
+        &[source, target],
+        (true, None),
+        Some(crate::workflow::FirstAnswerFixture {
+            writes: new_writes.clone(),
+            saved: None,
+            depart_during_question: false,
+        }),
+        |observation| ReaderModel {
+            follow_up: true,
+            prior_outcome: Outcome::ReconcileRequired,
+            ..make_model(observation)
+        },
+    )
+    .context("continue from the original source with pending output")?;
+    assert_eq!(calls.get(), 2);
+    assert_eq!(wrote.borrow().len(), 2);
+    assert!(new_writes.borrow().is_empty());
+    let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+    assert_eq!(
+        projection.current_reference(Namespace::Conversation, original_answer.id)?,
+        answer_pin,
+    );
+    assert_eq!(
+        projection.current_reference(Namespace::Conversation, pending.id)?,
+        pending_pin,
+    );
+    let records = projection.inspect(attempt.conversation)?;
+    let turns = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [_, _, question, answer] = turns.as_slice() else {
+        panic!("expected exactly two exchanges");
+    };
+    assert_ne!(original_answer.exchange, question.exchange);
+    assert_eq!(question.exchange, answer.exchange);
+    assert_eq!(question.text.as_deref(), Some("double that"));
+    assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
+    assert_eq!(answer.outcome, Outcome::Generated);
+    assert!(answer.completion.is_none());
+    assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 1);
+    drop((store, storage));
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()> {
+    use crate::conversation::{
+        AttemptReason, Mode, Outcome, Record, Role, SelectedDomainProjection,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    struct FailingReader {
+        observation: PathBuf,
+        opened: Rc<Cell<Option<Uuid>>>,
+        calls: Rc<Cell<usize>>,
+        fail_at: usize,
+        switch_page: bool,
+        edit_prefix: bool,
+        saved_scene: Rc<std::cell::RefCell<Vec<String>>>,
+        local_failure: bool,
+        provider_calls: Rc<Cell<usize>>,
+    }
+
+    impl LLMEngine for FailingReader {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, _: &str) {}
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {}
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded shared Reader")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            let call = self.calls.get() + 1;
+            handoff(&mut || {
+                let page = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
+                if let Some(first) = self.opened.replace(Some(page)) {
+                    assert_eq!(first, page);
+                }
+                self.calls.set(call);
+                Ok(())
+            })?;
+            if call == self.fail_at && self.local_failure {
+                anyhow::bail!("private predispatch setup error");
+            }
+            self.provider_calls.set(self.provider_calls.get() + 1);
+            if call == self.fail_at {
+                if self.switch_page {
+                    std::fs::write(
+                        self.observation.with_file_name("source-switch"),
+                        serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
+                    )?;
+                }
+                if self.edit_prefix {
+                    self.saved_scene
+                        .replace(vec!["User edited the question".into()]);
+                }
+                return Err(crate::llm::ProviderRefused.into());
+            }
+            if call == 2 {
+                return Ok("ANSWER: 4".into());
+            }
+            assert_eq!(call, 1);
+            let geometry = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
+            let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+            Ok(json!({"intent":"reader","reading":format!(
+                "QUESTION: 24 / 6\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{geometry}\n{web}\n---\nANSWER: Deferred"
+            )}).to_string())
+        }
+    }
+
+    for (fail_at, switch_page, edit_prefix, local_failure, depart_during_question) in [
+        (1, false, false, false, false),
+        (2, false, false, false, false),
+        (2, true, false, false, false),
+        (2, false, true, false, false),
+        (1, false, false, true, false),
+        (3, false, false, false, true),
+    ] {
+        let SharedReaderFixture {
+            store,
+            document,
+            group_binding,
+            storage,
+            scope,
+            path,
+        } = shared_reader_fixture()?;
+        let source = Uuid::new_v4();
+        let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+        let (policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            path,
+            &reader,
+            Instant::now(),
+            group_binding,
+            |_| panic!("unexpected transport"),
+        )?;
+        let calls = Rc::new(Cell::new(0));
+        let provider_calls = Rc::new(Cell::new(0));
+        let opened = Rc::new(Cell::new(None));
+        let fixture = crate::workflow::FirstAnswerFixture {
+            writes: Default::default(),
+            saved: Some(Default::default()),
+            depart_during_question,
+        };
+        let result = crate::workflow::bound_writer_fixture_using(
+            reader,
+            policy,
+            token,
+            document,
+            &[source],
+            (true, None),
+            Some(fixture.clone()),
+            |observation| FailingReader {
+                observation,
+                opened: opened.clone(),
+                calls: calls.clone(),
+                fail_at,
+                switch_page,
+                edit_prefix,
+                saved_scene: fixture.saved.as_ref().unwrap().clone(),
+                local_failure,
+                provider_calls: provider_calls.clone(),
+            },
+        );
+        let expected_calls = fail_at.min(2);
+        assert_eq!(calls.get(), expected_calls);
+        assert_eq!(
+            provider_calls.get(),
+            if local_failure {
+                expected_calls - 1
+            } else {
+                expected_calls
+            }
+        );
+        let target = opened
+            .get()
+            .context("conversation did not open before provider dispatch")?;
+        let paths = store.paths.clone();
+        drop(store);
+        let store = Arc::new(Store::open(paths)?);
+        let attempts = crate::workflow::resident_client::attempts(&store)?;
+        let [attempt] = attempts.as_slice() else {
+            panic!("expected one original insertion");
+        };
+        let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+        let records =
+            SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+        if depart_during_question {
+            result.context("foreground loss discarded the accepted Reader question")?;
+            let binding = records
+                .iter()
+                .find_map(|record| match record {
+                    Record::Binding(binding) => Some(binding),
+                    _ => None,
+                })
+                .context("original Reader binding absent")?;
+            assert_eq!(binding.receipt.observed_page, target);
+            let claim =
+                crate::writer::stage(binding.receipt.operation, "resident-first-scene-output");
+            assert!(store.selected_receipt(&scope, claim)?.is_some());
+            let turns = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [question, answer] = turns.as_slice() else {
+                panic!("expected one retained Reader exchange");
+            };
+            assert_eq!(question.exchange, answer.exchange);
+            assert_eq!(question.text.as_deref(), Some("24 / 6"));
+            assert_eq!(question.outcome, Outcome::Interpreted);
+            assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+            assert_eq!(answer.outcome, Outcome::Generated);
+            assert!(answer.completion.is_none());
+            assert!(fixture.writes.borrow().is_empty());
+            assert!(fixture.saved.as_ref().unwrap().borrow().is_empty());
+            continue;
+        }
+        let failed = result.expect_err("provider failure was treated as a successful Reader reply");
+        let context = SelectedAdmission::new(store.clone(), scope.clone())?.context_range(
+            &snapshot.token,
+            attempt.conversation,
+            None,
+            &crate::conversation::ContextBudget {
+                max_turns: 4,
+                max_text_bytes: 512,
+                provider_token_limit: Some(128),
+            },
+            |_| Ok(0),
+        )?;
+        let turns = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [user, reply] = turns.as_slice() else {
+            panic!(
+                "expected one failed exchange, found {} turns: {failed:#}",
+                turns.len()
+            );
+        };
+        assert!(
+            format!("{failed:#}").contains("admitted Reader request did not return a reply"),
+            "{failed:#}"
+        );
+        assert_eq!(user.exchange, reply.exchange);
+        assert_eq!(user.role, Role::User);
+        assert_eq!(reply.role, Role::Assistant);
+        for turn in [user, reply] {
+            assert_eq!(turn.mode, Mode::Reader);
+            assert_eq!(turn.outcome, Outcome::Failed);
+            assert!(turn.completion.is_none());
+        }
+        assert!(
+            context.turns.is_empty(),
+            "failure leaked into provider history"
+        );
+        assert_eq!(user.text.as_deref(), (fail_at == 2).then_some("24 / 6"));
+        let (reason, message) = if local_failure {
+            (
+                AttemptReason::RequestFailed,
+                "This request could not be completed.",
+            )
+        } else {
+            (
+                AttemptReason::ProviderFailure,
+                "The response service could not complete this request.",
+            )
+        };
+        assert_eq!(reply.text.as_deref(), Some(message));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::ResidentCapture(capture)
+            if capture.turn == user.id && user.sources == [capture.id])));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Binding(binding)
+            if binding.receipt.observed_order == [source, target])));
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::OutcomeFact(fact)
+            if fact.turn == user.id && fact.reason == reason)));
+        let writes = fixture.writes.borrow();
+        let question = "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n";
+        if switch_page || edit_prefix {
+            assert_eq!(writes.as_slice(), [question]);
+            if edit_prefix {
+                assert_eq!(
+                    fixture.saved.as_ref().unwrap().borrow().as_slice(),
+                    ["User edited the question"]
+                );
+            }
+        } else if fail_at == 1 {
+            assert_eq!(
+                writes.as_slice(),
+                [format!("ReMarkableBuddies\n\nA: {message}\n")]
+            );
+        } else {
+            assert_eq!(
+                writes.as_slice(),
+                [question.to_owned(), format!("\nA: {message}\n")]
+            );
+        }
+        drop((store, storage));
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result<()> {
+    use crate::conversation::{
+        BindingAcquisition, BindingReceipt, Outcome, Record, Role, SelectedDomainProjection,
+        SelectedWriterPublication, SourceObservation,
+    };
+    use crate::device::stock_reader::PROCEDURE;
+    use crate::writer::selected::run_fresh_capture;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let fixture = WriterFixture::new(false);
+    let store = &fixture.correction.a;
+    let before = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
+    let conversation = Uuid::new_v4();
+    let document = fixture.correction.document;
+    let source = Uuid::new_v4();
+    let answer = Uuid::new_v4();
+    let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    let png = {
+        let pixels =
+            crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels).write_to(&mut png, image::ImageFormat::Png)?;
+        png.into_inner()
+    };
+    let observation = SourceObservation {
+        document,
+        page: source,
+        session: "fixture-stock-writer-session".into(),
+        visit: "fixture-stock-writer-visit".into(),
+        content_revision: Some(digest(scene)),
+        order_revision: Some(digest(&serde_json::to_vec(&[source])?)),
+        capability_revision: PROCEDURE.into(),
+        evidence_procedure: PROCEDURE.into(),
+    };
+    let receipt = BindingReceipt {
+        operation: Uuid::new_v4(),
+        conversation,
+        request_fingerprint: digest(b"stock Writer test"),
+        adapter_fingerprint: PROCEDURE.into(),
+        source: observation.clone(),
+        intended_target: Some(answer),
+        observed_document: document,
+        observed_page: answer,
+        expected_order: vec![source],
+        observed_order: vec![source, answer],
+        persisted_revision: "stock-writer-fixture".into(),
+        observed_ms: 3,
+        evidence_origin: PROCEDURE.into(),
+        acquisition: BindingAcquisition::Inserted,
+    };
+    SelectedAdmission::with_gates(&[&fixture.writer], |store| {
+        fixture.writer.publish_stock_first_page_locked(
+            store,
+            before,
+            receipt,
+            &[],
+            &mut route::allowance(),
+            &mut || Ok(()),
+        )
+    })?;
+    use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as SdkUuid};
+    let sdk = |id: Uuid| SdkUuid::parse(&id.to_string()).unwrap();
+    let added_pages = (0..16).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+    let grown = [source, answer]
+        .into_iter()
+        .chain(added_pages.iter().copied())
+        .collect();
+    let moved = added_pages.into_iter().chain([source, answer]).collect();
+    let mut expected_notes = 0;
+    for (order, page) in [(vec![source, answer], 1), (grown, 1), (moved, 17)] {
+        let facts = ReaderFacts::new(
+            PageKey {
+                document: sdk(document),
+                page: sdk(source),
+            },
+            order.iter().copied().map(sdk).collect(),
+        )
+        .map_err(|error| anyhow::anyhow!("stock fixture facts: {error:?}"))?;
+        let observation = SourceObservation {
+            order_revision: Some(digest(&serde_json::to_vec(&order)?)),
+            visit: Uuid::new_v4().to_string(),
+            ..observation.clone()
+        };
+        let operation = Uuid::new_v4();
+        let request = "Make a note from this page".to_owned();
+        let (accepted, prepared) = SelectedAdmission::with_gates(&[&fixture.writer], |store| {
+            let mut reads = route::allowance();
+            let token = store
+                .selected_snapshot_with_budget(&fixture.scope, MAX_ITEMS, &mut reads)?
+                .unwrap()
+                .snapshot
+                .token;
+            let (binding, _, _) = fixture
+                .writer
+                .stock_successor_locked(store, &token, &facts, &mut reads)?
+                .context("intact pair did not resolve to the original conversation")?;
+            assert_eq!(binding.receipt().conversation, conversation);
+            assert_eq!(binding.receipt().observed_page, answer);
+            ResidentPrepared::new_stock_bound(
+                store,
+                &token,
+                (&observation, png.clone()),
+                &binding,
+                operation,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?,
+                Some((request.clone(), order.clone())),
+                &mut reads,
+            )?
+            .publish_locked(store, &token, &mut reads)
+        })?;
+        let selection = Selection {
+            accepted,
+            root: prepared.root,
+            refine: None,
+        };
+        let mut input = WriterImageRequest {
+            operation,
+            request: request.clone(),
+            image: SelectedWriterImage {
+                source: prepared.capture,
+                turn: prepared.user,
+                ordinal: 0,
+                page: page + 1,
+            },
+            guidance: None,
+            model_profile: "fixture".into(),
+        };
+        let mut wrong_page = fixture.model(&input);
+        assert!(run_fresh_capture(
+            &fixture.writer,
+            &selection,
+            &input,
+            &mut wrong_page,
+            &fixture.policy(),
+            None,
+            &mut || false,
+            &|| Ok(()),
+        )
+        .is_err());
+        assert!(wrong_page.calls.is_empty());
+        input.image.page = page;
+        let mut model = fixture.model(&input);
+        let report = run_fresh_capture(
+            &fixture.writer,
+            &selection,
+            &input,
+            &mut model,
+            &fixture.policy(),
+            None,
+            &mut || false,
+            &|| Ok(()),
+        )?;
+        let Some(SelectedWriterPublication::Published { acknowledgment, .. }) = report.publication
+        else {
+            anyhow::bail!("stock note was not published");
+        };
+        assert_eq!(acknowledgment.written.outcome, Outcome::Generated);
+        assert_eq!(
+            acknowledgment.written.text.as_deref(),
+            Some("# Draft\n\nx = 7")
+        );
+        assert_eq!(model.calls.len(), 2);
+        assert_eq!(model.calls[0], vec![STANDARD.encode(&png)]);
+        let snapshot = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
+        let records = SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
+        expected_notes += 1;
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, Record::Turn(turn)
+            if turn.role == Role::User && turn.text.as_deref() == Some(request.as_str())))
+                .count(),
+            expected_notes
+        );
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Source(image)
+            if image.observation == observation && image.image.sha256 == digest(&png)
+                && image.stock_page_order.as_ref() == Some(&order))));
+        assert!(records
+            .iter()
+            .all(|record| !matches!(record, Record::Export(_))));
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> Result<()> {
+    use crate::{
+        conversation::{
+            target::{geometry::Geometry, parse_candidate},
+            BindingAcquisition, BindingReceipt, Mode, Outcome, Record, Role,
+            SelectedDomainProjection, SelectedReaderText, SelectedReaderWrite,
+            SelectedWriterPublication, SourceObservation,
+        },
+        device::stock_reader::PROCEDURE,
+        writer::selected::{run_fresh_capture, run_fresh_stock_target, WriterTargetRequest},
+    };
+    use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as SdkUuid};
+
+    #[derive(Default)]
+    struct RegionalModel {
+        images: Vec<String>,
+        requests: Vec<Vec<String>>,
+    }
+    impl LLMEngine for RegionalModel {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn add_text_content(&mut self, _: &str) {}
+        fn add_image_content(&mut self, image: &str) {
+            self.images.push(image.into());
+        }
+        fn clear_content(&mut self) {
+            self.images.clear();
+        }
+        fn execute(&mut self) -> Result<String> {
+            panic!("unguarded stock Writer model call")
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            handoff(&mut || {
+                self.requests.push(self.images.clone());
+                Ok(())
+            })?;
+            Ok(match self.requests.len() {
+                1 => {
+                    json!({"pages":[{"page":1,"status":"transcribed","text":"x = 7"}]}).to_string()
+                }
+                2 => "# Draft\n\nx = 7".into(),
+                _ => panic!("repeated stock Writer stage"),
+            })
+        }
+    }
+
+    let fixture = shared_reader_fixture_with_handwriting(true, true)?;
+    let store = &fixture.store;
+    let reader = SelectedAdmission::new(store.clone(), fixture.scope.clone())?;
+    let before = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
+    let (document, source, answer, conversation) = (
+        fixture.document,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    );
+    let image = image::RgbImage::from_fn(1404, 1872, |x, _| {
+        if x < 702 {
+            image::Rgb([28, 28, 28])
+        } else {
+            image::Rgb([140, 140, 140])
+        }
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png)?;
+    let original = bytes.into_inner();
+    let initial = SourceObservation {
+        document,
+        page: source,
+        session: "stock-writer-test".into(),
+        visit: "first-open".into(),
+        content_revision: Some(digest(b"original scene")),
+        order_revision: Some(digest(&serde_json::to_vec(&[source])?)),
+        capability_revision: PROCEDURE.into(),
+        evidence_procedure: PROCEDURE.into(),
+    };
+    SelectedAdmission::with_gates(&[&reader], |store| {
+        reader.publish_stock_first_page_locked(
+            store,
+            before,
+            BindingReceipt {
+                operation: Uuid::new_v4(),
+                conversation,
+                request_fingerprint: digest(b"stock Writer circle"),
+                adapter_fingerprint: PROCEDURE.into(),
+                source: initial.clone(),
+                intended_target: Some(answer),
+                observed_document: document,
+                observed_page: answer,
+                expected_order: vec![source],
+                observed_order: vec![source, answer],
+                persisted_revision: "stock-writer-fixture".into(),
+                observed_ms: 3,
+                evidence_origin: PROCEDURE.into(),
+                acquisition: BindingAcquisition::Inserted,
+            },
+            &[],
+            &mut route::allowance(),
+            &mut || Ok(()),
+        )
+    })?;
+    let order = vec![source, answer];
+    let sdk = |id: Uuid| SdkUuid::parse(&id.to_string()).unwrap();
+    let facts = ReaderFacts::new(
+        PageKey {
+            document: sdk(document),
+            page: sdk(source),
+        },
+        order.iter().copied().map(sdk).collect(),
+    )
+    .map_err(|error| anyhow::anyhow!("stock Writer fixture order: {error:?}"))?;
+    let observation = SourceObservation {
+        order_revision: Some(digest(&serde_json::to_vec(&order)?)),
+        ..initial
+    };
+    let candidate = parse_candidate(r#"{"subject":"Left concept","geometry":{"components":[[[0,0],[500000,0],[500000,1000000],[0,1000000]]]},"understanding":{"status":"interpreted"}}"#)
+        .context("stock Writer fixture circle")?;
+    let masked =
+        candidate
+            .geometry
+            .as_ref()
+            .unwrap()
+            .mask_png(&original, [1404, 1872], &mut || Ok(()))?;
+    let masked_pixels = image::load_from_memory(&masked)?.into_rgb8();
+    assert_eq!(masked_pixels.get_pixel(200, 200).0, [28; 3]);
+    assert_eq!(masked_pixels.get_pixel(1000, 200).0, [255; 3]);
+    let mut expected_users = Vec::new();
+    for (index, circled) in [false, true, true].into_iter().enumerate() {
+        let operation = Uuid::from_u128(0x00000000_0000_4000_8000_000000000512 + index as u128);
+        let request = if circled {
+            "Make a note from inside the circle"
+        } else {
+            "Make a note from this page"
+        };
+        let (mut policy, token) = ReaderPreferences::from_binding(
+            store.clone(),
+            fixture.path.clone(),
+            &reader,
+            Instant::now(),
+            fixture.group_binding.clone(),
+            |_| panic!("stock Writer opened transport"),
+        )?;
+        policy.start_model_wait()?;
+        // Move to the capture deadline without deferring the test. The
+        // response and original end-to-end windows are still available.
+        policy.cap_fixture_windows(Duration::ZERO, Duration::from_secs(420));
+        policy.finish_model_wait();
+        assert!(policy.require_acquisition_time().is_err());
+        policy.require_result_time()?;
+        assert!(policy.writer_preferences().config().handwriting.enabled);
+        let (accepted, draft, target) = SelectedAdmission::with_gates(&[&reader], |store| {
+            let mut reads = route::allowance();
+            let (binding, _, _) = reader
+                .stock_successor_locked(store, &token, &facts, &mut reads)?
+                .context("existing stock Writer circle binding absent")?;
+            let observed_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?;
+            let (accepted, prepared) = ResidentPrepared::new_stock_bound(
+                store,
+                &token,
+                (&observation, original.clone()),
+                &binding,
+                operation,
+                observed_ms,
+                Some((request.into(), order.clone())),
+                &mut reads,
+            )?
+            .publish_locked(store, &token, &mut reads)?;
+            if !circled {
+                return Ok((accepted, prepared, None));
+            }
+            let intent = SelectedReaderWrite {
+                operation: writer::stage(operation, "target-interpretation"),
+                root: prepared.root.clone(),
+                user: prepared.user.clone(),
+                updated_ms: observed_ms,
+                text: request.into(),
+                kind: SelectedReaderText::InterpretTarget {
+                    candidate: candidate.clone(),
+                },
+            };
+            reader
+                .interpret_fresh_writer_locked(
+                    store,
+                    &accepted,
+                    &prepared,
+                    &intent,
+                    &mut reads,
+                    &mut || Ok(()),
+                )
+                .map(|(accepted, draft, target)| (accepted, draft, Some(target)))
+        })?;
+        let mut model = RegionalModel::default();
+        let selection = Selection {
+            accepted,
+            root: draft.root,
+            refine: None,
+        };
+        let masks_before = Geometry::mask_derivations_for_test();
+        let result = if let Some(target) = target {
+            let input = WriterTargetRequest {
+                operation,
+                request: request.into(),
+                target,
+                guidance: None,
+                model_profile: "fixture".into(),
+            };
+            run_fresh_stock_target(
+                &reader,
+                &selection,
+                (&input, &draft.user),
+                &mut model,
+                policy.writer_preferences(),
+                None,
+                &mut || false,
+                &|| Ok(()),
+            )?
+        } else {
+            let input = WriterImageRequest {
+                operation,
+                request: request.into(),
+                guidance: None,
+                model_profile: "fixture".into(),
+                image: SelectedWriterImage {
+                    source: draft.capture.clone(),
+                    turn: draft.user.clone(),
+                    ordinal: 0,
+                    page: 1,
+                },
+            };
+            run_fresh_capture(
+                &reader,
+                &selection,
+                &input,
+                &mut model,
+                policy.writer_preferences(),
+                None,
+                &mut || false,
+                &|| Ok(()),
+            )?
+        };
+        let Some(SelectedWriterPublication::Published { acknowledgment, .. }) = result.publication
+        else {
+            anyhow::bail!(
+                "stock regional Writer did not publish: {:?}",
+                result.report.status
+            )
+        };
+        let written = acknowledgment.written;
+        assert_eq!(
+            Geometry::mask_derivations_for_test() - masks_before,
+            usize::from(circled),
+            "derive one mask per circled request, including on the same source again"
+        );
+        assert_eq!(
+            (written.conversation, written.exchange, &written.outcome),
+            (conversation, operation, &Outcome::Generated)
+        );
+        let source_image = if circled { &masked } else { &original };
+        assert_eq!(
+            model.requests,
+            [
+                vec![STANDARD.encode(png()), STANDARD.encode(source_image)],
+                vec![]
+            ]
+        );
+        let display = crate::conversation_layout::writer_draft_text(
+            written.text.as_deref().unwrap(),
+            circled.then_some("About: Left concept"),
+        )?;
+        assert_eq!(display.contains("About: Left concept"), circled);
+        assert!(display.contains("x = 7"));
+        let snapshot = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
+        let records = SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
+        let user = writer::stage(operation, "user");
+        assert_eq!(draft.user.record_id, user);
+        let normalization =
+            writer::selected::normalization_preparations(operation)[usize::from(circled)];
+        // Normalization reserves a distinct textless Prepared turn for its
+        // durable receipt. The original request is the only visible User turn.
+        expected_users.extend([
+            (user, operation, Outcome::Interpreted, Some(request), false),
+            (
+                writer::stage(normalization, "source-normalization"),
+                normalization,
+                Outcome::Prepared,
+                None,
+                true,
+            ),
+        ]);
+        let users = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.mode == Mode::Writer && turn.role == Role::User => {
+                    Some((
+                        turn.id,
+                        turn.exchange,
+                        turn.outcome.clone(),
+                        turn.text.as_deref(),
+                        turn.sources.is_empty(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(users, expected_users);
+        let assistants = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.exchange == operation && turn.role == Role::Assistant =>
+                {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(assistants, [&written]);
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Source(capture)
+            if capture.turn == draft.user.record_id && capture.image.sha256 == digest(&original)
+            && capture.stock_page_order.as_ref() == Some(&order))));
+        assert_eq!(
+            records
+                .iter()
+                .any(|record| matches!(record, Record::RegionSource(region)
+            if region.turn == draft.user.record_id && region.derived.sha256 == digest(&masked))),
+            circled
+        );
+        assert!(!records
+            .iter()
+            .any(|record| matches!(record, Record::Export(_))));
+    }
+    Ok(())
+}

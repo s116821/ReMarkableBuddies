@@ -44,7 +44,23 @@ pub fn answer_with_preference(
         memory.is_none_or(|value| !value.selected()),
         "selected memory requires separately admitted answer context"
     );
-    answer_payload(model, question, images, memory, preference, progress)
+    ensure!(
+        memory.is_some()
+            || preference
+                .and_then(|value| value.effective_text())
+                .is_some(),
+        "answer context absent"
+    );
+    answer_payload(
+        model,
+        question,
+        images,
+        memory,
+        preference,
+        (None, None),
+        progress,
+        &mut |model, progress| model.execute_with_progress(progress),
+    )
 }
 
 /// Explicit selected-provider candidate used only by guarded Reader publication.
@@ -60,16 +76,101 @@ pub(crate) fn answer_with_selected_view(
 ) -> Result<String> {
     ensure!(memory.selected(), "selected memory view required");
     super::selected::validate_answer_view(memory, store)?;
-    answer_payload(model, question, images, Some(memory), preference, progress)
+    answer_payload(
+        model,
+        question,
+        images,
+        Some(memory),
+        preference,
+        (None, None),
+        progress,
+        &mut |model, progress| model.execute_with_progress(progress),
+    )
 }
 
+type AnswerExecution<'a> =
+    dyn FnMut(&mut dyn LLMEngine, &mut dyn FnMut() -> Result<()>) -> Result<String> + 'a;
+
+/// The selected resident receiver owns the joined submission for this payload.
+/// An already interpreted question can be answered from its source alone.
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn answer_with_resident_handoff(
+    model: &mut dyn LLMEngine,
+    question: &str,
+    images: &[String],
+    memory: Option<&QueryResult>,
+    preference: &crate::config::PersonalizationSnapshot,
+    history_and_style: (Option<&str>, Option<&str>),
+    progress: &mut dyn FnMut() -> Result<()>,
+    execute: &mut AnswerExecution<'_>,
+) -> Result<String> {
+    ensure!(
+        memory.is_none_or(QueryResult::selected),
+        "selected Reader memory required"
+    );
+    answer_payload(
+        model,
+        question,
+        images,
+        memory,
+        Some(preference),
+        history_and_style,
+        progress,
+        execute,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn answer_from_saved_notebook(
+    model: &mut dyn LLMEngine,
+    question: &str,
+    images: &[String],
+    memory: Option<&QueryResult>,
+    preference: &crate::config::PersonalizationSnapshot,
+    prior_history: Option<&str>,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    ensure!(
+        memory.is_none_or(|value| !value.selected()),
+        "Saved-notebook Reader requires ordinary context"
+    );
+    answer_payload(
+        model,
+        question,
+        images,
+        memory,
+        Some(preference),
+        (
+            prior_history,
+            Some(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE),
+        ),
+        progress,
+        &mut |model, progress| model.execute_with_progress(progress),
+    )
+}
+
+#[derive(Debug)]
+pub(crate) struct InvalidAnswer;
+
+impl std::fmt::Display for InvalidAnswer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("memory enrichment abstained or returned an invalid answer")
+    }
+}
+
+impl std::error::Error for InvalidAnswer {}
+
+#[allow(clippy::too_many_arguments)]
 fn answer_payload(
     model: &mut dyn LLMEngine,
     question: &str,
     images: &[String],
     memory: Option<&QueryResult>,
     preference: Option<&crate::config::PersonalizationSnapshot>,
+    (prior_history, style): (Option<&str>, Option<&str>),
     progress: &mut dyn FnMut() -> Result<()>,
+    execute: &mut AnswerExecution<'_>,
 ) -> Result<String> {
     ensure!(
         !question.trim().is_empty() && question.len() <= 2048,
@@ -80,10 +181,6 @@ fn answer_payload(
         "invalid memory source batch"
     );
     let preference = preference.and_then(|value| value.effective_text());
-    ensure!(
-        memory.is_some() || preference.is_some(),
-        "answer context absent"
-    );
     let context = if let Some(memory) = memory {
         ensure!(
             matches!(memory.status, Status::Complete | Status::Partial)
@@ -109,10 +206,16 @@ fn answer_payload(
     progress()?;
     model.clear_content();
     model.add_text_content(ANSWER_POLICY);
+    if let Some(style) = style {
+        model.add_text_content(style);
+    }
     model.add_text_content(&format!(
         "CURRENT_REQUEST: {}",
         serde_json::to_string(question)?
     ));
+    if let Some(history) = prior_history {
+        model.add_text_content(history);
+    }
     if let Some(context) = context {
         model.add_text_content(&context);
     }
@@ -126,16 +229,18 @@ fn answer_payload(
     for image in images {
         model.add_image_content(image);
     }
-    let answer = model
-        .execute_with_progress(progress)
-        .map_err(|_| anyhow::anyhow!("subject memory enrichment provider or progress failed"))?;
+    let answer = execute(model, progress).map_err(|error| {
+        if error.is::<crate::llm::ProviderRefused>() {
+            crate::llm::ProviderRefused.into()
+        } else {
+            anyhow::anyhow!("subject memory enrichment provider or progress failed")
+        }
+    })?;
     progress()?;
     let answer = answer
         .trim()
         .strip_prefix("ANSWER:")
-        .ok_or_else(|| {
-            anyhow::anyhow!("subject memory enrichment returned an invalid answer frame")
-        })?
+        .ok_or(InvalidAnswer)?
         .trim();
     ensure!(
         !answer.is_empty()
@@ -145,7 +250,7 @@ fn answer_payload(
             && !answer
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')),
-        "memory enrichment abstained or returned an invalid answer"
+        InvalidAnswer
     );
     Ok(answer.to_owned())
 }

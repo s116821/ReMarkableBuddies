@@ -63,11 +63,26 @@ pub struct Completed {
     pub finalized: Option<NotebookFinalized>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Check {
+    Boundary,
+    Progress,
+}
+
 pub fn run<E: LLMEngine>(
     ledger: &Ledger,
     engine: &mut E,
     input: Input,
     canceled: &mut dyn FnMut() -> bool,
+) -> Completed {
+    run_checked(ledger, engine, input, &mut |_| canceled())
+}
+
+pub(crate) fn run_checked<E: LLMEngine>(
+    ledger: &Ledger,
+    engine: &mut E,
+    input: Input,
+    stopped: &mut dyn FnMut(Check) -> bool,
 ) -> Completed {
     let Some(owner) = super::super::Owner::acquire(ledger.store()) else {
         let mut report = Report::new(&input);
@@ -78,7 +93,33 @@ pub fn run<E: LLMEngine>(
             finalized: None,
         };
     };
-    run_owned(ledger, engine, input, canceled, &owner, Instant::now())
+    run_owned_checked(ledger, engine, input, stopped, &owner, Instant::now(), None)
+}
+
+pub(crate) fn run_submitted<E: LLMEngine>(
+    ledger: &Ledger,
+    engine: &mut E,
+    input: Input,
+    (owner, submitted): (
+        &super::super::Owner<'_>,
+        &crate::conversation::SubmittedUser,
+    ),
+    canceled: &mut dyn FnMut() -> bool,
+) -> (
+    Completed,
+    Option<crate::conversation::notebook::NotebookStopped>,
+) {
+    let mut failure = None;
+    let result = run_owned_checked(
+        ledger,
+        engine,
+        input,
+        &mut |_| canceled(),
+        owner,
+        Instant::now(),
+        Some((submitted, &mut failure)),
+    );
+    (result, failure)
 }
 impl Report {
     fn new(input: &Input) -> Self {
@@ -96,7 +137,7 @@ impl Report {
         }
     }
 }
-fn final_stop(canceled: bool, elapsed: Duration) -> Option<Failure> {
+pub(super) fn final_stop(canceled: bool, elapsed: Duration) -> Option<Failure> {
     if canceled {
         Some(Failure::Canceled)
     } else if elapsed >= Duration::from_secs(600) {
@@ -112,6 +153,28 @@ pub(crate) fn run_owned<E: LLMEngine>(
     canceled: &mut dyn FnMut() -> bool,
     owner: &super::super::Owner<'_>,
     started: Instant,
+) -> Completed {
+    run_owned_checked(
+        ledger,
+        engine,
+        input,
+        &mut |_| canceled(),
+        owner,
+        started,
+        None,
+    )
+}
+fn run_owned_checked<E: LLMEngine>(
+    ledger: &Ledger,
+    engine: &mut E,
+    input: Input,
+    stopped: &mut dyn FnMut(Check) -> bool,
+    owner: &super::super::Owner<'_>,
+    started: Instant,
+    submitted: Option<(
+        &crate::conversation::SubmittedUser,
+        &mut Option<crate::conversation::notebook::NotebookStopped>,
+    )>,
 ) -> Completed {
     let mut report = Report::new(&input);
     if !std::ptr::eq(owner.0, ledger.store().as_ref()) {
@@ -129,7 +192,7 @@ pub(crate) fn run_owned<E: LLMEngine>(
         };
     }
     let result = (|| -> Result<Option<NotebookFinalized>> {
-        if canceled() {
+        if stopped(Check::Boundary) {
             report.status = Status::Canceled;
             report.failure = Some(Failure::Canceled);
             return Ok(None);
@@ -138,47 +201,33 @@ pub(crate) fn run_owned<E: LLMEngine>(
             admission,
             payloads,
         } = input;
-        let Some(mut cursor) = ledger.admit_notebook(admission)? else {
+        let Some(cursor) =
+            ledger.admit_notebook_input(admission, submitted.as_ref().map(|(user, _)| *user))?
+        else {
             report.status = Status::Historical;
             return Ok(None);
         };
         report.admitted = true;
-        {
-            let mut runner = Runner {
-                ledger,
-                engine: &mut *engine,
-                canceled: &mut *canceled,
-                report: &mut report,
-                started,
-            };
-            for ordinal in 0..payloads.plan.chunks.len() {
-                let Some(next) = runner.step(
-                    cursor,
-                    NotebookStageKind::Map,
-                    ordinal,
-                    payloads.map_parts(ordinal)?,
-                    &[],
-                )?
-                else {
-                    return Ok(None);
-                };
-                cursor = next;
-            }
-            let outputs = cursor.map_outputs()?;
-            let parts = payloads.reducer_parts(&outputs)?;
-            let Some(next) = runner.step(
-                cursor,
-                NotebookStageKind::Reduce,
-                0,
-                &parts,
-                &payloads.reducer_images.attachments,
-            )?
-            else {
-                return Ok(None);
-            };
-            cursor = next;
-        }
-        if let Some(failure) = final_stop(canceled(), started.elapsed()) {
+        let mut runner = Runner {
+            ledger,
+            engine: &mut *engine,
+            stopped: &mut *stopped,
+            report: &mut report,
+            started,
+            submitted_failure: submitted.map(|(user, failure)| (user.turn().id, failure)),
+        };
+        let Some(cursor) = run_sequence(
+            cursor,
+            &payloads,
+            NotebookRunCursor::map_outputs,
+            |cursor, kind, ordinal, parts, images| {
+                runner.step(cursor, kind, ordinal, parts, images)
+            },
+        )?
+        else {
+            return Ok(None);
+        };
+        if let Some(failure) = final_stop(stopped(Check::Boundary), started.elapsed()) {
             report.status = Status::Canceled;
             report.failure = Some(failure);
             return Ok(None);
@@ -188,7 +237,7 @@ pub(crate) fn run_owned<E: LLMEngine>(
             report.unobserved_publication = true;
             return Ok(None);
         };
-        if let Some(failure) = final_stop(canceled(), started.elapsed()) {
+        if let Some(failure) = final_stop(stopped(Check::Boundary), started.elapsed()) {
             report.status = Status::Canceled;
             report.failure = Some(failure);
             report.draft = Some(finalized.draft().record_id);
@@ -212,12 +261,45 @@ pub(crate) fn run_owned<E: LLMEngine>(
         }
     }
 }
+pub(super) fn run_sequence<C>(
+    mut cursor: C,
+    payloads: &FrozenNotebookPayloads,
+    outputs: impl FnOnce(&C) -> Result<Vec<NotebookMapOutput>>,
+    mut step: impl FnMut(C, NotebookStageKind, usize, &[String], &[String]) -> Result<Option<C>>,
+) -> Result<Option<C>> {
+    for ordinal in 0..payloads.plan.chunks.len() {
+        let Some(next) = step(
+            cursor,
+            NotebookStageKind::Map,
+            ordinal,
+            payloads.map_parts(ordinal)?,
+            &[],
+        )?
+        else {
+            return Ok(None);
+        };
+        cursor = next;
+    }
+    let parts = payloads.reducer_parts(&outputs(&cursor)?)?;
+    step(
+        cursor,
+        NotebookStageKind::Reduce,
+        0,
+        &parts,
+        &payloads.reducer_images.attachments,
+    )
+}
+
 struct Runner<'a, E> {
     ledger: &'a Ledger,
     engine: &'a mut E,
-    canceled: &'a mut dyn FnMut() -> bool,
+    stopped: &'a mut dyn FnMut(Check) -> bool,
     report: &'a mut Report,
     started: Instant,
+    submitted_failure: Option<(
+        Uuid,
+        &'a mut Option<crate::conversation::notebook::NotebookStopped>,
+    )>,
 }
 impl<E: LLMEngine> Runner<'_, E> {
     fn step(
@@ -250,10 +332,10 @@ impl<E: LLMEngine> Runner<'_, E> {
         let mut invoked = false;
         let response = {
             let ledger = self.ledger;
-            let canceled = &mut *self.canceled;
+            let stopped = &mut *self.stopped;
             let started = self.started;
-            let mut progress = || -> Result<()> {
-                if canceled() {
+            let mut check = |kind| -> Result<()> {
+                if stopped(kind) {
                     stop = Some(Failure::Canceled);
                     anyhow::bail!("notebook canceled")
                 }
@@ -271,7 +353,7 @@ impl<E: LLMEngine> Runner<'_, E> {
             };
             let content = super::super::Content(&mut *self.engine);
             content.0.clear_content();
-            if progress().is_err() {
+            if check(Check::Boundary).is_err() {
                 None
             } else {
                 for part in parts {
@@ -282,89 +364,26 @@ impl<E: LLMEngine> Runner<'_, E> {
                 }
                 invoked = true;
                 self.report.local_invocations += 1;
-                let response = content.0.execute_with_progress(&mut progress);
-                let _ = progress();
+                let response = content
+                    .0
+                    .execute_with_progress(&mut || check(Check::Progress));
+                let _ = check(Check::Boundary);
                 Some(response)
             }
         };
-        let body = response.as_ref().and_then(|result| result.as_ref().ok());
-        let retained = body
-            .filter(|text| match kind {
-                NotebookStageKind::Map => {
-                    serde_json::to_vec(text).is_ok_and(|bytes| bytes.len() <= MAX_MAP_REPLY)
-                }
-                NotebookStageKind::Reduce => text.len() <= super::super::MAX_DRAFT,
-            })
-            .cloned();
-        let observed_output_digest = body.map(|body| digest(body.as_bytes()));
-        let observed_output_bytes = body.map(|body| body.len() as u64);
-        let (outcome, output, failure, status, reported) = if let Some(stop) = stop {
-            self.report.remote_cost_unknown |= invoked;
-            let (outcome, failure, status) = match stop {
-                Failure::Canceled => (
-                    NotebookStageOutcome::Canceled,
-                    NotebookFailure::Canceled,
-                    Status::Canceled,
-                ),
-                Failure::Deadline => (
-                    NotebookStageOutcome::Canceled,
-                    NotebookFailure::Deadline,
-                    Status::Canceled,
-                ),
-                _ => (
-                    NotebookStageOutcome::Uncertain,
-                    NotebookFailure::PublicationUnknown,
-                    Status::Stale,
-                ),
-            };
-            (outcome, retained, Some(failure), status, Some(stop))
-        } else if let Some(body) = body {
-            let valid = match kind {
-                NotebookStageKind::Map => {
-                    !body.trim().is_empty()
-                        && !body.contains('\0')
-                        && serde_json::to_vec(body)?.len() <= MAX_MAP_REPLY
-                }
-                NotebookStageKind::Reduce => super::super::parse_draft(body).is_ok(),
-            };
-            if valid {
-                (
-                    NotebookStageOutcome::Generated,
-                    retained,
-                    None,
-                    Status::Generated,
-                    None,
-                )
-            } else {
-                (
-                    NotebookStageOutcome::Failed,
-                    retained,
-                    Some(NotebookFailure::InvalidOutput),
-                    Status::Failed,
-                    Some(Failure::Output),
-                )
-            }
-        } else {
-            self.report.remote_cost_unknown |= invoked;
-            (
-                NotebookStageOutcome::Failed,
-                None,
-                Some(NotebookFailure::Provider),
-                Status::Failed,
-                Some(Failure::Provider),
-            )
-        };
-        let publication = self.ledger.finish_notebook_stage_observed(
-            prepared,
-            NotebookResult {
-                outcome,
-                invoked,
-                output,
-                observed_output_digest,
-                observed_output_bytes,
-                failure,
-            },
-        )?;
+        let (result, status, reported) =
+            classify_result(kind, response.as_ref(), stop, invoked, self.report)?;
+        let failed_user = self
+            .submitted_failure
+            .as_ref()
+            .filter(|_| status == Status::Failed)
+            .map(|(user, _)| *user);
+        let (publication, failure) =
+            self.ledger
+                .finish_notebook_stage_receiving(prepared, result, failed_user)?;
+        if let Some((_, stopped)) = self.submitted_failure.as_mut() {
+            **stopped = failure;
+        }
         match publication {
             NotebookStagePublication::Generated(cursor) => {
                 self.report.confirmed_stage_results += 1;
@@ -384,6 +403,99 @@ impl<E: LLMEngine> Runner<'_, E> {
             }
         }
     }
+}
+
+pub(super) fn classify_result(
+    kind: NotebookStageKind,
+    response: Option<&Result<String>>,
+    stop: Option<Failure>,
+    invoked: bool,
+    report: &mut Report,
+) -> Result<(NotebookResult, Status, Option<Failure>)> {
+    let body = response.and_then(|result| result.as_ref().ok());
+    let retained = body
+        .filter(|text| match kind {
+            NotebookStageKind::Map => {
+                serde_json::to_vec(text).is_ok_and(|bytes| bytes.len() <= MAX_MAP_REPLY)
+            }
+            NotebookStageKind::Reduce => text.len() <= super::super::MAX_DRAFT,
+        })
+        .cloned();
+    let observed_output_digest = body.map(|body| digest(body.as_bytes()));
+    let observed_output_bytes = body.map(|body| body.len() as u64);
+    let (outcome, output, failure, status, reported) = if let Some(stop) = stop {
+        report.remote_cost_unknown |= invoked;
+        let (outcome, failure, status) = match stop {
+            Failure::Canceled => (
+                NotebookStageOutcome::Canceled,
+                NotebookFailure::Canceled,
+                Status::Canceled,
+            ),
+            Failure::Deadline => (
+                NotebookStageOutcome::Canceled,
+                NotebookFailure::Deadline,
+                Status::Canceled,
+            ),
+            Failure::Storage => (
+                NotebookStageOutcome::Uncertain,
+                NotebookFailure::PublicationUnknown,
+                Status::Uncertain,
+            ),
+            _ => (
+                NotebookStageOutcome::Uncertain,
+                NotebookFailure::PublicationUnknown,
+                Status::Stale,
+            ),
+        };
+        (outcome, retained, Some(failure), status, Some(stop))
+    } else if let Some(body) = body {
+        let valid = match kind {
+            NotebookStageKind::Map => {
+                !body.trim().is_empty()
+                    && !body.contains('\0')
+                    && serde_json::to_vec(body)?.len() <= MAX_MAP_REPLY
+            }
+            NotebookStageKind::Reduce => super::super::parse_draft(body).is_ok(),
+        };
+        if valid {
+            (
+                NotebookStageOutcome::Generated,
+                retained,
+                None,
+                Status::Generated,
+                None,
+            )
+        } else {
+            (
+                NotebookStageOutcome::Failed,
+                retained,
+                Some(NotebookFailure::InvalidOutput),
+                Status::Failed,
+                Some(Failure::Output),
+            )
+        }
+    } else {
+        report.remote_cost_unknown |= invoked;
+        (
+            NotebookStageOutcome::Failed,
+            None,
+            Some(NotebookFailure::Provider),
+            Status::Failed,
+            Some(Failure::Provider),
+        )
+    };
+    Ok((
+        NotebookResult {
+            outcome,
+            invoked,
+            output,
+            observed_output_digest,
+            observed_output_bytes,
+            failure,
+        },
+        status,
+        reported,
+    ))
 }
 
 #[cfg(test)]
