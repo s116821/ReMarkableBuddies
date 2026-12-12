@@ -3,7 +3,8 @@ use super::*;
 use crate::{
     config::{self, Environment, Overrides},
     conversation::{
-        selected_reader_prepare::ResidentPrepared, SelectedAdmission, SelectedBindingCandidate,
+        selected_reader_output::feedback::FailureReply, selected_reader_prepare::ResidentPrepared,
+        SelectedAdmission, SelectedBindingCandidate,
     },
     llm::openai::OpenAI,
     storage::{
@@ -511,6 +512,7 @@ fn answer<M: LLMEngine>(
         ledger,
         engine,
         &mut attempt,
+        &opened.binding,
         &reading,
         images,
         (
@@ -524,18 +526,46 @@ fn answer<M: LLMEngine>(
             notebook.check_session(&opened.selection.session)
         },
     )?;
-    if let Some((output, prefix)) = staged {
-        if let Err(error) = finish_page(
-            workflow,
-            &target,
-            input,
-            &attempt,
-            &opened.binding,
-            output,
-            &prefix,
-            &answer,
-        ) {
-            log::debug!("Selected stock answer retained without confirmed page save: {error:#}");
+    if let Some((mut output, prefix)) = staged {
+        let display = match answer {
+            StockAnswer::Generated(answer) => finish_page(
+                workflow,
+                &target,
+                input,
+                &attempt,
+                &opened.binding,
+                output,
+                &prefix,
+                &answer,
+            ),
+            StockAnswer::Failed(failed) => (|| {
+                ensure!(
+                    failed.question.as_deref() == Some(reading.question.as_str()),
+                    "selected stock failure differs from its staged question"
+                );
+                let message =
+                    crate::conversation_feedback::describe_reason(&failed.reason, false).2;
+                let tail = format_answer_after_question(message);
+                let selected = attempt.selected_first_answer()?;
+                let end = selected
+                    .output_deadline()?
+                    .min(Instant::now() + SAVE_BUDGET);
+                let before = output.wait_for_text(&target, None, &prefix, end, &mut || {
+                    workflow.check_request_progress()?;
+                    confirm_stock(notebook, &opened.selection, input)
+                })?;
+                let pin = pin_stock_failure(&attempt, &failed)?;
+                output.write(workflow, &target, input, &tail, Some(&before))?;
+                drop(pin);
+                output.wait_for_text(&target, None, &(prefix + &tail), end, &mut || {
+                    workflow.check_request_progress()?;
+                    confirm_stock(notebook, &opened.selection, input)
+                })?;
+                Ok(())
+            })(),
+        };
+        if let Err(error) = display {
+            log::debug!("Selected stock reply retained without confirmed page save: {error:#}");
         }
     }
     Ok(())
@@ -584,7 +614,6 @@ fn clarify(
         log::info!("Selected stock clarification retained for the bound page");
         return Ok(());
     }
-    let (policy, reader) = selected.first_output_admission()?;
     let message = crate::conversation_feedback::describe_reason(&failed.reason, false).2;
     let question = failed
         .question
@@ -607,18 +636,7 @@ fn clarify(
         );
         let (mut output, text) =
             StockWrite::prepare_reader(&target, input, true, ResidentOutputText::Plain(&text))?;
-        let mut reads = policy.reads(ReaderPhase::Result)?;
-        let [catalog, preference] = policy.gates();
-        let pin = SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
-            policy.verify_locked(store, reader, &failed.selection, &mut reads)?;
-            policy.require_result_time()?;
-            reader.writer_store().pin_selected_effect(
-                &failed.selection,
-                Uuid::new_v4(),
-                &[catalog.scope(), preference.scope()],
-                &mut reads,
-            )
-        })?;
+        let pin = pin_stock_failure(attempt, &failed)?;
         confirm_stock(notebook, &opened.selection, input)?;
         let result = output.write(
             workflow,
@@ -636,17 +654,42 @@ fn clarify(
     Ok(())
 }
 
+fn pin_stock_failure<'a>(
+    attempt: &'a Attempt,
+    failed: &FailureReply,
+) -> Result<crate::storage::selection::SelectedEffectPin<'a>> {
+    let (policy, reader) = attempt.selected_first_answer()?.first_output_admission()?;
+    let mut reads = policy.reads(ReaderPhase::Result)?;
+    let [catalog, preference] = policy.gates();
+    SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+        policy.verify_locked(store, reader, &failed.selection, &mut reads)?;
+        policy.require_result_time()?;
+        reader.writer_store().pin_selected_effect(
+            &failed.selection,
+            Uuid::new_v4(),
+            &[catalog.scope(), preference.scope()],
+            &mut reads,
+        )
+    })
+}
+
+enum StockAnswer {
+    Generated(String),
+    Failed(FailureReply),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compose_answer<M: LLMEngine>(
     ledger: &Ledger,
     engine: &mut M,
     attempt: &mut Attempt,
+    binding: &SelectedBindingCandidate,
     reading: &AnalysisResult,
     images: &[String],
     (document, preference, history): (Uuid, &crate::config::PersonalizationSnapshot, Option<&str>),
     provider: Option<&dyn crate::memory::Provider>,
     progress: &mut dyn FnMut() -> Result<()>,
-) -> Result<String> {
+) -> Result<StockAnswer> {
     let memory = provider
         .map(|provider| {
             let mut query = crate::memory::Query::new(reading.question.clone(), clock_ms()?);
@@ -669,6 +712,7 @@ fn compose_answer<M: LLMEngine>(
     let usable = memory
         .map(|(_, view)| view)
         .filter(|view| !view.context.facts.is_empty());
+    let mut request_failure = None;
     let answer = crate::memory::context::answer_with_resident_handoff(
         engine,
         &reading.question,
@@ -681,17 +725,29 @@ fn compose_answer<M: LLMEngine>(
             progress()
         },
         &mut |engine, progress| {
-            attempt.selected_first_answer()?.execute_model_with_guard(
+            let result = attempt.selected_first_answer()?.execute_model_with_guard(
                 engine,
                 progress,
                 memory,
                 &mut || Ok(()),
-            )
+            );
+            if let Err(error) = &result {
+                request_failure = error.downcast_ref::<RequestFailure>().cloned();
+            }
+            result
         },
-    )?;
+    );
+    if let Some(failure) = request_failure {
+        progress()?;
+        let failed = attempt
+            .selected_first_answer()?
+            .retain_first_request_failure(binding, failure.0)?;
+        return Ok(StockAnswer::Failed(failed));
+    }
+    let answer = answer?;
     let text = Workflow::with_source_description(answer.clone(), reading.about.as_deref());
     attempt.generated_with_memory(ledger, text, memory)?;
-    Ok(answer)
+    Ok(StockAnswer::Generated(answer))
 }
 
 fn stage_question(
@@ -879,6 +935,7 @@ pub(crate) fn run_selected_stock_fixture(
         &ledger,
         engine,
         &mut attempt,
+        &binding,
         &reading,
         &images,
         (source.document, &preference, None),

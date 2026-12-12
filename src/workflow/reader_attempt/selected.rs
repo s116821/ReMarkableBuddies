@@ -1109,7 +1109,10 @@ impl Selected {
         );
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let result = result.map_err(|error| {
-            if self.bound_question.is_some() && submitted && !progress_failed.get() {
+            if (self.bound_question.is_some() || (self.stock && stage == 1))
+                && submitted
+                && !progress_failed.get()
+            {
                 policy.finish_model_wait();
                 crate::workflow::selected_resident_reader::feedback::RequestFailure::after_handoff(
                     &error,

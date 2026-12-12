@@ -65,9 +65,13 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         images: usize,
         submissions: usize,
         memory_expected: bool,
+        refuse_answer: bool,
         after_answer_handoff: Option<&'a dyn Fn()>,
     }
     impl LLMEngine for StockModel<'_> {
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
         fn add_text_content(&mut self, text: &str) {
             self.parts.push(text.into());
         }
@@ -113,6 +117,9 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     if let Some(change) = self.after_answer_handoff {
                         change();
                     }
+                    if self.refuse_answer {
+                        return Err(crate::llm::ProviderRefused.into());
+                    }
                     Ok("ANSWER: Use the alpha convention.".into())
                 }
                 _ => panic!("unexpected additional selected stock model handoff"),
@@ -120,11 +127,12 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         }
     }
 
-    for (enabled, stale, foreign) in [
-        (true, false, false),
-        (false, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (enabled, stale, foreign, refused) in [
+        (true, false, false, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
     ] {
         let mode = if enabled {
             MemoryMode::Global
@@ -176,6 +184,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             images: 0,
             submissions: 0,
             memory_expected: enabled,
+            refuse_answer: refused,
             after_answer_handoff: stale.then_some(&change as &dyn Fn()),
         };
         let result = ReaderPreferences::from_binding(
@@ -220,7 +229,18 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 _ => None,
             })
             .context("stock interpreted question missing")?;
-        assert_eq!(user.outcome, Outcome::Interpreted);
+        assert_eq!(
+            user.text.as_deref(),
+            Some("What is the alpha acceleration convention?")
+        );
+        assert_eq!(
+            user.outcome,
+            if refused {
+                Outcome::Failed
+            } else {
+                Outcome::Interpreted
+            }
+        );
         assert!(records
             .iter()
             .any(|record| matches!(record, Record::Source(used)
@@ -236,6 +256,17 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             .collect::<Vec<_>>();
         assert_eq!(generated.len(), usize::from(!stale));
         if let [reply] = generated.as_slice() {
+            assert_eq!(reply.exchange, user.exchange);
+            if refused {
+                assert_eq!(reply.outcome, Outcome::Failed);
+                assert_eq!(
+                    reply.text.as_deref(),
+                    Some("The response service could not complete this request.")
+                );
+                assert!(records.iter().any(|record| matches!(record, Record::OutcomeFact(fact)
+                    if fact.turn == user.id && fact.reason == crate::conversation::AttemptReason::ProviderFailure)));
+                continue;
+            }
             assert_eq!(
                 reply.outcome,
                 Outcome::AwaitingPage {
@@ -244,7 +275,6 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     prewrite: None
                 }
             );
-            assert_eq!(reply.exchange, user.exchange);
             assert!(reply
                 .text
                 .as_deref()
