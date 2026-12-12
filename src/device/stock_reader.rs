@@ -602,20 +602,36 @@ mod tests {
                 "Saved notebook selection changed"
             );
 
-            let mut files_read = 0;
-            let changed_template = notebook.saved_selection_with("17:2".into(), |path, limit| {
-                files_read += 1;
-                if files_read == 4 {
-                    let mut changed = active(source);
-                    changed["cPages"]["pages"][1]["template"]["value"] = json!("Grid");
-                    fs::write(&content, serde_json::to_vec(&changed)?)?;
+            for use_cache in [false, true] {
+                fs::write(&content, serde_json::to_vec(&active(source))?)?;
+                if use_cache {
+                    notebook.saved_selection_with("17:2".into(), |path, limit| {
+                        cache.read(path, limit)
+                    })?;
                 }
-                read_stock_metadata(path, limit)
-            });
-            assert_eq!(
-                changed_template.unwrap_err().to_string(),
-                "Saved notebook selection changed"
-            );
+                let before = cache.decodes;
+                let mut files_read = 0;
+                let changed_template =
+                    notebook.saved_selection_with("17:2".into(), |path, limit| {
+                        files_read += 1;
+                        if files_read == 4 {
+                            let mut changed = active(source);
+                            changed["cPages"]["pages"][1]["template"]["value"] = json!("Grid");
+                            fs::write(&content, serde_json::to_vec(&changed)?)?;
+                        }
+                        if use_cache {
+                            cache.read(path, limit)
+                        } else {
+                            read_stock_metadata(path, limit).map(Rc::new)
+                        }
+                    });
+                assert_eq!(files_read, 4);
+                assert_eq!(
+                    changed_template.unwrap_err().to_string(),
+                    "Saved notebook selection changed"
+                );
+                assert_eq!(cache.decodes - before, usize::from(use_cache));
+            }
 
             let mut ruled_successor = active(successor);
             ruled_successor["cPages"]["pages"][0]["template"]["value"] = json!("P Lines medium");
