@@ -33,7 +33,7 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 Use the signed resident installation or the stock notebook Reader preview
 described in [Firmware and installation](#installation).
 
-1. Start with a one-page portrait Blank notebook. Circle `24 / 6` and write “What is the answer to this?” beside it. Leave the notebook at one page so Buddy can open the adjacent conversation.
+1. Start with a one-page portrait Blank notebook. Circle `24 / 6` and write “What is the answer to this?” beside it.
 2. Hold one finger in the **lower-right corner** for three seconds, then release once.
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
@@ -100,7 +100,7 @@ Synthetic native tests do not establish physical-finger or Paper Pro acceptance.
 ## Installation
 
 Check the tablet's firmware in Settings or with Manager before installing.
-The published automatic answer-page resident installation targets reMarkable 2
+The signed resident package for automatic answer pages targets reMarkable 2
 firmware `3.28.0.172`.
 
 A separate, locally signed stock notebook Reader preview was installed and
