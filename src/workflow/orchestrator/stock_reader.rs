@@ -2415,6 +2415,21 @@ LastOpen=@ByteArray({document})
             }
         }
 
+        fn recognize(views: &[Vec<u8>]) -> Result<image::RgbaImage> {
+            let payload = views
+                .iter()
+                .map(|part| STANDARD.encode(part))
+                .collect::<Vec<_>>();
+            let mut recognition = Recognition::default();
+            stock_recognition_inputs(&mut recognition, &payload, None, None, None)?;
+            assert_eq!(recognition.0, payload);
+            let overview = recognition
+                .0
+                .first()
+                .context("Recognition overview is absent")?;
+            Ok(image::load_from_memory(&STANDARD.decode(overview)?)?.into_rgba8())
+        }
+
         let pdf = include_bytes!("../../../tests/fixtures/stock-pdf/page-turn.pdf");
         let ink = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
         let document = Uuid::new_v4();
@@ -2488,17 +2503,83 @@ LastOpen=@ByteArray({document})
                 "saved ink should survive in an unprinted region"
             );
 
-            let payload = images
-                .views
-                .iter()
-                .map(|part| STANDARD.encode(part))
-                .collect::<Vec<_>>();
-            let mut recognition = Recognition::default();
-            stock_recognition_inputs(&mut recognition, &payload, None, None, None)?;
-            assert_eq!(recognition.0, payload);
-            assert!(!payload.is_empty());
+            let overview = recognize(&images.views)?;
+            assert_eq!(overview.get_pixel(584, 768).0, [0, 0, 0, 255]);
             assert_eq!(fs::read(&pdf_path)?, pdf);
             assert_eq!(fs::read(&scene_path)?, ink);
+
+            // Apply the same uniform change of units to page 2 and its drawing.
+            // Hayro's convenience sizing would truncate this case to 1871 rows.
+            let mut larger = lopdf::Document::load_mem(pdf)?;
+            let page_id = larger.get_pages()[&2];
+            let page = larger.get_object_mut(page_id)?.as_dict_mut()?;
+            page.set(
+                "MediaBox",
+                vec![0.into(), 0.into(), 555.75_f32.into(), 741.into()],
+            );
+            let mut operators = b"q 1.1875 0 0 1.1875 0 0 cm\n".to_vec();
+            operators.extend(larger.get_page_content(page_id));
+            operators.extend(b"\nQ");
+            larger.change_page_content(page_id, operators)?;
+            let mut larger_pdf = Vec::new();
+            larger.save_to(&mut larger_pdf)?;
+            fs::write(&pdf_path, &larger_pdf)?;
+
+            let larger_capture = notebook.read_saved_capture("17:2")?;
+            let (larger_images, _) = stock_source_images(
+                &larger_capture,
+                Instant::now() + Duration::from_secs(10),
+                &mut || Ok(()),
+            )?;
+            let larger_overview = recognize(&larger_images.views)?;
+            assert_eq!(larger_overview.dimensions(), overview.dimensions());
+            let ink_overview = Screenshot::rgba_overview(&ink_only);
+            for (x, y, width, height, label) in [
+                (500, 680, 180, 180, "printed square"),
+                (280, 192, 213, 246, "saved ink"),
+            ] {
+                let landmark = |image: &image::RgbaImage| {
+                    image::imageops::crop_imm(image, x, y, width, height).to_image()
+                };
+                let original = landmark(&overview);
+                assert!(
+                    original.pixels().any(|pixel| pixel[0] < 150),
+                    "missing {label}"
+                );
+                assert!(landmark(&larger_overview) == original, "{label} moved");
+                if label == "saved ink" {
+                    assert!(
+                        original == landmark(&ink_overview),
+                        "printed layer altered the saved-ink landmark"
+                    );
+                }
+            }
+            assert_eq!(fs::read(&pdf_path)?, larger_pdf);
+            assert_eq!(fs::read(&scene_path)?, ink);
+
+            let rejects_geometry = |mut invalid: lopdf::Document| -> Result<()> {
+                let mut bytes = Vec::new();
+                invalid.save_to(&mut bytes)?;
+                fs::write(&pdf_path, bytes)?;
+                let capture = notebook.read_saved_capture("17:2")?;
+                assert_eq!(
+                    stock_source_images(
+                        &capture,
+                        Instant::now() + Duration::from_secs(10),
+                        &mut || Ok(()),
+                    )
+                    .err()
+                    .context("unsupported PDF geometry accepted")?
+                    .to_string(),
+                    "Unsupported stock PDF page geometry"
+                );
+                Ok(())
+            };
+            larger.get_object_mut(page_id)?.as_dict_mut()?.set(
+                "MediaBox",
+                vec![0.into(), 0.into(), 555.75_f32.into(), 740.into()],
+            );
+            rejects_geometry(larger)?;
 
             let mut rotated = lopdf::Document::load_mem(pdf)?;
             let page_id = rotated.get_pages()[&2];
@@ -2506,21 +2587,7 @@ LastOpen=@ByteArray({document})
                 .get_object_mut(page_id)?
                 .as_dict_mut()?
                 .set("Rotate", 90);
-            let mut rotated_pdf = Vec::new();
-            rotated.save_to(&mut rotated_pdf)?;
-            fs::write(&pdf_path, rotated_pdf)?;
-            let unsupported = notebook.read_saved_capture("17:2")?;
-            assert_eq!(
-                stock_source_images(
-                    &unsupported,
-                    Instant::now() + Duration::from_secs(10),
-                    &mut || Ok(())
-                )
-                .err()
-                .context("rotated original accepted")?
-                .to_string(),
-                "Unsupported stock PDF page geometry"
-            );
+            rejects_geometry(rotated)?;
 
             content["zoomMode"] = json!("customFit");
             fs::write(&content_path, serde_json::to_vec(&content)?)?;
