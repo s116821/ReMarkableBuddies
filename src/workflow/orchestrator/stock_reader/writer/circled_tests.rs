@@ -19,15 +19,27 @@ use std::{sync::Arc, time::Duration};
 
 #[test]
 fn stock_circled_draft_reopens_with_its_exact_request_and_masked_source() -> Result<()> {
-    exercise_stock_circled(false)
+    exercise_stock_circled(StockCircled::Review)
 }
 
 #[test]
 fn explicit_stock_circled_save_exports_only_the_bound_region_once_across_reopen() -> Result<()> {
-    exercise_stock_circled(true)
+    exercise_stock_circled(StockCircled::Save)
 }
 
-fn exercise_stock_circled(save_now: bool) -> Result<()> {
+#[test]
+fn reviewed_stock_export_blocks_only_overlapping_selections_on_its_original_page() -> Result<()> {
+    exercise_stock_circled(StockCircled::ExportReviewed)
+}
+
+enum StockCircled {
+    Review,
+    Save,
+    ExportReviewed,
+}
+
+fn exercise_stock_circled(case: StockCircled) -> Result<()> {
+    let save_now = matches!(case, StockCircled::Save);
     let (_files, ledger, conversation, _) = fixture();
     let (source, answer_page) = tests::bind(&ledger, conversation)?;
     let operation = Uuid::new_v4();
@@ -37,6 +49,7 @@ fn exercise_stock_circled(save_now: bool) -> Result<()> {
         "geometry": { "components": [[[100000,100000],[500000,100000],[500000,900000],[100000,900000]]] },
         "understanding": { "status": "interpreted" }
     }))?;
+    let candidate = candidate.canonicalize()?;
     let mut original = image::RgbImage::from_pixel(192, 128, image::Rgb([255; 3]));
     original.put_pixel(32, 32, image::Rgb([0; 3]));
     original.put_pixel(150, 32, image::Rgb([12, 34, 56]));
@@ -72,10 +85,7 @@ fn exercise_stock_circled(save_now: bool) -> Result<()> {
         &mut orchestrator,
         &dispatch,
         input,
-        (
-            candidate.canonicalize()?,
-            save_now.then_some(NoteExport::Update),
-        ),
+        (candidate.clone(), save_now.then_some(NoteExport::Update)),
         deadline,
     )?;
     let (draft, document, selected_about) = selected.presentation()?;
@@ -235,6 +245,57 @@ fn exercise_stock_circled(save_now: bool) -> Result<()> {
         "geometry": { "components": [[[600000,100000],[900000,100000],[900000,900000],[600000,900000]]] },
         "understanding": { "status": "interpreted" }
     }))?;
+    if matches!(case, StockCircled::ExportReviewed) {
+        assert!(region.installed_region.is_none());
+        let correlation = Uuid::new_v4();
+        let export = crate::writer_flow::Request::ExportDraft {
+            outer_operation: Uuid::new_v4(),
+            conversation,
+            draft: draft.id,
+            correlation,
+            effect_operation: Uuid::new_v4(),
+        };
+        let (_cancel, canceled) = tokio::sync::watch::channel(false);
+        let report = crate::writer_flow::run(
+            &reopened,
+            &mut crate::writer::command::NoModel,
+            destination.as_ref(),
+            &export,
+            &config.personalization_snapshot()?,
+            canceled,
+        );
+        assert_eq!(report.status, crate::writer_flow::Status::Exported);
+        let association = reopened
+            .export_association(conversation, correlation)?
+            .context("missing historical export")?;
+        assert_eq!(
+            association.source_scope,
+            format!(
+                "normalized-document:{}:target:{}",
+                source.document, region.target.record
+            )
+        );
+        let left = candidate.geometry.context("missing original outline")?;
+        let right = other.geometry.context("missing disjoint outline")?;
+        let association_for = |page, geometry| {
+            let captured = crate::conversation::target::InstalledRegionCapture::from_png(
+                source.document,
+                page,
+                [192, 128],
+                &png,
+                geometry,
+                &mut || Ok(()),
+            )?;
+            reopened.installed_region_association(&captured.region)
+        };
+        assert!(association_for(Uuid::new_v4(), left.clone())?.is_none());
+        assert!(association_for(source.page, right)?.is_none());
+        assert!(association_for(source.page, left)
+            .unwrap_err()
+            .to_string()
+            .contains("a historical export may overlap"));
+        return Ok(());
+    }
     reopened.change_target(
         Uuid::new_v4(),
         reopened.expected(Namespace::Conversation, conversation)?,
