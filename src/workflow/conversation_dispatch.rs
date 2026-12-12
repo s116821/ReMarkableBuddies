@@ -598,7 +598,7 @@ impl<'a> Dispatch<'a> {
                 if self.admits(Mode::Writer, false) =>
             {
                 let refine = if matches!(answer, FollowupAnswer::ConversationRefinement) {
-                    match writer::submitted_refinement(ledger, &persisted_user)? {
+                    match writer::submitted_refinement(ledger, persisted_user)? {
                         Ok(draft) => Some(draft),
                         Err(message) => {
                             return Ok(ReceivedReply::Notice(Box::new((
