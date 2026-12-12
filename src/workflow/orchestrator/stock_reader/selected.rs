@@ -465,14 +465,24 @@ fn answer<M: LLMEngine>(
         ledger,
         engine,
         &mut attempt,
+        &opened.binding,
         images,
         &mut || workflow.check_request_progress(),
         // The Prepare commit already verified the exact destination. A later
         // foreground move affects display, while owning-session loss stops work.
         &mut || notebook.check_session(&opened.selection.session),
     )?;
-    let BoundAnalysis::Answer(reading) = interpretation else {
-        return clarify(workflow, notebook, &opened, input, &attempt);
+    let reading = match interpretation {
+        StockRecognition::Read(BoundAnalysis::Answer(reading)) => reading,
+        StockRecognition::Read(BoundAnalysis::MarkedOnly(_)) => {
+            let failure = attempt
+                .selected_first_answer()?
+                .retain_first_request_failure(&opened.binding, AttemptReason::UnclearRequest)?;
+            return present_fresh_failure(workflow, notebook, &opened, input, &attempt, &failure);
+        }
+        StockRecognition::Failed(failure) => {
+            return present_fresh_failure(workflow, notebook, &opened, input, &attempt, &failure);
+        }
     };
     let display_scene = opened
         .fresh
@@ -571,14 +581,20 @@ fn answer<M: LLMEngine>(
     Ok(())
 }
 
+enum StockRecognition {
+    Read(BoundAnalysis),
+    Failed(FailureReply),
+}
+
 fn recognize<M: LLMEngine>(
     ledger: &Ledger,
     engine: &mut M,
     attempt: &mut Attempt,
+    binding: &SelectedBindingCandidate,
     images: &[String],
     progress: &mut dyn FnMut() -> Result<()>,
     confirm: &mut dyn FnMut() -> Result<()>,
-) -> Result<BoundAnalysis> {
+) -> Result<StockRecognition> {
     engine.clear_content();
     engine.add_text_content(&ordinary_pdf::analysis_prompt(true, true, true));
     engine.add_text_content(crate::conversation::target::GEOMETRY_CONTRACT);
@@ -595,31 +611,42 @@ fn recognize<M: LLMEngine>(
         confirm,
     );
     engine.clear_content();
-    let interpretation = stock_interpretation::<M>(&response?)?;
-    attempt.interpret_with_selection(ledger, interpretation.question(), None)?;
-    Ok(interpretation)
+    match response.and_then(|raw| stock_interpretation::<M>(&raw)) {
+        Ok(interpretation) => {
+            attempt.interpret_with_selection(ledger, interpretation.question(), None)?;
+            Ok(StockRecognition::Read(interpretation))
+        }
+        Err(error) => {
+            let Some(failure) = error.downcast_ref::<RequestFailure>() else {
+                return Err(error);
+            };
+            progress()?;
+            confirm()?;
+            let reply = attempt
+                .selected_first_answer()?
+                .retain_first_request_failure(binding, failure.0.clone())?;
+            Ok(StockRecognition::Failed(reply))
+        }
+    }
 }
 
-fn clarify(
+fn present_fresh_failure(
     workflow: &mut Workflow,
     notebook: &Notebook,
     opened: &Opened,
     input: &mut RequestInput,
     attempt: &Attempt,
+    failed: &FailureReply,
 ) -> Result<()> {
-    let selected = attempt.selected_first_answer()?;
-    let failed =
-        selected.retain_first_request_failure(&opened.binding, AttemptReason::UnclearRequest)?;
     if !opened.fresh {
-        log::info!("Selected stock clarification retained for the bound page");
+        log::info!("Selected stock failure retained for the bound page");
         return Ok(());
     }
     let message = crate::conversation_feedback::describe_reason(&failed.reason, false).2;
-    let question = failed
-        .question
-        .as_deref()
-        .context("selected marked question absent")?;
-    let text = format_exchange(question, message);
+    let text = failed.question.as_deref().map_or_else(
+        || format!("A: {message}\n"),
+        |question| format_exchange(question, message),
+    );
     let display = (|| -> Result<()> {
         confirm_stock(notebook, &opened.selection, input)?;
         let scene = notebook.scene(&opened.selection)?;
@@ -632,11 +659,11 @@ fn clarify(
         ensure!(
             target.previous()?.is_none()
                 && revision(target.baseline) == opened.binding.receipt().persisted_revision,
-            "selected stock clarification destination changed"
+            "selected stock failure destination changed"
         );
         let (mut output, text) =
             StockWrite::prepare_reader(&target, input, true, ResidentOutputText::Plain(&text))?;
-        let pin = pin_stock_failure(attempt, &failed)?;
+        let pin = pin_stock_failure(attempt, failed)?;
         confirm_stock(notebook, &opened.selection, input)?;
         let result = output.write(
             workflow,
@@ -649,7 +676,7 @@ fn clarify(
         result
     })();
     if let Err(error) = display {
-        log::info!("Selected stock clarification retained without page output: {error:#}");
+        log::info!("Selected stock failure retained without page output: {error:#}");
     }
     Ok(())
 }
@@ -925,16 +952,20 @@ pub(crate) fn run_selected_stock_fixture(
         &source,
         png.into_inner(),
     )?;
-    let BoundAnalysis::Answer(reading) = recognize(
+    let reading = match recognize(
         &ledger,
         engine,
         &mut attempt,
+        &binding,
         &images,
         &mut || Ok(()),
         validate_handoff,
-    )?
-    else {
-        anyhow::bail!("fixture did not recognize a question with a target")
+    )? {
+        StockRecognition::Read(BoundAnalysis::Answer(reading)) => reading,
+        StockRecognition::Failed(_) => return Ok(()),
+        StockRecognition::Read(BoundAnalysis::MarkedOnly(_)) => {
+            anyhow::bail!("fixture did not recognize a question with a target")
+        }
     };
     attempt.defer_selected_stock_answer()?;
     compose_answer(

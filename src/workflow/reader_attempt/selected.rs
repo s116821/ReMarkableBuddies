@@ -1109,7 +1109,7 @@ impl Selected {
         );
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let result = result.map_err(|error| {
-            if (self.bound_question.is_some() || (self.stock && stage == 1))
+            if (self.bound_question.is_some() || (self.stock && stage < 2))
                 && submitted
                 && !progress_failed.get()
             {

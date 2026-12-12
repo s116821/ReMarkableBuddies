@@ -72,6 +72,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         images: usize,
         submissions: usize,
         memory_expected: bool,
+        recognition: Answer,
         answer: Answer,
         after_answer_handoff: Option<&'a dyn Fn()>,
     }
@@ -119,7 +120,11 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 Ok(())
             })?;
             match self.submissions {
-                1 => Ok("QUESTION: What is the alpha acceleration convention?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
+                1 => match self.recognition {
+                    Answer::Valid => Ok("QUESTION: What is the alpha acceleration convention?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
+                    Answer::Refused => Err(crate::llm::ProviderRefused.into()),
+                    Answer::Invalid(raw) => Ok(raw.into()),
+                },
                 2 => {
                     if let Some(change) = self.after_answer_handoff {
                         change();
@@ -136,14 +141,34 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
     }
 
     use crate::conversation::AttemptReason;
-    for (enabled, stale, foreign, answer) in [
-        (true, false, false, Answer::Valid),
-        (false, false, false, Answer::Valid),
-        (true, true, false, Answer::Valid),
-        (true, false, true, Answer::Valid),
-        (true, false, false, Answer::Refused),
-        (true, false, false, Answer::Invalid("ANSWER: NONE")),
-        (true, false, false, Answer::Invalid("invalid reply frame")),
+    for (enabled, stale, foreign, recognition, answer) in [
+        (true, false, false, Answer::Valid, Answer::Valid),
+        (false, false, false, Answer::Valid, Answer::Valid),
+        (true, true, false, Answer::Valid, Answer::Valid),
+        (true, false, true, Answer::Valid, Answer::Valid),
+        (true, false, false, Answer::Valid, Answer::Refused),
+        (
+            true,
+            false,
+            false,
+            Answer::Valid,
+            Answer::Invalid("ANSWER: NONE"),
+        ),
+        (
+            true,
+            false,
+            false,
+            Answer::Valid,
+            Answer::Invalid("invalid reply frame"),
+        ),
+        (true, false, false, Answer::Refused, Answer::Valid),
+        (
+            true,
+            false,
+            false,
+            Answer::Invalid("invalid recognition frame"),
+            Answer::Valid,
+        ),
     ] {
         let mode = if enabled {
             MemoryMode::Global
@@ -195,6 +220,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             images: 0,
             submissions: 0,
             memory_expected: enabled,
+            recognition,
             answer,
             after_answer_handoff: stale.then_some(&change as &dyn Fn()),
         };
@@ -222,7 +248,8 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             assert_eq!(setup.snapshot().token, before);
             continue;
         }
-        assert_eq!(model.submissions, 2);
+        let recognized = matches!(recognition, Answer::Valid);
+        assert_eq!(model.submissions, if recognized { 2 } else { 1 });
         if stale {
             assert!(
                 result.is_err(),
@@ -242,9 +269,9 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             .context("stock interpreted question missing")?;
         assert_eq!(
             user.text.as_deref(),
-            Some("What is the alpha acceleration convention?")
+            recognized.then_some("What is the alpha acceleration convention?")
         );
-        let failure = match answer {
+        let failure = match if recognized { answer } else { recognition } {
             Answer::Valid => None,
             Answer::Refused => Some((
                 AttemptReason::ProviderFailure,
