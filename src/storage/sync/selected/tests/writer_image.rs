@@ -3429,8 +3429,9 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
     let masked_pixels = image::load_from_memory(&masked)?.into_rgb8();
     assert_eq!(masked_pixels.get_pixel(200, 200).0, [28; 3]);
     assert_eq!(masked_pixels.get_pixel(1000, 200).0, [255; 3]);
+    let mut expected_users = Vec::new();
     for (index, circled) in [false, true, true].into_iter().enumerate() {
-        let operation = Uuid::new_v4();
+        let operation = Uuid::from_u128(0x00000000_0000_4000_8000_000000000512 + index as u128);
         let request = if circled {
             "Make a note from inside the circle"
         } else {
@@ -3578,18 +3579,50 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
         assert!(display.contains("x = 7"));
         let snapshot = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
         let records = SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
-        assert_eq!(
-            records
-                .iter()
-                .filter(|record| matches!(record, Record::Turn(turn)
-            if turn.mode == Mode::Writer && turn.role == Role::User))
-                .count(),
-            index + 1
-        );
-        assert!(records
+        let user = writer::stage(operation, "user");
+        assert_eq!(draft.user.record_id, user);
+        let normalization =
+            writer::selected::normalization_preparations(operation)[usize::from(circled)];
+        // Normalization reserves a distinct textless Prepared turn for its
+        // durable receipt. The original request is the only visible User turn.
+        expected_users.extend([
+            (user, operation, Outcome::Interpreted, Some(request), false),
+            (
+                writer::stage(normalization, "source-normalization"),
+                normalization,
+                Outcome::Prepared,
+                None,
+                true,
+            ),
+        ]);
+        let users = records
             .iter()
-            .any(|record| matches!(record, Record::Turn(turn)
-            if turn.id == draft.user.record_id && turn.text.as_deref() == Some(request))));
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.mode == Mode::Writer && turn.role == Role::User => {
+                    Some((
+                        turn.id,
+                        turn.exchange,
+                        turn.outcome.clone(),
+                        turn.text.as_deref(),
+                        turn.sources.is_empty(),
+                    ))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(users, expected_users);
+        let assistants = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.exchange == operation && turn.role == Role::Assistant =>
+                {
+                    Some(turn)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(assistants, [&written]);
         assert!(records
             .iter()
             .any(|record| matches!(record, Record::Source(capture)
