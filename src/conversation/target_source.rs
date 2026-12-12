@@ -760,6 +760,7 @@ pub(crate) mod tests {
                 capability_revision: "synthetic".into(),
                 evidence_procedure: "unit-original".into(),
             },
+            stock_page_order: None,
             width: 2,
             height: 2,
             purpose: "overview".into(),

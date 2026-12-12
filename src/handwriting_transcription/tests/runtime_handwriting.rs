@@ -256,6 +256,7 @@ fn retained_source_fixture(
             media_type: "image/png".into(),
         },
         observation: observation.clone(),
+        stock_page_order: None,
         width: decoded.width(),
         height: decoded.height(),
         purpose: "inference".into(),

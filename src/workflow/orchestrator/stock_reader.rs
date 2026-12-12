@@ -562,6 +562,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 turn: question.id,
                 image: media,
                 observation: source_observation,
+                stock_page_order: None,
                 width: 1404,
                 height: 1872,
                 purpose: "reader-saved-source".into(),

@@ -212,6 +212,9 @@ pub struct ImageUse {
     pub turn: Uuid,
     pub image: Media,
     pub observation: SourceObservation,
+    /// Exact page order captured with a stock Writer source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_page_order: Option<Vec<Uuid>>,
     pub width: u32,
     pub height: u32,
     pub purpose: String,

@@ -625,6 +625,86 @@ impl SelectedWriterModelPermit {
         Ok(())
     }
 }
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn selected_stock_page_number(
+    source: &SourceObservation,
+    binding: &BindingReceipt,
+    order: &[Uuid],
+) -> Result<u32> {
+    use crate::device::stock_reader::PROCEDURE;
+    let order_revision = digest(&serde_json::to_vec(order)?);
+    ensure!(
+        source.document == binding.source.document
+            && source.page == binding.source.page
+            && source.evidence_procedure == PROCEDURE
+            && source.capability_revision == PROCEDURE
+            && binding.evidence_origin == PROCEDURE
+            && binding.observed_document == source.document
+            && source.order_revision.as_deref() == Some(order_revision.as_str())
+            && source
+                .content_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest),
+        "selected stock Writer lacks exact bound source evidence"
+    );
+    let index = order
+        .iter()
+        .position(|page| *page == source.page)
+        .context("selected stock Writer source is absent from the captured order")?;
+    ensure!(
+        match order.get(index + 1) {
+            Some(successor) => *successor == binding.observed_page,
+            None => !order.contains(&binding.observed_page),
+        },
+        "selected stock Writer conversation is not adjacent in the captured order"
+    );
+    Ok((index + 1).try_into()?)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn stock_capture_page(
+    projection: &SelectedDomainProjection,
+    turn: &Turn,
+    source: &ImageUse,
+) -> Result<u32> {
+    let (_, Some(Record::Root(root))) = projection
+        .head(Namespace::Conversation, turn.conversation)
+        .context("selected stock Writer root absent")?
+    else {
+        bail!("selected stock Writer root differs");
+    };
+    let binding = root
+        .binding
+        .context("selected stock Writer binding absent")?;
+    let (_, Some(Record::Binding(binding))) = projection
+        .head(Namespace::Conversation, binding)
+        .context("selected stock Writer binding absent")?
+    else {
+        bail!("selected stock Writer binding differs");
+    };
+    ensure!(
+        binding.conversation == root.id
+            && turn.mode == Mode::Writer
+            && source.turn == turn.id
+            && source.conversation == root.id
+            && source.ordinal == 0
+            && source.parent.is_none()
+            && source.crop.is_none()
+            && source.width == 1404
+            && source.height == 1872
+            && source.purpose == "writer-saved-source",
+        "selected stock Writer capture differs"
+    );
+    selected_stock_page_number(
+        &source.observation,
+        &binding.receipt,
+        source
+            .stock_page_order
+            .as_deref()
+            .context("stock Writer capture order absent")?,
+    )
+}
+
 impl SelectedAdmission {
     pub(crate) fn selected_writer_image_locked(
         &self,
@@ -656,6 +736,15 @@ impl SelectedAdmission {
             "selected Writer image turn link differs"
         );
         let (document, media) = match current(&projection, &image.source)? {
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            Record::Source(source) if source.purpose == "writer-saved-source" => {
+                ensure!(
+                    image.ordinal == 0
+                        && stock_capture_page(&projection, turn, source)? == image.page,
+                    "selected stock Writer capture page or ordinal differs"
+                );
+                (source.observation.document, &source.image)
+            }
             Record::Source(_) => bail!("selected Writer source has no retained numeric page proof"),
             Record::ResidentCapture(source)
                 if source.turn == turn.id && source.conversation == root.id =>
@@ -1329,32 +1418,51 @@ fn validate_captured_user(
     capture_ref: &IntentRecordRef,
     attached: bool,
 ) -> Result<()> {
-    let Record::ResidentCapture(capture) = current(projection, capture_ref)? else {
-        bail!("fresh Writer capture variant");
-    };
     let TextScope::Page { page } = &source.selection else {
         bail!("fresh Writer capture requires one page");
     };
+    let (capture_id, conversation, turn, document, selected_page) =
+        match current(projection, capture_ref)? {
+            Record::ResidentCapture(capture) => {
+                let selected = page.checked_sub(1).is_some_and(|index| {
+                    capture.before.order.get(index as usize) == Some(&capture.before.page)
+                });
+                (
+                    capture.id,
+                    capture.conversation,
+                    capture.turn,
+                    capture.before.document,
+                    selected,
+                )
+            }
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            Record::Source(capture) => (
+                capture.id,
+                capture.conversation,
+                capture.turn,
+                capture.observation.document,
+                stock_capture_page(projection, user, capture)? == *page,
+            ),
+            _ => bail!("fresh Writer capture variant"),
+        };
     ensure!(
         capture_ref.namespace == Namespace::Source
             && user.id == crate::writer::stage(user.exchange, "user")
             && user.id == source.turn
-            && user.id == capture.turn
+            && user.id == turn
             && user.role == Role::User
             && user.mode == Mode::Writer
             && user.outcome == Outcome::Interpreted
             && user.correction_of.is_none()
             && user.conversation == source.conversation
-            && user.conversation == capture.conversation
-            && source.document.document == capture.before.document
-            && page.checked_sub(1).is_some_and(
-                |index| capture.before.order.get(index as usize) == Some(&capture.before.page)
-            )
+            && user.conversation == conversation
+            && source.document.document == document
+            && selected_page
             && user.sources
                 == if attached {
-                    vec![capture.id, source.id]
+                    vec![capture_id, source.id]
                 } else {
-                    vec![capture.id]
+                    vec![capture_id]
                 },
         "fresh Writer capture correspondence"
     );

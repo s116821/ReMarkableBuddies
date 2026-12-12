@@ -92,6 +92,7 @@ impl DraftInput<'_> {
                 conversation: self.conversation,
                 image: media,
                 observation: self.source.clone(),
+                stock_page_order: None,
                 width,
                 height,
                 purpose: "writer-saved-source".into(),

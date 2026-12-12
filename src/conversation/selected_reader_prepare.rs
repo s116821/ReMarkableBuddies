@@ -23,6 +23,7 @@ enum Captured<'a> {
     Stock {
         observation: &'a SourceObservation,
         png: Vec<u8>,
+        page_order: Option<Vec<Uuid>>,
     },
 }
 
@@ -129,6 +130,7 @@ impl ResidentPrepared {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_stock_bound(
         store: &Store,
         accepted: &SelectionToken,
@@ -136,9 +138,13 @@ impl ResidentPrepared {
         binding: &SelectedBindingCandidate,
         operation: Uuid,
         timestamp: u64,
+        writer: Option<(String, Vec<Uuid>)>,
         reads: &mut SelectedReadBudget,
     ) -> Result<Self> {
         let (observation, png) = capture;
+        let (writer_request, page_order) = writer.map_or((None, None), |(request, order)| {
+            (Some(request), Some(order))
+        });
         let receipt = binding.receipt();
         ensure!(
             receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
@@ -159,11 +165,15 @@ impl ResidentPrepared {
         Self::build_bound(
             store,
             accepted,
-            Captured::Stock { observation, png },
+            Captured::Stock {
+                observation,
+                png,
+                page_order,
+            },
             binding,
             operation,
             timestamp,
-            None,
+            writer_request,
             reads,
         )
     }
@@ -338,10 +348,12 @@ impl ResidentPrepared {
             let envelope = Envelope {
                 envelope_version: FORMAT,
                 namespace,
-                domain_schema_version: if matches!(&record, Record::ResidentCapture(_)) {
-                    TEXT_SOURCE_SCHEMA
-                } else {
-                    SCHEMA
+                domain_schema_version: match &record {
+                    Record::ResidentCapture(_) => TEXT_SOURCE_SCHEMA,
+                    Record::Source(source) if source.stock_page_order.is_some() => {
+                        STOCK_PAGE_ORDER_SCHEMA
+                    }
+                    _ => SCHEMA,
                 },
                 record_id,
                 revision_id: id(&format!("{prefix}:revision:{record_id}")),
@@ -398,7 +410,11 @@ impl ResidentPrepared {
                 )
             }
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            Captured::Stock { observation, png } => {
+            Captured::Stock {
+                observation,
+                png,
+                page_order,
+            } => {
                 let original = Media {
                     sha256: crate::storage::digest(&png),
                     bytes: png.len() as u64,
@@ -413,9 +429,15 @@ impl ResidentPrepared {
                         turn: user,
                         image: original.clone(),
                         observation: observation.clone(),
+                        stock_page_order: page_order,
                         width: 1404,
                         height: 1872,
-                        purpose: "reader-saved-source".into(),
+                        purpose: if writer {
+                            "writer-saved-source"
+                        } else {
+                            "reader-saved-source"
+                        }
+                        .into(),
                         ordinal: 0,
                         parent: None,
                         parent_dimensions: None,
