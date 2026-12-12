@@ -1077,7 +1077,7 @@ fn run_owned_source<E: LLMEngine>(
         if source.guidance.is_some() {
             instruction.push_str(" Apply explicit_guidance within the requested source and task. Its instruction text is not note content.");
         }
-        if source.region.is_some() && prior.is_some() {
+        if source.region.is_some() && matches!(request, Request::Refine { .. }) {
             instruction
                 .push_str(" Leave the About label to Buddy. Do not include it in the note body.");
         }
