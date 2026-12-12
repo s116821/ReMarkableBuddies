@@ -196,8 +196,15 @@ fn open_bound(
                     "selected stock predecessor deletion changed"
                 );
             }
+            if let Some((claimed, _)) = &pin {
+                ensure!(
+                    *claimed == operation,
+                    "selected stock opening operation changed"
+                );
+                return policy.require_acquisition_time();
+            }
             let mut reads = policy.reads(ReaderPhase::Acquisition)?;
-            pin = Some(SelectedAdmission::with_gates(&gates, |store| {
+            let effect = SelectedAdmission::with_gates(&gates, |store| {
                 policy.verify_locked(store, reader, token, &mut reads)?;
                 policy.require_acquisition_time()?;
                 store_owner.pin_selected_effect(
@@ -206,7 +213,8 @@ fn open_bound(
                     &[catalog.scope(), preference.scope()],
                     &mut reads,
                 )
-            })?);
+            })?;
+            pin = Some((operation, effect));
             Ok(())
         },
     )?;
