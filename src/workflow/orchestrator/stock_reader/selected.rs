@@ -1059,7 +1059,7 @@ pub(crate) fn run_selected_stock_fixture(
             vec![unrelated, source_page, target],
         )
         .map_err(|error| anyhow::anyhow!("fixture facts: {error:?}"))?;
-        let binding = {
+        let (binding, fresh) = {
             let mut reads = policy.reads(ReaderPhase::Acquisition)?;
             let [catalog, preference] = policy.gates();
             SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
@@ -1071,30 +1071,36 @@ pub(crate) fn run_selected_stock_fixture(
                         candidate.receipt() == &receipt,
                         "fixture opened a different binding"
                     );
-                    Ok(candidate)
+                    Ok((candidate, false))
                 } else {
-                    reader.publish_stock_first_page_locked(
-                        store,
-                        snapshot,
-                        receipt,
-                        &[],
-                        &mut reads,
-                        &mut || Ok(()),
-                    )
+                    reader
+                        .publish_stock_first_page_locked(
+                            store,
+                            snapshot,
+                            receipt,
+                            &[],
+                            &mut reads,
+                            &mut || Ok(()),
+                        )
+                        .map(|binding| (binding, true))
                 }
-            })?
+            })
+            .context("open stock fixture conversation")?
         };
-        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
-        let [catalog, preference] = policy.gates();
-        SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
-            let token = binding.selection();
-            policy.verify_locked(store, &reader, token, &mut reads)?;
-            let (reused, _, _) = reader
-                .stock_successor_locked(store, token, &order, &mut reads)?
-                .context("same adjacent stock page ignored after unrelated order change")?;
-            assert_eq!(reused.binding_revision(), binding.binding_revision());
-            Ok(())
-        })?;
+        if fresh {
+            let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+            let [catalog, preference] = policy.gates();
+            SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
+                let token = binding.selection();
+                policy.verify_locked(store, &reader, token, &mut reads)?;
+                let (reused, _, _) = reader
+                    .stock_successor_locked(store, token, &order, &mut reads)?
+                    .context("same adjacent stock page ignored after unrelated order change")?;
+                assert_eq!(reused.binding_revision(), binding.binding_revision());
+                Ok(())
+            })
+            .context("reopen newly bound stock fixture page")?;
+        }
         let reused = Selection {
             facts: ReaderFacts::new(
                 PageKey {
@@ -1128,7 +1134,8 @@ pub(crate) fn run_selected_stock_fixture(
         &binding,
         &source,
         (png, false),
-    )?;
+    )
+    .context("prepare stock fixture request")?;
     let (reading, intent) = match recognize(
         &ledger,
         engine,
@@ -1137,7 +1144,9 @@ pub(crate) fn run_selected_stock_fixture(
         (&images, None, None),
         &mut || Ok(()),
         validate_handoff,
-    )? {
+    )
+    .context("recognize stock fixture question")?
+    {
         StockRecognition::Read(BoundAnalysis::Answer(reading), intent) => (reading, intent),
         StockRecognition::Failed(failure) => {
             assert!(failure.locally_owned_binding);
@@ -1157,9 +1166,12 @@ pub(crate) fn run_selected_stock_fixture(
         )?;
         let (pin, token) = attempt
             .selected_first_answer()?
-            .start_first_question(&binding, &display)?;
+            .start_first_question(&binding, &display)
+            .context("claim stock fixture question output")?;
         drop(pin);
-        attempt.accept_selected_first_question(token)?;
+        attempt
+            .accept_selected_first_question(token)
+            .context("admit staged stock fixture question")?;
     }
     let answer = compose_answer(
         &ledger,
@@ -1172,7 +1184,8 @@ pub(crate) fn run_selected_stock_fixture(
         provider.as_deref(),
         |tail| stage_reused && tail.is_ascii(),
         &mut || Ok(()),
-    )?;
+    )
+    .context("generate stock fixture answer")?;
     if stage_reused {
         if let StockAnswer::Generated { tail, notice: true } = &answer {
             assert_eq!(
@@ -1193,7 +1206,8 @@ pub(crate) fn run_selected_stock_fixture(
         )?;
         let (pin, pending) = attempt
             .selected_first_answer()?
-            .start_first_output(&binding, &prewrite)?;
+            .start_first_output(&binding, &prewrite)
+            .context("claim stock fixture answer output")?;
         drop(pin);
         let saved = SourceObservation {
             content_revision: Some(digest(b"modeled staged answer and old history")),
