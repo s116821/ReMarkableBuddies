@@ -6,13 +6,18 @@ use crate::{
     conversation::{
         evidence::{FollowupEvidence, FollowupRequestHead},
         receiving::{
-            answer::AnswerRefusal,
-            memory::research::{ResearchDirective, ResearchPolicy, ResearchRefusal},
+            answer::{self, AnswerRefusal, FollowupAttachments},
+            memory::research::{
+                ResearchDirective, ResearchOptions, ResearchPolicy, ResearchRefusal,
+            },
             FollowupMedia, FrozenRequestContext, ReceivingBudget, RequestSource,
         },
         resolution::SourceDirective,
     },
-    workflow::conversation_dispatch::followup_research::{self, ResearchRequest},
+    workflow::{
+        conversation_dispatch::followup_research::{self, ResearchRequest},
+        reader_attempt::Attempt,
+    },
 };
 use std::cell::{Cell, RefCell};
 
@@ -28,14 +33,122 @@ pub(crate) fn if_required<T>(
     let Some(dispatch) = local else {
         return Ok(None);
     };
+    if requires_lookup(policy, intent)? {
+        run(dispatch).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn requires_lookup(policy: ResearchPolicy, intent: Option<Intent>) -> Result<bool> {
     if policy == ResearchPolicy::Disabled {
-        return Ok(None);
+        return Ok(false);
     }
     match intent {
-        Some(Intent::NoRestriction) => run(dispatch).map(Some),
-        Some(Intent::NoInternet) => Ok(None),
+        Some(Intent::NoRestriction) => Ok(true),
+        Some(Intent::NoInternet) => Ok(false),
         Some(Intent::Unclear) | None => Err(RequestFailure(AttemptReason::UnclearRequest).into()),
     }
+}
+
+type SelectedMemory<'a> = (
+    &'a dyn crate::memory::Provider,
+    &'a crate::memory::Query,
+    &'a crate::memory::QueryResult,
+);
+
+pub(super) fn answer_selected(
+    ledger: &Ledger,
+    engine: &mut dyn LLMEngine,
+    attempt: &Attempt,
+    binding: &crate::conversation::SelectedBindingCandidate,
+    (question, preference): (&str, &PersonalizationSnapshot),
+    memory: Option<SelectedMemory<'_>>,
+    check_owner: &mut dyn FnMut() -> Result<()>,
+) -> Result<String> {
+    let selected = attempt.selected_first_answer()?;
+    let (policy, _) = selected.first_output_admission()?;
+    let owner = RefCell::new(check_owner);
+    let mut check = || {
+        attempt.model_progress()?;
+        (owner.borrow_mut())()
+    };
+    let mut confirm = || (owner.borrow_mut())();
+    check()?;
+    let context = selected.stock_research_context(binding, question)?;
+    let images = FollowupAttachments::acquire(
+        ledger,
+        &context,
+        true,
+        Some(KEYBOARD_MAX_CHARACTERS - format_answer_after_question("").len()),
+    )?;
+    let input = memory
+        .map(|(_, query, view)| {
+            let profile = policy
+                .config()
+                .memory
+                .profile
+                .context("selected memory profile absent")?;
+            Ok::<_, anyhow::Error>((profile, query, view))
+        })
+        .transpose()?;
+    let count = |text: &str| Ok(text.len());
+    let context = context.with_selected_stock_memory(input, followup_research::budget(), count)?;
+    let joined = memory.map(|(provider, _, view)| (provider, view));
+    let options = ResearchOptions {
+        now_ms: clock_ms()?,
+        max_queries: 4,
+        max_sources: 8,
+        max_evidence_bytes: 16 * 1024,
+    };
+    check()?;
+    let context = selected
+        .run_model_with_guard(
+            &mut check,
+            joined,
+            &mut confirm,
+            |progress, handoff, deadline| {
+                followup_research::lookup_required(
+                    context,
+                    policy.config(),
+                    &OrdinarySearch::for_installed_page(),
+                    options,
+                    deadline,
+                    progress,
+                    handoff,
+                )
+            },
+        )
+        .map_err(|error| {
+            if matches!(
+                error.downcast_ref::<ResearchRefusal>(),
+                Some(ResearchRefusal::Unavailable)
+            ) {
+                RequestFailure(AttemptReason::RequestFailed).into()
+            } else {
+                error
+            }
+        })?;
+    check()?;
+    let draft = selected.run_model_with_guard(
+        &mut check,
+        joined,
+        &mut confirm,
+        |progress, handoff, deadline| {
+            answer::answer_followup_guarded(
+                &context,
+                engine,
+                &images,
+                preference,
+                count,
+                &mut |_| progress(),
+                handoff,
+                deadline,
+            )
+        },
+    )?;
+    check()?;
+    answer::render_references(&draft)
 }
 
 pub(crate) fn prepare(

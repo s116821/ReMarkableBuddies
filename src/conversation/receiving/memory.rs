@@ -216,6 +216,43 @@ impl FrozenRequestContext {
                     if expected == admitted.index_key()),
             CompositionRefusal::IncompatibleRequest
         );
+        self.with_selected_memory_for_document(
+            admitted.index_key().document,
+            input,
+            budget,
+            token_count,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn with_selected_stock_memory(
+        self,
+        input: Option<(Uuid, &memory::Query, &memory::QueryResult)>,
+        budget: CombinedBudget,
+        token_count: impl Fn(&str) -> Result<usize>,
+    ) -> Result<FrozenSourceMemoryContext> {
+        let SourceAssociation::CapturedPage { source_record, .. } = &self.frame.source else {
+            return Err(CompositionRefusal::IncompatibleRequest.into());
+        };
+        let crate::conversation::Record::Source(image) = source_record.as_ref() else {
+            return Err(CompositionRefusal::IncompatibleRequest.into());
+        };
+        ensure!(
+            self.frame.scope == "selected-historical",
+            CompositionRefusal::IncompatibleRequest
+        );
+        let document = image.observation.document;
+        self.with_selected_memory_for_document(document, input, budget, token_count)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_selected_memory_for_document(
+        self,
+        document: Uuid,
+        input: Option<(Uuid, &memory::Query, &memory::QueryResult)>,
+        budget: CombinedBudget,
+        token_count: impl Fn(&str) -> Result<usize>,
+    ) -> Result<FrozenSourceMemoryContext> {
         let report = if let Some((profile, query, result)) = input {
             ensure!(
                 !profile.is_nil() && result.selected(),
@@ -226,7 +263,7 @@ impl FrozenRequestContext {
                 .map_err(|_| CompositionRefusal::InvalidMemoryOptions)?;
             ensure!(
                 self.request().text.as_deref() == Some(query.text.as_str())
-                    && query.document == Some(admitted.index_key().document),
+                    && query.document == Some(document),
                 CompositionRefusal::IncompatibleRequest
             );
             validate_result_data(result, profile, query)?;

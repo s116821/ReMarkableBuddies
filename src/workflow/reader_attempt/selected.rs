@@ -1066,6 +1066,53 @@ impl Selected {
         Ok(result)
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn stock_research_context(
+        &self,
+        opening: &crate::conversation::SelectedBindingCandidate,
+        question: &str,
+    ) -> Result<crate::conversation::receiving::FrozenRequestContext> {
+        anyhow::ensure!(
+            self.stock && self.model_stage.get() == 1,
+            "stock research requires a fresh stock interpretation"
+        );
+        let (policy, admission) = self.first_output_admission()?;
+        let mut reads = policy.reads(ReaderPhase::Result)?;
+        let [catalog, preference] = policy.gates();
+        let (request, records, media) =
+            SelectedAdmission::with_gates(&[admission, catalog, preference], |store| {
+                let snapshot =
+                    policy.verify_snapshot_locked(store, admission, &self.token, &mut reads)?;
+                let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                let receipt = opening.receipt();
+                let binding = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+                let request = self.project_user(&projection)?;
+                anyhow::ensure!(
+                    request.conversation == receipt.conversation
+                        && request.text.as_deref() == Some(question)
+                        && request.outcome == Outcome::Interpreted
+                        && request.sources == [self.capture]
+                        && projection
+                            .current_reference(Namespace::Conversation, binding)?
+                            .revision_id
+                            == opening.binding_revision(),
+                    "stock research request or binding changed"
+                );
+                Ok((
+                    request,
+                    projection.inspect(receipt.conversation)?,
+                    snapshot.transaction.selected.media,
+                ))
+            })?;
+        Ledger::selected_stock_research_context(
+            &request,
+            self.capture,
+            opening.receipt(),
+            records,
+            &media,
+        )
+    }
+
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn execute_model(
         &self,
@@ -1084,57 +1131,95 @@ impl Selected {
         memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
         check_handoff: &mut dyn FnMut() -> Result<()>,
     ) -> Result<String> {
+        if self.resident.is_none() {
+            return engine.execute_with_progress(progress);
+        }
+        self.run_model_with_guard(
+            progress,
+            memory,
+            check_handoff,
+            |progress, handoff, deadline| engine.execute_with_deadline(progress, handoff, deadline),
+        )
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::workflow) fn run_model_with_guard<T>(
+        &self,
+        progress: &mut dyn FnMut() -> Result<()>,
+        memory: ReaderMemory<'_>,
+        check_handoff: &mut dyn FnMut() -> Result<()>,
+        run: impl FnOnce(
+            &mut dyn FnMut() -> Result<()>,
+            &mut crate::llm::ModelHandoff<'_>,
+            std::time::Instant,
+        ) -> Result<T>,
+    ) -> Result<T> {
         #[cfg(target_os = "linux")]
         anyhow::ensure!(
             self.research.is_none(),
             "Selected Reader research requires named model stages"
         );
-        let Some(policy) = &self.resident else {
-            return engine.execute_with_progress(progress);
-        };
+        let policy = self
+            .resident
+            .as_ref()
+            .context("selected Reader policy absent")?;
         let stage = self.model_stage.get();
         anyhow::ensure!(stage < 3, "selected Reader model allowance consumed");
         let starts_recognition = stage == 0;
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let starts_recognition = starts_recognition && self.bound_question.is_none();
         let mut submitted = false;
-        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        let progress_failed = std::cell::Cell::new(false);
-        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        let progress = &mut || progress().inspect_err(|_| progress_failed.set(true));
-        let result = engine.execute_with_deadline(
-            progress,
+        let mut guard_error = None;
+        let guarded_progress = &mut || match progress() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                guard_error.get_or_insert(error);
+                anyhow::bail!("selected Reader progress refused")
+            }
+        };
+        let mut handoff_error = None;
+        let result = run(
+            guarded_progress,
             &mut |submit| {
-                anyhow::ensure!(
-                    self.model_stage.get() == stage,
-                    "selected Reader handoff already consumed"
-                );
-                self.model_stage.set(stage + 1);
-                let mut submit_once = || {
-                    anyhow::ensure!(!submitted, "selected Reader model already submitted");
-                    if starts_recognition {
-                        policy.require_acquisition_time()?;
-                    }
+                let admitted = (|| {
                     anyhow::ensure!(
-                        std::time::Instant::now() < policy.deadline(),
-                        "Reader request expired"
+                        self.model_stage.get() == stage,
+                        "selected Reader handoff already consumed"
                     );
-                    check_handoff()?;
-                    policy.start_model_wait()?;
-                    submit()?;
-                    submitted = true;
-                    Ok(())
-                };
-                self.with_model_handoff(policy, memory, &mut submit_once)
+                    self.model_stage.set(stage + 1);
+                    let mut submit_once = || {
+                        anyhow::ensure!(!submitted, "selected Reader model already submitted");
+                        if starts_recognition {
+                            policy.require_acquisition_time()?;
+                        }
+                        anyhow::ensure!(
+                            std::time::Instant::now() < policy.deadline(),
+                            "Reader request expired"
+                        );
+                        check_handoff()?;
+                        policy.start_model_wait()?;
+                        submit()?;
+                        submitted = true;
+                        Ok(())
+                    };
+                    self.with_model_handoff(policy, memory, &mut submit_once)
+                })();
+                if let Err(error) = admitted {
+                    handoff_error.get_or_insert(error);
+                    anyhow::bail!("selected Reader handoff refused");
+                }
+                Ok(())
             },
             policy.deadline(),
         );
+        // Research and answer composition sanitize transport errors. Keep
+        // the actual cancellation or custody refusal from the joined guard.
+        if let Some(error) = guard_error.or(handoff_error) {
+            return Err(error);
+        }
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let result = result.map_err(|error| {
-            if (self.bound_question.is_some() || (self.stock && stage < 2))
-                && submitted
-                && !progress_failed.get()
-            {
+            if (self.bound_question.is_some() || self.stock) && submitted {
                 policy.finish_model_wait();
                 crate::workflow::selected_resident_reader::feedback::RequestFailure::after_handoff(
                     &error,
