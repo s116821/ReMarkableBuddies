@@ -3116,13 +3116,14 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
     })?;
     use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as SdkUuid};
     let sdk = |id: Uuid| SdkUuid::parse(&id.to_string()).unwrap();
-    let other = Uuid::new_v4();
+    let added_pages = (0..16).map(|_| Uuid::new_v4()).collect::<Vec<_>>();
+    let grown = [source, answer]
+        .into_iter()
+        .chain(added_pages.iter().copied())
+        .collect();
+    let moved = added_pages.into_iter().chain([source, answer]).collect();
     let mut expected_notes = 0;
-    for (order, page) in [
-        (vec![source, answer], 1),
-        (vec![source, answer, other], 1),
-        (vec![other, source, answer], 2),
-    ] {
+    for (order, page) in [(vec![source, answer], 1), (grown, 1), (moved, 17)] {
         let facts = ReaderFacts::new(
             PageKey {
                 document: sdk(document),

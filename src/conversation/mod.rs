@@ -1386,7 +1386,7 @@ impl Ledger {
                 source.purpose == "writer-saved-source"
                     && source.observation.evidence_procedure == settlement::STOCK_READER_ORIGIN
                     && source.observation.capability_revision == settlement::STOCK_READER_ORIGIN
-                    && order.len() <= 17
+                    && order.len() <= remarkable_open_sdk::native_adapter::MAX_PAGES
                     && order.contains(&source.observation.page)
                     && order.iter().all(|page| !page.is_nil())
                     && order.iter().collect::<BTreeSet<_>>().len() == order.len()
