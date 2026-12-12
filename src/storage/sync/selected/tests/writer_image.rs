@@ -3560,8 +3560,8 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             "derive one mask per circled request, including on the same source again"
         );
         assert_eq!(
-            (written.conversation, written.exchange, written.outcome),
-            (conversation, operation, Outcome::Generated)
+            (written.conversation, written.exchange, &written.outcome),
+            (conversation, operation, &Outcome::Generated)
         );
         let source_image = if circled { &masked } else { &original };
         assert_eq!(
