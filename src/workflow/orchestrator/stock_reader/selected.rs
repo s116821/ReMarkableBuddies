@@ -187,6 +187,7 @@ fn open_bound(
         None
     };
     let mut pin = None;
+    notebook.check_captured_pdf(captured)?;
     let (mut input, selection, operation) = notebook.open_admitted(
         captured,
         input,
@@ -223,12 +224,13 @@ fn open_bound(
             Ok(())
         },
     )?;
+    notebook.check_captured_pdf(captured)?;
     let observation = SourceObservation {
         document: source.document(),
         page: source.page(),
         session: source.session.clone(),
         visit: source.visit.clone(),
-        content_revision: Some(digest(&captured.scene)),
+        content_revision: Some(captured.revision()?),
         order_revision: Some(digest(&serde_json::to_vec(&source.order())?)),
         capability_revision: PROCEDURE.into(),
         evidence_procedure: PROCEDURE.into(),
@@ -1348,6 +1350,7 @@ pub(crate) fn run_selected_stock_fixture(
             session: "fixture-stock-reopened-session".into(),
             visit: "fixture-stock-reopened-visit".into(),
             template: "Blank".into(),
+            pdf: None,
         };
         (binding, reused)
     };

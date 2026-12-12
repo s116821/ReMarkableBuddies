@@ -78,6 +78,72 @@ pub(crate) fn render_stock_notebook_page(
     Ok(image)
 }
 
+/// Candidate geometry is limited to the full-screen PDF box measured on RM1.
+#[cfg(feature = "stock-pdf-qualification")]
+pub(crate) fn render_stock_pdf_page(
+    pdf: &[u8],
+    count: usize,
+    index: usize,
+    scene: &[u8],
+) -> Result<Vec<u8>> {
+    use hayro::{
+        hayro_interpret::InterpreterSettings,
+        hayro_syntax::{page::Rotation, Pdf},
+        vello_cpu::color::palette::css::WHITE,
+        PixmapSettings, RenderCache, RenderSettings,
+    };
+
+    let (scene, height) = saved_scene(scene)?;
+    ensure!(
+        height == DEFAULT_HEIGHT,
+        "Saved PDF ink exceeds the portrait page"
+    );
+    let pdf = Pdf::new(pdf.to_vec()).map_err(|_| anyhow::anyhow!("Unreadable original PDF"))?;
+    ensure!(
+        pdf.pages().len() == count,
+        "Original PDF page count changed"
+    );
+    let page = pdf
+        .pages()
+        .get(index)
+        .context("Original PDF page is missing")?;
+    let media = page.media_box();
+    let crop = page.crop_box();
+    ensure!(
+        matches!(page.rotation(), Rotation::None)
+            && !page.raw().contains_key(b"UserUnit")
+            && [media.x0, media.y0, media.x1, media.y1] == [0.0, 0.0, 468.0, 624.0]
+            && [crop.x0, crop.y0, crop.x1, crop.y1] == [0.0, 0.0, 468.0, 624.0],
+        "Unsupported stock PDF page geometry"
+    );
+    let raster = hayro::render(
+        page,
+        &RenderCache::new(),
+        &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &PixmapSettings {
+            x_scale: 3.0,
+            y_scale: 3.0,
+            bg_color: WHITE,
+        },
+    );
+    let paper = BackgroundImage {
+        width: DEFAULT_WIDTH,
+        height,
+        rgba: raster.data_as_u8_slice().to_vec(),
+    };
+    let image = remarkable_rm::render_page_with_background(
+        &scene,
+        RenderOptions {
+            width: DEFAULT_WIDTH,
+            height,
+        },
+        Some(&paper),
+    )?;
+    ensure!(image.len() <= MAX_PNG, "Saved PDF PNG budget exceeded");
+    Ok(image)
+}
+
 #[derive(Default)]
 pub(crate) struct NotebookRaster {
     originals: Vec<(Uuid, Vec<u8>)>,

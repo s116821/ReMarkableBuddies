@@ -118,7 +118,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                 )
             },
             |input| {
-                self.open_stock_conversation(notebook, (&source, scene.as_deref()), input, deadline)
+                self.open_stock_conversation(
+                    notebook,
+                    (&source, scene.as_deref(), None),
+                    input,
+                    deadline,
+                )
             },
         )?;
         let Some((mut output, text)) = layout else {
@@ -168,7 +173,11 @@ impl<M: LLMEngine> Orchestrator<M> {
     fn open_stock_conversation(
         &mut self,
         notebook: &Notebook,
-        (source, scene): (&Selection, Option<&[u8]>),
+        (source, scene, capture): (
+            &Selection,
+            Option<&[u8]>,
+            Option<&crate::device::stock_reader::CapturedSource>,
+        ),
         input: RequestInput,
         deadline: Instant,
     ) -> Result<OpenedStockConversation> {
@@ -206,6 +215,9 @@ impl<M: LLMEngine> Orchestrator<M> {
         } else {
             None
         };
+        if let Some(capture) = capture {
+            notebook.check_captured_pdf(capture)?;
+        }
         let (input, opened, operation) = notebook.open(
             (source, scene),
             input,
@@ -214,13 +226,19 @@ impl<M: LLMEngine> Orchestrator<M> {
             deadline,
             &mut || self.workflow.check_request_progress(),
         )?;
+        if let Some(capture) = capture {
+            notebook.check_captured_pdf(capture)?;
+        }
         let initial_scene = notebook.scene(&opened)?;
         let source_observation = SourceObservation {
             document: source.document(),
             page: source.page(),
             session: source.session.clone(),
             visit: source.visit.clone(),
-            content_revision: scene.map(digest),
+            content_revision: capture
+                .map(|source| source.revision())
+                .transpose()?
+                .or_else(|| scene.map(digest)),
             order_revision: Some(digest(&serde_json::to_vec(&order)?)),
             capability_revision: PROCEDURE.into(),
             evidence_procedure: PROCEDURE.into(),
@@ -307,7 +325,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             initial_scene,
             insertion,
             source: mut source_observation,
-        } = self.open_stock_conversation(notebook, (source, Some(scene)), input, deadline)?;
+        } = self.open_stock_conversation(
+            notebook,
+            (source, Some(scene), Some(&captured)),
+            input,
+            deadline,
+        )?;
         let inserted = insertion.is_some();
         let history = if let Some(binding) = &existing_binding {
             let prior = self.ledger.inspect(conversation, false)?;
@@ -1064,6 +1087,27 @@ fn stock_source_images(
         workflow::resident_source::original_pdf::saved_notebook::with_stock_template,
     };
     let scene = &captured.scene;
+    #[cfg(feature = "stock-pdf-qualification")]
+    if let Some(pdf) = &captured.pdf {
+        ensure!(Instant::now() < deadline, "Stock PDF request expired");
+        progress()?;
+        let layout = captured
+            .selection
+            .pdf
+            .as_ref()
+            .context("Missing captured PDF layout")?;
+        let index = layout.index.context("Missing original PDF index")?;
+        let png = crate::retrieval::notebook::saved_render::render_stock_pdf_page(
+            pdf,
+            layout.count,
+            index,
+            scene,
+        )?;
+        progress()?;
+        ensure!(Instant::now() < deadline, "Stock PDF request expired");
+        let views = Screenshot::reader_images_from_owned_png(&png)?;
+        return Ok((StockSourceImages { png, views }, Some(captured.revision()?)));
+    }
     let template = &captured.selection.template;
     if template == "Blank" {
         return Ok((StockSourceImages::from_blank(scene)?, None));
@@ -2350,6 +2394,148 @@ LastOpen=@ByteArray({document})
         result.and(fs::remove_dir_all(root).map_err(Into::into))
     }
 
+    #[cfg(feature = "stock-pdf-qualification")]
+    #[test]
+    fn stock_pdf_capture_sends_redirected_print_and_saved_ink_together() -> Result<()> {
+        use serde_json::json;
+        use std::fs;
+
+        #[derive(Default)]
+        struct Recognition(Vec<String>);
+        impl LLMEngine for Recognition {
+            fn add_text_content(&mut self, _: &str) {}
+            fn add_image_content(&mut self, image: &str) {
+                self.0.push(image.into());
+            }
+            fn clear_content(&mut self) {
+                self.0.clear();
+            }
+            fn execute(&mut self) -> Result<String> {
+                panic!("offline fixture only records recognition inputs");
+            }
+        }
+
+        let pdf = include_bytes!("../../../tests/fixtures/stock-pdf/page-turn.pdf");
+        let ink = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
+        let document = Uuid::new_v4();
+        let source = Uuid::new_v4();
+        let neighbor = Uuid::new_v4();
+        let root = std::env::temp_dir().join(format!("stock-pdf-reader-{document}"));
+        fs::create_dir_all(root.join(document.to_string()))?;
+        let result = (|| -> Result<()> {
+            let notebook = Notebook::fixture(root.clone());
+            let content_path = root.join(format!("{document}.content"));
+            let metadata_path = root.join(format!("{document}.metadata"));
+            let pdf_path = root.join(format!("{document}.pdf"));
+            let scene_path = root.join(format!("{document}/{source}.rm"));
+            fs::write(
+                root.join("xochitl.conf"),
+                format!("[General]\nLastOpen=@ByteArray({document})\n"),
+            )?;
+            fs::write(
+                &metadata_path,
+                br#"{"type":"DocumentType","lastOpenedPage":0}"#,
+            )?;
+            let mut content = json!({
+                "fileType": "pdf", "orientation": "portrait", "zoomMode": "bestFit",
+                "cPages": {
+                    "original": {"value": 2},
+                    "lastOpened": {"value": source, "timestamp": "1:2"},
+                    "pages": [
+                        {"id": source, "idx": {"value": "a"}, "redir": {"value": 1}},
+                        {"id": neighbor, "idx": {"value": "b"}, "template": {"value": "Blank"}}
+                    ]
+                }
+            });
+            fs::write(&content_path, serde_json::to_vec(&content)?)?;
+            fs::write(&pdf_path, pdf)?;
+            fs::write(&scene_path, ink)?;
+            let capture = notebook.read_saved_capture("17:2")?;
+            assert_eq!(capture.selection.page(), source);
+            assert_eq!(capture.selection.order(), [source, neighbor]);
+            assert_eq!(
+                capture
+                    .selection
+                    .pdf
+                    .as_ref()
+                    .and_then(|layout| layout.index),
+                Some(1)
+            );
+            notebook.check_captured_pdf(&capture)?;
+
+            let (images, revision) = stock_source_images(
+                &capture,
+                Instant::now() + Duration::from_secs(10),
+                &mut || Ok(()),
+            )?;
+            assert_eq!(revision, Some(capture.revision()?));
+            let composite = image::load_from_memory(&images.png)?.into_rgba8();
+            let ink_only =
+                crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(ink, 1872)?;
+            assert_eq!(composite.dimensions(), (1404, 1872));
+            assert_eq!(ink_only.get_pixel(1068, 1404).0, [255; 4]);
+            assert_eq!(composite.get_pixel(1068, 1404).0, [0, 0, 0, 255]);
+            assert!(
+                composite.pixels().zip(ink_only.pixels()).enumerate().any(
+                    |(i, (combined, ink))| {
+                        let (x, y) = (i % 1404, i / 1404);
+                        (510..900).contains(&x)
+                            && (350..800).contains(&y)
+                            && combined == ink
+                            && ink[0] < 150
+                    }
+                ),
+                "saved ink should survive in an unprinted region"
+            );
+
+            let payload = images
+                .views
+                .iter()
+                .map(|part| STANDARD.encode(part))
+                .collect::<Vec<_>>();
+            let mut recognition = Recognition::default();
+            stock_recognition_inputs(&mut recognition, &payload, None, None, None)?;
+            assert_eq!(recognition.0, payload);
+            assert!(!payload.is_empty());
+            assert_eq!(fs::read(&pdf_path)?, pdf);
+            assert_eq!(fs::read(&scene_path)?, ink);
+
+            let mut rotated = lopdf::Document::load_mem(pdf)?;
+            let page_id = rotated.get_pages()[&2];
+            rotated
+                .get_object_mut(page_id)?
+                .as_dict_mut()?
+                .set("Rotate", 90);
+            let mut rotated_pdf = Vec::new();
+            rotated.save_to(&mut rotated_pdf)?;
+            fs::write(&pdf_path, rotated_pdf)?;
+            let unsupported = notebook.read_saved_capture("17:2")?;
+            assert_eq!(
+                stock_source_images(
+                    &unsupported,
+                    Instant::now() + Duration::from_secs(10),
+                    &mut || Ok(())
+                )
+                .err()
+                .context("rotated original accepted")?
+                .to_string(),
+                "Unsupported stock PDF page geometry"
+            );
+
+            content["zoomMode"] = json!("customFit");
+            fs::write(&content_path, serde_json::to_vec(&content)?)?;
+            assert!(notebook.read_saved_capture("17:2").is_err());
+            content["zoomMode"] = json!("bestFit");
+            content["cPages"]["pages"][1]["redir"] = json!({"value": 1});
+            fs::write(&content_path, serde_json::to_vec(&content)?)?;
+            assert!(notebook.read_saved_capture("17:2").is_err());
+            fs::write(&pdf_path, b"changed")?;
+            assert!(notebook.check_captured_pdf(&capture).is_err());
+            Ok(())
+        })();
+        result.and(fs::remove_dir_all(root).map_err(Into::into))
+    }
+
     #[test]
     fn stock_recognition_submits_before_the_optional_heading() {
         use crate::llm::{ModelHandoff, ProviderRefused};
@@ -2438,8 +2624,10 @@ LastOpen=@ByteArray({document})
                 session: "test".into(),
                 visit: "visit".into(),
                 template: "Blank".into(),
+                pdf: None,
             },
             scene,
+            pdf: None,
         };
         for fresh in [true, false] {
             let mut shown = 0;
@@ -2477,6 +2665,7 @@ LastOpen=@ByteArray({document})
                 session: "session".into(),
                 visit: "visit".into(),
                 template: "Blank".into(),
+                pdf: None,
             })
         };
         let source = selection(vec![origin.page])?;
@@ -2542,6 +2731,7 @@ LastOpen=@ByteArray({document})
             session: "stock-blank-session".into(),
             visit: "stock-blank-visit".into(),
             template: "Blank".into(),
+            pdf: None,
         };
         let path = std::env::temp_dir().join(format!("stock-blank-start-{}", Uuid::new_v4()));
         let result = (|| {

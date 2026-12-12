@@ -25,6 +25,7 @@ use std::{
 
 const ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const SETTINGS: &str = "/home/root/.config/remarkable/xochitl.conf";
+const PDF_LIMIT: usize = 8 * 1024 * 1024;
 const SCENE_LIMIT: usize = 16 * 1024 * 1024;
 pub(crate) use crate::conversation::{
     STOCK_READER_ORIGIN as PROCEDURE, STOCK_READER_READBACK as SAVE_PROCEDURE,
@@ -36,6 +37,54 @@ pub(crate) struct Selection {
     pub(crate) session: String,
     pub(crate) visit: String,
     pub(crate) template: String,
+    pub(crate) pdf: Option<PdfLayout>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PdfLayout {
+    pub(crate) count: usize,
+    pub(crate) index: Option<usize>,
+    redirects: Vec<(String, u64)>,
+}
+
+impl PdfLayout {
+    fn read(
+        page: &str,
+        order: &[native_page::OrderedPage],
+        content: &serde_json::Value,
+    ) -> Result<Self> {
+        let count = content["cPages"]["original"]["value"]
+            .as_u64()
+            .filter(|count| (1..=256).contains(count))
+            .context("Invalid original PDF page count")? as usize;
+        ensure!(
+            content["transform"].is_null()
+                || content["transform"]
+                    == serde_json::json!({
+                        "m11": 1, "m12": 0, "m13": 0, "m21": 0, "m22": 1, "m23": 0,
+                        "m31": 0, "m32": 0, "m33": 1
+                    }),
+            "Unsupported stock PDF view transform"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let redirects = order
+            .iter()
+            .filter_map(|row| row.redirect.map(|index| (row.id.clone(), index)))
+            .collect::<Vec<_>>();
+        ensure!(
+            redirects.iter().all(|(_, index)| seen.insert(*index)),
+            "Ambiguous original PDF redirects"
+        );
+        let index = redirects
+            .iter()
+            .find(|(id, _)| id == page)
+            .map(|(_, index)| *index as usize);
+        Ok(Self {
+            count,
+            index,
+            redirects,
+        })
+    }
 }
 
 impl Selection {
@@ -45,17 +94,16 @@ impl Selection {
             "Saved notebook page and index disagree"
         );
         let id = |value: &str| SdkUuid::parse(value).context("Invalid saved page identity");
-        ensure!(
-            saved.order.iter().all(|entry| entry.redirect.is_none()),
-            "Only ordinary notebook pages are supported"
-        );
         Ok(PageKey {
             document: id(&saved.owner.document)?,
             page: id(&saved.owner.page)?,
         })
     }
 
-    fn from_saved(saved: NavigationMetadata, template: String) -> Result<Self> {
+    fn from_saved(
+        saved: NavigationMetadata,
+        (template, pdf): (String, Option<PdfLayout>),
+    ) -> Result<Self> {
         let page = Self::page_key(&saved)?;
         let order = saved
             .order
@@ -67,6 +115,7 @@ impl Selection {
             session: saved.owner.session,
             visit: saved.owner.visit,
             template,
+            pdf,
         })
     }
 
@@ -98,6 +147,28 @@ impl Selection {
 pub(crate) struct CapturedSource {
     pub(crate) selection: Selection,
     pub(crate) scene: Vec<u8>,
+    pub(crate) pdf: Option<Vec<u8>>,
+}
+
+impl CapturedSource {
+    pub(crate) fn revision(&self) -> Result<String> {
+        let ink = digest(&self.scene);
+        let Some(bytes) = &self.pdf else {
+            return Ok(ink);
+        };
+        let index = self
+            .selection
+            .pdf
+            .as_ref()
+            .and_then(|layout| layout.index)
+            .context("Missing captured PDF redirect")?;
+        Ok(digest(&serde_json::to_vec(&(
+            "stock-pdf-source-v1",
+            index,
+            digest(bytes),
+            ink,
+        ))?))
+    }
 }
 
 pub(crate) struct Notebook {
@@ -213,7 +284,8 @@ impl Notebook {
                 session,
                 read,
                 |saved, meta, content| {
-                    template = Some(self.stock_template(&saved.owner.page, meta, content)?);
+                    template =
+                        Some(self.stock_page(&saved.owner.page, &saved.order, meta, content)?);
                     Ok(())
                 },
             )?;
@@ -229,17 +301,21 @@ impl Notebook {
         Ok((Selection::from_saved(saved.0, saved.1)?, result))
     }
 
-    fn stock_template(
+    fn stock_page(
         &self,
         page: &str,
+        order: &[native_page::OrderedPage],
         meta: &serde_json::Value,
         content: &serde_json::Value,
-    ) -> Result<String> {
+    ) -> Result<(String, Option<PdfLayout>)> {
+        let is_pdf = cfg!(feature = "stock-pdf-qualification")
+            && self.usage == NotebookUse::PageGesture
+            && content["fileType"] == "pdf";
         ensure!(
             meta["type"] == "DocumentType"
                 && meta["deleted"] != true
                 && meta["parent"] != "trash"
-                && content["fileType"] == "notebook",
+                && (content["fileType"] == "notebook" || is_pdf),
             "Stock Reader requires an active notebook"
         );
         if self.usage == NotebookUse::PageGesture {
@@ -247,6 +323,18 @@ impl Notebook {
                 content["orientation"] == "portrait" && content["zoomMode"] == "bestFit",
                 "Stock Reader requires a portrait best-fit notebook page"
             );
+        }
+        let pdf = if is_pdf {
+            Some(PdfLayout::read(page, order, content)?)
+        } else {
+            ensure!(
+                order.iter().all(|row| row.redirect.is_none()),
+                "Notebook has PDF redirects"
+            );
+            None
+        };
+        if pdf.as_ref().is_some_and(|pdf| pdf.index.is_some()) {
+            return Ok(("Blank".into(), pdf));
         }
         let template = content["cPages"]["pages"]
             .as_array()
@@ -258,7 +346,7 @@ impl Notebook {
             .and_then(|row| row["template"]["value"].as_str())
             .filter(|stem| !stem.trim().is_empty() && stem.len() < 128)
             .context("Stock Reader requires an explicit notebook template")?;
-        Ok(template.to_owned())
+        Ok((template.to_owned(), pdf))
     }
 
     /// Verify the original output's saved identity independently of selection.
@@ -275,12 +363,12 @@ impl Notebook {
         )?;
         let order = native_page::ordered_pages(&content)?;
         ensure!(
-            order.iter().all(|entry| entry.redirect.is_none())
-                && order
-                    .iter()
-                    .map(|entry| SdkUuid::parse(&entry.id))
-                    .eq(target.facts.order().iter().copied().map(Some),)
-                && self.stock_template(&page, &metadata, &content)? == target.template,
+            order
+                .iter()
+                .map(|entry| SdkUuid::parse(&entry.id))
+                .eq(target.facts.order().iter().copied().map(Some),)
+                && self.stock_page(&page, &order, &metadata, &content)?
+                    == (target.template.clone(), target.pdf.clone()),
             "Submitted stock notebook page changed"
         );
         Ok(())
@@ -333,7 +421,12 @@ impl Notebook {
                         && saved.owner.page == page
                         && saved.owner.visit == visit
                     {
-                        template = Some(self.stock_template(&saved.owner.page, meta, content)?);
+                        template = Some(self.stock_page(
+                            &saved.owner.page,
+                            &saved.order,
+                            meta,
+                            content,
+                        )?);
                     }
                     Ok(())
                 },
@@ -379,8 +472,17 @@ impl Notebook {
         input.require_quiet()?;
         let proc_root = Path::new("/proc");
         let session = native_page::xochitl_session(proc_root)?;
-        let (selection, scene) =
-            self.read_between_selection_samples(session.clone(), read_stock_metadata, |source| {
+        let captured = self.read_saved_capture(&session)?;
+        self.check_session(&session)?;
+        input.require_quiet()?;
+        Ok(captured)
+    }
+
+    pub(crate) fn read_saved_capture(&self, session: &str) -> Result<CapturedSource> {
+        let (selection, (scene, pdf)) = self.read_between_selection_samples(
+            session.to_owned(),
+            read_stock_metadata,
+            |source| {
                 let scene = self
                     .read_scene(Selection::page_key(source)?)?
                     .context("Saved source scene unavailable")?;
@@ -388,15 +490,24 @@ impl Notebook {
                     native_text::recognizes_ink_only(&scene)?,
                     "Saved source contains managed text"
                 );
-                ensure!(
-                    native_page::xochitl_session(proc_root)? == session,
-                    "Stock notebook session changed"
-                );
-                Ok(scene)
-            })?;
-        self.check_session(&session)?;
-        input.require_quiet()?;
-        Ok(CapturedSource { selection, scene })
+                let pdf = source
+                    .order
+                    .iter()
+                    .any(|row| row.id == source.owner.page && row.redirect.is_some())
+                    .then(|| self.pdf_bytes(&source.owner.document))
+                    .transpose()?;
+                Ok((scene, pdf))
+            },
+        )?;
+        ensure!(
+            selection.pdf.is_none() || pdf.is_some(),
+            "Stock PDF source lacks an original redirect"
+        );
+        Ok(CapturedSource {
+            selection,
+            scene,
+            pdf,
+        })
     }
 
     pub(crate) fn observe_blank_start(
@@ -405,6 +516,10 @@ impl Notebook {
     ) -> Result<(Selection, Option<Vec<u8>>)> {
         input.require_quiet()?;
         let source = self.select()?;
+        ensure!(
+            source.pdf.is_none(),
+            "Stock blank-start requires a notebook"
+        );
         let scene = self.scene(&source)?;
         ensure!(
             self.select()? == source && self.scene(&source)? == scene,
@@ -444,18 +559,21 @@ impl Notebook {
 
     pub(crate) fn confirms_page_deleted(&self, source: &Selection, page: Uuid) -> Result<bool> {
         let mut deleted = false;
+        let mut layout = None;
         let saved = native_page::observed_navigation_with(
             &self.root,
             &self.settings,
             source.session.clone(),
             &mut read_stock_metadata,
             |saved, meta, content| {
-                deleted = self.stock_template(&saved.owner.page, meta, content)? == source.template
-                    && native_page::page_marked_deleted(content, page)?;
+                layout = Some(self.stock_page(&saved.owner.page, &saved.order, meta, content)?);
+                deleted = native_page::page_marked_deleted(content, page)?;
                 Ok(())
             },
         )?;
-        Ok(deleted && Selection::from_saved(saved, source.template.clone())? == *source)
+        Ok(deleted
+            && Selection::from_saved(saved, layout.context("Saved source layout unavailable")?)?
+                == *source)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -580,7 +698,36 @@ impl Notebook {
                     .any(|pair| pair == [source.facts.page().page, target]),
             "Stock navigation did not select the requested adjacent page"
         );
+        match (&source.pdf, &opened.pdf) {
+            (None, None) => {}
+            (Some(before), Some(after)) => ensure!(
+                after.index.is_none()
+                    && before.count == after.count
+                    && before.redirects == after.redirects,
+                "Stock PDF redirects or destination changed"
+            ),
+            _ => anyhow::bail!("Stock document kind changed"),
+        }
         Ok((input, opened, operation))
+    }
+
+    fn pdf_bytes(&self, document: &str) -> Result<Vec<u8>> {
+        regular(&self.root.join(format!("{document}.pdf")), PDF_LIMIT)
+    }
+
+    pub(crate) fn check_captured_pdf(&self, captured: &CapturedSource) -> Result<()> {
+        if let Some(bytes) = &captured.pdf {
+            let document = captured.selection.document().to_string();
+            ensure!(
+                self.pdf_bytes(&document)? == *bytes,
+                "Original stock PDF changed"
+            );
+            ensure!(
+                self.scene(&captured.selection)?.as_deref() == Some(captured.scene.as_slice()),
+                "Original stock PDF ink changed"
+            );
+        }
+        Ok(())
     }
 }
 
