@@ -54,14 +54,23 @@ impl<M: LLMEngine> Orchestrator<M> {
         config: &Config,
         local: Option<&super::Dispatch<'_>>,
     ) -> Result<()> {
-        ensure!(config.reader_enabled(), "Stock notebook Reader is disabled");
+        ensure!(
+            config.reader_enabled()
+                || local.is_some_and(|dispatch| dispatch.shared_source_writer_enabled()),
+            "Stock notebook input requires Reader or an enabled local Writer"
+        );
         if config.handwriting.enabled {
             self.set_local_handwriting(
                 local.context("Stock Reader handwriting requires ordinary local dispatch")?,
             )?;
         }
         let notebook = Notebook::installed()?;
-        log::info!("RM2 stock notebook Reader ready");
+        let role = if config.reader_enabled() {
+            "Reader"
+        } else {
+            "Writer"
+        };
+        log::info!("RM2 stock notebook {role} ready");
         loop {
             let _run = crate::measurement::Run::new();
             let released = self.workflow.wait_for_stock_reader(true)?;
@@ -75,7 +84,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
             };
             if let Err(err) = result {
-                log::warn!("Stock notebook Reader stopped this request: {err:#}");
+                log::warn!("Stock notebook {role} stopped this request: {err:#}");
                 self.workflow.check_request_progress()?;
             }
         }
@@ -366,8 +375,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         let expected_root = self
             .ledger
             .expected(Namespace::Conversation, conversation)?;
-        // In combined mode one recognition call selects the module before it
-        // saves a user turn. The Reader route already contains its reading.
+        // With Writer enabled one recognition call routes the request. Its
+        // Reader result already contains the exact handwritten question.
         let shared_writer = local.filter(|dispatch| dispatch.shared_source_writer_enabled());
         let shared_reading = if let Some(dispatch) = shared_writer {
             let routed = self
@@ -574,12 +583,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             )?;
             root = ExpectedHeads([interpreted.historical.applied_root_revision].into());
             expected_turn = self.ledger.expected(Namespace::Conversation, question.id)?;
-            let mut reading = match interpretation {
-                BoundAnalysis::Answer(reading) => reading,
-                BoundAnalysis::MarkedOnly(_) => {
-                    return Err(RequestFailure(AttemptReason::UnclearRequest).into());
-                }
-            };
+            let mut reading = admit_stock_reader(interpretation, config.reader_enabled())?;
             if target.inserted || target.baseline.is_some() {
                 let staged = (|| {
                     let previous = target.previous()?;
@@ -1051,6 +1055,19 @@ fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, 
             Ok(marked @ BoundAnalysis::MarkedOnly(_)) => Ok((marked, None)),
             _ => Err(error),
         },
+    }
+}
+
+fn admit_stock_reader(
+    interpretation: BoundAnalysis,
+    reader_enabled: bool,
+) -> Result<AnalysisResult> {
+    if !reader_enabled {
+        return Err(RequestFailure(AttemptReason::ReaderDisabled).into());
+    }
+    match interpretation {
+        BoundAnalysis::Answer(reading) => Ok(reading),
+        BoundAnalysis::MarkedOnly(_) => Err(RequestFailure(AttemptReason::UnclearRequest).into()),
     }
 }
 
@@ -1889,6 +1906,22 @@ ANSWER: Deferred"#;
             )
             .is_err());
 
+            let routed = serde_json::json!({
+                "intent": "reader",
+                "reading": "QUESTION: Double that, please?\nQUESTION_BOX: 12,44,140,46\nSELECTION_CENTER: 360,210\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred",
+            });
+            let submission::Routed::Reader(response) = submission::parse(&routed.to_string())?
+            else {
+                anyhow::bail!("expected a classified Reader question");
+            };
+            let (reading, _) = stock_interpretation::<crate::OpenAI>(&response)?;
+            let wording = reading.question().to_owned();
+            assert_eq!(wording, "Double that, please?");
+            let error = admit_stock_reader(reading, false)
+                .err()
+                .context("Disabled Reader admitted an answer")?;
+            let reason = error.downcast::<RequestFailure>()?.0;
+            assert_eq!(reason, AttemptReason::ReaderDisabled);
             let cases = [
                 (
                     Outcome::Interpreted,
@@ -1897,6 +1930,7 @@ ANSWER: Deferred"#;
                 ),
                 (Outcome::Prepared, None, AttemptReason::UnclearRequest),
                 (Outcome::Prepared, None, AttemptReason::RequestFailed),
+                (Outcome::Interpreted, Some(wording.as_str()), reason),
                 (
                     Outcome::Interpreted,
                     Some("24 / 6"),

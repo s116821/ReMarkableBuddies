@@ -112,7 +112,17 @@ mod tests {
         assert!(
             matches!(parse(r#"{"intent":"reader","reading":"handwritten question"}"#)?, Routed::Reader(reading) if reading == "handwritten question")
         );
-        assert!(parse(r#"{"intent":"reader"}"#).is_err());
+        for reply in [
+            r#"{"intent":"reader"}"#,
+            r#"{"intent":"unresolved"}"#,
+            r#"{"request":"missing intent"}"#,
+        ] {
+            let error = parse(reply).err().expect("unclear input was routed");
+            assert_eq!(
+                error.downcast_ref::<RequestFailure>().unwrap().0,
+                AttemptReason::UnclearRequest
+            );
+        }
         Ok(())
     }
 

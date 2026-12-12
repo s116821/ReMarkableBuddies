@@ -81,8 +81,9 @@ call. [Combined preview results](https://github.com/s116821/ReMarkableBuddies/pu
 
 ## Using Writer on the tablet
 
-For a local draft in the stock notebook preview, enable Reader and Writer with
-local storage. Write “Make a note from this page,” or circle a passage or diagram
+For a local draft in the stock notebook preview, enable Writer with local
+storage. Enable Reader as well to ask reading questions. Write “Make a note
+from this page,” or circle a passage or diagram
 and write “Make a note about only the circled part.” Use the same lower-right
 hold. Buddy saves the editable Markdown in the conversation and displays it on
 the adjacent page when it fits. Larger drafts get a short notice there. For a

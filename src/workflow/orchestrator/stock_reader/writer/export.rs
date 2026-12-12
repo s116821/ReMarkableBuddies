@@ -109,20 +109,29 @@ mod tests {
 
     #[test]
     fn explicit_stock_save_exports_the_bound_page_draft_once_across_reopen() -> Result<()> {
-        exercise_stock_save(false)
+        exercise_stock_save(false, true)
+    }
+
+    #[test]
+    fn writer_only_stock_save_exports_the_bound_page_draft_once_across_reopen() -> Result<()> {
+        exercise_stock_save(false, false)
     }
 
     #[test]
     fn changed_saved_ink_after_discovery_preserves_stock_draft_without_writing() -> Result<()> {
-        exercise_stock_save(true)
+        exercise_stock_save(true, true)
     }
 
-    fn exercise_stock_save(change_ink_after_discovery: bool) -> Result<()> {
+    fn exercise_stock_save(change_ink_after_discovery: bool, reader_enabled: bool) -> Result<()> {
         let (files, ledger, conversation, _) = fixture();
         let (source, answer_page) = super::super::tests::bind(&ledger, conversation)?;
         let operation = Uuid::new_v4();
         let config = crate::config::Config {
             paths: ledger.store().paths.clone(),
+            product_settings: Some(Some(serde_json::from_value(serde_json::json!({
+                "reader_enabled": reader_enabled,
+                "writer_enabled": true
+            }))?)),
             ..Default::default()
         };
         let destination = Arc::new(crate::writer_flow::tests::Destination::default());

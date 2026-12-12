@@ -131,6 +131,22 @@ fn reader_off_stops_before_poisoned_credentials_or_store_and_reader_on_is_indepe
     f.no_store();
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn stock_service_accepts_writer_only_but_refuses_two_disabled_modules() {
+    for (writer_enabled, expected) in [
+        (true, "Set OPENAI_API_KEY"),
+        (false, "no Writer route is available"),
+    ] {
+        let f = Fixture::new(json!({"reader_enabled":false,"writer_enabled":writer_enabled}));
+        let output = f.invoke(&["--stock-notebook-reader"], None);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+        f.no_store();
+    }
+}
+
 #[test]
 fn disabled_writer_gates_each_actual_command_family_before_credentials_or_store() {
     let f = Fixture::new(
