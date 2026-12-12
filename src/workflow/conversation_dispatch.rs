@@ -25,6 +25,19 @@ pub(crate) use followup_research::FollowupResearch;
 use std::sync::Arc;
 pub use typed_reader::TypedReplyDelivery;
 
+/// The original editor visit ended in the same live session. Detecting this
+/// does not require opening or hashing the newly selected page's content.
+#[derive(Debug)]
+pub(crate) struct LeftSubmittedPage(pub(crate) super::exchange_history::PageOwner);
+
+impl std::fmt::Display for LeftSubmittedPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The submitted page is no longer selected")
+    }
+}
+
+impl std::error::Error for LeftSubmittedPage {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuntimeRoute {
     OrdinaryLocal,

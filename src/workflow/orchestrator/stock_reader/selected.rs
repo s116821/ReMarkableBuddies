@@ -874,7 +874,13 @@ fn recognize_for_display<M: LLMEngine>(
                     attempt.interpret_with_selection(ledger, &reading.question, None)?;
                 }
                 BoundAnalysis::MarkedOnly { question, region } => {
-                    attempt.interpret_selected_marked(question, *region)?;
+                    let overview = images
+                        .first()
+                        .context("stock recognition overview absent")?;
+                    let overview = crate::conversation::StockMarkedOverview::from_png(
+                        STANDARD.decode(overview)?,
+                    )?;
+                    attempt.interpret_selected_marked(question, *region, Some(overview))?;
                 }
             }
             Ok(StockRecognition::Read(interpretation, intent))

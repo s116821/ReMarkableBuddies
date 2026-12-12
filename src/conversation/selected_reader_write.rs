@@ -11,11 +11,48 @@ use serde::Serialize;
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub enum SelectedReaderText {
     Interpret,
-    InterpretMarked { region: [i32; 4] },
-    InterpretTarget { candidate: target::Candidate },
-    Generate { assistant: Uuid },
-    GenerateAwaitingStockPage { assistant: Uuid },
+    InterpretMarked {
+        region: [i32; 4],
+        stock_overview: Option<StockMarkedOverview>,
+    },
+    InterpretTarget {
+        candidate: target::Candidate,
+    },
+    Generate {
+        assistant: Uuid,
+    },
+    GenerateAwaitingStockPage {
+        assistant: Uuid,
+    },
 }
+/// The exact full-page model input used to report overview coordinates.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct StockMarkedOverview {
+    media: Media,
+    #[serde(skip)]
+    png: std::sync::Arc<[u8]>,
+}
+
+impl StockMarkedOverview {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn from_png(png: Vec<u8>) -> Result<Self> {
+        let media = Media {
+            sha256: digest(&png),
+            bytes: png.len() as u64,
+            media_type: "image/png".into(),
+        };
+        ensure!(
+            media.bytes <= MAX_METADATA as u64,
+            "stock marked overview exceeds bound"
+        );
+        Ledger::validate_image_bytes(&media, &png, 768, 1024)?;
+        Ok(Self {
+            media,
+            png: png.into(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SelectedReaderWrite {
     pub operation: Uuid,
@@ -119,10 +156,13 @@ fn record(
         actor_id: actor,
         parents,
         kind: Kind::Value,
-        media_descriptors: if let Record::SourceTarget(v) = &value {
-            v.media()
-        } else {
-            vec![]
+        media_descriptors: match &value {
+            Record::SourceTarget(target) => target.media(),
+            Record::Receipt(receipt) => marked_question::selected_overview_media(receipt)
+                .cloned()
+                .into_iter()
+                .collect(),
+            _ => vec![],
         },
         payload: serde_json::to_value(value)?,
     };
@@ -345,14 +385,16 @@ fn prepare(
         binding: root_binding,
     };
     let marked_question = match request.kind {
-        SelectedReaderText::InterpretMarked { region } => {
-            Some(Box::new(MarkedQuestion::from_selected(
-                &projection,
-                &pending::pin(&records[1])?,
-                &written,
-                region,
-            )?))
-        }
+        SelectedReaderText::InterpretMarked {
+            region,
+            ref stock_overview,
+        } => Some(Box::new(MarkedQuestion::from_selected(
+            &projection,
+            &pending::pin(&records[1])?,
+            &written,
+            region,
+            stock_overview.as_ref().map(|overview| &overview.media),
+        )?)),
         _ => None,
     };
     let fingerprint = match &marked_question {
@@ -591,8 +633,14 @@ impl SelectedAdmission {
             if let Some(verify) = verify {
                 verify(store, reads.as_deref_mut())?;
             }
-            let publication =
-                store.commit_selected(accepted, request.operation, records, BTreeMap::new());
+            let media = match &request.kind {
+                SelectedReaderText::InterpretMarked {
+                    stock_overview: Some(overview),
+                    ..
+                } => BTreeMap::from([(overview.media.sha256.clone(), overview.png.to_vec())]),
+                _ => BTreeMap::new(),
+            };
+            let publication = store.commit_selected(accepted, request.operation, records, media);
             let recovered = recover(store, accepted, &request, &fingerprint, reads)?;
             match (publication, recovered) {
                 (Ok(publication), Some((_, acknowledgment))) if !publication.replayed => {

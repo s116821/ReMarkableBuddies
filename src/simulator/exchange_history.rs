@@ -8,7 +8,7 @@ use crate::{
     storage::{digest, Media, Namespace, Uuid},
     workflow::exchange_history::{
         self as history, Content, Edit, EditAction, Effect, History, OutcomeStatus, PageBackend,
-        PageOwner, PageState, PresentationReceipt, SubmittedReaderPage,
+        PageOwner, PageState, PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
     },
 };
 use anyhow::{ensure, Result};
@@ -52,6 +52,9 @@ pub(super) struct Scenario {
 #[cfg(test)]
 type SourceRead = Box<dyn FnMut(&mut PageState, &mut Option<String>) -> Result<()> + Send>;
 
+#[cfg(test)]
+type TypedSave = Box<dyn FnMut(&Edit) + Send>;
+
 pub(super) struct ModeledPage {
     pub(super) state: PageState,
     pub(super) order_revision: Option<String>,
@@ -61,6 +64,10 @@ pub(super) struct ModeledPage {
     pub(super) pair_operation: Option<Uuid>,
     #[cfg(test)]
     pub(super) on_source_read: Option<SourceRead>,
+    #[cfg(test)]
+    pub(super) on_typed_save: Option<TypedSave>,
+    #[cfg(test)]
+    pub(super) supports_answer: Option<fn(&str) -> bool>,
 }
 
 fn source_observation(page: &PageState, order_revision: Option<&str>) -> SourceObservation {
@@ -77,6 +84,11 @@ fn source_observation(page: &PageState, order_revision: Option<&str>) -> SourceO
 }
 
 impl SubmittedReaderPage for ModeledPage {
+    #[cfg(test)]
+    fn supports_typed_answer(&self, answer: &str) -> bool {
+        self.supports_answer.is_none_or(|supports| supports(answer))
+    }
+
     fn observe_source(&mut self) -> Result<SourceObservation> {
         #[cfg(test)]
         if let Some(on_source_read) = &mut self.on_source_read {
@@ -86,6 +98,20 @@ impl SubmittedReaderPage for ModeledPage {
             &self.state,
             self.order_revision.as_deref(),
         ))
+    }
+
+    fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
+        let effect = self.apply(edit);
+        if matches!(effect, Effect::Refused) {
+            return TypedPageEdit::Immediate(effect);
+        }
+        TypedPageEdit::Pending(Box::new(move || {
+            #[cfg(test)]
+            if let Some(observe) = &mut self.on_typed_save {
+                observe(edit);
+            }
+            effect
+        }))
     }
 }
 
@@ -346,6 +372,10 @@ fn run_case(case: Case, composer: &str, exchanges: usize) -> Result<()> {
         order_revision: None,
         #[cfg(test)]
         on_source_read: None,
+        #[cfg(test)]
+        on_typed_save: None,
+        #[cfg(test)]
+        supports_answer: None,
         calls: 0,
         pair_operation: None,
         fault: None,

@@ -51,12 +51,18 @@ pub struct PageState {
     pub seal: String,
 }
 
+impl PageOwner {
+    pub(super) fn matches_source(&self, source: &SourceObservation) -> bool {
+        self.document == source.document
+            && self.page == source.page
+            && self.session == source.session
+            && self.visit == source.visit
+    }
+}
+
 impl PageState {
     pub(super) fn matches_source(&self, source: &SourceObservation) -> bool {
-        self.owner.document == source.document
-            && self.owner.page == source.page
-            && self.owner.session == source.session
-            && self.owner.visit == source.visit
+        self.owner.matches_source(source)
             && !self.seal.is_empty()
             && source.content_revision.as_deref() == Some(self.seal.as_str())
     }
@@ -131,6 +137,32 @@ pub trait PageBackend {
 /// The input owner supplies fresh observations of the active conversation page.
 pub trait SubmittedReaderPage: PageBackend {
     fn observe_source(&mut self) -> Result<SourceObservation>;
+
+    /// Whether the page can represent the complete generated answer.
+    fn supports_typed_answer(&self, _answer: &str) -> bool {
+        true
+    }
+
+    /// Accept the edit against its current owner and revision. The conversation
+    /// store is locked here. A tablet backend can start the edit now and return
+    /// a one-shot readback to finish after the store lock is released.
+    fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
+        TypedPageEdit::Immediate(self.apply(edit))
+    }
+}
+
+pub enum TypedPageEdit<'a> {
+    Immediate(Effect),
+    Pending(Box<dyn FnOnce() -> Effect + 'a>),
+}
+
+impl TypedPageEdit<'_> {
+    pub(super) fn finish(self) -> Effect {
+        match self {
+            Self::Immediate(effect) => effect,
+            Self::Pending(read_saved_page) => read_saved_page(),
+        }
+    }
 }
 
 pub(crate) struct VerifiedPairReceipt {

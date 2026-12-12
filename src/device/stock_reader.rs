@@ -250,6 +250,63 @@ impl Notebook {
         self.read_scene(selection.facts.page())
     }
 
+    /// Read only the submitted page. A different open document or page is a
+    /// valid departure even when it is a PDF or uses another orientation.
+    pub(crate) fn submitted_scene(
+        &self,
+        document: Uuid,
+        page: Uuid,
+        session: &str,
+        visit: &str,
+    ) -> Result<Option<(Selection, Vec<u8>)>> {
+        let document = document.to_string();
+        let page = page.to_string();
+        let sample = || -> Result<Option<Selection>> {
+            let current = native_page::read_document_in_session(&self.settings, session, || {
+                native_page::session_matches(Path::new("/proc"), session)
+            })?;
+            if current != document {
+                return Ok(None);
+            }
+            let mut template = None;
+            let saved = native_page::observed_navigation_with(
+                &self.root,
+                &self.settings,
+                session.to_owned(),
+                &mut read_stock_metadata,
+                |saved, meta, content| {
+                    ensure!(saved.index_matches, "Submitted page index changed");
+                    if saved.owner.document == document
+                        && saved.owner.page == page
+                        && saved.owner.visit == visit
+                    {
+                        template = Some(Self::stock_template(saved, meta, content)?);
+                    }
+                    Ok(())
+                },
+            )?;
+            self.check_session(session)?;
+            template
+                .map(|template| Selection::from_saved(saved, template))
+                .transpose()
+        };
+        let Some(before) = sample()? else {
+            return Ok(None);
+        };
+        let scene = self.scene(&before)?;
+        let Some(after) = sample()? else {
+            return Ok(None);
+        };
+        ensure!(
+            before == after,
+            "Submitted page changed while reading its scene"
+        );
+        Ok(Some((
+            before,
+            scene.context("Submitted page scene absent")?,
+        )))
+    }
+
     fn read_scene(&self, page: PageKey) -> Result<Option<Vec<u8>>> {
         let path = self.page_scene_path(page)?;
         match regular(&path, SCENE_LIMIT) {

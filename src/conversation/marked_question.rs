@@ -426,13 +426,14 @@ impl MarkedQuestion {
         interpreted: &super::IntentRecordRef,
         user: &Turn,
         region: [i32; 4],
+        stock_overview: Option<&Media>,
     ) -> Result<Self> {
         let [capture] = user.sources.as_slice() else {
             anyhow::bail!("selected marked question needs its original capture");
         };
         let capture = projection.current_reference(Namespace::Source, *capture)?;
         let (source, overview) =
-            selected_capture_frame(projection.exact_reference(&capture)?, user)?;
+            selected_capture_frame(projection.exact_reference(&capture)?, user, stock_overview)?;
         checked_region(region)?;
         Ok(Self {
             interpreted_turn: selected_reference(interpreted),
@@ -466,7 +467,11 @@ impl MarkedQuestion {
         );
         let capture = resolve_selected(projection, &self.capture)?;
         ensure!(
-            selected_capture_frame(capture, user)? == (self.source.clone(), self.overview.clone()),
+            selected_capture_frame(
+                capture,
+                user,
+                matches!(capture, Record::Source(_)).then_some(&self.overview)
+            )? == (self.source.clone(), self.overview.clone()),
             "selected marked question differs from the original frame"
         );
         Ok(())
@@ -498,10 +503,13 @@ fn resolve_selected<'a>(
     })
 }
 
-fn selected_capture_frame(capture: &Record, user: &Turn) -> Result<(SourceObservation, Media)> {
+fn selected_capture_frame(
+    capture: &Record,
+    user: &Turn,
+    stock_overview: Option<&Media>,
+) -> Result<(SourceObservation, Media)> {
     if let Record::Source(source) = capture {
-        // The stock overview is a full-frame resize of this saved PNG.
-        // The region is in 768 × 1024 overview coordinates on both routes.
+        let overview = stock_overview.context("stock marked question model overview absent")?;
         ensure!(
             source.purpose == "reader-saved-source"
                 && source.observation.evidence_procedure == super::settlement::STOCK_READER_ORIGIN
@@ -511,16 +519,26 @@ fn selected_capture_frame(capture: &Record, user: &Turn) -> Result<(SourceObserv
                 && [source.width, source.height] == [1404, 1872]
                 && source.parent.is_none()
                 && source.crop.is_none()
-                && source.image.media_type == "image/png",
+                && source.image.media_type == "image/png"
+                && overview.media_type == "image/png"
+                && overview.sha256 != source.image.sha256,
             "selected marked question stock frame differs"
         );
-        return Ok((source.observation.clone(), source.image.clone()));
+        return Ok((source.observation.clone(), overview.clone()));
     }
     ensure!(
-        matches!(capture, Record::ResidentCapture(_)),
+        matches!(capture, Record::ResidentCapture(_)) && stock_overview.is_none(),
         "selected marked question requires an installed original"
     );
     capture_overview(capture, user)
+}
+
+pub(super) fn selected_overview_media(receipt: &Receipt) -> Option<&Media> {
+    let mark = receipt.marked_question.as_deref()?;
+    let ack = &receipt.acknowledgment;
+    (ack.records.contains(&ack.conversation)
+        && mark.source.evidence_procedure == super::settlement::STOCK_READER_ORIGIN)
+        .then_some(&mark.overview)
 }
 
 pub(super) fn validate_receipt_shape(envelope: &Envelope, receipt: &Receipt) -> Result<()> {
@@ -556,18 +574,8 @@ pub(super) fn validate_receipt_shape(envelope: &Envelope, receipt: &Receipt) -> 
     Ledger::validate_observation(&mark.source)?;
     checked_region(mark.region)?;
     mark.overview.validate()?;
-    let frame_limit = if acknowledgment
-        .records
-        .contains(&acknowledgment.conversation)
-        && mark.source.evidence_procedure == super::settlement::STOCK_READER_ORIGIN
-    {
-        // At most one full 1404 × 1872 RGBA PNG, including encoding overhead.
-        11 * MAX_RECORD as u64
-    } else {
-        MAX_METADATA as u64
-    };
     ensure!(
-        (1..=frame_limit).contains(&mark.overview.bytes)
+        (1..=MAX_METADATA as u64).contains(&mark.overview.bytes)
             && matches!(
                 mark.overview.media_type.as_str(),
                 "image/png" | "image/jpeg"

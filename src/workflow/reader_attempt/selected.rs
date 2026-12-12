@@ -1440,8 +1440,16 @@ impl Selected {
         &mut self,
         text: &str,
         region: [i32; 4],
+        stock_overview: Option<crate::conversation::StockMarkedOverview>,
     ) -> Result<SelectedReaderAcknowledgment> {
-        self.write_candidate(text, false, None, None, Some(region), None)
+        self.write_candidate(
+            text,
+            false,
+            None,
+            None,
+            Some((region, stock_overview)),
+            None,
+        )
     }
 
     pub(super) fn write(
@@ -1485,7 +1493,7 @@ impl Selected {
         generated: bool,
         memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
         candidate: Option<&crate::conversation::target::Candidate>,
-        region: Option<[i32; 4]>,
+        mark: Option<([i32; 4], Option<crate::conversation::StockMarkedOverview>)>,
         #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] current: Option<
             &mut dyn FnMut() -> Result<()>,
         >,
@@ -1530,17 +1538,20 @@ impl Selected {
             );
             anyhow::ensure!(
                 frozen.request.text == text
-                    && match (&frozen.request.kind, candidate, region) {
+                    && match (&frozen.request.kind, candidate, &mark) {
                         (
                             SelectedReaderText::InterpretTarget { candidate: prior },
                             Some(now),
                             None,
                         ) => prior == now,
                         (
-                            SelectedReaderText::InterpretMarked { region: prior },
+                            SelectedReaderText::InterpretMarked {
+                                region: prior,
+                                stock_overview: prior_overview,
+                            },
                             None,
-                            Some(now),
-                        ) => *prior == now,
+                            Some((region, stock_overview)),
+                        ) => prior == region && prior_overview == stock_overview,
                         (
                             SelectedReaderText::Interpret
                             | SelectedReaderText::Generate { .. }
@@ -1579,8 +1590,11 @@ impl Selected {
                         } else {
                             SelectedReaderText::Generate { assistant }
                         }
-                    } else if let Some(region) = region {
-                        SelectedReaderText::InterpretMarked { region }
+                    } else if let Some((region, stock_overview)) = mark {
+                        SelectedReaderText::InterpretMarked {
+                            region,
+                            stock_overview,
+                        }
                     } else if let Some(candidate) = candidate {
                         SelectedReaderText::InterpretTarget {
                             candidate: candidate.clone(),

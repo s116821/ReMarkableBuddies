@@ -227,7 +227,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 // generate. Keep the original Capture/Interpret and present
                 // only on a newly opened page that already owns first output.
                 (|| {
-                    attempt.interpret_selected_marked(&question, region)?;
+                    attempt.interpret_selected_marked(&question, region, None)?;
                     if let Some(page) = self.selected_first_answer.take() {
                         let selected = attempt.selected_first_answer()?;
                         let clarification = selected.retain_first_request_failure(
