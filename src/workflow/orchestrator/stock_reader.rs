@@ -1108,7 +1108,18 @@ pub(crate) fn stock_recognition_inputs(
 
 fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, Option<Intent>)> {
     match stock_recognition::<M>(response) {
-        Ok((reading, intent)) => Ok((BoundAnalysis::Answer(reading), Some(intent))),
+        Ok((reading, intent)) => {
+            let marked_region = Orchestrator::<M>::parse_marked_fragment(response)
+                .filter(|marked| marked.text == reading.question)
+                .map(|marked| marked.region);
+            Ok((
+                BoundAnalysis::Answer {
+                    reading,
+                    marked_region,
+                },
+                Some(intent),
+            ))
+        }
         Err(error) => match Orchestrator::<M>::validate_bound_reading(response) {
             Ok(marked @ BoundAnalysis::MarkedOnly { .. }) => Ok((marked, None)),
             _ => Err(error),
@@ -1128,8 +1139,8 @@ fn retain_stock_interpretation(
     user.outcome = Outcome::Interpreted;
     user.updated_ms = clock_ms()?;
     let operation = Uuid::new_v4();
-    match interpretation {
-        BoundAnalysis::MarkedOnly { region, .. } => {
+    match interpretation.marked_region() {
+        Some(region) => {
             let overview = views
                 .into_iter()
                 .next()
@@ -1139,11 +1150,11 @@ fn retain_stock_interpretation(
                 user.clone(),
                 root,
                 expected_turn,
-                *region,
+                region,
                 overview,
             )
         }
-        BoundAnalysis::Answer(_) => ledger.advance(operation, root, expected_turn, user.clone()),
+        None => ledger.advance(operation, root, expected_turn, user.clone()),
     }
 }
 
@@ -1155,7 +1166,7 @@ fn admit_stock_reader(
         return Err(RequestFailure(AttemptReason::ReaderDisabled).into());
     }
     match interpretation {
-        BoundAnalysis::Answer(reading) => Ok(reading),
+        BoundAnalysis::Answer { reading, .. } => Ok(reading),
         BoundAnalysis::MarkedOnly { .. } => {
             Err(RequestFailure(AttemptReason::UnclearRequest).into())
         }
@@ -1832,6 +1843,15 @@ mod tests {
 
     #[test]
     fn local_stock_marked_question_retains_exact_overview_and_source_on_reopen() -> Result<()> {
+        check_local_stock_marked_question(false)
+    }
+
+    #[test]
+    fn local_stock_answerable_marked_question_retains_exact_overview_on_reopen() -> Result<()> {
+        check_local_stock_marked_question(true)
+    }
+
+    fn check_local_stock_marked_question(answerable: bool) -> Result<()> {
         use crate::storage::ObjectRef;
         use serde_json::json;
 
@@ -1910,13 +1930,23 @@ mod tests {
                 anyhow::bail!("prepared user differs");
             };
 
-            let response = "QUESTION: G? unc. here
+            let header = "QUESTION: G? unc. here
 QUESTION_BOX: 12,24,48,16
-HANDWRITTEN_QUESTION_MARK: present
+HANDWRITTEN_QUESTION_MARK: present";
+            let response = if answerable {
+                format!(
+                    r#"{header}
+SELECTION_CENTER: 36,25
+SELECTION_SUBJECT: acceleration
+REQUEST_WEB_JSON: {{"version":1,"intent":"no-restriction"}}
 ---
-ANSWER: NONE";
-            let (interpretation, intent) = stock_interpretation::<crate::OpenAI>(response)?;
-            assert!(intent.is_none());
+ANSWER: Deferred"#
+                )
+            } else {
+                format!("{header}\n---\nANSWER: NONE")
+            };
+            let (interpretation, intent) = stock_interpretation::<crate::OpenAI>(&response)?;
+            assert_eq!(intent, answerable.then_some(Intent::NoRestriction));
             let written = retain_stock_interpretation(
                 &ledger,
                 root()?,
@@ -1929,17 +1959,30 @@ ANSWER: NONE";
                 .store()
                 .value(Namespace::Conversation, user.id)?
                 .context("interpreted user absent")?;
-            let failure = admit_stock_reader(interpretation, true)
-                .err()
-                .context("marked fragment reached answer generation")?
-                .downcast::<RequestFailure>()?;
-            assert_eq!(failure.0, AttemptReason::UnclearRequest);
-            ledger.record_stock_reader_failure(
-                root()?,
-                ExpectedHeads([interpreted.revision_id].into()),
-                user.clone(),
-                failure.0,
-            )?;
+            if answerable {
+                let reading = admit_stock_reader(interpretation, true)?;
+                assert_eq!(reading.question, "G? unc. here");
+                let answer = turn(
+                    conversation,
+                    user.exchange,
+                    Role::Assistant,
+                    Outcome::Generated,
+                    Some("Use the alpha convention.".into()),
+                )?;
+                ledger.append(Uuid::new_v4(), root()?, answer, vec![])?;
+            } else {
+                let failure = admit_stock_reader(interpretation, true)
+                    .err()
+                    .context("marked fragment reached answer generation")?
+                    .downcast::<RequestFailure>()?;
+                assert_eq!(failure.0, AttemptReason::UnclearRequest);
+                ledger.record_stock_reader_failure(
+                    root()?,
+                    ExpectedHeads([interpreted.revision_id].into()),
+                    user.clone(),
+                    failure.0,
+                )?;
+            }
             drop(ledger);
 
             let reopened = open()?;
@@ -1948,6 +1991,13 @@ ANSWER: NONE";
                 .iter()
                 .any(|record| matches!(record, Record::Turn(turn)
                 if turn.id == user.id && turn.text.as_deref() == Some("G? unc. here"))));
+            if answerable {
+                assert!(records
+                    .iter()
+                    .any(|record| matches!(record, Record::Turn(answer)
+                    if answer.role == Role::Assistant && answer.outcome == Outcome::Generated
+                    && answer.exchange == user.exchange && answer.sequence > user.sequence)));
+            }
             assert!(records.iter().any(|record| matches!(record, Record::Source(capture)
                 if capture.id == source_id && capture.observation == source && capture.image == original)));
             let receipt = reopened
@@ -2331,12 +2381,29 @@ REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}
 TARGET_JSON: {"subject":"24 / 6","geometry":{"components":[[[300000,100000],[600000,100000],[600000,300000],[300000,300000]]]},"understanding":{"status":"interpreted"}}
 ---
 ANSWER: Deferred"#;
-        let (BoundAnalysis::Answer(reading), Some(Intent::NoRestriction)) =
+        let (BoundAnalysis::Answer { reading, .. }, Some(Intent::NoRestriction)) =
             stock_interpretation::<OpenAI>(response)?
         else {
             anyhow::bail!("expected an interpreted question with a selection");
         };
         assert_eq!(reading.question, "What is the answer to this?");
+        let marked = response.replace("\n---", "\nHANDWRITTEN_QUESTION_MARK: present\n---");
+        let invalid_box = marked.replace("12,44,140,46", "750,44,140,46");
+        let unclear_mark = marked.replace("MARK: present", "MARK: unclear");
+        for (input, region) in [
+            (response, None),
+            (marked.as_str(), Some([12, 44, 140, 46])),
+            (invalid_box.as_str(), None),
+            (unclear_mark.as_str(), None),
+        ] {
+            let (interpretation, intent) = stock_interpretation::<OpenAI>(input)?;
+            assert_eq!(interpretation.marked_region(), region);
+            assert_eq!(intent, Some(Intent::NoRestriction));
+            assert_eq!(
+                admit_stock_reader(interpretation, true)?.question,
+                reading.question
+            );
+        }
         let opted_out = response
             .replace(
                 "QUESTION: What is the answer to this?",
@@ -2348,7 +2415,7 @@ ANSWER: Deferred"#;
             );
         assert!(matches!(
             stock_interpretation::<OpenAI>(&opted_out)?,
-            (BoundAnalysis::Answer(_), Some(Intent::NoInternet))
+            (BoundAnalysis::Answer { .. }, Some(Intent::NoInternet))
         ));
         let prefix = unified_stock_reader_text(
             true,

@@ -219,8 +219,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         attempt.accept_bound_interpretation(analysis.question().to_owned(), context)?;
         self.selected_first_answer = first_answer;
         let result = match analysis {
-            BoundAnalysis::Answer(result) => {
-                self.run_prepared_with(&mut attempt, Some((result, history)))
+            BoundAnalysis::Answer { reading, .. } => {
+                self.run_prepared_with(&mut attempt, Some((reading, history)))
             }
             BoundAnalysis::MarkedOnly { question, region } => {
                 // A readable question with no usable target has no answer to
@@ -290,7 +290,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .is_some_and(|bounds| (0..1024).contains(&bounds.y) && bounds.height > 0),
             "bound Reader interpretation unclear"
         );
-        Ok(BoundAnalysis::Answer(result))
+        Ok(BoundAnalysis::Answer {
+            reading: result,
+            marked_region: None,
+        })
     }
 
     #[cfg(target_os = "linux")]
