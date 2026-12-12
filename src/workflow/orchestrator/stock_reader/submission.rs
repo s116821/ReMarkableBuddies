@@ -1,10 +1,13 @@
-use super::super::source_recognition::{parse_source_submission, SourceIntent};
+use super::super::{
+    current_page_writer::{NoteExport, EXPORT_CLARIFICATION},
+    source_recognition::{parse_source_submission, SourceIntent},
+};
 use super::{AttemptReason, RequestFailure};
 use crate::conversation::target::Candidate;
 use anyhow::Result;
 
 pub(super) enum NoteAction {
-    Page,
+    Page { export: Option<NoteExport> },
     Circled(Candidate),
     Clarify(&'static str),
 }
@@ -30,7 +33,12 @@ pub(super) fn parse(reply: &str) -> Result<Routed> {
             reading: Some(reading),
         } if !reading.trim().is_empty() => Ok(Routed::Reader(reading)),
         SourceIntent::WriterCurrentPage { request } => Ok(Routed::Note {
-            request, guidance, action: NoteAction::Page,
+            request, guidance, action: NoteAction::Page { export: None },
+        }),
+        SourceIntent::WriterExportCurrentPage { request, separate_note } => Ok(Routed::Note {
+            request, guidance, action: NoteAction::Page {
+                export: Some(NoteExport::from_separate(separate_note)),
+            },
         }),
         SourceIntent::WriterCircled { request, target } => Ok(Routed::Note {
             request, guidance, action: NoteAction::Circled(target),
@@ -39,6 +47,9 @@ pub(super) fn parse(reply: &str) -> Result<Routed> {
             request,
             guidance: None,
             action: NoteAction::Clarify("I couldn't tell which part to use. Circle the part you want in the note and try again."),
+        }),
+        SourceIntent::ClarifyExport { request } => Ok(Routed::Note {
+            request, guidance: None, action: NoteAction::Clarify(EXPORT_CLARIFICATION),
         }),
         other => match other.writer_exchange() {
             Some((request, _)) => Ok(Routed::Note {
@@ -61,7 +72,7 @@ mod tests {
             r#"{"intent":"writer-current-page","request":"Make a note from this page.","guidance":{"marker":"inscribed-triangle","origin":"handwriting","text":"Keep the equations."}}"#,
         )?;
         assert!(
-            matches!(draft, Routed::Note { request, guidance: Some(guidance), action: NoteAction::Page }
+            matches!(draft, Routed::Note { request, guidance: Some(guidance), action: NoteAction::Page { export: None } }
             if request == "Make a note from this page." && guidance == "Keep the equations.")
         );
         assert!(matches!(
@@ -69,9 +80,27 @@ mod tests {
                 r#"{"intent":"writer-export-current-page","request":"Save a note from this page.","separate_note":false}"#
             )?,
             Routed::Note {
-                action: NoteAction::Clarify(_),
+                action: NoteAction::Page {
+                    export: Some(NoteExport::Update)
+                },
                 ..
             }
+        ));
+        assert!(matches!(
+            parse(
+                r#"{"intent":"writer-export-current-page","request":"Save this page as a separate note.","separate_note":true}"#
+            )?,
+            Routed::Note {
+                action: NoteAction::Page {
+                    export: Some(NoteExport::Separate)
+                },
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(r#"{"intent":"clarify-export","request":"Save this somewhere."}"#)?,
+            Routed::Note { request, action: NoteAction::Clarify(EXPORT_CLARIFICATION), .. }
+                if request == "Save this somewhere."
         ));
         assert!(matches!(
             parse(r#"{"intent":"writer-whole-notebook","request":"Summarize all pages."}"#)?,

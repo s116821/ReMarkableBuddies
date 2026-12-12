@@ -87,10 +87,13 @@ and write “Make a note about only the circled part.” Use the same lower-righ
 hold. Buddy saves the editable Markdown in the conversation and displays it on
 the adjacent page when it fits. Larger drafts get a short notice there. For a
 circled request, check the **About** line to see what Buddy selected.
+To send a note from the whole current page, write “Save a note from this
+page” and use the same hold. Buddy keeps the draft and shows whether the
+configured destination confirmed the save. A later save from the same page
+updates the linked note. Ask for a separate note to create another one.
 
-Handwritten Writer requests require the combined Reader/Writer development
-preview for reMarkable 2 with Writer enabled. To save to a notes service, set up
-a supported destination in the preview before submitting.
+The resident Reader/Writer preview also supports the full set of handwritten
+requests below. Enable Writer and set up a supported destination before saving.
 
 | Source | Draft for review | Save to the configured destination |
 | --- | --- | --- |

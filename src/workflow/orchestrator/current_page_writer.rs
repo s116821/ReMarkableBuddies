@@ -9,6 +9,7 @@ use crate::{
     retrieval::notebook,
     storage::{Namespace, Uuid},
     writer,
+    writer_flow::Phase,
 };
 use anyhow::{ensure, Context, Result};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,7 +46,7 @@ impl NoteScope {
 
     fn correlation(self, capture: &ResidentSourceCapture) -> Uuid {
         match self {
-            Self::Page => source_note(capture),
+            Self::Page => page_note(capture.document(), capture.page()),
             Self::Region(id) => crate::conversation::target::InstalledRegion::correlation(id),
             Self::Notebook => writer::stage(capture.document(), "whole-notebook-note"),
         }
@@ -70,24 +71,51 @@ pub(super) struct ResidentSave<'a> {
     pub(super) export: NoteExport,
 }
 
+pub(super) struct DraftSave {
+    scope: NoteScope,
+    correlation: Uuid,
+    operation: Uuid,
+    export: NoteExport,
+}
+
+impl DraftSave {
+    pub(super) fn current_page(
+        document: Uuid,
+        page: Uuid,
+        operation: Uuid,
+        export: NoteExport,
+    ) -> Self {
+        Self {
+            scope: NoteScope::Page,
+            correlation: page_note(document, page),
+            operation,
+            export,
+        }
+    }
+}
+
 pub(super) enum WriterCapture<'a> {
     Draft,
     Save(NoteScope),
     Clarification(&'a str),
 }
 
-const EXPORT_CLARIFICATION: &str =
+pub(super) const EXPORT_CLARIFICATION: &str =
     "Should I save a note from this page to your configured destination?";
 
 pub(super) fn source_conversation(capture: &ResidentSourceCapture) -> Uuid {
+    page_conversation(capture.document(), capture.page())
+}
+
+fn page_conversation(document: Uuid, page: Uuid) -> Uuid {
     writer::stage(
-        crate::conversation::Ledger::binding_id(capture.document(), capture.page()),
+        Ledger::binding_id(document, page),
         "source-page-conversation",
     )
 }
 
-fn source_note(capture: &ResidentSourceCapture) -> Uuid {
-    writer::stage(source_conversation(capture), "current-page-note")
+fn page_note(document: Uuid, page: Uuid) -> Uuid {
+    writer::stage(page_conversation(document, page), "current-page-note")
 }
 
 pub(super) struct PreparedWriterCapture {
@@ -289,7 +317,29 @@ impl<M: LLMEngine> Orchestrator<M> {
         save: ResidentSave<'_>,
         selected: WriterSelection,
         deadline: Instant,
-        check_saved_source: impl FnMut(&mut Workflow, &Ledger) -> Result<()>,
+        mut check_saved_source: impl FnMut(&mut Workflow, &Ledger) -> Result<()>,
+    ) -> Result<(WriterSelection, &'static str)> {
+        let intent = DraftSave {
+            scope: save.scope,
+            correlation: save.scope.correlation(save.capture),
+            operation: save.operation,
+            export: save.export,
+        };
+        self.export_scoped_draft(dispatch, intent, selected, |workflow, ledger, phase| {
+            require_same_resident_source(workflow, deadline)?;
+            if matches!(phase, Phase::BeforeExportAdmission | Phase::BeforeWritePoll) {
+                check_saved_source(workflow, ledger)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn export_scoped_draft(
+        &mut self,
+        dispatch: &Dispatch<'_>,
+        save: DraftSave,
+        selected: WriterSelection,
+        check_source: impl FnMut(&mut Workflow, &Ledger, Phase) -> Result<()>,
     ) -> Result<(WriterSelection, &'static str)> {
         use crate::note_export::dispatch::ConfiguredDestination;
         let config = dispatch.config;
@@ -302,11 +352,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             return self.export_to_destination(
                 save,
                 selected,
-                deadline,
                 config,
                 saved.as_ref(),
                 &crate::note_export::dispatch::LegacyDestination(destination.as_ref()),
-                check_saved_source,
+                check_source,
             );
         }
         let destination = match ConfiguredDestination::selected(
@@ -325,34 +374,31 @@ impl<M: LLMEngine> Orchestrator<M> {
         self.export_to_destination(
             save,
             selected,
-            deadline,
             config,
             saved.as_ref(),
             &destination,
-            check_saved_source,
+            check_source,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn export_to_destination(
         &mut self,
-        save: ResidentSave<'_>,
+        save: DraftSave,
         selected: WriterSelection,
-        deadline: Instant,
         config: &crate::config::Config,
         saved: Option<&crate::config::SavedRevision>,
         destination: &impl crate::note_export::dispatch::OwnedDestination,
-        mut check_saved_source: impl FnMut(&mut Workflow, &Ledger) -> Result<()>,
+        mut check_source: impl FnMut(&mut Workflow, &Ledger, Phase) -> Result<()>,
     ) -> Result<(WriterSelection, &'static str)> {
         use crate::{
             note_export::{ExportStatus, Failure},
-            writer_flow::{Phase, Request, Status},
+            writer_flow::{Request, Status},
         };
 
         let ledger = Ledger::new(self.ledger.store().clone());
         let draft = selected.draft_value()?;
         let conversation = draft.conversation;
-        let current = save.scope.correlation(save.capture);
+        let current = save.correlation;
         let updating = matches!(save.export, NoteExport::Update);
         let correlation = if updating {
             if ledger
@@ -361,22 +407,21 @@ impl<M: LLMEngine> Orchestrator<M> {
             {
                 return Ok((selected, "Draft saved. An earlier save is linked to another conversation. Check that export before retrying."));
             }
-            match save.scope {
+            let correlation = match save.scope {
                 NoteScope::Page => {
-                    legacy_page_correlation(&ledger, destination, &selected, conversation, current)?
+                    legacy_page_correlation(&ledger, &selected, conversation, current)?
                 }
-                NoteScope::Notebook | NoteScope::Region(_) => {
-                    let association = destination.association_id(conversation, current);
-                    if ledger
-                        .original_exports(conversation, current)?
-                        .iter()
-                        .any(|old| old.id != association || old.backend != destination.backend())
-                    {
-                        return Ok((selected, "Draft saved. An earlier save used a different destination. Check that export before retrying."));
-                    }
-                    current
-                }
+                NoteScope::Notebook | NoteScope::Region(_) => current,
+            };
+            let association = destination.association_id(conversation, correlation);
+            if ledger
+                .original_exports(conversation, correlation)?
+                .iter()
+                .any(|old| old.id != association || old.backend != destination.backend())
+            {
+                return Ok((selected, "Draft saved. An earlier save used a different destination. Check that export before retrying."));
             }
+            correlation
         } else {
             save.scope.separate(save.operation)
         };
@@ -389,10 +434,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         };
         let preference = config.personalization_snapshot()?;
         let check = |phase| -> Result<()> {
-            self.require_same_resident_source(deadline)?;
-            if matches!(phase, Phase::BeforeExportAdmission | Phase::BeforeWritePoll) {
-                check_saved_source(&mut self.workflow, &ledger)?;
-            }
+            check_source(&mut self.workflow, &ledger, phase)?;
             if phase == Phase::BeforeAdmission {
                 ensure!(
                     ledger.expected(Namespace::Conversation, conversation)? == selected.root,
@@ -420,7 +462,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &preference,
             check,
         );
-        self.require_same_resident_source(deadline)?;
+        check_source(&mut self.workflow, &ledger, Phase::Complete)?;
         let visible = ledger.select_writer_for_flow(
             conversation,
             draft.id,
@@ -478,7 +520,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .unwrap_or_else(|| scope.conversation(capture)),
                 WriterCapture::Clarification(_) => self
                     .ledger
-                    .correlated_export_owner(source_note(capture))?
+                    .correlated_export_owner(page_note(capture.document(), capture.page()))?
                     .unwrap_or_else(|| source_conversation(capture)),
             }
         };
@@ -570,7 +612,6 @@ impl<M: LLMEngine> Orchestrator<M> {
 
 fn legacy_page_correlation(
     ledger: &Ledger,
-    destination: &impl crate::note_export::dispatch::OwnedDestination,
     selected: &WriterSelection,
     conversation: Uuid,
     current: Uuid,
@@ -579,23 +620,15 @@ fn legacy_page_correlation(
     if original == current {
         return Ok(current);
     }
-    let Some(prior) = ledger.export_association(
-        conversation,
-        destination.association_id(conversation, original),
-    )?
-    else {
+    let prior = ledger.original_exports(conversation, original)?;
+    if prior.is_empty() {
         return Ok(current);
-    };
+    }
     let (_, source) = selected.values()?;
     ensure!(
-        prior.backend == destination.backend()
-            && prior.source_scope == source.scope()
-            && ledger
-                .export_association(
-                    conversation,
-                    destination.association_id(conversation, current),
-                )?
-                .is_none(),
+        prior.len() == 1
+            && prior[0].source_scope == source.scope()
+            && ledger.original_exports(conversation, current)?.is_empty(),
         "Conflicting prior source-page exports"
     );
     Ok(original)

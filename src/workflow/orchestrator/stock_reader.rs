@@ -391,9 +391,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                         .position(|page| *page == source.facts.page().page)
                         .context("Writer source is outside its notebook")?
                         + 1;
+                    let operation = Uuid::new_v4();
                     let note = writer::DraftInput {
                         conversation,
-                        operation: Uuid::new_v4(),
+                        operation,
                         answer_page: opened.page(),
                         expected_root,
                         source: &source_observation,
@@ -403,13 +404,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                         guidance,
                         handwriting: handwriting.as_ref().and_then(|c| c.context.as_deref()),
                     };
-                    let draft = match action {
-                        submission::NoteAction::Page => {
-                            writer::generate(self, dispatch, note, deadline)
+                    let (draft, export) = match action {
+                        submission::NoteAction::Page { export } => {
+                            (writer::generate(self, dispatch, note, deadline), export)
                         }
-                        submission::NoteAction::Circled(outline) => {
-                            writer::generate_circled(self, dispatch, note, outline, deadline)
-                        }
+                        submission::NoteAction::Circled(outline) => (
+                            writer::generate_circled(self, dispatch, note, outline, deadline),
+                            None,
+                        ),
                         submission::NoteAction::Clarify(message) => {
                             writer::decline(&self.ledger, &note, message)?;
                             return present_stock_failure(
@@ -421,16 +423,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                             );
                         }
                     };
-                    return match draft {
-                        Ok(selection) => writer_display::present(
-                            &self.ledger,
-                            &mut self.workflow,
-                            &target,
-                            &mut input,
-                            &selection,
-                            &request,
-                            deadline,
-                        ),
+                    let selection = match draft {
+                        Ok(selection) => selection,
                         Err(err) => {
                             self.workflow.check_request_progress()?;
                             if let Err(display) = present_stock_failure(
@@ -444,9 +438,58 @@ impl<M: LLMEngine> Orchestrator<M> {
                                     "Stock Writer could not show its failure reply: {display:#}"
                                 );
                             }
-                            Err(err)
+                            return Err(err);
                         }
                     };
+                    let (selection, status) = if let Some(export) = export {
+                        let save = writer::PageSave {
+                            source: &source_observation,
+                            conversation,
+                            answer_page: opened.page(),
+                            operation,
+                            export,
+                        };
+                        let check_saved_ink = || {
+                            ensure!(
+                                notebook.scene(source)?.as_deref() == Some(scene.as_slice()),
+                                "Saved source ink changed before note export"
+                            );
+                            Ok(())
+                        };
+                        match writer::export_current_page(
+                            self,
+                            dispatch,
+                            selection,
+                            save,
+                            deadline,
+                            check_saved_ink,
+                        ) {
+                            Ok((selection, status)) => (selection, Some(status)),
+                            Err(err) => {
+                                self.workflow.check_request_progress()?;
+                                present_stock_failure(
+                                    &mut self.workflow,
+                                    &target,
+                                    &mut input,
+                                    Some(&request),
+                                    "Your draft is saved. Check the note destination before trying to save it again.",
+                                )?;
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        (selection, None)
+                    };
+                    return writer_display::present(
+                        &self.ledger,
+                        &mut self.workflow,
+                        &target,
+                        &mut input,
+                        &selection,
+                        &request,
+                        status,
+                        deadline,
+                    );
                 }
                 Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
                 Err(err) => Some(Err(err)),

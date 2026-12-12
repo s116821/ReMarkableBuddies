@@ -9,6 +9,7 @@ use std::time::Instant;
 
 const SAVED_NOTICE: &str = "Full draft saved in Buddy history.\n";
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn present(
     ledger: &Ledger,
     workflow: &mut Workflow,
@@ -16,6 +17,7 @@ pub(super) fn present(
     input: &mut RequestInput,
     selection: &WriterSelection,
     request: &str,
+    export_result: Option<&str>,
     deadline: Instant,
 ) -> Result<()> {
     let (draft, document, about) = selection.presentation()?;
@@ -26,17 +28,19 @@ pub(super) fn present(
     require_target(workflow, target.notebook, target.opened, input)?;
     let previous = target.previous()?;
     let first = previous.is_none();
+    let receipt = with_export_result(export_result, SAVED_NOTICE);
     let (mut output, notice) = StockWrite::prepare_reader(
         target,
         input,
         first,
-        ResidentOutputText::WriterSourceDraft(SAVED_NOTICE),
+        ResidentOutputText::WriterSourceDraft(&receipt),
     )?;
     let text = display_text(
         first,
         request,
         draft.text.as_deref().context("Writer draft text missing")?,
         about.as_deref(),
+        export_result,
         notice,
         |text| output.check_text(text).is_ok(),
     )?;
@@ -71,22 +75,32 @@ pub(super) fn present(
     Ok(())
 }
 
+fn with_export_result(result: Option<&str>, body: &str) -> String {
+    match result {
+        Some(status) => format!("{status}\n\n{body}"),
+        None => body.to_owned(),
+    }
+}
+
 fn display_text(
     first: bool,
     request: &str,
     markdown: &str,
     about: Option<&str>,
+    export_result: Option<&str>,
     notice: String,
     can_type: impl Fn(&str) -> bool,
 ) -> Result<String> {
     let draft = writer_draft_text(markdown, about)?;
-    let exchange = stock_page_text(first, &format_exchange(request, draft));
+    let answer = with_export_result(export_result, &draft);
+    let exchange = stock_page_text(first, &format_exchange(request, answer));
     if can_type(&exchange) {
         return Ok(exchange);
     }
     if let Some(about) = about {
         let label = crate::conversation::target::about_display_text(about);
-        let short = stock_page_text(first, &format!("{label}\n\n{SAVED_NOTICE}"));
+        let short_body = with_export_result(export_result, &format!("{label}\n\n{SAVED_NOTICE}"));
+        let short = stock_page_text(first, &short_body);
         if can_type(&short) {
             return Ok(short);
         }
@@ -112,6 +126,7 @@ mod tests {
                     request,
                     markdown,
                     None,
+                    None,
                     stock_page_text(first, SAVED_NOTICE),
                     fits,
                 )
@@ -125,6 +140,7 @@ mod tests {
                     request,
                     &long,
                     Some(about),
+                    None,
                     stock_page_text(first, SAVED_NOTICE),
                     fits
                 )?,
@@ -136,6 +152,40 @@ mod tests {
                 (&long, markdown),
             ] {
                 assert_eq!(show(question, note)?, format!("{prefix}{SAVED_NOTICE}"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_export_keeps_its_result_in_the_full_exchange_and_compact_receipt() -> Result<()> {
+        let request = "Save a note from this page.";
+        let markdown = "# Measurements\n\nPressure: 12 psi";
+        let long = format!("# Measurements\n\n{}", "x".repeat(KEYBOARD_MAX_CHARACTERS));
+        for status in [
+            "Saved to your configured note destination.",
+            "The destination may have received the note. Check the destination before retrying.",
+            "Your note destination reached a limit. Try exporting again later.",
+        ] {
+            for (first, prefix) in [(true, "ReMarkableBuddies\n\n"), (false, "")] {
+                let show = |markdown| {
+                    display_text(
+                        first,
+                        request,
+                        markdown,
+                        None,
+                        Some(status),
+                        stock_page_text(first, &with_export_result(Some(status), SAVED_NOTICE)),
+                        |text| text.chars().count() <= KEYBOARD_MAX_CHARACTERS,
+                    )
+                };
+                assert_eq!(
+                    show(markdown)?,
+                    format!(
+                        "{prefix}Q: {request}\n\nA: {status}\n\nMeasurements\n\nPressure: 12 psi\n"
+                    )
+                );
+                assert_eq!(show(&long)?, format!("{prefix}{status}\n\n{SAVED_NOTICE}"));
             }
         }
         Ok(())
