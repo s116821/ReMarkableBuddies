@@ -448,6 +448,29 @@ struct SubmissionModel {
     text: Vec<String>,
 }
 
+pub(in crate::workflow) fn diagram_draft_model(
+    png: &[u8],
+    readable: bool,
+) -> (impl crate::LLMEngine, &'static str, Option<&'static str>) {
+    // The caller already routed this request. Start at displayed-page recognition.
+    let case = if readable {
+        PageVisual::Mixed
+    } else {
+        PageVisual::Unreadable
+    };
+    let model = SubmissionModel {
+        guidance: None,
+        submission: Submission::PageVisual(case),
+        last_visible_text: None,
+        expect_reopened_history: false,
+        steps: Rc::new(Cell::new(1)),
+        source: Rc::new(RefCell::new(Some(STANDARD.encode(png)))),
+        images: vec![],
+        text: vec![],
+    };
+    (model, case.request(), case.draft())
+}
+
 impl crate::LLMEngine for SubmissionModel {
     fn guarded_timeout(&self) -> Option<Duration> {
         Some(Duration::from_secs(2))

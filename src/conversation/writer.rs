@@ -200,6 +200,95 @@ impl Ledger {
                     .all(|guard| current(guard.namespace, guard.record_id) == guard.parents),
         )
     }
+    /// Resolve the captured stock request and append its reply in one revision of the conversation.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn settle_stock_writer_capture(
+        &self,
+        conversation: Uuid,
+        exchange: Uuid,
+        expected: ExpectedHeads,
+        request: &str,
+        clarification: Option<&str>,
+        now: u64,
+    ) -> Result<()> {
+        crate::writer::validate_request(request)?;
+        let (_, root) = self.live_root(conversation, Some(&expected))?;
+        let id = crate::writer::stage(exchange, "source-capture");
+        let head = self
+            .store
+            .value(Namespace::Conversation, id)?
+            .context("stock Writer capture absent")?;
+        let Record::Turn(mut user) = Self::decode(&head)? else {
+            bail!("stock Writer capture is not a turn")
+        };
+        ensure!(
+            root.binding.is_some()
+                && user.id == id
+                && user.conversation == conversation
+                && user.exchange == exchange
+                && user.role == Role::User
+                && user.mode == Mode::Writer
+                && user.outcome == Outcome::Prepared
+                && user.sources == [crate::writer::stage(exchange, "source-evidence")],
+            "stock Writer capture is no longer pending"
+        );
+        user.updated_ms = now;
+        user.text = Some(request.into());
+        let operation = crate::writer::stage(exchange, "stock-writer-feedback");
+        let fingerprint = Self::fingerprint(&(operation, &expected, request, clarification))?;
+        let reply = if let Some(message) = clarification {
+            user.outcome = Outcome::Interpreted;
+            Turn {
+                id: crate::writer::stage(exchange, "clarification"),
+                role: Role::Assistant,
+                outcome: Outcome::Clarification,
+                text: Some(message.into()),
+                sequence: 0,
+                sources: vec![],
+                created_ms: now,
+                ..user.clone()
+            }
+        } else {
+            user.outcome = Outcome::Failed;
+            crate::conversation_feedback::opened_failure_reply(&user, &AttemptReason::RequestFailed)
+        };
+        Self::validate_turn(&user)?;
+        Self::validate_append_input(&reply, &[])?;
+        let mut batch = self.prepare_append(expected, reply, vec![], root)?;
+        batch.records.push(self.envelope(
+            Namespace::Conversation,
+            id,
+            ExpectedHeads([head.revision_id].into()),
+            Record::Turn(user),
+            vec![],
+        )?);
+        if clarification.is_none() {
+            let fact_id = Self::attempt_outcome_id(operation);
+            batch.records.push(self.envelope(
+                Namespace::Conversation,
+                fact_id,
+                ExpectedHeads::default(),
+                Record::OutcomeFact(OutcomeFact {
+                    id: fact_id,
+                    conversation,
+                    turn: id,
+                    outcome: Outcome::Failed,
+                    reason: AttemptReason::RequestFailed,
+                    settlement: None,
+                }),
+                vec![],
+            )?);
+        }
+        self.publish(
+            operation,
+            fingerprint,
+            batch.root,
+            batch.records,
+            batch.binding,
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn writer_turn(&self, id: Uuid, conversation: Uuid) -> Result<Turn> {
         self.live_root(conversation, None)?;
         let e = self

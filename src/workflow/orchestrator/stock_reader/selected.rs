@@ -612,7 +612,7 @@ fn recognize<M: LLMEngine>(
     progress: &mut dyn FnMut() -> Result<()>,
     confirm: &mut dyn FnMut() -> Result<()>,
 ) -> Result<StockRecognition> {
-    stock_recognition_inputs(engine, images, None, history)?;
+    stock_recognition_inputs(engine, images, None, history, None)?;
     let response = attempt.selected_first_answer()?.execute_model_with_guard(
         engine,
         &mut || {

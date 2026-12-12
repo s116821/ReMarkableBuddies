@@ -40,6 +40,9 @@ const SAVE_BUDGET: Duration = Duration::from_secs(5);
 mod replacement;
 pub(crate) mod research;
 mod selected;
+mod submission;
+mod writer;
+mod writer_display;
 #[cfg(test)]
 pub(crate) use selected::run_selected_stock_fixture;
 pub(crate) use selected::run_selected_stock_reader;
@@ -233,6 +236,32 @@ impl<M: LLMEngine> Orchestrator<M> {
         })
     }
 
+    fn recognize_stock_ink(
+        &mut self,
+        images: &[String],
+        handwriting: Option<&crate::handwriting::runtime::Capture>,
+        history: Option<&str>,
+        routing: Option<crate::config::product::ExportDestination>,
+    ) -> Result<String> {
+        self.workflow.check_request_progress()?;
+        if handwriting.is_some_and(|capture| capture.failure.is_some()) {
+            return Err(RequestFailure(AttemptReason::RequestFailed).into());
+        }
+        let model = super::ModelContent(&mut self.llm);
+        stock_recognition_inputs(
+            model.0,
+            images,
+            handwriting.and_then(|capture| capture.context.as_deref()),
+            history,
+            routing,
+        )
+        .map_err(|_| RequestFailure(AttemptReason::RequestFailed))?;
+        model
+            .0
+            .execute_with_progress(&mut || self.workflow.check_request_progress())
+            .map_err(|err| RequestFailure::after_handoff(&err).into())
+    }
+
     fn stock_question(
         &mut self,
         config: &Config,
@@ -317,13 +346,114 @@ impl<M: LLMEngine> Orchestrator<M> {
             .collect::<Vec<_>>();
         // The confirmed binding owns this captured request even after navigation.
         self.workflow.check_request_progress()?;
+        let original_digest = digest(&png);
+        let handwriting = self.handwriting.as_ref().map(|runtime| {
+            let targets = std::iter::once(original_digest.clone())
+                .chain(target_images.iter().map(|image| digest(image)))
+                .collect();
+            runtime.capture(self.ledger.store(), &targets, &mut || {
+                self.workflow
+                    .check_request_progress()
+                    .map_err(|_| crate::handwriting::ContextFailure::Canceled)
+            })
+        });
+        let target = StockOutputTarget {
+            notebook,
+            opened: &opened,
+            baseline: initial_scene.as_deref(),
+            inserted,
+        };
+        let expected_root = self
+            .ledger
+            .expected(Namespace::Conversation, conversation)?;
+        // In combined mode one recognition call selects the module before it
+        // saves a user turn. The Reader route already contains its reading.
+        let shared_reading = if let Some(dispatch) =
+            local.filter(|d| d.shared_source_writer_enabled())
+        {
+            let routed = self
+                .recognize_stock_ink(
+                    &images,
+                    handwriting.as_ref(),
+                    history.as_deref(),
+                    Some(config.export_destination()),
+                )
+                .and_then(|reply| submission::parse(&reply));
+            match routed {
+                Ok(submission::Routed::Note {
+                    request,
+                    guidance,
+                    draft_current_page,
+                }) => {
+                    let page_number = source
+                        .facts
+                        .order()
+                        .iter()
+                        .position(|page| *page == source.facts.page().page)
+                        .context("Writer source is outside its notebook")?
+                        + 1;
+                    let note = writer::DraftInput {
+                        conversation,
+                        operation: Uuid::new_v4(),
+                        answer_page: opened.page(),
+                        expected_root,
+                        source: &source_observation,
+                        page_number: page_number.try_into()?,
+                        png,
+                        request: request.clone(),
+                        guidance,
+                        handwriting: handwriting.as_ref().and_then(|c| c.context.as_deref()),
+                    };
+                    if !draft_current_page {
+                        let message = "I can draft a note from this page. That note action isn't available here yet.";
+                        writer::decline(&self.ledger, &note, message)?;
+                        return present_stock_failure(
+                            &mut self.workflow,
+                            &target,
+                            &mut input,
+                            Some(&request),
+                            message,
+                        );
+                    }
+                    return match writer::generate(self, dispatch, note, deadline) {
+                        Ok(selection) => writer_display::present(
+                            &self.ledger,
+                            &mut self.workflow,
+                            &target,
+                            &mut input,
+                            &selection,
+                            &request,
+                            deadline,
+                        ),
+                        Err(err) => {
+                            self.workflow.check_request_progress()?;
+                            if let Err(display) = present_stock_failure(
+                                &mut self.workflow,
+                                &target,
+                                &mut input,
+                                Some(&request),
+                                writer::draft_failure_message(),
+                            ) {
+                                log::debug!(
+                                    "Stock Writer could not show its failure reply: {display:#}"
+                                );
+                            }
+                            Err(err)
+                        }
+                    };
+                }
+                Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
+                Err(err) => Some(Err(err)),
+            }
+        } else {
+            None
+        };
         let source_id = Uuid::new_v4();
         let media = Media {
-            sha256: digest(&png),
+            sha256: original_digest,
             bytes: png.len() as u64,
             media_type: "image/png".into(),
         };
-        let original_digest = media.sha256.clone();
         self.ledger.stage_image(&media, png.as_slice())?;
         let mut question = turn(
             conversation,
@@ -335,8 +465,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         question.sources.push(source_id);
         let prepared = self.ledger.append(
             Uuid::new_v4(),
-            self.ledger
-                .expected(Namespace::Conversation, conversation)?,
+            expected_root,
             question.clone(),
             vec![ImageUse {
                 id: source_id,
@@ -371,50 +500,17 @@ impl<M: LLMEngine> Orchestrator<M> {
         question = stored_turn;
         let mut expected_turn = ExpectedHeads([stored.revision_id].into());
         let mut root = ExpectedHeads([prepared.historical.applied_root_revision].into());
-        let target = StockOutputTarget {
-            notebook,
-            opened: &opened,
-            baseline: initial_scene.as_deref(),
-            inserted,
-        };
         let mut staged_question = None;
         let mut research_evidence = None;
         let result = (|| -> Result<AnalysisResult> {
-            let handwriting = self.handwriting.as_ref().map(|runtime| {
-                let targets = std::iter::once(original_digest.clone())
-                    .chain(target_images.iter().map(|image| digest(image)))
-                    .collect();
-                runtime.capture(self.ledger.store(), &targets, &mut || {
-                    self.workflow
-                        .check_request_progress()
-                        .map_err(|_| crate::handwriting::ContextFailure::Canceled)
-                })
-            });
-            if handwriting
-                .as_ref()
-                .is_some_and(|capture| capture.failure.is_some())
-            {
-                self.workflow.check_request_progress()?;
-                return Err(RequestFailure(AttemptReason::RequestFailed).into());
-            }
-
-            let response = {
-                let model = super::ModelContent(&mut self.llm);
-                stock_recognition_inputs(
-                    model.0,
+            let response = match shared_reading {
+                Some(reading) => reading?,
+                None => self.recognize_stock_ink(
                     &images,
-                    handwriting
-                        .as_ref()
-                        .and_then(|capture| capture.context.as_deref()),
+                    handwriting.as_ref(),
                     history.as_deref(),
-                )
-                .map_err(|_| RequestFailure(AttemptReason::RequestFailed))?;
-                // The request already owns its retained source. A later page turn
-                // affects the final write, while health still bounds provider work.
-                model
-                    .0
-                    .execute_with_progress(&mut || self.workflow.check_request_progress())
-                    .map_err(|err| RequestFailure::after_handoff(&err))?
+                    None,
+                )?,
             };
             self.workflow.check_request_progress()?;
             let (interpretation, intent) = stock_interpretation::<M>(&response)?;
@@ -873,21 +969,22 @@ pub(crate) fn stock_recognition_inputs(
     images: &[String],
     handwriting: Option<&crate::handwriting::ConfirmedContext>,
     history: Option<&str>,
+    routing: Option<crate::config::product::ExportDestination>,
 ) -> Result<()> {
     engine.clear_content();
-    let prompt = ordinary_pdf::analysis_prompt(true, true, true);
-    let geometry = crate::conversation::target::GEOMETRY_CONTRACT;
+    let mut prompt = ordinary_pdf::analysis_prompt(true, true, true);
+    prompt.push('\n');
+    prompt.push_str(crate::conversation::target::GEOMETRY_CONTRACT);
+    if let Some(destination) = routing {
+        prompt = super::source_recognition::routed_reader_prompt(destination, &prompt);
+    }
     if let Some(context) = handwriting {
         let parts = crate::handwriting::runtime::researched_reader_payload(
-            &format!("{prompt}\n{geometry}"),
-            false,
-            images,
-            context,
+            &prompt, false, images, context,
         )?;
         crate::handwriting::runtime::send_parts(engine, &parts);
     } else {
         engine.add_text_content(&prompt);
-        engine.add_text_content(geometry);
         for image in images {
             engine.add_image_content(image);
         }

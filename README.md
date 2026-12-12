@@ -133,6 +133,12 @@ A separate, locally signed stock notebook Reader preview was installed and
 started on RM2 firmware `3.29.2.1`. A visible answer from one hold on that
 firmware still awaits verification. [Stock Reader source](https://github.com/s116821/ReMarkableBuddies/pull/444) · [Preview packaging](https://github.com/s116821/ReMarkableBuddies/pull/443)
 
+In stock previews built with the current-page Writer feature, enable Reader and
+Writer with local storage. Write “Make a note from this page” beside your notes
+and use the same lower-right hold. Buddy saves the editable Markdown draft in
+the conversation and displays it on the adjacent page when it fits. Larger
+drafts get a short notice on that page.
+
 ### Prerequisites
 
 - reMarkable 2 or reMarkable Paper Pro in developer mode
