@@ -2763,7 +2763,7 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
     use crate::{
         conversation::TextScope,
         retrieval::{NormalizedDocument, SourceFormat, SourceUnit},
-        writer::notebook::{command, runner},
+        writer::notebook::{command, runner, ValidatedNotebook},
     };
     use anyhow::Context as _;
 
@@ -2782,7 +2782,6 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
     )?;
     earlier.delivery?;
     let earlier = writer::stage(earlier.operation, "draft");
-    let path = files.0.join("notebook.json");
     let bytes = serde_json::to_vec(&NormalizedDocument {
         document: owner.document,
         format: SourceFormat::Notebook,
@@ -2794,13 +2793,14 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
             text: "Force = 10 N.".into(),
         }],
     })?;
-    std::fs::write(&path, &bytes)?;
+    let fingerprint = crate::storage::digest(&bytes);
+    let notebook = ValidatedNotebook::from_bytes(&bytes, &fingerprint)?;
     let request = command::Request::GenerateNotebook(Box::new(command::Generate {
         conversation,
         operation: Uuid::new_v4(),
         request: "Generate notes for the whole notebook.".into(),
-        document_file: path,
-        document_sha256: crate::storage::digest(&bytes),
+        document_file: files.0.join("unused-frozen-input.json"),
+        document_sha256: fingerprint,
         selection: TextScope::SuppliedNotebook,
         guidance: None,
         max_model_calls: 2,
@@ -2810,7 +2810,7 @@ fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> R
     drop(ledger);
     let preferences = crate::config::Personalization::default().snapshot()?;
     let (store, input) = crate::storage::Store::prepare_notebook_validated(paths, |ledger| {
-        command::prepare(ledger, &request, &preferences)
+        command::prepare_frozen(ledger, &request, &preferences, Some(notebook))
     })?;
     let command::Prepared::Fresh(input) = input else {
         anyhow::bail!("expected a fresh whole-notebook generation");
