@@ -2638,6 +2638,51 @@ pub(in crate::workflow) mod saved_reader {
 
     #[cfg(test)]
     #[test]
+    fn first_stock_result_keeps_the_saved_heading_and_ink() -> Result<()> {
+        let paragraph = |text: &str, style| native_text::Paragraph {
+            style,
+            characters: text
+                .chars()
+                .map(|value| native_text::Character {
+                    value,
+                    bold: style != 0,
+                    italic: false,
+                })
+                .collect(),
+        };
+        let mut heading = native_text::read(include_bytes!(
+            "../../../tests/fixtures/native-history/ink-before.rm"
+        ))?;
+        let title = crate::conversation_layout::CONVERSATION_TITLE;
+        heading.paragraphs = vec![paragraph(title, 1), paragraph("", 0), paragraph("", 0)];
+        for body in [
+            "Q: What is this?\n\nA: A circle.",
+            "I couldn't read the request.",
+            "Draft: A short note.",
+        ] {
+            let mut saved = heading.clone();
+            saved.paragraphs.truncate(2);
+            saved
+                .paragraphs
+                .extend(body.split('\n').map(|line| paragraph(line, 0)));
+            assert!(matches_saved_exchange(Some(&heading), &saved, body)?);
+
+            let mut edited = saved.clone();
+            edited.paragraphs[0].style = 0;
+            assert!(matches_saved_exchange(Some(&heading), &edited, body).is_err());
+
+            edited = saved.clone();
+            edited.scene_records.push(vec![0]);
+            assert!(matches_saved_exchange(Some(&heading), &edited, body).is_err());
+
+            saved.paragraphs.insert(2, paragraph(title, 1));
+            assert!(matches_saved_exchange(Some(&heading), &saved, body).is_err());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
     fn reused_reader_save_preserves_the_whole_prior_scene() -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
 
