@@ -34,6 +34,7 @@ use std::{
 
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
+pub(crate) mod research;
 mod selected;
 #[cfg(test)]
 pub(crate) use selected::run_selected_stock_fixture;
@@ -58,7 +59,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             let _run = crate::measurement::Run::new();
             let released = self.workflow.wait_for_stock_reader()?;
             let deadline = released.released_at + Duration::from_secs(90);
-            if let Err(err) = self.stock_question(config, &notebook, released.input, deadline) {
+            if let Err(err) =
+                self.stock_question(config, local, &notebook, released.input, deadline)
+            {
                 log::warn!("Stock notebook Reader stopped this request: {err:#}");
                 self.workflow.check_request_progress()?;
             }
@@ -68,11 +71,13 @@ impl<M: LLMEngine> Orchestrator<M> {
     fn stock_question(
         &mut self,
         config: &Config,
+        local: Option<&super::Dispatch<'_>>,
         notebook: &Notebook,
         mut input: RequestInput,
         deadline: Instant,
     ) -> Result<()> {
         let preference = config.request_personalization()?;
+        let research_policy = config.research_policy_snapshot()?.policy();
         let captured = notebook.capture(&mut input)?;
         let source = &captured.selection;
         let scene = &captured.scene;
@@ -307,6 +312,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             inserted: operation.is_some(),
         };
         let mut staged_question = None;
+        let mut research_evidence = None;
         let result = (|| -> Result<AnalysisResult> {
             let handwriting = self.handwriting.as_ref().map(|runtime| {
                 let targets = std::iter::once(original_digest.clone())
@@ -405,6 +411,36 @@ impl<M: LLMEngine> Orchestrator<M> {
                 }
                 staged_question = Some(staged);
             }
+            if research::required::<M>(research_policy, &response)? {
+                let dispatch = local.ok_or(RequestFailure(AttemptReason::RequestFailed))?;
+                dispatch.require_ledger(&self.ledger)?;
+                let evidence = research::prepare(
+                    &self.ledger,
+                    &question,
+                    source_id,
+                    (opened.document(), opened.page()),
+                    &root,
+                    &expected_turn,
+                )?;
+                root = evidence.1.root();
+                let (answer, evidence) = research::answer(
+                    &self.ledger,
+                    &mut self.llm,
+                    dispatch,
+                    &preference,
+                    &mut || {
+                        self.workflow.check_request_progress()?;
+                        notebook.check_session(&opened.session)
+                    },
+                    research_policy,
+                    deadline
+                        + crate::workflow::resident_source::ORDINARY_RESEARCH_AFTER_ACQUISITION,
+                    evidence,
+                )?;
+                reading.answer = answer;
+                research_evidence = Some(evidence);
+                return Ok(reading);
+            }
             let memory = self
                 .memory
                 .as_ref()
@@ -498,8 +534,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             Outcome::Generated,
             Some(stored_answer.clone()),
         )?;
-        self.ledger
-            .append(Uuid::new_v4(), root, result.clone(), vec![])?;
+        if let Some(mut evidence) = research_evidence {
+            evidence.generated(&self.ledger, Uuid::new_v4(), result.clone())?;
+        } else {
+            self.ledger
+                .append(Uuid::new_v4(), root, result.clone(), vec![])?;
+        }
         // Keep the answer durable before input, including if the user has moved on.
         require_target(&mut self.workflow, notebook, &opened, &mut input)?;
         let previous = target.previous()?;
