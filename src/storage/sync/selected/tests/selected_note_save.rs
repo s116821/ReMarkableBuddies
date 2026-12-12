@@ -399,7 +399,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
                 .join()
                 .expect("fixture Worker panicked")
         })
-        .unwrap();
+        .unwrap()
     };
     let export = |journal: &SelectedNoteExport<'_>,
                   supersede: bool,
