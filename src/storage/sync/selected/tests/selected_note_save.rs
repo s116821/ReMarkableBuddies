@@ -37,6 +37,30 @@ fn selected_stock_configured_capacities_save_verifies_content_and_reopens_withou
     exercise(false, false, true)
 }
 
+fn accept_fixture_preferences(fixture: &WriterFixture, pending: &ReaderPreferences) -> Result<()> {
+    let store = &fixture.correction.a;
+    let [_, preferences] = pending.gates();
+    let original = store
+        .selected_snapshot(preferences.scope(), MAX_ITEMS)?
+        .context("fixture shared preferences absent")?
+        .token;
+    let mut events = store.selected_winner_events();
+    let mut worker = fixture.correction.engine(store);
+    for _ in 0..24 {
+        worker.step()?;
+        while let Ok(event) = events.try_recv() {
+            if event.previous == original {
+                assert!(
+                    event.original_won,
+                    "fixture preferences lost their own slot"
+                );
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("the shared Worker did not accept the fixture preferences");
+}
+
 fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let fixture = WriterFixture::new(false);
@@ -83,14 +107,24 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
         &json!({"paths": fixture_store.paths, "reader": {"selection": fixture.scope},
             "product_settings": settings, "capacities_export": connection}),
     )?;
-    let (policy, token) = ReaderPreferences::from_binding(
-        fixture_store.clone(),
-        fixture.path.clone(),
-        &fixture.writer,
-        Instant::now(),
-        fixture.correction.binding.clone(),
-        |_| panic!("established Reader opened new transport"),
-    )?;
+    let open_policy = || {
+        ReaderPreferences::from_binding(
+            fixture_store.clone(),
+            fixture.path.clone(),
+            &fixture.writer,
+            Instant::now(),
+            fixture.correction.binding.clone(),
+            |_| panic!("established Reader opened new transport"),
+        )
+    };
+    let (pending, pending_token) = open_policy()?;
+    accept_fixture_preferences(&fixture, &pending)?;
+    let stale = pending
+        .check_progress(&fixture.writer, &pending_token)
+        .expect_err("Worker acceptance must invalidate the old pinned preference revision");
+    assert_eq!(stale.to_string(), "preference progress selection changed");
+    drop(pending);
+    let (policy, token) = open_policy()?;
     let source = Uuid::new_v4();
     let target = Uuid::new_v4();
     let conversation = Uuid::new_v4();
