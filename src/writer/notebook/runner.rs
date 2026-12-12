@@ -93,7 +93,33 @@ pub(crate) fn run_checked<E: LLMEngine>(
             finalized: None,
         };
     };
-    run_owned_checked(ledger, engine, input, stopped, &owner, Instant::now())
+    run_owned_checked(ledger, engine, input, stopped, &owner, Instant::now(), None)
+}
+
+pub(crate) fn run_submitted<E: LLMEngine>(
+    ledger: &Ledger,
+    engine: &mut E,
+    input: Input,
+    (owner, submitted): (
+        &super::super::Owner<'_>,
+        &crate::conversation::SubmittedUser,
+    ),
+    canceled: &mut dyn FnMut() -> bool,
+) -> (
+    Completed,
+    Option<crate::conversation::notebook::NotebookStopped>,
+) {
+    let mut failure = None;
+    let result = run_owned_checked(
+        ledger,
+        engine,
+        input,
+        &mut |_| canceled(),
+        owner,
+        Instant::now(),
+        Some((submitted, &mut failure)),
+    );
+    (result, failure)
 }
 impl Report {
     fn new(input: &Input) -> Self {
@@ -128,7 +154,15 @@ pub(crate) fn run_owned<E: LLMEngine>(
     owner: &super::super::Owner<'_>,
     started: Instant,
 ) -> Completed {
-    run_owned_checked(ledger, engine, input, &mut |_| canceled(), owner, started)
+    run_owned_checked(
+        ledger,
+        engine,
+        input,
+        &mut |_| canceled(),
+        owner,
+        started,
+        None,
+    )
 }
 fn run_owned_checked<E: LLMEngine>(
     ledger: &Ledger,
@@ -137,6 +171,10 @@ fn run_owned_checked<E: LLMEngine>(
     stopped: &mut dyn FnMut(Check) -> bool,
     owner: &super::super::Owner<'_>,
     started: Instant,
+    submitted: Option<(
+        &crate::conversation::SubmittedUser,
+        &mut Option<crate::conversation::notebook::NotebookStopped>,
+    )>,
 ) -> Completed {
     let mut report = Report::new(&input);
     if !std::ptr::eq(owner.0, ledger.store().as_ref()) {
@@ -163,7 +201,9 @@ fn run_owned_checked<E: LLMEngine>(
             admission,
             payloads,
         } = input;
-        let Some(cursor) = ledger.admit_notebook(admission)? else {
+        let Some(cursor) =
+            ledger.admit_notebook_input(admission, submitted.as_ref().map(|(user, _)| *user))?
+        else {
             report.status = Status::Historical;
             return Ok(None);
         };
@@ -174,6 +214,7 @@ fn run_owned_checked<E: LLMEngine>(
             stopped: &mut *stopped,
             report: &mut report,
             started,
+            submitted_failure: submitted.map(|(user, failure)| (user.turn().id, failure)),
         };
         let Some(cursor) = run_sequence(
             cursor,
@@ -255,6 +296,10 @@ struct Runner<'a, E> {
     stopped: &'a mut dyn FnMut(Check) -> bool,
     report: &'a mut Report,
     started: Instant,
+    submitted_failure: Option<(
+        Uuid,
+        &'a mut Option<crate::conversation::notebook::NotebookStopped>,
+    )>,
 }
 impl<E: LLMEngine> Runner<'_, E> {
     fn step(
@@ -328,9 +373,17 @@ impl<E: LLMEngine> Runner<'_, E> {
         };
         let (result, status, reported) =
             classify_result(kind, response.as_ref(), stop, invoked, self.report)?;
-        let publication = self
-            .ledger
-            .finish_notebook_stage_observed(prepared, result)?;
+        let failed_user = self
+            .submitted_failure
+            .as_ref()
+            .filter(|_| status == Status::Failed)
+            .map(|(user, _)| *user);
+        let (publication, failure) =
+            self.ledger
+                .finish_notebook_stage_receiving(prepared, result, failed_user)?;
+        if let Some((_, stopped)) = self.submitted_failure.as_mut() {
+            **stopped = failure;
+        }
         match publication {
             NotebookStagePublication::Generated(cursor) => {
                 self.report.confirmed_stage_results += 1;

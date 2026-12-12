@@ -4,13 +4,14 @@ use crate::{
     config::{self, Config, PersonalizationSnapshot},
     conversation::{
         notebook::{ArchivedNormalizedSource, NotebookAdmission, NotebookPlan},
-        ContextBudget, Ledger, Mode, Outcome, Record, Role, Turn, TurnRange,
+        ContextBudget, ContextView, ExpectedHeads, Ledger, Mode, Outcome, Record, Role,
+        SubmittedUser, Turn, TurnRange,
     },
     storage::{Namespace, Store},
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, time::Instant};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -323,7 +324,11 @@ pub(crate) fn prepare_receiving(
         request,
         preference,
         frozen,
-        Some((expected, document)),
+        Some(RoutedNotebook {
+            expected,
+            document,
+            submitted: None,
+        }),
         memory,
     )? {
         Prepared::Fresh(input) => Ok(*input),
@@ -331,12 +336,131 @@ pub(crate) fn prepare_receiving(
     }
 }
 
+struct RoutedNotebook<'a> {
+    expected: &'a ExpectedHeads,
+    document: Uuid,
+    submitted: Option<(&'a SubmittedUser, &'a ContextView)>,
+}
+
+pub(crate) fn refine_submitted(
+    ledger: &Ledger,
+    engine: &mut dyn crate::LLMEngine,
+    (submitted, prior): (&SubmittedUser, Uuid),
+    (history, preference, memory): (
+        &ContextView,
+        &PersonalizationSnapshot,
+        Option<&crate::memory::LocalMemory>,
+    ),
+    (owner, deadline): (&crate::writer::Owner<'_>, Instant),
+    canceled: &mut dyn FnMut() -> bool,
+) -> Result<crate::writer::SubmittedReply> {
+    use crate::writer::{stage, ModelStage, SubmittedReply};
+
+    submitted.check_current(ledger)?;
+    let user = submitted.turn();
+    let (document, _, _) = submitted
+        .composer_visit()
+        .context("notebook composer visit absent")?;
+    let request = Request::RefineNotebook(Box::new(Refine {
+        conversation: user.conversation,
+        operation: user.exchange,
+        request: user
+            .text
+            .clone()
+            .context("notebook refinement text absent")?,
+        draft: prior,
+        max_model_calls: MAX_CALLS,
+        history_range: None,
+    }));
+    let expected = submitted.heads().0;
+    let Prepared::Fresh(input) = prepare_inner(
+        ledger,
+        &request,
+        preference,
+        None,
+        Some(RoutedNotebook {
+            expected: &expected,
+            document,
+            submitted: Some((submitted, history)),
+        }),
+        memory,
+    )?
+    else {
+        anyhow::bail!("submitted notebook refinement already consumed");
+    };
+    let source = input.admission.archive.id;
+    let (result, failure) = runner::run_submitted(
+        ledger,
+        &mut ModelStage::for_notebook(engine, deadline),
+        *input,
+        (owner, submitted),
+        &mut || Instant::now() >= deadline || canceled(),
+    );
+    if let Some(finalized) = result.finalized {
+        let Record::Turn(draft) = Ledger::decode(finalized.draft())? else {
+            anyhow::bail!("submitted notebook result kind changed");
+        };
+        let user_revision = finalized
+            .guards()
+            .iter()
+            .find(|e| e.namespace == Namespace::Conversation && e.record_id == user.id)
+            .context("final notebook user guard absent")?
+            .revision_id;
+        return Ok(SubmittedReply {
+            root: finalized.root().revision_id,
+            head: (draft.id, finalized.draft().revision_id),
+            notebook_user_revision: Some(user_revision),
+            text: draft.text.context("refined notebook text absent")?,
+            failed: false,
+        });
+    }
+    let stopped = failure.with_context(|| {
+        format!(
+            "Submitted notebook refinement stopped: {:?}",
+            result.report.status
+        )
+    })?;
+    ensure!(
+        result.report.status == runner::Status::Failed && Instant::now() < deadline && !canceled(),
+        "notebook failure no longer belongs to the active submission"
+    );
+    let message = crate::conversation_feedback::draft_failure_message();
+    let id = stage(user.exchange, "draft");
+    let feedback = Turn {
+        id,
+        sequence: 0,
+        role: Role::Assistant,
+        mode: Mode::Writer,
+        outcome: Outcome::Failed,
+        text: Some(message.into()),
+        sources: vec![source],
+        ..user.clone()
+    };
+    let saved = ledger.append(
+        stage(user.exchange, "finish"),
+        stopped.root,
+        feedback,
+        vec![],
+    )?;
+    let envelope = ledger
+        .store()
+        .value(Namespace::Conversation, id)?
+        .context("notebook failure reply absent")?;
+    Ok(SubmittedReply {
+        root: saved.historical.applied_root_revision,
+        head: (id, envelope.revision_id),
+        notebook_user_revision: Some(stopped.user_revision),
+        text: message.into(),
+        failed: true,
+    })
+}
+
 fn prepare_inner(
     ledger: &Ledger,
     request: &Request,
     preference: &PersonalizationSnapshot,
     frozen: Option<ValidatedNotebook>,
-    routed: Option<(&crate::conversation::ExpectedHeads, Uuid)>,
+    routed: Option<RoutedNotebook<'_>>,
     memory: Option<&crate::memory::LocalMemory>,
 ) -> Result<Prepared> {
     request.preflight()?;
@@ -352,6 +476,19 @@ fn prepare_inner(
     let plan_id = NotebookPlan::identity(request.operation());
     if let Some(envelope) = ledger.store().value(Namespace::Conversation, plan_id)? {
         ensure!(routed.is_none(), "routed notebook operation consumed");
+        ensure!(
+            ledger
+                .store()
+                .value(
+                    Namespace::Conversation,
+                    Ledger::receipt_id(crate::writer::stage(
+                        request.operation(),
+                        "prepare-composer-notebook"
+                    )),
+                )?
+                .is_none(),
+            "notebook refinement belongs to a submitted conversation turn"
+        );
         let Record::NotebookPlan(plan) = Ledger::decode(&envelope)? else {
             anyhow::bail!("notebook operation identity changed")
         };
@@ -419,27 +556,44 @@ fn prepare_inner(
     // This snapshot is captured before all related reads, then carried through adoption.
     let expected = ledger.expected(Namespace::Conversation, request.conversation())?;
     ensure!(
-        routed.is_none_or(|(admitted, _)| *admitted == expected),
+        routed
+            .as_ref()
+            .is_none_or(|route| *route.expected == expected),
         "routed notebook history changed"
     );
-    let context = ledger.context_range(
-        request.conversation(),
-        range,
-        &ContextBudget {
-            max_text_bytes: 16 * 1024,
-            max_turns: 256,
-            provider_token_limit: Some(16 * 1024),
-        },
-        |turns| {
-            Ok(turns
+    let standalone_context;
+    let submitted = routed.as_ref().and_then(|route| route.submitted);
+    let context = if let Some((user, history)) = submitted {
+        ensure!(
+            history
+                .turns
                 .iter()
-                .map(|t| t.text.as_ref().map_or(0, String::len))
-                .sum())
-        },
-    )?;
-    let user_id = Uuid::new_v5(
-        &Uuid::NAMESPACE_URL,
-        format!("urn:rmb:writer:v1:{}:user", request.operation()).as_bytes(),
+                .all(|turn| turn.conversation == user.turn().conversation
+                    && turn.sequence < user.turn().sequence),
+            "notebook history includes the new submission"
+        );
+        history
+    } else {
+        standalone_context = ledger.context_range(
+            request.conversation(),
+            range,
+            &ContextBudget {
+                max_text_bytes: 16 * 1024,
+                max_turns: 256,
+                provider_token_limit: Some(16 * 1024),
+            },
+            |turns| {
+                Ok(turns
+                    .iter()
+                    .map(|t| t.text.as_ref().map_or(0, String::len))
+                    .sum())
+            },
+        )?;
+        &standalone_context
+    };
+    let user_id = submitted.map_or_else(
+        || crate::writer::stage(request.operation(), "user"),
+        |(submitted, _)| submitted.turn().id,
     );
     let (source, archive, prior) = match request.model() {
         Request::GenerateNotebook(input) => {
@@ -506,12 +660,12 @@ fn prepare_inner(
         }
         _ => unreachable!(),
     };
-    let images = if let Some((_, document)) = routed {
+    let images = if let Some(route) = routed {
         ensure!(
-            archive.document == document,
+            archive.document == route.document,
             "routed notebook source document changed"
         );
-        crate::conversation::receiving::images::resolve(ledger, &context)?
+        crate::conversation::receiving::images::resolve(ledger, context)?
     } else {
         Default::default()
     };
@@ -530,7 +684,12 @@ fn prepare_inner(
             )
         })
         .transpose()?;
-    let payloads = FrozenNotebookPayloads::new_with_memory(
+    let freeze = if submitted.is_some() {
+        FrozenNotebookPayloads::new_with_bound_history
+    } else {
+        FrozenNotebookPayloads::new_with_memory
+    };
+    let payloads = freeze(
         &source,
         &archive,
         PayloadContext {

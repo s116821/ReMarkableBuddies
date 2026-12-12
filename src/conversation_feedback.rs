@@ -8,7 +8,7 @@ pub(crate) const SAVED_ANSWER_UNDISPLAYABLE: &str =
     "I saved the answer, but couldn't display it on this page.";
 pub(crate) const SAVED_DRAFT_NOTICE: &str = "Full draft saved in Buddy history.";
 pub(crate) const MISSING_DRAFT: &str = "There is no saved draft to refine in this conversation.";
-pub(crate) const WHOLE_NOTEBOOK_DRAFT: &str =
+const RETIRED_NOTEBOOK_NOTICE: &str =
     "This is a whole-notebook draft. Use Writer's notebook refinement to update it.";
 
 pub(crate) fn draft_failure_message() -> &'static str {
@@ -31,7 +31,7 @@ pub(crate) fn refinement_notice_id(exchange: Uuid) -> Uuid {
 }
 
 pub(crate) fn is_refinement_notice(text: &str) -> bool {
-    matches!(text, MISSING_DRAFT | WHOLE_NOTEBOOK_DRAFT)
+    matches!(text, MISSING_DRAFT | RETIRED_NOTEBOOK_NOTICE)
 }
 
 pub(crate) fn is_composer_notice(turn: &Turn) -> bool {
