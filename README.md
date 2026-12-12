@@ -30,11 +30,10 @@ Legacy `openspec/...` references in component guides resolve there after migrati
 
 ## Using Reader on the tablet
 
-The signed resident package for automatic answer pages targets reMarkable 2
-firmware `3.28.0.172`. A working build for `3.29.2.1` is still pending.
-[Firmware and installation](#installation)
+Use the signed resident installation or the stock notebook Reader preview
+described in [Firmware and installation](#installation).
 
-1. With automatic answer pages enabled, start with a single notebook page. Circle `24 / 6` and write “What is the answer to this?” beside it.
+1. Start with a one-page portrait Blank notebook. Circle `24 / 6` and write “What is the answer to this?” beside it. Buddy opens the adjacent conversation, so leave the notebook at one page.
 2. Hold one finger in the **lower-right corner** for three seconds, then release once.
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
@@ -100,10 +99,13 @@ Synthetic native tests do not establish physical-finger or Paper Pro acceptance.
 
 ## Installation
 
-Check the firmware in the tablet's settings or read it with Manager before
-choosing a resident package. Manager can read tablet status on RM2 firmware
-`3.29.2.1`. The one-page Reader workflow on that firmware still needs a
-compatible SDK and signed package. [SDK firmware comparison](https://github.com/s116821/ReMarkableOpenSDK/blob/main/docs/native/resident-components.md#rm2-firmware-comparison)
+Check the tablet's firmware in Settings or with Manager before installing.
+The published automatic answer-page resident installation targets reMarkable 2
+firmware `3.28.0.172`.
+
+A separate, locally signed stock notebook Reader preview has installed and
+started on RM2 firmware `3.29.2.1`. A visible answer from one hold on that
+firmware still awaits verification. [Stock Reader source](https://github.com/s116821/ReMarkableBuddies/pull/444) · [Preview packaging](https://github.com/s116821/ReMarkableBuddies/pull/443)
 
 ### Prerequisites
 
