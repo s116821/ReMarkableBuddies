@@ -1,5 +1,5 @@
 //! Installed RM2 3.29 Reader backed by saved notebook observations and stock UI.
-use super::super::selected_resident_reader::feedback::RequestFailure;
+use super::super::selected_resident_reader::{bound::BoundAnalysis, feedback::RequestFailure};
 use super::{ordinary_pdf, AnalysisResult, Orchestrator, Workflow};
 use crate::{
     config::Config,
@@ -335,8 +335,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .map_err(|err| RequestFailure::after_handoff(&err))?
             };
             self.workflow.check_request_progress()?;
-            let mut reading = stock_recognition::<M>(&response)?;
-            question.text = Some(reading.question.clone());
+            let interpretation = stock_interpretation::<M>(&response)?;
+            question.text = Some(interpretation.question().to_owned());
             question.outcome = Outcome::Interpreted;
             question.updated_ms = clock_ms()?;
             let interpreted = self.ledger.advance(
@@ -347,6 +347,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             )?;
             root = ExpectedHeads([interpreted.historical.applied_root_revision].into());
             expected_turn = self.ledger.expected(Namespace::Conversation, question.id)?;
+            let mut reading = match interpretation {
+                BoundAnalysis::Answer(reading) => reading,
+                BoundAnalysis::MarkedOnly(_) => {
+                    return Err(RequestFailure(AttemptReason::UnclearRequest).into());
+                }
+            };
             if target.inserted {
                 let staged = (|| {
                     ensure!(
@@ -568,6 +574,16 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             &stored_answer,
         )
+    }
+}
+
+fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<BoundAnalysis> {
+    match stock_recognition::<M>(response) {
+        Ok(reading) => Ok(BoundAnalysis::Answer(reading)),
+        Err(error) => match Orchestrator::<M>::validate_bound_reading(response) {
+            Ok(marked @ BoundAnalysis::MarkedOnly(_)) => Ok(marked),
+            _ => Err(error),
+        },
     }
 }
 
@@ -848,7 +864,9 @@ REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}
 TARGET_JSON: {"subject":"24 / 6","geometry":{"components":[[[300000,100000],[600000,100000],[600000,300000],[300000,300000]]]},"understanding":{"status":"interpreted"}}
 ---
 ANSWER: Deferred"#;
-        let reading = stock_recognition::<OpenAI>(response)?;
+        let BoundAnalysis::Answer(reading) = stock_interpretation::<OpenAI>(response)? else {
+            anyhow::bail!("expected an interpreted question with a selection");
+        };
         assert_eq!(reading.question, "What is the answer to this?");
         let prefix = unified_stock_reader_text(
             true,
@@ -916,7 +934,24 @@ ANSWER: Deferred"#;
                 receipt,
             )?;
 
+            let marked_response = "QUESTION: G? unc. here\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\n---\nANSWER: NONE";
+            let BoundAnalysis::MarkedOnly(marked) =
+                stock_interpretation::<crate::OpenAI>(marked_response)?
+            else {
+                anyhow::bail!("expected an exact marked question without an answer");
+            };
+            assert_eq!(marked, "G? unc. here");
+            assert!(stock_interpretation::<crate::OpenAI>(
+                &marked_response.replace("present", "absent")
+            )
+            .is_err());
+
             let cases = [
+                (
+                    Outcome::Interpreted,
+                    Some(marked.as_str()),
+                    AttemptReason::UnclearRequest,
+                ),
                 (Outcome::Prepared, None, AttemptReason::UnclearRequest),
                 (Outcome::Prepared, None, AttemptReason::RequestFailed),
                 (
