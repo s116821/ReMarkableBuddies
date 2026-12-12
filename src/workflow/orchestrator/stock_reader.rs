@@ -370,18 +370,18 @@ impl<M: LLMEngine> Orchestrator<M> {
             None
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
+        let target = StockOutputTarget {
+            notebook,
+            opened: &opened,
+            baseline: initial_scene.as_deref(),
+            inserted,
+        };
         let rendered = stock_source_images(&captured, deadline, &mut || {
             self.workflow.check_request_progress()
         });
-        let (page, paper_revision) = report_stock_source_failure(rendered, inserted, || {
+        let (page, paper_revision) = report_stock_source_failure(rendered, || {
             ensure!(Instant::now() < deadline, "Stock Reader request expired");
             self.workflow.check_request_progress()?;
-            let target = StockOutputTarget {
-                notebook,
-                opened: &opened,
-                baseline: initial_scene.as_deref(),
-                inserted: true,
-            };
             present_source_failure(&mut self.workflow, &target, &mut input)
         })?;
         if let Some(revision) = paper_revision {
@@ -408,12 +408,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .map_err(|_| crate::handwriting::ContextFailure::Canceled)
             })
         });
-        let target = StockOutputTarget {
-            notebook,
-            opened: &opened,
-            baseline: initial_scene.as_deref(),
-            inserted,
-        };
         let mut heading = None;
         let expected_root = self
             .ledger
@@ -1183,13 +1177,9 @@ fn stock_source_images(
 
 fn report_stock_source_failure<T>(
     rendered: Result<T>,
-    inserted: bool,
     show_failure: impl FnOnce() -> Result<()>,
 ) -> Result<T> {
     rendered.inspect_err(|_| {
-        if !inserted {
-            return;
-        }
         if let Err(error) = show_failure() {
             log::debug!("Stock Reader could not show saved-source failure: {error:#}");
         }
@@ -1838,18 +1828,26 @@ fn stock_page_text(first: bool, body: &str) -> String {
     }
 }
 
+fn source_failure_message(target: &StockOutputTarget<'_>) -> Result<&'static str> {
+    ensure!(
+        target.previous()?.is_none() == target.inserted,
+        "Source failure requires a new blank page or an existing Buddy heading"
+    );
+    Ok(crate::conversation_feedback::describe_reason(&AttemptReason::RequestFailed, false).2)
+}
+
 fn present_source_failure(
     workflow: &mut Workflow,
     target: &StockOutputTarget<'_>,
     input: &mut RequestInput,
 ) -> Result<()> {
-    ensure!(
-        target.inserted && target.previous()?.is_none(),
-        "Stock Reader source failure requires an empty newly opened page"
-    );
-    let message =
-        crate::conversation_feedback::describe_reason(&AttemptReason::RequestFailed, false).2;
-    present_stock_failure(workflow, target, input, None, message)
+    present_stock_failure(
+        workflow,
+        target,
+        input,
+        None,
+        source_failure_message(target)?,
+    )
 }
 
 fn present_stock_result_failure(
@@ -2718,7 +2716,7 @@ LastOpen=@ByteArray({document})
     }
 
     #[test]
-    fn admitted_blank_ink_render_failure_reports_on_the_new_conversation() -> Result<()> {
+    fn admitted_ink_render_failure_reports_on_new_and_reused_conversations() -> Result<()> {
         use crate::device::stock_reader::CapturedSource;
         use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
         use remarkable_rm::Pen;
@@ -2752,15 +2750,31 @@ LastOpen=@ByteArray({document})
             pdf: None,
             default_text_layout: true,
         };
-        for fresh in [true, false] {
-            let mut shown = 0;
+        let notebook = Notebook::fixture(PathBuf::new());
+        let old_text = stock_page_text(true, "Q: Previous question\nA: Saved answer\n");
+        let history = staged_question_scene(&old_text);
+        let unrelated = staged_question_scene("My personal notes");
+        for (inserted, baseline, expected) in [
+            (true, None, true),
+            (false, Some(history.as_slice()), true),
+            (false, Some(unrelated.as_slice()), false),
+            (true, Some(history.as_slice()), false),
+            (false, None, false),
+        ] {
+            let target = StockOutputTarget {
+                notebook: &notebook,
+                opened: &source.selection,
+                baseline,
+                inserted,
+            };
+            let mut shown = None;
             let result = stock_source_images(
                 &source,
                 Instant::now() + Duration::from_secs(5),
                 &mut || Ok(()),
             );
-            let error = report_stock_source_failure(result, fresh, || {
-                shown += 1;
+            let error = report_stock_source_failure(result, || {
+                shown = Some(source_failure_message(&target)?);
                 Ok(())
             })
             .unwrap_err();
@@ -2768,9 +2782,12 @@ LastOpen=@ByteArray({document})
                 error.to_string(),
                 "saved scene contains an unapplied eraser"
             );
-            assert_eq!(shown, usize::from(fresh));
+            assert_eq!(
+                shown,
+                expected.then_some("This request could not be completed.")
+            );
         }
-        report_stock_source_failure(Ok(()), true, || panic!("successful render showed feedback"))
+        report_stock_source_failure(Ok(()), || panic!("successful render showed feedback"))
     }
 
     #[test]
@@ -2862,7 +2879,7 @@ LastOpen=@ByteArray({document})
             fs::write(&content, serde_json::to_vec(&layout)?)?;
             let historical = include_bytes!("../../../tests/fixtures/native-history/ink-before.rm");
             let mut shown = 0;
-            let failure = report_stock_source_failure(render(&capture(historical)?), true, || {
+            let failure = report_stock_source_failure(render(&capture(historical)?), || {
                 shown += 1;
                 Ok(())
             });

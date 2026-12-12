@@ -229,8 +229,13 @@ fn answer_payload(
     for image in images {
         model.add_image_content(image);
     }
-    let answer = execute(model, progress)
-        .map_err(|_| anyhow::anyhow!("subject memory enrichment provider or progress failed"))?;
+    let answer = execute(model, progress).map_err(|error| {
+        if error.is::<crate::llm::ProviderRefused>() {
+            crate::llm::ProviderRefused.into()
+        } else {
+            anyhow::anyhow!("subject memory enrichment provider or progress failed")
+        }
+    })?;
     progress()?;
     let answer = answer
         .trim()

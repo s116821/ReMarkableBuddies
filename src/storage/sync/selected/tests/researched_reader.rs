@@ -753,6 +753,7 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         submissions: usize,
         refuse: bool,
         plain: bool,
+        plain_failure: Option<anyhow::Error>,
     }
     impl LLMEngine for FinalAnswer {
         fn add_text_content(&mut self, text: &str) {
@@ -765,6 +766,9 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         fn execute(&mut self) -> Result<String> {
             assert!(self.plain, "stock answer escaped guarded dispatch");
             self.submissions += 1;
+            if let Some(error) = self.plain_failure.take() {
+                return Err(error);
+            }
             Ok("ANSWER: From the saved notebook.".into())
         }
         fn execute_with_deadline(
@@ -988,6 +992,33 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         )?;
         assert_eq!(answer, "From the saved notebook.");
         assert_eq!(model.submissions, 1);
+    }
+    const PRIVATE_DETAIL: &str = "private fixture transport detail";
+    for (failure, refused) in [
+        (
+            anyhow::Error::new(crate::llm::ProviderRefused).context(PRIVATE_DETAIL),
+            true,
+        ),
+        (anyhow::anyhow!(PRIVATE_DETAIL), false),
+    ] {
+        let mut model = FinalAnswer {
+            plain: true,
+            plain_failure: Some(failure),
+            ..FinalAnswer::default()
+        };
+        let error = crate::memory::context::answer_from_saved_notebook(
+            &mut model,
+            QUESTION,
+            &[STANDARD.encode(&png)],
+            None,
+            &preference,
+            None,
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(model.submissions, 1);
+        assert_eq!(error.is::<crate::llm::ProviderRefused>(), refused);
+        assert!(!format!("{error:#}").contains(PRIVATE_DETAIL));
     }
     assert_eq!(scope.constructions(), 0);
     assert!(peer.requests.lock().unwrap().is_empty());

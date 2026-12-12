@@ -23,6 +23,7 @@ pub struct SelectedBindingCandidate {
     selection: SelectionToken,
     root_revision: Uuid,
     binding_revision: Uuid,
+    binding_actor: Uuid,
     receipt: BindingReceipt,
 }
 impl SelectedBindingCandidate {
@@ -34,6 +35,10 @@ impl SelectedBindingCandidate {
     }
     pub fn binding_revision(&self) -> Uuid {
         self.binding_revision
+    }
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn binding_actor(&self) -> Uuid {
+        self.binding_actor
     }
     pub fn receipt(&self) -> &BindingReceipt {
         &self.receipt
@@ -433,6 +438,7 @@ impl SelectedAdmission {
             selection: published.token,
             root_revision,
             binding_revision,
+            binding_actor: store.actor_id,
             receipt,
         })
     }
@@ -504,6 +510,7 @@ fn inspect_projection(
         selection: snapshot.token.clone(),
         root_revision: root_envelope.revision_id,
         binding_revision: binding_envelope.revision_id,
+        binding_actor: binding_envelope.actor_id,
         receipt: binding.receipt.clone(),
     })))
 }
