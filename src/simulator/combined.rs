@@ -2021,6 +2021,17 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         }
     }
 
+    let verify_cleanup = |paths, conversation| -> Result<()> {
+        let mut session =
+            crate::storage::conversation_cleanup::Session::open(paths, &Default::default())?;
+        let snapshot = session.snapshot(conversation)?;
+        let eligible =
+            crate::conversation::cleanup::eligible(&snapshot, conversation, &mut session.budget)?;
+        assert!(!eligible.requires_deleted_page);
+        assert_eq!(eligible.summary.turns, 4);
+        Ok(())
+    };
+
     for (input, draft_reply, reader_enabled, enabled) in [
         (INPUT, Some(DRAFT), true, true),
         ("Turn our discussion into a note.", Some(DRAFT), false, true),
@@ -2033,48 +2044,56 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         ("Don't write a note. Explain the answer.", None, true, true),
     ] {
         let files = SimulatorLedger::new();
-        let ledger = files.open_targets()?;
+        let cleanup =
+            !enabled || (!reader_enabled && draft_reply.is_none()) || draft_reply == Some(REFUSAL);
+        let ledger = if cleanup {
+            files.open()?
+        } else {
+            files.open_targets()?
+        };
         let (conversation, owner, source_image, export, _) = seed(&ledger, 1)?;
         let earlier_exchange = Uuid::new_v4();
         let awaiting_id = writer::stage(earlier_exchange, "reader-draft");
-        let earlier = RequestScope {
-            conversation,
-            operation: earlier_exchange,
-            root: ledger.expected(Namespace::Conversation, conversation)?,
-            source: fixture_source(owner.document),
-        };
-        let prior_user = typed_question(&earlier, "What is 24 / 6?");
-        ledger.append(Uuid::new_v4(), earlier.root, prior_user.clone(), vec![])?;
         let earlier_reply = if input == ACCEPT {
             "4. I can turn our conversation into a note if you like."
         } else {
             "4"
         };
-        let mut awaiting = Turn {
-            id: awaiting_id,
-            role: Role::Assistant,
-            outcome: Outcome::Generated,
-            text: Some(earlier_reply.into()),
-            ..prior_user
-        };
-        ledger.append(
-            Uuid::new_v4(),
-            ledger.expected(Namespace::Conversation, conversation)?,
-            awaiting.clone(),
-            vec![],
-        )?;
         let awaiting_page = Outcome::AwaitingPage {
             document: owner.document,
             page: owner.page,
             prewrite: None,
         };
-        awaiting.outcome = awaiting_page.clone();
-        ledger.advance(
-            Uuid::new_v4(),
-            ledger.expected(Namespace::Conversation, conversation)?,
-            ledger.expected(Namespace::Conversation, awaiting_id)?,
-            awaiting,
-        )?;
+        if !cleanup {
+            let earlier = RequestScope {
+                conversation,
+                operation: earlier_exchange,
+                root: ledger.expected(Namespace::Conversation, conversation)?,
+                source: fixture_source(owner.document),
+            };
+            let prior_user = typed_question(&earlier, "What is 24 / 6?");
+            ledger.append(Uuid::new_v4(), earlier.root, prior_user.clone(), vec![])?;
+            let mut awaiting = Turn {
+                id: awaiting_id,
+                role: Role::Assistant,
+                outcome: Outcome::Generated,
+                text: Some(earlier_reply.into()),
+                ..prior_user
+            };
+            ledger.append(
+                Uuid::new_v4(),
+                ledger.expected(Namespace::Conversation, conversation)?,
+                awaiting.clone(),
+                vec![],
+            )?;
+            awaiting.outcome = awaiting_page.clone();
+            ledger.advance(
+                Uuid::new_v4(),
+                ledger.expected(Namespace::Conversation, conversation)?,
+                ledger.expected(Namespace::Conversation, awaiting_id)?,
+                awaiting,
+            )?;
+        }
         let history = project(&ledger, conversation, &owner, "")?.exchanges;
         let mut page = ModeledPage {
             state: PageState {
@@ -2149,7 +2168,7 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             assert_eq!((question.id, question.text.as_str()), (user_id, input));
             assert_eq!(reply.text, text);
             drop((dispatch, ledger));
-            let reopened = files.open_targets()?;
+            let reopened = files.open()?;
             assert_eq!(
                 project(&reopened, conversation, &owner, "")?.exchanges[0].turns[1].text,
                 text
@@ -2165,6 +2184,9 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
                 )?
                 .0
                 .is_empty());
+            let paths = reopened.store().paths.clone();
+            drop(reopened);
+            verify_cleanup(paths, conversation)?;
             continue;
         }
         match draft_reply {
@@ -2196,10 +2218,12 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         let frame: Value = serde_json::from_str(parts.last().context("Writer input missing")?)?;
         assert_eq!(frame["request"], input);
         let history_frame = frame["history"].as_array().context("history missing")?;
-        assert_eq!(history_frame.len(), 4);
+        assert_eq!(history_frame.len(), if cleanup { 2 } else { 4 });
         assert_eq!(history_frame[0]["text"], "Question 0?");
         assert_eq!(history_frame[1]["text"], PRIOR);
-        assert_eq!(history_frame[3]["text"], earlier_reply);
+        if !cleanup {
+            assert_eq!(history_frame[3]["text"], earlier_reply);
+        }
         assert_eq!(route["history"], frame["history"]);
         assert!(history_frame
             .iter()
@@ -2240,7 +2264,11 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             }
         }
         drop((dispatch, ledger));
-        let reopened = files.open_targets()?;
+        let reopened = if cleanup {
+            files.open()?
+        } else {
+            files.open_targets()?
+        };
         let records = reopened.inspect(conversation, false)?;
         let turns: Vec<_> = records
             .iter()
@@ -2285,10 +2313,13 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             (draft_id, &outcome, Some(text))
         );
         assert!(draft.completion.is_none());
-        assert!(records.iter().any(|record| matches!(record,
-            Record::Turn(turn) if turn.id == awaiting_id && turn.outcome == awaiting_page
-                && turn.text.as_deref() == Some(earlier_reply) && turn.completion.is_none()
-        )));
+        assert_eq!(
+            records.iter().any(|record| matches!(record,
+                Record::Turn(turn) if turn.id == awaiting_id && turn.outcome == awaiting_page
+                    && turn.text.as_deref() == Some(earlier_reply) && turn.completion.is_none()
+            )),
+            !cleanup
+        );
         assert_eq!(draft.sources, user.sources);
         assert!(records.iter().any(|record| matches!(record,
             Record::NormalizedText(source) if draft.sources == [source.id]
@@ -2309,6 +2340,11 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
                 .collect::<Vec<_>>(),
             [export]
         );
+        if cleanup {
+            let paths = reopened.store().paths.clone();
+            drop(reopened);
+            verify_cleanup(paths, conversation)?;
+        }
     }
     Ok(())
 }

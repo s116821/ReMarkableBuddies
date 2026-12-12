@@ -62,7 +62,7 @@ pub(crate) fn opened_failure_reply(turn: &Turn, reason: &AttemptReason) -> Turn 
 }
 
 /// A canned reply belongs to displayable history, outside model context.
-pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
+pub(crate) fn typed_reply_operation(turn: &Turn) -> Option<Uuid> {
     if turn.role == Role::Assistant
         && turn.outcome == Outcome::Failed
         && turn.correction_of.is_none()
@@ -72,16 +72,27 @@ pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
             && turn.sources.is_empty()
             && turn.text.as_deref() == Some(disabled_buddy_reply(&turn.mode))
         {
-            return true;
+            return Some(crate::writer::stage(
+                turn.exchange,
+                "composer-module-outcome",
+            ));
         }
         if turn.mode == Mode::Writer
             && turn.id == crate::writer::stage(turn.exchange, "draft")
             && turn.sources.len() == 1
             && turn.text.as_deref() == Some(draft_failure_message())
         {
-            return true;
+            return Some(crate::writer::stage(turn.exchange, "finish"));
         }
     }
+    None
+}
+
+pub(crate) fn is_presented_reply(turn: &Turn) -> bool {
+    is_opened_reply(turn) || typed_reply_operation(turn).is_some()
+}
+
+pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
     if turn.role != Role::Assistant
         || turn.id != opened_reply_id(turn.exchange)
         || !turn.sources.is_empty()

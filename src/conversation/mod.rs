@@ -2913,7 +2913,9 @@ impl Ledger {
             records
                 .iter()
                 .filter_map(|record| match record {
-                    Record::Turn(turn) if crate::conversation_feedback::is_opened_reply(turn) => {
+                    Record::Turn(turn)
+                        if crate::conversation_feedback::is_presented_reply(turn) =>
+                    {
                         Some(turn.exchange)
                     }
                     _ => None,
@@ -2930,7 +2932,7 @@ impl Ledger {
                     if (purpose.admits(t)
                         || (opened_feedback.contains(&t.exchange)
                             && (t.role == Role::User
-                                || crate::conversation_feedback::is_opened_reply(t))))
+                                || crate::conversation_feedback::is_presented_reply(t))))
                         && selection.is_none_or(|range| {
                             t.sequence >= range.start && t.sequence < range.end_exclusive
                         }) =>

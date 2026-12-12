@@ -234,6 +234,7 @@ impl Dispatch<'_> {
                     submission.heads().0,
                     Turn {
                         id,
+                        sequence: 0,
                         role: crate::conversation::Role::Assistant,
                         mode,
                         outcome: Outcome::Failed,
