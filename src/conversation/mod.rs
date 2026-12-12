@@ -2704,7 +2704,7 @@ impl Ledger {
         let purpose = binding.map_or(ContextPurpose::Model, |page| {
             ContextPurpose::BoundReader(page.receipt(), Some(&unconfirmed_outputs))
         });
-        if !binding.is_some_and(HistoricalPageAssociation::uses_installed_reader_source) {
+        if !binding.is_some_and(HistoricalPageAssociation::uses_bound_followup_source) {
             return self.context_with_sources(records, selection, budget, token_count, purpose);
         }
         let (turns, _) =

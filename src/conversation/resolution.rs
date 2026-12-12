@@ -153,6 +153,47 @@ impl Ledger {
             .targets
             .first()
             .map(|view| view.target.source.record.record);
+        if binding.evidence_origin == super::settlement::STOCK_READER_ORIGIN {
+            let records = self.inspect(request.conversation, false)?;
+            let images: std::collections::BTreeMap<_, _> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Source(image) => Some((image.id, image)),
+                    _ => None,
+                })
+                .collect();
+            let eligible = records.iter().filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.outcome == Outcome::Interpreted && turn.sequence < request.sequence =>
+                {
+                    turn.sources.iter().find_map(|id| {
+                        let image = *images.get(id)?;
+                        stock_captured_page_matches(image, turn, binding)
+                            .then_some((turn.sequence, image))
+                    })
+                }
+                _ => None,
+            });
+            let Some((_, image)) = eligible
+                .max_by_key(|(sequence, image)| (Some(image.id) == preferred, *sequence, image.id))
+            else {
+                return Ok(super::ContextView::default());
+            };
+            match page.targets.first().map(|view| &view.source) {
+                Some(Record::Source(pinned)) if pinned.id == image.id => {
+                    ensure!(pinned == image, "Inherited Reader target source differs");
+                }
+                _ => {
+                    page.targets.clear();
+                    page.target_uses.clear();
+                }
+            }
+            let mut input = request.clone();
+            input.sources = vec![image.id];
+            page.sources.push(image.clone());
+            page.turns.push(input);
+            return Ok(page);
+        }
         let Some(capture) = self.bound_resident_reader_capture(request, binding, preferred)? else {
             return Ok(super::ContextView::default());
         };

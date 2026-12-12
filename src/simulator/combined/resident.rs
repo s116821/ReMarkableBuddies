@@ -2734,7 +2734,14 @@ mod tests {
             .to_vec();
         let (first, images) = seed(&ledger, conversation, &source, png.clone())?;
         let (second, _) = seed(&ledger, conversation, &source, png)?;
-        let (shared, _) = seed_image_bytes(&ledger, conversation, &source, images[0].clone(), 7)?;
+        let (shared, _) = seed_image_bytes(
+            &ledger,
+            conversation,
+            &source,
+            images[0].clone(),
+            "overview",
+            7,
+        )?;
         let config = Config::default();
         let mut dispatch = Dispatch::local(&config, &ledger)?;
         let mut model = Model {
