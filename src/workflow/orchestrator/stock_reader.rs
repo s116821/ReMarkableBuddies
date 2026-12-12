@@ -1214,15 +1214,22 @@ fn recognize_with_heading(
 ) -> Result<String> {
     let submit = |call: &mut dyn FnMut() -> Result<()>| {
         progress()?;
-        call()?;
-        // The model owns the working request before we send any title keys.
-        // The save is verified only when trying to publish on this page.
-        start_heading();
-        Ok(())
+        submit_before_heading(call, &start_heading)
     };
     super::super::conversation_dispatch::followup_research::once(&submit, |handoff| {
         model.execute_with_deadline(&mut || progress(), handoff, deadline)
     })
+}
+
+// Submit the owned request and release its admission guards before any title
+// keys. The title's save is verified only when publishing to the page.
+fn submit_before_heading(
+    submit: impl FnOnce() -> Result<()>,
+    start_heading: impl FnOnce(),
+) -> Result<()> {
+    submit()?;
+    start_heading();
+    Ok(())
 }
 
 // None allows the ordinary first write. An error means title keys may

@@ -451,6 +451,12 @@ impl Selected {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn stock_heading_selection(&self) -> Result<&SelectionToken> {
+        anyhow::ensure!(self.stock, "stock heading requires a stock capture");
+        Ok(&self.token)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(in crate::workflow) fn first_output_admission(
         &self,
     ) -> Result<(&ReaderPreferences, &SelectedAdmission)> {

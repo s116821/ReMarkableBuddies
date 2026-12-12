@@ -20,7 +20,7 @@ use crate::{
         selected_resident_reader::verify_acquisition,
     },
 };
-use std::{path::Path, sync::Arc};
+use std::{cell::RefCell, path::Path, sync::Arc};
 
 mod writer;
 
@@ -334,6 +334,44 @@ fn deleted_predecessor(
     Ok(prior)
 }
 
+// The blank scene belongs to the opening, even if the heading has already
+// saved by the time routing completes. Keep the keyboard and watcher together.
+struct Display<'request, 'page> {
+    target: Option<&'request StockOutputTarget<'page>>,
+    input: &'request mut RequestInput,
+    heading: EarlyStockHeading,
+}
+
+impl Display<'_, '_> {
+    fn start_heading(
+        &mut self,
+        workflow: &mut Workflow,
+        binding: &SelectedBindingCandidate,
+        policy: &ReaderPreferences,
+        reader: &SelectedAdmission,
+        token: &SelectionToken,
+    ) {
+        let Some(target) = self.target.filter(|target| target.inserted) else {
+            return;
+        };
+        let start = (|| {
+            use crate::workflow::resident_source::SelectedFirstOutputTarget;
+            ensure!(
+                revision(target.baseline) == binding.receipt().persisted_revision,
+                "selected stock heading scene changed"
+            );
+            SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
+            confirm_stock(target.notebook, target.opened, self.input)?;
+            let _pin = pin_stock_feedback(policy, reader, token)?;
+            self.heading = StockWrite::start_heading(workflow, target, self.input);
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = start {
+            log::debug!("Selected stock heading remained unwritten: {error:#}");
+        }
+    }
+}
+
 fn receive<M: LLMEngine>(
     workflow: &mut Workflow,
     ledger: &Ledger,
@@ -381,9 +419,27 @@ fn receive<M: LLMEngine>(
         .into_iter()
         .map(|bytes| STANDARD.encode(bytes))
         .collect::<Vec<_>>();
+    let scene = notebook.scene(&opened.selection).ok();
+    let target = scene.as_ref().map(|scene| StockOutputTarget {
+        notebook,
+        opened: &opened.selection,
+        baseline: scene.as_deref(),
+        inserted: opened.fresh,
+    });
+    let mut display = Display {
+        target: target.as_ref(),
+        input: &mut input,
+        heading: None,
+    };
     let routed = if policy.config().admits_writer(false) {
         match writer::recognize(
-            workflow, &policy, &reader, notebook, &opened, engine, &images,
+            workflow,
+            &policy,
+            &reader,
+            notebook,
+            &opened,
+            (&mut display, engine),
+            &images,
         ) {
             Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
             Ok(submission::Routed::Note {
@@ -398,7 +454,7 @@ fn receive<M: LLMEngine>(
                     &policy,
                     notebook,
                     &opened,
-                    &mut input,
+                    display,
                     (&observation, png, captured.selection.order()),
                     engine,
                     model,
@@ -429,7 +485,7 @@ fn receive<M: LLMEngine>(
         ledger,
         notebook,
         engine,
-        (opened, &mut input),
+        (&opened, display),
         attempt,
         (&images, routed),
         &preference,
@@ -500,35 +556,37 @@ fn answer<M: LLMEngine>(
     ledger: &Ledger,
     notebook: &Notebook,
     engine: &mut M,
-    (opened, input): (Opened, &mut RequestInput),
+    (opened, mut display): (&Opened, Display<'_, '_>),
     mut attempt: Attempt,
     (images, routed): (&[String], Option<Result<String>>),
     preference: &crate::config::PersonalizationSnapshot,
     provider: Option<&dyn crate::memory::Provider>,
 ) -> Result<()> {
-    let display_scene = notebook
-        .scene(&opened.selection)
-        .inspect_err(|error| {
-            log::debug!("Selected stock presentation scene unavailable: {error:#}")
-        })
-        .ok();
-    let target = StockOutputTarget {
-        notebook,
-        opened: &opened.selection,
-        baseline: display_scene.as_ref().and_then(|scene| scene.as_deref()),
-        inserted: opened.fresh,
-    };
-    let interpretation = recognize(
+    let runtime = RefCell::new(workflow);
+    let interpretation = recognize_for_display(
         ledger,
         engine,
         &mut attempt,
         &opened.binding,
         (images, opened.history.as_deref(), routed),
-        &mut || workflow.check_request_progress(),
-        // The Prepare commit already verified the exact destination. A later
-        // foreground move affects display, while owning-session loss stops work.
+        &mut || runtime.borrow_mut().check_request_progress(),
         &mut || notebook.check_session(&opened.selection.session),
+        |policy, reader, token| {
+            display.start_heading(
+                &mut runtime.borrow_mut(),
+                &opened.binding,
+                policy,
+                reader,
+                token,
+            );
+        },
     )?;
+    let workflow = runtime.into_inner();
+    let Display {
+        target,
+        input,
+        mut heading,
+    } = display;
     let (reading, intent) = match interpretation {
         StockRecognition::Read(BoundAnalysis::Answer(reading), intent) => (reading, intent),
         StockRecognition::Read(BoundAnalysis::MarkedOnly(_), _) => {
@@ -537,8 +595,8 @@ fn answer<M: LLMEngine>(
                 .retain_first_request_failure(&opened.binding, AttemptReason::UnclearRequest)?;
             return present_failure(
                 workflow,
-                &target,
-                input,
+                target,
+                (input, heading),
                 &attempt,
                 &opened.binding,
                 &failure,
@@ -547,30 +605,38 @@ fn answer<M: LLMEngine>(
         StockRecognition::Failed(failure) => {
             return present_failure(
                 workflow,
-                &target,
-                input,
+                target,
+                (input, heading),
                 &attempt,
                 &opened.binding,
                 &failure,
             );
         }
     };
-    let staged = if display_scene.is_some() {
-        stage_question(
-            workflow,
-            &target,
-            input,
-            &mut attempt,
-            &opened.binding,
-            &reading,
-        )
+    let staged = target.and_then(|target| {
+        (|| {
+            if let Some(Ok(output)) = heading.as_mut() {
+                confirm_stock(target.notebook, target.opened, input)?;
+                if !output.observe_heading(target)? {
+                    return Ok(None);
+                }
+            }
+            stage_question(
+                workflow,
+                target,
+                (input, heading.take()),
+                &mut attempt,
+                &opened.binding,
+                &reading,
+            )
+            .map(Some)
+        })()
         .inspect_err(|error| {
-            log::debug!("Selected stock question kept without page output: {error:#}")
+            log::debug!("Selected stock question kept without page output: {error:#}");
         })
         .ok()
-    } else {
-        None
-    };
+        .flatten()
+    });
     let answer = compose_answer(
         ledger,
         engine,
@@ -587,23 +653,28 @@ fn answer<M: LLMEngine>(
         |text| {
             staged
                 .as_ref()
-                .is_some_and(|(output, _)| output.keyboard.supports_text(text))
+                .map(|(output, _)| output)
+                .or_else(|| heading.as_ref().and_then(|heading| heading.as_ref().ok()))
+                .is_some_and(|output| output.keyboard.supports_text(text))
         },
         &mut || {
             workflow.check_request_progress()?;
             notebook.check_session(&opened.selection.session)
         },
     )?;
+    let Some(target) = target else {
+        return Ok(());
+    };
     if let Some((mut output, prefix)) = staged {
         let display = match answer {
             StockAnswer::Generated { tail, notice } => finish_page(
                 workflow,
-                &target,
+                target,
                 input,
                 &attempt,
                 &opened.binding,
                 output,
-                &prefix,
+                (&prefix, None),
                 (&tail, notice),
             ),
             StockAnswer::Failed(failed) => (|| {
@@ -620,15 +691,15 @@ fn answer<M: LLMEngine>(
                     .min(Instant::now() + SAVE_BUDGET);
                 let previous = target.previous()?;
                 let before =
-                    output.wait_for_text(&target, previous.as_ref(), &prefix, end, &mut || {
+                    output.wait_for_text(target, previous.as_ref(), &prefix, end, &mut || {
                         workflow.check_request_progress()?;
                         confirm_stock(notebook, &opened.selection, input)
                     })?;
                 let pin = pin_stock_failure(&attempt, &failed)?;
-                output.write(workflow, &target, input, &tail, Some(&before))?;
+                output.write(workflow, target, input, &tail, Some(&before))?;
                 drop(pin);
                 output.wait_for_text(
-                    &target,
+                    target,
                     previous.as_ref(),
                     &(prefix + &tail),
                     end,
@@ -643,6 +714,48 @@ fn answer<M: LLMEngine>(
         if let Err(error) = display {
             log::debug!("Selected stock reply retained without confirmed page save: {error:#}");
         }
+        return Ok(());
+    }
+    if let Some(heading) = heading {
+        let display = match answer {
+            StockAnswer::Generated { tail, notice } => (|| {
+                let end = attempt.selected_first_answer()?.output_deadline()?;
+                let (output, prefix, before) = StockWrite::prepare_result(
+                    target,
+                    workflow,
+                    input,
+                    None,
+                    Some(heading),
+                    ResidentOutputText::ReaderQuestion {
+                        question: &reading.question,
+                        about: reading.resident_about(true),
+                    },
+                    end,
+                )?;
+                let before = before.context("selected stock heading save absent")?;
+                finish_page(
+                    workflow,
+                    target,
+                    input,
+                    &attempt,
+                    &opened.binding,
+                    output,
+                    (&prefix, Some(&before)),
+                    (&tail, notice),
+                )
+            })(),
+            StockAnswer::Failed(failed) => present_failure(
+                workflow,
+                Some(target),
+                (input, Some(heading)),
+                &attempt,
+                &opened.binding,
+                &failed,
+            ),
+        };
+        if let Err(error) = display {
+            log::debug!("Selected stock reply retained without confirmed page save: {error:#}");
+        }
     }
     Ok(())
 }
@@ -652,6 +765,7 @@ enum StockRecognition {
     Failed(FailureReply),
 }
 
+#[cfg(test)]
 fn recognize<M: LLMEngine>(
     ledger: &Ledger,
     engine: &mut M,
@@ -661,18 +775,60 @@ fn recognize<M: LLMEngine>(
     progress: &mut dyn FnMut() -> Result<()>,
     confirm: &mut dyn FnMut() -> Result<()>,
 ) -> Result<StockRecognition> {
+    recognize_for_display(
+        ledger,
+        engine,
+        attempt,
+        binding,
+        (images, history, routed),
+        progress,
+        confirm,
+        |_, _, _| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recognize_for_display<M: LLMEngine>(
+    ledger: &Ledger,
+    engine: &mut M,
+    attempt: &mut Attempt,
+    binding: &SelectedBindingCandidate,
+    (images, history, routed): (&[String], Option<&str>, Option<Result<String>>),
+    progress: &mut dyn FnMut() -> Result<()>,
+    confirm: &mut dyn FnMut() -> Result<()>,
+    mut heading: impl FnMut(&ReaderPreferences, &SelectedAdmission, &SelectionToken),
+) -> Result<StockRecognition> {
     let response = if let Some(routed) = routed {
         routed
     } else {
         stock_recognition_inputs(engine, images, None, history, None)?;
-        attempt.selected_first_answer()?.execute_model_with_guard(
-            engine,
+        let selected = attempt.selected_first_answer()?;
+        selected.run_model_with_guard(
             &mut || {
                 attempt.model_progress()?;
                 progress()
             },
             None,
             confirm,
+            |progress, handoff, deadline| {
+                engine.execute_with_deadline(
+                    progress,
+                    &mut |submit| {
+                        submit_before_heading(
+                            || handoff(submit),
+                            || {
+                                if let (Ok((policy, reader)), Ok(token)) = (
+                                    selected.first_output_admission(),
+                                    selected.stock_heading_selection(),
+                                ) {
+                                    heading(policy, reader, token);
+                                }
+                            },
+                        )
+                    },
+                    deadline,
+                )
+            },
         )
     };
     engine.clear_content();
@@ -697,12 +853,15 @@ fn recognize<M: LLMEngine>(
 
 fn present_failure(
     workflow: &mut Workflow,
-    target: &StockOutputTarget<'_>,
-    input: &mut RequestInput,
+    target: Option<&StockOutputTarget<'_>>,
+    (input, heading): (&mut RequestInput, EarlyStockHeading),
     attempt: &Attempt,
     binding: &SelectedBindingCandidate,
     failed: &FailureReply,
 ) -> Result<()> {
+    let Some(target) = target else {
+        return Ok(());
+    };
     let message = crate::conversation_feedback::describe_reason(&failed.reason, false).2;
     let text = failed.question.as_deref().map_or_else(
         || format!("A: {message}\n"),
@@ -728,23 +887,21 @@ fn present_failure(
                 &target.revision().context("selected reused scene absent")?,
             )?;
         }
-        let (mut output, text) = StockWrite::prepare_reader(
+        let deadline = attempt.selected_first_answer()?.output_deadline()?;
+        let (mut output, text, before) = StockWrite::prepare_result(
             target,
+            workflow,
             input,
-            target.inserted,
+            previous.as_ref(),
+            heading,
             ResidentOutputText::Plain(&text),
+            deadline,
         )?;
-        if let Some(previous) = &previous {
-            output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
-        }
-        let end = attempt
-            .selected_first_answer()?
-            .output_deadline()?
-            .min(Instant::now() + SAVE_BUDGET);
         let pin = pin_stock_failure(attempt, failed)?;
         confirm_stock(target.notebook, target.opened, input)?;
-        output.write(workflow, target, input, &text, target.revision().as_deref())?;
+        output.write(workflow, target, input, &text, before.as_deref())?;
         drop(pin);
+        let end = deadline.min(Instant::now() + SAVE_BUDGET);
         output.wait_for_text(target, previous.as_ref(), &text, end, &mut || {
             workflow.check_request_progress()?;
             confirm_stock(target.notebook, target.opened, input)
@@ -900,7 +1057,7 @@ fn compose_answer<M: LLMEngine>(
 fn stage_question(
     workflow: &mut Workflow,
     target: &StockOutputTarget<'_>,
-    input: &mut RequestInput,
+    (input, heading): (&mut RequestInput, EarlyStockHeading),
     attempt: &mut Attempt,
     binding: &SelectedBindingCandidate,
     reading: &AnalysisResult,
@@ -919,17 +1076,20 @@ fn stage_question(
             "selected reused stock page lacks a saved heading"
         );
     }
-    let (mut output, prefix) = StockWrite::prepare_reader(
+    let deadline = attempt.selected_first_answer()?.output_deadline()?;
+    let (mut output, prefix, before) = StockWrite::prepare_result(
         target,
+        workflow,
         input,
-        target.inserted,
+        previous.as_ref(),
+        heading,
         ResidentOutputText::ReaderQuestion {
             question: &reading.question,
             about: reading.resident_about(true),
         },
+        deadline,
     )?;
-    let proof = if let Some(previous) = &previous {
-        output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
+    let proof = if previous.is_some() {
         SelectedFirstOutputTarget::for_reused_stock(
             binding,
             target.opened,
@@ -942,15 +1102,8 @@ fn stage_question(
         let (pin, token) = attempt
             .selected_first_answer()?
             .start_first_question(binding, &proof)?;
-        let written = confirm_stock(target.notebook, target.opened, input).and_then(|()| {
-            output.write(
-                workflow,
-                target,
-                input,
-                &prefix,
-                target.revision().as_deref(),
-            )
-        });
+        let written = confirm_stock(target.notebook, target.opened, input)
+            .and_then(|()| output.write(workflow, target, input, &prefix, before.as_deref()));
         drop(pin);
         (written, token)
     };
@@ -967,32 +1120,28 @@ fn finish_page(
     attempt: &Attempt,
     binding: &SelectedBindingCandidate,
     mut output: StockWrite,
-    prefix: &str,
+    (prefix, heading_revision): (&str, Option<&str>),
     (tail, notice): (&str, bool),
 ) -> Result<()> {
     use crate::workflow::resident_source::SelectedFirstOutputTarget;
     let selected = attempt.selected_first_answer()?;
-    let end = selected
-        .output_deadline()?
-        .min(Instant::now() + SAVE_BUDGET);
+    let deadline = selected.output_deadline()?;
     let full = format!("{prefix}{tail}");
     output.check_text(tail)?;
     let previous = target.previous()?;
-    let before = output.wait_for_text(target, previous.as_ref(), prefix, end, &mut || {
-        workflow.check_request_progress()?;
-        confirm_stock(target.notebook, target.opened, input)
-    })?;
-    if notice {
-        let pin = selected.pin_stock_answer_notice()?;
-        confirm_stock(target.notebook, target.opened, input)?;
-        output.write(workflow, target, input, tail, Some(&before))?;
-        drop(pin);
-        output.wait_for_text(target, previous.as_ref(), &full, end, &mut || {
-            workflow.check_request_progress()?;
-            confirm_stock(target.notebook, target.opened, input)
-        })?;
-        return Ok(());
-    }
+    let mut save_budget = SAVE_BUDGET;
+    let before = match heading_revision {
+        Some(revision) => revision.to_owned(),
+        None => wait_for_question(
+            workflow,
+            target,
+            input,
+            &mut output,
+            previous.as_ref(),
+            prefix,
+            (deadline, &mut save_budget),
+        )?,
+    };
     let (proof, procedure) = if target.inserted {
         (
             SelectedFirstOutputTarget::for_stock(binding, target.opened)?,
@@ -1004,17 +1153,48 @@ fn finish_page(
             crate::conversation::STOCK_REUSED_READBACK,
         )
     };
-    let (pin, pending) = selected.start_first_output(binding, &proof)?;
+    let (pin, pending) = if notice {
+        (selected.pin_stock_answer_notice()?, None)
+    } else {
+        let (pin, pending) = selected.start_first_output(binding, &proof)?;
+        (pin, Some(pending))
+    };
+    let before = if heading_revision.is_some() {
+        // Recognition finished before the title saved. The answer was already
+        // generated. Its one output admission now covers both pieces.
+        confirm_stock(target.notebook, target.opened, input)?;
+        output.write(workflow, target, input, prefix, Some(&before))?;
+        wait_for_question(
+            workflow,
+            target,
+            input,
+            &mut output,
+            previous.as_ref(),
+            prefix,
+            (deadline, &mut save_budget),
+        )?
+    } else {
+        before
+    };
     confirm_stock(target.notebook, target.opened, input)?;
     output.write(workflow, target, input, tail, Some(&before))?;
-    let saved = output.wait_for_text(target, previous.as_ref(), &full, end, &mut || {
-        workflow.check_request_progress()?;
-        confirm_stock(target.notebook, target.opened, input)
-    })?;
+    let saved = output.wait_for_text(
+        target,
+        previous.as_ref(),
+        &full,
+        deadline.min(Instant::now() + save_budget),
+        &mut || {
+            workflow.check_request_progress()?;
+            confirm_stock(target.notebook, target.opened, input)
+        },
+    )?;
     confirm_stock(target.notebook, target.opened, input)?;
     // The live effect pin admits only the Pending operation. Settlement
     // rechecks the exact Pending token and original turn before its own commit.
     drop(pin);
+    let Some(pending) = pending else {
+        return Ok(());
+    };
     pending.complete(SourceObservation {
         document: target.opened.document(),
         page: target.opened.page(),
@@ -1026,6 +1206,30 @@ fn finish_page(
         evidence_procedure: procedure.into(),
     })?;
     Ok(())
+}
+
+fn wait_for_question(
+    workflow: &mut Workflow,
+    target: &StockOutputTarget<'_>,
+    input: &mut RequestInput,
+    output: &mut StockWrite,
+    previous: Option<&native_text::NativeText>,
+    prefix: &str,
+    (deadline, save_budget): (Instant, &mut Duration),
+) -> Result<String> {
+    let started = Instant::now();
+    let before = output.wait_for_text(
+        target,
+        previous,
+        prefix,
+        deadline.min(started + *save_budget),
+        &mut || {
+            workflow.check_request_progress()?;
+            confirm_stock(target.notebook, target.opened, input)
+        },
+    )?;
+    *save_budget = save_budget.saturating_sub(started.elapsed());
+    Ok(before)
 }
 
 #[cfg(test)]
