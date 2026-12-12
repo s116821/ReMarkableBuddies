@@ -11,6 +11,12 @@ pub(crate) struct UnwrittenTypedReply {
     captured: Captured,
 }
 
+pub(crate) struct ClaimedTypedReply {
+    pub(crate) pending: PendingResidentReaderOutput,
+    awaiting: Turn,
+    heads: Captured,
+}
+
 impl Ledger {
     /// Recover only a local typed answer whose verified question is still on this page.
     pub(crate) fn unwritten_typed_reply(
@@ -116,22 +122,69 @@ impl Ledger {
     pub(crate) fn claim_unwritten_typed_reply(
         &self,
         original: UnwrittenTypedReply,
-    ) -> Result<PendingResidentReaderOutput> {
-        let mut turn = original.draft;
+    ) -> Result<ClaimedTypedReply> {
+        let mut turn = original.draft.clone();
         turn.updated_ms = turn.updated_ms.max(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis()
                 .try_into()?,
         );
+        let updated_ms = turn.updated_ms;
         turn.outcome = Outcome::ReconcileRequired;
-        self.publish_reader_output_pending(
-            crate::writer::stage(turn.id, "return-to-typed-question"),
+        let (pending, published) = self.publish_reader_output_pending(
+            crate::writer::stage(original.revision, "return-to-typed-question"),
             ExpectedHeads([original.root].into()),
             ExpectedHeads([original.revision].into()),
             turn,
             Some(&original.captured),
-        )
+        )?;
+        let mut heads = original.captured;
+        heads.advance(published)?;
+        let mut awaiting = original.draft;
+        awaiting.updated_ms = updated_ms;
+        Ok(ClaimedTypedReply {
+            pending,
+            awaiting,
+            heads,
+        })
+    }
+
+    /// Only a live writer which has attempted zero answer keys can release its claim.
+    pub(crate) fn release_unwritten_typed_reply(&self, claim: ClaimedTypedReply) -> Result<()> {
+        // The claim published its own receipt and outcome fact alongside the root and draft.
+        // Pin those two new records as well as the original question and page binding.
+        let current = self.store.capture_values(
+            claim
+                .heads
+                .records
+                .iter()
+                .map(|(_, head)| (head.namespace, head.record))
+                .collect(),
+        )?;
+        ensure!(
+            current.generation == claim.heads.generation
+                && current.actor == claim.heads.actor
+                && current.digest()? == claim.heads.digest()?,
+            "The unwritten answer claim changed"
+        );
+        let pending = claim.pending;
+        let (revision, _) = pending
+            .revisions
+            .context("Original answer claim revision missing")?;
+        self.advance_with_capture(
+            crate::writer::stage(pending.acknowledgment.operation, "no-answer-key-attempted"),
+            ExpectedHeads([pending.acknowledgment.applied_root_revision].into()),
+            ExpectedHeads([revision].into()),
+            claim.awaiting,
+            Some(AdvanceReason::NoTypedAnswerKeyAttempted),
+            None,
+            None,
+            Some(&current),
+            None,
+            None,
+        )?;
+        Ok(())
     }
     fn first_scene_operation(binding: &HistoricalPageAssociation) -> Uuid {
         crate::writer::stage(binding.receipt().operation, "resident-first-scene-output")
@@ -537,9 +590,17 @@ mod tests {
                     (reply.question.as_str(), reply.answer.as_str()),
                     ("24 / 6", "4")
                 );
-                let pending = ledger.claim_unwritten_typed_reply(reply)?;
+                let claim = ledger.claim_unwritten_typed_reply(reply)?;
                 assert!(ledger.claim_unwritten_typed_reply(stale).is_err());
                 assert!(ledger.unwritten_typed_reply(&refresh()?, &seal)?.is_none());
+                let original_claim = claim.pending.acknowledgment.operation;
+                ledger.release_unwritten_typed_reply(claim)?;
+                let returned = ledger
+                    .unwritten_typed_reply(&refresh()?, &seal)?
+                    .context("An answer refused before the first key should remain available")?;
+                assert_eq!(returned.answer, "4");
+                let claim = ledger.claim_unwritten_typed_reply(returned)?;
+                assert_ne!(claim.pending.acknowledgment.operation, original_claim);
                 let profile = crate::device::stock_reader::PROCEDURE;
                 let observation = SourceObservation {
                     document,
@@ -552,13 +613,14 @@ mod tests {
                     evidence_procedure: STOCK_SUBMITTED_READBACK.into(),
                 };
                 ledger.complete_saved_reader_output(
-                    &pending,
+                    &claim.pending,
                     binding.binding_revision(),
                     "return-session",
                     profile,
                     observation,
                     "4",
                 )?;
+                assert!(ledger.release_unwritten_typed_reply(claim).is_err());
                 let saved = ledger
                     .store()
                     .value(Namespace::Conversation, draft.id)?

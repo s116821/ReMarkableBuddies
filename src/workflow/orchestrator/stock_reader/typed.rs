@@ -73,12 +73,19 @@ impl<M: LLMEngine> Orchestrator<M> {
             input,
             &tail,
             Some(&seal),
-            || {
+            |recheck| {
                 ensure!(
                     Instant::now() < deadline,
                     "Typed answer return expired before writing"
                 );
-                pending = Some(self.ledger.claim_unwritten_typed_reply(reply)?);
+                let claimed = self.ledger.claim_unwritten_typed_reply(reply)?;
+                if let Err(error) = recheck() {
+                    self.ledger
+                        .release_unwritten_typed_reply(claimed)
+                        .context("Could not release the unsent typed answer")?;
+                    return Err(error);
+                }
+                pending = Some(claimed);
                 Ok(())
             },
         )?;
@@ -93,7 +100,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
         )?;
         self.ledger.complete_saved_reader_output(
-            &pending.context("Saved answer was never claimed")?,
+            &pending.context("Saved answer was never claimed")?.pending,
             binding.binding_revision(),
             &selected.session,
             PROCEDURE,
@@ -309,7 +316,7 @@ impl StockTypedPage<'_> {
             &mut self.input,
             first,
             Some(&self.state.seal),
-            || {
+            |_| {
                 *started = true;
                 Ok(())
             },

@@ -1475,7 +1475,7 @@ impl StockWrite {
             input,
             &text,
             target.revision().as_deref(),
-            || {
+            |_| {
                 started = true;
                 Ok(())
             },
@@ -1664,7 +1664,7 @@ impl StockWrite {
         text: &str,
         before: Option<&str>,
     ) -> Result<()> {
-        self.write_with_start(workflow, target, input, text, before, || Ok(()))
+        self.write_with_start(workflow, target, input, text, before, |_| Ok(()))
     }
 
     fn write_with_start(
@@ -1674,7 +1674,7 @@ impl StockWrite {
         input: &mut RequestInput,
         text: &str,
         before: Option<&str>,
-        starting: impl FnOnce() -> Result<()>,
+        starting: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
         self.check_text(text)?;
         let mut metadata = StockMetadataCache::default();
@@ -1706,12 +1706,17 @@ impl StockWrite {
             guard()?;
             require_revision()?;
         }
-        starting()?;
         write_stock(
             &mut self.keyboard,
             text,
             matches!(self.cursor, StockCursor::Body),
             &mut guard,
+            |guard| {
+                starting(&mut || {
+                    guard()?;
+                    require_revision()
+                })
+            },
         )?;
         if matches!(self.cursor, StockCursor::AfterHeading(_)) {
             self.cursor = StockCursor::AfterOwnedPrefix;
@@ -1939,7 +1944,7 @@ fn present_stock_failure(
             "Stock Reader failure page was edited during cursor movement"
         );
     }
-    write_stock(&mut keyboard, text, first, &mut guard)
+    write_stock(&mut keyboard, text, first, &mut guard, |_| Ok(()))
 }
 
 fn clock_ms() -> Result<u64> {
@@ -2006,6 +2011,7 @@ fn write_stock(
     text: &str,
     set_body: bool,
     guard: &mut dyn FnMut() -> Result<()>,
+    starting: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
 ) -> Result<()> {
     let written = (|| -> Result<()> {
         guard()?;
@@ -2015,7 +2021,13 @@ fn write_stock(
         }
         guard()?;
         keyboard.start_keypresses()?;
-        write_stock_characters(keyboard, text, guard)
+        let mut chars = text.chars();
+        if let Some(first) = chars.next() {
+            guard()?;
+            starting(guard)?;
+            keyboard.character_to_keypresses(first, true)?;
+        }
+        write_stock_characters(keyboard, chars.as_str(), guard)
     })();
     let cleanup = keyboard.release_all();
     written.and(cleanup)

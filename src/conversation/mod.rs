@@ -134,6 +134,8 @@ enum AdvanceReason {
     RestoredPageOutputUnavailable,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     SavedResidentReaderOutput,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    NoTypedAnswerKeyAttempted,
 }
 impl Ledger {
     pub(crate) fn has_deleted_root(store: &Store, conversation: Uuid) -> Result<bool> {
@@ -1667,6 +1669,7 @@ impl Ledger {
         turn: Turn,
     ) -> Result<PendingResidentReaderOutput> {
         self.publish_reader_output_pending(operation, root, expected_turn, turn, None)
+            .map(|(pending, _)| pending)
     }
 
     #[cfg(target_os = "linux")]
@@ -1677,7 +1680,7 @@ impl Ledger {
         expected_turn: ExpectedHeads,
         turn: Turn,
         captured: Option<&crate::storage::captured::Captured>,
-    ) -> Result<PendingResidentReaderOutput> {
+    ) -> Result<(PendingResidentReaderOutput, Vec<Envelope>)> {
         ensure!(
             turn.role == Role::Assistant
                 && turn.mode == Mode::Reader
@@ -1711,11 +1714,14 @@ impl Ledger {
             };
             revision(turn_id).zip(revision(Self::attempt_outcome_id(operation)))
         };
-        Ok(PendingResidentReaderOutput {
-            acknowledgment: write.historical,
-            #[cfg(feature = "installed-resident-output")]
-            revisions,
-        })
+        Ok((
+            PendingResidentReaderOutput {
+                acknowledgment: write.historical,
+                #[cfg(feature = "installed-resident-output")]
+                revisions,
+            },
+            published,
+        ))
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1884,6 +1890,10 @@ impl Ledger {
         let saved = matches!(&reason, Some(AdvanceReason::SavedResidentReaderOutput));
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let saved = false;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let unwritten = matches!(&reason, Some(AdvanceReason::NoTypedAnswerKeyAttempted));
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let unwritten = false;
         let local_reader_failure = matches!(
             &reason,
             Some(AdvanceReason::ReaderFollowupPreparationFailed)
@@ -1902,7 +1912,9 @@ impl Ledger {
                 Some(AttemptReason::NativeOutputUnavailable)
             }
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            AdvanceReason::SavedResidentReaderOutput => None,
+            AdvanceReason::SavedResidentReaderOutput | AdvanceReason::NoTypedAnswerKeyAttempted => {
+                None
+            }
         });
         let fingerprint = if let Some((frame, candidate)) = target {
             frame.check(self)?;
@@ -1943,6 +1955,8 @@ impl Ledger {
                 "attempt-outcome"
             };
             Self::fingerprint(&(operation_kind, &turn, reason))?
+        } else if unwritten {
+            Self::fingerprint(&("no-typed-answer-key-attempted", &turn))?
         } else {
             Self::fingerprint(&("advance", &turn))?
         };
@@ -2054,6 +2068,19 @@ impl Ledger {
                 restored_page_refusal
             } else if saved {
                 saved_reader_completion
+            } else if unwritten {
+                captured.is_some()
+                    && original.role == Role::Assistant
+                    && original.mode == Mode::Reader
+                    && original.outcome == Outcome::ReconcileRequired
+                    && original.text == turn.text
+                    && matches!(
+                        turn.outcome,
+                        Outcome::AwaitingPage {
+                            prewrite: Some(_),
+                            ..
+                        }
+                    )
             } else if stock_reader_failure {
                 root.binding.is_some()
                     && original.role == Role::User
