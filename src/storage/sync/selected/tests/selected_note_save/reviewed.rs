@@ -100,7 +100,7 @@ pub(super) fn exercise(case: ReviewedCase<'_>, step_worker: impl Fn()) -> Result
         let owner = ExportOwner::acquire(&ledger).context("reviewed fixture exporter busy")?;
         let mut observed = ExportObservation::default();
         let mut after_admission = |phase, _: &Ledger| {
-            if phase == ExportPhase::AfterAdmission {
+            if matches!(phase, ExportPhase::AfterAdmission) {
                 step_worker();
             }
         };
