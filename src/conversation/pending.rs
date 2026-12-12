@@ -407,7 +407,15 @@ pub(super) fn publish_in_store(
             }
             Record::Binding(binding)
                 if binding.conversation == request.conversation
-                    && binding.receipt.source == request.source =>
+                    && (binding.receipt.source == request.source
+                        || (turn.mode == Mode::Reader
+                            && matches!(projection.head(Namespace::Conversation, reference.record_id),
+                                Some((head, Some(Record::Binding(_))))
+                                    if head.actor_id == store.actor_id && head.revision_id == reference.revision_id)
+                            && settlement::matches_reader_output_source(
+                                &binding.receipt,
+                                &request.source,
+                            ))) =>
             {
                 source_link = true
             }

@@ -388,6 +388,38 @@ pub(crate) struct SelectedFirstOutputTarget {
 
 #[cfg(feature = "installed-resident-output")]
 impl SelectedFirstOutputTarget {
+    pub(in crate::workflow) fn for_reused_stock(
+        binding: &crate::conversation::SelectedBindingCandidate,
+        opened: &crate::device::stock_reader::Selection,
+        revision: &str,
+    ) -> Result<Self> {
+        let receipt = binding.receipt();
+        let order = opened.order();
+        anyhow::ensure!(
+            receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+                && receipt.observed_document == opened.document()
+                && receipt.observed_page == opened.page()
+                && order
+                    .windows(2)
+                    .any(|pair| pair == [receipt.source.page, opened.page()])
+                && crate::storage::valid_digest(revision),
+            "selected stock output differs from the verified reused page"
+        );
+        Ok(Self {
+            conversation: receipt.conversation,
+            source: crate::conversation::SourceObservation {
+                document: opened.document(),
+                page: opened.page(),
+                session: opened.session.clone(),
+                visit: opened.visit.clone(),
+                content_revision: Some(revision.into()),
+                order_revision: Some(crate::storage::digest(&serde_json::to_vec(&order)?)),
+                capability_revision: crate::device::stock_reader::PROCEDURE.into(),
+                evidence_procedure: crate::conversation::STOCK_REUSED_PREWRITE.into(),
+            },
+        })
+    }
+
     pub(in crate::workflow) fn for_stock(
         binding: &crate::conversation::SelectedBindingCandidate,
         opened: &crate::device::stock_reader::Selection,

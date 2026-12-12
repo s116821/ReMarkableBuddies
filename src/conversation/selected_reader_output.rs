@@ -9,6 +9,18 @@ pub(crate) fn first_reader_scene_operation(opening: &SelectedBindingCandidate) -
     crate::writer::stage(opening.receipt().operation, "resident-first-scene-output")
 }
 
+pub(crate) fn reader_scene_operation(
+    opening: &SelectedBindingCandidate,
+    user: &IntentRecordRef,
+    target: &SelectedFirstOutputTarget,
+) -> Uuid {
+    if target.source().evidence_procedure == settlement::STOCK_REUSED_PREWRITE {
+        crate::writer::stage(user.record_id, "stock-reused-reader-scene")
+    } else {
+        first_reader_scene_operation(opening)
+    }
+}
+
 impl SelectedAdmission {
     /// Close the unwritten scene before the first keyboard input. The selected
     /// question remains Interpreted and this receipt grants no recovery permit.
@@ -18,12 +30,13 @@ impl SelectedAdmission {
         opening: &SelectedBindingCandidate,
         accepted: &SelectionToken,
         question: (&IntentRecordRef, &IntentRecordRef),
+        target: &SelectedFirstOutputTarget,
         reads: &mut SelectedReadBudget,
     ) -> Result<SelectionToken> {
         let (root, user) = question;
         let binding = opening.receipt();
         let binding_id = Ledger::binding_id(binding.observed_document, binding.observed_page);
-        let operation = first_reader_scene_operation(opening);
+        let operation = reader_scene_operation(opening, user, target);
         let id = Ledger::receipt_id(operation);
         ensure!(self.uses_store_ref(store), "foreign Reader scene Store");
         let snapshot = store
@@ -33,7 +46,12 @@ impl SelectedAdmission {
         ensure!(snapshot.token == *accepted, "selected Reader scene changed");
         let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
         ensure!(
-            projection.head(Namespace::Conversation, id).is_none()
+            target.conversation() == binding.conversation
+                && settlement::matches_reader_output_source(binding, target.source())
+                && (target.source() == &binding.source
+                    || matches!(projection.head(Namespace::Conversation, binding_id),
+                        Some((head, Some(Record::Binding(_)))) if head.actor_id == store.actor_id))
+                && projection.head(Namespace::Conversation, id).is_none()
                 && projection.current_reference(Namespace::Conversation, root.record_id)? == *root
                 && projection.current_reference(Namespace::Conversation, user.record_id)? == *user
                 && projection
@@ -59,7 +77,18 @@ impl SelectedAdmission {
             id,
             BTreeSet::new(),
             Record::Receipt(Receipt {
-                fingerprint: Ledger::fingerprint(&("selected-first-reader-scene-v1", root, user))?,
+                fingerprint: if target.source().evidence_procedure
+                    == settlement::STOCK_REUSED_PREWRITE
+                {
+                    Ledger::fingerprint(&(
+                        "selected-stock-reused-reader-scene-v1",
+                        root,
+                        user,
+                        target.source(),
+                    ))?
+                } else {
+                    Ledger::fingerprint(&("selected-first-reader-scene-v1", root, user))?
+                },
                 acknowledgment: Acknowledgment {
                     operation,
                     conversation: binding.conversation,
@@ -157,6 +186,11 @@ impl SelectedAdmission {
                 && turn_head.actor_id == store.actor_id,
             "selected output opening or generated answer changed"
         );
+        ensure!(
+            settlement::matches_reader_output_source(receipt, target.source())
+                && (target.source() == &receipt.source || binding_head.actor_id == store.actor_id),
+            "selected output target differs from its binding"
+        );
         super::reader_uncertainty::validate_document_with_reads(
             store,
             &snapshot,
@@ -171,7 +205,7 @@ impl SelectedAdmission {
             turn: turn.id,
             updated_ms: root.updated_ms.max(turn.updated_ms),
             selection: IntentSelectionEvidence::from_token(accepted),
-            source: receipt.source.clone(),
+            source: target.source().clone(),
             evidence: vec![binding.clone()],
             media: vec![],
         };
@@ -264,7 +298,11 @@ impl Pending {
                     && fact.turn == turn.id
                     && fact.reason == AttemptReason::OutputPending
                     && fact.settlement.is_none()
-                    && settlement::matches_installed_first_readback(&binding.receipt, &observation),
+                    && settlement::matches_installed_first_readback(
+                        &binding.receipt,
+                        &intent.source,
+                        &observation
+                    ),
                 "selected Reader saved text differs from its original output"
             );
             let operation = Uuid::new_v4();

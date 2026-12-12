@@ -183,6 +183,10 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             files::atomic_json(&setup.path, &saved)?;
         }
         let before = setup.snapshot().token;
+        let settle_reused = enabled
+            && !stale
+            && !foreign
+            && matches!((recognition, answer), (Answer::Valid, Answer::Valid));
         let document = setup.f.document;
         let source = Uuid::new_v4();
         let target = Uuid::new_v4();
@@ -240,6 +244,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 receipt,
                 &mut model,
                 &mut || Ok(()),
+                settle_reused,
             )
         });
         if foreign {
@@ -315,14 +320,25 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     if fact.turn == user.id && fact.reason == reason)));
                 continue;
             }
-            assert_eq!(
-                reply.outcome,
-                Outcome::AwaitingPage {
-                    document,
-                    page: target,
-                    prewrite: None
-                }
-            );
+            if settle_reused {
+                assert_eq!(reply.outcome, Outcome::Completed);
+                let proof = reply
+                    .completion
+                    .as_ref()
+                    .context("reused stock save missing")?;
+                assert_eq!(proof.observation.document, document);
+                assert_eq!(proof.observation.page, target);
+                assert_eq!(proof.observation.visit, "fixture-stock-reopened-visit");
+            } else {
+                assert_eq!(
+                    reply.outcome,
+                    Outcome::AwaitingPage {
+                        document,
+                        page: target,
+                        prewrite: None
+                    }
+                );
+            }
             assert!(reply
                 .text
                 .as_deref()

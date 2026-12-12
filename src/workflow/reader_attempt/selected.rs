@@ -387,13 +387,9 @@ impl Selected {
             .resident
             .as_ref()
             .context("selected Reader policy absent")?;
-        anyhow::ensure!(
-            opening.receipt().conversation == target.conversation()
-                && &opening.receipt().source == target.source(),
-            "selected question target changed"
+        let operation = crate::conversation::selected_reader_output::reader_scene_operation(
+            opening, &self.user, target,
         );
-        let operation =
-            crate::conversation::selected_reader_output::first_reader_scene_operation(opening);
         self.with_resident(policy, ReaderPhase::Result, |store, reads| {
             let [catalog, preference] = policy.gates();
             let pin = self.admission.writer_store().pin_selected_effect(
@@ -407,6 +403,7 @@ impl Selected {
                 opening,
                 &self.token,
                 (&self.root, &self.user),
+                target,
                 reads,
             )?;
             Ok((pin, token))

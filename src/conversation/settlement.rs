@@ -46,6 +46,29 @@ pub(super) const INSTALLED_FIRST_READER_READBACK: &str =
     "installed-quiet-fresh-scene-exact-readback-v1";
 pub(crate) const STOCK_READER_ORIGIN: &str = "rm2-3.29-stock-saved-notebook-v1";
 pub(crate) const STOCK_READER_READBACK: &str = "rm2-3.29-stock-exact-scene-readback-v1";
+pub(crate) const STOCK_REUSED_PREWRITE: &str = "rm2-3.29-stock-reused-prewrite-v1";
+pub(crate) const STOCK_REUSED_READBACK: &str = "rm2-3.29-stock-reused-exact-readback-v1";
+
+pub(super) fn matches_reader_output_source(
+    binding: &BindingReceipt,
+    source: &SourceObservation,
+) -> bool {
+    source == &binding.source
+        || (binding.acquisition.is_inserted()
+            && binding.evidence_origin == STOCK_READER_ORIGIN
+            && source.evidence_procedure == STOCK_REUSED_PREWRITE
+            && source.document == binding.observed_document
+            && source.page == binding.observed_page
+            && source.capability_revision == binding.source.capability_revision
+            && source
+                .content_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest)
+            && source
+                .order_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest))
+}
 
 pub(super) fn installed_reader_origin(origin: &str) -> bool {
     matches!(origin, "installed-native-guarded-v1" | STOCK_READER_ORIGIN)
@@ -54,14 +77,30 @@ pub(super) fn installed_reader_origin(origin: &str) -> bool {
 fn installed_reader_readback(procedure: &str) -> bool {
     matches!(
         procedure,
-        INSTALLED_FIRST_READER_READBACK | STOCK_READER_READBACK
+        INSTALLED_FIRST_READER_READBACK | STOCK_READER_READBACK | STOCK_REUSED_READBACK
     )
 }
 
 pub(super) fn matches_installed_first_readback(
     binding: &BindingReceipt,
+    source: &SourceObservation,
     saved: &SourceObservation,
 ) -> bool {
+    if source.evidence_procedure == STOCK_REUSED_PREWRITE {
+        return matches_reader_output_source(binding, source)
+            && saved.evidence_procedure == STOCK_REUSED_READBACK
+            && saved.document == source.document
+            && saved.page == source.page
+            && saved.session == source.session
+            && saved.visit == source.visit
+            && saved.order_revision == source.order_revision
+            && saved.capability_revision == source.capability_revision
+            && saved
+                .content_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest)
+            && saved.content_revision != source.content_revision;
+    }
     let procedure_matches = match binding.evidence_origin.as_str() {
         "installed-native-guarded-v1" => {
             saved.evidence_procedure == INSTALLED_FIRST_READER_READBACK
@@ -158,7 +197,11 @@ pub(super) fn installed_first_reader_settled(
             && evidence.native_operation == intent.operation
             && settlement.origin == binding.receipt.evidence_origin
             && evidence.procedure == settlement.procedure
-            && matches_installed_first_readback(&binding.receipt, &evidence.observation),
+            && matches_installed_first_readback(
+                &binding.receipt,
+                &intent.source,
+                &evidence.observation
+            ),
         "installed Reader completion differs from its write"
     );
     let mut previous = previous.clone();

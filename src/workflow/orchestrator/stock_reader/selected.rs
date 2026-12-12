@@ -484,15 +484,12 @@ fn answer<M: LLMEngine>(
             return present_fresh_failure(workflow, notebook, &opened, input, &attempt, &failure);
         }
     };
-    let display_scene = opened
-        .fresh
-        .then(|| notebook.scene(&opened.selection))
-        .transpose()
+    let display_scene = notebook
+        .scene(&opened.selection)
         .inspect_err(|error| {
             log::debug!("Selected stock presentation scene unavailable: {error:#}")
         })
-        .ok()
-        .flatten();
+        .ok();
     let target = StockOutputTarget {
         notebook,
         opened: &opened.selection,
@@ -560,17 +557,25 @@ fn answer<M: LLMEngine>(
                 let end = selected
                     .output_deadline()?
                     .min(Instant::now() + SAVE_BUDGET);
-                let before = output.wait_for_text(&target, None, &prefix, end, &mut || {
-                    workflow.check_request_progress()?;
-                    confirm_stock(notebook, &opened.selection, input)
-                })?;
+                let previous = target.previous()?;
+                let before =
+                    output.wait_for_text(&target, previous.as_ref(), &prefix, end, &mut || {
+                        workflow.check_request_progress()?;
+                        confirm_stock(notebook, &opened.selection, input)
+                    })?;
                 let pin = pin_stock_failure(&attempt, &failed)?;
                 output.write(workflow, &target, input, &tail, Some(&before))?;
                 drop(pin);
-                output.wait_for_text(&target, None, &(prefix + &tail), end, &mut || {
-                    workflow.check_request_progress()?;
-                    confirm_stock(notebook, &opened.selection, input)
-                })?;
+                output.wait_for_text(
+                    &target,
+                    previous.as_ref(),
+                    &(prefix + &tail),
+                    end,
+                    &mut || {
+                        workflow.check_request_progress()?;
+                        confirm_stock(notebook, &opened.selection, input)
+                    },
+                )?;
                 Ok(())
             })(),
         };
@@ -793,21 +798,37 @@ fn stage_question(
 ) -> Result<(StockWrite, String)> {
     use crate::workflow::resident_source::SelectedFirstOutputTarget;
     confirm_stock(target.notebook, target.opened, input)?;
-    ensure!(
-        target.previous()?.is_none()
-            && revision(target.baseline) == binding.receipt().persisted_revision,
-        "selected stock first scene changed"
-    );
+    let previous = target.previous()?;
+    if target.inserted {
+        ensure!(
+            previous.is_none() && revision(target.baseline) == binding.receipt().persisted_revision,
+            "selected stock first scene changed"
+        );
+    } else {
+        ensure!(
+            previous.is_some(),
+            "selected reused stock page lacks a saved heading"
+        );
+    }
     let (mut output, prefix) = StockWrite::prepare_reader(
         target,
         input,
-        true,
+        target.inserted,
         ResidentOutputText::ReaderQuestion {
             question: &reading.question,
             about: reading.resident_about(true),
         },
     )?;
-    let proof = SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
+    let proof = if let Some(previous) = &previous {
+        output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
+        SelectedFirstOutputTarget::for_reused_stock(
+            binding,
+            target.opened,
+            &target.revision().context("selected reused scene absent")?,
+        )?
+    } else {
+        SelectedFirstOutputTarget::for_stock(binding, target.opened)?
+    };
     let (written, token) = {
         let (pin, token) = attempt
             .selected_first_answer()?
@@ -848,15 +869,26 @@ fn finish_page(
     let tail = format_answer_after_question(answer);
     let full = format!("{prefix}{tail}");
     output.check_text(&tail)?;
-    let before = output.wait_for_text(target, None, prefix, end, &mut || {
+    let previous = target.previous()?;
+    let before = output.wait_for_text(target, previous.as_ref(), prefix, end, &mut || {
         workflow.check_request_progress()?;
         confirm_stock(target.notebook, target.opened, input)
     })?;
-    let proof = SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
+    let (proof, procedure) = if target.inserted {
+        (
+            SelectedFirstOutputTarget::for_stock(binding, target.opened)?,
+            SAVE_PROCEDURE,
+        )
+    } else {
+        (
+            SelectedFirstOutputTarget::for_reused_stock(binding, target.opened, &before)?,
+            crate::conversation::STOCK_REUSED_READBACK,
+        )
+    };
     let (pin, pending) = selected.start_first_output(binding, &proof)?;
     confirm_stock(target.notebook, target.opened, input)?;
     output.write(workflow, target, input, &tail, Some(&before))?;
-    let saved = output.wait_for_text(target, None, &full, end, &mut || {
+    let saved = output.wait_for_text(target, previous.as_ref(), &full, end, &mut || {
         workflow.check_request_progress()?;
         confirm_stock(target.notebook, target.opened, input)
     })?;
@@ -872,7 +904,7 @@ fn finish_page(
         content_revision: Some(saved),
         order_revision: Some(digest(&serde_json::to_vec(&target.opened.order())?)),
         capability_revision: PROCEDURE.into(),
-        evidence_procedure: SAVE_PROCEDURE.into(),
+        evidence_procedure: procedure.into(),
     })?;
     Ok(())
 }
@@ -885,6 +917,7 @@ pub(crate) fn run_selected_stock_fixture(
     receipt: BindingReceipt,
     engine: &mut impl LLMEngine,
     validate_handoff: &mut dyn FnMut() -> Result<()>,
+    settle_reused: bool,
 ) -> Result<()> {
     let store = reader.writer_store().clone();
     let ledger = Ledger::new(store);
@@ -907,7 +940,7 @@ pub(crate) fn run_selected_stock_fixture(
             )
         })?
     };
-    {
+    let reused_visit = {
         use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
         let page = |id: Uuid| PageUuid::parse(&id.to_string()).context("invalid fixture page ID");
         let document = page(source.document)?;
@@ -933,7 +966,19 @@ pub(crate) fn run_selected_stock_fixture(
             assert_eq!(reused.binding_revision(), binding.binding_revision());
             Ok(())
         })?;
-    }
+        Selection {
+            facts: ReaderFacts::new(
+                PageKey {
+                    document,
+                    page: target,
+                },
+                order.order().to_vec(),
+            )
+            .map_err(|error| anyhow::anyhow!("fixture reused target: {error:?}"))?,
+            session: "fixture-stock-reopened-session".into(),
+            visit: "fixture-stock-reopened-visit".into(),
+        }
+    };
     let scene = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
     ensure!(
         source.content_revision.as_deref() == Some(digest(scene).as_str()),
@@ -967,7 +1012,21 @@ pub(crate) fn run_selected_stock_fixture(
             anyhow::bail!("fixture did not recognize a question with a target")
         }
     };
-    attempt.defer_selected_stock_answer()?;
+    if settle_reused {
+        use crate::workflow::resident_source::SelectedFirstOutputTarget;
+        let display = SelectedFirstOutputTarget::for_reused_stock(
+            &binding,
+            &reused_visit,
+            &digest(b"modeled old history"),
+        )?;
+        let (pin, token) = attempt
+            .selected_first_answer()?
+            .start_first_question(&binding, &display)?;
+        drop(pin);
+        attempt.accept_selected_first_question(token)?;
+    } else {
+        attempt.defer_selected_stock_answer()?;
+    }
     compose_answer(
         &ledger,
         engine,
@@ -979,5 +1038,28 @@ pub(crate) fn run_selected_stock_fixture(
         provider.as_deref(),
         &mut || Ok(()),
     )?;
+    if settle_reused {
+        use crate::workflow::resident_source::SelectedFirstOutputTarget;
+        let prewrite = SelectedFirstOutputTarget::for_reused_stock(
+            &binding,
+            &reused_visit,
+            &digest(b"modeled staged question and old history"),
+        )?;
+        let (pin, pending) = attempt
+            .selected_first_answer()?
+            .start_first_output(&binding, &prewrite)?;
+        drop(pin);
+        let saved = SourceObservation {
+            content_revision: Some(digest(b"modeled staged answer and old history")),
+            evidence_procedure: crate::conversation::STOCK_REUSED_READBACK.into(),
+            ..prewrite.source().clone()
+        };
+        let stale_visit = SourceObservation {
+            visit: "unrelated visit".into(),
+            ..saved.clone()
+        };
+        assert!(pending.complete(stale_visit).is_err());
+        pending.complete(saved)?;
+    }
     Ok(())
 }
