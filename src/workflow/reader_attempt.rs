@@ -1259,6 +1259,7 @@ impl Attempt {
             .accept_first_question(token)
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn start_resident_output(
         &mut self,
         ledger: &Ledger,
