@@ -104,6 +104,14 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             handoff(&mut || {
                 self.submissions += 1;
                 assert_eq!(self.images, 4);
+                assert_eq!(
+                    self.parts
+                        .iter()
+                        .filter(|text| text.as_str()
+                            == crate::conversation::receiving::answer::TABLET_ANSWER_STYLE)
+                        .count(),
+                    usize::from(self.submissions == 2),
+                );
                 let memory = self
                     .parts
                     .iter()
@@ -195,7 +203,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             && !foreign
             && matches!(
                 (recognition, answer),
-                (Answer::Valid, Answer::Valid | Answer::Long | Answer::Math)
+                (Answer::Valid, Answer::Valid | Answer::Long)
             );
         let settle_reused = stage_reused && matches!(answer, Answer::Valid);
         let document = setup.f.document;
@@ -288,12 +296,12 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             recognized.then_some("What is the alpha acceleration convention?")
         );
         let failure = match if recognized { answer } else { recognition } {
-            Answer::Valid | Answer::Long | Answer::Math => None,
+            Answer::Valid | Answer::Long => None,
             Answer::Refused => Some((
                 AttemptReason::ProviderFailure,
                 "The response service could not complete this request.",
             )),
-            Answer::Invalid(_) => Some((
+            Answer::Invalid(_) | Answer::Math => Some((
                 AttemptReason::RequestFailed,
                 "This request could not be completed.",
             )),
@@ -352,7 +360,6 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             }
             let expected = match answer {
                 Answer::Long => "a".repeat(513),
-                Answer::Math => "2 × 3 = 6.".into(),
                 _ => "Use the alpha convention.".into(),
             };
             assert!(reply

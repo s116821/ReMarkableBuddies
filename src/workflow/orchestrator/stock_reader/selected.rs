@@ -819,7 +819,10 @@ fn compose_answer<M: LLMEngine>(
         images,
         usable,
         preference,
-        history,
+        (
+            history,
+            Some(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE),
+        ),
         &mut || {
             attempt.model_progress()?;
             progress()

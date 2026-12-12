@@ -2250,7 +2250,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 images,
                 usable,
                 preference,
-                prior_history,
+                (prior_history, None),
                 &mut || {
                     attempt
                         .model_progress()

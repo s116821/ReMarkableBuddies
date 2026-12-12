@@ -57,7 +57,7 @@ pub fn answer_with_preference(
         images,
         memory,
         preference,
-        None,
+        (None, None),
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -82,7 +82,7 @@ pub(crate) fn answer_with_selected_view(
         images,
         Some(memory),
         preference,
-        None,
+        (None, None),
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -101,7 +101,7 @@ pub(crate) fn answer_with_resident_handoff(
     images: &[String],
     memory: Option<&QueryResult>,
     preference: &crate::config::PersonalizationSnapshot,
-    prior_history: Option<&str>,
+    history_and_style: (Option<&str>, Option<&str>),
     progress: &mut dyn FnMut() -> Result<()>,
     execute: &mut AnswerExecution<'_>,
 ) -> Result<String> {
@@ -115,7 +115,7 @@ pub(crate) fn answer_with_resident_handoff(
         images,
         memory,
         Some(preference),
-        prior_history,
+        history_and_style,
         progress,
         execute,
     )
@@ -141,7 +141,10 @@ pub(crate) fn answer_from_saved_notebook(
         images,
         memory,
         Some(preference),
-        prior_history,
+        (
+            prior_history,
+            Some(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE),
+        ),
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -165,7 +168,7 @@ fn answer_payload(
     images: &[String],
     memory: Option<&QueryResult>,
     preference: Option<&crate::config::PersonalizationSnapshot>,
-    prior_history: Option<&str>,
+    (prior_history, style): (Option<&str>, Option<&str>),
     progress: &mut dyn FnMut() -> Result<()>,
     execute: &mut AnswerExecution<'_>,
 ) -> Result<String> {
@@ -203,6 +206,9 @@ fn answer_payload(
     progress()?;
     model.clear_content();
     model.add_text_content(ANSWER_POLICY);
+    if let Some(style) = style {
+        model.add_text_content(style);
+    }
     model.add_text_content(&format!(
         "CURRENT_REQUEST: {}",
         serde_json::to_string(question)?
