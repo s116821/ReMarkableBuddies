@@ -516,10 +516,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         #[cfg(test)]
         super::researched_fixture::after_ordinary_pdf_interpret(&self.ledger, &attempt.user)?;
         if attempt.source_target_enabled() {
-            result.about = Some(match result.target.as_ref() {
-                Some(candidate) => candidate.about()?,
-                None => "About: Uncertain - Selected source could not be localized".into(),
-            });
+            result.about = Some(result.source_target_about()?);
         }
         let display_answer_space =
             if source.book.is_none() && self.workflow.opened_submission().is_some() {

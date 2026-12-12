@@ -2088,6 +2088,15 @@ impl DisplayFormat {
 }
 
 #[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) fn unified_stock_reader_text(
+    new_page: bool,
+    text: ResidentOutputText<'_>,
+    admits_about: impl FnOnce(&str) -> bool,
+) -> String {
+    DisplayFormat::Unified.format(new_page, text, admits_about)
+}
+
+#[cfg(feature = "installed-resident-output")]
 pub(in crate::workflow) fn unified_ascii_answer_space(
     binding: &BindingReceipt,
     new_page: bool,
