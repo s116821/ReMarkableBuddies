@@ -1,6 +1,6 @@
 use super::{
-    format_exchange, history_heading_steps, require_target, stock_page_text,
-    HistoricalPageAssociationInspection, Ledger, RequestInput, ResidentOutputText, StockCursor,
+    format_exchange, require_target, stock_page_text, EarlyStockHeading,
+    HistoricalPageAssociationInspection, Ledger, RequestInput, ResidentOutputText,
     StockOutputTarget, StockWrite, Workflow, PROCEDURE, SAVE_BUDGET,
 };
 use crate::{conversation::WriterSelection, conversation_layout::writer_draft_text};
@@ -15,6 +15,7 @@ pub(super) fn present(
     workflow: &mut Workflow,
     target: &StockOutputTarget<'_>,
     input: &mut RequestInput,
+    heading: EarlyStockHeading,
     selection: &WriterSelection,
     request: &str,
     export_result: Option<&str>,
@@ -27,13 +28,16 @@ pub(super) fn present(
     );
     require_target(workflow, target.notebook, target.opened, input)?;
     let previous = target.previous()?;
-    let first = previous.is_none();
+    let first = previous.is_none() && heading.is_none();
     let receipt = with_export_result(export_result, SAVED_NOTICE);
-    let (mut output, notice) = StockWrite::prepare_reader(
+    let (mut output, notice, revision) = StockWrite::prepare_result(
         target,
+        workflow,
         input,
-        first,
+        previous.as_ref(),
+        heading,
         ResidentOutputText::WriterSourceDraft(&receipt),
+        deadline,
     )?;
     let text = display_text(
         first,
@@ -44,9 +48,6 @@ pub(super) fn present(
         notice,
         |text| output.check_text(text).is_ok(),
     )?;
-    if let Some(previous) = previous.as_ref() {
-        output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
-    }
     let current =
         ledger.select_writer_for_flow(draft.conversation, draft.id, selection.root.clone())?;
     ensure!(
@@ -64,7 +65,7 @@ pub(super) fn present(
         "Writer conversation page changed before display"
     );
     ensure!(Instant::now() < deadline, "Stock Writer request expired");
-    output.write(workflow, target, input, &text, target.revision().as_deref())?;
+    output.write(workflow, target, input, &text, revision.as_deref())?;
     output.wait_for_text(
         target,
         previous.as_ref(),
