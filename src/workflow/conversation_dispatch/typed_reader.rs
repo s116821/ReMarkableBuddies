@@ -2,12 +2,12 @@ use super::{identifies_page_revision, same_page_visit, Dispatch, OutputPage, Req
 use crate::{
     conversation::{
         AttemptReason, ExpectedHeads, HistoricalPageAssociationInspection, Ledger, Mode, Outcome,
-        Record, Role, SourceObservation, SubmittedUser, Turn,
+        ReaderPrewrite, Record, Role, SourceObservation, SubmittedUser, Turn,
     },
     device::native_page::NoOpenDocument,
     storage::{Namespace, Uuid},
     workflow::exchange_history::{
-        verify_edit_result, Edit, EditAction, PageState, PresentedExchange, PresentedTurn,
+        verify_edit_result, Edit, EditAction, Effect, PageState, PresentedExchange, PresentedTurn,
         SubmittedReaderPage, VerifiedEdit,
     },
     writer, LLMEngine,
@@ -303,6 +303,32 @@ impl Dispatch<'_> {
                     || scope.confirms_foreground_change(composer_bound, current)),
             "request visit changed"
         );
+        let question_scene = shown
+            .as_ref()
+            .map(|page| page.seal.as_str())
+            .filter(|seal| composer_bound && crate::storage::valid_digest(seal))
+            .map(str::to_owned);
+        let retain = |scene: Option<&str>| {
+            let mut retained = draft.clone();
+            retained.outcome = Outcome::AwaitingPage {
+                document: binding.receipt().observed_document,
+                page: binding.receipt().observed_page,
+                prewrite: scene.map(|seal| {
+                    Box::new(ReaderPrewrite {
+                        binding_revision: binding_head.1,
+                        question: user_head.0,
+                        question_revision: user_head.1,
+                        scene_sha256: seal.to_owned(),
+                    })
+                }),
+            };
+            ledger.advance(
+                writer::stage(retained.id, "reader-awaiting-page"),
+                pending.root.clone(),
+                pending.revision.clone(),
+                retained,
+            )
+        };
         let destination = match (shown, current) {
             (Some(shown), Some(current))
                 if (current.document, current.page)
@@ -334,19 +360,11 @@ impl Dispatch<'_> {
                     ],
                     || (),
                 )?;
-                let mut retained = draft;
-                let awaiting = Outcome::AwaitingPage {
-                    document: scope.source.document,
-                    page: scope.source.page,
-                    prewrite: None,
-                };
-                retained.outcome = awaiting.clone();
-                let saved = ledger.advance(
-                    writer::stage(retained.id, "reader-awaiting-page"),
-                    pending.root,
-                    pending.revision,
-                    retained,
-                )?;
+                let saved = retain(if unwritten.is_none() {
+                    question_scene.as_deref()
+                } else {
+                    None
+                })?;
                 if let Some((before, _)) =
                     unwritten.filter(|(page, _)| page.content.status.is_empty())
                 {
@@ -368,7 +386,8 @@ impl Dispatch<'_> {
                     ensure!(
                         held.parents.contains(&draft_revision)
                             && matches!(Ledger::decode(&held)?, Record::Turn(turn)
-                            if turn.outcome == awaiting),
+                            if matches!(turn.outcome, Outcome::AwaitingPage { prewrite: None, document, page }
+                                if (document, page) == (scope.source.document, scope.source.page))),
                         "saved typed answer changed before its page notice"
                     );
                     let displayed = apply_edit(
@@ -416,7 +435,7 @@ impl Dispatch<'_> {
             before: destination,
             expected,
         };
-        let displayed = apply_edit(
+        let effect = begin_edit(
             ledger,
             generation,
             [
@@ -428,6 +447,22 @@ impl Dispatch<'_> {
             page,
             &edit,
         )?;
+        if composer_bound
+            && matches!(effect, Effect::Refused)
+            && scope
+                .submitted_foreground(true, page.observe_source())
+                .is_ok_and(|source| {
+                    source.is_none_or(|observed| {
+                        (observed.document, observed.page)
+                            != (scope.source.document, scope.source.page)
+                            && scope.confirms_foreground_change(true, &observed)
+                    })
+                })
+        {
+            retain(question_scene.as_deref())?;
+            return Ok(TypedReplyDelivery::AwaitingPage);
+        }
+        let displayed = checked_edit(page, &edit, effect);
         let (saved, evidence) = displayed
             .map_err(|failure| failure.record(ledger, &pending.root, &pending.revision, &draft))?;
         scope.root = pending.root.clone();
@@ -768,18 +803,36 @@ fn apply_edit<const N: usize>(
     page: &mut impl SubmittedReaderPage,
     edit: &Edit,
 ) -> Result<Result<VerifiedEdit, PageFailure>> {
+    let effect = begin_edit(ledger, generation, heads, page, edit)?;
+    Ok(checked_edit(page, edit, effect))
+}
+
+fn begin_edit<const N: usize>(
+    ledger: &Ledger,
+    generation: Uuid,
+    heads: [(Uuid, Uuid); N],
+    page: &mut impl SubmittedReaderPage,
+    edit: &Edit,
+) -> Result<Effect> {
     let accepted =
         ledger
             .store()
             .with_current_heads(generation, Namespace::Conversation, heads, || {
                 page.begin_typed_edit(edit)
             })?;
-    let effect = accepted.finish();
-    Ok(match verify_edit_result(page, edit, effect) {
+    Ok(accepted.finish())
+}
+
+fn checked_edit(
+    page: &mut impl SubmittedReaderPage,
+    edit: &Edit,
+    effect: Effect,
+) -> Result<VerifiedEdit, PageFailure> {
+    match verify_edit_result(page, edit, effect) {
         Ok(Some(saved)) => Ok(saved),
         Ok(None) => Err(PageFailure::Refused),
         Err(_) => Err(PageFailure::Unconfirmed(anyhow::anyhow!(
             "typed exchange page edit could not be confirmed"
         ))),
-    })
+    }
 }

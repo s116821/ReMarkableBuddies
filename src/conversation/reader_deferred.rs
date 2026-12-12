@@ -2,7 +2,190 @@
 use super::*;
 use crate::storage::{captured::Captured, conditional::Refused};
 
+pub(crate) struct UnwrittenTypedReply {
+    pub(crate) question: String,
+    pub(crate) answer: String,
+    draft: Turn,
+    root: Uuid,
+    revision: Uuid,
+    captured: Captured,
+}
+
+pub(crate) struct ClaimedTypedReply {
+    pub(crate) pending: PendingResidentReaderOutput,
+    awaiting: Turn,
+    heads: Captured,
+}
+
 impl Ledger {
+    /// Recover only a local typed answer whose verified question is still on this page.
+    pub(crate) fn unwritten_typed_reply(
+        &self,
+        binding: &HistoricalPageAssociation,
+        scene: &str,
+    ) -> Result<Option<UnwrittenTypedReply>> {
+        let bound = binding.receipt();
+        if !bound.acquisition.is_inserted()
+            || bound.evidence_origin != crate::device::stock_reader::PROCEDURE
+        {
+            return Ok(None);
+        }
+        let conversation = bound.conversation.to_string();
+        let (unavailable, heads) = self.store.snapshot_heads_matching_with_status(
+            &[Namespace::Conversation],
+            MAX_ITEMS,
+            |head| {
+                let record = &head.payload["record"];
+                record["conversation"].as_str() == Some(conversation.as_str())
+                    && record["outcome"]["awaiting-page"]["prewrite"]["scene_sha256"].as_str()
+                        == Some(scene)
+            },
+        )?;
+        ensure!(unavailable == 0, "Saved answer history is incomplete");
+        let records = heads.iter().map(Self::decode).collect::<Result<Vec<_>>>()?;
+        let mut matching = records.into_iter().filter_map(|record| {
+            let Record::Turn(turn) = record else {
+                return None;
+            };
+            let Outcome::AwaitingPage {
+                document,
+                page,
+                prewrite: Some(proof),
+            } = &turn.outcome
+            else {
+                return None;
+            };
+            let matches = *document == bound.observed_document
+                && *page == bound.observed_page
+                && proof.binding_revision == binding.binding_revision()
+                && proof.scene_sha256 == scene
+                && proof.question == crate::writer::stage(turn.exchange, "composer-user")
+                && turn.id == crate::writer::stage(turn.exchange, "reader-draft");
+            if !matches {
+                return None;
+            }
+            let proof = proof.as_ref().clone();
+            Some((proof, turn))
+        });
+        let Some((proof, draft)) = matching.next() else {
+            return Ok(None);
+        };
+        ensure!(
+            matching.next().is_none(),
+            "More than one saved answer matches this question"
+        );
+        let binding_id = Self::binding_id(bound.observed_document, bound.observed_page);
+        let captured = self.store.capture_values(
+            [bound.conversation, binding_id, proof.question, draft.id]
+                .map(|id| (Namespace::Conversation, id))
+                .into(),
+        )?;
+        let head = |id| {
+            captured
+                .records
+                .iter()
+                .map(|(head, _)| head)
+                .find(|head| head.record_id == id)
+                .context("Saved typed answer record missing")
+        };
+        let question = head(proof.question)?;
+        let saved = head(draft.id)?;
+        ensure!(
+            question.actor_id == self.store.actor_id
+                && saved.actor_id == self.store.actor_id
+                && question.revision_id == proof.question_revision
+                && head(binding_id)?.revision_id == proof.binding_revision
+                && head(bound.conversation)?.revision_id == binding.root_revision()
+                && matches!(Self::decode(saved)?, Record::Turn(current) if current == draft),
+            "Saved typed answer no longer belongs to the current question"
+        );
+        let Record::Turn(question) = Self::decode(question)? else {
+            bail!("Saved question is not a turn");
+        };
+        SubmittedUser::require_reader(&question)?;
+        ensure!(
+            question.exchange == draft.exchange && question.conversation == bound.conversation,
+            "Saved typed question belongs to another exchange"
+        );
+        let revision = saved.revision_id;
+        Ok(Some(UnwrittenTypedReply {
+            question: question.text.context("Saved question has no text")?,
+            answer: draft.text.clone().context("Saved answer has no text")?,
+            draft,
+            root: binding.root_revision(),
+            revision,
+            captured,
+        }))
+    }
+
+    /// Claim the original answer before the first key. A crash never replays a claimed write.
+    pub(crate) fn claim_unwritten_typed_reply(
+        &self,
+        original: UnwrittenTypedReply,
+    ) -> Result<ClaimedTypedReply> {
+        let mut turn = original.draft.clone();
+        turn.updated_ms = turn.updated_ms.max(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?,
+        );
+        let updated_ms = turn.updated_ms;
+        turn.outcome = Outcome::ReconcileRequired;
+        let (pending, published) = self.publish_reader_output_pending(
+            crate::writer::stage(original.revision, "return-to-typed-question"),
+            ExpectedHeads([original.root].into()),
+            ExpectedHeads([original.revision].into()),
+            turn,
+            Some(&original.captured),
+        )?;
+        let mut heads = original.captured;
+        heads.advance(published)?;
+        let mut awaiting = original.draft;
+        awaiting.updated_ms = updated_ms;
+        Ok(ClaimedTypedReply {
+            pending,
+            awaiting,
+            heads,
+        })
+    }
+
+    /// Only a live writer which has attempted zero answer keys can release its claim.
+    pub(crate) fn release_unwritten_typed_reply(&self, claim: ClaimedTypedReply) -> Result<()> {
+        // The claim published its own receipt and outcome fact alongside the root and draft.
+        // Pin those two new records as well as the original question and page binding.
+        let current = self.store.capture_values(
+            claim
+                .heads
+                .records
+                .iter()
+                .map(|(_, head)| (head.namespace, head.record))
+                .collect(),
+        )?;
+        ensure!(
+            current.generation == claim.heads.generation
+                && current.actor == claim.heads.actor
+                && current.digest()? == claim.heads.digest()?,
+            "The unwritten answer claim changed"
+        );
+        let pending = claim.pending;
+        let (revision, _) = pending
+            .revisions
+            .context("Original answer claim revision missing")?;
+        self.advance_with_capture(
+            crate::writer::stage(pending.acknowledgment.operation, "no-answer-key-attempted"),
+            ExpectedHeads([pending.acknowledgment.applied_root_revision].into()),
+            ExpectedHeads([revision].into()),
+            claim.awaiting,
+            Some(AdvanceReason::NoTypedAnswerKeyAttempted),
+            None,
+            None,
+            Some(&current),
+            None,
+            None,
+        )?;
+        Ok(())
+    }
     fn first_scene_operation(binding: &HistoricalPageAssociation) -> Uuid {
         crate::writer::stage(binding.receipt().operation, "resident-first-scene-output")
     }
@@ -267,7 +450,7 @@ mod tests {
     use super::*;
     use crate::storage::{Fault, StorePaths};
 
-    fn exercise_deferral(stale_question: bool, fault: Fault) -> Result<()> {
+    fn exercise_deferral(stale_question: bool, fault: Fault, revisit: bool) -> Result<()> {
         let path = std::env::temp_dir().join(format!("reader-deferral-{}", Uuid::new_v4()));
         let result = (|| {
             let store = Arc::new(Store::open(StorePaths {
@@ -276,8 +459,11 @@ mod tests {
                 credentials: path.join("credentials"),
             })?);
             let ledger = Ledger::new(store.clone());
-            let receipt: BindingReceipt =
+            let mut receipt: BindingReceipt =
                 serde_json::from_slice(include_bytes!("../../tests/fixtures/binding-v1.json"))?;
+            if revisit {
+                receipt.evidence_origin = crate::device::stock_reader::PROCEDURE.into();
+            }
             let conversation = receipt.conversation;
             let (document, page) = (receipt.observed_document, receipt.observed_page);
             ledger.create(conversation, Uuid::new_v4(), 1)?;
@@ -295,7 +481,18 @@ mod tests {
             };
             let exchange = Uuid::new_v4();
             let append = |role, outcome, text: &str| -> Result<Turn> {
-                let id = Uuid::new_v4();
+                let id = if revisit {
+                    crate::writer::stage(
+                        exchange,
+                        if role == Role::User {
+                            "composer-user"
+                        } else {
+                            "reader-draft"
+                        },
+                    )
+                } else {
+                    Uuid::new_v4()
+                };
                 ledger.append(
                     Uuid::new_v4(),
                     root()?,
@@ -368,6 +565,70 @@ mod tests {
             assert!(retained.completion.is_none());
             assert_eq!(Ledger::decode(&saved)?, Record::Turn(retained));
             assert_eq!(store.manifests()?.len(), before + 1);
+            if revisit {
+                let paths = store.paths.clone();
+                drop((ledger, store));
+                let ledger = Ledger::new(Arc::new(Store::open(paths)?));
+                let refresh = || -> Result<HistoricalPageAssociation> {
+                    match ledger.inspect_page_association(conversation, document, page)? {
+                        HistoricalPageAssociationInspection::HistoricalCandidate(current) => {
+                            Ok(*current)
+                        }
+                        _ => bail!("Expected the bound page after restart"),
+                    }
+                };
+                let binding = refresh()?;
+                assert!(ledger
+                    .unwritten_typed_reply(&binding, &digest(b"edited"))?
+                    .is_none());
+                let seal = digest(b"scene");
+                let reply = ledger
+                    .unwritten_typed_reply(&binding, &seal)?
+                    .context("saved answer absent after restart")?;
+                let stale = ledger.unwritten_typed_reply(&binding, &seal)?.unwrap();
+                assert_eq!(
+                    (reply.question.as_str(), reply.answer.as_str()),
+                    ("24 / 6", "4")
+                );
+                let claim = ledger.claim_unwritten_typed_reply(reply)?;
+                assert!(ledger.claim_unwritten_typed_reply(stale).is_err());
+                assert!(ledger.unwritten_typed_reply(&refresh()?, &seal)?.is_none());
+                let original_claim = claim.pending.acknowledgment.operation;
+                ledger.release_unwritten_typed_reply(claim)?;
+                let returned = ledger
+                    .unwritten_typed_reply(&refresh()?, &seal)?
+                    .context("An answer refused before the first key should remain available")?;
+                assert_eq!(returned.answer, "4");
+                let claim = ledger.claim_unwritten_typed_reply(returned)?;
+                assert_ne!(claim.pending.acknowledgment.operation, original_claim);
+                let profile = crate::device::stock_reader::PROCEDURE;
+                let observation = SourceObservation {
+                    document,
+                    page,
+                    session: "return-session".into(),
+                    visit: "fresh-visit".into(),
+                    capability_revision: profile.into(),
+                    content_revision: Some(digest(b"saved answer")),
+                    order_revision: None,
+                    evidence_procedure: STOCK_SUBMITTED_READBACK.into(),
+                };
+                ledger.complete_saved_reader_output(
+                    &claim.pending,
+                    binding.binding_revision(),
+                    "return-session",
+                    profile,
+                    observation,
+                    "4",
+                )?;
+                assert!(ledger.release_unwritten_typed_reply(claim).is_err());
+                let saved = ledger
+                    .store()
+                    .value(Namespace::Conversation, draft.id)?
+                    .unwrap();
+                assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
+                    if turn.outcome == Outcome::Completed && turn.exchange == exchange
+                        && turn.completion.as_ref().is_some_and(|e| e.observation.visit == "fresh-visit" && e.exact_text == "4")));
+            }
             Ok(())
         })();
         std::fs::remove_dir_all(path)?;
@@ -376,14 +637,19 @@ mod tests {
 
     #[test]
     fn stale_scene_heads_keep_the_original_reply_without_the_scene() -> Result<()> {
-        exercise_deferral(true, Fault::None)?;
-        exercise_deferral(true, Fault::AfterCommit)
+        exercise_deferral(true, Fault::None, false)?;
+        exercise_deferral(true, Fault::AfterCommit, false)
     }
 
     #[test]
     fn deferral_ack_loss_reconciles_the_exact_write_but_storage_failure_does_not_retry(
     ) -> Result<()> {
-        exercise_deferral(false, Fault::AfterCommit)?;
-        exercise_deferral(false, Fault::BeforeCommit)
+        exercise_deferral(false, Fault::AfterCommit, false)?;
+        exercise_deferral(false, Fault::BeforeCommit, false)
+    }
+
+    #[test]
+    fn returned_typed_answer_claims_the_original_exchange_once_after_restart() -> Result<()> {
+        exercise_deferral(false, Fault::None, true)
     }
 }

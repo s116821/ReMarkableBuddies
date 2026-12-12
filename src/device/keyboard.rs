@@ -1,5 +1,8 @@
 use anyhow::Result;
 
+/// Maximum text in one stock page keyboard edit.
+pub(crate) const STOCK_TEXT_LIMIT: usize = 512;
+
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 
@@ -442,7 +445,7 @@ impl Keyboard {
         guard: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         anyhow::ensure!(
-            self.device.is_some() && (1..=32).contains(&heading_steps),
+            self.device.is_some() && (1..=32 + STOCK_TEXT_LIMIT).contains(&heading_steps),
             "Stock Reader cursor navigation unavailable"
         );
         let moved = (|| {

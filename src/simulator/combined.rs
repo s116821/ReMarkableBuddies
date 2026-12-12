@@ -3059,11 +3059,20 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
     };
     use anyhow::Context as _;
 
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Departure {
+        AfterAnswer,
+        WrongNotebookSave,
+        BeforeAnswer,
+        UnknownWrite,
+    }
+
     struct SwitchedNotebook {
         original: ModeledPage,
         foreground: PageState,
         original_save: Option<CompletionEvidence>,
-        wrong_notebook_save: bool,
+        departure: Departure,
+        departed: bool,
     }
 
     impl PageBackend for SwitchedNotebook {
@@ -3072,7 +3081,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         }
 
         fn observe(&mut self) -> Result<PageState> {
-            if self.original_save.is_some() {
+            if self.departed {
                 return Ok(self.foreground.clone());
             }
             self.original.observe()
@@ -3088,10 +3097,16 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
 
         fn apply(&mut self, edit: &Edit) -> Effect {
             assert!(
-                self.original_save.is_none(),
-                "a second edit reached the keyboard"
+                !self.departed,
+                "an edit reached the keyboard after departure"
             );
-            self.original.apply(edit)
+            let mut effect = self.original.apply(edit);
+            if let Effect::Verified { page, .. } = &mut effect {
+                let seal = crate::storage::digest(self.original.state.seal.as_bytes());
+                self.original.state.seal = seal.clone();
+                page.seal = seal;
+            }
+            effect
         }
 
         fn bind_completed_answer(
@@ -3108,11 +3123,12 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
 
     impl SubmittedReaderPage for SwitchedNotebook {
         fn observe_source(&mut self) -> Result<SourceObservation> {
-            if let Some(original) = &self.original_save {
+            if self.departed {
+                let original = self.original.observe_source()?;
                 return Ok(SourceObservation {
                     document: self.foreground.owner.document,
                     visit: self.foreground.owner.visit.clone(),
-                    ..original.observation.clone()
+                    ..original
                 });
             }
             self.original.observe_source()
@@ -3126,7 +3142,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                 self.original_save.as_ref() == Some(evidence),
                 "typed answer lacks its original save"
             );
-            if self.wrong_notebook_save {
+            if self.departure == Departure::WrongNotebookSave {
                 // Even identical text/page UUID/seal in B cannot settle A.
                 return self.observe_source();
             }
@@ -3134,6 +3150,21 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         }
 
         fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
+            if edit.action == EditAction::PresentAnswer
+                && matches!(
+                    self.departure,
+                    Departure::BeforeAnswer | Departure::UnknownWrite
+                )
+            {
+                assert_eq!(self.original.state, edit.before);
+                assert_eq!(edit.before.content.exchanges[0].turns.len(), 1);
+                self.departed = true;
+                return TypedPageEdit::Immediate(if self.departure == Departure::BeforeAnswer {
+                    Effect::Refused
+                } else {
+                    Effect::Unknown
+                });
+            }
             let mut effect = self.apply(edit);
             TypedPageEdit::Pending(Box::new(move || {
                 if let Effect::VerifiedPair { evidence, .. } = &mut effect {
@@ -3142,13 +3173,19 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                     evidence.observation.evidence_procedure =
                         crate::conversation::STOCK_SUBMITTED_READBACK.into();
                     self.original_save = Some((**evidence).clone());
+                    self.departed = true;
                 }
                 effect
             }))
         }
     }
 
-    for wrong_notebook_save in [false, true] {
+    for departure in [
+        Departure::AfterAnswer,
+        Departure::WrongNotebookSave,
+        Departure::BeforeAnswer,
+        Departure::UnknownWrite,
+    ] {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
         let (conversation, owner, ..) = seed(&ledger, 1)?;
@@ -3182,7 +3219,8 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             },
             foreground: foreground.clone(),
             original_save: None,
-            wrong_notebook_save,
+            departure,
+            departed: false,
         };
         let source = page.observe_source()?;
         let request = scope(&ledger, conversation, &source)?;
@@ -3197,7 +3235,15 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         let mut dispatch = Dispatch::local(&config, &ledger)?;
         let result =
             dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
-        assert_eq!(page.original.calls, 2);
+        let answer_keys = matches!(
+            departure,
+            Departure::AfterAnswer | Departure::WrongNotebookSave
+        );
+        assert_eq!(
+            page.original.calls,
+            1 + usize::from(answer_keys),
+            "{departure:?}"
+        );
         assert_eq!(page.observe()?, foreground);
         assert_eq!(page.original.state.content.exchanges[1..], history);
         assert_eq!(page.original.state.content.composer, "draft still open");
@@ -3212,7 +3258,41 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             panic!("typed answer is not a turn");
         };
         assert_eq!(saved.text.as_deref(), Some(answer));
-        if wrong_notebook_save {
+        if departure == Departure::BeforeAnswer {
+            assert_eq!(result?, TypedReplyDelivery::AwaitingPage);
+            assert!(saved.completion.is_none());
+            let shown = page.original.state.clone();
+            let [question] = shown.content.exchanges[0].turns.as_slice() else {
+                panic!("only the question belongs on the original page");
+            };
+            let binding = project(&ledger, conversation, &owner, "")?.binding;
+            drop((dispatch, ledger));
+            let reopened = files.open()?;
+            let stored = reopened
+                .store()
+                .value(Namespace::Conversation, answer_id)?
+                .context("typed answer absent after reopen")?;
+            let Record::Turn(stored) = Ledger::decode(&stored)? else {
+                panic!("reopened answer is not a turn");
+            };
+            assert_eq!(stored, saved);
+            let Outcome::AwaitingPage {
+                document,
+                page,
+                prewrite: Some(proof),
+            } = stored.outcome
+            else {
+                panic!("definitely unwritten answer lacks its exact question proof");
+            };
+            assert_eq!((document, page), (owner.document, owner.page));
+            assert_eq!(proof.binding_revision, binding);
+            assert_eq!(proof.question, question.id);
+            assert_eq!(proof.question_revision, question.revision);
+            assert_eq!(proof.scene_sha256, shown.seal);
+        } else if matches!(
+            departure,
+            Departure::WrongNotebookSave | Departure::UnknownWrite
+        ) {
             assert!(result.is_err());
             assert_eq!(saved.outcome, Outcome::ReconcileRequired);
             assert!(saved.completion.is_none());
