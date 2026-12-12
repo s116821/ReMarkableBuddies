@@ -199,6 +199,7 @@ pub trait DeviceBackend {
     fn wait_for_resident_reader(
         &mut self,
         _timestamp_release: bool,
+        _stock_blank_start: Option<bool>,
         _progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::request_input::ReleasedReaderInput> {
         anyhow::bail!("Resident released-input handoff unavailable")
@@ -946,6 +947,7 @@ impl DeviceBackend for RealDevice {
     fn wait_for_resident_reader(
         &mut self,
         timestamp_release: bool,
+        stock_blank_start: Option<bool>,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::request_input::ReleasedReaderInput> {
         self.status_wait_cancellation.check()?;
@@ -954,7 +956,7 @@ impl DeviceBackend for RealDevice {
             "Legacy request/style cannot cross resident activation"
         );
         self.history.discard();
-        let blank_start = {
+        let blank_start = stock_blank_start.unwrap_or_else(|| {
             #[cfg(all(
                 feature = "development-resident-bootstrap",
                 feature = "development-input-diagnostics"
@@ -971,7 +973,7 @@ impl DeviceBackend for RealDevice {
             {
                 false
             }
-        };
+        });
         super::request_input::RequestInput::wait_released_reader(
             self.resident_corner.clone(),
             blank_start,

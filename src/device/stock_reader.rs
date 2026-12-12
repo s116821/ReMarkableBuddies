@@ -264,17 +264,32 @@ impl Notebook {
         })
     }
 
+    pub(crate) fn observe_blank_start(
+        &self,
+        input: &mut RequestInput,
+    ) -> Result<(Selection, Option<Vec<u8>>)> {
+        input.require_quiet()?;
+        let source = self.select()?;
+        let scene = self.scene(&source)?;
+        ensure!(
+            self.select()? == source && self.scene(&source)? == scene,
+            "Saved blank-start source changed"
+        );
+        input.require_quiet()?;
+        Ok((source, scene))
+    }
+
     pub(crate) fn open(
         &self,
-        captured: &CapturedSource,
+        source: (&Selection, Option<&[u8]>),
         input: RequestInput,
         data: &Path,
         target: Option<SdkUuid>,
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
-        self.open_admitted(
-            captured,
+        self.open_observed(
+            source,
             input,
             data,
             (target, None),
@@ -295,8 +310,28 @@ impl Notebook {
         progress: &mut dyn FnMut() -> Result<()>,
         before_handoff: &mut dyn FnMut(Uuid) -> Result<()>,
     ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
-        let mut input = input;
-        let source = &captured.selection;
+        self.open_observed(
+            (&captured.selection, Some(&captured.scene)),
+            input,
+            data,
+            (target, after_deleted),
+            deadline,
+            progress,
+            before_handoff,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_observed(
+        &self,
+        (source, scene): (&Selection, Option<&[u8]>),
+        mut input: RequestInput,
+        data: &Path,
+        (target, after_deleted): (Option<SdkUuid>, Option<Uuid>),
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+        before_handoff: &mut dyn FnMut(Uuid) -> Result<()>,
+    ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
         progress()?;
         input.require_quiet()?;
         ensure!(
@@ -353,7 +388,7 @@ impl Notebook {
                     operation: Some(operation),
                 },
                 data,
-                &digest(&captured.scene),
+                scene.map(digest).as_deref(),
                 deadline,
                 &mut observe,
                 |input, observation, claim| {

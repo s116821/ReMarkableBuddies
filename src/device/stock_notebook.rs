@@ -32,7 +32,8 @@ use std::{
 struct SavedSource {
     document: Uuid,
     source_page: Uuid,
-    source_scene_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_scene_sha256: Option<String>,
     #[serde(default)]
     operation: Option<Uuid>,
 }
@@ -66,7 +67,7 @@ impl AppendClaim {
     fn new(
         data: &Path,
         source: &ReaderFacts,
-        source_scene_sha256: &str,
+        source_scene_sha256: Option<&str>,
         after_deleted: Option<Uuid>,
         operation: Option<Uuid>,
     ) -> Self {
@@ -76,7 +77,7 @@ impl AppendClaim {
             source: SavedSource {
                 document: Uuid::from_bytes(*page.document.as_bytes()),
                 source_page: Uuid::from_bytes(*page.page.as_bytes()),
-                source_scene_sha256: source_scene_sha256.to_owned(),
+                source_scene_sha256: source_scene_sha256.map(str::to_owned),
                 operation: Some(operation.unwrap_or_else(Uuid::new_v4)),
             },
             state: Cell::new(ClaimState::Unattempted),
@@ -90,11 +91,10 @@ impl AppendClaim {
             saved.document == document
                 && saved.source_page == source
                 && saved.operation.is_none_or(|operation| !operation.is_nil())
-                && saved.source_scene_sha256.len() == 64
                 && saved
                     .source_scene_sha256
-                    .bytes()
-                    .all(|byte| { byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) }),
+                    .as_deref()
+                    .is_none_or(crate::storage::valid_digest),
             "invalid existing stock append claim"
         );
         Ok(saved)
@@ -159,7 +159,7 @@ pub(crate) fn fixture_dispatch_claim(data: &Path, source: StockAppendSource<'_>)
     let claim = AppendClaim::new(
         data,
         source.facts,
-        &crate::storage::digest(b"ink"),
+        Some(&crate::storage::digest(b"ink")),
         source.after_deleted,
         source.operation,
     );
@@ -207,7 +207,7 @@ pub(crate) fn append(
     input: RequestInput,
     source: StockAppendSource<'_>,
     data: &Path,
-    source_scene_sha256: &str,
+    source_scene_sha256: Option<&str>,
     end: Instant,
     observation: &mut dyn StockNotebookObservation,
     next: impl FnMut(
@@ -505,6 +505,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_scene_claim_still_blocks_a_second_append() -> Result<()> {
+        let root = Scratch::new()?;
+        let id = |n| SdkUuid::parse(&Uuid::from_u128(n).to_string()).unwrap();
+        let page = id(2);
+        let source = ReaderFacts::new(
+            PageKey {
+                document: id(1),
+                page,
+            },
+            vec![page],
+        )
+        .map_err(|error| anyhow::anyhow!("fixture stock source: {error:?}"))?;
+        let claim = AppendClaim::new(&root.0, &source, None, None, None);
+        claim.before_first_dispatch(|| Ok(()))?;
+        assert_eq!(
+            retained_operation(&root.0, &source, None)?,
+            Some(claim.source.operation)
+        );
+        let later = AppendClaim::new(&root.0, &source, Some(SAVED_INK), None, None);
+        assert!(later.before_first_dispatch(|| Ok(())).is_err());
+        assert_eq!(
+            retained_operation(&root.0, &source, None)?,
+            Some(claim.source.operation)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn live_append_opens_without_saved_metadata_and_never_swipes_again_after_commit() {
         let id = |n| SdkUuid::parse(&Uuid::from_u128(n).to_string()).unwrap();
         let (document, source, target, other) = (id(1), id(2), id(3), id(4));
@@ -561,7 +589,7 @@ mod tests {
         assert_eq!((downs, releases), (0, 0));
         assert!(!path.exists());
 
-        let unstarted = AppendClaim::new(&root.0, &source, SAVED_INK, None, None);
+        let unstarted = AppendClaim::new(&root.0, &source, Some(SAVED_INK), None, None);
         assert!(unstarted
             .before_first_dispatch(|| anyhow::bail!("expired at dispatch boundary"))
             .unwrap_err()
@@ -630,7 +658,7 @@ mod tests {
             source,
             end,
             &mut live,
-            Rc::new(AppendClaim::new(data, source, SAVED_INK, None, None)),
+            Rc::new(AppendClaim::new(data, source, Some(SAVED_INK), None, None)),
             |_, _, claim| {
                 let mut swipe = Swipe::new(end, Some(Rc::clone(&claim)));
                 let down = swipe.write(false, || {
