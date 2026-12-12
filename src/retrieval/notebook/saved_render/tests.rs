@@ -371,6 +371,21 @@ fn saved_render_refuses_partial_interpretation() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn saved_render_rejects_excessive_or_overlapping_deletion_ranges() {
+    // The fixture already uses (0, 3) as the layer's group item.
+    for (start, length, error) in [
+        (4, u32::MAX, "excessive saved stroke deletion"),
+        (3, 2, "overlapping saved stroke IDs"),
+    ] {
+        let mut bytes = scene(None);
+        let mut deleted = vec![0x1f, 0, 2, 0x2f, 0, start, 0x3f, 0, 0, 0x4f, 0, 0, 0x54];
+        deleted.extend(length.to_le_bytes());
+        record(&mut bytes, 5, 2, &deleted);
+        assert!(saved_scene(&bytes).unwrap_err().to_string().contains(error));
+    }
+}
+
 const STOCK_PENS: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/notebook-ink/pens-small.rm"
@@ -391,6 +406,7 @@ fn stock_reader_renders_the_eight_surviving_strokes_of_an_edited_notebook() -> R
     let pixels = |png: &[u8]| image::load_from_memory(png).map(|image| image.into_rgb8());
     let expected = pixels(&expected)?;
     let actual = pixels(&actual)?;
+    assert!(expected.pixels().any(|pixel| pixel.0 != [255; 3]));
     assert_eq!(actual.dimensions(), expected.dimensions());
     assert!(actual == expected, "edited stock Reader raster differs");
     Ok(())
