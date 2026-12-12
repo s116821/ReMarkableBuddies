@@ -737,11 +737,17 @@ fn compose_answer<M: LLMEngine>(
             result
         },
     );
-    if let Some(failure) = request_failure {
+    let failure_reason = request_failure.map(|failure| failure.0).or_else(|| {
+        answer
+            .as_ref()
+            .is_err_and(|error| error.is::<crate::memory::context::InvalidAnswer>())
+            .then_some(AttemptReason::RequestFailed)
+    });
+    if let Some(reason) = failure_reason {
         progress()?;
         let failed = attempt
             .selected_first_answer()?
-            .retain_first_request_failure(binding, failure.0)?;
+            .retain_first_request_failure(binding, reason)?;
         return Ok(StockAnswer::Failed(failed));
     }
     let answer = answer?;

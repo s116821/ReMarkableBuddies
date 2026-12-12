@@ -147,6 +147,17 @@ pub(crate) fn answer_from_saved_notebook(
     )
 }
 
+#[derive(Debug)]
+pub(crate) struct InvalidAnswer;
+
+impl std::fmt::Display for InvalidAnswer {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("memory enrichment abstained or returned an invalid answer")
+    }
+}
+
+impl std::error::Error for InvalidAnswer {}
+
 #[allow(clippy::too_many_arguments)]
 fn answer_payload(
     model: &mut dyn LLMEngine,
@@ -218,9 +229,7 @@ fn answer_payload(
     let answer = answer
         .trim()
         .strip_prefix("ANSWER:")
-        .ok_or_else(|| {
-            anyhow::anyhow!("subject memory enrichment returned an invalid answer frame")
-        })?
+        .ok_or(InvalidAnswer)?
         .trim();
     ensure!(
         !answer.is_empty()
@@ -230,7 +239,7 @@ fn answer_payload(
             && !answer
                 .chars()
                 .any(|c| c.is_control() && !matches!(c, '\n' | '\t' | '\r')),
-        "memory enrichment abstained or returned an invalid answer"
+        InvalidAnswer
     );
     Ok(answer.to_owned())
 }
