@@ -26,6 +26,8 @@ const MAX_PNG: usize = 2 * 1024 * 1024;
 const MAX_RETAINED_PNG_BYTES: usize = 8 * 1024 * 1024;
 const EDGE_MARGIN: f32 = 24.0;
 mod paper;
+#[cfg(feature = "installed-resident-output")]
+mod stock_text;
 
 /// Borrowed bytes from the same pinned read used for the saved-source revision.
 pub(crate) struct SavedPage<'a> {
@@ -54,18 +56,35 @@ pub(crate) fn render_saved_blank_page_rows(bytes: &[u8], rows: u32) -> Result<im
     Ok(image::load_from_memory(&png)?.into_rgba8())
 }
 
-#[cfg(feature = "installed-resident-output")]
+#[cfg(all(test, feature = "installed-resident-output"))]
 pub(crate) fn render_stock_notebook_page(
     bytes: &[u8],
     svg: Option<&[u8]>,
     png: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let (scene, height) = saved_scene(bytes)?;
+    render_stock_reader_page(bytes, svg, png, true)
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(crate) fn render_stock_reader_page(
+    bytes: &[u8],
+    svg: Option<&[u8]>,
+    png: Option<&[u8]>,
+    default_text_layout: bool,
+) -> Result<Vec<u8>> {
+    let (scene, height) = match stock_text::scene(bytes, default_text_layout)? {
+        Some(scene) => (scene, DEFAULT_HEIGHT),
+        None => saved_scene(bytes)?,
+    };
     ensure!(
         height == DEFAULT_HEIGHT,
         "saved scene extends outside the portrait page"
     );
-    let paper = paper::background(svg, png, height)?;
+    let paper = if svg.is_some() || png.is_some() {
+        paper::background(svg, png, height)?
+    } else {
+        None
+    };
     let image = remarkable_rm::render_page_with_background(
         &scene,
         RenderOptions {
@@ -248,21 +267,7 @@ fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
             }
             (BlockType::SceneInfo, 1) => {
                 ensure!(!has_size, "ambiguous saved scene geometry");
-                body.read_lww_id(1)?;
-                ensure!(
-                    body.read_lww_bool(2)?.value && body.read_lww_bool(3)?.value,
-                    "saved paper or scene is hidden"
-                );
-                let mut size = body.read_subblock(5)?;
-                ensure!(
-                    size.read_u32()? == DEFAULT_WIDTH
-                        && size.read_u32()? == DEFAULT_HEIGHT
-                        && size.is_eof(),
-                    "unsupported saved scene paper size"
-                );
-                if !body.is_eof() {
-                    check_portrait_layout(&mut body)?;
-                }
+                portrait_scene_info(&mut body)?;
                 has_size = true;
             }
             _ => bail!("saved scene record or version is outside the supported profile"),
@@ -298,6 +303,23 @@ fn saved_scene(bytes: &[u8]) -> Result<(Page, u32)> {
         },
         bottom.ceil() as u32,
     ))
+}
+
+fn portrait_scene_info(body: &mut Reader<'_>) -> Result<()> {
+    body.read_lww_id(1)?;
+    ensure!(
+        body.read_lww_bool(2)?.value && body.read_lww_bool(3)?.value,
+        "saved paper or scene is hidden"
+    );
+    let mut size = body.read_subblock(5)?;
+    ensure!(
+        size.read_u32()? == DEFAULT_WIDTH && size.read_u32()? == DEFAULT_HEIGHT && size.is_eof(),
+        "unsupported saved scene paper size"
+    );
+    if !body.is_eof() {
+        check_portrait_layout(body)?;
+    }
+    Ok(())
 }
 
 // Stock RM2 pages can include a zero rectangle, two copies of the paper size
