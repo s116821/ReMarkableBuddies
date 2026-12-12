@@ -347,10 +347,10 @@ fn receive<M: LLMEngine>(
     let (mut input, opened, mut observation) = open_bound(
         workflow, notebook, &policy, &reader, &token, &captured, input,
     )?;
-    let rendered = stock_source_png(&captured, policy.acquisition_deadline(), &mut || {
+    let rendered = stock_source_images(&captured, policy.acquisition_deadline(), &mut || {
         workflow.check_request_progress()
     });
-    let (png, patterned_revision) = report_stock_source_failure(rendered, opened.fresh, || {
+    let (page, paper_revision) = report_stock_source_failure(rendered, opened.fresh, || {
         use crate::workflow::resident_source::SelectedFirstOutputTarget;
         workflow.check_request_progress()?;
         policy.require_acquisition_time()?;
@@ -370,7 +370,7 @@ fn receive<M: LLMEngine>(
         let _pin = pin_stock_feedback(&policy, &reader, opened.binding.selection())?;
         present_source_failure(workflow, &target, &mut input)
     })?;
-    if let Some(revision) = patterned_revision {
+    if let Some(revision) = paper_revision {
         observation.content_revision = Some(revision);
     }
     let (attempt, images) = prepare(
@@ -380,7 +380,7 @@ fn receive<M: LLMEngine>(
         policy,
         &opened.binding,
         &observation,
-        png,
+        page,
     )?;
     answer(
         workflow,
@@ -402,9 +402,10 @@ fn prepare(
     policy: ReaderPreferences,
     binding: &SelectedBindingCandidate,
     observation: &SourceObservation,
-    png: Vec<u8>,
+    page: StockSourceImages,
 ) -> Result<(Attempt, Vec<String>)> {
-    let images = Screenshot::reader_images_from_owned_png(&png)?
+    let StockSourceImages { png, views } = page;
+    let images = views
         .into_iter()
         .map(|bytes| STANDARD.encode(bytes))
         .collect::<Vec<_>>();
@@ -1051,10 +1052,6 @@ pub(crate) fn run_selected_stock_fixture(
         source.content_revision.as_deref() == Some(digest(scene).as_str()),
         "fixture stock scene revision differs"
     );
-    let mut png = std::io::Cursor::new(Vec::new());
-    let image =
-        crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
-    image::DynamicImage::ImageRgba8(image).write_to(&mut png, image::ImageFormat::Png)?;
     let (mut attempt, images) = prepare(
         &mut workflow,
         &ledger,
@@ -1062,7 +1059,7 @@ pub(crate) fn run_selected_stock_fixture(
         policy,
         &binding,
         &source,
-        png.into_inner(),
+        StockSourceImages::from_blank(scene)?,
     )?;
     let (reading, intent) = match recognize(
         &ledger,
