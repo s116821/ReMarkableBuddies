@@ -161,7 +161,15 @@ impl Notebook {
     }
 
     #[cfg(test)]
-    fn saved_selection(&self, session: String) -> Result<Selection> {
+    pub(crate) fn fixture(root: PathBuf) -> Self {
+        Self {
+            settings: root.join("xochitl.conf"),
+            root,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn saved_selection(&self, session: String) -> Result<Selection> {
         self.saved_selection_with(session, read_stock_metadata)
     }
 
@@ -188,7 +196,7 @@ impl Notebook {
                 session,
                 read,
                 |saved, meta, content| {
-                    template = Some(Self::stock_template(saved, meta, content)?);
+                    template = Some(Self::stock_template(&saved.owner.page, meta, content)?);
                     Ok(())
                 },
             )?;
@@ -205,7 +213,7 @@ impl Notebook {
     }
 
     fn stock_template(
-        saved: &NavigationMetadata,
+        page: &str,
         meta: &serde_json::Value,
         content: &serde_json::Value,
     ) -> Result<String> {
@@ -222,15 +230,38 @@ impl Notebook {
             .as_array()
             .and_then(|pages| {
                 pages.iter().find(|row| {
-                    row["id"] == saved.owner.page.as_str()
-                        && row["deleted"]["value"] != true
-                        && row["redir"].is_null()
+                    row["id"] == page && row["deleted"]["value"] != true && row["redir"].is_null()
                 })
             })
             .and_then(|row| row["template"]["value"].as_str())
             .filter(|stem| !stem.trim().is_empty() && stem.len() < 128)
             .context("Stock Reader requires an explicit notebook template")?;
         Ok(template.to_owned())
+    }
+
+    /// Verify the original output's saved identity independently of selection.
+    pub(crate) fn check_saved_target(&self, target: &Selection) -> Result<()> {
+        let document = target.document();
+        let page = target.page().to_string();
+        let metadata = read_stock_metadata(
+            &self.root.join(format!("{document}.metadata")),
+            native_page::META_LIMIT,
+        )?;
+        let content = read_stock_metadata(
+            &self.root.join(format!("{document}.content")),
+            native_page::META_LIMIT,
+        )?;
+        let order = native_page::ordered_pages(&content)?;
+        ensure!(
+            order.iter().all(|entry| entry.redirect.is_none())
+                && order
+                    .iter()
+                    .map(|entry| SdkUuid::parse(&entry.id))
+                    .eq(target.facts.order().iter().copied().map(Some),)
+                && Self::stock_template(&page, &metadata, &content)? == target.template,
+            "Submitted stock notebook page changed"
+        );
+        Ok(())
     }
 
     pub(crate) fn scene_path(&self, selection: &Selection) -> Result<PathBuf> {
@@ -280,7 +311,7 @@ impl Notebook {
                         && saved.owner.page == page
                         && saved.owner.visit == visit
                     {
-                        template = Some(Self::stock_template(saved, meta, content)?);
+                        template = Some(Self::stock_template(&saved.owner.page, meta, content)?);
                     }
                     Ok(())
                 },
@@ -397,7 +428,8 @@ impl Notebook {
             source.session.clone(),
             &mut read_stock_metadata,
             |saved, meta, content| {
-                deleted = Self::stock_template(saved, meta, content)? == source.template
+                deleted = Self::stock_template(&saved.owner.page, meta, content)?
+                    == source.template
                     && native_page::page_marked_deleted(content, page)?;
                 Ok(())
             },

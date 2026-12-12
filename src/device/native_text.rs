@@ -48,6 +48,16 @@ pub struct NativeText {
 }
 
 impl NativeText {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn has_only_text_content(&self) -> bool {
+        self.scene_records.iter().all(|record| {
+            matches!(
+                record.as_slice(),
+                [kind, minimum, version, ..] if blank_structure(*kind, *minimum, *version)
+            )
+        })
+    }
+
     pub fn text(&self) -> String {
         self.paragraphs
             .iter()
@@ -373,6 +383,13 @@ pub(crate) fn recognizes_ink_only(bytes: &[u8]) -> Result<bool> {
     Ok(parse_page(bytes, false)?.is_none())
 }
 
+fn blank_structure(kind: u8, minimum: u8, version: u8) -> bool {
+    matches!(
+        (kind, minimum, version),
+        (0 | 1 | 4 | 9, 1, 1) | (2, 1, 2) | (10 | 13, 0, 1)
+    )
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn recognizes_empty_scene(bytes: &[u8]) -> Result<bool> {
     Ok(parse_page(bytes, true)?.is_none())
@@ -404,10 +421,8 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
         let kind = reader.byte()?;
         ensure!(minimum <= version, "Invalid native block version");
         let data = reader.take(n)?;
-        let known_ink_block = matches!(
-            (kind, minimum, version),
-            (0 | 1 | 3 | 4 | 9, 1, 1) | (2, 1, 2) | (5, 2, 2) | (10 | 13, 0, 1)
-        );
+        let known_ink_block = blank_structure(kind, minimum, version)
+            || matches!((kind, minimum, version), (3, 1, 1) | (5, 2, 2));
         known_ink_scene &= known_ink_block;
         if require_empty {
             ensure!(

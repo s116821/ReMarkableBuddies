@@ -46,6 +46,8 @@ pub(super) const INSTALLED_FIRST_READER_READBACK: &str =
     "installed-quiet-fresh-scene-exact-readback-v1";
 pub(crate) const STOCK_READER_ORIGIN: &str = "rm2-3.29-stock-saved-notebook-v1";
 pub(crate) const STOCK_READER_READBACK: &str = "rm2-3.29-stock-exact-scene-readback-v1";
+// This observation records the original write visit, not the foreground at save.
+pub(crate) const STOCK_SUBMITTED_READBACK: &str = "rm2-3.29-stock-submitted-scene-readback-v1";
 pub(crate) const STOCK_REUSED_PREWRITE: &str = "rm2-3.29-stock-reused-prewrite-v1";
 pub(crate) const STOCK_REUSED_READBACK: &str = "rm2-3.29-stock-reused-exact-readback-v1";
 
@@ -77,7 +79,10 @@ pub(super) fn installed_reader_origin(origin: &str) -> bool {
 fn installed_reader_readback(procedure: &str) -> bool {
     matches!(
         procedure,
-        INSTALLED_FIRST_READER_READBACK | STOCK_READER_READBACK | STOCK_REUSED_READBACK
+        INSTALLED_FIRST_READER_READBACK
+            | STOCK_READER_READBACK
+            | STOCK_REUSED_READBACK
+            | STOCK_SUBMITTED_READBACK
     )
 }
 
@@ -88,7 +93,10 @@ pub(super) fn matches_installed_first_readback(
 ) -> bool {
     if source.evidence_procedure == STOCK_REUSED_PREWRITE {
         return matches_reader_output_source(binding, source)
-            && saved.evidence_procedure == STOCK_REUSED_READBACK
+            && matches!(
+                saved.evidence_procedure.as_str(),
+                STOCK_REUSED_READBACK | STOCK_SUBMITTED_READBACK
+            )
             && saved.document == source.document
             && saved.page == source.page
             && saved.session == source.session
@@ -106,11 +114,13 @@ pub(super) fn matches_installed_first_readback(
             saved.evidence_procedure == INSTALLED_FIRST_READER_READBACK
         }
         STOCK_READER_ORIGIN => {
-            saved.evidence_procedure == STOCK_READER_READBACK
-                && saved.order_revision.as_deref().is_some_and(|revision| {
-                    serde_json::to_vec(&binding.observed_order)
-                        .is_ok_and(|order| digest(&order) == revision)
-                })
+            matches!(
+                saved.evidence_procedure.as_str(),
+                STOCK_READER_READBACK | STOCK_SUBMITTED_READBACK
+            ) && saved.order_revision.as_deref().is_some_and(|revision| {
+                serde_json::to_vec(&binding.observed_order)
+                    .is_ok_and(|order| digest(&order) == revision)
+            })
         }
         _ => false,
     };

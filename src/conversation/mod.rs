@@ -1746,7 +1746,10 @@ impl Ledger {
         );
         let origin = if render_profile == crate::device::stock_reader::PROCEDURE {
             ensure!(
-                observation.evidence_procedure == crate::device::stock_reader::SAVE_PROCEDURE,
+                matches!(
+                    observation.evidence_procedure.as_str(),
+                    STOCK_READER_READBACK | STOCK_SUBMITTED_READBACK
+                ),
                 "Stock Reader save procedure differs"
             );
             render_profile

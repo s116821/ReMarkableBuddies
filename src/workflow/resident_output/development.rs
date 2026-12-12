@@ -2473,6 +2473,50 @@ pub(in crate::workflow) mod saved_reader {
         expected: &str,
         first_notebook: bool,
     ) -> Result<Option<String>> {
+        read_revision_with(
+            path,
+            owner,
+            baseline,
+            previous,
+            expected,
+            first_notebook,
+            |_| Ok(()),
+        )
+    }
+
+    pub(in crate::workflow) fn read_submitted_revision(
+        path: &Path,
+        owner: (u32, u32),
+        baseline: Option<&str>,
+        previous: Option<&NativeText>,
+        expected: &str,
+    ) -> Result<Option<String>> {
+        read_revision_with(
+            path,
+            owner,
+            baseline,
+            previous,
+            expected,
+            previous.is_none(),
+            |saved| {
+                ensure!(
+                    previous.is_some() || saved.has_only_text_content(),
+                    "Submitted stock answer scene contains unexpected ink or other content"
+                );
+                Ok(())
+            },
+        )
+    }
+
+    fn read_revision_with(
+        path: &Path,
+        owner: (u32, u32),
+        baseline: Option<&str>,
+        previous: Option<&NativeText>,
+        expected: &str,
+        first_notebook: bool,
+        check: impl FnOnce(&NativeText) -> Result<()>,
+    ) -> Result<Option<String>> {
         let Some(bytes) =
             NativeOutputBackend::read_native_asset(path, SCENE_LIMIT, owner, baseline.is_none())?
         else {
@@ -2492,7 +2536,12 @@ pub(in crate::workflow) mod saved_reader {
             }
             Err(error) => return Err(error),
         };
-        Ok(matches_saved_exchange(previous, &saved, expected)?.then_some(revision))
+        if matches_saved_exchange(previous, &saved, expected)? {
+            check(&saved)?;
+            Ok(Some(revision))
+        } else {
+            Ok(None)
+        }
     }
 
     // Compare the complete saved page with its pre-render state. A matching
