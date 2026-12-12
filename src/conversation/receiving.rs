@@ -368,12 +368,15 @@ pub(super) fn validate_historical(
     if let Some(binding) = binding {
         ensure!(
             matches!(&frame.source, SourceAssociation::CapturedPage { origin_turn, source_record }
-                if *origin_turn == request_turn && matches!(source_record.as_ref(),
-                    Record::ResidentCapture(capture)
-                        if capture.correspondence.expected.document == binding.source.document
-                            && capture.correspondence.expected.page == binding.source.page
-                            && binding.observed_document == binding.source.document
-                            && binding.observed_page != binding.source.page)),
+            if *origin_turn == request_turn && match source_record.as_ref() {
+                Record::ResidentCapture(capture) =>
+                    capture.correspondence.expected.document == binding.source.document
+                        && capture.correspondence.expected.page == binding.source.page
+                        && binding.observed_document == binding.source.document
+                        && binding.observed_page != binding.source.page,
+                Record::Source(image) => stock_captured_page_matches(image, request, binding),
+                _ => false,
+            }),
             ReceivingRefusal::AssociationMismatch
         );
     }
@@ -532,6 +535,48 @@ pub(super) fn source_media(record: &Record) -> Result<Vec<Media>> {
         _ => Err(ReceivingRefusal::OriginalUnavailable.into()),
     }
 }
+fn stock_captured_page_matches(
+    image: &super::ImageUse,
+    request: &Turn,
+    binding: &BindingReceipt,
+) -> bool {
+    let origin = super::settlement::STOCK_READER_ORIGIN;
+    let observation = &image.observation;
+    request.mode == Mode::Reader
+        && request.role == Role::User
+        && request.sources.contains(&image.id)
+        && image.turn == request.id
+        && image.conversation == request.conversation
+        && binding.conversation == request.conversation
+        && binding.evidence_origin == origin
+        && binding.source.evidence_procedure == origin
+        && binding.source.capability_revision == origin
+        && binding.acquisition.is_inserted()
+        && observation.evidence_procedure == origin
+        && observation.capability_revision == origin
+        && observation.document == binding.source.document
+        && observation.page == binding.source.page
+        && binding.observed_document == observation.document
+        && binding.observed_page != observation.page
+        && observation
+            .content_revision
+            .as_deref()
+            .is_some_and(valid_digest)
+        && observation
+            .order_revision
+            .as_deref()
+            .is_some_and(valid_digest)
+        && image.purpose == "reader-saved-source"
+        && image.ordinal == 0
+        && image.parent.is_none()
+        && image.parent_dimensions.is_none()
+        && image.crop.is_none()
+        && image.target.is_none()
+        && image.width == 1404
+        && image.height == 1872
+        && image.image.media_type == "image/png"
+}
+
 pub(super) fn original(
     records: &[Record],
     request: &Turn,
@@ -573,14 +618,31 @@ pub(super) fn original(
         .find(|record| source_id(record) == Some(source_record))
         .ok_or(ReceivingRefusal::OriginalUnavailable)?;
     let Some(expected) = expected else {
-        let Record::ResidentCapture(capture) = record else {
-            return Err(ReceivingRefusal::OriginalUnavailable.into());
-        };
-        capture.validate()?;
-        ensure!(
-            capture.conversation == request.conversation && capture.turn == origin.id,
-            ReceivingRefusal::AssociationMismatch
-        );
+        match record {
+            Record::ResidentCapture(capture) => {
+                capture.validate()?;
+                ensure!(
+                    capture.conversation == request.conversation && capture.turn == origin.id,
+                    ReceivingRefusal::AssociationMismatch
+                );
+            }
+            Record::Source(image) => {
+                let bound = records.iter().find_map(|record| match record {
+                    Record::Root(root) if root.id == request.conversation => root.binding,
+                    _ => None,
+                });
+                ensure!(
+                    records.iter().any(|record| matches!(record,
+                        Record::Binding(binding) if Some(binding.id) == bound
+                        && binding.id == Ledger::binding_id(binding.receipt.observed_document, binding.receipt.observed_page)
+                        && binding.conversation == request.conversation
+                        && stock_captured_page_matches(image, request, &binding.receipt)
+                    )),
+                    ReceivingRefusal::AssociationMismatch
+                );
+            }
+            _ => return Err(ReceivingRefusal::OriginalUnavailable.into()),
+        }
         encoded(record, cap)?;
         return Ok(SourceAssociation::CapturedPage {
             origin_turn,

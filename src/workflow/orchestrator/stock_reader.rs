@@ -17,12 +17,15 @@ use crate::{
     },
     llm::LLMEngine,
     storage::{digest, Media, Namespace, Uuid},
-    workflow::resident_output::{
-        development::{
-            saved_reader::{read_revision, SceneEvents},
-            unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
+    workflow::{
+        reader_intent::Intent,
+        resident_output::{
+            development::{
+                saved_reader::{read_revision, SceneEvents},
+                unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
+            },
+            format_answer_after_question, format_exchange, ResidentOutputText,
         },
-        format_answer_after_question, format_exchange, ResidentOutputText,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -34,6 +37,7 @@ use std::{
 
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
+pub(crate) mod research;
 mod selected;
 #[cfg(test)]
 pub(crate) use selected::run_selected_stock_fixture;
@@ -58,7 +62,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             let _run = crate::measurement::Run::new();
             let released = self.workflow.wait_for_stock_reader()?;
             let deadline = released.released_at + Duration::from_secs(90);
-            if let Err(err) = self.stock_question(config, &notebook, released.input, deadline) {
+            if let Err(err) =
+                self.stock_question(config, local, &notebook, released.input, deadline)
+            {
                 log::warn!("Stock notebook Reader stopped this request: {err:#}");
                 self.workflow.check_request_progress()?;
             }
@@ -68,11 +74,13 @@ impl<M: LLMEngine> Orchestrator<M> {
     fn stock_question(
         &mut self,
         config: &Config,
+        local: Option<&super::Dispatch<'_>>,
         notebook: &Notebook,
         mut input: RequestInput,
         deadline: Instant,
     ) -> Result<()> {
         let preference = config.request_personalization()?;
+        let research_policy = config.research_policy_snapshot()?.policy();
         let captured = notebook.capture(&mut input)?;
         let source = &captured.selection;
         let scene = &captured.scene;
@@ -307,6 +315,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             inserted: operation.is_some(),
         };
         let mut staged_question = None;
+        let mut research_evidence = None;
         let result = (|| -> Result<AnalysisResult> {
             let handwriting = self.handwriting.as_ref().map(|runtime| {
                 let targets = std::iter::once(original_digest.clone())
@@ -358,7 +367,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .map_err(|err| RequestFailure::after_handoff(&err))?
             };
             self.workflow.check_request_progress()?;
-            let interpretation = stock_interpretation::<M>(&response)?;
+            let (interpretation, intent) = stock_interpretation::<M>(&response)?;
             question.text = Some(interpretation.question().to_owned());
             question.outcome = Outcome::Interpreted;
             question.updated_ms = clock_ms()?;
@@ -404,6 +413,38 @@ impl<M: LLMEngine> Orchestrator<M> {
                     log::warn!("Stock Reader question could not be displayed: {error:#}");
                 }
                 staged_question = Some(staged);
+            }
+            if let Some((answer, evidence)) =
+                research::if_required(local, research_policy, intent, |dispatch| {
+                    dispatch.require_ledger(&self.ledger)?;
+                    let evidence = research::prepare(
+                        &self.ledger,
+                        &question,
+                        source_id,
+                        (opened.document(), opened.page()),
+                        &root,
+                        &expected_turn,
+                    )?;
+                    root = evidence.1.root();
+                    research::answer(
+                        &self.ledger,
+                        &mut self.llm,
+                        dispatch,
+                        &preference,
+                        &mut || {
+                            self.workflow.check_request_progress()?;
+                            notebook.check_session(&opened.session)
+                        },
+                        research_policy,
+                        deadline
+                            + crate::workflow::resident_source::ORDINARY_RESEARCH_AFTER_ACQUISITION,
+                        evidence,
+                    )
+                })?
+            {
+                reading.answer = answer;
+                research_evidence = Some(evidence);
+                return Ok(reading);
             }
             let memory = self
                 .memory
@@ -498,8 +539,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             Outcome::Generated,
             Some(stored_answer.clone()),
         )?;
-        self.ledger
-            .append(Uuid::new_v4(), root, result.clone(), vec![])?;
+        if let Some(mut evidence) = research_evidence {
+            evidence.generated(&self.ledger, Uuid::new_v4(), result.clone())?;
+        } else {
+            self.ledger
+                .append(Uuid::new_v4(), root, result.clone(), vec![])?;
+        }
         // Keep the answer durable before input, including if the user has moved on.
         require_target(&mut self.workflow, notebook, &opened, &mut input)?;
         let previous = target.previous()?;
@@ -653,17 +698,17 @@ fn stock_source_png(
     })
 }
 
-fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<BoundAnalysis> {
+fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, Option<Intent>)> {
     match stock_recognition::<M>(response) {
-        Ok(reading) => Ok(BoundAnalysis::Answer(reading)),
+        Ok((reading, intent)) => Ok((BoundAnalysis::Answer(reading), Some(intent))),
         Err(error) => match Orchestrator::<M>::validate_bound_reading(response) {
-            Ok(marked @ BoundAnalysis::MarkedOnly(_)) => Ok(marked),
+            Ok(marked @ BoundAnalysis::MarkedOnly(_)) => Ok((marked, None)),
             _ => Err(error),
         },
     }
 }
 
-fn stock_recognition<M: LLMEngine>(response: &str) -> Result<AnalysisResult> {
+fn stock_recognition<M: LLMEngine>(response: &str) -> Result<(AnalysisResult, Intent)> {
     let invalid = || RequestFailure(AttemptReason::RequestFailed);
     let mut reading = Orchestrator::<M>::parse_analysis_response(response).ok_or_else(invalid)?;
     let split = Orchestrator::<M>::analysis_separator(response).ok_or_else(invalid)?;
@@ -673,7 +718,7 @@ fn stock_recognition<M: LLMEngine>(response: &str) -> Result<AnalysisResult> {
         return Err(invalid().into());
     }
     reading.about = Some(reading.source_target_about().map_err(|_| invalid())?);
-    Ok(reading)
+    Ok((reading, intent.intent()))
 }
 
 struct StockOutputTarget<'a> {
@@ -1081,10 +1126,25 @@ REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}
 TARGET_JSON: {"subject":"24 / 6","geometry":{"components":[[[300000,100000],[600000,100000],[600000,300000],[300000,300000]]]},"understanding":{"status":"interpreted"}}
 ---
 ANSWER: Deferred"#;
-        let BoundAnalysis::Answer(reading) = stock_interpretation::<OpenAI>(response)? else {
+        let (BoundAnalysis::Answer(reading), Some(Intent::NoRestriction)) =
+            stock_interpretation::<OpenAI>(response)?
+        else {
             anyhow::bail!("expected an interpreted question with a selection");
         };
         assert_eq!(reading.question, "What is the answer to this?");
+        let opted_out = response
+            .replace(
+                "QUESTION: What is the answer to this?",
+                "QUESTION: What is the answer to this? Don't use the internet.",
+            )
+            .replace(
+                r#""intent":"no-restriction""#,
+                r#""intent":"no-internet","quote":"Don't use the internet.""#,
+            );
+        assert!(matches!(
+            stock_interpretation::<OpenAI>(&opted_out)?,
+            (BoundAnalysis::Answer(_), Some(Intent::NoInternet))
+        ));
         let prefix = unified_stock_reader_text(
             true,
             ResidentOutputText::ReaderQuestion {
@@ -1118,7 +1178,7 @@ ANSWER: Deferred"#;
             .filter(|line| !line.starts_with("TARGET_JSON:"))
             .collect::<Vec<_>>()
             .join("\n");
-        let reading = stock_recognition::<OpenAI>(&missing)?;
+        let (reading, _) = stock_recognition::<OpenAI>(&missing)?;
         assert_eq!(
             reading.about.as_deref(),
             Some("About: Uncertain - Selected source could not be localized")
@@ -1152,7 +1212,7 @@ ANSWER: Deferred"#;
             )?;
 
             let marked_response = "QUESTION: G? unc. here\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\n---\nANSWER: NONE";
-            let BoundAnalysis::MarkedOnly(marked) =
+            let (BoundAnalysis::MarkedOnly(marked), None) =
                 stock_interpretation::<crate::OpenAI>(marked_response)?
             else {
                 anyhow::bail!("expected an exact marked question without an answer");

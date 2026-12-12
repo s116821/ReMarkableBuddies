@@ -219,6 +219,34 @@ impl FollowupRequestHead {
         })
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn from_stock_interpretation(
+        ledger: &Ledger,
+        request: &Turn,
+        expected_root: &ExpectedHeads,
+        expected_user: &ExpectedHeads,
+    ) -> Result<Self> {
+        let (generation, roots) = ledger
+            .store
+            .conditional_snapshot(Namespace::Conversation, request.conversation)?;
+        let [root] = roots.as_slice() else {
+            bail!("Stock Reader interpreted root is not singular");
+        };
+        let mut user = expected_user.0.iter();
+        let revision = *user
+            .next()
+            .context("Stock Reader interpreted turn absent")?;
+        ensure!(
+            expected_root.0 == [root.revision_id].into() && user.next().is_none(),
+            "Stock Reader interpreted heads changed"
+        );
+        Ok(Self {
+            generation,
+            root: root.revision_id,
+            user: revision,
+        })
+    }
+
     pub(crate) fn expected_root(&self) -> ExpectedHeads {
         ExpectedHeads(BTreeSet::from([self.root]))
     }
@@ -745,10 +773,13 @@ impl Ledger {
         )?;
         // Keep legacy evidence unchanged when the ordinary history already
         // includes every supplied turn. Pin the additional proof only when used.
-        let binding_ref = if context
-            .history()
-            .iter()
-            .any(|turn| !ContextPurpose::Model.admits(turn))
+        let stock_source = matches!(context.source(), receiving::SourceAssociation::CapturedPage { source_record, .. }
+            if matches!(source_record.as_ref(), Record::Source(_)));
+        let binding_ref = if stock_source
+            || context
+                .history()
+                .iter()
+                .any(|turn| !ContextPurpose::Model.admits(turn))
         {
             let binding = history_binding.context("Unconfirmed Reader history lacks a binding")?;
             let receipt = binding.receipt();
@@ -1442,7 +1473,7 @@ pub(super) fn validate_records(fact: &RequestEvidence, records: &[Record]) -> Re
                 && binding.id == history.binding.record
                 && root.binding == Some(binding.id)
                 && receipt.conversation == fact.conversation
-                && receipt.evidence_origin == "installed-native-guarded-v1"
+                && super::settlement::installed_reader_origin(&receipt.evidence_origin)
                 && binding.id
                     == Ledger::binding_id(receipt.observed_document, receipt.observed_page),
             "historical Reader binding mismatch"

@@ -348,12 +348,15 @@ impl FrozenRequestContext {
                     document: match self.source() {
                         SourceAssociation::NoDocument => None,
                         SourceAssociation::CapturedPage { source_record, .. } => {
-                            let crate::conversation::Record::ResidentCapture(capture) =
-                                source_record.as_ref()
-                            else {
-                                return Err(CompositionRefusal::IncompatibleRequest.into());
-                            };
-                            Some(capture.before.document)
+                            Some(match source_record.as_ref() {
+                                crate::conversation::Record::ResidentCapture(capture) => {
+                                    capture.before.document
+                                }
+                                crate::conversation::Record::Source(image) => {
+                                    image.observation.document
+                                }
+                                _ => return Err(CompositionRefusal::IncompatibleRequest.into()),
+                            })
                         }
                         SourceAssociation::Original { expected, .. } => Some(expected.document),
                     },

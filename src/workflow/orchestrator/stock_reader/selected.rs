@@ -665,7 +665,7 @@ fn recognize<M: LLMEngine>(
     );
     engine.clear_content();
     match response.and_then(|raw| stock_interpretation::<M>(&raw)) {
-        Ok(interpretation) => {
+        Ok((interpretation, _)) => {
             attempt.interpret_with_selection(ledger, interpretation.question(), None)?;
             Ok(StockRecognition::Read(interpretation))
         }

@@ -34,6 +34,8 @@ pub(super) mod stock_reader;
 mod whole_notebook_writer;
 #[cfg(all(test, target_os = "linux", feature = "development-resident-bootstrap"))]
 pub(crate) use researched::fixture as researched_fixture;
+#[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use stock_reader::research as stock_research_fixture;
 
 pub(super) fn request_failure_reason(error: &anyhow::Error) -> AttemptReason {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

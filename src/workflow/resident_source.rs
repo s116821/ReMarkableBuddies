@@ -42,6 +42,7 @@ use std::{
 };
 
 pub(super) const ACQUISITION: Duration = Duration::from_secs(90);
+pub(super) const ORDINARY_RESEARCH_AFTER_ACQUISITION: Duration = Duration::from_secs(270);
 // The pinned SDK's CaptureSource codec and capture validator share this bound.
 #[cfg(feature = "installed-resident-output")]
 const MAX_INSTALLED_CAPTURE_PAGES: usize = 17;
@@ -1128,7 +1129,7 @@ impl ResidentSourceOwner {
         let acquired = self.deadline.context("Resident source deadline absent")?;
         // Bound both readings, optional research and the final answer using
         // the original release's acquisition deadline.
-        Ok(acquired + Duration::from_secs(270))
+        Ok(acquired + ORDINARY_RESEARCH_AFTER_ACQUISITION)
     }
 
     fn original_pdf_deadline(
