@@ -13,7 +13,7 @@ use crate::{
         native_text,
         request_input::RequestInput,
         screenshot::Screenshot,
-        stock_reader::{Notebook, Selection, PROCEDURE, SAVE_PROCEDURE},
+        stock_reader::{Notebook, Selection, StockMetadataCache, PROCEDURE, SAVE_PROCEDURE},
     },
     llm::LLMEngine,
     storage::{digest, Media, Namespace, Uuid},
@@ -837,7 +837,14 @@ impl StockWrite {
         before: Option<&str>,
     ) -> Result<()> {
         self.check_text(text)?;
-        let mut guard = || require_target(workflow, target.notebook, target.opened, input);
+        let mut metadata = StockMetadataCache::default();
+        let mut guard = || {
+            require_target_with(workflow, target.opened, input, || {
+                target
+                    .notebook
+                    .select_in_for_write(&target.opened.session, &mut metadata)
+            })
+        };
         guard()?;
         let mut require_revision = || -> Result<()> {
             ensure!(
@@ -1014,13 +1021,20 @@ fn require_target(
     target: &Selection,
     input: &mut RequestInput,
 ) -> Result<()> {
+    require_target_with(workflow, target, input, || {
+        notebook.select_in(&target.session)
+    })
+}
+
+fn require_target_with(
+    workflow: &mut Workflow,
+    target: &Selection,
+    input: &mut RequestInput,
+    observe: impl FnOnce() -> Result<Selection>,
+) -> Result<()> {
     workflow.check_request_progress()?;
     input.require_quiet()?;
-    let current = notebook.select_in(&target.session)?;
-    ensure!(
-        current.facts.page() == target.facts.page() && current.visit == target.visit,
-        "Stock Reader destination changed"
-    );
+    target.require_same_visit(&observe()?)?;
     input.require_quiet()
 }
 
