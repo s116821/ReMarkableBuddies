@@ -394,6 +394,7 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         images: Vec<String>,
         submissions: usize,
         refuse: bool,
+        plain: bool,
     }
     impl LLMEngine for FinalAnswer {
         fn add_text_content(&mut self, text: &str) {
@@ -404,7 +405,9 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         }
         fn clear_content(&mut self) {}
         fn execute(&mut self) -> Result<String> {
-            panic!("stock answer escaped guarded dispatch")
+            assert!(self.plain, "stock answer escaped guarded dispatch");
+            self.submissions += 1;
+            Ok("ANSWER: From the saved notebook.".into())
         }
         fn execute_with_deadline(
             &mut self,
@@ -475,8 +478,8 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
             sequence: 0,
             role: Role::User,
             mode: Mode::Reader,
-            outcome: Outcome::Interpreted,
-            text: Some(text.into()),
+            outcome: Outcome::Prepared,
+            text: None,
             sources: vec![source],
             correction_of: None,
             created_ms: time,
@@ -508,9 +511,17 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         let current = store
             .value(Namespace::Conversation, id)?
             .context("stock test turn missing")?;
-        let Record::Turn(turn) = Ledger::decode(&current)? else {
+        let Record::Turn(mut turn) = Ledger::decode(&current)? else {
             anyhow::bail!("stock test turn kind differs");
         };
+        turn.outcome = Outcome::Interpreted;
+        turn.text = Some(text.into());
+        ledger.advance(
+            Uuid::new_v4(),
+            root()?,
+            ExpectedHeads([current.revision_id].into()),
+            turn.clone(),
+        )?;
         Ok((turn, source))
     };
     let (_, unrelated) = request("Earlier chat about the alpha convention.")?;
@@ -534,29 +545,6 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         &turn_head
     )
     .is_err());
-
-    let unrestricted = format!(
-        r#"QUESTION: {QUESTION}
-REQUEST_WEB_JSON: {{"version":1,"intent":"no-restriction"}}
----
-ANSWER: Deferred"#
-    );
-    let opt_out = r#"QUESTION: What is alpha acceleration? Don't use the internet.
-REQUEST_WEB_JSON: {"version":1,"intent":"no-internet","quote":"Don't use the internet."}
----
-ANSWER: Deferred"#;
-    assert!(!stock_research_fixture::required::<crate::OpenAI>(
-        ResearchPolicy::Disabled,
-        &unrestricted
-    )?);
-    assert!(!stock_research_fixture::required::<crate::OpenAI>(
-        ResearchPolicy::Required,
-        opt_out
-    )?);
-    assert!(stock_research_fixture::required::<crate::OpenAI>(
-        ResearchPolicy::Required,
-        &unrestricted
-    )?);
 
     let profile = Uuid::new_v4();
     let config = Config {
@@ -595,22 +583,128 @@ ANSWER: Deferred"#;
         })?;
     let preference = config.request_personalization()?;
     let policy = config.research_policy_snapshot()?.policy();
-    let prepared =
-        stock_research_fixture::prepare(&ledger, &question, source, target, &root()?, &turn_head)?;
+    use stock_research_fixture::FixtureIntent as Intent;
     let peer = SearchPeer::new(Arc::new(Mutex::new(vec![])), None);
-    let _scope = researched_fixture::Scope::new(Some(peer.endpoint.clone()), false);
+    let scope = researched_fixture::Scope::new(Some(peer.endpoint.clone()), false);
+    let mut legacy_config = config.clone();
+    legacy_config.sync.enabled = true;
+    assert!(legacy_config.reader.selection.is_none());
+    let legacy_route =
+        crate::workflow::conversation_dispatch::RuntimeRoute::for_config(&legacy_config);
+    assert_eq!(
+        legacy_route,
+        crate::workflow::conversation_dispatch::RuntimeRoute::ExistingReader
+    );
+    assert!(legacy_route.admits_startup(&legacy_config));
+    for (route, policy, intent) in [
+        (
+            Some(&dispatch),
+            ResearchPolicy::Disabled,
+            Intent::NoRestriction,
+        ),
+        (
+            Some(&dispatch),
+            ResearchPolicy::Required,
+            Intent::NoInternet,
+        ),
+        (None, ResearchPolicy::Required, Intent::NoRestriction),
+    ] {
+        let required =
+            stock_research_fixture::if_required::<String>(route, policy, Some(intent), |_| {
+                panic!("excluded route entered required lookup")
+            })?;
+        let mut model = FinalAnswer {
+            plain: true,
+            ..FinalAnswer::default()
+        };
+        assert!(required.is_none());
+        let answer = crate::memory::context::answer_from_saved_notebook(
+            &mut model,
+            QUESTION,
+            &[STANDARD.encode(&png)],
+            None,
+            &preference,
+            None,
+            &mut || Ok(()),
+        )?;
+        assert_eq!(answer, "From the saved notebook.");
+        assert_eq!(model.submissions, 1);
+    }
+    assert_eq!(scope.constructions(), 0);
+    assert!(peer.requests.lock().unwrap().is_empty());
+
     let mut model = FinalAnswer::default();
-    let (answer, mut evidence) = stock_research_fixture::answer(
-        &ledger,
-        &mut model,
-        &dispatch,
-        &preference,
-        &mut || Ok(()),
+    let (answer, mut evidence) = stock_research_fixture::if_required(
+        Some(&dispatch),
         policy,
-        Instant::now() + Duration::from_secs(20),
-        prepared,
-    )?;
+        Some(Intent::NoRestriction),
+        |dispatch| {
+            let prepared = stock_research_fixture::prepare(
+                &ledger,
+                &question,
+                source,
+                target,
+                &root()?,
+                &turn_head,
+            )?;
+            stock_research_fixture::answer(
+                &ledger,
+                &mut model,
+                dispatch,
+                &preference,
+                &mut || Ok(()),
+                policy,
+                Instant::now() + Duration::from_secs(20),
+                prepared,
+            )
+        },
+    )?
+    .context("required policy bypassed the lookup")?;
     assert_eq!(peer.requests.lock().unwrap().len(), 1);
+    let lookup = |submission: usize, question: &Turn, source: Uuid| -> Result<Value> {
+        let request = peer
+            .requests
+            .lock()
+            .unwrap()
+            .get(submission)
+            .cloned()
+            .context("search submission missing")?;
+        assert_eq!(request["tool_choice"], "required");
+        assert_eq!(request["store"], false);
+        assert_eq!(request["tools"][0]["type"], "web_search");
+        let items = request["input"]
+            .as_array()
+            .context("missing search input")?;
+        assert_eq!(items.len(), 1);
+        let content = items[0]["content"]
+            .as_array()
+            .context("missing search content")?;
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["type"], "input_text");
+        let text = content[0]["text"]
+            .as_str()
+            .context("missing scoped lookup context")?;
+        assert!(!text.contains("data:image") && !text.contains("PRIVATE_RESEARCH_FIXTURE"));
+        assert!(!text.contains("Use concise fixture answers."));
+        assert!(text.contains(MEMORY));
+        let frame: Value = serde_json::from_str(text)?;
+        let captured = &frame["request_context"];
+        assert_eq!(captured["scope"], "ordinary-historical");
+        assert_eq!(captured["conversation"], conversation.to_string());
+        assert_eq!(captured["request"]["id"], question.id.to_string());
+        assert_eq!(captured["request"]["text"], json!(question.text));
+        assert_eq!(captured["request"]["sources"], json!([source]));
+        assert_eq!(captured["source"]["kind"], "captured-page");
+        assert_eq!(
+            captured["source"]["source_record"]["record"]["image"]["sha256"],
+            media.sha256
+        );
+        Ok(frame)
+    };
+    let first = lookup(0, &question, source)?;
+    assert!(first["request_context"]["history"]
+        .to_string()
+        .contains("Earlier chat about"));
     assert_eq!(model.submissions, 1);
     assert_eq!(model.images, [STANDARD.encode(&png)]);
     let prompt = model.texts.join(
@@ -666,6 +760,17 @@ ANSWER: Deferred"#;
     assert!(matches!(failed, Err(error)
         if error.to_string() == "admitted Reader request did not return a reply"));
     assert_eq!(refused.submissions, 1);
+    let followup = lookup(1, &failed_question, failed_source)?;
+    let history = followup["request_context"]["history"]
+        .as_array()
+        .context("repeat lookup history absent")?;
+    assert!(history.iter().any(|turn| turn["role"] == "assistant"
+        && turn["exchange"] == question.exchange.to_string()
+        && turn["outcome"] == "generated"
+        && turn["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("fixture convention"))));
+    assert_eq!(refused.images, [STANDARD.encode(&png)]);
     assert!(!ledger.inspect(conversation, false)?.iter().any(|record| matches!(record,
         Record::Turn(reply) if reply.exchange == failed_question.exchange && reply.role == Role::Assistant
     )));

@@ -1,33 +1,40 @@
 //! Research for an already opened ordinary stock Reader exchange.
 use super::*;
+use crate::workflow::conversation_dispatch::Dispatch;
 use crate::{
     config::{researched_reader::OrdinarySearch, PersonalizationSnapshot},
     conversation::{
         evidence::{FollowupEvidence, FollowupRequestHead},
         receiving::{
+            answer::AnswerRefusal,
             memory::research::{ResearchDirective, ResearchPolicy, ResearchRefusal},
             FollowupMedia, FrozenRequestContext, ReceivingBudget, RequestSource,
         },
         resolution::SourceDirective,
     },
-    workflow::{
-        conversation_dispatch::followup_research::{self, ResearchRequest},
-        reader_intent::{parse_ordinary_pdf_header, Intent},
-    },
+    workflow::conversation_dispatch::followup_research::{self, ResearchRequest},
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
-pub(crate) fn required<M: LLMEngine>(policy: ResearchPolicy, response: &str) -> Result<bool> {
+#[cfg(test)]
+pub(crate) use crate::workflow::reader_intent::Intent as FixtureIntent;
+
+pub(crate) fn if_required<T>(
+    local: Option<&Dispatch<'_>>,
+    policy: ResearchPolicy,
+    intent: Option<Intent>,
+    run: impl FnOnce(&Dispatch<'_>) -> Result<T>,
+) -> Result<Option<T>> {
+    let Some(dispatch) = local else {
+        return Ok(None);
+    };
     if policy == ResearchPolicy::Disabled {
-        return Ok(false);
+        return Ok(None);
     }
-    let invalid = || RequestFailure(AttemptReason::UnclearRequest);
-    let split = Orchestrator::<M>::analysis_separator(response).ok_or_else(invalid)?;
-    let intent = parse_ordinary_pdf_header(&response[..split]).map_err(|_| invalid())?;
-    match intent.intent() {
-        Intent::NoRestriction => Ok(true),
-        Intent::NoInternet => Ok(false),
-        Intent::Unclear => Err(invalid().into()),
+    match intent {
+        Some(Intent::NoRestriction) => run(dispatch).map(Some),
+        Some(Intent::NoInternet) => Ok(None),
+        Some(Intent::Unclear) | None => Err(RequestFailure(AttemptReason::UnclearRequest).into()),
     }
 }
 
@@ -117,7 +124,7 @@ pub(crate) fn prepare(
 pub(crate) fn answer(
     ledger: &Ledger,
     engine: &mut dyn LLMEngine,
-    dispatch: &crate::workflow::conversation_dispatch::Dispatch<'_>,
+    dispatch: &Dispatch<'_>,
     preference: &PersonalizationSnapshot,
     check_owner: &mut dyn FnMut() -> Result<()>,
     policy: ResearchPolicy,
@@ -146,9 +153,12 @@ pub(crate) fn answer(
         progress()?;
         evidence.with_current(ledger, || Ok(()))
     };
+    let handoffs = Cell::new(0);
     let submit = |call: &mut dyn FnMut() -> Result<()>| {
         progress()?;
-        evidence.with_current(ledger, call)
+        evidence.with_current(ledger, call)?;
+        handoffs.set(handoffs.get() + 1);
+        Ok(())
     };
     match followup_research::answer(
         ledger,
@@ -172,6 +182,16 @@ pub(crate) fn answer(
         {
             check()?;
             Err(RequestFailure(AttemptReason::ProviderFailure).into())
+        }
+        Err(error)
+            if handoffs.get() == 2
+                && matches!(
+                    error.downcast_ref::<AnswerRefusal>(),
+                    Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
+                ) =>
+        {
+            check()?;
+            Err(RequestFailure(AttemptReason::RequestFailed).into())
         }
         outcome => outcome.map(|answer| (answer, evidence)),
     }
