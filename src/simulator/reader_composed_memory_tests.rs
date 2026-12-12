@@ -1113,6 +1113,7 @@ fn ordinary_marked_sdk_reader_composes_one_erase_with_the_saved_user_projection(
                     order_revision: None,
                     on_source_read: None,
                     on_typed_save: None,
+                    supports_answer: None,
                     state: PageState {
                         owner,
                         content: content.clone(),

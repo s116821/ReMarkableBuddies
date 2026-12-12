@@ -1759,14 +1759,22 @@ fn write_stock(
         }
         guard()?;
         keyboard.start_keypresses()?;
-        for ch in text.chars() {
-            guard()?;
-            keyboard.character_to_keypresses(ch, true)?;
-        }
-        guard()
+        write_stock_characters(keyboard, text, guard)
     })();
     let cleanup = keyboard.release_all();
     written.and(cleanup)
+}
+
+fn write_stock_characters(
+    keyboard: &mut Keyboard,
+    text: &str,
+    guard: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
+    for ch in text.chars() {
+        guard()?;
+        keyboard.character_to_keypresses(ch, true)?;
+    }
+    guard()
 }
 
 #[cfg(test)]

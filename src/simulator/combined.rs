@@ -1960,6 +1960,105 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
 }
 
 #[test]
+fn unrenderable_typed_answer_survives_the_page_notice_and_reopen() -> Result<()> {
+    use super::exchange_history::{seed, ModeledPage};
+    use crate::workflow::conversation_dispatch::TypedReplyDelivery;
+    use crate::workflow::exchange_history::{
+        project, Content, EditAction, PageState, SubmittedReaderPage,
+    };
+
+    let files = SimulatorLedger::new();
+    let ledger = files.open()?;
+    let (conversation, owner, ..) = seed(&ledger, 1)?;
+    let history = project(&ledger, conversation, &owner, "")?.exchanges;
+    let mut page = ModeledPage {
+        state: PageState {
+            owner: owner.clone(),
+            content: Content {
+                header: "Buddy".into(),
+                composer: String::new(),
+                status: String::new(),
+                unrelated: "original ink".into(),
+                exchanges: history.clone(),
+            },
+            seal: "start".into(),
+        },
+        order_revision: None,
+        receipt: None,
+        fault: None,
+        calls: 0,
+        pair_operation: None,
+        on_source_read: None,
+        on_typed_save: None,
+        supports_answer: Some(str::is_ascii),
+    };
+    let source = page.observe_source()?;
+    let request = scope(&ledger, conversation, &source)?;
+    let submitted = submit_typed_question(&ledger, &request, "Show the multiplication.")?;
+    let exchange = submitted.turn().exchange;
+    let answer_id = writer::stage(exchange, "reader-draft");
+    let answer = "2 × 3 = 6";
+    let store = ledger.store().clone();
+    page.on_typed_save = Some(Box::new(move |edit| {
+        if edit.action == EditAction::PresentUser {
+            return;
+        }
+        assert_eq!(edit.action, EditAction::PresentFeedback);
+        assert_eq!(
+            edit.operation,
+            writer::stage(exchange, "composer-saved-answer-notice")
+        );
+        assert_eq!(edit.before.content.exchanges, edit.expected.exchanges);
+        let retained = store
+            .value(Namespace::Conversation, answer_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(Ledger::decode(&retained).unwrap(), Record::Turn(turn)
+            if matches!(turn.outcome, Outcome::AwaitingPage { prewrite: None, .. })
+            && turn.text.as_deref() == Some(answer) && turn.completion.is_none())
+        );
+    }));
+    let config = Config::default();
+    let mut dispatch = Dispatch::local(&config, &ledger)?;
+    let mut model = Model {
+        replies: [answer.to_owned()].into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page)?,
+        TypedReplyDelivery::AwaitingPage
+    );
+    assert_eq!(model.seen.len(), 1);
+    assert_eq!(page.calls, 2);
+    assert!(page.pair_operation.is_none());
+    assert_eq!(
+        page.state.content.status,
+        crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+    );
+    assert_eq!(page.state.content.exchanges[0].turns.len(), 1);
+    assert_eq!(page.state.content.exchanges[1..], history);
+    drop((dispatch, page, ledger));
+
+    let reopened = files.open()?;
+    let full = project(&reopened, conversation, &owner, "")?;
+    let [question, saved] = full.exchanges[0].turns.as_slice() else {
+        panic!("expected one submitted question and one saved answer")
+    };
+    assert_eq!(question.text, "Show the multiplication.");
+    assert_eq!((saved.id, saved.text.as_str()), (answer_id, answer));
+    assert_eq!(full.exchanges[1..], history);
+    let stored = reopened
+        .store()
+        .value(Namespace::Conversation, answer_id)?
+        .unwrap();
+    assert!(matches!(Ledger::decode(&stored)?, Record::Turn(turn)
+        if turn.outcome == (Outcome::AwaitingPage { document: owner.document, page: owner.page, prewrite: None })
+        && turn.completion.is_none()));
+    Ok(())
+}
+
+#[test]
 fn typed_provider_failure_remains_a_chat_reply_after_reopening() -> Result<()> {
     use super::exchange_history::Case;
     exercise_typed_page(
@@ -2093,6 +2192,7 @@ fn typed_reply_stays_with_its_submitted_conversation_after_foreground_changes() 
             },
             on_source_read: None,
             on_typed_save: None,
+            supports_answer: None,
             receipt: None,
             fault: None,
             calls: 0,
@@ -2502,6 +2602,7 @@ fn exercise_typed_page(
         let mut page = ModeledPage {
             on_source_read: None,
             on_typed_save: None,
+            supports_answer: None,
             order_revision: None,
             state: PageState {
                 owner,

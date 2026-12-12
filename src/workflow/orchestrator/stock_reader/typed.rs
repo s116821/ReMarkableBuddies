@@ -255,13 +255,7 @@ impl StockTypedPage<'_> {
                     .select_in_for_write(&selected.session, &mut metadata)
             })
         };
-        let rest = (|| -> Result<()> {
-            for ch in delta[1..].chars() {
-                guard()?;
-                output.keyboard.character_to_keypresses(ch, true)?;
-            }
-            guard()
-        })();
+        let rest = write_stock_characters(&mut output.keyboard, &delta[1..], &mut guard);
         let released = output.keyboard.release_all();
         rest.and(released)?;
         let seal = output.wait_for_text(
