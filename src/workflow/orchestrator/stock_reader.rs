@@ -481,7 +481,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 let (mut output, prefix) = staged?;
                 let tail = format_answer_after_question(&reading.answer);
                 let expected = prefix.clone() + &tail;
-                output.check_text(&expected)?;
+                output.check_text(&tail)?;
                 let started = Instant::now();
                 let revision = output.wait_for_text(
                     &target,
