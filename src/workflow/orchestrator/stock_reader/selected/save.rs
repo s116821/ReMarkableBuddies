@@ -31,9 +31,6 @@ pub(super) fn stock_note(
     if !policy.config().admits_writer(true) {
         return (token, "Draft saved. Note export is disabled.");
     }
-    if save.capture.pdf.is_some() {
-        return (token, UNVERIFIED);
-    }
     let saved = policy.saved_config_revision();
     let destination = match ConfiguredDestination::selected(
         policy.config(),
@@ -75,14 +72,7 @@ pub(super) fn stock_note(
             return (token, UNVERIFIED);
         }
     };
-    let check_source = || {
-        ensure!(
-            notebook.scene(&save.capture.selection)?.as_deref()
-                == Some(save.capture.scene.as_slice()),
-            "saved notebook source changed before export"
-        );
-        Ok(())
-    };
+    let check_source = || notebook.check_writer_source(save.capture);
     let message = match send(ledger, &destination, &journal, &check_source) {
         Ok(report) if report.status == ExportStatus::VerifiedCurrent => {
             "Saved to your configured note destination."

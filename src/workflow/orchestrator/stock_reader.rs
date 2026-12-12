@@ -534,20 +534,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                             export,
                             had_association,
                         };
-                        let check_saved_ink = || {
-                            ensure!(
-                                notebook.scene(source)?.as_deref() == Some(scene.as_slice()),
-                                "Saved source ink changed before note export"
-                            );
-                            Ok(())
-                        };
                         match writer::export_stock_draft(
                             self,
                             dispatch,
                             selection,
                             save,
                             deadline,
-                            check_saved_ink,
+                            || notebook.check_writer_source(&captured),
                         ) {
                             Ok((selection, status)) => (selection, Some(status)),
                             Err(err) => {
@@ -2561,6 +2554,17 @@ LastOpen=@ByteArray({document})
                 Some(1)
             );
             notebook.check_captured_pdf(&capture)?;
+
+            // Changing the printed page underneath identical ink changes the note source.
+            content["cPages"]["pages"][0]["redir"]["value"] = json!(0);
+            fs::write(&content_path, serde_json::to_vec(&content)?)?;
+            assert!(notebook.check_writer_source(&capture).is_err());
+            content["cPages"]["pages"][0]["redir"]["value"] = json!(1);
+            fs::write(&content_path, serde_json::to_vec(&content)?)?;
+            fs::write(&scene_path, [])?;
+            assert!(notebook.check_writer_source(&capture).is_err());
+            fs::write(&scene_path, ink)?;
+            notebook.check_writer_source(&capture)?;
 
             let (images, revision) = stock_source_images(
                 &capture,

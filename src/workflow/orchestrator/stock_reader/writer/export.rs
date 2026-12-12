@@ -21,7 +21,7 @@ pub(in crate::workflow::orchestrator::stock_reader) fn export_stock_draft<M: LLM
     selected: WriterSelection,
     save: PageSave<'_>,
     deadline: Instant,
-    mut check_saved_ink: impl FnMut() -> Result<()>,
+    mut check_source: impl FnMut() -> Result<()>,
 ) -> Result<(WriterSelection, &'static str)> {
     let ledger = &orchestrator.ledger;
     dispatch.require_ledger(ledger)?;
@@ -109,7 +109,7 @@ pub(in crate::workflow::orchestrator::stock_reader) fn export_stock_draft<M: LLM
                 );
             }
             if matches!(phase, Phase::BeforeExportAdmission | Phase::BeforeWritePoll) {
-                check_saved_ink()?;
+                check_source()?;
                 if let Some(region) = region.filter(|_| updating) {
                     let prior = ledger.installed_region_association(region)?;
                     ensure!(
@@ -136,26 +136,107 @@ mod tests {
             Workflow,
         },
     };
-    use std::{sync::Arc, time::Duration};
+    use std::{fs, path::Path, sync::Arc, time::Duration};
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum PageFormat {
+        Notebook,
+        Pdf,
+    }
 
     #[test]
     fn explicit_stock_save_exports_the_bound_page_draft_once_across_reopen() -> Result<()> {
-        exercise_stock_save(false, true)
+        exercise_stock_save(PageFormat::Notebook, false, true)
     }
 
     #[test]
     fn writer_only_stock_save_exports_the_bound_page_draft_once_across_reopen() -> Result<()> {
-        exercise_stock_save(false, false)
+        exercise_stock_save(PageFormat::Notebook, false, false)
     }
 
     #[test]
     fn changed_saved_ink_after_discovery_preserves_stock_draft_without_writing() -> Result<()> {
-        exercise_stock_save(true, true)
+        exercise_stock_save(PageFormat::Notebook, true, true)
     }
 
-    fn exercise_stock_save(change_ink_after_discovery: bool, reader_enabled: bool) -> Result<()> {
+    #[cfg(feature = "stock-pdf-qualification")]
+    #[test]
+    fn annotated_pdf_save_rechecks_the_captured_original_before_writing() -> Result<()> {
+        exercise_stock_save(PageFormat::Pdf, false, true)?;
+        exercise_stock_save(PageFormat::Pdf, true, true)
+    }
+
+    fn capture(
+        root: &Path,
+        source: &SourceObservation,
+        answer: Uuid,
+        format: PageFormat,
+    ) -> Result<(
+        Notebook,
+        crate::device::stock_reader::CapturedSource,
+        std::path::PathBuf,
+    )> {
+        use serde_json::json;
+        let document = source.document;
+        let page = source.page;
+        fs::create_dir_all(root.join(document.to_string()))?;
+        let notebook = Notebook::fixture(root.to_path_buf());
+        let settings = root.join("xochitl.conf");
+        fs::write(
+            &settings,
+            format!("[General]\nLastOpen=@ByteArray({document})\n"),
+        )?;
+        fs::write(
+            root.join(format!("{document}.metadata")),
+            br#"{"type":"DocumentType","lastOpenedPage":0}"#,
+        )?;
+        let path = root.join(format!("{document}.content"));
+        let mut content = json!({"fileType":"notebook","orientation":"portrait","zoomMode":"bestFit",
+            "cPages":{"lastOpened":{"value":page,"timestamp":"1:2"},
+                "pages":[{"id":page,"idx":{"value":"a"},"template":{"value":"Blank"}}]}});
+        let ink_path = root.join(format!("{document}/{page}.rm"));
+        fs::write(
+            &ink_path,
+            include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm"),
+        )?;
+        let changed_path = if format == PageFormat::Pdf {
+            content["fileType"] = json!("pdf");
+            content["cPages"]["original"] = json!({"value":2});
+            content["cPages"]["pages"][0]["redir"] = json!({"value":1});
+            let pdf_path = root.join(format!("{document}.pdf"));
+            fs::write(
+                &pdf_path,
+                include_bytes!("../../../../../tests/fixtures/stock-pdf/page-turn.pdf"),
+            )?;
+            pdf_path
+        } else {
+            ink_path
+        };
+        fs::write(&path, serde_json::to_vec(&content)?)?;
+        let captured = notebook.read_saved_capture("17:2")?;
+        // The real save happens after the conversation page has been inserted.
+        content["cPages"]["pages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":answer,"idx":{"value":"b"},"template":{"value":"Blank"}}));
+        fs::write(&path, serde_json::to_vec(&content)?)?;
+        fs::write(
+            settings,
+            format!("[General]\nLastOpen=@ByteArray({})\n", Uuid::new_v4()),
+        )?;
+        Ok((notebook, captured, changed_path))
+    }
+
+    fn exercise_stock_save(
+        format: PageFormat,
+        change_after_discovery: bool,
+        reader_enabled: bool,
+    ) -> Result<()> {
         let (files, ledger, conversation, _) = fixture();
-        let (source, answer_page) = super::super::tests::bind(&ledger, conversation)?;
+        let (mut source, answer_page) = super::super::tests::bind(&ledger, conversation)?;
+        let (notebook, captured, changed_path) =
+            capture(&files.0.join("stock"), &source, answer_page, format)?;
+        source.content_revision = Some(captured.revision()?);
         let operation = Uuid::new_v4();
         let config = crate::config::Config {
             paths: ledger.store().paths.clone(),
@@ -169,9 +250,12 @@ mod tests {
         let mut dispatch =
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         dispatch.test_note_destination = Some(destination.clone());
-        let png =
-            include_bytes!("../../../../../tests/fixtures/writer-current-page-labeled-diagram.png");
-        let (model, request, markdown) = current_page_save_model(png);
+        let (images, _) = super::super::super::stock_source_images(
+            &captured,
+            Instant::now() + Duration::from_secs(30),
+            &mut || Ok(()),
+        )?;
+        let (model, request, markdown) = current_page_save_model(&images.png);
         let workflow =
             || Workflow::with_device(Box::new(RefusingBackend::with_owned_fixture()), false);
         let input = DraftInput {
@@ -181,7 +265,7 @@ mod tests {
             expected_root: ledger.expected(Namespace::Conversation, conversation)?,
             source: &source,
             page_number: 1,
-            png: png.to_vec(),
+            png: images.png.clone(),
             request: request.into(),
             guidance: None,
             handwriting: None,
@@ -217,23 +301,14 @@ mod tests {
         .is_err());
         assert_eq!(destination.counts(), (0, 0, 0));
 
-        let saved_ink = files.0.join("source.rm");
-        let original_ink =
-            include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
-        std::fs::write(&saved_ink, original_ink)?;
-        if change_ink_after_discovery {
-            let changed = saved_ink.clone();
-            destination.on_next_discovery(move || std::fs::write(changed, []).unwrap());
+        if change_after_discovery {
+            destination.on_next_discovery(move || fs::write(changed_path, []).unwrap());
         }
         let mut checks = 0;
         let (ready, result) =
             export_stock_draft(&mut service, &dispatch, selected, save(), deadline, || {
                 checks += 1;
-                ensure!(
-                    std::fs::read(&saved_ink)?.as_slice() == original_ink,
-                    "source ink changed"
-                );
-                Ok(())
+                notebook.check_writer_source(&captured)
             })?;
         assert_eq!(checks, 2);
         assert_eq!(ready.draft_value()?.id, draft.id);
@@ -250,7 +325,7 @@ mod tests {
         let association = reopened
             .export_association(conversation, correlation)?
             .context("source-page export missing")?;
-        if change_ink_after_discovery {
+        if change_after_discovery {
             let (_, _, writes) = destination.counts();
             assert_eq!(writes, 0);
             assert_eq!(destination.remote_note_count(), 0);
