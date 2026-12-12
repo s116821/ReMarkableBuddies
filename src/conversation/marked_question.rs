@@ -461,7 +461,9 @@ impl MarkedQuestion {
         // Selected interpretation acknowledges both the user and the root.
         // Ordinary interpretation acknowledges the user but omits the root.
         ensure!(
-            acknowledgment.records.contains(&acknowledgment.conversation),
+            acknowledgment
+                .records
+                .contains(&acknowledgment.conversation),
             "ordinary marked question excluded from selected projection"
         );
         let Record::Turn(user) = resolve_selected(projection, &self.interpreted_turn)? else {
