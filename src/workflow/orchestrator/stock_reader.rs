@@ -353,21 +353,21 @@ impl<M: LLMEngine> Orchestrator<M> {
                     return Err(RequestFailure(AttemptReason::UnclearRequest).into());
                 }
             };
-            if target.inserted {
+            if target.inserted || target.baseline.is_some() {
                 let staged = (|| {
-                    ensure!(
-                        target.previous()?.is_none(),
-                        "Stock Reader first page was edited"
-                    );
+                    let previous = target.previous()?;
                     let (mut output, prefix) = StockWrite::prepare_reader(
                         &target,
                         &mut input,
-                        true,
+                        previous.is_none(),
                         ResidentOutputText::ReaderQuestion {
                             question: &reading.question,
                             about: reading.resident_about(true),
                         },
                     )?;
+                    if let Some(previous) = &previous {
+                        output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
+                    }
                     output.write(
                         &mut self.workflow,
                         &target,
@@ -434,7 +434,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     Some(Ok((mut output, prefix))) => (|| {
                         let revision = output.wait_for_text(
                             &target,
-                            None,
+                            target.previous()?.as_ref(),
                             &prefix,
                             Instant::now() + SAVE_BUDGET,
                             &mut || {
@@ -490,7 +490,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 let started = Instant::now();
                 let revision = output.wait_for_text(
                     &target,
-                    None,
+                    previous.as_ref(),
                     &prefix,
                     started + save_budget,
                     &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
@@ -635,6 +635,28 @@ struct StockWrite {
     keyboard: Keyboard,
     path: PathBuf,
     watch: SceneEvents,
+    cursor: StockCursor,
+}
+
+#[derive(Clone, Copy)]
+enum StockCursor {
+    Body,
+    AfterHeading(usize),
+    AfterOwnedPrefix,
+}
+
+fn history_heading_steps(previous: &native_text::NativeText) -> Result<usize> {
+    let [title, spacer, ..] = previous.paragraphs.as_slice() else {
+        anyhow::bail!("Stock Reader heading is incomplete");
+    };
+    let heading = crate::conversation_layout::CONVERSATION_TITLE;
+    ensure!(
+        title.characters.iter().map(|c| c.value).eq(heading.chars())
+            && spacer.characters.is_empty()
+            && previous.paragraphs.len() >= 3,
+        "Stock Reader heading or history separator changed"
+    );
+    Ok(heading.chars().count() + 2)
 }
 
 impl StockWrite {
@@ -654,6 +676,7 @@ impl StockWrite {
             keyboard,
             path,
             watch,
+            cursor: StockCursor::Body,
         };
         output.check_text(&text)?;
         let keyboard_path = output
@@ -683,18 +706,36 @@ impl StockWrite {
         self.check_text(text)?;
         let mut guard = || require_target(workflow, target.notebook, target.opened, input);
         guard()?;
-        ensure!(
-            !self.watch.ready()?
-                && target
-                    .notebook
-                    .scene(target.opened)?
-                    .as_deref()
-                    .map(digest)
-                    .as_deref()
-                    == before,
-            "Stock Reader target changed before typing"
-        );
-        write_stock(&mut self.keyboard, text, &mut guard)
+        let mut require_revision = || -> Result<()> {
+            ensure!(
+                !self.watch.ready()?
+                    && target
+                        .notebook
+                        .scene(target.opened)?
+                        .as_deref()
+                        .map(digest)
+                        .as_deref()
+                        == before,
+                "Stock Reader target changed before typing"
+            );
+            Ok(())
+        };
+        require_revision()?;
+        if let StockCursor::AfterHeading(steps) = self.cursor {
+            self.keyboard.move_after_stock_heading(steps, &mut guard)?;
+            guard()?;
+            require_revision()?;
+        }
+        write_stock(
+            &mut self.keyboard,
+            text,
+            matches!(self.cursor, StockCursor::Body),
+            &mut guard,
+        )?;
+        if matches!(self.cursor, StockCursor::AfterHeading(_)) {
+            self.cursor = StockCursor::AfterOwnedPrefix;
+        }
+        Ok(())
     }
 
     fn wait_for_text(
@@ -748,7 +789,8 @@ fn present_stock_failure(
     message: &str,
 ) -> Result<()> {
     require_target(workflow, target.notebook, target.opened, input)?;
-    let first = target.previous()?.is_none();
+    let previous = target.previous()?;
+    let first = previous.is_none();
     let mut keyboard = Keyboard::new(false, true);
     let reply = stock_page_text(first, &format!("A: {message}\n"));
     let exchange =
@@ -769,9 +811,16 @@ fn present_stock_failure(
         target.notebook.scene(target.opened)?.as_deref() == target.baseline,
         "Stock Reader failure page was edited"
     );
-    write_stock(&mut keyboard, text, &mut || {
-        require_target(workflow, target.notebook, target.opened, input)
-    })
+    let mut guard = || require_target(workflow, target.notebook, target.opened, input);
+    if let Some(previous) = &previous {
+        keyboard.move_after_stock_heading(history_heading_steps(previous)?, &mut guard)?;
+        guard()?;
+        ensure!(
+            target.notebook.scene(target.opened)?.as_deref() == target.baseline,
+            "Stock Reader failure page was edited during cursor movement"
+        );
+    }
+    write_stock(&mut keyboard, text, first, &mut guard)
 }
 
 fn clock_ms() -> Result<u64> {
@@ -829,12 +878,15 @@ fn require_target(
 fn write_stock(
     keyboard: &mut Keyboard,
     text: &str,
+    set_body: bool,
     guard: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
     let written = (|| -> Result<()> {
         guard()?;
-        keyboard.key_cmd_body()?;
-        keyboard.release_all()?;
+        if set_body {
+            keyboard.key_cmd_body()?;
+            keyboard.release_all()?;
+        }
         guard()?;
         keyboard.start_keypresses()?;
         for ch in text.chars() {
@@ -850,6 +902,49 @@ fn write_stock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_reader_counts_only_the_saved_heading_and_its_two_breaks() -> Result<()> {
+        let paragraph = |text: &str, style| native_text::Paragraph {
+            style,
+            characters: text
+                .chars()
+                .map(|value| native_text::Character {
+                    value,
+                    bold: style != 0,
+                    italic: false,
+                })
+                .collect(),
+        };
+        let heading = crate::conversation_layout::CONVERSATION_TITLE;
+        let mut previous = native_text::NativeText {
+            paragraphs: vec![
+                paragraph(heading, 1),
+                paragraph("", 0),
+                paragraph("Q: edited older question", 0),
+                paragraph("A: retained answer", 1),
+            ],
+            root_layout: vec![],
+            scene_records: vec![],
+        };
+        let steps = history_heading_steps(&previous)?;
+        let text = previous.text();
+        let boundary = text
+            .char_indices()
+            .nth(steps)
+            .context("missing first history character")?
+            .0;
+        assert_eq!(
+            text.split_at(boundary),
+            (
+                format!("{heading}\n\n").as_str(),
+                "Q: edited older question\nA: retained answer"
+            )
+        );
+        previous.paragraphs[1] = paragraph("changed separator", 0);
+        assert!(history_heading_steps(&previous).is_err());
+        Ok(())
+    }
     use crate::storage::{Store, StorePaths};
     use std::sync::Arc;
 
