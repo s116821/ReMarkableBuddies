@@ -10,6 +10,31 @@ use crate::{
 };
 use std::cell::{Cell, RefCell};
 
+fn with_ink_context<T>(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    token: &SelectionToken,
+    handwriting: Option<&ConfirmedContext>,
+    reads: &mut crate::storage::selection::SelectedReadBudget,
+    run: impl FnOnce(&Store, &mut crate::storage::selection::SelectedReadBudget) -> Result<T>,
+) -> Result<T> {
+    let owner = handwriting
+        .map(ConfirmedContext::selected_owner)
+        .transpose()?;
+    let [catalog, preferences] = policy.gates();
+    let mut gates = vec![reader, catalog, preferences];
+    if let Some(owner) = owner {
+        owner.join_gates(&mut gates);
+    }
+    SelectedAdmission::with_gates(&gates, |store| {
+        let _checkpoint = owner
+            .map(|owner| owner.verify_locked(store, reads))
+            .transpose()?;
+        policy.verify_locked(store, reader, token, reads)?;
+        run(store, reads)
+    })
+}
+
 pub(super) fn recognize(
     workflow: &mut Workflow,
     policy: &ReaderPreferences,
@@ -17,7 +42,7 @@ pub(super) fn recognize(
     notebook: &Notebook,
     opened: &Opened,
     (display, engine): (&mut Display<'_, '_>, &mut dyn LLMEngine),
-    images: &[String],
+    (images, handwriting): (&[String], Option<&ConfirmedContext>),
 ) -> Result<submission::Routed> {
     let token = opened.binding.selection();
     let submitted = Cell::new(false);
@@ -28,9 +53,7 @@ pub(super) fn recognize(
         submit_before_heading(
             || {
                 let mut reads = policy.reads(ReaderPhase::Submission)?;
-                let [catalog, preferences] = policy.gates();
-                SelectedAdmission::with_gates(&[reader, catalog, preferences], |store| {
-                    policy.verify_locked(store, reader, token, &mut reads)?;
+                with_ink_context(reader, policy, token, handwriting, &mut reads, |_, _| {
                     policy.require_acquisition_time()?;
                     notebook.check_session(&opened.selection.session)?;
                     runtime.borrow_mut().check_request_progress()?;
@@ -54,7 +77,7 @@ pub(super) fn recognize(
     stock_recognition_inputs(
         engine,
         images,
-        None,
+        handwriting.filter(|context| !context.identity().examples.is_empty()),
         opened.history.as_deref(),
         Some(policy.config().export_destination()),
     )?;
@@ -101,32 +124,38 @@ pub(super) fn draft(
     model: &str,
     request: String,
     guidance: Option<String>,
+    handwriting: Option<&ConfirmedContext>,
 ) -> Result<()> {
     policy.require_unfenced_document()?;
     crate::writer::validate_request(&request)?;
     let page = selected_stock_page_number(observation, opened.binding.receipt(), &order)?;
     let token = opened.binding.selection();
     let operation = Uuid::new_v4();
-    let [catalog, preferences] = policy.gates();
     let (accepted, prepared) = {
         let mut reads = policy.reads(ReaderPhase::Result)?;
-        SelectedAdmission::with_gates(&[reader, catalog, preferences], |store| {
-            policy.verify_locked(store, reader, token, &mut reads)?;
-            notebook.check_session(&opened.selection.session)?;
-            workflow.check_request_progress()?;
-            policy.require_result_time()?;
-            ResidentPrepared::new_stock_bound(
-                store,
-                token,
-                (observation, png),
-                &opened.binding,
-                operation,
-                clock_ms()?,
-                Some((request.clone(), order)),
-                &mut reads,
-            )?
-            .publish_locked(store, token, &mut reads)
-        })?
+        with_ink_context(
+            reader,
+            policy,
+            token,
+            handwriting,
+            &mut reads,
+            |store, reads| {
+                notebook.check_session(&opened.selection.session)?;
+                workflow.check_request_progress()?;
+                policy.require_result_time()?;
+                ResidentPrepared::new_stock_bound(
+                    store,
+                    token,
+                    (observation, png),
+                    &opened.binding,
+                    operation,
+                    clock_ms()?,
+                    Some((request.clone(), order)),
+                    reads,
+                )?
+                .publish_locked(store, token, reads)
+            },
+        )?
     };
     let preferences = policy.writer_preferences();
     let config = preferences.config();

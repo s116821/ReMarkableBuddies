@@ -93,6 +93,173 @@ fn stock_fixture_binding(
 
 #[cfg(feature = "installed-resident-output")]
 #[test]
+fn selected_stock_reader_uses_only_other_confirmed_handwriting_examples() -> Result<()> {
+    use super::corrections::{confirm, observed, png};
+    use crate::{
+        device::screenshot::Screenshot,
+        retrieval::notebook::saved_render::render_saved_blank_page_rows,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const OTHER: &str = "CONFIRMED_OTHER_LETTER_FORMS";
+    const CURRENT_ORIGINAL: &str = "CONFIRMED_CURRENT_ORIGINAL";
+    const CURRENT_VIEW: &str = "CONFIRMED_CURRENT_VIEW";
+
+    struct Model<'a> {
+        targets: &'a [String],
+        example: &'a str,
+        enabled: bool,
+        parts: Vec<String>,
+        images: Vec<String>,
+        handoffs: usize,
+    }
+
+    impl LLMEngine for Model<'_> {
+        fn add_text_content(&mut self, text: &str) {
+            self.parts.push(text.into());
+        }
+
+        fn add_image_content(&mut self, image: &str) {
+            self.images.push(image.into());
+        }
+
+        fn clear_content(&mut self) {
+            self.parts.clear();
+            self.images.clear();
+        }
+
+        fn execute(&mut self) -> Result<String> {
+            panic!("stock Reader escaped guarded dispatch");
+        }
+
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            handoff(&mut || {
+                self.handoffs += 1;
+                let includes_example = self.enabled && self.handoffs == 1;
+                let descriptors: Vec<Value> = self
+                    .parts
+                    .iter()
+                    .filter_map(|part| serde_json::from_str::<Value>(part).ok())
+                    .filter(|part| part["kind"] == "confirmed-example")
+                    .collect();
+                assert_eq!(descriptors.len(), usize::from(includes_example));
+                let mut images = self.images.as_slice();
+                if includes_example {
+                    assert_eq!(descriptors[0]["corrected_text"], OTHER);
+                    assert_eq!(images.first().map(String::as_str), Some(self.example));
+                    images = &images[1..];
+                }
+                assert_eq!(images, self.targets);
+                Ok(())
+            })?;
+            match self.handoffs {
+                1 => Ok(format!(
+                    "QUESTION: {QUESTION}\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {{\"version\":1,\"intent\":\"no-restriction\"}}\n---\nANSWER: Deferred"
+                )),
+                2 => Ok("ANSWER: Use the alpha convention.".into()),
+                _ => panic!("extra stock Reader handoff"),
+            }
+        }
+    }
+
+    let setup = Setup::new(MemoryMode::Off, true, false);
+    let f = &setup.f;
+    let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    let pixels = image::DynamicImage::ImageRgba8(render_saved_blank_page_rows(scene, 1872)?);
+    let mut original = Cursor::new(Vec::new());
+    pixels.write_to(&mut original, image::ImageFormat::Png)?;
+    let targets: Vec<String> = Screenshot::reader_images_from_pixels(&pixels)?
+        .into_iter()
+        .map(|bytes| STANDARD.encode(bytes))
+        .collect();
+    assert_eq!(targets.len(), 4);
+    let example = STANDARD.encode(png());
+    let mut correction_scopes = BTreeSet::new();
+    for (index, (text, sample)) in [
+        (OTHER, example.clone()),
+        (CURRENT_ORIGINAL, STANDARD.encode(original.into_inner())),
+        (CURRENT_VIEW, targets[0].clone()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let owner = HandwritingOwner::new(f.owner.profile, Uuid::new_v4());
+        let mut command = confirm(owner, Uuid::new_v4());
+        command["sample_png_base64"] = json!(sample);
+        command["corrected_text"] = json!(text);
+        command["confirmed_ms"] = json!(index + 1);
+        observed(f.command(&f.a, &command, true));
+        correction_scopes.insert(owner.domain()?.key_sha256());
+    }
+    let mut worker = f.engine(&f.a);
+    let mut corrections_registered = false;
+    for _ in 0..24 {
+        worker.step()?;
+        corrections_registered = worker.view()?.is_some_and(|view| {
+            correction_scopes
+                .iter()
+                .all(|scope| view.entries.contains_key(scope))
+        });
+        if corrections_registered {
+            break;
+        }
+    }
+    ensure!(
+        corrections_registered,
+        "stock handwriting corrections did not register"
+    );
+    let mut items = 32;
+    worker.refresh_root_catalog(&mut items)?;
+    drop(worker);
+
+    for enabled in [true, false] {
+        let mut config: Value = serde_json::from_slice(&fs::read(&setup.path)?)?;
+        config["handwriting"] = json!({"enabled":enabled, "profile": f.owner.profile});
+        files::atomic_json(&setup.path, &config)?;
+        let (policy, token) = ReaderPreferences::from_binding(
+            f.a.clone(),
+            setup.path.clone(),
+            &setup.reader,
+            std::time::Instant::now(),
+            f.binding.clone(),
+            |_| panic!("stock handwriting fixture requires no activation transport"),
+        )?;
+        let receipt =
+            stock_fixture_binding(f.document, Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4())?;
+        let mut model = Model {
+            targets: &targets,
+            example: &example,
+            enabled,
+            parts: Vec::new(),
+            images: Vec::new(),
+            handoffs: 0,
+        };
+        crate::workflow::run_selected_stock_fixture(
+            setup.reader.clone(),
+            policy,
+            token,
+            receipt,
+            &mut model,
+            &mut || Ok(()),
+            false,
+        )
+        .with_context(|| format!("stock handwriting fixture profile enabled={enabled}"))?;
+        assert_eq!(model.handoffs, 2);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "installed-resident-output")]
+#[test]
 fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> Result<()> {
     use crate::conversation::Role;
     use crate::device::stock_reader::PROCEDURE;
