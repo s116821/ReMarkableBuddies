@@ -54,6 +54,30 @@ pub(crate) fn render_saved_blank_page_rows(bytes: &[u8], rows: u32) -> Result<im
     Ok(image::load_from_memory(&png)?.into_rgba8())
 }
 
+#[cfg(feature = "installed-resident-output")]
+pub(crate) fn render_stock_notebook_page(
+    bytes: &[u8],
+    svg: Option<&[u8]>,
+    png: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let (scene, height) = saved_scene(bytes)?;
+    ensure!(
+        height == DEFAULT_HEIGHT,
+        "saved scene extends outside the portrait page"
+    );
+    let paper = paper::background(svg, png, height)?;
+    let image = remarkable_rm::render_page_with_background(
+        &scene,
+        RenderOptions {
+            width: DEFAULT_WIDTH,
+            height,
+        },
+        paper.as_ref(),
+    )?;
+    ensure!(image.len() <= MAX_PNG, "saved notebook PNG budget exceeded");
+    Ok(image)
+}
+
 #[derive(Default)]
 pub(crate) struct NotebookRaster {
     originals: Vec<(Uuid, Vec<u8>)>,

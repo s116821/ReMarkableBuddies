@@ -247,10 +247,10 @@ impl Inputs<'_, '_> {
     fn template_asset(
         &mut self,
         dirs: &[Directory],
+        dir: usize,
         name: String,
         retain: bool,
     ) -> Result<Option<TemplateAsset>> {
-        let dir = 2;
         self.progress.poll()?;
         if exists(&dirs[dir], &name)? {
             let mut bytes = retain.then(Vec::new);
@@ -259,6 +259,46 @@ impl Inputs<'_, '_> {
         }
         self.missing.push((dir, name));
         Ok(None)
+    }
+
+    fn template_registry(&mut self, dirs: &[Directory], dir: usize) -> Result<Value> {
+        let mut bytes = Vec::new();
+        self.read(
+            dirs,
+            dir,
+            "templates.json".into(),
+            TABLE_BYTES,
+            Some(&mut bytes),
+        )?;
+        Ok(crate::config::inspection::strict_json(&bytes)?)
+    }
+
+    fn registered_template(
+        &mut self,
+        dirs: &[Directory],
+        dir: usize,
+        registry: &Value,
+        stem: &str,
+        retain: bool,
+    ) -> Result<TemplateInputs> {
+        ensure!(
+            valid_template_stem(stem),
+            "Invalid stock template asset stem"
+        );
+        let rows = registry["templates"]
+            .as_array()
+            .context("Missing stock template registry")?;
+        ensure!(
+            rows.iter().any(|entry| entry["filename"] == stem),
+            "Unregistered stock template asset stem"
+        );
+        let svg = self.template_asset(dirs, dir, format!("{stem}.svg"), retain)?;
+        let png = self.template_asset(dirs, dir, format!("{stem}.png"), retain)?;
+        ensure!(
+            svg.is_some() || png.is_some(),
+            "Stock template assets absent"
+        );
+        Ok(TemplateInputs { svg, png })
     }
 
     fn verify(&mut self, dirs: &[Directory]) -> Result<()> {
@@ -280,6 +320,63 @@ impl Inputs<'_, '_> {
         }
         self.progress.check_time()
     }
+}
+
+fn valid_template_stem(stem: &str) -> bool {
+    !stem.trim().is_empty()
+        && stem.len() < 128
+        && stem
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_ -".contains(&byte))
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(crate) fn with_stock_template<T>(
+    stem: &str,
+    deadline: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+    render: impl FnOnce(Option<&[u8]>, Option<&[u8]>) -> Result<T>,
+) -> Result<T> {
+    with_template_at(
+        Path::new(TEMPLATES),
+        (0, Some(0)),
+        false,
+        stem,
+        deadline,
+        progress,
+        render,
+    )
+}
+
+#[cfg(feature = "installed-resident-output")]
+fn with_template_at<T>(
+    path: &Path,
+    owner: (u32, Option<u32>),
+    fixture: bool,
+    stem: &str,
+    deadline: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+    render: impl FnOnce(Option<&[u8]>, Option<&[u8]>) -> Result<T>,
+) -> Result<T> {
+    let mut progress = SourceProgress::new(deadline, progress);
+    let mut inputs = Inputs {
+        assets: Vec::new(),
+        missing: Vec::new(),
+        bytes: TOTAL_BYTES,
+        reads: 8192,
+        work: 16384,
+        progress: &mut progress,
+    };
+    inputs.progress.boundary()?;
+    let dirs = [Directory::open(path, owner, fixture, &mut inputs.work)?];
+    let registry = inputs.template_registry(&dirs, 0)?;
+    let assets = inputs.registered_template(&dirs, 0, &registry, stem, true)?;
+    let rendered = render(
+        assets.svg.as_ref().and_then(|asset| asset.bytes.as_deref()),
+        assets.png.as_ref().and_then(|asset| asset.bytes.as_deref()),
+    )?;
+    inputs.verify(&dirs)?;
+    Ok(rendered)
 }
 
 struct TemplateAsset {
@@ -383,18 +480,7 @@ fn acquire(
         );
         inputs.missing.push((0, name));
     }
-    let mut registry_bytes = Vec::new();
-    inputs.read(
-        &dirs,
-        2,
-        "templates.json".into(),
-        TABLE_BYTES,
-        Some(&mut registry_bytes),
-    )?;
-    let registry = crate::config::inspection::strict_json(&registry_bytes)?;
-    let registry = registry["templates"]
-        .as_array()
-        .context("Missing stock template registry")?;
+    let registry = inputs.template_registry(&dirs, 2)?;
     let mut page_rows = BTreeMap::new();
     let source_rows = layout["cPages"]
         .as_object_mut()
@@ -435,25 +521,9 @@ fn acquire(
             .context("Missing explicit original template assignment")?
             .to_owned();
         if !template_assets.contains_key(&template) {
-            ensure!(
-                template.len() < 128
-                    && template
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_ -".contains(&c)),
-                "Invalid stock template asset stem"
-            );
-            ensure!(
-                registry.iter().any(|entry| entry["filename"] == template),
-                "Unregistered stock template asset stem"
-            );
-            let retain = consume.is_some();
-            let svg = inputs.template_asset(&dirs, format!("{template}.svg"), retain)?;
-            let png = inputs.template_asset(&dirs, format!("{template}.png"), retain)?;
-            ensure!(
-                svg.is_some() || png.is_some(),
-                "Stock template assets absent"
-            );
-            template_assets.insert(template.clone(), TemplateInputs { svg, png });
+            let assets =
+                inputs.registered_template(&dirs, 2, &registry, &template, consume.is_some())?;
+            template_assets.insert(template.clone(), assets);
         }
         page_layout
             .as_object_mut()

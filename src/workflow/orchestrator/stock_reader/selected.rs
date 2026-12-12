@@ -367,16 +367,48 @@ fn receive<M: LLMEngine>(
     let provider = stock_memory(&reader, &policy)?;
     let preference = policy.config().personalization_snapshot()?;
     let captured = notebook.capture(&mut input)?;
-    let (mut input, opened, observation) = open_bound(
+    let (mut input, opened, mut observation) = open_bound(
         workflow, notebook, &policy, &reader, &token, &captured, input,
     )?;
-    let original = crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(
-        &captured.scene,
-        1872,
-    )?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
-    let png = png.into_inner();
+    let rendered = stock_source_png(&captured, policy.acquisition_deadline(), &mut || {
+        workflow.check_request_progress()
+    });
+    let (png, patterned_revision) = match rendered {
+        Ok(source) => source,
+        Err(error) => {
+            if captured.selection.template != "Blank" && opened.fresh {
+                let display = (|| {
+                    use crate::workflow::resident_source::SelectedFirstOutputTarget;
+                    workflow.check_request_progress()?;
+                    policy.require_acquisition_time()?;
+                    confirm_stock(notebook, &opened.selection, &mut input)?;
+                    SelectedFirstOutputTarget::for_stock(&opened.binding, &opened.selection)?;
+                    let scene = notebook.scene(&opened.selection)?;
+                    ensure!(
+                        revision(scene.as_deref()) == opened.binding.receipt().persisted_revision,
+                        "Selected stock source failure destination changed"
+                    );
+                    let target = StockOutputTarget {
+                        notebook,
+                        opened: &opened.selection,
+                        baseline: scene.as_deref(),
+                        inserted: true,
+                    };
+                    let _pin = pin_stock_feedback(&policy, &reader, opened.binding.selection())?;
+                    present_source_failure(workflow, &target, &mut input)
+                })();
+                if let Err(display) = display {
+                    log::debug!(
+                        "Selected stock Reader could not show saved-source failure: {display:#}"
+                    );
+                }
+            }
+            return Err(error);
+        }
+    };
+    if let Some(revision) = patterned_revision {
+        observation.content_revision = Some(revision);
+    }
     let (attempt, images) = prepare(
         workflow,
         ledger,
@@ -716,13 +748,21 @@ fn pin_stock_failure<'a>(
     failed: &FailureReply,
 ) -> Result<crate::storage::selection::SelectedEffectPin<'a>> {
     let (policy, reader) = attempt.selected_first_answer()?.first_output_admission()?;
+    pin_stock_feedback(policy, reader, &failed.selection)
+}
+
+fn pin_stock_feedback<'a>(
+    policy: &ReaderPreferences,
+    reader: &'a SelectedAdmission,
+    token: &SelectionToken,
+) -> Result<crate::storage::selection::SelectedEffectPin<'a>> {
     let mut reads = policy.reads(ReaderPhase::Result)?;
     let [catalog, preference] = policy.gates();
     SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
-        policy.verify_locked(store, reader, &failed.selection, &mut reads)?;
+        policy.verify_locked(store, reader, token, &mut reads)?;
         policy.require_result_time()?;
         reader.writer_store().pin_selected_effect(
-            &failed.selection,
+            token,
             Uuid::new_v4(),
             &[catalog.scope(), preference.scope()],
             &mut reads,
@@ -1002,6 +1042,7 @@ pub(crate) fn run_selected_stock_fixture(
             .map_err(|error| anyhow::anyhow!("fixture reused target: {error:?}"))?,
             session: "fixture-stock-reopened-session".into(),
             visit: "fixture-stock-reopened-visit".into(),
+            template: "Blank".into(),
         }
     };
     let scene = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
