@@ -92,6 +92,13 @@ impl HistoricalPageAssociation {
             feature = "installed-resident-output"
         )) && self.receipt.evidence_origin == "installed-native-guarded-v1"
     }
+
+    pub(crate) fn uses_bound_followup_source(&self) -> bool {
+        cfg!(all(
+            target_os = "linux",
+            feature = "installed-resident-output"
+        )) && super::settlement::installed_reader_origin(&self.receipt.evidence_origin)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

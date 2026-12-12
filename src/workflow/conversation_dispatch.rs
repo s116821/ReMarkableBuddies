@@ -415,7 +415,7 @@ impl<'a> Dispatch<'a> {
                 &budget,
                 count,
             )?;
-            let installed_binding = page_binding.filter(|page| page.uses_installed_reader_source());
+            let installed_binding = page_binding.filter(|page| page.uses_bound_followup_source());
             Ok((preference, installed_binding, context))
         })();
         let (submission, prepared) = match input {
@@ -474,7 +474,7 @@ impl<'a> Dispatch<'a> {
                 None
             };
             let memory_document = match &bound_page {
-                Some(page) if page.resident_captures.is_empty() => None,
+                Some(page) if page.resident_captures.is_empty() && page.sources.is_empty() => None,
                 _ => Some(admitted.source.document),
             };
             crate::conversation::receiving::answer::follow_up(

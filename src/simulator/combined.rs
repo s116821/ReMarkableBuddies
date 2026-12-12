@@ -112,7 +112,14 @@ fn seed_image(
     tone: u8,
 ) -> Result<(Uuid, String)> {
     let png = fixture_png(tone)?;
-    seed_image_bytes(ledger, conversation, source, png, u32::from(tone))
+    seed_image_bytes(
+        ledger,
+        conversation,
+        source,
+        png,
+        "overview",
+        u32::from(tone),
+    )
 }
 
 fn seed_image_bytes(
@@ -120,6 +127,7 @@ fn seed_image_bytes(
     conversation: Uuid,
     source: &SourceObservation,
     png: Vec<u8>,
+    purpose: &str,
     ordinal: u32,
 ) -> Result<(Uuid, String)> {
     use image::GenericImageView;
@@ -158,7 +166,7 @@ fn seed_image_bytes(
             observation: source.clone(),
             width,
             height,
-            purpose: "overview".into(),
+            purpose: purpose.into(),
             ordinal,
             parent: None,
             parent_dimensions: None,
@@ -1820,6 +1828,115 @@ fn typed_reader_uses_the_corrected_target_on_its_bound_source_page() -> Result<(
     assert_eq!(followup["target_uses"][0]["action"], "inherit");
     assert!(followup["target_uses"][0]["about"].is_null());
     assert_eq!(images, attached);
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn stock_typed_followup_keeps_the_chat_and_only_the_latest_left_page_image() -> Result<()> {
+    use crate::conversation::{BindingAcquisition, BindingReceipt, ExpectedHeads};
+    use crate::device::stock_reader::PROCEDURE;
+
+    let files = SimulatorLedger::new();
+    let ledger = files.open()?;
+    let conversation = Uuid::new_v4();
+    ledger.create(conversation, Uuid::new_v4(), 1)?;
+    let source = SourceObservation {
+        capability_revision: PROCEDURE.into(),
+        evidence_procedure: PROCEDURE.into(),
+        content_revision: Some("11".repeat(32)),
+        order_revision: Some("22".repeat(32)),
+        ..fixture_source(Uuid::new_v4())
+    };
+    let buddy = Uuid::new_v4();
+    let operation = Uuid::new_v4();
+    let root = || ledger.expected(Namespace::Conversation, conversation);
+    ledger.bind(
+        operation,
+        root()?,
+        ExpectedHeads::default(),
+        BindingReceipt {
+            operation,
+            conversation,
+            request_fingerprint: "typed-stock-follow-up".into(),
+            adapter_fingerprint: "33".repeat(32),
+            source: source.clone(),
+            intended_target: Some(buddy),
+            observed_document: source.document,
+            observed_page: buddy,
+            expected_order: vec![source.page],
+            observed_order: vec![source.page, buddy],
+            persisted_revision: "saved".into(),
+            observed_ms: 1,
+            evidence_origin: PROCEDURE.into(),
+            acquisition: BindingAcquisition::Inserted,
+        },
+    )?;
+    let save = |page: &SourceObservation, tone: u8| -> Result<(Uuid, String)> {
+        let mut png = Cursor::new(Vec::new());
+        image::GrayImage::from_pixel(1404, 1872, image::Luma([tone]))
+            .write_to(&mut png, image::ImageFormat::Png)?;
+        let updated = SourceObservation {
+            content_revision: Some(digest(png.get_ref())),
+            ..page.clone()
+        };
+        seed_image_bytes(
+            &ledger,
+            conversation,
+            &updated,
+            png.into_inner(),
+            "reader-saved-source",
+            0,
+        )
+    };
+    save(&source, 41)?;
+    let (latest_id, latest_image) = save(&source, 97)?;
+    save(
+        &SourceObservation {
+            page: Uuid::new_v4(),
+            ..source.clone()
+        },
+        123,
+    )?;
+    let earlier = scope(&ledger, conversation, &source)?;
+    ledger.append(
+        Uuid::new_v4(),
+        earlier.root.clone(),
+        Turn {
+            role: Role::Assistant,
+            outcome: Outcome::Generated,
+            ..typed_question(&earlier, "4")
+        },
+        vec![],
+    )?;
+    let visit = SourceObservation {
+        page: buddy,
+        ..source
+    };
+    let next = scope(&ledger, conversation, &visit)?;
+    let submitted = submit_typed_question(&ledger, &next, "double that")?;
+    let mut model = Model {
+        replies: ["8".into()].into(),
+        ..Default::default()
+    };
+    Dispatch::local(&Config::default(), &ledger)?.reader_submitted(
+        &ledger,
+        &mut model,
+        submitted,
+        None,
+        &next,
+        &mut || Ok(visit.clone()),
+    )?;
+    let [(parts, images)] = model.seen.as_slice() else {
+        anyhow::bail!("expected one submission")
+    };
+    let payload: Value = serde_json::from_str(&parts[1])?;
+    assert_eq!(payload["request"], "double that");
+    assert_eq!(payload["history"].as_array().unwrap().len(), 4);
+    assert_eq!(payload["history"][3]["text"], "4");
+    assert_eq!(payload["history"][3]["role"], "assistant");
+    assert_eq!(images.as_slice(), [latest_image]);
+    assert_eq!(payload["historical_images"][0]["source"], json!(latest_id));
     Ok(())
 }
 

@@ -535,7 +535,7 @@ pub(super) fn source_media(record: &Record) -> Result<Vec<Media>> {
         _ => Err(ReceivingRefusal::OriginalUnavailable.into()),
     }
 }
-fn stock_captured_page_matches(
+pub(super) fn stock_captured_page_matches(
     image: &super::ImageUse,
     request: &Turn,
     binding: &BindingReceipt,
