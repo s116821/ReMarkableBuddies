@@ -116,8 +116,14 @@ impl Envelope {
                     && self.namespace == Namespace::Conversation
                     && self.kind == Kind::Value
                     && self.parents.is_empty()
-                    && self.media_descriptors.is_empty()
-                    && self.payload["record_kind"] == "receipt"),
+                    && self.payload["record_kind"] == "receipt"
+                    && match self.media_descriptors.as_slice() {
+                        [] => true,
+                        [overview] =>
+                            self.payload["record"]["marked_question"]["overview"]
+                                == serde_json::to_value(overview)?,
+                        _ => false,
+                    }),
             "unsupported domain schema version for namespace"
         );
         ensure!(
