@@ -1807,7 +1807,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
             input,
             source,
             data,
-            &source_digest,
+            Some(&source_digest),
             end,
             observation,
             |input, observation, claim| {
@@ -2256,6 +2256,18 @@ pub(in crate::workflow) mod saved_reader {
                 retry: false,
                 lost: false,
             })
+        }
+
+        /// The blank preset watches the notebook before stock assigns a new
+        /// page ID. Its caller rechecks the full saved baseline before typing.
+        pub(in crate::workflow) fn select_created_sibling(&mut self, path: &Path) -> Result<()> {
+            ensure!(
+                path != self.path.as_path() && path.parent() == self.path.parent(),
+                "New conversation scene is outside the watched notebook"
+            );
+            self.path = path.to_owned();
+            self.drain()?;
+            Ok(())
         }
 
         fn drain(&mut self) -> Result<bool> {
@@ -2844,7 +2856,14 @@ pub(in crate::workflow) mod saved_reader {
         let staged = notebook.join("atomic-save.tmp");
         let result = (|| {
             std::fs::write(&target, b"baseline")?;
-            let mut events = SceneEvents::new(target.clone())?;
+            let mut events = SceneEvents::new(neighbor.clone())?;
+            assert!(events
+                .select_created_sibling(&root.join("other.rm"))
+                .is_err());
+            // The first close of the newly created page precedes the write baseline.
+            std::fs::write(&target, b"new blank page")?;
+            events.select_created_sibling(&target)?;
+            assert!(!events.ready()?);
             std::fs::write(&neighbor, b"unrelated save")?;
             assert!(!events.ready()?);
             std::fs::write(&target, b"first save")?;

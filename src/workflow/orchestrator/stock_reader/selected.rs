@@ -52,7 +52,7 @@ pub(crate) fn run_selected_stock_reader(
     log::info!("RM2 selected stock notebook Reader ready");
     loop {
         let _run = crate::measurement::Run::new();
-        let released = workflow.wait_for_stock_reader()?;
+        let released = workflow.wait_for_stock_reader(false)?;
         let result = (|| {
             let (policy, token) = ReaderPreferences::open(
                 store.clone(),
