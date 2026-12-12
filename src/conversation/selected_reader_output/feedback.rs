@@ -5,6 +5,7 @@ pub(crate) struct FailureReply {
     pub(crate) selection: SelectionToken,
     pub(crate) question: Option<String>,
     pub(crate) reason: AttemptReason,
+    pub(crate) locally_owned_binding: bool,
 }
 
 pub(in crate::conversation) fn request_failure_records(
@@ -128,6 +129,10 @@ impl SelectedAdmission {
         );
         let (mut root, mut user) = (root.clone(), user.clone());
         let records = request_failure_records(store.actor_id, &mut root, &mut user, &reason)?;
+        let locally_owned_binding = matches!(
+            projection.head(Namespace::Conversation, binding),
+            Some((head, Some(Record::Binding(_)))) if head.actor_id == store.actor_id
+        );
         let question = user.text.clone();
         let root = pending::new_record(
             store.actor_id,
@@ -185,6 +190,7 @@ impl SelectedAdmission {
             selection: publication.token,
             question,
             reason,
+            locally_owned_binding,
         })
     }
 }

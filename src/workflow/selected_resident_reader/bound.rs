@@ -313,6 +313,7 @@ impl Opened {
                     selection,
                     question: None,
                     reason,
+                    locally_owned_binding: false,
                 },
             )
         })
