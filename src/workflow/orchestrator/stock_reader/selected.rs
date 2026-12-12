@@ -30,6 +30,7 @@ pub(crate) fn run_selected_stock_reader(
     startup_token: SelectionToken,
 ) -> Result<()> {
     verify_acquisition(&startup, &reader, &startup_token)?;
+    stock_memory(&reader, &startup)?;
     let effective = config::resolve(
         startup.config(),
         Overrides::default(),
@@ -99,6 +100,23 @@ struct Opened {
     binding: SelectedBindingCandidate,
     fresh: bool,
     history: Option<String>,
+}
+
+fn stock_memory(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+) -> Result<Option<Arc<dyn crate::memory::Provider>>> {
+    let config = &policy.config().memory;
+    if !config.enabled {
+        return Ok(None);
+    }
+    ensure!(
+        config.selection.is_some(),
+        "selected stock Reader requires selected memory configuration"
+    );
+    let memory = crate::memory::configured(reader.writer_store().clone(), config)?;
+    memory.require_selected_reader(reader)?;
+    Ok(Some(memory))
 }
 
 fn open_bound(
@@ -276,15 +294,7 @@ fn receive<M: LLMEngine>(
     mut input: RequestInput,
 ) -> Result<()> {
     let reader = workflow.selected_admission()?;
-    let provider = policy
-        .config()
-        .memory
-        .enabled
-        .then(|| crate::memory::configured(reader.writer_store().clone(), &policy.config().memory))
-        .transpose()?;
-    if let Some(provider) = &provider {
-        provider.require_selected_reader(&reader)?;
-    }
+    let provider = stock_memory(&reader, &policy)?;
     let preference = policy.config().personalization_snapshot()?;
     let captured = notebook.capture(&mut input)?;
     let (mut input, opened, observation) = open_bound(
@@ -638,9 +648,7 @@ pub(crate) fn run_selected_stock_fixture(
     let mut workflow = Workflow::selected_owned_reader_fixture(reader.clone());
     let source = receipt.source.clone();
     let preference = policy.config().personalization_snapshot()?;
-    let provider =
-        crate::memory::configured(reader.writer_store().clone(), &policy.config().memory)?;
-    provider.require_selected_reader(&reader)?;
+    let provider = stock_memory(&reader, &policy)?.context("fixture memory disabled")?;
     let binding = {
         let mut reads = policy.reads(ReaderPhase::Acquisition)?;
         let [catalog, preference] = policy.gates();
