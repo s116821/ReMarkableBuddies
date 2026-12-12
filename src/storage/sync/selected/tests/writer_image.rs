@@ -3304,8 +3304,9 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
 fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> Result<()> {
     use crate::{
         conversation::{
-            target::parse_candidate, BindingAcquisition, BindingReceipt, Mode, Outcome, Record,
-            Role, SelectedDomainProjection, SelectedReaderText, SelectedReaderWrite,
+            target::{geometry::Geometry, parse_candidate},
+            BindingAcquisition, BindingReceipt, Mode, Outcome, Record, Role,
+            SelectedDomainProjection, SelectedReaderText, SelectedReaderWrite,
             SelectedWriterPublication, SourceObservation,
         },
         device::stock_reader::PROCEDURE,
@@ -3506,6 +3507,7 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             root: draft.root,
             refine: None,
         };
+        let masks_before = Geometry::mask_derivations_for_test();
         let result = if let Some(target) = target {
             let input = WriterTargetRequest {
                 operation,
@@ -3556,6 +3558,11 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             )
         };
         let written = acknowledgment.written;
+        assert_eq!(
+            Geometry::mask_derivations_for_test() - masks_before,
+            usize::from(circled),
+            "derive one mask per circled request, including on the same source again"
+        );
         assert_eq!(
             (written.conversation, written.exchange, &written.outcome),
             (conversation, operation, &Outcome::Generated)

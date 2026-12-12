@@ -2,23 +2,48 @@
 use super::*;
 use target::{RecordRef, SourceTarget, TargetState, Understanding};
 
-pub(crate) struct RegionalImage {
-    pub(crate) target: Box<SourceTarget>,
-    pub(crate) reference: RecordRef,
+#[derive(PartialEq, Eq)]
+struct RegionalOrigin {
+    target: Box<SourceTarget>,
+    reference: RecordRef,
     state: IntentRecordRef,
-    pub(crate) document: Uuid,
-    pub(crate) png: Vec<u8>,
+    document: Uuid,
+}
+
+pub(crate) struct RegionalImage {
+    origin: RegionalOrigin,
+    png: Vec<u8>,
+    derived: Media,
 }
 impl RegionalImage {
+    pub(crate) fn target(&self) -> &SourceTarget {
+        &self.origin.target
+    }
+
+    pub(crate) fn reference(&self) -> &RecordRef {
+        &self.origin.reference
+    }
+
+    pub(crate) fn document(&self) -> Uuid {
+        self.origin.document
+    }
+
+    pub(crate) fn png(&self) -> &[u8] {
+        &self.png
+    }
+
+    pub(crate) fn derived(&self) -> &Media {
+        &self.derived
+    }
+
     pub(crate) fn admit(&self, region: target::RegionSource) -> Result<SelectedWriterSource> {
         region.validate()?;
         ensure!(
-            region.target == self.reference
-                && region.original == self.target.source.original
-                && region.derived.sha256 == digest(&self.png)
-                && region.derived.bytes == self.png.len() as u64
-                && region.dimensions == self.target.source.dimensions
-                && region.about == self.target.candidate.about()?,
+            &region.target == self.reference()
+                && region.original == self.target().source.original
+                && &region.derived == self.derived()
+                && region.dimensions == self.target().source.dimensions
+                && region.about == self.target().candidate.about()?,
             "regional admitted source differs"
         );
         Ok(SelectedWriterSource::GenerateRegion {
@@ -37,23 +62,13 @@ impl RegionalImage {
             bail!("fresh source variant")
         };
         ensure!(
-            regional.region.target == self.reference
+            &regional.region.target == self.reference()
                 && regional.region.turn == user.record_id
-                && user.record_id == self.target.introduced_by,
+                && user.record_id == self.target().introduced_by,
             "fresh region user differs"
         );
         regional.fresh_user = Some(user);
         Ok(SelectedWriterSource::GenerateRegion { regional })
-    }
-    pub(crate) fn matches(&self, other: &Self) -> Result<()> {
-        ensure!(
-            self.reference == other.reference
-                && self.state == other.state
-                && self.document == other.document
-                && self.png == other.png,
-            "regional Writer target/source changed"
-        );
-        Ok(())
     }
 }
 impl SelectedAdmission {
@@ -66,6 +81,64 @@ impl SelectedAdmission {
         reads: &mut SelectedReadBudget,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<RegionalImage> {
+        let (origin, original) = self.selected_writer_region_source_locked(
+            store, accepted, root_ref, reference, reads, progress,
+        )?;
+        let png = origin
+            .target
+            .candidate
+            .geometry
+            .as_ref()
+            .context("regional geometry absent")?
+            .mask_png(&original, origin.target.source.dimensions, progress)?;
+        let derived = Media {
+            sha256: digest(&png),
+            bytes: png.len() as u64,
+            media_type: "image/png".into(),
+        };
+        Ok(RegionalImage {
+            origin,
+            png,
+            derived,
+        })
+    }
+
+    pub(crate) fn check_selected_writer_region_locked(
+        &self,
+        store: &Store,
+        accepted: &SelectionToken,
+        root_ref: &IntentRecordRef,
+        image: &RegionalImage,
+        reads: &mut SelectedReadBudget,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        // The normal snapshot and media readers still verify accepted objects,
+        // including the derived object once it belongs to the selected closure.
+        // Exact origin equality permits reusing the private deterministic mask.
+        let (origin, _) = self.selected_writer_region_source_locked(
+            store,
+            accepted,
+            root_ref,
+            image.reference(),
+            reads,
+            progress,
+        )?;
+        ensure!(
+            origin == image.origin,
+            "regional Writer target/source changed"
+        );
+        Ok(())
+    }
+
+    fn selected_writer_region_source_locked(
+        &self,
+        store: &Store,
+        accepted: &SelectionToken,
+        root_ref: &IntentRecordRef,
+        reference: &RecordRef,
+        reads: &mut SelectedReadBudget,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(RegionalOrigin, Vec<u8>)> {
         ensure!(
             std::ptr::eq(store, self.writer_store().as_ref())
                 && store.source_target_generation()?.is_some()
@@ -175,19 +248,15 @@ impl SelectedAdmission {
             descriptor.dimensions[0],
             descriptor.dimensions[1],
         )?;
-        let png = target
-            .candidate
-            .geometry
-            .as_ref()
-            .context("regional geometry absent")?
-            .mask_png(&original, descriptor.dimensions, progress)?;
-        Ok(RegionalImage {
-            target,
-            reference: reference.clone(),
-            state,
-            document,
-            png,
-        })
+        Ok((
+            RegionalOrigin {
+                target,
+                reference: reference.clone(),
+                state,
+                document,
+            },
+            original,
+        ))
     }
 
     pub(crate) fn prepare_regional_writer_locked(
