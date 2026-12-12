@@ -16,26 +16,40 @@ pub(super) fn recognize(
     reader: &SelectedAdmission,
     notebook: &Notebook,
     opened: &Opened,
-    engine: &mut dyn LLMEngine,
+    (display, engine): (&mut Display<'_, '_>, &mut dyn LLMEngine),
     images: &[String],
 ) -> Result<submission::Routed> {
     let token = opened.binding.selection();
     let submitted = Cell::new(false);
     let interrupted = Cell::new(false);
     let runtime = RefCell::new(workflow);
+    let display = RefCell::new(display);
     let submit = |send: &mut dyn FnMut() -> Result<()>| {
-        let mut reads = policy.reads(ReaderPhase::Submission)?;
-        let [catalog, preferences] = policy.gates();
-        SelectedAdmission::with_gates(&[reader, catalog, preferences], |store| {
-            policy.verify_locked(store, reader, token, &mut reads)?;
-            policy.require_acquisition_time()?;
-            notebook.check_session(&opened.selection.session)?;
-            runtime.borrow_mut().check_request_progress()?;
-            policy.start_model_wait()?;
-            send()?;
-            submitted.set(true);
-            Ok(())
-        })
+        submit_before_heading(
+            || {
+                let mut reads = policy.reads(ReaderPhase::Submission)?;
+                let [catalog, preferences] = policy.gates();
+                SelectedAdmission::with_gates(&[reader, catalog, preferences], |store| {
+                    policy.verify_locked(store, reader, token, &mut reads)?;
+                    policy.require_acquisition_time()?;
+                    notebook.check_session(&opened.selection.session)?;
+                    runtime.borrow_mut().check_request_progress()?;
+                    policy.start_model_wait()?;
+                    send()?;
+                    submitted.set(true);
+                    Ok(())
+                })
+            },
+            || {
+                display.borrow_mut().start_heading(
+                    &mut runtime.borrow_mut(),
+                    &opened.binding,
+                    policy,
+                    reader,
+                    token,
+                );
+            },
+        )
     };
     stock_recognition_inputs(
         engine,
@@ -81,7 +95,7 @@ pub(super) fn draft(
     policy: &ReaderPreferences,
     notebook: &Notebook,
     opened: &Opened,
-    input: &mut RequestInput,
+    display: Display<'_, '_>,
     (observation, png, order): (&SourceObservation, Vec<u8>, Vec<Uuid>),
     engine: &mut impl LLMEngine,
     model: &str,
@@ -91,7 +105,6 @@ pub(super) fn draft(
     policy.require_unfenced_document()?;
     crate::writer::validate_request(&request)?;
     let page = selected_stock_page_number(observation, opened.binding.receipt(), &order)?;
-    let scene = notebook.scene(&opened.selection).ok();
     let token = opened.binding.selection();
     let operation = Uuid::new_v4();
     let [catalog, preferences] = policy.gates();
@@ -154,18 +167,24 @@ pub(super) fn draft(
         },
     );
     let workflow = runtime.into_inner();
-    let target = scene.as_ref().map(|scene| StockOutputTarget {
-        notebook,
-        opened: &opened.selection,
-        baseline: scene.as_deref(),
-        inserted: opened.fresh,
-    });
+    let Display {
+        target,
+        input,
+        heading,
+    } = display;
     let report = match report {
         Ok(report) if report.report.status == crate::writer::Status::Generated => report,
         report => {
-            if let Some(target) = &target {
+            if let Some(target) = target {
                 if let Err(error) = present_failure(
-                    workflow, reader, policy, opened, target, input, operation, &request,
+                    workflow,
+                    reader,
+                    policy,
+                    opened,
+                    target,
+                    (input, heading),
+                    operation,
+                    &request,
                 ) {
                     log::debug!(
                         "Selected stock Writer request retained without page feedback: {error:#}"
@@ -206,8 +225,8 @@ pub(super) fn draft(
         reader,
         policy,
         opened,
-        &target,
-        input,
+        target,
+        (input, heading),
         (publication.token, operation),
         (&request, &body, "Full draft saved in Buddy history.\n"),
     ) {
@@ -223,7 +242,7 @@ fn present_failure(
     policy: &ReaderPreferences,
     opened: &Opened,
     target: &StockOutputTarget<'_>,
-    input: &mut RequestInput,
+    (input, heading): (&mut RequestInput, EarlyStockHeading),
     operation: Uuid,
     request: &str,
 ) -> Result<()> {
@@ -263,7 +282,7 @@ fn present_failure(
         policy,
         opened,
         target,
-        input,
+        (input, heading),
         (token, operation),
         (request, message, &notice),
     )
@@ -276,7 +295,7 @@ fn present(
     policy: &ReaderPreferences,
     opened: &Opened,
     target: &StockOutputTarget<'_>,
-    input: &mut RequestInput,
+    (input, heading): (&mut RequestInput, EarlyStockHeading),
     (token, operation): (SelectionToken, Uuid),
     (request, body, notice): (&str, &str, &str),
 ) -> Result<()> {
@@ -302,16 +321,19 @@ fn present(
                 .context("selected stock Writer scene absent")?,
         )?;
     }
-    let full = stock_page_text(target.inserted, &format_exchange(request, body));
-    let (mut output, notice) = StockWrite::prepare_reader(
+    let full = stock_page_text(
+        target.inserted && heading.is_none(),
+        &format_exchange(request, body),
+    );
+    let (mut output, notice, before) = StockWrite::prepare_result(
         target,
+        workflow,
         input,
-        target.inserted,
+        previous.as_ref(),
+        heading,
         ResidentOutputText::WriterSourceDraft(notice),
+        policy.deadline(),
     )?;
-    if let Some(previous) = previous.as_ref() {
-        output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
-    }
     let text = if output.check_text(&full).is_ok() {
         full
     } else {
@@ -334,7 +356,7 @@ fn present(
         },
     )?;
     confirm_stock(target.notebook, target.opened, input)?;
-    output.write(workflow, target, input, &text, target.revision().as_deref())?;
+    output.write(workflow, target, input, &text, before.as_deref())?;
     drop(pin);
     output.wait_for_text(
         target,
