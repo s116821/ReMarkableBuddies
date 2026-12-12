@@ -118,8 +118,13 @@ impl SelectedAdmission {
             bail!("selected failure request differs");
         };
         ensure!(
-            root.binding == Some(binding) && user.outcome == Outcome::Interpreted,
-            "selected failure requires the original interpreted question"
+            root.binding == Some(binding)
+                && (user.outcome == Outcome::Interpreted
+                    || (receipt.evidence_origin == settlement::STOCK_READER_ORIGIN
+                        && user.outcome == Outcome::Prepared
+                        && user.text.is_none()
+                        && reason != AttemptReason::UnclearRequest)),
+            "selected failure requires the original admitted request"
         );
         let (mut root, mut user) = (root.clone(), user.clone());
         let records = request_failure_records(store.actor_id, &mut root, &mut user, &reason)?;

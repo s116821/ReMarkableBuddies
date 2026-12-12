@@ -588,15 +588,15 @@ fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<BoundAnalysis> {
 }
 
 fn stock_recognition<M: LLMEngine>(response: &str) -> Result<AnalysisResult> {
-    let unclear = || RequestFailure(AttemptReason::UnclearRequest);
-    let mut reading = Orchestrator::<M>::parse_analysis_response(response).ok_or_else(unclear)?;
-    let split = Orchestrator::<M>::analysis_separator(response).ok_or_else(unclear)?;
+    let invalid = || RequestFailure(AttemptReason::RequestFailed);
+    let mut reading = Orchestrator::<M>::parse_analysis_response(response).ok_or_else(invalid)?;
+    let split = Orchestrator::<M>::analysis_separator(response).ok_or_else(invalid)?;
     let intent = super::super::reader_intent::parse_ordinary_pdf_header(&response[..split])
-        .map_err(|_| unclear())?;
+        .map_err(|_| invalid())?;
     if intent.question() != reading.question {
-        return Err(unclear().into());
+        return Err(invalid().into());
     }
-    reading.about = Some(reading.source_target_about()?);
+    reading.about = Some(reading.source_target_about().map_err(|_| invalid())?);
     Ok(reading)
 }
 
