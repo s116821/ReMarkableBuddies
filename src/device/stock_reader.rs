@@ -120,6 +120,19 @@ impl Notebook {
         Ok(selection)
     }
 
+    pub(crate) fn check_session(&self, session: &str) -> Result<()> {
+        ensure!(
+            native_page::session_matches(Path::new("/proc"), session)?,
+            "Stock session changed"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn saved_page_table(&self, selection: &Selection) -> Result<Vec<u8>> {
+        let path = self.root.join(format!("{}.content", selection.document()));
+        regular(&path, 1024 * 1024)
+    }
+
     fn saved_selection(&self, session: String) -> Result<Selection> {
         let saved = native_page::observed_navigation(&self.root, &self.settings, session)?;
         let meta = self.root.join(format!("{}.metadata", saved.owner.document));
@@ -206,7 +219,7 @@ impl Notebook {
             captured,
             input,
             data,
-            target,
+            (target, None),
             deadline,
             progress,
             &mut |_| Ok(()),
@@ -219,7 +232,7 @@ impl Notebook {
         captured: &CapturedSource,
         input: RequestInput,
         data: &Path,
-        target: Option<SdkUuid>,
+        (target, after_deleted): (Option<SdkUuid>, Option<Uuid>),
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
         before_handoff: &mut dyn FnMut(Uuid) -> Result<()>,
@@ -278,7 +291,7 @@ impl Notebook {
                 input,
                 StockAppendSource {
                     facts: &source.facts,
-                    after_deleted: None,
+                    after_deleted,
                     operation: Some(operation),
                 },
                 data,

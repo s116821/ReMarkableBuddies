@@ -937,12 +937,7 @@ fn main() -> Result<()> {
     info!("Initialization complete; starting main loop");
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     if args.stock_notebook_reader {
-        let local = dispatch.as_ref().filter(|_| {
-            saved_stock_config
-                .as_ref()
-                .is_some_and(|saved| saved.reader.selection.is_none())
-        });
-        return orchestrator.run_stock_notebook_reader(&config, local);
+        return orchestrator.run_stock_notebook_reader(&config, dispatch.as_ref());
     }
     match dispatch {
         None => orchestrator.run_reader_loop(&config),

@@ -193,6 +193,8 @@ pub(in crate::workflow) struct Selected {
     bound_question: Option<String>,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     stock: bool,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    stock_awaiting_page: bool,
     #[cfg(any(target_os = "linux", test))]
     handwriting: Option<crate::handwriting::ConfirmedContext>,
     #[cfg(target_os = "linux")]
@@ -259,6 +261,8 @@ impl Selected {
             bound_question: None,
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             stock: false,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            stock_awaiting_page: false,
             #[cfg(any(target_os = "linux", test))]
             handwriting: None,
             #[cfg(target_os = "linux")]
@@ -1314,6 +1318,16 @@ impl Selected {
         self.write_candidate(text, generated, memory, None, None)
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn defer_stock_answer(&mut self) -> Result<()> {
+        anyhow::ensure!(
+            self.stock && self.generation.is_none(),
+            "stock answer already prepared"
+        );
+        self.stock_awaiting_page = true;
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn write_researched(
         &mut self,
@@ -1403,8 +1417,18 @@ impl Selected {
                     updated_ms: now()?,
                     text: text.into(),
                     kind: if generated {
-                        SelectedReaderText::Generate {
-                            assistant: Uuid::new_v4(),
+                        let assistant = Uuid::new_v4();
+                        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                        let stock_deferred = self.stock_awaiting_page;
+                        #[cfg(not(all(
+                            target_os = "linux",
+                            feature = "installed-resident-output"
+                        )))]
+                        let stock_deferred = false;
+                        if stock_deferred {
+                            SelectedReaderText::GenerateAwaitingStockPage { assistant }
+                        } else {
+                            SelectedReaderText::Generate { assistant }
                         }
                     } else if let Some(candidate) = candidate {
                         SelectedReaderText::InterpretTarget {

@@ -146,13 +146,14 @@ impl SelectedAdmission {
         if receipt.evidence_origin != origin
             || receipt.source.document != document
             || receipt.source.page != Uuid::from_bytes(*source.page().page.as_bytes())
-            || !receipt.matches_resident_placement(
-                receipt.source.page,
-                source
-                    .order()
-                    .iter()
-                    .map(|page| Uuid::from_bytes(*page.as_bytes())),
-            )
+            || (origin != crate::device::stock_reader::PROCEDURE
+                && !receipt.matches_resident_placement(
+                    receipt.source.page,
+                    source
+                        .order()
+                        .iter()
+                        .map(|page| Uuid::from_bytes(*page.as_bytes())),
+                ))
         {
             return Ok(None);
         }
@@ -270,6 +271,7 @@ impl SelectedAdmission {
         store: &crate::storage::Store,
         snapshot: SelectedSnapshot,
         receipt: BindingReceipt,
+        admitted_history: &[BindingReceipt],
         reads: &mut crate::storage::selection::SelectedReadBudget,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<SelectedBindingCandidate> {
@@ -280,7 +282,7 @@ impl SelectedAdmission {
                 && receipt.observed_order.last() == Some(&receipt.observed_page),
             "selected stock first page lacks verified append evidence"
         );
-        self.publish_inserted_page_locked(store, snapshot, receipt, &[], reads, check)
+        self.publish_inserted_page_locked(store, snapshot, receipt, admitted_history, reads, check)
     }
 
     fn publish_inserted_page_locked(

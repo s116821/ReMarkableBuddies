@@ -200,7 +200,14 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             .collect::<Vec<_>>();
         assert_eq!(generated.len(), usize::from(!stale));
         if let [reply] = generated.as_slice() {
-            assert_eq!(reply.outcome, Outcome::Generated);
+            assert_eq!(
+                reply.outcome,
+                Outcome::AwaitingPage {
+                    document,
+                    page: target,
+                    prewrite: None
+                }
+            );
             assert_eq!(reply.exchange, user.exchange);
             assert!(reply
                 .text

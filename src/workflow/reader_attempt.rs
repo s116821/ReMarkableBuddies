@@ -997,6 +997,14 @@ impl Attempt {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn defer_selected_stock_answer(&mut self) -> Result<()> {
+        self.selected
+            .as_mut()
+            .context("selected stock Reader admission absent")?
+            .defer_stock_answer()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(super) fn retained_source(&self) -> Uuid {
         self.evidence
     }

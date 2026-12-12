@@ -37,7 +37,8 @@ pub(super) fn records(
         SelectedReaderText::InterpretTarget { candidate } => {
             interpret(projection, request, written, actor, candidate)
         }
-        SelectedReaderText::Generate { .. } => {
+        SelectedReaderText::Generate { .. }
+        | SelectedReaderText::GenerateAwaitingStockPage { .. } => {
             let id = TargetUse::id(request.user.record_id);
             let Some((old, Some(Record::TargetUse(used)))) =
                 projection.head(Namespace::Conversation, id)
