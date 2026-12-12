@@ -292,28 +292,17 @@ impl<M: LLMEngine> Orchestrator<M> {
         let rendered = stock_source_png(&captured, deadline, &mut || {
             self.workflow.check_request_progress()
         });
-        let (png, patterned_revision) = match rendered {
-            Ok(source) => source,
-            Err(error) => {
-                if source.template != "Blank" && inserted && Instant::now() < deadline {
-                    self.workflow.check_request_progress()?;
-                    let target = StockOutputTarget {
-                        notebook,
-                        opened: &opened,
-                        baseline: initial_scene.as_deref(),
-                        inserted: true,
-                    };
-                    if let Err(display) =
-                        present_source_failure(&mut self.workflow, &target, &mut input)
-                    {
-                        log::debug!(
-                            "Stock Reader could not show saved-source failure: {display:#}"
-                        );
-                    }
-                }
-                return Err(error);
-            }
-        };
+        let (png, patterned_revision) = report_stock_source_failure(rendered, inserted, || {
+            ensure!(Instant::now() < deadline, "Stock Reader request expired");
+            self.workflow.check_request_progress()?;
+            let target = StockOutputTarget {
+                notebook,
+                opened: &opened,
+                baseline: initial_scene.as_deref(),
+                inserted: true,
+            };
+            present_source_failure(&mut self.workflow, &target, &mut input)
+        })?;
         if let Some(revision) = patterned_revision {
             source_observation.content_revision = Some(revision);
         }
@@ -856,6 +845,21 @@ fn stock_source_png(
     })
 }
 
+fn report_stock_source_failure<T>(
+    rendered: Result<T>,
+    inserted: bool,
+    show_failure: impl FnOnce() -> Result<()>,
+) -> Result<T> {
+    rendered.inspect_err(|_| {
+        if !inserted {
+            return;
+        }
+        if let Err(error) = show_failure() {
+            log::debug!("Stock Reader could not show saved-source failure: {error:#}");
+        }
+    })
+}
+
 fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, Option<Intent>)> {
     match stock_recognition::<M>(response) {
         Ok((reading, intent)) => Ok((BoundAnalysis::Answer(reading), Some(intent))),
@@ -1236,6 +1240,59 @@ fn write_stock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_blank_ink_render_failure_reports_on_the_new_conversation() -> Result<()> {
+        use crate::device::stock_reader::CapturedSource;
+        use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+        use remarkable_rm::Pen;
+
+        let page = PageKey {
+            document: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
+            page: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
+        };
+        let mut scene =
+            include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm").to_vec();
+        // Keep the published RM2 scene and change only the tagged pen value
+        // of its first fineliner stroke to the unapplied eraser tool.
+        let pen = [0x03, 0x14, Pen::FinelinerV2 as u8, 0, 0, 0, 0x24];
+        let start = scene
+            .windows(pen.len())
+            .position(|part| part == pen)
+            .context("fineliner missing from published scene")?
+            + 2;
+        scene[start..start + 4].copy_from_slice(&(Pen::Eraser as u32).to_le_bytes());
+        assert!(native_text::recognizes_ink_only(&scene)?);
+        let source = CapturedSource {
+            selection: Selection {
+                facts: ReaderFacts::new(page, vec![page.page])
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?,
+                session: "test".into(),
+                visit: "visit".into(),
+                template: "Blank".into(),
+            },
+            scene,
+        };
+        for fresh in [true, false] {
+            let mut shown = 0;
+            let result = stock_source_png(
+                &source,
+                Instant::now() + Duration::from_secs(5),
+                &mut || Ok(()),
+            );
+            let error = report_stock_source_failure(result, fresh, || {
+                shown += 1;
+                Ok(())
+            })
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "saved scene contains an unapplied eraser"
+            );
+            assert_eq!(shown, usize::from(fresh));
+        }
+        report_stock_source_failure(Ok(()), true, || panic!("successful render showed feedback"))
+    }
 
     #[test]
     fn blank_preset_can_retry_after_keyboard_setup_refuses_before_append() -> Result<()> {

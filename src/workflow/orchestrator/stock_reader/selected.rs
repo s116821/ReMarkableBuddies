@@ -350,39 +350,26 @@ fn receive<M: LLMEngine>(
     let rendered = stock_source_png(&captured, policy.acquisition_deadline(), &mut || {
         workflow.check_request_progress()
     });
-    let (png, patterned_revision) = match rendered {
-        Ok(source) => source,
-        Err(error) => {
-            if captured.selection.template != "Blank" && opened.fresh {
-                let display = (|| {
-                    use crate::workflow::resident_source::SelectedFirstOutputTarget;
-                    workflow.check_request_progress()?;
-                    policy.require_acquisition_time()?;
-                    confirm_stock(notebook, &opened.selection, &mut input)?;
-                    SelectedFirstOutputTarget::for_stock(&opened.binding, &opened.selection)?;
-                    let scene = notebook.scene(&opened.selection)?;
-                    ensure!(
-                        revision(scene.as_deref()) == opened.binding.receipt().persisted_revision,
-                        "Selected stock source failure destination changed"
-                    );
-                    let target = StockOutputTarget {
-                        notebook,
-                        opened: &opened.selection,
-                        baseline: scene.as_deref(),
-                        inserted: true,
-                    };
-                    let _pin = pin_stock_feedback(&policy, &reader, opened.binding.selection())?;
-                    present_source_failure(workflow, &target, &mut input)
-                })();
-                if let Err(display) = display {
-                    log::debug!(
-                        "Selected stock Reader could not show saved-source failure: {display:#}"
-                    );
-                }
-            }
-            return Err(error);
-        }
-    };
+    let (png, patterned_revision) = report_stock_source_failure(rendered, opened.fresh, || {
+        use crate::workflow::resident_source::SelectedFirstOutputTarget;
+        workflow.check_request_progress()?;
+        policy.require_acquisition_time()?;
+        confirm_stock(notebook, &opened.selection, &mut input)?;
+        SelectedFirstOutputTarget::for_stock(&opened.binding, &opened.selection)?;
+        let scene = notebook.scene(&opened.selection)?;
+        ensure!(
+            revision(scene.as_deref()) == opened.binding.receipt().persisted_revision,
+            "Selected stock source failure destination changed"
+        );
+        let target = StockOutputTarget {
+            notebook,
+            opened: &opened.selection,
+            baseline: scene.as_deref(),
+            inserted: true,
+        };
+        let _pin = pin_stock_feedback(&policy, &reader, opened.binding.selection())?;
+        present_source_failure(workflow, &target, &mut input)
+    })?;
     if let Some(revision) = patterned_revision {
         observation.content_revision = Some(revision);
     }
