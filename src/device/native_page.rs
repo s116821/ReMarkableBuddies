@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const META_LIMIT: usize = 1024 * 1024;
+pub(super) const META_LIMIT: usize = 1024 * 1024;
 
 fn bounded(path: &Path, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();

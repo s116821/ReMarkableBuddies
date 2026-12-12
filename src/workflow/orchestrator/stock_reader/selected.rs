@@ -1190,16 +1190,10 @@ fn finish_page(
             (deadline, &mut save_budget),
         )?,
     };
-    let (proof, procedure) = if target.inserted {
-        (
-            SelectedFirstOutputTarget::for_stock(binding, target.opened)?,
-            SAVE_PROCEDURE,
-        )
+    let proof = if target.inserted {
+        SelectedFirstOutputTarget::for_stock(binding, target.opened)?
     } else {
-        (
-            SelectedFirstOutputTarget::for_reused_stock(binding, target.opened, &before)?,
-            crate::conversation::STOCK_REUSED_READBACK,
-        )
+        SelectedFirstOutputTarget::for_reused_stock(binding, target.opened, &before)?
     };
     let (pin, pending) = if notice {
         (selected.pin_stock_answer_notice()?, None)
@@ -1226,34 +1220,23 @@ fn finish_page(
     };
     confirm_stock(target.notebook, target.opened, input)?;
     output.write(workflow, target, input, tail, Some(&before))?;
-    let saved = output.wait_for_text(
-        target,
-        previous.as_ref(),
-        &full,
-        deadline.min(Instant::now() + save_budget),
-        &mut || {
+    let end = deadline.min(Instant::now() + save_budget);
+    let Some(pending) = pending else {
+        output.wait_for_text(target, previous.as_ref(), &full, end, &mut || {
             workflow.check_request_progress()?;
             confirm_stock(target.notebook, target.opened, input)
-        },
-    )?;
-    confirm_stock(target.notebook, target.opened, input)?;
+        })?;
+        return confirm_stock(target.notebook, target.opened, input);
+    };
+    let saved =
+        output.wait_for_submitted_answer(target, previous.as_ref(), &full, end, &mut || {
+            workflow.check_request_progress()?;
+            target.notebook.check_session(&target.opened.session)
+        })?;
     // The live effect pin admits only the Pending operation. Settlement
     // rechecks the exact Pending token and original turn before its own commit.
     drop(pin);
-    let Some(pending) = pending else {
-        return Ok(());
-    };
-    pending.complete(SourceObservation {
-        document: target.opened.document(),
-        page: target.opened.page(),
-        session: target.opened.session.clone(),
-        visit: target.opened.visit.clone(),
-        content_revision: Some(saved),
-        order_revision: Some(digest(&serde_json::to_vec(&target.opened.order())?)),
-        capability_revision: PROCEDURE.into(),
-        evidence_procedure: procedure.into(),
-    })?;
-    Ok(())
+    pending.complete(saved)
 }
 
 fn wait_for_question(
@@ -1469,7 +1452,7 @@ pub(crate) fn run_selected_stock_fixture(
         drop(pin);
         let saved = SourceObservation {
             content_revision: Some(digest(b"modeled staged answer and old history")),
-            evidence_procedure: crate::conversation::STOCK_REUSED_READBACK.into(),
+            evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
             ..prewrite.source().clone()
         };
         let stale_visit = SourceObservation {

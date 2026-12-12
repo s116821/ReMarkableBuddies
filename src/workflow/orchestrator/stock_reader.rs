@@ -905,30 +905,22 @@ impl<M: LLMEngine> Orchestrator<M> {
             &text,
             before.as_deref(),
         )?;
-        let mut guard = || require_target(&mut self.workflow, notebook, &opened, &mut input);
-        let saved = output.wait_for_text(
+        let saved = output.wait_for_submitted_answer(
             &target,
             previous.as_ref(),
             &expected,
             Instant::now() + save_budget,
-            &mut guard,
+            &mut || {
+                self.workflow.check_request_progress()?;
+                notebook.check_session(&opened.session)
+            },
         )?;
-        guard()?;
         self.ledger.complete_saved_reader_output(
             &pending,
             binding.binding_revision(),
             &opened.session,
             PROCEDURE,
-            SourceObservation {
-                document: opened.document(),
-                page: opened.page(),
-                session: opened.session.clone(),
-                visit: opened.visit.clone(),
-                content_revision: Some(saved),
-                order_revision: Some(digest(&serde_json::to_vec(&opened.order())?)),
-                capability_revision: PROCEDURE.into(),
-                evidence_procedure: SAVE_PROCEDURE.into(),
-            },
+            saved,
             &stored_answer,
         )
     }
@@ -1293,6 +1285,7 @@ struct StockWrite {
     keyboard: Keyboard,
     path: PathBuf,
     watch: SceneEvents,
+    scene_owner: (u32, u32),
     cursor: StockCursor,
     heading: Option<(String, native_text::NativeText)>,
 }
@@ -1504,6 +1497,7 @@ impl StockWrite {
             keyboard,
             path,
             watch,
+            scene_owner: (0, 0),
             cursor: StockCursor::Body,
             heading: None,
         };
@@ -1595,12 +1589,59 @@ impl StockWrite {
         end: Instant,
         guard: &mut dyn FnMut() -> Result<()>,
     ) -> Result<String> {
+        self.wait_for_observation(end, guard, |output| {
+            output.observe_text(target, previous, expected)
+        })
+    }
+
+    /// Only after the last guarded keyboard write and its releases succeeded.
+    /// Read only the original scene and retain its original submission visit.
+    fn wait_for_submitted_answer(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        previous: Option<&native_text::NativeText>,
+        expected: &str,
+        end: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SourceObservation> {
+        let revision = self.wait_for_observation(end, progress, |output| {
+            let saved = output.observe_text(target, previous, expected)?;
+            let Some(revision) = saved else {
+                return Ok(None);
+            };
+            ensure!(
+                output.path == target.notebook.scene_path(target.opened)?,
+                "Submitted stock answer scene path differs"
+            );
+            target.notebook.check_saved_target(target.opened)?;
+            Ok(output.watch.stable()?.then_some(revision))
+        })?;
+        progress()?;
+        let opened = target.opened;
+        Ok(SourceObservation {
+            document: opened.document(),
+            page: opened.page(),
+            session: opened.session.clone(),
+            visit: opened.visit.clone(),
+            content_revision: Some(revision),
+            order_revision: Some(digest(&serde_json::to_vec(&opened.order())?)),
+            capability_revision: PROCEDURE.into(),
+            evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
+        })
+    }
+
+    fn wait_for_observation(
+        &mut self,
+        end: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+        mut observe: impl FnMut(&mut Self) -> Result<Option<String>>,
+    ) -> Result<String> {
         loop {
-            guard()?;
-            if let Some(revision) = self.observe_text(target, previous, expected)? {
+            progress()?;
+            if let Some(revision) = observe(self)? {
                 return Ok(revision);
             }
-            self.watch.wait_for_save(end, guard)?;
+            self.watch.wait_for_save(end, progress)?;
         }
     }
 
@@ -1616,7 +1657,7 @@ impl StockWrite {
         };
         let revision = read_revision(
             &self.path,
-            (0, 0),
+            self.scene_owner,
             baseline.as_deref(),
             previous,
             expected,
@@ -2100,6 +2141,156 @@ ANSWER: Deferred"#
             Ok(())
         })();
         run.and(std::fs::remove_dir_all(path).map_err(Into::into))
+    }
+
+    #[test]
+    fn submitted_stock_answer_is_verified_on_its_original_page_after_departure() -> Result<()> {
+        use serde_json::json;
+        use std::{fs, os::unix::fs::MetadataExt as _};
+
+        let root = std::env::temp_dir().join(format!("stock-save-departure-{}", Uuid::new_v4()));
+        fs::create_dir(&root)?;
+        let result = (|| {
+            let notebook = Notebook::fixture(root.clone());
+            let (a, b, question_page, answer_page) = (
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+            );
+            // Give B the same page ID to exercise the document boundary.
+            for (document, visit) in [(a, "1:2"), (b, "1:3")] {
+                fs::create_dir(root.join(document.to_string()))?;
+                fs::write(
+                    root.join(format!("{document}.metadata")),
+                    br#"{"type":"DocumentType","lastOpenedPage":1}"#,
+                )?;
+                fs::write(
+                    root.join(format!("{document}.content")),
+                    serde_json::to_vec(&json!({
+                        "fileType": "notebook", "orientation": "portrait", "zoomMode": "bestFit",
+                        "cPages": {
+                            "lastOpened": {"value": answer_page, "timestamp": visit},
+                            "pages": [
+                                {"id": question_page, "idx": {"value": "a"}, "template": {"value": "Blank"}},
+                                {"id": answer_page, "idx": {"value": "b"}, "template": {"value": "Blank"}}
+                            ]
+                        }
+                    }))?,
+                )?;
+            }
+            let foreground = |document| {
+                fs::write(
+                    root.join("xochitl.conf"),
+                    format!(
+                        "[General]
+LastOpen=@ByteArray({document})
+"
+                    ),
+                )
+            };
+            foreground(a)?;
+            let opened = notebook.saved_selection("17:2".into())?;
+            let target = StockOutputTarget {
+                notebook: &notebook,
+                opened: &opened,
+                baseline: None,
+                inserted: true,
+            };
+            let path = notebook.scene_path(&opened)?;
+            let metadata = fs::metadata(path.parent().context("fixture notebook absent")?)?;
+            let mut output = StockWrite {
+                keyboard: Keyboard::try_new(true, true)?,
+                watch: SceneEvents::new(path.clone())?,
+                path: path.clone(),
+                scene_owner: (metadata.uid(), metadata.gid()),
+                cursor: StockCursor::Body,
+                heading: None,
+            };
+
+            // This complete save also contains pen strokes. They may have
+            // arrived after the write on the formerly blank conversation page.
+            let answer = include_bytes!("../../../tests/fixtures/native-history/applied.rm");
+            let expected = native_text::read(answer)?.text();
+            foreground(b)?;
+            let other = notebook.saved_selection(opened.session.clone())?;
+            let other_path = notebook.scene_path(&other)?;
+            fs::write(&other_path, answer)?;
+            let mut original_guard =
+                || opened.require_same_visit(&notebook.saved_selection(opened.session.clone())?);
+            assert_eq!(
+                output
+                    .wait_for_text(
+                        &target,
+                        None,
+                        &expected,
+                        Instant::now(),
+                        &mut original_guard
+                    )
+                    .unwrap_err()
+                    .to_string(),
+                "Stock Reader destination changed"
+            );
+            assert!(
+                output
+                    .wait_for_submitted_answer(
+                        &target,
+                        None,
+                        &expected,
+                        Instant::now(),
+                        &mut || Ok(())
+                    )
+                    .is_err(),
+                "only B saved"
+            );
+
+            fs::write(&path, answer)?;
+            let saved = output.wait_for_submitted_answer(
+                &target,
+                None,
+                &expected,
+                Instant::now() + SAVE_BUDGET,
+                &mut || Ok(()),
+            )?;
+            assert_eq!((saved.document, saved.page), (a, answer_page));
+            assert_eq!(saved.visit, opened.visit);
+            assert_ne!(saved.visit, other.visit);
+            assert_eq!(
+                saved.evidence_procedure,
+                crate::conversation::STOCK_SUBMITTED_READBACK
+            );
+            assert_eq!(saved.content_revision, Some(digest(answer)));
+            assert!(fs::read(&path)? == answer.as_slice());
+
+            fs::write(&path, b"interrupted scene save")?;
+            assert!(output
+                .wait_for_submitted_answer(
+                    &target,
+                    None,
+                    &expected,
+                    Instant::now() + SAVE_BUDGET,
+                    &mut || Ok(()),
+                )
+                .is_err());
+            fs::write(&path, answer)?;
+            fs::write(
+                root.join(format!("{a}.metadata")),
+                br#"{"type":"DocumentType","deleted":true,"lastOpenedPage":1}"#,
+            )?;
+            assert!(output
+                .wait_for_submitted_answer(
+                    &target,
+                    None,
+                    &expected,
+                    Instant::now() + SAVE_BUDGET,
+                    &mut || Ok(()),
+                )
+                .is_err());
+            assert_eq!(notebook.saved_selection(opened.session.clone())?, other);
+            assert!(fs::read(&other_path)? == answer.as_slice());
+            Ok(())
+        })();
+        result.and(fs::remove_dir_all(root).map_err(Into::into))
     }
 
     #[test]
