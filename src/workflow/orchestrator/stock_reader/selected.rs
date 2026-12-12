@@ -25,6 +25,8 @@ use std::{cell::RefCell, path::Path, sync::Arc};
 
 mod save;
 mod writer;
+#[cfg(test)]
+pub(crate) mod writer_fixture;
 
 pub(crate) fn run_selected_stock_reader(
     store: Arc<Store>,

@@ -24,19 +24,14 @@ pub(super) fn stock_note(
     binding: &SelectedBindingCandidate,
     token: SelectionToken,
     draft: &SelectedWriterAcknowledgment,
-    notebook: &Notebook,
-    save: Save<'_>,
+    (notebook, save): (&Notebook, Save<'_>),
+    open_destination: impl FnOnce() -> crate::note_export::Result<ConfiguredDestination>,
 ) -> (SelectionToken, &'static str) {
     const UNVERIFIED: &str = "Draft saved. Export could not be verified.";
     if !policy.config().admits_writer(true) {
         return (token, "Draft saved. Note export is disabled.");
     }
-    let saved = policy.saved_config_revision();
-    let destination = match ConfiguredDestination::selected(
-        policy.config(),
-        Some(&saved),
-        Some(ledger.store()),
-    ) {
+    let destination = match open_destination() {
         Ok(destination) => destination,
         Err(_) => {
             return (

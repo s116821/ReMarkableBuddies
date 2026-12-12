@@ -15,7 +15,7 @@ use crate::{
         ExportControl, ExportObservation, ExportOwner, ExportPhase, ExportStatus,
     },
     storage::{selection::SelectionMutation, Fault},
-    workflow::selected_stock_note_fixture,
+    workflow::{selected_stock_note_fixture, stock_writer_fixture},
     writer::selected::{run_fresh_capture, run_fresh_stock_target, WriterTargetRequest},
 };
 
@@ -29,15 +29,15 @@ mod http;
 #[test]
 fn selected_stock_note_export_uses_only_the_original_verified_worker_winner() -> Result<()> {
     for superseded in [false, true] {
-        exercise(superseded, false, false, false)?;
+        exercise(superseded, false, false, Input::Page)?;
     }
-    exercise(false, true, false, false)
+    exercise(false, true, false, Input::Page)
 }
 
 #[test]
 fn selected_stock_configured_capacities_save_verifies_content_and_reopens_without_replay(
 ) -> Result<()> {
-    exercise(false, false, true, false)
+    exercise(false, false, true, Input::Page)
 }
 
 #[test]
@@ -46,11 +46,25 @@ fn selected_stock_circled_save_sends_the_masked_draft_and_respects_an_uncertain_
     assert!(selected_stock_note_fixture(
         r#"{"intent":"writer-export-circled","request":"Save a note about the circled part","separate_note":false,"target":null}"#,
     )?.is_none());
-    exercise(false, false, true, true)?;
-    exercise(false, true, false, true)
+    exercise(false, false, true, Input::Circled)?;
+    exercise(false, true, false, Input::Circled)
 }
 
-fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -> Result<()> {
+#[cfg(feature = "stock-pdf-qualification")]
+#[test]
+fn selected_stock_saves_the_captured_annotated_pdf_after_leaving_the_notebook() -> Result<()> {
+    exercise(false, false, false, Input::AnnotatedPdf)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Input {
+    Page,
+    Circled,
+    AnnotatedPdf,
+}
+
+fn exercise(superseded: bool, lose_ack: bool, capacities: bool, input: Input) -> Result<()> {
+    let circled = input == Input::Circled;
     use std::os::unix::fs::PermissionsExt;
     let fixture = WriterFixture::with_targets(false, circled);
     let fixture_store = &fixture.correction.a;
@@ -119,7 +133,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
     let conversation = Uuid::new_v4();
     let order = vec![source, target];
     let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
-    let observation = SourceObservation {
+    let mut observation = SourceObservation {
         document,
         page: source,
         session: "selected-stock-note-save".into(),
@@ -128,6 +142,18 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         order_revision: Some(digest(&serde_json::to_vec(&[source])?)),
         capability_revision: PROCEDURE.into(),
         evidence_procedure: PROCEDURE.into(),
+    };
+    let pdf = if input == Input::AnnotatedPdf {
+        let (notebook, capture, _) = stock_writer_fixture::capture(
+            &fixture.correction.storage.0.join("stock"),
+            &observation,
+            target,
+            stock_writer_fixture::PageFormat::Pdf,
+        )?;
+        observation.content_revision = Some(capture.revision()?);
+        Some((notebook, capture))
+    } else {
+        None
     };
     let receipt = BindingReceipt {
         operation: Uuid::new_v4(),
@@ -176,11 +202,15 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         order_revision: Some(digest(&serde_json::to_vec(&order)?)),
         ..observation
     };
-    let pixels =
-        crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    pixels.write_to(&mut png, image::ImageFormat::Png)?;
-    let png = png.into_inner();
+    let png = if let Some((_, capture)) = &pdf {
+        stock_writer_fixture::rendered_png(capture)?
+    } else {
+        let pixels =
+            crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png)?;
+        png.into_inner()
+    };
     let generate = |policy: &ReaderPreferences,
                     token: &SelectionToken,
                     operation: Uuid,
@@ -192,12 +222,10 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         else {
             anyhow::bail!("selected stock save lost the original page association");
         };
-        let mut revised_pixels = pixels.clone();
-        if revised {
-            revised_pixels.put_pixel(200, 400, image::Rgba([0, 0, 0, 255]));
-        }
-        let mut revision = std::io::Cursor::new(Vec::new());
         let original = if revised {
+            let mut revised_pixels = image::load_from_memory(&png)?.to_rgba8();
+            revised_pixels.put_pixel(200, 400, image::Rgba([0, 0, 0, 255]));
+            let mut revision = std::io::Cursor::new(Vec::new());
             revised_pixels.write_to(&mut revision, image::ImageFormat::Png)?;
             revision.into_inner()
         } else {
@@ -338,39 +366,6 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         }
     };
     let destination = open_destination(fixture_store)?;
-    let scope = || {
-        if circled {
-            SelectedNoteScope::Region { separate }
-        } else {
-            SelectedNoteScope::Page(correlation)
-        }
-    };
-    let journal = SelectedNoteExport::new(
-        &fixture.writer,
-        &policy,
-        &binding,
-        draft_token,
-        &acknowledgment,
-        (scope(), effect),
-    )?;
-    let correlation = journal.note().correlation;
-    let association = destination.association_id(conversation, correlation);
-    assert_eq!(destination.backend(), backend);
-    assert!(ledger
-        .export_association(conversation, association)?
-        .is_none());
-    assert!(api.state.lock().unwrap().requests.is_empty());
-    if circled {
-        assert!(journal.note().source_scope.starts_with(&format!(
-            "normalized-document:{document}:installed-region:{source}:"
-        )));
-    }
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
-    let owner = ExportOwner::acquire(&ledger).context("fixture exporter busy")?;
-    let (_cancel, canceled) = tokio::sync::watch::channel(false);
-    let mut observed = ExportObservation::default();
     let step_worker = |regional_prepared: Option<SelectionToken>| {
         std::thread::scope(|threads| {
             threads
@@ -411,6 +406,81 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         })
         .unwrap()
     };
+    if let Some((notebook, captured)) = pdf {
+        // Start the normal sync Worker on the export's prepared commit.
+        let (wake, commits) = std::sync::mpsc::sync_channel(1);
+        fixture_store.set_wake(Some(wake));
+        let scope = &fixture.scope;
+        let wait = policy.deadline().saturating_duration_since(Instant::now());
+        let message = std::thread::scope(|threads| {
+            let worker = threads.spawn(move || {
+                if commits.recv_timeout(wait).is_ok() {
+                    let prepared = fixture_store
+                        .selected_snapshot(scope, MAX_ITEMS)
+                        .unwrap()
+                        .expect("prepared stock export");
+                    step_worker(Some(prepared.token));
+                }
+            });
+            let (_, message) = stock_writer_fixture::save_page(
+                &ledger,
+                (&fixture.writer, &policy),
+                &binding,
+                draft_token,
+                &acknowledgment,
+                (&notebook, &captured),
+                destination,
+            );
+            fixture_store.set_wake(None);
+            worker.join().expect("fixture Worker panicked");
+            message
+        });
+        assert_eq!(message, "Saved to your configured note destination.");
+        assert_eq!(api.count("POST"), 1);
+        let state = api.state.lock().unwrap();
+        assert!(state
+            .notes
+            .values()
+            .next()
+            .context("destination note absent")?["content"]
+            .as_str()
+            .context("destination note content absent")?
+            .contains("x = 7"));
+        return Ok(());
+    }
+    let scope = || {
+        if circled {
+            SelectedNoteScope::Region { separate }
+        } else {
+            SelectedNoteScope::Page(correlation)
+        }
+    };
+    let journal = SelectedNoteExport::new(
+        &fixture.writer,
+        &policy,
+        &binding,
+        draft_token,
+        &acknowledgment,
+        (scope(), effect),
+    )?;
+    let correlation = journal.note().correlation;
+    let association = destination.association_id(conversation, correlation);
+    assert_eq!(destination.backend(), backend);
+    assert!(ledger
+        .export_association(conversation, association)?
+        .is_none());
+    assert!(api.state.lock().unwrap().requests.is_empty());
+    if circled {
+        assert!(journal.note().source_scope.starts_with(&format!(
+            "normalized-document:{document}:installed-region:{source}:"
+        )));
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let owner = ExportOwner::acquire(&ledger).context("fixture exporter busy")?;
+    let (_cancel, canceled) = tokio::sync::watch::channel(false);
+    let mut observed = ExportObservation::default();
     let export = |journal: &SelectedNoteExport<'_>,
                   supersede: bool,
                   expect_write: bool,

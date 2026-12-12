@@ -325,8 +325,14 @@ pub(super) fn draft(
             &opened.binding,
             publication.token,
             &acknowledgment,
-            notebook,
-            save,
+            (notebook, save),
+            || {
+                crate::note_export::dispatch::ConfiguredDestination::selected(
+                    policy.config(),
+                    Some(&policy.saved_config_revision()),
+                    Some(ledger.store()),
+                )
+            },
         );
         (token, Some(message))
     } else {

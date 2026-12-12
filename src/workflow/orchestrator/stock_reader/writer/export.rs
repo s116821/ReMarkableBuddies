@@ -128,6 +128,7 @@ pub(in crate::workflow::orchestrator::stock_reader) fn export_stock_draft<M: LLM
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workflow::stock_writer_fixture::{capture, PageFormat};
     use crate::{
         conversation::target_source::tests::fixture,
         storage::Store,
@@ -136,13 +137,7 @@ mod tests {
             Workflow,
         },
     };
-    use std::{fs, path::Path, sync::Arc, time::Duration};
-
-    #[derive(Clone, Copy, PartialEq)]
-    enum PageFormat {
-        Notebook,
-        Pdf,
-    }
+    use std::{fs, sync::Arc, time::Duration};
 
     #[test]
     fn explicit_stock_save_exports_the_bound_page_draft_once_across_reopen() -> Result<()> {
@@ -164,67 +159,6 @@ mod tests {
     fn annotated_pdf_save_rechecks_the_captured_original_before_writing() -> Result<()> {
         exercise_stock_save(PageFormat::Pdf, false, true)?;
         exercise_stock_save(PageFormat::Pdf, true, true)
-    }
-
-    fn capture(
-        root: &Path,
-        source: &SourceObservation,
-        answer: Uuid,
-        format: PageFormat,
-    ) -> Result<(
-        Notebook,
-        crate::device::stock_reader::CapturedSource,
-        std::path::PathBuf,
-    )> {
-        use serde_json::json;
-        let document = source.document;
-        let page = source.page;
-        fs::create_dir_all(root.join(document.to_string()))?;
-        let notebook = Notebook::fixture(root.to_path_buf());
-        let settings = root.join("xochitl.conf");
-        fs::write(
-            &settings,
-            format!("[General]\nLastOpen=@ByteArray({document})\n"),
-        )?;
-        fs::write(
-            root.join(format!("{document}.metadata")),
-            br#"{"type":"DocumentType","lastOpenedPage":0}"#,
-        )?;
-        let path = root.join(format!("{document}.content"));
-        let mut content = json!({"fileType":"notebook","orientation":"portrait","zoomMode":"bestFit",
-            "cPages":{"lastOpened":{"value":page,"timestamp":"1:2"},
-                "pages":[{"id":page,"idx":{"value":"a"},"template":{"value":"Blank"}}]}});
-        let ink_path = root.join(format!("{document}/{page}.rm"));
-        fs::write(
-            &ink_path,
-            include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm"),
-        )?;
-        let changed_path = if format == PageFormat::Pdf {
-            content["fileType"] = json!("pdf");
-            content["cPages"]["original"] = json!({"value":2});
-            content["cPages"]["pages"][0]["redir"] = json!({"value":1});
-            let pdf_path = root.join(format!("{document}.pdf"));
-            fs::write(
-                &pdf_path,
-                include_bytes!("../../../../../tests/fixtures/stock-pdf/page-turn.pdf"),
-            )?;
-            pdf_path
-        } else {
-            ink_path
-        };
-        fs::write(&path, serde_json::to_vec(&content)?)?;
-        let captured = notebook.read_saved_capture("17:2")?;
-        // The real save happens after the conversation page has been inserted.
-        content["cPages"]["pages"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"id":answer,"idx":{"value":"b"},"template":{"value":"Blank"}}));
-        fs::write(&path, serde_json::to_vec(&content)?)?;
-        fs::write(
-            settings,
-            format!("[General]\nLastOpen=@ByteArray({})\n", Uuid::new_v4()),
-        )?;
-        Ok((notebook, captured, changed_path))
     }
 
     fn exercise_stock_save(

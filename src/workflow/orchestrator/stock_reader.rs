@@ -44,9 +44,9 @@ mod submission;
 mod typed;
 mod writer;
 mod writer_display;
-#[cfg(test)]
-pub(crate) use selected::run_selected_stock_fixture;
 pub(crate) use selected::run_selected_stock_reader;
+#[cfg(test)]
+pub(crate) use selected::{run_selected_stock_fixture, writer_fixture as stock_writer_fixture};
 #[cfg(test)]
 pub(crate) use submission::selected_stock_note_fixture;
 
