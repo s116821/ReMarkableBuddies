@@ -475,14 +475,22 @@ fn answer<M: LLMEngine>(
     let BoundAnalysis::Answer(reading) = interpretation else {
         return clarify(workflow, notebook, &opened, input, &attempt);
     };
-    let initial = notebook.scene(&opened.selection)?;
+    let display_scene = opened
+        .fresh
+        .then(|| notebook.scene(&opened.selection))
+        .transpose()
+        .inspect_err(|error| {
+            log::debug!("Selected stock presentation scene unavailable: {error:#}")
+        })
+        .ok()
+        .flatten();
     let target = StockOutputTarget {
         notebook,
         opened: &opened.selection,
-        baseline: initial.as_deref(),
+        baseline: display_scene.as_ref().and_then(|scene| scene.as_deref()),
         inserted: opened.fresh,
     };
-    let staged = if opened.fresh {
+    let staged = if display_scene.is_some() {
         stage_question(
             workflow,
             &target,
