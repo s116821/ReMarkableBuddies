@@ -123,7 +123,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 personalization: &self.personalization,
                 model_profile,
                 owner: &owner,
-                deadline,
+                limits: writer::target::StageLimits::with_reserves(deadline),
                 accepted: Some(&user),
                 installed_region: region.as_ref(),
             },

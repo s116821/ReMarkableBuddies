@@ -977,7 +977,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                 personalization: &self.personalization,
                 model_profile,
                 owner: &owner,
-                deadline: std::time::Instant::now() + std::time::Duration::from_secs(300),
+                limits: writer::target::StageLimits::with_reserves(
+                    std::time::Instant::now() + std::time::Duration::from_secs(300),
+                ),
                 accepted: None,
                 installed_region: None,
             },

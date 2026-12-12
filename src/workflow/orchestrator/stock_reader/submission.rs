@@ -1,18 +1,24 @@
 use super::super::source_recognition::{parse_source_submission, SourceIntent};
 use super::{AttemptReason, RequestFailure};
+use crate::conversation::target::Candidate;
 use anyhow::Result;
+
+pub(super) enum NoteAction {
+    Page,
+    Circled(Candidate),
+    Clarify(&'static str),
+}
 
 pub(super) enum Routed {
     Reader(String),
     Note {
         request: String,
         guidance: Option<String>,
-        draft_current_page: bool,
+        action: NoteAction,
     },
 }
 
 /// Interpret the one recognition response on the shared stock entry.
-/// An explicit export or region selection must never become a whole-page draft.
 pub(super) fn parse(reply: &str) -> Result<Routed> {
     let unclear = || RequestFailure(AttemptReason::UnclearRequest);
     if reply.len() > 8192 {
@@ -23,23 +29,23 @@ pub(super) fn parse(reply: &str) -> Result<Routed> {
         SourceIntent::Reader {
             reading: Some(reading),
         } if !reading.trim().is_empty() => Ok(Routed::Reader(reading)),
-        SourceIntent::WriterCurrentPage { request } => {
-            crate::writer::validate_request(&request).map_err(|_| unclear())?;
-            Ok(Routed::Note {
-                request,
-                guidance,
-                draft_current_page: true,
-            })
-        }
+        SourceIntent::WriterCurrentPage { request } => Ok(Routed::Note {
+            request, guidance, action: NoteAction::Page,
+        }),
+        SourceIntent::WriterCircled { request, target } => Ok(Routed::Note {
+            request, guidance, action: NoteAction::Circled(target),
+        }),
+        SourceIntent::MissingCircledTarget { request } => Ok(Routed::Note {
+            request,
+            guidance: None,
+            action: NoteAction::Clarify("I couldn't tell which part to use. Circle the part you want in the note and try again."),
+        }),
         other => match other.writer_exchange() {
-            Some((request, _)) => {
-                crate::writer::validate_request(request).map_err(|_| unclear())?;
-                Ok(Routed::Note {
-                    request: request.to_owned(),
-                    guidance: None,
-                    draft_current_page: false,
-                })
-            }
+            Some((request, _)) => Ok(Routed::Note {
+                request: request.to_owned(),
+                guidance: None,
+                action: NoteAction::Clarify("That note action isn't available here yet."),
+            }),
             None => Err(unclear().into()),
         },
     }
@@ -55,7 +61,7 @@ mod tests {
             r#"{"intent":"writer-current-page","request":"Make a note from this page.","guidance":{"marker":"inscribed-triangle","origin":"handwriting","text":"Keep the equations."}}"#,
         )?;
         assert!(
-            matches!(draft, Routed::Note { request, guidance: Some(guidance), draft_current_page: true }
+            matches!(draft, Routed::Note { request, guidance: Some(guidance), action: NoteAction::Page }
             if request == "Make a note from this page." && guidance == "Keep the equations.")
         );
         assert!(matches!(
@@ -63,14 +69,14 @@ mod tests {
                 r#"{"intent":"writer-export-current-page","request":"Save a note from this page.","separate_note":false}"#
             )?,
             Routed::Note {
-                draft_current_page: false,
+                action: NoteAction::Clarify(_),
                 ..
             }
         ));
         assert!(matches!(
             parse(r#"{"intent":"writer-whole-notebook","request":"Summarize all pages."}"#)?,
             Routed::Note {
-                draft_current_page: false,
+                action: NoteAction::Clarify(_),
                 ..
             }
         ));
@@ -78,6 +84,55 @@ mod tests {
             matches!(parse(r#"{"intent":"reader","reading":"handwritten question"}"#)?, Routed::Reader(reading) if reading == "handwritten question")
         );
         assert!(parse(r#"{"intent":"reader"}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn circled_note_keeps_one_outline_or_asks_for_clarification() -> Result<()> {
+        use serde_json::json;
+        let wording = "Make a note about only the circled part.";
+        let polygon = json!([
+            [100000, 100000],
+            [600000, 100000],
+            [600000, 900000],
+            [100000, 900000]
+        ]);
+        let mut reply = json!({
+            "intent": "writer-circled",
+            "request": wording,
+            "target": { "subject": "bridge diagram", "geometry": { "components": [&polygon] },
+                        "understanding": { "status": "interpreted" } },
+            "guidance": { "marker": "inscribed-triangle", "origin": "handwriting", "text": "Keep the labels." }
+        });
+        assert!(matches!(parse(&reply.to_string())?,
+            Routed::Note { request, guidance: Some(guidance), action: NoteAction::Circled(outline) }
+            if request == wording && guidance == "Keep the labels." && outline.subject == "bridge diagram"
+        ));
+        reply["intent"] = json!("writer-export-circled");
+        reply["separate_note"] = json!(false);
+        assert!(matches!(
+            parse(&reply.to_string())?,
+            Routed::Note {
+                action: NoteAction::Clarify(_),
+                ..
+            }
+        ));
+        reply["intent"] = json!("writer-circled");
+        reply.as_object_mut().unwrap().remove("separate_note");
+        for components in [
+            json!([
+                &polygon,
+                [[710000, 100000], [950000, 200000], [710000, 800000]]
+            ]),
+            json!([[[0, 0], [1000000, 0], [1000000, 1000000], [0, 1000000]]]),
+        ] {
+            reply["target"]["geometry"]["components"] = components;
+            assert!(matches!(parse(&reply.to_string())?,
+                Routed::Note { request, guidance: None, action: NoteAction::Clarify(_) } if request == wording));
+        }
+        reply.as_object_mut().unwrap().remove("target");
+        assert!(matches!(parse(&reply.to_string())?,
+            Routed::Note { request, action: NoteAction::Clarify(_), .. } if request == wording));
         Ok(())
     }
 }

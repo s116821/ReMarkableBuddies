@@ -100,8 +100,56 @@ pub(in crate::workflow) fn parse_source_submission(
     let guidance = response
         .as_object_mut()
         .and_then(|object| object.remove("guidance"));
-    let intent: SourceIntent = serde_json::from_value(response)
-        .map_err(|_| anyhow::anyhow!("Source intent result unreadable"))?;
+    let mut intent = match SourceIntent::deserialize(&response) {
+        Ok(intent) => intent,
+        Err(_)
+            if response["intent"] == "writer-circled"
+                && response["target"].is_null()
+                && response.as_object().is_some_and(|fields| {
+                    fields
+                        .keys()
+                        .all(|key| matches!(key.as_str(), "intent" | "target" | "request"))
+                }) =>
+        {
+            let request = response["request"].as_str().unwrap_or_default();
+            writer::validate_request(request)?;
+            return Ok((
+                SourceIntent::MissingCircledTarget {
+                    request: request.into(),
+                },
+                None,
+            ));
+        }
+        Err(_) => anyhow::bail!("Source intent result unreadable"),
+    };
+    if let Some((request, _)) = intent.writer_exchange() {
+        writer::validate_request(request)?;
+    }
+    if let SourceIntent::WriterCircled { request, target }
+    | SourceIntent::WriterExportCircled {
+        request, target, ..
+    } = &mut intent
+    {
+        let outline = target.clone().canonicalize().ok().filter(|candidate| {
+            matches!(candidate.understanding, target::Understanding::Interpreted)
+                && candidate.geometry.as_ref().is_some_and(|geometry| {
+                    geometry.components.len() == 1
+                        && geometry.components[0]
+                            .iter()
+                            .flatten()
+                            .all(|edge| (1..target::geometry::SCALE).contains(edge))
+                })
+        });
+        let Some(outline) = outline else {
+            return Ok((
+                SourceIntent::MissingCircledTarget {
+                    request: request.clone(),
+                },
+                None,
+            ));
+        };
+        *target = outline;
+    }
     // Malformed optional guidance must not change the independent route or
     // make the rest of the page disappear from source.
     let guidance = if intent.admits_guidance() {
@@ -167,7 +215,7 @@ pub(super) fn routed_reader_prompt(destination: ExportDestination, instructions:
         r#"For a reading or research question, return {"intent":"reader","reading":"<Reader interpretation>"}."#,
     );
     format!(
-        "{routing}\nFor the Reader route only, follow the Reader instructions below and put the entire result in the JSON string reading, escaping line breaks as \\n. No text may follow the JSON object. Express all pixel coordinates in the 768 by 1024 full-page overview space.\n{instructions}"
+        "{routing}\nFor Writer outlines use the normalized full-page coordinates in the geometry contract above. For the Reader route only, follow the Reader instructions below and put the entire result in the JSON string reading, escaping line breaks as \\n. No text may follow the JSON object. Express Reader pixel coordinates in the 768 by 1024 full-page overview space.\n{instructions}"
     )
 }
 

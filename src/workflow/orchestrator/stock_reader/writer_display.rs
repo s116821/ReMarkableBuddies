@@ -77,15 +77,21 @@ fn display_text(
     markdown: &str,
     about: Option<&str>,
     notice: String,
-    can_type: impl FnOnce(&str) -> bool,
+    can_type: impl Fn(&str) -> bool,
 ) -> Result<String> {
     let draft = writer_draft_text(markdown, about)?;
     let exchange = stock_page_text(first, &format_exchange(request, draft));
-    Ok(if can_type(&exchange) {
-        exchange
-    } else {
-        notice
-    })
+    if can_type(&exchange) {
+        return Ok(exchange);
+    }
+    if let Some(about) = about {
+        let label = crate::conversation::target::about_display_text(about);
+        let short = stock_page_text(first, &format!("{label}\n\n{SAVED_NOTICE}"));
+        if can_type(&short) {
+            return Ok(short);
+        }
+    }
+    Ok(notice)
 }
 
 #[cfg(test)]
@@ -112,6 +118,18 @@ mod tests {
             };
             assert_eq!(show(request, markdown)?, format!("{prefix}{body}"));
             let long = format!("# Measurements\n\n{}", "x".repeat(KEYBOARD_MAX_CHARACTERS));
+            let about = "About: pressure gauge";
+            assert_eq!(
+                display_text(
+                    first,
+                    request,
+                    &long,
+                    Some(about),
+                    stock_page_text(first, SAVED_NOTICE),
+                    fits
+                )?,
+                format!("{prefix}{about}\n\n{SAVED_NOTICE}")
+            );
             for (question, note) in [
                 (request, long.as_str()),
                 (request, "# Note\n\n2 × 3"),

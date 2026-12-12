@@ -368,9 +368,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             .expected(Namespace::Conversation, conversation)?;
         // In combined mode one recognition call selects the module before it
         // saves a user turn. The Reader route already contains its reading.
-        let shared_reading = if let Some(dispatch) =
-            local.filter(|d| d.shared_source_writer_enabled())
-        {
+        let shared_writer = local.filter(|dispatch| dispatch.shared_source_writer_enabled());
+        let shared_reading = if let Some(dispatch) = shared_writer {
             let routed = self
                 .recognize_stock_ink(
                     &images,
@@ -383,7 +382,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 Ok(submission::Routed::Note {
                     request,
                     guidance,
-                    draft_current_page,
+                    action,
                 }) => {
                     let page_number = source
                         .facts
@@ -404,18 +403,25 @@ impl<M: LLMEngine> Orchestrator<M> {
                         guidance,
                         handwriting: handwriting.as_ref().and_then(|c| c.context.as_deref()),
                     };
-                    if !draft_current_page {
-                        let message = "I can draft a note from this page. That note action isn't available here yet.";
-                        writer::decline(&self.ledger, &note, message)?;
-                        return present_stock_failure(
-                            &mut self.workflow,
-                            &target,
-                            &mut input,
-                            Some(&request),
-                            message,
-                        );
-                    }
-                    return match writer::generate(self, dispatch, note, deadline) {
+                    let draft = match action {
+                        submission::NoteAction::Page => {
+                            writer::generate(self, dispatch, note, deadline)
+                        }
+                        submission::NoteAction::Circled(outline) => {
+                            writer::generate_circled(self, dispatch, note, outline, deadline)
+                        }
+                        submission::NoteAction::Clarify(message) => {
+                            writer::decline(&self.ledger, &note, message)?;
+                            return present_stock_failure(
+                                &mut self.workflow,
+                                &target,
+                                &mut input,
+                                Some(&request),
+                                message,
+                            );
+                        }
+                    };
+                    return match draft {
                         Ok(selection) => writer_display::present(
                             &self.ledger,
                             &mut self.workflow,

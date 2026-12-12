@@ -5321,7 +5321,9 @@ pub(crate) mod tests {
     #[cfg(feature = "installed-resident-output")]
     mod shared_source_submission;
     #[cfg(feature = "installed-resident-output")]
-    pub(in crate::workflow) use shared_source_submission::diagram_draft_model;
+    pub(in crate::workflow) use shared_source_submission::{
+        circled_draft_model, diagram_draft_model,
+    };
 
     #[cfg(feature = "installed-resident-output")]
     #[test]

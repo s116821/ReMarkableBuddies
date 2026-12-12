@@ -81,11 +81,12 @@ call. [Combined preview results](https://github.com/s116821/ReMarkableBuddies/pu
 
 ## Using Writer on the tablet
 
-In stock previews built with the current-page Writer feature, enable Reader and
-Writer with local storage. Write “Make a note from this page” beside your notes
-and use the same lower-right hold. Buddy saves the editable Markdown draft in
-the conversation and displays it on the adjacent page when it fits. Larger
-drafts get a short notice on that page.
+For a local draft in the stock notebook preview, enable Reader and Writer with
+local storage. Write “Make a note from this page,” or circle a passage or diagram
+and write “Make a note about only the circled part.” Use the same lower-right
+hold. Buddy saves the editable Markdown in the conversation and displays it on
+the adjacent page when it fits. Larger drafts get a short notice there. For a
+circled request, check the **About** line to see what Buddy selected.
 
 Handwritten Writer requests require the combined Reader/Writer development
 preview for reMarkable 2 with Writer enabled. To save to a notes service, set up
