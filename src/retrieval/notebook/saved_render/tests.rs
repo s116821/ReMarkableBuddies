@@ -376,6 +376,26 @@ const STOCK_PENS: &[u8] = include_bytes!(concat!(
     "/tests/fixtures/notebook-ink/pens-small.rm"
 ));
 
+#[cfg(feature = "installed-resident-output")]
+#[test]
+fn stock_reader_renders_the_eight_surviving_strokes_of_an_edited_notebook() -> Result<()> {
+    let edited = include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/notebook-ink/edits.rm"
+    ));
+    let reference = remarkable_rm::parse_page(edited)?;
+    assert_eq!(reference.layers.len(), 1);
+    assert_eq!(reference.layers[0].lines.len(), 8);
+    let expected = remarkable_rm::render_page(&reference, RenderOptions::for_page(&reference))?;
+    let actual = render_stock_reader_page(edited, None, None, true)?;
+    let pixels = |png: &[u8]| image::load_from_memory(png).map(|image| image.into_rgb8());
+    let expected = pixels(&expected)?;
+    let actual = pixels(&actual)?;
+    assert_eq!(actual.dimensions(), expected.dimensions());
+    assert!(actual == expected, "edited stock Reader raster differs");
+    Ok(())
+}
+
 #[test]
 fn published_rm2_page_preserves_nine_pens_in_the_notebook_input() -> Result<()> {
     let page = Uuid::new_v4();
