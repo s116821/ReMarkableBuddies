@@ -837,23 +837,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             .ledger
             .expected(Namespace::Conversation, *conversation)?;
         if require_current_draft {
-            use crate::conversation::{Mode, Outcome, Record, Role};
-            let records = self.ledger.inspect(*conversation, false)?;
-            let latest = records
-                .iter()
-                .filter_map(|record| match record {
-                    Record::Turn(turn)
-                        if turn.mode == Mode::Writer
-                            && turn.role == Role::Assistant
-                            && turn.outcome == Outcome::Generated =>
-                    {
-                        Some(turn)
-                    }
-                    _ => None,
-                })
-                .max_by_key(|turn| turn.sequence);
             anyhow::ensure!(
-                latest.is_some_and(|turn| turn.id == *draft),
+                writer::latest_draft_id(&self.ledger, *conversation, None)? == Some(*draft),
                 "Writer tablet request no longer names the current draft"
             );
         }

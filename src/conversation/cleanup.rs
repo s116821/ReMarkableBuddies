@@ -226,8 +226,7 @@ pub(crate) fn eligible(
         if let Some((_, a)) = assistants.first() {
             ensure!(
                 a.sequence > user.sequence
-                    && (a.mode == user.mode
-                        || a.id == crate::conversation_feedback::disabled_reply_id(user.exchange)),
+                    && (a.mode == user.mode || crate::conversation_feedback::is_composer_notice(a)),
                 "foreign response"
             );
         }
@@ -457,13 +456,13 @@ fn verify_typed_reply(
 ) -> Result<()> {
     let operation = crate::conversation_feedback::typed_reply_operation(reply)
         .context("typed reply operation missing")?;
-    let disabled = reply.id == crate::conversation_feedback::disabled_reply_id(user.exchange);
+    let notice = crate::conversation_feedback::is_composer_notice(reply);
     ensure!(
         binding.is_some()
             && user.id == crate::writer::stage(user.exchange, "composer-user")
             && user.outcome == Outcome::Interpreted
             && user.sources == reply.sources
-            && user.mode == if disabled { Mode::Reader } else { Mode::Writer }
+            && user.mode == if notice { Mode::Reader } else { Mode::Writer }
             && user_envelope.actor_id == reply_envelope.actor_id
             && reply_envelope.parents.is_empty(),
         "typed reply differs from its submitted turn"

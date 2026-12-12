@@ -7,6 +7,7 @@ const CANCELED_REQUEST: &str = "This request was canceled.";
 pub(crate) const SAVED_ANSWER_UNDISPLAYABLE: &str =
     "I saved the answer, but couldn't display it on this page.";
 pub(crate) const SAVED_DRAFT_NOTICE: &str = "Full draft saved in Buddy history.";
+pub(crate) const MISSING_DRAFT: &str = "There is no saved draft to refine in this conversation.";
 
 pub(crate) fn draft_failure_message() -> &'static str {
     describe_reason(&AttemptReason::RequestFailed, false).2
@@ -21,6 +22,23 @@ pub(crate) fn disabled_buddy_reply(mode: &Mode) -> &'static str {
 
 pub(crate) fn disabled_reply_id(exchange: Uuid) -> Uuid {
     crate::writer::stage(exchange, "composer-module-unavailable")
+}
+
+pub(crate) fn missing_draft_reply_id(exchange: Uuid) -> Uuid {
+    crate::writer::stage(exchange, "composer-missing-draft")
+}
+
+pub(crate) fn is_composer_notice(turn: &Turn) -> bool {
+    turn.role == Role::Assistant
+        && turn.outcome == Outcome::Failed
+        && turn.sources.is_empty()
+        && turn.correction_of.is_none()
+        && turn.completion.is_none()
+        && ((turn.id == disabled_reply_id(turn.exchange)
+            && turn.text.as_deref() == Some(disabled_buddy_reply(&turn.mode)))
+            || (turn.id == missing_draft_reply_id(turn.exchange)
+                && turn.mode == Mode::Writer
+                && turn.text.as_deref() == Some(MISSING_DRAFT)))
 }
 
 pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
@@ -68,15 +86,6 @@ pub(crate) fn typed_reply_operation(turn: &Turn) -> Option<Uuid> {
         && turn.correction_of.is_none()
         && turn.completion.is_none()
     {
-        if turn.id == disabled_reply_id(turn.exchange)
-            && turn.sources.is_empty()
-            && turn.text.as_deref() == Some(disabled_buddy_reply(&turn.mode))
-        {
-            return Some(crate::writer::stage(
-                turn.exchange,
-                "composer-module-outcome",
-            ));
-        }
         if turn.mode == Mode::Writer
             && turn.id == crate::writer::stage(turn.exchange, "draft")
             && turn.sources.len() == 1
@@ -84,6 +93,14 @@ pub(crate) fn typed_reply_operation(turn: &Turn) -> Option<Uuid> {
         {
             return Some(crate::writer::stage(turn.exchange, "finish"));
         }
+    }
+    if is_composer_notice(turn) {
+        let stage = if turn.id == missing_draft_reply_id(turn.exchange) {
+            "composer-refinement-unavailable"
+        } else {
+            "composer-module-outcome"
+        };
+        return Some(crate::writer::stage(turn.exchange, stage));
     }
     None
 }

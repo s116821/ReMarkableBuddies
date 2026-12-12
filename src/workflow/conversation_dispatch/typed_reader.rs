@@ -193,6 +193,7 @@ impl Dispatch<'_> {
                     submission,
                     history,
                     preference,
+                    refine,
                 } = *writer;
                 let memory = self
                     .memory
@@ -201,7 +202,7 @@ impl Dispatch<'_> {
                 let reply = writer::run_submitted(
                     ledger,
                     engine,
-                    &submission,
+                    (&submission, refine),
                     history,
                     (&preference, memory),
                     deadline,
@@ -223,26 +224,27 @@ impl Dispatch<'_> {
                 ensure!(!failed, "Submitted Writer could not generate a draft");
                 return Ok(delivery);
             }
-            Ok(super::ReceivedReply::Disabled(disabled)) => {
-                let (submission, mode) = *disabled;
+            Ok(super::ReceivedReply::Notice(notice)) => {
+                let (submission, mode, text) = *notice;
                 submission.check_current(ledger)?;
                 let user = submission.turn();
-                let text = crate::conversation_feedback::disabled_buddy_reply(&mode);
-                let id = crate::conversation_feedback::disabled_reply_id(user.exchange);
-                let saved = ledger.append(
-                    writer::stage(user.exchange, "composer-module-outcome"),
-                    submission.heads().0,
-                    Turn {
-                        id,
-                        sequence: 0,
-                        role: crate::conversation::Role::Assistant,
-                        mode,
-                        outcome: Outcome::Failed,
-                        text: Some(text.into()),
-                        ..user.clone()
-                    },
-                    vec![],
-                )?;
+                let id = if text == crate::conversation_feedback::MISSING_DRAFT {
+                    crate::conversation_feedback::missing_draft_reply_id(user.exchange)
+                } else {
+                    crate::conversation_feedback::disabled_reply_id(user.exchange)
+                };
+                let feedback = Turn {
+                    id,
+                    sequence: 0,
+                    role: crate::conversation::Role::Assistant,
+                    mode,
+                    outcome: Outcome::Failed,
+                    text: Some(text.into()),
+                    ..user.clone()
+                };
+                let operation = crate::conversation_feedback::typed_reply_operation(&feedback)
+                    .context("typed notice operation missing")?;
+                let saved = ledger.append(operation, submission.heads().0, feedback, vec![])?;
                 let revision = ledger.expected(Namespace::Conversation, id)?;
                 let reply = writer::SubmittedReply {
                     root: saved.historical.applied_root_revision,
@@ -501,10 +503,14 @@ impl RequestScope {
             .store()
             .value(Namespace::Conversation, user.id)?
             .context("submitted Writer turn missing")?;
-        let disabled_reply = reply.failed
-            && reply.head.0 == crate::conversation_feedback::disabled_reply_id(self.operation);
+        let notice = reply.failed
+            && [
+                crate::conversation_feedback::disabled_reply_id(self.operation),
+                crate::conversation_feedback::missing_draft_reply_id(self.operation),
+            ]
+            .contains(&reply.head.0);
         ensure!(
-            (disabled_reply && revision.revision_id == submitted.turn_revision())
+            (notice && revision.revision_id == submitted.turn_revision())
                 || (revision.parents.contains(&submitted.turn_revision())
                     && matches!(Ledger::decode(&revision)?, Record::Turn(turn)
                     if turn.mode == Mode::Writer && turn.exchange == self.operation

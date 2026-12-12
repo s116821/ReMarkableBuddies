@@ -1969,6 +1969,46 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
     )
 }
 
+#[cfg(all(test, target_os = "linux"))]
+const TYPED_WRITER_REFUSAL: &str = "fixture-provider-refusal";
+
+#[cfg(all(test, target_os = "linux"))]
+#[derive(Default)]
+struct DraftModel(Model);
+
+#[cfg(all(test, target_os = "linux"))]
+impl LLMEngine for DraftModel {
+    fn add_text_content(&mut self, text: &str) {
+        self.0.add_text_content(text);
+    }
+    fn add_image_content(&mut self, image: &str) {
+        self.0.add_image_content(image);
+    }
+    fn clear_content(&mut self) {
+        self.0.clear_content();
+    }
+    fn execute(&mut self) -> Result<String> {
+        let text = self.0.execute()?;
+        ensure!(text != TYPED_WRITER_REFUSAL, "fixture provider refused");
+        Ok(text)
+    }
+    fn execute_with_deadline(
+        &mut self,
+        progress: &mut dyn FnMut() -> Result<()>,
+        handoff: &mut crate::llm::ModelHandoff<'_>,
+        _deadline: std::time::Instant,
+    ) -> Result<String> {
+        progress()?;
+        let mut result = None;
+        handoff(&mut || {
+            result = Some(self.execute()?);
+            Ok(())
+        })?;
+        progress()?;
+        result.ok_or_else(|| anyhow::anyhow!("draft model was not submitted"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note() -> Result<()> {
@@ -1983,43 +2023,8 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
     const PRIOR: &str = "Answer 0.\nPreserve newlines.";
     const DRAFT: &str = "# Conversation note\n\nPreserve newlines.";
     const UNRENDERABLE: &str = "# Conversation note\n\n2 × 3 = 6";
-    const REFUSAL: &str = "fixture-provider-refusal";
+    const REFUSAL: &str = TYPED_WRITER_REFUSAL;
     const ACCEPT: &str = "Yes, go ahead.";
-
-    #[derive(Default)]
-    struct DraftModel(Model);
-
-    impl LLMEngine for DraftModel {
-        fn add_text_content(&mut self, text: &str) {
-            self.0.add_text_content(text);
-        }
-        fn add_image_content(&mut self, image: &str) {
-            self.0.add_image_content(image);
-        }
-        fn clear_content(&mut self) {
-            self.0.clear_content();
-        }
-        fn execute(&mut self) -> Result<String> {
-            let text = self.0.execute()?;
-            ensure!(text != REFUSAL, "fixture provider refused");
-            Ok(text)
-        }
-        fn execute_with_deadline(
-            &mut self,
-            progress: &mut dyn FnMut() -> Result<()>,
-            handoff: &mut crate::llm::ModelHandoff<'_>,
-            _deadline: std::time::Instant,
-        ) -> Result<String> {
-            progress()?;
-            let mut result = None;
-            handoff(&mut || {
-                result = Some(self.execute()?);
-                Ok(())
-            })?;
-            progress()?;
-            result.context("draft model was not submitted")
-        }
-    }
 
     let verify_cleanup = |paths, conversation| -> Result<()> {
         let mut session =
@@ -2353,6 +2358,202 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             verify_cleanup(paths, conversation)?;
         }
     }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
+    use super::exchange_history::{seed, ModeledPage};
+    use crate::workflow::{
+        conversation_dispatch::TypedReplyDelivery,
+        exchange_history::{project, Content, PageOwner, PageState, SubmittedReaderPage},
+    };
+    use anyhow::Context as _;
+
+    const ORIGINAL: &str =
+        "# Cabinet\n\nJuniper-49 is where the notebooks and their receipt are kept.";
+    const SHORTER: &str = "# Cabinet\n\nNotebooks and receipt: Juniper-49.";
+    const REFINE: &str = "  make that note shorter  ";
+    let files = SimulatorLedger::new();
+    let mut ledger = files.open_targets()?;
+    let (conversation, owner, _, export, _) = seed(&ledger, 1)?;
+    let page = |ledger: &Ledger, conversation, owner: PageOwner| -> Result<ModeledPage> {
+        let exchanges = project(ledger, conversation, &owner, "")?.exchanges;
+        Ok(ModeledPage {
+            state: PageState {
+                owner,
+                content: Content {
+                    header: "ReMarkableBuddies".into(),
+                    composer: String::new(),
+                    status: String::new(),
+                    unrelated: "owner annotation".into(),
+                    exchanges,
+                },
+                seal: "fresh post-clear scene".into(),
+            },
+            order_revision: None,
+            receipt: None,
+            fault: None,
+            calls: 0,
+            pair_operation: None,
+            on_source_read: None,
+            on_typed_save: None,
+            supports_answer: Some(str::is_ascii),
+        })
+    };
+    let config = Config::default();
+    let mut initial_page = page(&ledger, conversation, owner.clone())?;
+    let source = initial_page.observe_source()?;
+    let scope_before_draft = scope(&ledger, conversation, &source)?;
+    let submitted = submit_typed_question(
+        &ledger,
+        &scope_before_draft,
+        "Make a note based on this conversation.",
+    )?;
+    let original_id = writer::stage(submitted.turn().exchange, "draft");
+    let mut model = DraftModel(Model {
+        replies: [r#"{"kind":"conversation-draft"}"#.into(), ORIGINAL.into()].into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        Dispatch::local(&config, &ledger)?.answer_typed_followup(
+            &ledger,
+            &mut model,
+            submitted,
+            source,
+            &mut initial_page
+        )?,
+        TypedReplyDelivery::Confirmed
+    );
+    let original = ledger.writer_turn(original_id, conversation)?;
+    let source_id = original.sources[0];
+    let original_source = ledger
+        .store()
+        .value(Namespace::Source, source_id)?
+        .context("original draft provenance missing")?;
+    drop(ledger);
+    ledger = files.open_targets()?;
+
+    let mut reopened_page = page(&ledger, conversation, owner.clone())?;
+    let before = reopened_page.state.content.exchanges.clone();
+    let source = reopened_page.observe_source()?;
+    let update = scope(&ledger, conversation, &source)?;
+    let submitted = submit_typed_question(&ledger, &update, REFINE)?;
+    let user_id = submitted.turn().id;
+    let sequence = submitted.turn().sequence;
+    let mut model = DraftModel(Model {
+        replies: [
+            r#"{"kind":"conversation-refinement"}"#.into(),
+            SHORTER.into(),
+        ]
+        .into(),
+        ..Default::default()
+    });
+    assert_eq!(
+        Dispatch::local(&config, &ledger)?.answer_typed_followup(
+            &ledger,
+            &mut model,
+            submitted,
+            source,
+            &mut reopened_page
+        )?,
+        TypedReplyDelivery::Confirmed
+    );
+    let [(routing, _), (generation, images)] = model.0.seen.as_slice() else {
+        anyhow::bail!("expected one receiving call and one Writer refinement");
+    };
+    assert!(images.is_empty());
+    assert!(routing[0].contains("Buddy selects the saved draft."));
+    let frame: Value =
+        serde_json::from_str(generation.last().context("refinement input missing")?)?;
+    assert_eq!(frame["request"], REFINE);
+    assert_eq!(frame["selected_draft"], ORIGINAL);
+    let history = frame["history"]
+        .as_array()
+        .context("refinement history missing")?;
+    assert!(history
+        .iter()
+        .any(|entry| entry["text"] == "Make a note based on this conversation."));
+    assert!(history.iter().all(|entry| entry["id"] != json!(user_id)));
+    assert_eq!(reopened_page.state.content.exchanges[1..], before);
+    assert_eq!(reopened_page.state.content.unrelated, "owner annotation");
+    assert_eq!(
+        reopened_page.state.content.exchanges[0].turns[1].text,
+        "Cabinet\n\nNotebooks and receipt: Juniper-49."
+    );
+    assert_eq!(reopened_page.calls, 2);
+    drop(ledger);
+
+    let ledger = files.open_targets()?;
+    let records = ledger.inspect(conversation, false)?;
+    let refined: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) if turn.exchange == update.operation => Some(turn),
+            _ => None,
+        })
+        .collect();
+    let [user, draft] = refined.as_slice() else {
+        anyhow::bail!("expected the original typed request and one refined draft");
+    };
+    assert_eq!(
+        (user.id, user.sequence, user.text.as_deref()),
+        (user_id, sequence, Some(REFINE))
+    );
+    assert_eq!(user.correction_of, Some(original_id));
+    assert_eq!(user.sources, [source_id]);
+    assert_eq!(draft.sources, [source_id]);
+    assert_eq!(draft.outcome, Outcome::Generated);
+    assert_eq!(draft.text.as_deref(), Some(SHORTER));
+    assert!(draft.completion.is_none());
+    assert_eq!(ledger.writer_turn(original_id, conversation)?, original);
+    assert_eq!(
+        ledger
+            .store()
+            .value(Namespace::Source, source_id)?
+            .unwrap()
+            .payload,
+        original_source.payload
+    );
+    assert_eq!(
+        records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Export(record) => Some(record.id),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [export]
+    );
+
+    let (other, other_owner, ..) = seed(&ledger, 0)?;
+    let mut other_page = page(&ledger, other, other_owner)?;
+    let source = other_page.observe_source()?;
+    let missing = scope(&ledger, other, &source)?;
+    let submitted = submit_typed_question(&ledger, &missing, REFINE)?;
+    let mut model = DraftModel(Model {
+        replies: [r#"{"kind":"conversation-refinement"}"#.into()].into(),
+        ..Default::default()
+    });
+    let result = Dispatch::local(&config, &ledger)?.answer_typed_followup(
+        &ledger,
+        &mut model,
+        submitted,
+        source,
+        &mut other_page,
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        crate::conversation_feedback::MISSING_DRAFT
+    );
+    assert_eq!(model.0.seen.len(), 1);
+    assert_eq!(
+        other_page.state.content.exchanges[0].turns[1].text,
+        crate::conversation_feedback::MISSING_DRAFT
+    );
+    assert!(writer::latest_draft_id(&ledger, other, None)?.is_none());
+    assert_eq!(ledger.writer_turn(original_id, conversation)?, original);
     Ok(())
 }
 

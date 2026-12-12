@@ -583,10 +583,33 @@ pub(crate) struct SubmittedReply {
     pub(crate) failed: bool,
 }
 
+pub(crate) fn latest_draft_id(
+    ledger: &Ledger,
+    conversation: Uuid,
+    before: Option<u64>,
+) -> Result<Option<Uuid>> {
+    Ok(ledger
+        .inspect(conversation, false)?
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn)
+                if turn.mode == Mode::Writer
+                    && turn.role == Role::Assistant
+                    && turn.outcome == Outcome::Generated
+                    && before.is_none_or(|sequence| turn.sequence < sequence) =>
+            {
+                Some(turn)
+            }
+            _ => None,
+        })
+        .max_by_key(|turn| turn.sequence)
+        .map(|turn| turn.id))
+}
+
 pub(crate) fn run_submitted(
     ledger: &Ledger,
     engine: &mut dyn LLMEngine,
-    submitted: &SubmittedUser,
+    (submitted, refine): (&SubmittedUser, Option<Uuid>),
     history: crate::conversation::ContextView,
     (personalization, memory): (
         &PersonalizationSnapshot,
@@ -603,34 +626,44 @@ pub(crate) fn run_submitted(
     let (document, _, _) = submitted
         .composer_visit()
         .context("Writer composer visit absent")?;
-    let transcript = crate::conversation::receiving::model_history(&history.turns);
-    let units = history
-        .turns
-        .iter()
-        .filter_map(|turn| {
-            Some(SourceUnit {
-                page: None,
-                section: Some(format!("Conversation turn {}", turn.id)),
-                text: turn.text.as_ref()?.clone(),
+    let request = user
+        .text
+        .clone()
+        .context("Writer composer request absent")?;
+    let request = if let Some(draft) = refine {
+        Request::Refine {
+            conversation: user.conversation,
+            operation: user.exchange,
+            request,
+            draft,
+        }
+    } else {
+        let transcript = crate::conversation::receiving::model_history(&history.turns);
+        let units = history
+            .turns
+            .iter()
+            .filter_map(|turn| {
+                Some(SourceUnit {
+                    page: None,
+                    section: Some(format!("Conversation turn {}", turn.id)),
+                    text: turn.text.as_ref()?.clone(),
+                })
             })
-        })
-        .collect();
-    let request = Request::Generate {
-        conversation: user.conversation,
-        operation: user.exchange,
-        request: user
-            .text
-            .clone()
-            .context("Writer composer request absent")?,
-        document: NormalizedDocument {
-            document,
-            format: SourceFormat::Notebook,
-            source_sha256: digest(&serde_json::to_vec(&transcript)?),
-            extractor_revision: CONVERSATION_SOURCE.into(),
-            units,
-        },
-        selection: TextScope::SuppliedNotebook,
-        guidance: None,
+            .collect();
+        Request::Generate {
+            conversation: user.conversation,
+            operation: user.exchange,
+            request,
+            document: NormalizedDocument {
+                document,
+                format: SourceFormat::Notebook,
+                source_sha256: digest(&serde_json::to_vec(&transcript)?),
+                extractor_revision: CONVERSATION_SOURCE.into(),
+                units,
+            },
+            selection: TextScope::SuppliedNotebook,
+            guidance: None,
+        }
     };
     let mut produced = None;
     let report = run_owned_source(
@@ -856,7 +889,7 @@ fn run_owned_source<E: LLMEngine>(
             payload["source_provenance"]["coverage"] = serde_json::json!(
                 "bounded saved conversation transcript; no separate notebook extraction"
             );
-            if matches!(accepted, WriterUser::Composer(_)) {
+            if matches!(accepted, WriterUser::Composer(_)) && prior.is_none() {
                 payload["source_units"] = serde_json::json!([]);
             }
         }
@@ -1015,9 +1048,15 @@ fn run_owned_source<E: LLMEngine>(
             content.0.add_text_content("Ground the note only in source_units from the masked region. Use conversation history and preferences to understand the request and format. They do not supply facts about the selected content.");
         }
         if matches!(accepted, WriterUser::Composer(_)) {
-            content.0.add_text_content(
-                "Use the supplied conversation history as the source for this note. Keep any distinctions between what the user said and what a prior assistant inferred. Do not invent page numbers or imply that an additional notebook page was read.",
-            );
+            if matches!(request, Request::Refine { .. }) {
+                content.0.add_text_content(
+                    "Revise the selected saved draft according to the exact new request. Preserve its original source and useful provenance. Use the current conversation to interpret the request without substituting a different draft or source.",
+                );
+            } else {
+                content.0.add_text_content(
+                    "Use the supplied conversation history as the source for this note. Keep any distinctions between what the user said and what a prior assistant inferred. Do not invent page numbers or imply that an additional notebook page was read.",
+                );
+            }
         }
         use crate::retrieval::notebook::{VISUAL_SECTION, WRITER_DISPLAYED_VISUAL_REVISION};
         if source

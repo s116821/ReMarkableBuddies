@@ -93,19 +93,20 @@ struct RoutedDraft {
     submission: SubmittedUser,
     history: crate::conversation::ContextView,
     preference: crate::config::PersonalizationSnapshot,
+    refine: Option<Uuid>,
 }
 
 enum ReceivedReply {
     Reader(Box<PendingOutput>),
     Draft(Box<RoutedDraft>),
-    Disabled(Box<(SubmittedUser, Mode)>),
+    Notice(Box<(SubmittedUser, Mode, &'static str)>),
 }
 
 impl ReceivedReply {
     fn into_reader(self) -> Result<PendingOutput> {
         match self {
             Self::Reader(output) => Ok(*output),
-            Self::Draft(_) | Self::Disabled(_) => {
+            Self::Draft(_) | Self::Notice(_) => {
                 bail!("unexpected route outside the typed receiver")
             }
         }
@@ -593,24 +594,46 @@ impl<'a> Dispatch<'a> {
             }
         };
         let text = match answer {
-            FollowupAnswer::ConversationDraft if self.admits(Mode::Writer, false) => {
+            FollowupAnswer::ConversationDraft | FollowupAnswer::ConversationRefinement
+                if self.admits(Mode::Writer, false) =>
+            {
+                let refine = if matches!(answer, FollowupAnswer::ConversationRefinement) {
+                    let Some(draft) = writer::latest_draft_id(
+                        ledger,
+                        persisted_user.conversation,
+                        Some(persisted_user.sequence),
+                    )?
+                    else {
+                        return Ok(ReceivedReply::Notice(Box::new((
+                            submission,
+                            Mode::Writer,
+                            crate::conversation_feedback::MISSING_DRAFT,
+                        ))));
+                    };
+                    Some(draft)
+                } else {
+                    None
+                };
                 return Ok(ReceivedReply::Draft(Box::new(RoutedDraft {
                     submission,
                     history,
                     preference,
+                    refine,
                 })));
             }
-            FollowupAnswer::ConversationDraft => {
-                return Ok(ReceivedReply::Disabled(Box::new((
+            FollowupAnswer::ConversationDraft | FollowupAnswer::ConversationRefinement => {
+                return Ok(ReceivedReply::Notice(Box::new((
                     submission,
                     Mode::Writer,
+                    crate::conversation_feedback::disabled_buddy_reply(&Mode::Writer),
                 ))));
             }
             FollowupAnswer::ReaderAnswer { text } if reader_enabled => text,
             FollowupAnswer::ReaderAnswer { .. } | FollowupAnswer::ReaderRequest => {
-                return Ok(ReceivedReply::Disabled(Box::new((
+                return Ok(ReceivedReply::Notice(Box::new((
                     submission,
                     Mode::Reader,
+                    crate::conversation_feedback::disabled_buddy_reply(&Mode::Reader),
                 ))));
             }
         };
