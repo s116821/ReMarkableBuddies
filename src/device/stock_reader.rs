@@ -156,11 +156,6 @@ impl Notebook {
         Ok(())
     }
 
-    pub(crate) fn saved_page_table(&self, selection: &Selection) -> Result<Vec<u8>> {
-        let path = self.root.join(format!("{}.content", selection.document()));
-        regular(&path, 1024 * 1024)
-    }
-
     #[cfg(test)]
     fn saved_selection(&self, session: String) -> Result<Selection> {
         self.saved_selection_with(session, read_stock_metadata)
@@ -284,7 +279,7 @@ impl Notebook {
         source: (&Selection, Option<&[u8]>),
         input: RequestInput,
         data: &Path,
-        target: Option<SdkUuid>,
+        destination: (Option<SdkUuid>, Option<Uuid>),
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
@@ -292,11 +287,35 @@ impl Notebook {
             source,
             input,
             data,
-            (target, None),
+            destination,
             deadline,
             progress,
-            &mut |_| Ok(()),
+            &mut |_| {
+                if let Some(previous) = destination.1 {
+                    ensure!(
+                        self.confirms_page_deleted(source.0, previous)?,
+                        "previous stock page deletion changed before opening"
+                    );
+                }
+                Ok(())
+            },
         )
+    }
+
+    pub(crate) fn confirms_page_deleted(&self, source: &Selection, page: Uuid) -> Result<bool> {
+        let mut deleted = false;
+        let saved = native_page::observed_navigation_with(
+            &self.root,
+            &self.settings,
+            source.session.clone(),
+            &mut read_stock_metadata,
+            |saved, meta, content| {
+                deleted = Self::stock_template(saved, meta, content)? == source.template
+                    && native_page::page_marked_deleted(content, page)?;
+                Ok(())
+            },
+        )?;
+        Ok(deleted && Selection::from_saved(saved, source.template.clone())? == *source)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -676,6 +695,21 @@ mod tests {
             let selected = notebook.saved_selection("17:2".into())?;
             assert_eq!(selected.page(), successor);
             assert_eq!(selected.template, "P Lines medium");
+            let retired = Uuid::new_v4();
+            assert!(!notebook.confirms_page_deleted(&selected, retired)?);
+            let tombstone = json!({"id": retired, "deleted": {"value": true}});
+            ruled_successor["cPages"]["pages"]
+                .as_array_mut()
+                .unwrap()
+                .push(tombstone.clone());
+            fs::write(&content, serde_json::to_vec(&ruled_successor)?)?;
+            assert!(notebook.confirms_page_deleted(&selected, retired)?);
+            ruled_successor["cPages"]["pages"]
+                .as_array_mut()
+                .unwrap()
+                .push(tombstone);
+            fs::write(&content, serde_json::to_vec(&ruled_successor)?)?;
+            assert!(!notebook.confirms_page_deleted(&selected, retired)?);
             fs::write(&notebook.settings, b"[General]\nLastOpen=@ByteArray()\n")?;
             assert!(notebook.saved_selection("17:2".into()).is_err());
             Ok(())

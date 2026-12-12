@@ -193,7 +193,7 @@ fn open_bound(
         &mut |operation| {
             if let Some(deleted) = after_deleted {
                 ensure!(
-                    stock_page_confirmed_deleted(notebook, source, deleted)?,
+                    notebook.confirms_page_deleted(source, deleted)?,
                     "selected stock predecessor deletion changed"
                 );
             }
@@ -304,19 +304,6 @@ fn open_bound(
     ))
 }
 
-fn stock_page_confirmed_deleted(
-    notebook: &Notebook,
-    source: &Selection,
-    page: Uuid,
-) -> Result<bool> {
-    use crate::workflow::resident_output::development::NativeOutputBackend;
-    NativeOutputBackend::notebook_page_deleted(
-        &notebook.saved_page_table(source)?,
-        &source.facts,
-        page,
-    )
-}
-
 fn deleted_predecessor(
     notebook: &Notebook,
     source: &Selection,
@@ -335,21 +322,11 @@ fn deleted_predecessor(
             .position(|receipt| receipt.operation == operation)
             .context("selected stock prior journal has no matching binding")?;
         let receipt = remaining.remove(index);
-        ensure!(
-            receipt.evidence_origin == PROCEDURE
-                && receipt.acquisition == BindingAcquisition::Inserted
-                && receipt.source.document == source.document()
-                && receipt.source.page == source.page()
-                && receipt.expected_order.last() == Some(&source.page())
-                && receipt
-                    .observed_order
-                    .strip_prefix(receipt.expected_order.as_slice())
-                    == Some(&[receipt.observed_page])
-                && !source.order().contains(&receipt.observed_page)
-                && stock_page_confirmed_deleted(notebook, source, receipt.observed_page)?,
-            "selected stock prior Buddy page deletion is unproven"
-        );
-        prior = Some(receipt.observed_page);
+        prior = Some(replacement::deleted_target(
+            &source.facts,
+            receipt,
+            |page| notebook.confirms_page_deleted(source, page),
+        )?);
     }
     Ok(prior)
 }

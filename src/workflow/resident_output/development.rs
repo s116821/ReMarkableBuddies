@@ -663,19 +663,7 @@ impl NativeOutputBackend {
         {
             return Ok(false);
         }
-        let target = target.to_string();
-        let entries = content["cPages"]["pages"]
-            .as_array()
-            .context("saved notebook pages absent")?;
-        let mut matching = entries.iter().filter(|entry| {
-            entry["id"]
-                .as_str()
-                .is_some_and(|id| id.eq_ignore_ascii_case(&target))
-        });
-        Ok(matching
-            .next()
-            .is_some_and(|entry| entry["deleted"]["value"] == true)
-            && matching.next().is_none())
+        crate::device::native_page::page_marked_deleted(&content, target)
     }
 
     fn blank_notebook_revision(

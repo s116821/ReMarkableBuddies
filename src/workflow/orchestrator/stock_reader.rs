@@ -37,6 +37,7 @@ use std::{
 
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
+mod replacement;
 pub(crate) mod research;
 mod selected;
 #[cfg(test)]
@@ -182,11 +183,18 @@ impl<M: LLMEngine> Orchestrator<M> {
             Uuid::new_v4()
         };
         let target = source.facts.order().get(index + 1).copied();
+        let after_deleted = if target.is_none() {
+            replacement::ordinary_predecessor(&self.ledger, &source.facts, |page| {
+                notebook.confirms_page_deleted(source, page)
+            })?
+        } else {
+            None
+        };
         let (input, opened, operation) = notebook.open(
             (source, scene),
             input,
             &self.ledger.store().paths.data,
-            target,
+            (target, after_deleted),
             deadline,
             &mut || self.workflow.check_request_progress(),
         )?;

@@ -103,6 +103,23 @@ fn last_opened_identity(content: &Value) -> Result<(&str, &str)> {
     Ok((page, visit))
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn page_marked_deleted(content: &Value, target: crate::storage::Uuid) -> Result<bool> {
+    let target = target.to_string();
+    let entries = content["cPages"]["pages"]
+        .as_array()
+        .context("saved notebook pages absent")?;
+    let mut matching = entries.iter().filter(|entry| {
+        entry["id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&target))
+    });
+    Ok(matching
+        .next()
+        .is_some_and(|entry| entry["deleted"]["value"] == true)
+        && matching.next().is_none())
+}
+
 /// Visible (ordering key, page ID) pairs from the saved notebook.
 pub(crate) fn saved_page_order(content: &Value) -> Result<Vec<(&str, &str)>> {
     let pages = content["cPages"]["pages"]

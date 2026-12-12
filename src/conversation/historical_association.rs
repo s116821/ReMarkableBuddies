@@ -114,6 +114,43 @@ impl Ledger {
         &self,
         conversation: Uuid,
     ) -> Result<Option<RetainedInstalledBinding>> {
+        self.retained_binding_from(conversation, "installed-native-guarded-v1")
+    }
+
+    /// Resolve a local stock append journal to the exact acknowledged binding,
+    /// including after the user explicitly removed the old conversation.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn retained_stock_append(&self, operation: Uuid) -> Result<BindingReceipt> {
+        let record = self
+            .store
+            .value(Namespace::Conversation, Self::receipt_id(operation))?
+            .context("stock append has no binding acknowledgment")?;
+        let Record::Receipt(applied) = Self::decode(&record)? else {
+            anyhow::bail!("stock append acknowledgment is invalid");
+        };
+        ensure!(
+            record.actor_id == self.store.actor_id && applied.acknowledgment.operation == operation,
+            "stock append acknowledgment belongs to a different operation or actor"
+        );
+        let retained = self
+            .retained_binding_from(
+                applied.acknowledgment.conversation,
+                crate::device::stock_reader::PROCEDURE,
+            )?
+            .context("stock append binding is missing")?;
+        ensure!(
+            !retained.replacement_restored && retained.receipt.operation == operation,
+            "retained page binding does not match the local stock append"
+        );
+        Ok(retained.receipt)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn retained_binding_from(
+        &self,
+        conversation: Uuid,
+        origin: &str,
+    ) -> Result<Option<RetainedInstalledBinding>> {
         self.complete_store()?;
         let identity = conversation.to_string();
         let retained =
@@ -138,7 +175,7 @@ impl Ledger {
                 || self
                     .store
                     .is_replacement_restored_revision(original.revision_id)?)
-                && receipt.evidence_origin == "installed-native-guarded-v1"
+                && receipt.evidence_origin == origin
                 && receipt.conversation == conversation
                 && binding.id == Self::binding_id(receipt.observed_document, receipt.observed_page)
                 && original.record_id == binding.id,
