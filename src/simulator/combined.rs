@@ -2616,7 +2616,7 @@ pub(crate) fn submit_modeled_note(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<()> {
     use super::exchange_history::seed_conversation;
