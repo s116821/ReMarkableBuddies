@@ -298,6 +298,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let research_policy = config.research_policy_snapshot()?.policy();
         let captured = notebook.capture(&mut input)?;
         let source = &captured.selection;
+        require_unbound_stock_source(self.ledger.store(), source)?;
         let scene = &captured.scene;
         let OpenedStockConversation {
             conversation,
@@ -1007,6 +1008,19 @@ fn stock_binding(
     Ok(Some(*current))
 }
 
+fn require_unbound_stock_source(store: &crate::storage::Store, source: &Selection) -> Result<()> {
+    ensure!(
+        store
+            .heads(
+                Namespace::Conversation,
+                Ledger::binding_id(source.document(), source.page()),
+            )?
+            .is_empty(),
+        "Stock Reader source is already a bound conversation page"
+    );
+    Ok(())
+}
+
 fn bind_stock_opening(
     ledger: &Ledger,
     (conversation, operation): (Uuid, Uuid),
@@ -1043,14 +1057,26 @@ struct StockSourceImages {
 
 impl StockSourceImages {
     fn from_blank(scene: &[u8]) -> Result<Self> {
-        use crate::retrieval::notebook::saved_render::render_saved_blank_page_rows;
-        let pixels = image::DynamicImage::ImageRgba8(render_saved_blank_page_rows(scene, 1872)?);
+        Self::from_blank_with_layout(scene, true)
+    }
+
+    fn from_blank_with_layout(scene: &[u8], default_text_layout: bool) -> Result<Self> {
+        use crate::retrieval::notebook::saved_render::render_stock_reader_page;
+        let png = render_stock_reader_page(scene, None, None, default_text_layout)?;
+        let pixels = image::DynamicImage::ImageRgba8(
+            image::load_from_memory_with_format(&png, image::ImageFormat::Png)?.into_rgba8(),
+        );
         let mut png = std::io::Cursor::new(Vec::new());
         pixels.write_to(&mut png, image::ImageFormat::Png)?;
         Ok(Self {
             png: png.into_inner(),
             views: Screenshot::reader_images_from_pixels(&pixels)?,
         })
+    }
+
+    fn from_png(png: Vec<u8>) -> Result<Self> {
+        let views = Screenshot::reader_images_from_owned_png(&png)?;
+        Ok(Self { png, views })
     }
 }
 
@@ -1060,13 +1086,16 @@ fn stock_source_images(
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(StockSourceImages, Option<String>)> {
     use crate::{
-        retrieval::notebook::saved_render::render_stock_notebook_page,
+        retrieval::notebook::saved_render::render_stock_reader_page,
         workflow::resident_source::original_pdf::saved_notebook::with_stock_template,
     };
     let scene = &captured.scene;
     let template = &captured.selection.template;
     if template == "Blank" {
-        return Ok((StockSourceImages::from_blank(scene)?, None));
+        return Ok((
+            StockSourceImages::from_blank_with_layout(scene, captured.default_text_layout)?,
+            None,
+        ));
     }
     let (png, revision) = with_stock_template(template, deadline, progress, |svg, png| {
         let revision = digest(&serde_json::to_vec(&(
@@ -1076,10 +1105,16 @@ fn stock_source_images(
             svg.map(digest),
             png.map(digest),
         ))?);
-        Ok((render_stock_notebook_page(scene, svg, png)?, revision))
+        ensure!(
+            svg.is_some() || png.is_some(),
+            "saved page stock template unavailable"
+        );
+        Ok((
+            render_stock_reader_page(scene, svg, png, captured.default_text_layout)?,
+            revision,
+        ))
     })?;
-    let views = Screenshot::reader_images_from_owned_png(&png)?;
-    Ok((StockSourceImages { png, views }, Some(revision)))
+    Ok((StockSourceImages::from_png(png)?, Some(revision)))
 }
 
 fn report_stock_source_failure<T>(
@@ -2440,6 +2475,7 @@ LastOpen=@ByteArray({document})
                 template: "Blank".into(),
             },
             scene,
+            default_text_layout: true,
         };
         for fresh in [true, false] {
             let mut shown = 0;
@@ -2460,6 +2496,92 @@ LastOpen=@ByteArray({document})
             assert_eq!(shown, usize::from(fresh));
         }
         report_stock_source_failure(Ok(()), true, || panic!("successful render showed feedback"))
+    }
+
+    #[test]
+    fn stock_reader_model_overview_includes_saved_ink_and_typed_text() -> Result<()> {
+        use crate::device::stock_reader::CapturedSource;
+        use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+
+        // Retain the exact approved short stock text block and the exact
+        // published ink scene. Combining them isolates the supported layout
+        // from the historical mixed page that overflowed the viewport.
+        fn blocks(scene: &[u8]) -> impl Iterator<Item = &[u8]> {
+            let mut rest = &scene[43..];
+            std::iter::from_fn(move || {
+                if rest.is_empty() {
+                    return None;
+                }
+                let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+                let (record, next) = rest.split_at(8 + size);
+                rest = next;
+                Some(record)
+            })
+        }
+        let ink = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
+        let text = include_bytes!("../../../tests/fixtures/native-history/tagged-deleted.rm");
+        let root = blocks(text)
+            .find(|block| block[7] == 7)
+            .context("retained stock text block missing")?;
+        let mut mixed = ink.to_vec();
+        mixed.extend_from_slice(root);
+        let mut text_only = ink[..43].to_vec();
+        for block in blocks(ink).filter(|block| block[7] != 5) {
+            text_only.extend_from_slice(block);
+        }
+        text_only.extend_from_slice(root);
+        let page = PageKey {
+            document: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
+            page: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
+        };
+        let capture = |scene: &[u8]| -> Result<CapturedSource> {
+            Ok(CapturedSource {
+                selection: Selection {
+                    facts: ReaderFacts::new(page, vec![page.page])
+                        .map_err(|error| anyhow::anyhow!("{error:?}"))?,
+                    session: "test".into(),
+                    visit: "visit".into(),
+                    template: "Blank".into(),
+                },
+                scene: scene.to_vec(),
+                default_text_layout: true,
+            })
+        };
+        let render = |captured: &CapturedSource| {
+            stock_source_images(
+                captured,
+                Instant::now() + Duration::from_secs(5),
+                &mut || Ok(()),
+            )
+        };
+        let (composite, _) = render(&capture(&mixed)?)?;
+        let (without_text, _) = render(&capture(ink)?)?;
+        let (without_ink, _) = render(&capture(&text_only)?)?;
+        let overview = &composite.views[0];
+        assert_ne!(
+            overview, &without_text.views[0],
+            "typed text reaches the model"
+        );
+        assert_ne!(
+            overview, &without_ink.views[0],
+            "saved ink reaches the model"
+        );
+
+        let mut unsupported = capture(&mixed)?;
+        unsupported.default_text_layout = false;
+        assert!(render(&unsupported)
+            .unwrap_err()
+            .to_string()
+            .contains("stock document text settings"));
+        let historical = include_bytes!("../../../tests/fixtures/native-history/ink-before.rm");
+        let mut shown = 0;
+        let failure = report_stock_source_failure(render(&capture(historical)?), true, || {
+            shown += 1;
+            Ok(())
+        });
+        assert!(failure.unwrap_err().to_string().contains("portrait page"));
+        assert_eq!(shown, 1);
+        Ok(())
     }
 
     #[test]
@@ -2551,6 +2673,7 @@ LastOpen=@ByteArray({document})
                 credentials: path.join("credentials"),
             })?;
             let ledger = Ledger::new(Arc::new(store));
+            require_unbound_stock_source(ledger.store(), &selection)?;
             // The observed neighbor was absent from this stale pre-insertion order.
             let stale = bind_stock_opening(
                 &ledger,
@@ -2576,6 +2699,7 @@ LastOpen=@ByteArray({document})
                 &source,
                 None,
             )?;
+            assert!(require_unbound_stock_source(ledger.store(), &selection).is_err());
             let lookup = || stock_binding(&ledger, selection.document(), selection.page());
             let binding = lookup()?.context("blank binding was not saved")?;
             assert_eq!(binding.receipt().observed_order, receipt.observed_order);
