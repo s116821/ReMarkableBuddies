@@ -7,7 +7,7 @@ use crate::{
             notebook_input_digest, NotebookPlan, NotebookStage, NotebookStageKind, MAP_PROMPT,
             MAX_MAP_REPLY, REDUCE_PROMPT,
         },
-        ArchivedNormalizedSource, Outcome, Turn, TurnRange,
+        ArchivedNormalizedSource, Mode, Outcome, Role, Turn, TurnRange,
     },
     retrieval::notebook::{VISUAL_SECTION, WRITER_VISUAL_REVISION},
 };
@@ -132,22 +132,22 @@ impl FrozenNotebookPayloads {
                 && !context.request.contains('\0'),
             "invalid notebook request"
         );
+        let allowed = |turn: &Turn| match (&turn.outcome, &turn.mode, &turn.role) {
+            (Outcome::Completed | Outcome::Interpreted, _, _) => true,
+            (Outcome::Clarification, Mode::Writer, Role::Assistant)
+            | (
+                Outcome::Generated | Outcome::AwaitingPage { .. } | Outcome::ReconcileRequired,
+                Mode::Reader,
+                Role::Assistant,
+            ) => bound_history,
+            _ => false,
+        };
         ensure!(
             serde_json::to_vec(context.history)?.len() <= 16 * 1024
                 && context
                     .history
                     .iter()
-                    .all(|t| t.conversation == archive.conversation
-                        && (matches!(t.outcome, Outcome::Completed | Outcome::Interpreted)
-                            || (bound_history
-                                && t.mode == crate::conversation::Mode::Reader
-                                && t.role == crate::conversation::Role::Assistant
-                                && matches!(
-                                    t.outcome,
-                                    Outcome::Generated
-                                        | Outcome::AwaitingPage { .. }
-                                        | Outcome::ReconcileRequired
-                                )))),
+                    .all(|turn| { turn.conversation == archive.conversation && allowed(turn) }),
             "notebook history selection required"
         );
         let coverage = source.coverage(&archive.selection, context.max_model_calls)?;
@@ -177,8 +177,15 @@ impl FrozenNotebookPayloads {
                 Ok((draft.id, revision.clone(), digest(text.as_bytes())))
             })
             .transpose()?;
+        let model_history = if bound_history {
+            serde_json::to_value(crate::conversation::receiving::model_history(
+                context.history,
+            ))?
+        } else {
+            serde_json::to_value(context.history)?
+        };
         let base = json!({"request":context.request,"explicit_guidance":archive.guidance,
-            "history":context.history,"history_range":context.history_range,
+            "history":model_history,"history_range":context.history_range,
             "selected_draft":context.prior.map(|(draft,_)|draft.text.as_deref()),
             "source_provenance":{"archive_id":archive.id,"document":archive.document,"format":archive.format,
                 "source_sha256":archive.source_sha256,"extractor_revision":archive.extractor_revision,
