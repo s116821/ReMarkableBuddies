@@ -136,7 +136,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &mut || self.workflow.check_request_progress(),
         )?;
         let initial_scene = notebook.scene(&opened)?;
-        let source_observation = SourceObservation {
+        let mut source_observation = SourceObservation {
             document: source.document(),
             page: source.page(),
             session: source.session.clone(),
@@ -211,11 +211,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
-        let original =
-            crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
-        let png = png.into_inner();
+        let (png, patterned_revision) = stock_source_png(&captured, deadline, &mut || {
+            self.workflow.check_request_progress()
+        })?;
+        if let Some(revision) = patterned_revision {
+            source_observation.content_revision = Some(revision);
+        }
         let target_images = Screenshot::reader_images_from_owned_png(&png)?;
         let images = target_images
             .iter()
@@ -575,6 +576,37 @@ impl<M: LLMEngine> Orchestrator<M> {
             &stored_answer,
         )
     }
+}
+
+fn stock_source_png(
+    captured: &crate::device::stock_reader::CapturedSource,
+    deadline: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<(Vec<u8>, Option<String>)> {
+    use crate::{
+        retrieval::notebook::saved_render::{
+            render_saved_blank_page_rows, render_stock_notebook_page,
+        },
+        workflow::resident_source::original_pdf::saved_notebook::with_stock_template,
+    };
+    let scene = &captured.scene;
+    let template = &captured.selection.template;
+    if template == "Blank" {
+        let original = render_saved_blank_page_rows(scene, 1872)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
+        return Ok((png.into_inner(), None));
+    }
+    with_stock_template(template, deadline, progress, |svg, png| {
+        let revision = digest(&serde_json::to_vec(&(
+            "stock-reader-paper-inputs-v1",
+            template,
+            digest(scene),
+            svg.map(digest),
+            png.map(digest),
+        ))?);
+        Ok((render_stock_notebook_page(scene, svg, png)?, Some(revision)))
+    })
 }
 
 fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<BoundAnalysis> {

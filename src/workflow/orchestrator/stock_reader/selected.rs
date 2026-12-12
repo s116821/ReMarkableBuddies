@@ -367,16 +367,16 @@ fn receive<M: LLMEngine>(
     let provider = stock_memory(&reader, &policy)?;
     let preference = policy.config().personalization_snapshot()?;
     let captured = notebook.capture(&mut input)?;
-    let (mut input, opened, observation) = open_bound(
+    let (mut input, opened, mut observation) = open_bound(
         workflow, notebook, &policy, &reader, &token, &captured, input,
     )?;
-    let original = crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(
-        &captured.scene,
-        1872,
-    )?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
-    let png = png.into_inner();
+    let (png, patterned_revision) =
+        stock_source_png(&captured, policy.acquisition_deadline(), &mut || {
+            workflow.check_request_progress()
+        })?;
+    if let Some(revision) = patterned_revision {
+        observation.content_revision = Some(revision);
+    }
     let (attempt, images) = prepare(
         workflow,
         ledger,

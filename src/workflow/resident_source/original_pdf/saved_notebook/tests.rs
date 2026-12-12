@@ -326,3 +326,39 @@ fn saved_notebook_refuses_unresolved_backing_and_indirection() -> Result<()> {
     assert!(f.get(order, HashSet::new()).is_err());
     Ok(())
 }
+
+#[cfg(feature = "installed-resident-output")]
+#[test]
+fn single_stock_template_composites_registered_paper_and_saved_ink() -> Result<()> {
+    use crate::retrieval::notebook::saved_render::{
+        render_saved_blank_page_rows, render_stock_notebook_page,
+    };
+    let fixture = Fixture::new();
+    let stem = "P Lines medium";
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1404 1872"><rect y="337" width="1404" height="6" fill="#aaaaaa"/></svg>"##;
+    private_write(fixture.templates.join(format!("{stem}.svg")), svg)?;
+    fs::remove_file(fixture.templates.join("LS Lines medium.png"))?;
+    let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    let baseline = render_saved_blank_page_rows(scene, 1872)?;
+    let load = |stem| {
+        with_template_at(
+            &fixture.templates,
+            (unsafe { libc::geteuid() }, None),
+            true,
+            stem,
+            Instant::now() + Duration::from_secs(5),
+            &mut || Ok(()),
+            |svg, png| render_stock_notebook_page(scene, svg, png),
+        )
+    };
+    let composed = image::load_from_memory(&load(stem)?)?.into_rgba8();
+    assert_eq!(composed.dimensions(), baseline.dimensions());
+    assert_eq!(&baseline.get_pixel(5, 340).0[..3], &[255; 3]);
+    assert_eq!(&composed.get_pixel(5, 340).0[..3], &[170; 3]);
+    assert!(baseline
+        .enumerate_pixels()
+        .any(|(x, y, pixel)| pixel[0] < 80 && pixel == composed.get_pixel(x, y)));
+    assert!(load("LS Lines medium").is_err());
+    assert!(load("../P Lines medium").is_err());
+    Ok(())
+}

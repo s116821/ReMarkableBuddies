@@ -33,10 +33,11 @@ pub(crate) struct Selection {
     pub(crate) facts: ReaderFacts,
     pub(crate) session: String,
     pub(crate) visit: String,
+    pub(crate) template: String,
 }
 
 impl Selection {
-    fn from_saved(saved: NavigationMetadata) -> Result<Self> {
+    fn from_saved(saved: NavigationMetadata, template: String) -> Result<Self> {
         ensure!(
             saved.index_matches,
             "Saved notebook page and index disagree"
@@ -59,6 +60,7 @@ impl Selection {
             facts: ReaderFacts::new(page, order).map_err(|err| anyhow::anyhow!("{err:?}"))?,
             session: saved.owner.session,
             visit: saved.owner.visit,
+            template,
         })
     }
 
@@ -142,43 +144,56 @@ impl Notebook {
         session: String,
         mut read: impl FnMut(&Path, usize) -> Result<serde_json::Value>,
     ) -> Result<Selection> {
-        let sample = |session, read: &mut _| {
-            native_page::observed_navigation_with(
+        let sample = |session, read: &mut _| -> Result<_> {
+            let mut template = None;
+            let navigation = native_page::observed_navigation_with(
                 &self.root,
                 &self.settings,
                 session,
                 read,
-                Self::validate_stock_selection,
-            )
+                |saved, meta, content| {
+                    template = Some(Self::stock_template(saved, meta, content)?);
+                    Ok(())
+                },
+            )?;
+            Ok((
+                navigation,
+                template.context("Saved stock template unavailable")?,
+            ))
         };
         let saved = sample(session.clone(), &mut read)?;
         let current = sample(session, &mut read)?;
         ensure!(current == saved, "Saved notebook selection changed");
-        Selection::from_saved(saved)
+        Selection::from_saved(saved.0, saved.1)
     }
 
-    fn validate_stock_selection(
+    fn stock_template(
         saved: &NavigationMetadata,
         meta: &serde_json::Value,
         content: &serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<String> {
         ensure!(
             meta["type"] == "DocumentType"
                 && meta["deleted"] != true
                 && meta["parent"] != "trash"
                 && content["fileType"] == "notebook"
                 && content["orientation"] == "portrait"
-                && content["zoomMode"] == "bestFit"
-                && content["cPages"]["pages"]
-                    .as_array()
-                    .is_some_and(|pages| pages.iter().any(|row| {
-                        row["id"] == saved.owner.page.as_str()
-                            && row["template"]["value"] == "Blank"
-                            && row["redir"].is_null()
-                    })),
-            "Stock Reader requires a portrait best-fit Blank notebook page"
+                && content["zoomMode"] == "bestFit",
+            "Stock Reader requires a portrait best-fit notebook page"
         );
-        Ok(())
+        let template = content["cPages"]["pages"]
+            .as_array()
+            .and_then(|pages| {
+                pages.iter().find(|row| {
+                    row["id"] == saved.owner.page.as_str()
+                        && row["deleted"]["value"] != true
+                        && row["redir"].is_null()
+                })
+            })
+            .and_then(|row| row["template"]["value"].as_str())
+            .filter(|stem| !stem.trim().is_empty() && stem.len() < 128)
+            .context("Stock Reader requires an explicit notebook template")?;
+        Ok(template.to_owned())
     }
 
     pub(crate) fn scene_path(&self, selection: &Selection) -> Result<PathBuf> {
@@ -482,7 +497,7 @@ mod tests {
             );
 
             let mut files_read = 0;
-            let wrong_shape = notebook.saved_selection_with("17:2".into(), |path, limit| {
+            let changed_template = notebook.saved_selection_with("17:2".into(), |path, limit| {
                 files_read += 1;
                 if files_read == 4 {
                     let mut changed = active(source);
@@ -491,13 +506,19 @@ mod tests {
                 }
                 read_stock_metadata(path, limit)
             });
-            assert!(wrong_shape.is_err());
+            assert_eq!(
+                changed_template.unwrap_err().to_string(),
+                "Saved notebook selection changed"
+            );
 
-            fs::write(&content, serde_json::to_vec(&active(successor))?)?;
+            let mut ruled_successor = active(successor);
+            ruled_successor["cPages"]["pages"][0]["template"]["value"] = json!("P Lines medium");
+            fs::write(&content, serde_json::to_vec(&ruled_successor)?)?;
             assert!(notebook.saved_selection("17:2".into()).is_err());
             fs::write(&meta, br#"{"type":"DocumentType","lastOpenedPage":1}"#)?;
             let selected = notebook.saved_selection("17:2".into())?;
             assert_eq!(selected.page(), successor);
+            assert_eq!(selected.template, "P Lines medium");
             fs::write(&notebook.settings, b"[General]\nLastOpen=@ByteArray()\n")?;
             assert!(notebook.saved_selection("17:2".into()).is_err());
             Ok(())

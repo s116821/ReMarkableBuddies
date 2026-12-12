@@ -14,6 +14,14 @@ const MAX_TEMPLATE_SVG: usize = 32 * 1024;
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 
 pub(super) fn is_patterned(svg: Option<&[u8]>, png: Option<&[u8]>, height: u32) -> Result<bool> {
+    Ok(background(svg, png, height)?.is_some())
+}
+
+pub(super) fn background(
+    svg: Option<&[u8]>,
+    png: Option<&[u8]>,
+    height: u32,
+) -> Result<Option<BackgroundImage>> {
     let background = match (svg, png) {
         (Some(svg), Some(png)) => {
             let svg = svg_background(svg)?;
@@ -42,7 +50,7 @@ pub(super) fn is_patterned(svg: Option<&[u8]>, png: Option<&[u8]>, height: u32) 
         background.is_none() || height == DEFAULT_HEIGHT,
         "patterned saved paper cannot extend beyond its native canvas"
     );
-    Ok(background.is_some())
+    Ok(background)
 }
 
 fn png_background(png: &[u8]) -> Result<Option<BackgroundImage>> {
