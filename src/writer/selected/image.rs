@@ -432,6 +432,13 @@ fn run_input<E: LLMEngine>(
     let mut canceled = || is_canceled();
     let fields = input.fields();
     input.validate(&selection.root)?;
+    // The stock receiver already committed this request in the result phase.
+    // Its capture window only governed opening and submitting recognition.
+    let prepare_phase = if fresh_capture.is_some() {
+        NotebookPhase::Publication
+    } else {
+        NotebookPhase::Admission
+    };
     // A stock hold already chose its region inside the original Reader request
     // window. Standalone regional requests retain their own staged cutoffs.
     let regional_slots = input.regional() && fresh_capture.is_none();
@@ -460,7 +467,7 @@ fn run_input<E: LLMEngine>(
     let frozen = preferences.with_document_phase(
         writer,
         Some(&selection.accepted),
-        NotebookPhase::Admission,
+        prepare_phase,
         None,
         None,
         |store, reads| {
@@ -514,11 +521,12 @@ fn run_input<E: LLMEngine>(
         target.sha256() == frozen.image_sha(),
         "Writer normalization target differs"
     );
-    let handwriting = if input.regional() {
-        preferences.capture_writer_targets(writer, &selection.accepted, &frozen.exclusions())?
-    } else {
-        preferences.capture_writer_handwriting(writer, &selection.accepted, target.sha256())?
-    };
+    let handwriting = preferences.capture_writer_targets(
+        writer,
+        &selection.accepted,
+        &frozen.exclusions(),
+        prepare_phase,
+    )?;
     let memory_view = memory
         .map(|provider| {
             let mut query = crate::memory::Query::new(fields.request.clone(), now());
@@ -556,7 +564,7 @@ fn run_input<E: LLMEngine>(
     let WriterNormalizationPrepared { token, root } = receiving.phase(
         writer,
         (&selection.accepted, &selection.root),
-        NotebookPhase::Admission,
+        prepare_phase,
         memory_pin,
         |store, reads| {
             writer.prepare_writer_normalization_locked(
@@ -565,7 +573,7 @@ fn run_input<E: LLMEngine>(
                 (input.preparation(), &fingerprint, now()),
                 reads,
                 &normalization_prerequisites(fields.operation),
-                &mut || receiving.check_storage_time(NotebookPhase::Admission),
+                &mut || receiving.check_storage_time(prepare_phase),
             )
         },
     )?;

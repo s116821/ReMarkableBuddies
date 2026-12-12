@@ -1104,6 +1104,14 @@ fn shared_reader_fixture() -> Result<SharedReaderFixture> {
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn shared_reader_fixture_with_writer(writer_enabled: bool) -> Result<SharedReaderFixture> {
+    shared_reader_fixture_with_handwriting(writer_enabled, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn shared_reader_fixture_with_handwriting(
+    writer_enabled: bool,
+    handwriting_enabled: bool,
+) -> Result<SharedReaderFixture> {
     let mut f = CorrectionFixture::new();
     crate::storage::target_generation::prepare(
         Arc::get_mut(&mut f.a).context("fixture Store already shared")?,
@@ -1111,6 +1119,11 @@ fn shared_reader_fixture_with_writer(writer_enabled: bool) -> Result<SharedReade
         crate::storage::target_generation::BaseKind::CompoundSelected,
         |_| Ok(()),
     )?;
+    if handwriting_enabled {
+        let correction = confirm(f.owner, Uuid::new_v4());
+        let revision = observed(f.command(&f.a, &correction, true));
+        f.drive(&mut f.engine(&f.a), revision);
+    }
     let identity = catalog::Identity {
         group: f.binding.group,
         profile: f.owner.profile,
@@ -1134,10 +1147,12 @@ fn shared_reader_fixture_with_writer(writer_enabled: bool) -> Result<SharedReade
     super::recovery::register_document(f.a.clone(), &identity, owner, &genesis);
     let path = f.storage.0.join("shared-reader.json");
     let settings = json!({"reader_enabled":true,"writer_enabled":writer_enabled});
-    files::atomic_json(
-        &path,
-        &json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings}),
-    )?;
+    let mut config =
+        json!({"paths": f.a.paths, "reader":{"selection": scope}, "product_settings":settings});
+    if handwriting_enabled {
+        config["handwriting"] = json!({"enabled": true, "profile": f.owner.profile});
+    }
+    files::atomic_json(&path, &config)?;
     preference_command::set_fixture_preference(
         f.a.clone(),
         &path,
@@ -3290,7 +3305,7 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             SelectedWriterPublication, SourceObservation,
         },
         device::stock_reader::PROCEDURE,
-        writer::selected::{run_fresh_stock_target, WriterTargetRequest},
+        writer::selected::{run_fresh_capture, run_fresh_stock_target, WriterTargetRequest},
     };
     use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as SdkUuid};
 
@@ -3333,7 +3348,7 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
         }
     }
 
-    let fixture = shared_reader_fixture_with_writer(true)?;
+    let fixture = shared_reader_fixture_with_handwriting(true, true)?;
     let store = &fixture.store;
     let reader = SelectedAdmission::new(store.clone(), fixture.scope.clone())?;
     let before = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
@@ -3413,9 +3428,14 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
     let masked_pixels = image::load_from_memory(&masked)?.into_rgb8();
     assert_eq!(masked_pixels.get_pixel(200, 200).0, [28; 3]);
     assert_eq!(masked_pixels.get_pixel(1000, 200).0, [255; 3]);
-    let request = "Make a note from inside the circle";
-    for (index, operation) in [Uuid::new_v4(), Uuid::new_v4()].into_iter().enumerate() {
-        let (policy, token) = ReaderPreferences::from_binding(
+    for (index, circled) in [false, true, true].into_iter().enumerate() {
+        let operation = Uuid::new_v4();
+        let request = if circled {
+            "Make a note from inside the circle"
+        } else {
+            "Make a note from this page"
+        };
+        let (mut policy, token) = ReaderPreferences::from_binding(
             store.clone(),
             fixture.path.clone(),
             &reader,
@@ -3423,6 +3443,14 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             fixture.group_binding.clone(),
             |_| panic!("stock Writer opened transport"),
         )?;
+        policy.start_model_wait()?;
+        // Move to the capture deadline without deferring the test. The
+        // response and original end-to-end windows are still available.
+        policy.cap_fixture_windows(Duration::ZERO, Duration::from_secs(420));
+        policy.finish_model_wait();
+        assert!(policy.require_acquisition_time().is_err());
+        policy.require_result_time()?;
+        assert!(policy.writer_preferences().config().handwriting.enabled);
         let (accepted, draft, target) = SelectedAdmission::with_gates(&[&reader], |store| {
             let mut reads = route::allowance();
             let (binding, _, _) = reader
@@ -3443,6 +3471,9 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
                 &mut reads,
             )?
             .publish_locked(store, &token, &mut reads)?;
+            if !circled {
+                return Ok((accepted, prepared, None));
+            }
             let intent = SelectedReaderWrite {
                 operation: writer::stage(operation, "target-interpretation"),
                 root: prepared.root.clone(),
@@ -3453,37 +3484,65 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
                     candidate: candidate.clone(),
                 },
             };
-            reader.interpret_fresh_writer_locked(
-                store,
-                &accepted,
-                &prepared,
-                &intent,
-                &mut reads,
-                &mut || Ok(()),
-            )
+            reader
+                .interpret_fresh_writer_locked(
+                    store,
+                    &accepted,
+                    &prepared,
+                    &intent,
+                    &mut reads,
+                    &mut || Ok(()),
+                )
+                .map(|(accepted, draft, target)| (accepted, draft, Some(target)))
         })?;
         let mut model = RegionalModel::default();
-        let input = WriterTargetRequest {
-            operation,
-            request: request.into(),
-            target,
-            guidance: None,
-            model_profile: "fixture".into(),
+        let selection = Selection {
+            accepted,
+            root: draft.root,
+            refine: None,
         };
-        let result = run_fresh_stock_target(
-            &reader,
-            &Selection {
-                accepted,
-                root: draft.root,
-                refine: None,
-            },
-            (&input, &draft.user),
-            &mut model,
-            policy.writer_preferences(),
-            None,
-            &mut || false,
-            &|| Ok(()),
-        )?;
+        let result = if let Some(target) = target {
+            let input = WriterTargetRequest {
+                operation,
+                request: request.into(),
+                target,
+                guidance: None,
+                model_profile: "fixture".into(),
+            };
+            run_fresh_stock_target(
+                &reader,
+                &selection,
+                (&input, &draft.user),
+                &mut model,
+                policy.writer_preferences(),
+                None,
+                &mut || false,
+                &|| Ok(()),
+            )?
+        } else {
+            let input = WriterImageRequest {
+                operation,
+                request: request.into(),
+                guidance: None,
+                model_profile: "fixture".into(),
+                image: SelectedWriterImage {
+                    source: draft.capture.clone(),
+                    turn: draft.user.clone(),
+                    ordinal: 0,
+                    page: 1,
+                },
+            };
+            run_fresh_capture(
+                &reader,
+                &selection,
+                &input,
+                &mut model,
+                policy.writer_preferences(),
+                None,
+                &mut || false,
+                &|| Ok(()),
+            )?
+        };
         let Some(SelectedWriterPublication::Published { acknowledgment, .. }) = result.publication
         else {
             anyhow::bail!(
@@ -3496,25 +3555,46 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             (written.conversation, written.exchange, written.outcome),
             (conversation, operation, Outcome::Generated)
         );
-        assert_eq!(model.requests, [vec![STANDARD.encode(&masked)], vec![]]);
+        let source_image = if circled { &masked } else { &original };
+        assert_eq!(
+            model.requests,
+            [
+                vec![STANDARD.encode(png()), STANDARD.encode(source_image)],
+                vec![]
+            ]
+        );
         let display = crate::conversation_layout::writer_draft_text(
             written.text.as_deref().unwrap(),
-            Some("About: Left concept"),
+            circled.then_some("About: Left concept"),
         )?;
-        assert!(display.contains("About: Left concept") && display.contains("x = 7"));
+        assert_eq!(display.contains("About: Left concept"), circled);
+        assert!(display.contains("x = 7"));
         let snapshot = store.selected_snapshot(&fixture.scope, MAX_ITEMS)?.unwrap();
         let records = SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(conversation)?;
-        assert_eq!(records.iter().filter(|record| matches!(record, Record::Turn(turn)
-            if turn.mode == Mode::Writer && turn.role == Role::User && turn.text.as_deref() == Some(request))).count(), index + 1);
+        assert_eq!(
+            records
+                .iter()
+                .filter(|record| matches!(record, Record::Turn(turn)
+            if turn.mode == Mode::Writer && turn.role == Role::User))
+                .count(),
+            index + 1
+        );
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Turn(turn)
+            if turn.id == draft.user.record_id && turn.text.as_deref() == Some(request))));
         assert!(records
             .iter()
             .any(|record| matches!(record, Record::Source(capture)
             if capture.turn == draft.user.record_id && capture.image.sha256 == digest(&original)
             && capture.stock_page_order.as_ref() == Some(&order))));
-        assert!(records
-            .iter()
-            .any(|record| matches!(record, Record::RegionSource(region)
-            if region.turn == draft.user.record_id && region.derived.sha256 == digest(&masked))));
+        assert_eq!(
+            records
+                .iter()
+                .any(|record| matches!(record, Record::RegionSource(region)
+            if region.turn == draft.user.record_id && region.derived.sha256 == digest(&masked))),
+            circled
+        );
         assert!(!records
             .iter()
             .any(|record| matches!(record, Record::Export(_))));

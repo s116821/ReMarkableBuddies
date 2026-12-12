@@ -132,9 +132,12 @@ impl<'a> FreshOperation<'a> {
             "fresh request source differs"
         );
         let excluded = ResidentPrepared::capture_exclusions(capture, request.operation)?;
-        self.handwriting = self
-            .preferences
-            .capture_writer_targets(writer, original, &excluded)?;
+        self.handwriting = self.preferences.capture_writer_targets(
+            writer,
+            original,
+            &excluded,
+            NotebookPhase::Admission,
+        )?;
         self.memory_view = memory
             .map(|provider| {
                 ensure!(
