@@ -786,7 +786,7 @@ fn stock_binding(
         current.receipt() == &binding.receipt,
         "Saved conversation owner changed"
     );
-    Ok(Some(current))
+    Ok(Some(*current))
 }
 
 fn bind_stock_opening(
