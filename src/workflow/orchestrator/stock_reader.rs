@@ -611,14 +611,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             };
             self.workflow.check_request_progress()?;
             let (interpretation, intent) = stock_interpretation::<M>(&response)?;
-            question.text = Some(interpretation.question().to_owned());
-            question.outcome = Outcome::Interpreted;
-            question.updated_ms = clock_ms()?;
-            let interpreted = self.ledger.advance(
-                Uuid::new_v4(),
+            let interpreted = retain_stock_interpretation(
+                &self.ledger,
                 root.clone(),
                 expected_turn.clone(),
-                question.clone(),
+                &mut question,
+                &interpretation,
+                target_images,
             )?;
             root = ExpectedHeads([interpreted.historical.applied_root_revision].into());
             expected_turn = self.ledger.expected(Namespace::Conversation, question.id)?;
@@ -1114,6 +1113,37 @@ fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, 
             Ok(marked @ BoundAnalysis::MarkedOnly { .. }) => Ok((marked, None)),
             _ => Err(error),
         },
+    }
+}
+
+fn retain_stock_interpretation(
+    ledger: &Ledger,
+    root: ExpectedHeads,
+    expected_turn: ExpectedHeads,
+    user: &mut Turn,
+    interpretation: &BoundAnalysis,
+    views: Vec<Vec<u8>>,
+) -> Result<crate::conversation::WriteResult> {
+    user.text = Some(interpretation.question().to_owned());
+    user.outcome = Outcome::Interpreted;
+    user.updated_ms = clock_ms()?;
+    let operation = Uuid::new_v4();
+    match interpretation {
+        BoundAnalysis::MarkedOnly { region, .. } => {
+            let overview = views
+                .into_iter()
+                .next()
+                .context("Stock Reader model overview absent")?;
+            ledger.interpret_stock_marked_question(
+                operation,
+                user.clone(),
+                root,
+                expected_turn,
+                *region,
+                overview,
+            )
+        }
+        BoundAnalysis::Answer(_) => ledger.advance(operation, root, expected_turn, user.clone()),
     }
 }
 
@@ -1798,6 +1828,165 @@ mod tests {
         assert_eq!(actual.views.len(), 4);
         assert!(actual.views == expected);
         Ok(())
+    }
+
+    #[test]
+    fn local_stock_marked_question_retains_exact_overview_and_source_on_reopen() -> Result<()> {
+        use crate::storage::ObjectRef;
+        use serde_json::json;
+
+        let path = std::env::temp_dir().join(format!("stock-reader-mark-{}", Uuid::new_v4()));
+        let config = Config {
+            paths: StorePaths {
+                data: path.join("data"),
+                cache: path.join("cache"),
+                credentials: path.join("credentials"),
+            },
+            ..Default::default()
+        };
+        let open = || -> Result<Ledger> {
+            Ok(Ledger::new(Arc::new(Store::open_source_target_startup(
+                &config,
+            )?)))
+        };
+        let run = (|| {
+            let mut binding: BindingReceipt =
+                serde_json::from_slice(include_bytes!("../../../tests/fixtures/binding-v1.json"))?;
+            binding.evidence_origin = PROCEDURE.into();
+            binding.source.capability_revision = PROCEDURE.into();
+            binding.source.evidence_procedure = PROCEDURE.into();
+            let source = binding.source.clone();
+            let conversation = binding.conversation;
+            let ledger = open()?;
+            ledger.create_bound_conversation(binding)?;
+            let root = || ledger.expected(Namespace::Conversation, conversation);
+
+            let StockSourceImages { png, views } = StockSourceImages::from_blank(include_bytes!(
+                "../../../tests/fixtures/notebook-ink/pens-small.rm"
+            ))?;
+            let overview = views
+                .first()
+                .context("fixture model overview absent")?
+                .clone();
+            let original = Media {
+                sha256: digest(&png),
+                bytes: png.len() as u64,
+                media_type: "image/png".into(),
+            };
+            ledger.stage_image(&original, png.as_slice())?;
+            let source_id = Uuid::new_v4();
+            let mut user = turn(
+                conversation,
+                Uuid::new_v4(),
+                Role::User,
+                Outcome::Prepared,
+                None,
+            )?;
+            user.sources.push(source_id);
+            let capture = ImageUse {
+                id: source_id,
+                conversation,
+                turn: user.id,
+                image: original.clone(),
+                observation: source.clone(),
+                stock_page_order: None,
+                width: 1404,
+                height: 1872,
+                purpose: "reader-saved-source".into(),
+                ordinal: 0,
+                parent: None,
+                parent_dimensions: None,
+                crop: None,
+                transform: [1.0 / 1404.0, 0.0, 0.0, 1.0 / 1872.0, 0.0, 0.0],
+                target: None,
+                captured_ms: user.created_ms,
+            };
+            ledger.append(Uuid::new_v4(), root()?, user.clone(), vec![capture])?;
+            let saved = ledger
+                .store()
+                .value(Namespace::Conversation, user.id)?
+                .context("prepared user absent")?;
+            let Record::Turn(mut user) = Ledger::decode(&saved)? else {
+                anyhow::bail!("prepared user differs");
+            };
+
+            let response = "QUESTION: G? unc. here
+QUESTION_BOX: 12,24,48,16
+HANDWRITTEN_QUESTION_MARK: present
+---
+ANSWER: NONE";
+            let (interpretation, intent) = stock_interpretation::<crate::OpenAI>(response)?;
+            assert!(intent.is_none());
+            let written = retain_stock_interpretation(
+                &ledger,
+                root()?,
+                ExpectedHeads([saved.revision_id].into()),
+                &mut user,
+                &interpretation,
+                views,
+            )?;
+            let interpreted = ledger
+                .store()
+                .value(Namespace::Conversation, user.id)?
+                .context("interpreted user absent")?;
+            let failure = admit_stock_reader(interpretation, true)
+                .err()
+                .context("marked fragment reached answer generation")?
+                .downcast::<RequestFailure>()?;
+            assert_eq!(failure.0, AttemptReason::UnclearRequest);
+            ledger.record_stock_reader_failure(
+                root()?,
+                ExpectedHeads([interpreted.revision_id].into()),
+                user.clone(),
+                failure.0,
+            )?;
+            drop(ledger);
+
+            let reopened = open()?;
+            let records = reopened.inspect(conversation, false)?;
+            assert!(records
+                .iter()
+                .any(|record| matches!(record, Record::Turn(turn)
+                if turn.id == user.id && turn.text.as_deref() == Some("G? unc. here"))));
+            assert!(records.iter().any(|record| matches!(record, Record::Source(capture)
+                if capture.id == source_id && capture.observation == source && capture.image == original)));
+            let receipt = reopened
+                .store()
+                .value(
+                    Namespace::Conversation,
+                    Ledger::receipt_id(written.historical.operation),
+                )?
+                .context("stock marked question receipt absent")?;
+            let Record::Receipt(receipt_record) = Ledger::decode(&receipt)? else {
+                anyhow::bail!("stock marked question record differs");
+            };
+            let mark = serde_json::to_value(
+                receipt_record
+                    .marked_question
+                    .context("stock marked region absent")?,
+            )?;
+            assert_eq!(mark["region"], json!([12, 24, 48, 16]));
+            assert_eq!(mark["source"], serde_json::to_value(source)?);
+            assert_eq!(mark["capture"]["record"], json!(source_id));
+            assert_eq!(
+                mark["interpreted_turn"]["revision"],
+                json!(interpreted.revision_id)
+            );
+            let [retained] = receipt.media_descriptors.as_slice() else {
+                anyhow::bail!("stock receipt must own exactly one overview");
+            };
+            assert_eq!(mark["overview"], serde_json::to_value(retained)?);
+            let read = |media: &Media| {
+                reopened.store().read_object(&ObjectRef {
+                    sha256: media.sha256.clone(),
+                    bytes: media.bytes,
+                })
+            };
+            assert!(read(retained)? == overview, "model overview bytes changed");
+            assert!(read(&original)? == png, "original source bytes changed");
+            Ok(())
+        })();
+        run.and(std::fs::remove_dir_all(path).map_err(Into::into))
     }
 
     #[test]

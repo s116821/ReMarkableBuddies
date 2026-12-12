@@ -28,9 +28,9 @@ pub enum SelectedReaderText {
 /// The exact full-page model input used to report overview coordinates.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct StockMarkedOverview {
-    media: Media,
+    pub(super) media: Media,
     #[serde(skip)]
-    png: std::sync::Arc<[u8]>,
+    pub(super) png: std::sync::Arc<[u8]>,
 }
 
 impl StockMarkedOverview {
@@ -158,7 +158,7 @@ fn record(
         kind: Kind::Value,
         media_descriptors: match &value {
             Record::SourceTarget(target) => target.media(),
-            Record::Receipt(receipt) => marked_question::selected_overview_media(receipt)
+            Record::Receipt(receipt) => marked_question::receipt_overview_media(receipt, false)
                 .cloned()
                 .into_iter()
                 .collect(),
