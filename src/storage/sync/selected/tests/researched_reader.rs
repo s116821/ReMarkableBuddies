@@ -64,6 +64,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         parts: Vec<String>,
         images: usize,
         submissions: usize,
+        memory_expected: bool,
         after_answer_handoff: Option<&'a dyn Fn()>,
     }
     impl LLMEngine for StockModel<'_> {
@@ -94,7 +95,16 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     .iter()
                     .filter(|line| line.contains(MEMORY))
                     .count();
-                assert_eq!(memory, usize::from(self.submissions == 2));
+                assert_eq!(
+                    memory,
+                    usize::from(self.memory_expected && self.submissions == 2)
+                );
+                if !self.memory_expected {
+                    assert!(self
+                        .parts
+                        .iter()
+                        .all(|line| !line.starts_with("ASSOCIATIVE_MEMORY:")));
+                }
                 Ok(())
             })?;
             match self.submissions {
@@ -110,16 +120,25 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         }
     }
 
-    for stale in [false, true] {
-        let setup = Setup::new(MemoryMode::Global, true, false);
-        let (policy, token) = ReaderPreferences::from_binding(
-            setup.f.a.clone(),
-            setup.path.clone(),
-            &setup.reader,
-            Instant::now(),
-            setup.f.binding.clone(),
-            |_| panic!("stock Reader requires no fixture transport"),
-        )?;
+    for (enabled, stale, foreign) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mode = if enabled {
+            MemoryMode::Global
+        } else {
+            MemoryMode::Off
+        };
+        let setup = Setup::new(mode, true, false);
+        if foreign {
+            let mut saved: Value = serde_json::from_slice(&fs::read(&setup.path)?)?;
+            saved["memory"]["selection"]["binding_sha256"] =
+                json!(digest(b"foreign fixture group binding"));
+            files::atomic_json(&setup.path, &saved)?;
+        }
+        let before = setup.snapshot().token;
         let document = setup.f.document;
         let source = Uuid::new_v4();
         let target = Uuid::new_v4();
@@ -156,16 +175,33 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             parts: vec![],
             images: 0,
             submissions: 0,
+            memory_expected: enabled,
             after_answer_handoff: stale.then_some(&change as &dyn Fn()),
         };
-        let result = crate::workflow::run_selected_stock_fixture(
-            setup.reader.clone(),
-            policy,
-            token,
-            receipt,
-            &mut model,
-            &mut || Ok(()),
-        );
+        let result = ReaderPreferences::from_binding(
+            setup.f.a.clone(),
+            setup.path.clone(),
+            &setup.reader,
+            Instant::now(),
+            setup.f.binding.clone(),
+            |_| panic!("stock Reader requires no fixture transport"),
+        )
+        .and_then(|(policy, token)| {
+            crate::workflow::run_selected_stock_fixture(
+                setup.reader.clone(),
+                policy,
+                token,
+                receipt,
+                &mut model,
+                &mut || Ok(()),
+            )
+        });
+        if foreign {
+            assert!(result.is_err(), "foreign memory binding was admitted");
+            assert_eq!(model.submissions, 0);
+            assert_eq!(setup.snapshot().token, before);
+            continue;
+        }
         assert_eq!(model.submissions, 2);
         if stale {
             assert!(

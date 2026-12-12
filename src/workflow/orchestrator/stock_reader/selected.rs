@@ -796,7 +796,7 @@ pub(crate) fn run_selected_stock_fixture(
     let mut workflow = Workflow::selected_owned_reader_fixture(reader.clone());
     let source = receipt.source.clone();
     let preference = policy.config().personalization_snapshot()?;
-    let provider = stock_memory(&reader, &policy)?.context("fixture memory disabled")?;
+    let provider = stock_memory(&reader, &policy)?;
     let binding = {
         let mut reads = policy.reads(ReaderPhase::Acquisition)?;
         let [catalog, preference] = policy.gates();
@@ -839,7 +839,7 @@ pub(crate) fn run_selected_stock_fixture(
             Ok(())
         })?;
     }
-    let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    let scene = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
     ensure!(
         source.content_revision.as_deref() == Some(digest(scene).as_str()),
         "fixture stock scene revision differs"
@@ -877,7 +877,7 @@ pub(crate) fn run_selected_stock_fixture(
         &reading,
         &images,
         (source.document, &preference, None),
-        Some(provider.as_ref()),
+        provider.as_deref(),
         &mut || Ok(()),
     )?;
     Ok(())
