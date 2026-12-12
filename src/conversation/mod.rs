@@ -37,6 +37,9 @@ mod selected;
 pub(crate) mod selected_reader_prepare;
 mod selected_reader_write;
 mod selected_writer;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use selected_writer::selected_stock_page_number;
+
 pub(crate) mod shared;
 pub use selected_reader_write::{
     SelectedReaderAcknowledgment, SelectedReaderPublication, SelectedReaderText,

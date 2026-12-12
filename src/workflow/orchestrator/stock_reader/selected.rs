@@ -1,4 +1,4 @@
-//! Stock saved-notebook producer for the selected Reader receiver.
+//! Stock saved-notebook producer for the selected Reader and Writer receivers.
 use super::*;
 use crate::{
     config::{self, Environment, Overrides},
@@ -21,6 +21,8 @@ use crate::{
     },
 };
 use std::{path::Path, sync::Arc};
+
+mod writer;
 
 pub(crate) fn run_selected_stock_reader(
     store: Arc<Store>,
@@ -49,7 +51,7 @@ pub(crate) fn run_selected_stock_reader(
     let _worker = Worker::google(store.clone(), startup.config().sync.clone())?;
     let mode = startup.mode_token().clone();
     drop(startup);
-    log::info!("RM2 selected stock notebook Reader ready");
+    log::info!("RM2 selected stock notebook service ready");
     loop {
         let _run = crate::measurement::Run::new();
         let released = workflow.wait_for_stock_reader(false)?;
@@ -69,6 +71,7 @@ pub(crate) fn run_selected_stock_reader(
                 Overrides::default(),
                 Environment::current(),
             )?;
+            let model = effective.model.clone();
             let mut engine = OpenAI::new(
                 effective.model,
                 effective.key.into_string(),
@@ -79,7 +82,7 @@ pub(crate) fn run_selected_stock_reader(
                 &mut workflow,
                 &Ledger::new(store.clone()),
                 &notebook,
-                &mut engine,
+                (&mut engine, &model),
                 policy,
                 token,
                 released.input,
@@ -335,7 +338,7 @@ fn receive<M: LLMEngine>(
     workflow: &mut Workflow,
     ledger: &Ledger,
     notebook: &Notebook,
-    engine: &mut M,
+    (engine, model): (&mut M, &str),
     policy: ReaderPreferences,
     token: SelectionToken,
     mut input: RequestInput,
@@ -373,14 +376,53 @@ fn receive<M: LLMEngine>(
     if let Some(revision) = paper_revision {
         observation.content_revision = Some(revision);
     }
-    let (attempt, images) = prepare(
+    let StockSourceImages { png, views } = page;
+    let images = views
+        .into_iter()
+        .map(|bytes| STANDARD.encode(bytes))
+        .collect::<Vec<_>>();
+    let routed = if policy.config().admits_writer(false) {
+        match writer::recognize(
+            workflow, &policy, &reader, notebook, &opened, &mut input, engine, &images,
+        ) {
+            Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
+            Ok(submission::Routed::Note {
+                request,
+                guidance,
+                action: submission::NoteAction::Page { export: None },
+            }) => {
+                return writer::draft(
+                    workflow,
+                    ledger,
+                    &reader,
+                    &policy,
+                    notebook,
+                    &opened,
+                    &mut input,
+                    (&observation, png),
+                    engine,
+                    model,
+                    request,
+                    guidance,
+                );
+            }
+            Ok(submission::Routed::Note { .. }) => {
+                Some(Err(RequestFailure(AttemptReason::UnclearRequest).into()))
+            }
+            Err(error) if error.is::<RequestFailure>() => Some(Err(error)),
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let attempt = prepare(
         workflow,
         ledger,
         &reader,
         policy,
         &opened.binding,
         &observation,
-        page,
+        (png, routed.is_some()),
     )?;
     answer(
         workflow,
@@ -389,7 +431,7 @@ fn receive<M: LLMEngine>(
         engine,
         (opened, &mut input),
         attempt,
-        &images,
+        (&images, routed),
         &preference,
         provider.as_deref(),
     )
@@ -402,21 +444,21 @@ fn prepare(
     policy: ReaderPreferences,
     binding: &SelectedBindingCandidate,
     observation: &SourceObservation,
-    page: StockSourceImages,
-) -> Result<(Attempt, Vec<String>)> {
-    let StockSourceImages { png, views } = page;
-    let images = views
-        .into_iter()
-        .map(|bytes| STANDARD.encode(bytes))
-        .collect::<Vec<_>>();
+    (png, routed): (Vec<u8>, bool),
+) -> Result<Attempt> {
     let png_sha256 = digest(&png);
     let (token, acknowledgment) = {
         let token = binding.selection();
-        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        let phase = if routed {
+            ReaderPhase::Result
+        } else {
+            ReaderPhase::Acquisition
+        };
+        let mut reads = policy.reads(phase)?;
         let [catalog, preference] = policy.gates();
         SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
             policy.verify_locked(store, reader, token, &mut reads)?;
-            policy.require_acquisition_time()?;
+            policy.require_phase_time(phase)?;
             workflow.check_request_progress()?;
             // The opening already confirmed this binding. The retained
             // source and current selected token own Prepare after navigation.
@@ -427,14 +469,20 @@ fn prepare(
                 binding,
                 Uuid::new_v4(),
                 clock_ms()?,
+                None,
                 &mut reads,
             )?
             .publish_locked(store, token, &mut reads)
         })?
     };
-    let attempt =
-        Attempt::prepare_stock(ledger, workflow, token, acknowledgment, policy, &png_sha256)?;
-    Ok((attempt, images))
+    Attempt::prepare_stock(
+        ledger,
+        workflow,
+        token,
+        acknowledgment,
+        policy,
+        (&png_sha256, routed),
+    )
 }
 
 fn confirm_stock(notebook: &Notebook, target: &Selection, input: &mut RequestInput) -> Result<()> {
@@ -454,7 +502,7 @@ fn answer<M: LLMEngine>(
     engine: &mut M,
     (opened, input): (Opened, &mut RequestInput),
     mut attempt: Attempt,
-    images: &[String],
+    (images, routed): (&[String], Option<Result<String>>),
     preference: &crate::config::PersonalizationSnapshot,
     provider: Option<&dyn crate::memory::Provider>,
 ) -> Result<()> {
@@ -475,7 +523,7 @@ fn answer<M: LLMEngine>(
         engine,
         &mut attempt,
         &opened.binding,
-        (images, opened.history.as_deref()),
+        (images, opened.history.as_deref(), routed),
         &mut || workflow.check_request_progress(),
         // The Prepare commit already verified the exact destination. A later
         // foreground move affects display, while owning-session loss stops work.
@@ -609,20 +657,24 @@ fn recognize<M: LLMEngine>(
     engine: &mut M,
     attempt: &mut Attempt,
     binding: &SelectedBindingCandidate,
-    (images, history): (&[String], Option<&str>),
+    (images, history, routed): (&[String], Option<&str>, Option<Result<String>>),
     progress: &mut dyn FnMut() -> Result<()>,
     confirm: &mut dyn FnMut() -> Result<()>,
 ) -> Result<StockRecognition> {
-    stock_recognition_inputs(engine, images, None, history, None)?;
-    let response = attempt.selected_first_answer()?.execute_model_with_guard(
-        engine,
-        &mut || {
-            attempt.model_progress()?;
-            progress()
-        },
-        None,
-        confirm,
-    );
+    let response = if let Some(routed) = routed {
+        routed
+    } else {
+        stock_recognition_inputs(engine, images, None, history, None)?;
+        attempt.selected_first_answer()?.execute_model_with_guard(
+            engine,
+            &mut || {
+                attempt.model_progress()?;
+                progress()
+            },
+            None,
+            confirm,
+        )
+    };
     engine.clear_content();
     match response.and_then(|raw| stock_interpretation::<M>(&raw)) {
         Ok((interpretation, intent)) => {
@@ -1063,21 +1115,26 @@ pub(crate) fn run_selected_stock_fixture(
         source.content_revision.as_deref() == Some(digest(scene).as_str()),
         "fixture stock scene revision differs"
     );
-    let (mut attempt, images) = prepare(
+    let StockSourceImages { png, views } = StockSourceImages::from_blank(scene)?;
+    let images = views
+        .into_iter()
+        .map(|bytes| STANDARD.encode(bytes))
+        .collect::<Vec<_>>();
+    let mut attempt = prepare(
         &mut workflow,
         &ledger,
         &reader,
         policy,
         &binding,
         &source,
-        StockSourceImages::from_blank(scene)?,
+        (png, false),
     )?;
     let (reading, intent) = match recognize(
         &ledger,
         engine,
         &mut attempt,
         &binding,
-        (&images, None),
+        (&images, None, None),
         &mut || Ok(()),
         validate_handoff,
     )? {

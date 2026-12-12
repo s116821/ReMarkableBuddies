@@ -625,7 +625,7 @@ impl Selected {
         token: SelectionToken,
         acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
         policy: ReaderPreferences,
-        png_sha256: &str,
+        (png_sha256, routed): (&str, bool),
     ) -> Result<(Self, Turn)> {
         let (mut selected, turn) = Self::new_resident_with_source(
             ledger,
@@ -633,7 +633,11 @@ impl Selected {
             token,
             acknowledgment,
             policy,
-            ReaderPhase::Acquisition,
+            if routed {
+                ReaderPhase::Result
+            } else {
+                ReaderPhase::Acquisition
+            },
             |_, source| {
                 anyhow::ensure!(
                     matches!(source, Record::Source(image)
@@ -645,6 +649,9 @@ impl Selected {
             },
         )?;
         selected.stock = true;
+        if routed {
+            selected.model_stage.set(1);
+        }
         Ok((selected, turn))
     }
 

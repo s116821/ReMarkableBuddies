@@ -129,6 +129,7 @@ impl ResidentPrepared {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_stock_bound(
         store: &Store,
         accepted: &SelectionToken,
@@ -136,6 +137,7 @@ impl ResidentPrepared {
         binding: &SelectedBindingCandidate,
         operation: Uuid,
         timestamp: u64,
+        writer_request: Option<String>,
         reads: &mut SelectedReadBudget,
     ) -> Result<Self> {
         let (observation, png) = capture;
@@ -163,7 +165,7 @@ impl ResidentPrepared {
             binding,
             operation,
             timestamp,
-            None,
+            writer_request,
             reads,
         )
     }
@@ -415,7 +417,12 @@ impl ResidentPrepared {
                         observation: observation.clone(),
                         width: 1404,
                         height: 1872,
-                        purpose: "reader-saved-source".into(),
+                        purpose: if writer {
+                            "writer-saved-source"
+                        } else {
+                            "reader-saved-source"
+                        }
+                        .into(),
                         ordinal: 0,
                         parent: None,
                         parent_dimensions: None,

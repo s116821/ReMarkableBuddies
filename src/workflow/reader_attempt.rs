@@ -264,7 +264,7 @@ impl Attempt {
         token: crate::storage::selection::SelectionToken,
         acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
         policy: crate::storage::sync::selected::ReaderPreferences,
-        png_sha256: &str,
+        (png_sha256, routed): (&str, bool),
     ) -> Result<Self> {
         let capture = acknowledgment.capture.record_id;
         let (selected, user) = selected::Selected::new_stock(
@@ -273,7 +273,7 @@ impl Attempt {
             token,
             acknowledgment,
             policy,
-            png_sha256,
+            (png_sha256, routed),
         )?;
         Ok(Self::selected_input(workflow, selected, user, capture))
     }
