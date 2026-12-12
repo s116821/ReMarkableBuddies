@@ -618,6 +618,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &mut question,
                 &interpretation,
                 target_images,
+                local,
             )?;
             root = ExpectedHeads([interpreted.historical.applied_root_revision].into());
             expected_turn = self.ledger.expected(Namespace::Conversation, question.id)?;
@@ -1134,6 +1135,7 @@ fn retain_stock_interpretation(
     user: &mut Turn,
     interpretation: &BoundAnalysis,
     views: Vec<Vec<u8>>,
+    local: Option<&super::Dispatch<'_>>,
 ) -> Result<crate::conversation::WriteResult> {
     user.text = Some(interpretation.question().to_owned());
     user.outcome = Outcome::Interpreted;
@@ -1148,10 +1150,10 @@ fn retain_stock_interpretation(
             ledger.interpret_stock_marked_question(
                 operation,
                 user.clone(),
-                root,
-                expected_turn,
+                (root, expected_turn),
                 region,
                 overview,
+                local.map(super::Dispatch::local_lifetime),
             )
         }
         None => ledger.advance(operation, root, expected_turn, user.clone()),
@@ -1843,19 +1845,34 @@ mod tests {
 
     #[test]
     fn local_stock_marked_question_retains_exact_overview_and_source_on_reopen() -> Result<()> {
-        check_local_stock_marked_question(false)
+        check_local_stock_marked_question(StockMarkCase::Clarification)
     }
 
     #[test]
     fn local_stock_answerable_marked_question_retains_exact_overview_on_reopen() -> Result<()> {
-        check_local_stock_marked_question(true)
+        check_local_stock_marked_question(StockMarkCase::Answer)
     }
 
-    fn check_local_stock_marked_question(answerable: bool) -> Result<()> {
+    #[test]
+    fn isolated_backup_stock_marked_question_keeps_answer_and_both_images_on_restore() -> Result<()>
+    {
+        check_local_stock_marked_question(StockMarkCase::IsolatedBackupAnswer)
+    }
+
+    enum StockMarkCase {
+        Clarification,
+        Answer,
+        IsolatedBackupAnswer,
+    }
+
+    fn check_local_stock_marked_question(case: StockMarkCase) -> Result<()> {
+        use crate::storage::ordinary_restore::{tests::Fixture, Publication};
+        use crate::storage::sync::mode::SyncModeChoice;
         use crate::storage::ObjectRef;
         use serde_json::json;
 
         let path = std::env::temp_dir().join(format!("stock-reader-mark-{}", Uuid::new_v4()));
+        let config_path = path.join("config.json");
         let config = Config {
             paths: StorePaths {
                 data: path.join("data"),
@@ -1864,6 +1881,7 @@ mod tests {
             },
             ..Default::default()
         };
+        let answerable = !matches!(case, StockMarkCase::Clarification);
         let open = || -> Result<Ledger> {
             Ok(Ledger::new(Arc::new(Store::open_source_target_startup(
                 &config,
@@ -1878,6 +1896,28 @@ mod tests {
             let source = binding.source.clone();
             let conversation = binding.conversation;
             let ledger = open()?;
+            let local = if matches!(case, StockMarkCase::IsolatedBackupAnswer) {
+                std::fs::write(
+                    &config_path,
+                    serde_json::to_vec(
+                        &json!({"paths": config.paths,"personalization":{"enabled":true,"text":"Keep the equations."}}),
+                    )?,
+                )?;
+                let store = ledger.store();
+                store.set_sync_mode(
+                    &store.sync_mode_snapshot()?.token,
+                    Uuid::new_v4(),
+                    SyncModeChoice::IsolatedBackup {
+                        binding_sha256: digest(b"fixture binding"),
+                    },
+                )?;
+                assert!(store
+                    .ordinary_mode_lease(&store.sync_mode_snapshot()?.token)
+                    .is_err());
+                Some(super::super::Dispatch::local(&config, &ledger)?)
+            } else {
+                None
+            };
             ledger.create_bound_conversation(binding)?;
             let root = || ledger.expected(Namespace::Conversation, conversation);
 
@@ -1954,6 +1994,7 @@ ANSWER: Deferred"#
                 &mut user,
                 &interpretation,
                 views,
+                local.as_ref(),
             )?;
             let interpreted = ledger
                 .store()
@@ -1983,9 +2024,30 @@ ANSWER: Deferred"#
                     failure.0,
                 )?;
             }
-            drop(ledger);
-
-            let reopened = open()?;
+            drop(local);
+            let replacement;
+            let reopened = if matches!(case, StockMarkCase::IsolatedBackupAnswer) {
+                let store = ledger.store();
+                let lease = store.sync_mode_lease(&store.sync_mode_snapshot()?.token)?;
+                let package = path.join("isolated-package");
+                let inspection = store
+                    .export_isolated_package(&lease, &package, &config_path, &mut None)?
+                    .context("isolated marked-question package absent")?;
+                assert!(inspection.data.complete_media);
+                let archive = package.join("data");
+                replacement = Fixture::new();
+                let destination = replacement.open();
+                let plan = destination.prepare_replacement_restore(&archive, || Ok(()))?;
+                assert!(matches!(
+                    destination.apply_replacement_restore(&archive, &plan.conditions, || Ok(()))?,
+                    Publication::Verified(_)
+                ));
+                drop(destination);
+                Ledger::new(replacement.open())
+            } else {
+                drop(ledger);
+                open()?
+            };
             let records = reopened.inspect(conversation, false)?;
             assert!(records
                 .iter()
@@ -1996,7 +2058,8 @@ ANSWER: Deferred"#
                     .iter()
                     .any(|record| matches!(record, Record::Turn(answer)
                     if answer.role == Role::Assistant && answer.outcome == Outcome::Generated
-                    && answer.exchange == user.exchange && answer.sequence > user.sequence)));
+                    && answer.exchange == user.exchange && answer.sequence > user.sequence
+                    && answer.text.as_deref() == Some("Use the alpha convention."))));
             }
             assert!(records.iter().any(|record| matches!(record, Record::Source(capture)
                 if capture.id == source_id && capture.observation == source && capture.image == original)));

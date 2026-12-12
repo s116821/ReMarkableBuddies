@@ -31,7 +31,7 @@ pub(crate) struct PreparedMark {
     overview: Media,
     region: [i32; 4],
     owns_overview: bool,
-    ordinary: OrdinaryModeLease,
+    erase_lease: Option<OrdinaryModeLease>,
 }
 
 pub(super) struct MarkPublication {
@@ -412,7 +412,7 @@ impl PreparedMark {
     pub(super) fn bind(
         self,
         interpreted: &Envelope,
-    ) -> Result<(MarkPublication, OrdinaryModeLease)> {
+    ) -> Result<(MarkPublication, Option<OrdinaryModeLease>)> {
         Ok((
             MarkPublication {
                 owned_overview: self.owns_overview.then(|| self.overview.clone()),
@@ -424,7 +424,7 @@ impl PreparedMark {
                     region: self.region,
                 },
             },
-            self.ordinary,
+            self.erase_lease,
         ))
     }
 }
@@ -745,11 +745,23 @@ impl Ledger {
         &self,
         operation: Uuid,
         turn: Turn,
-        expected_root: ExpectedHeads,
-        expected_turn: ExpectedHeads,
+        (expected_root, expected_turn): (ExpectedHeads, ExpectedHeads),
         region: [i32; 4],
         png: Vec<u8>,
+        local: Option<&crate::mode_maintenance::LocalDispatchLifetime>,
     ) -> Result<super::WriteResult> {
+        // Local dispatch already pins its Store in LocalOnly or IsolatedBackup.
+        // The legacy Reader still needs the ordinary guard for this publication.
+        let _legacy_lease = match local {
+            Some(local) => {
+                ensure!(
+                    local.admits_store(&self.store),
+                    "stock marked question Store changed"
+                );
+                None
+            }
+            None => Some(self.ordinary_mark_lease()?),
+        };
         let [capture] = turn.sources.as_slice() else {
             anyhow::bail!("stock marked question needs its original saved source");
         };
@@ -783,6 +795,11 @@ impl Ledger {
         Ok(write)
     }
 
+    fn ordinary_mark_lease(&self) -> Result<OrdinaryModeLease> {
+        let mode = self.store.sync_mode_snapshot()?;
+        self.store.ordinary_mode_lease(&mode.token)
+    }
+
     fn prepare_marked_question(
         &self,
         turn: &Turn,
@@ -793,8 +810,11 @@ impl Ledger {
         stock_overview: Option<&Media>,
     ) -> Result<(ExpectedHeads, PreparedMark)> {
         self.complete_store()?;
-        let mode = self.store.sync_mode_snapshot()?;
-        let ordinary = self.store.ordinary_mode_lease(&mode.token)?;
+        let erase_lease = if stock_overview.is_none() {
+            Some(self.ordinary_mark_lease()?)
+        } else {
+            None
+        };
         checked_region(region)?;
         ensure!(
             turn.role == Role::User
@@ -857,7 +877,7 @@ impl Ledger {
             overview,
             region,
             owns_overview: stock_overview.is_some(),
-            ordinary,
+            erase_lease,
         };
         // Keep the prepared turn's exact capture relation and CAS its revision.
         Ok((

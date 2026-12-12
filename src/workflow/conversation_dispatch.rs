@@ -163,6 +163,11 @@ impl<'a> Dispatch<'a> {
         self.memory.clone()
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn local_lifetime(&self) -> &crate::mode_maintenance::LocalDispatchLifetime {
+        &self._local
+    }
+
     pub(super) fn require_ledger(&self, ledger: &Ledger) -> Result<()> {
         ensure!(
             Arc::ptr_eq(&self.store, ledger.store()),
