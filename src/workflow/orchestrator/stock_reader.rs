@@ -992,7 +992,6 @@ fn bind_stock_opening(
     source_observation: &SourceObservation,
     initial_scene: Option<&[u8]>,
 ) -> Result<()> {
-    ledger.create(conversation, Uuid::new_v4(), clock_ms()?)?;
     let receipt = BindingReceipt {
         operation,
         conversation,
@@ -1002,21 +1001,14 @@ fn bind_stock_opening(
         intended_target: Some(opened.page()),
         observed_document: opened.document(),
         observed_page: opened.page(),
-        // The append state machine already witnessed this exact extension.
-        observed_order: order.iter().copied().chain([opened.page()]).collect(),
+        observed_order: opened.order(),
         expected_order: order,
         persisted_revision: revision(initial_scene),
         observed_ms: clock_ms()?,
         evidence_origin: PROCEDURE.into(),
         acquisition: BindingAcquisition::Inserted,
     };
-    let id = Ledger::binding_id(opened.document(), opened.page());
-    ledger.bind(
-        operation,
-        ledger.expected(Namespace::Conversation, conversation)?,
-        ledger.expected(Namespace::Conversation, id)?,
-        receipt,
-    )?;
+    ledger.create_bound_conversation(receipt)?;
     Ok(())
 }
 
@@ -1970,7 +1962,12 @@ mod tests {
                     document: page(source.document)?,
                     page: page(receipt.observed_page)?,
                 },
-                vec![page(source.page)?, page(receipt.observed_page)?],
+                receipt
+                    .observed_order
+                    .iter()
+                    .copied()
+                    .map(page)
+                    .collect::<Result<Vec<_>>>()?,
             )
             .map_err(|error| anyhow::anyhow!("fixture blank destination: {error:?}"))?,
             session: "stock-blank-session".into(),
@@ -1985,17 +1982,41 @@ mod tests {
                 credentials: path.join("credentials"),
             })?;
             let ledger = Ledger::new(Arc::new(store));
-            bind_stock_opening(
+            // The observed neighbor was absent from this stale pre-insertion order.
+            let stale = bind_stock_opening(
                 &ledger,
                 (receipt.conversation, receipt.operation),
                 &selection,
                 vec![source.page],
                 &source,
                 None,
+            );
+            assert_eq!(
+                stale.unwrap_err().to_string(),
+                "acquisition receipt order mismatch"
+            );
+            assert!(ledger
+                .store()
+                .value(Namespace::Conversation, receipt.conversation)?
+                .is_none());
+            bind_stock_opening(
+                &ledger,
+                (receipt.conversation, receipt.operation),
+                &selection,
+                receipt.expected_order,
+                &source,
+                None,
             )?;
             let lookup = || stock_binding(&ledger, selection.document(), selection.page());
             let binding = lookup()?.context("blank binding was not saved")?;
+            assert_eq!(binding.receipt().observed_order, receipt.observed_order);
             assert_eq!(binding.receipt().source.content_revision, None);
+            let first_root = ledger
+                .store()
+                .value(Namespace::Conversation, receipt.conversation)?
+                .context("blank conversation missing")?;
+            assert!(first_root.parents.is_empty());
+            assert_eq!(first_root.revision_id, binding.root_revision());
             assert!(ledger
                 .inspect(receipt.conversation, false)?
                 .iter()

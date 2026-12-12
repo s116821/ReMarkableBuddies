@@ -2251,6 +2251,22 @@ impl Ledger {
         expected_binding: ExpectedHeads,
         receipt: BindingReceipt,
     ) -> Result<WriteResult> {
+        self.bind_page(operation, Some(expected_root), expected_binding, receipt)
+    }
+
+    /// Publish a newly opened conversation and its page binding in one store commit.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn create_bound_conversation(&self, receipt: BindingReceipt) -> Result<WriteResult> {
+        self.bind_page(receipt.operation, None, ExpectedHeads::default(), receipt)
+    }
+
+    fn bind_page(
+        &self,
+        operation: Uuid,
+        existing_root: Option<ExpectedHeads>,
+        expected_binding: ExpectedHeads,
+        receipt: BindingReceipt,
+    ) -> Result<WriteResult> {
         let fingerprint = Self::fingerprint(&("bind", &receipt))?;
         if let Some(prior) = self.replay(operation, &fingerprint)? {
             return Ok(prior);
@@ -2258,7 +2274,19 @@ impl Ledger {
         ensure!(receipt.operation == operation, "receipt operation mismatch");
         Self::validate_binding_receipt(&receipt)?;
         let id = Self::binding_id(receipt.observed_document, receipt.observed_page);
-        let (_, mut root) = self.live_root(receipt.conversation, Some(&expected_root))?;
+        let (mut root, expected_root) = match existing_root {
+            Some(heads) => (self.live_root(receipt.conversation, Some(&heads))?.1, heads),
+            None => (
+                Root {
+                    id: receipt.conversation,
+                    next_sequence: 0,
+                    binding: None,
+                    created_ms: receipt.observed_ms,
+                    updated_ms: receipt.observed_ms,
+                },
+                ExpectedHeads::default(),
+            ),
+        };
         ensure!(
             root.binding.is_none_or(|prior| prior == id),
             "conversation already claims another page"
