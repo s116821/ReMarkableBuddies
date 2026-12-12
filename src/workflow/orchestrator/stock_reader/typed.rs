@@ -64,7 +64,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             seal: digest(cleared_scene),
         };
         let mut page = StockTypedPage {
-            notebook: Notebook::installed()?,
+            notebook: Notebook::installed()?.for_typed_reply(),
             workflow: &mut self.workflow,
             input,
             baseline: cleared_scene,
@@ -267,7 +267,10 @@ impl StockTypedPage<'_> {
                 Some(&self.previous),
                 &expected,
                 end,
-                &mut || self.workflow.check_request_progress(),
+                &mut || {
+                    self.workflow.check_request_progress()?;
+                    self.notebook.check_session(&selected.session)
+                },
             )?;
             let seal = observation
                 .content_revision
@@ -395,15 +398,17 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
             inserted: false,
         };
         self.workflow.check_request_progress()?;
+        self.notebook.check_session(&selected.session)?;
         let revision = self
             .output
             .as_mut()
             .context("Typed stock answer output absent")?
-            .observe_submitted_answer(&target, Some(&self.previous), &self.prefix)?;
+            .observe_submitted_text(&target, Some(&self.previous), &self.prefix)?;
         ensure!(
             revision.as_deref() == Some(self.state.seal.as_str()),
             "Typed stock answer save changed before settlement"
         );
+        self.notebook.check_session(&selected.session)?;
         Ok(original.clone())
     }
 
