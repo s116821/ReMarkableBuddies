@@ -345,10 +345,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             None
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
-        let rendered = stock_source_png(&captured, deadline, &mut || {
+        let rendered = stock_source_images(&captured, deadline, &mut || {
             self.workflow.check_request_progress()
         });
-        let (png, patterned_revision) = report_stock_source_failure(rendered, inserted, || {
+        let (page, paper_revision) = report_stock_source_failure(rendered, inserted, || {
             ensure!(Instant::now() < deadline, "Stock Reader request expired");
             self.workflow.check_request_progress()?;
             let target = StockOutputTarget {
@@ -359,10 +359,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             };
             present_source_failure(&mut self.workflow, &target, &mut input)
         })?;
-        if let Some(revision) = patterned_revision {
+        if let Some(revision) = paper_revision {
             source_observation.content_revision = Some(revision);
         }
-        let target_images = Screenshot::reader_images_from_owned_png(&png)?;
+        let StockSourceImages {
+            png,
+            views: target_images,
+        } = page;
         let images = target_images
             .iter()
             .map(|bytes| STANDARD.encode(bytes))
@@ -1016,26 +1019,40 @@ fn bind_stock_opening(
     Ok(())
 }
 
-fn stock_source_png(
+#[derive(Debug)]
+struct StockSourceImages {
+    png: Vec<u8>,
+    views: Vec<Vec<u8>>,
+}
+
+impl StockSourceImages {
+    fn from_blank(scene: &[u8]) -> Result<Self> {
+        use crate::retrieval::notebook::saved_render::render_saved_blank_page_rows;
+        let pixels = image::DynamicImage::ImageRgba8(render_saved_blank_page_rows(scene, 1872)?);
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png)?;
+        Ok(Self {
+            png: png.into_inner(),
+            views: Screenshot::reader_images_from_pixels(&pixels)?,
+        })
+    }
+}
+
+fn stock_source_images(
     captured: &crate::device::stock_reader::CapturedSource,
     deadline: Instant,
     progress: &mut dyn FnMut() -> Result<()>,
-) -> Result<(Vec<u8>, Option<String>)> {
+) -> Result<(StockSourceImages, Option<String>)> {
     use crate::{
-        retrieval::notebook::saved_render::{
-            render_saved_blank_page_rows, render_stock_notebook_page,
-        },
+        retrieval::notebook::saved_render::render_stock_notebook_page,
         workflow::resident_source::original_pdf::saved_notebook::with_stock_template,
     };
     let scene = &captured.scene;
     let template = &captured.selection.template;
     if template == "Blank" {
-        let original = render_saved_blank_page_rows(scene, 1872)?;
-        let mut png = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(original).write_to(&mut png, image::ImageFormat::Png)?;
-        return Ok((png.into_inner(), None));
+        return Ok((StockSourceImages::from_blank(scene)?, None));
     }
-    with_stock_template(template, deadline, progress, |svg, png| {
+    let (png, revision) = with_stock_template(template, deadline, progress, |svg, png| {
         let revision = digest(&serde_json::to_vec(&(
             "stock-reader-paper-inputs-v1",
             template,
@@ -1043,8 +1060,10 @@ fn stock_source_png(
             svg.map(digest),
             png.map(digest),
         ))?);
-        Ok((render_stock_notebook_page(scene, svg, png)?, Some(revision)))
-    })
+        Ok((render_stock_notebook_page(scene, svg, png)?, revision))
+    })?;
+    let views = Screenshot::reader_images_from_owned_png(&png)?;
+    Ok((StockSourceImages { png, views }, Some(revision)))
 }
 
 fn report_stock_source_failure<T>(
@@ -1752,6 +1771,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn blank_reader_keeps_the_saved_png_and_all_four_provider_views() -> Result<()> {
+        use crate::retrieval::notebook::saved_render::render_saved_blank_page_rows;
+
+        let scene = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
+        let pixels = render_saved_blank_page_rows(scene, 1872)?;
+        let mut saved = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels).write_to(&mut saved, image::ImageFormat::Png)?;
+        let expected = Screenshot::reader_images_from_owned_png(saved.get_ref())?;
+
+        let actual = StockSourceImages::from_blank(scene)?;
+        assert!(actual.png.as_slice() == saved.get_ref().as_slice());
+        assert_eq!(actual.views.len(), 4);
+        assert!(actual.views == expected);
+        Ok(())
+    }
+
+    #[test]
     fn stock_recognition_submits_before_the_optional_heading() {
         use crate::llm::{ModelHandoff, ProviderRefused};
         use std::cell::Cell;
@@ -1844,7 +1880,7 @@ mod tests {
         };
         for fresh in [true, false] {
             let mut shown = 0;
-            let result = stock_source_png(
+            let result = stock_source_images(
                 &source,
                 Instant::now() + Duration::from_secs(5),
                 &mut || Ok(()),
