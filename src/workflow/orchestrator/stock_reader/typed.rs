@@ -64,7 +64,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             seal: digest(cleared_scene),
         };
         let mut page = StockTypedPage {
-            notebook: Notebook::installed()?,
+            notebook: Notebook::installed()?.for_typed_reply(),
             workflow: &mut self.workflow,
             input,
             baseline: cleared_scene,

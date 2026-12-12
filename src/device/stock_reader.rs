@@ -103,6 +103,13 @@ pub(crate) struct CapturedSource {
 pub(crate) struct Notebook {
     root: PathBuf,
     settings: PathBuf,
+    usage: NotebookUse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NotebookUse {
+    PageGesture,
+    TypedReply,
 }
 
 impl Notebook {
@@ -114,7 +121,16 @@ impl Notebook {
         Ok(Self {
             root: ROOT.into(),
             settings: SETTINGS.into(),
+            usage: NotebookUse::PageGesture,
         })
+    }
+
+    /// Typed replies address an already bound page using keyboard input only.
+    pub(crate) fn for_typed_reply(self) -> Self {
+        Self {
+            usage: NotebookUse::TypedReply,
+            ..self
+        }
     }
 
     pub(crate) fn select(&self) -> Result<Selection> {
@@ -165,6 +181,7 @@ impl Notebook {
         Self {
             settings: root.join("xochitl.conf"),
             root,
+            usage: NotebookUse::PageGesture,
         }
     }
 
@@ -196,7 +213,7 @@ impl Notebook {
                 session,
                 read,
                 |saved, meta, content| {
-                    template = Some(Self::stock_template(&saved.owner.page, meta, content)?);
+                    template = Some(self.stock_template(&saved.owner.page, meta, content)?);
                     Ok(())
                 },
             )?;
@@ -213,6 +230,7 @@ impl Notebook {
     }
 
     fn stock_template(
+        &self,
         page: &str,
         meta: &serde_json::Value,
         content: &serde_json::Value,
@@ -221,11 +239,15 @@ impl Notebook {
             meta["type"] == "DocumentType"
                 && meta["deleted"] != true
                 && meta["parent"] != "trash"
-                && content["fileType"] == "notebook"
-                && content["orientation"] == "portrait"
-                && content["zoomMode"] == "bestFit",
-            "Stock Reader requires a portrait best-fit notebook page"
+                && content["fileType"] == "notebook",
+            "Stock Reader requires an active notebook"
         );
+        if self.usage == NotebookUse::PageGesture {
+            ensure!(
+                content["orientation"] == "portrait" && content["zoomMode"] == "bestFit",
+                "Stock Reader requires a portrait best-fit notebook page"
+            );
+        }
         let template = content["cPages"]["pages"]
             .as_array()
             .and_then(|pages| {
@@ -258,7 +280,7 @@ impl Notebook {
                     .iter()
                     .map(|entry| SdkUuid::parse(&entry.id))
                     .eq(target.facts.order().iter().copied().map(Some),)
-                && Self::stock_template(&page, &metadata, &content)? == target.template,
+                && self.stock_template(&page, &metadata, &content)? == target.template,
             "Submitted stock notebook page changed"
         );
         Ok(())
@@ -311,7 +333,7 @@ impl Notebook {
                         && saved.owner.page == page
                         && saved.owner.visit == visit
                     {
-                        template = Some(Self::stock_template(&saved.owner.page, meta, content)?);
+                        template = Some(self.stock_template(&saved.owner.page, meta, content)?);
                     }
                     Ok(())
                 },
@@ -428,8 +450,7 @@ impl Notebook {
             source.session.clone(),
             &mut read_stock_metadata,
             |saved, meta, content| {
-                deleted = Self::stock_template(&saved.owner.page, meta, content)?
-                    == source.template
+                deleted = self.stock_template(&saved.owner.page, meta, content)? == source.template
                     && native_page::page_marked_deleted(content, page)?;
                 Ok(())
             },
@@ -470,6 +491,10 @@ impl Notebook {
         progress: &mut dyn FnMut() -> Result<()>,
         before_handoff: &mut dyn FnMut(Uuid) -> Result<()>,
     ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
+        ensure!(
+            self.usage == NotebookUse::PageGesture,
+            "A typed reply cannot navigate notebook pages"
+        );
         progress()?;
         input.require_quiet()?;
         ensure!(
@@ -693,10 +718,7 @@ mod tests {
             let document = Uuid::new_v4();
             let source = Uuid::new_v4();
             let successor = Uuid::new_v4();
-            let notebook = Notebook {
-                root: root.clone(),
-                settings: root.join("xochitl.conf"),
-            };
+            let notebook = Notebook::fixture(root.clone());
             fs::write(
                 &notebook.settings,
                 format!("[General]\nLastOpen=@ByteArray({document})\n"),
@@ -729,6 +751,31 @@ mod tests {
             assert_eq!(selected.document(), document);
             assert_eq!(selected.order(), [source, successor]);
             assert_eq!(selected.page(), source);
+
+            // Page swipes depend on viewport geometry. Keyboard writes use
+            // the selected page and character positions.
+            let typed = Notebook::fixture(root.clone()).for_typed_reply();
+            let mut typed_cache = StockMetadataCache::default();
+            for (orientation, zoom) in [("landscape", "bestFit"), ("portrait", "customFit")] {
+                let mut view = active(source);
+                view["orientation"] = json!(orientation);
+                view["zoomMode"] = json!(zoom);
+                fs::write(&content, serde_json::to_vec(&view)?)?;
+                assert!(notebook.saved_selection("17:2".into()).is_err());
+                let opened = typed.saved_selection("17:2".into())?;
+                assert_eq!((opened.document(), opened.page()), (document, source));
+                assert_eq!(
+                    typed.saved_selection_with("17:2".into(), |path, limit| typed_cache
+                        .read(path, limit))?,
+                    opened
+                );
+                typed.check_saved_target(&opened)?;
+                view["fileType"] = json!("pdf");
+                fs::write(&content, serde_json::to_vec(&view)?)?;
+                assert!(typed.saved_selection("17:2".into()).is_err());
+                assert!(typed.check_saved_target(&opened).is_err());
+            }
+            fs::write(&content, serde_json::to_vec(&active(source))?)?;
 
             // Exercise the output cache through both complete selection samples.
             let mut cache = StockMetadataCache::default();
