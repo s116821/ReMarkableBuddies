@@ -33,7 +33,8 @@ pub(in crate::workflow) const UNIFIED_BINDING_PROCEDURE: &str =
     "installed-full-admission-fresh-observe-unified-display-v1";
 pub(in crate::workflow) const UNWRITTEN_SCENE: &str = "installed-unwritten-scene-v1";
 const SCENE_LIMIT: u64 = 16 * 1024 * 1024;
-pub(in crate::workflow) const KEYBOARD_MAX_CHARACTERS: usize = 512;
+pub(in crate::workflow) const KEYBOARD_MAX_CHARACTERS: usize =
+    crate::device::keyboard::STOCK_TEXT_LIMIT;
 const NATIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const HEADING_ROWS: std::ops::Range<u32> = 110..330;
 const HEADING_COLUMNS: std::ops::Range<u32> = 200..1240;
@@ -2473,6 +2474,18 @@ pub(in crate::workflow) mod saved_reader {
         expected: &str,
         first_notebook: bool,
     ) -> Result<Option<String>> {
+        read_revision_at(path, owner, baseline, previous, expected, first_notebook, 2)
+    }
+
+    pub(in crate::workflow) fn read_revision_at(
+        path: &Path,
+        owner: (u32, u32),
+        baseline: Option<&str>,
+        previous: Option<&NativeText>,
+        expected: &str,
+        first_notebook: bool,
+        before_paragraphs: usize,
+    ) -> Result<Option<String>> {
         let Some(bytes) =
             NativeOutputBackend::read_native_asset(path, SCENE_LIMIT, owner, baseline.is_none())?
         else {
@@ -2492,17 +2505,21 @@ pub(in crate::workflow) mod saved_reader {
             }
             Err(error) => return Err(error),
         };
-        Ok(matches_saved_exchange(previous, &saved, expected)?.then_some(revision))
+        Ok(
+            matches_reader_save(previous, &saved, expected, false, before_paragraphs)?
+                .then_some(revision),
+        )
     }
 
     // Compare the complete saved page with its pre-render state. A matching
     // answer elsewhere in the old history does not establish a new exchange.
+    #[cfg(test)]
     fn matches_saved_exchange(
         previous: Option<&NativeText>,
         saved: &NativeText,
         expected: &str,
     ) -> Result<bool> {
-        matches_reader_save(previous, saved, expected, false)
+        matches_reader_save(previous, saved, expected, false, 2)
     }
 
     pub(in crate::workflow) fn matches_stock_typed_prefix(
@@ -2510,7 +2527,7 @@ pub(in crate::workflow) mod saved_reader {
         saved: &NativeText,
         expected: &str,
     ) -> Result<bool> {
-        matches_reader_save(Some(previous), saved, expected, true)
+        matches_reader_save(Some(previous), saved, expected, true, 2)
     }
 
     fn matches_reader_save(
@@ -2518,6 +2535,7 @@ pub(in crate::workflow) mod saved_reader {
         saved: &NativeText,
         expected: &str,
         allow_mid_paragraph: bool,
+        before_paragraphs: usize,
     ) -> Result<bool> {
         let text = saved.text();
         let Some(previous) = previous else {
@@ -2525,9 +2543,15 @@ pub(in crate::workflow) mod saved_reader {
             return Ok(text == expected);
         };
         let before = previous.text();
-        let (_, history) = before
+        let (_, mut history) = before
             .split_once("\n\n")
             .context("Reader save title absent")?;
+        for _ in 2..before_paragraphs {
+            history = history
+                .split_once('\n')
+                .context("Saved question paragraph missing")?
+                .1;
+        }
         if history.is_empty() {
             // A title-only baseline has no earlier exchanges to order.
             let added = text
@@ -2545,7 +2569,7 @@ pub(in crate::workflow) mod saved_reader {
         let title = &before[..before.len() - history.len()];
         let (heading_paragraphs, older_paragraphs) = previous
             .paragraphs
-            .split_at_checked(2)
+            .split_at_checked(before_paragraphs)
             .context("Reader save header paragraphs absent")?;
         let added = text
             .strip_prefix(title)

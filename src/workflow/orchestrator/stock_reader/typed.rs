@@ -1,5 +1,7 @@
 //! Present one already-submitted typed turn on its existing stock conversation page.
 use super::*;
+#[cfg(test)]
+mod return_tests;
 use crate::{
     conversation::{CompletionEvidence, SubmittedUser},
     workflow::{
@@ -12,7 +14,94 @@ use crate::{
     },
 };
 
+fn return_question_position(
+    previous: &native_text::NativeText,
+    question: &str,
+) -> Result<(usize, usize)> {
+    let heading = history_heading_steps(previous)?;
+    let question = format_question(question);
+    ensure!(
+        question.is_ascii() && question.len() <= KEYBOARD_MAX_CHARACTERS,
+        "Saved question exceeds stock keyboard positioning"
+    );
+    ensure!(
+        previous
+            .text()
+            .split_once("\n\n")
+            .is_some_and(|(_, body)| body.starts_with(&question)),
+        "Saved typed question is no longer first on the page"
+    );
+    Ok((
+        heading + question.len(),
+        2 + question.bytes().filter(|byte| *byte == b'\n').count(),
+    ))
+}
+
 impl<M: LLMEngine> Orchestrator<M> {
+    pub(super) fn resume_stock_typed_answer(
+        &mut self,
+        notebook: &Notebook,
+        selected: &Selection,
+        scene: &[u8],
+        binding: &HistoricalPageAssociation,
+        input: &mut RequestInput,
+        deadline: Instant,
+    ) -> Result<()> {
+        let seal = digest(scene);
+        let Some(reply) = self.ledger.unwritten_typed_reply(binding, &seal)? else {
+            return Ok(());
+        };
+        let previous = native_text::read(scene)?;
+        let (cursor, before_paragraphs) = return_question_position(&previous, &reply.question)?;
+        let tail = format_answer_after_question(&reply.answer);
+        let target = StockOutputTarget {
+            notebook,
+            opened: selected,
+            baseline: Some(scene),
+            inserted: false,
+        };
+        let (mut output, _) =
+            StockWrite::prepare_reader(&target, input, false, ResidentOutputText::Plain(&tail))?;
+        output.check_text(&tail)?;
+        output.cursor = StockCursor::AfterHeading(cursor);
+        output.before_paragraphs = before_paragraphs;
+        let answer = reply.answer.clone();
+        let mut pending = None;
+        output.write_with_start(
+            &mut self.workflow,
+            &target,
+            input,
+            &tail,
+            Some(&seal),
+            || {
+                ensure!(
+                    Instant::now() < deadline,
+                    "Typed answer return expired before writing"
+                );
+                pending = Some(self.ledger.claim_unwritten_typed_reply(reply)?);
+                Ok(())
+            },
+        )?;
+        let observation = output.wait_for_submitted_answer(
+            &target,
+            Some(&previous),
+            &tail,
+            deadline.min(Instant::now() + SAVE_BUDGET),
+            &mut || {
+                self.workflow.check_request_progress()?;
+                notebook.check_session(&selected.session)
+            },
+        )?;
+        self.ledger.complete_saved_reader_output(
+            &pending.context("Saved answer was never claimed")?,
+            binding.binding_revision(),
+            &selected.session,
+            PROCEDURE,
+            observation,
+            &answer,
+        )
+    }
+
     /// The editor owns Submit and conditional clearing. Its verified post-clear
     /// observation and scene are the baseline for this one exchange.
     pub fn answer_stock_typed_followup(
@@ -220,7 +309,10 @@ impl StockTypedPage<'_> {
             &mut self.input,
             first,
             Some(&self.state.seal),
-            || *started = true,
+            || {
+                *started = true;
+                Ok(())
+            },
         )?;
         Ok((selected, output, delta))
     }

@@ -21,7 +21,7 @@ use crate::{
         reader_intent::Intent,
         resident_output::{
             development::{
-                saved_reader::{read_revision, SceneEvents},
+                saved_reader::{read_revision_at, SceneEvents},
                 unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
             },
             format_answer_after_question, format_exchange, ResidentOutputText,
@@ -80,9 +80,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                 ResidentGesture::Reader => {
                     self.stock_question(config, local, &notebook, released.input, deadline)
                 }
-                ResidentGesture::BlankStart => {
-                    self.stock_blank_start(&notebook, released.input, deadline)
-                }
+                ResidentGesture::BlankStart => self.stock_blank_start(
+                    &notebook,
+                    released.input,
+                    deadline,
+                    config.reader_enabled(),
+                ),
             };
             if let Err(err) = result {
                 log::warn!("Stock notebook {role} stopped this request: {err:#}");
@@ -96,6 +99,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         notebook: &Notebook,
         mut input: RequestInput,
         deadline: Instant,
+        reader_enabled: bool,
     ) -> Result<()> {
         let (source, scene) = notebook.observe_blank_start(&mut input)?;
         if let Some(current) = stock_binding(&self.ledger, source.document(), source.page())? {
@@ -104,6 +108,11 @@ impl<M: LLMEngine> Orchestrator<M> {
                 "Current page is not a stock Reader conversation"
             );
             require_target(&mut self.workflow, notebook, &source, &mut input)?;
+            if let (true, Some(scene)) = (reader_enabled, scene.as_deref()) {
+                self.resume_stock_typed_answer(
+                    notebook, &source, scene, &current, &mut input, deadline,
+                )?;
+            }
             return Ok(());
         }
         let (opened, layout) = open_blank_with_output(
@@ -1411,6 +1420,8 @@ struct StockWrite {
     scene_owner: (u32, u32),
     cursor: StockCursor,
     heading: Option<(String, native_text::NativeText)>,
+    // Normally insert just below the heading. A resumed reply follows its saved question.
+    before_paragraphs: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -1464,7 +1475,10 @@ impl StockWrite {
             input,
             &text,
             target.revision().as_deref(),
-            || started = true,
+            || {
+                started = true;
+                Ok(())
+            },
         );
         if let Err(error) = sent {
             log::debug!("Stock heading write did not finish: {error:#}");
@@ -1623,6 +1637,7 @@ impl StockWrite {
             scene_owner: (0, 0),
             cursor: StockCursor::Body,
             heading: None,
+            before_paragraphs: 2,
         };
         output.check_text(&text)?;
         let keyboard_path = output
@@ -1649,7 +1664,7 @@ impl StockWrite {
         text: &str,
         before: Option<&str>,
     ) -> Result<()> {
-        self.write_with_start(workflow, target, input, text, before, || {})
+        self.write_with_start(workflow, target, input, text, before, || Ok(()))
     }
 
     fn write_with_start(
@@ -1659,7 +1674,7 @@ impl StockWrite {
         input: &mut RequestInput,
         text: &str,
         before: Option<&str>,
-        starting: impl FnOnce(),
+        starting: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.check_text(text)?;
         let mut metadata = StockMetadataCache::default();
@@ -1686,12 +1701,12 @@ impl StockWrite {
             Ok(())
         };
         require_revision()?;
-        starting();
         if let StockCursor::AfterHeading(steps) = self.cursor {
             self.keyboard.move_after_stock_heading(steps, &mut guard)?;
             guard()?;
             require_revision()?;
         }
+        starting()?;
         write_stock(
             &mut self.keyboard,
             text,
@@ -1801,13 +1816,14 @@ impl StockWrite {
             Some((revision, heading)) => (Some(revision.clone()), Some(heading)),
             None => (target.revision(), previous),
         };
-        let revision = read_revision(
+        let revision = read_revision_at(
             &self.path,
             self.scene_owner,
             baseline.as_deref(),
             previous,
             expected,
             previous.is_none(),
+            self.before_paragraphs,
         );
         if self.watch.stable()? {
             revision
@@ -2360,6 +2376,7 @@ LastOpen=@ByteArray({document})
                 scene_owner: (metadata.uid(), metadata.gid()),
                 cursor: StockCursor::Body,
                 heading: None,
+                before_paragraphs: 2,
             };
 
             // This complete save also contains pen strokes. They may have
@@ -3203,7 +3220,7 @@ ANSWER: Deferred"#;
     }
 
     // One RMv6 text root sourced from the ordinary staged-question formatter.
-    fn staged_question_scene(text: &str) -> Vec<u8> {
+    pub(super) fn staged_question_scene(text: &str) -> Vec<u8> {
         fn field(tag: u8, payload: &[u8]) -> Vec<u8> {
             let mut bytes = vec![tag];
             bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -3347,6 +3364,7 @@ ANSWER: Deferred"#;
                 scene_owner: (metadata.uid(), metadata.gid()),
                 cursor: StockCursor::Body,
                 heading: None,
+                before_paragraphs: 2,
             };
             if question_saved {
                 fs::write(&scene_path, &scene)?;

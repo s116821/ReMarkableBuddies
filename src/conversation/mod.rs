@@ -1666,6 +1666,18 @@ impl Ledger {
         expected_turn: ExpectedHeads,
         turn: Turn,
     ) -> Result<PendingResidentReaderOutput> {
+        self.publish_reader_output_pending(operation, root, expected_turn, turn, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn publish_reader_output_pending(
+        &self,
+        operation: Uuid,
+        root: ExpectedHeads,
+        expected_turn: ExpectedHeads,
+        turn: Turn,
+        captured: Option<&crate::storage::captured::Captured>,
+    ) -> Result<PendingResidentReaderOutput> {
         ensure!(
             turn.role == Role::Assistant
                 && turn.mode == Mode::Reader
@@ -1683,7 +1695,7 @@ impl Ledger {
             Some(AdvanceReason::Ordinary(AttemptReason::OutputPending)),
             None,
             None,
-            None,
+            captured,
             None,
             cfg!(feature = "installed-resident-output").then_some(&mut published),
         )?;
@@ -2067,7 +2079,20 @@ impl Ledger {
             } else if local_reader_failure {
                 interpreted_reader_terminal
             } else {
-                permitted || explicit_reconciliation || interpreted_reader_terminal
+                permitted
+                    || explicit_reconciliation
+                    || interpreted_reader_terminal
+                    || (captured.is_some()
+                        && matches!(
+                            original.outcome,
+                            Outcome::AwaitingPage {
+                                prewrite: Some(_),
+                                ..
+                            }
+                        )
+                        && original.text == turn.text
+                        && turn.outcome == Outcome::ReconcileRequired
+                        && reason == Some(AttemptReason::OutputPending))
             },
             "invalid outcome transition; reconciliation is explicit"
         );
