@@ -11,6 +11,7 @@ use serde::Serialize;
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub enum SelectedReaderText {
     Interpret,
+    InterpretMarked { region: [i32; 4] },
     InterpretTarget { candidate: target::Candidate },
     Generate { assistant: Uuid },
     GenerateAwaitingStockPage { assistant: Uuid },
@@ -97,13 +98,14 @@ fn record(
         } else {
             Namespace::Conversation
         },
-        domain_schema_version: if matches!(
-            &value,
-            Record::SourceTarget(_) | Record::TargetUse(_) | Record::TargetState(_)
-        ) {
-            target::SCHEMA
-        } else {
-            SCHEMA
+        domain_schema_version: match &value {
+            Record::SourceTarget(_) | Record::TargetUse(_) | Record::TargetState(_) => {
+                target::SCHEMA
+            }
+            Record::Receipt(receipt) if receipt.marked_question.is_some() => {
+                marked_question::SCHEMA
+            }
+            _ => SCHEMA,
         },
         record_id: id,
         revision_id: Uuid::new_v5(
@@ -178,8 +180,9 @@ fn prepare(
     transaction: &SelectionTransaction,
     request: &SelectedReaderWrite,
     actor: Uuid,
+    fingerprint: &str,
     reads: Option<&mut SelectedReadBudget>,
-) -> Result<(Vec<Envelope>, Turn, Turn)> {
+) -> Result<(Vec<Envelope>, Turn, Turn, Receipt)> {
     let projection = projection(store, transaction, reads)?;
     let (_, Record::Root(root)) = current(&projection, &request.root)? else {
         bail!("selected Reader root variant")
@@ -252,7 +255,9 @@ fn prepare(
     root.updated_ms = request.updated_ms;
     let mut written = user.clone();
     let parents = match &request.kind {
-        SelectedReaderText::Interpret | SelectedReaderText::InterpretTarget { .. } => {
+        SelectedReaderText::Interpret
+        | SelectedReaderText::InterpretMarked { .. }
+        | SelectedReaderText::InterpretTarget { .. } => {
             ensure!(
                 user.outcome == Outcome::Prepared && user.text.is_none(),
                 "selected request already interpreted"
@@ -321,6 +326,7 @@ fn prepare(
     written.updated_ms = request.updated_ms;
     written.completion = None;
     Ledger::validate_turn(&written)?;
+    let root_binding = root.binding;
     let mut records = vec![
         record(
             actor,
@@ -331,7 +337,41 @@ fn prepare(
         record(actor, request, parents, Record::Turn(written.clone()))?,
     ];
     records.extend(targets::records(&projection, request, &written, actor)?);
-    Ok((records, user.clone(), written))
+    let acknowledgment = Acknowledgment {
+        operation: request.operation,
+        conversation: request.root.record_id,
+        records: vec![written.id, request.root.record_id],
+        applied_root_revision: records[0].revision_id,
+        binding: root_binding,
+    };
+    let marked_question = match request.kind {
+        SelectedReaderText::InterpretMarked { region } => {
+            Some(Box::new(MarkedQuestion::from_selected(
+                &projection,
+                &pending::pin(&records[1])?,
+                &written,
+                region,
+            )?))
+        }
+        _ => None,
+    };
+    let fingerprint = match &marked_question {
+        Some(mark) => mark.fingerprint(&acknowledgment)?,
+        None => fingerprint.into(),
+    };
+    let receipt = Receipt {
+        fingerprint,
+        acknowledgment,
+        admitted_intent: None,
+        marked_question,
+    };
+    records.push(record(
+        actor,
+        request,
+        BTreeSet::new(),
+        Record::Receipt(receipt.clone()),
+    )?);
+    Ok((records, user.clone(), written, receipt))
 }
 fn recover(
     store: &Store,
@@ -378,37 +418,20 @@ fn recover(
     else {
         bail!("selected Reader original receipt variant")
     };
+    let (expected, user, written, receipt) = prepare(
+        store,
+        &predecessor,
+        request,
+        receipt_envelope.actor_id,
+        expected_fingerprint,
+        reads,
+    )?;
     ensure!(
-        receipt_envelope.domain_schema_version == SCHEMA
-            && original_receipt.admitted_intent.is_none()
-            && original_receipt.fingerprint == expected_fingerprint,
-        "selected Reader original fingerprint differs"
+        *original_receipt == receipt,
+        "selected Reader original fingerprint or evidence differs"
     );
-    let actor = receipt_envelope.actor_id;
-    let (mut expected, user, written) = prepare(store, &predecessor, request, actor, reads)?;
     let root = pending::pin(&expected[0])?;
     let turn = pending::pin(&expected[1])?;
-    let receipt = Receipt {
-        fingerprint: expected_fingerprint.into(),
-        acknowledgment: Acknowledgment {
-            operation: request.operation,
-            conversation: request.root.record_id,
-            records: vec![written.id, request.root.record_id],
-            applied_root_revision: root.revision_id,
-            binding: match &Ledger::decode(&expected[0])? {
-                Record::Root(root) => root.binding,
-                _ => None,
-            },
-        },
-        admitted_intent: None,
-        marked_question: None,
-    };
-    expected.push(record(
-        actor,
-        request,
-        BTreeSet::new(),
-        Record::Receipt(receipt.clone()),
-    )?);
     actual.inspect(request.root.record_id)?;
     for envelope in expected {
         let reference = pending::pin(&envelope)?;
@@ -547,34 +570,14 @@ impl SelectedAdmission {
                 snapshot.token == *accepted,
                 "selected Reader selection replaced"
             );
-            let (mut records, _, written) = prepare(
+            let (records, _, _, _) = prepare(
                 store,
                 &snapshot.transaction,
                 &request,
                 store.actor_id,
+                &fingerprint,
                 reads.as_deref_mut(),
             )?;
-            let receipt = Receipt {
-                fingerprint: fingerprint.clone(),
-                acknowledgment: Acknowledgment {
-                    operation: request.operation,
-                    conversation: request.root.record_id,
-                    records: vec![written.id, request.root.record_id],
-                    applied_root_revision: records[0].revision_id,
-                    binding: match Ledger::decode(&records[0])? {
-                        Record::Root(root) => root.binding,
-                        _ => None,
-                    },
-                },
-                admitted_intent: None,
-                marked_question: None,
-            };
-            records.push(record(
-                store.actor_id,
-                &request,
-                BTreeSet::new(),
-                Record::Receipt(receipt),
-            )?);
             ensure!(
                 records
                     .iter()

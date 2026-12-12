@@ -421,9 +421,106 @@ impl PreparedMark {
 }
 
 impl MarkedQuestion {
+    pub(super) fn from_selected(
+        projection: &super::SelectedDomainProjection,
+        interpreted: &super::IntentRecordRef,
+        user: &Turn,
+        region: [i32; 4],
+    ) -> Result<Self> {
+        let [capture] = user.sources.as_slice() else {
+            anyhow::bail!("selected marked question needs its original capture");
+        };
+        let capture = projection.current_reference(Namespace::Source, *capture)?;
+        let (source, overview) =
+            selected_capture_frame(projection.exact_reference(&capture)?, user)?;
+        checked_region(region)?;
+        Ok(Self {
+            interpreted_turn: selected_reference(interpreted),
+            capture: selected_reference(&capture),
+            source,
+            overview,
+            region,
+        })
+    }
+
+    pub(super) fn validate_selected(
+        &self,
+        projection: &super::SelectedDomainProjection,
+        acknowledgment: &Acknowledgment,
+    ) -> Result<()> {
+        let Record::Turn(user) = resolve_selected(projection, &self.interpreted_turn)? else {
+            anyhow::bail!("selected marked question user absent");
+        };
+        ensure!(
+            acknowledgment.records == [user.id, user.conversation]
+                && acknowledgment.conversation == user.conversation
+                && user.role == Role::User
+                && user.mode == Mode::Reader
+                && user.outcome == Outcome::Interpreted
+                && user
+                    .text
+                    .as_ref()
+                    .is_some_and(|text| !text.trim().is_empty())
+                && user.sources == [self.capture.record],
+            "selected marked question differs from the interpreted user"
+        );
+        let capture = resolve_selected(projection, &self.capture)?;
+        ensure!(
+            selected_capture_frame(capture, user)? == (self.source.clone(), self.overview.clone()),
+            "selected marked question differs from the original frame"
+        );
+        Ok(())
+    }
+
     pub(super) fn fingerprint(&self, acknowledgment: &Acknowledgment) -> Result<String> {
         Ledger::fingerprint(&("interpret-marked-question-v1", acknowledgment, self))
     }
+}
+
+fn selected_reference(reference: &super::IntentRecordRef) -> RecordRef {
+    RecordRef {
+        namespace: reference.namespace,
+        record: reference.record_id,
+        revision: reference.revision_id,
+        object: reference.object.clone(),
+    }
+}
+
+fn resolve_selected<'a>(
+    projection: &'a super::SelectedDomainProjection,
+    reference: &RecordRef,
+) -> Result<&'a Record> {
+    projection.exact_reference(&super::IntentRecordRef {
+        namespace: reference.namespace,
+        record_id: reference.record,
+        revision_id: reference.revision,
+        object: reference.object.clone(),
+    })
+}
+
+fn selected_capture_frame(capture: &Record, user: &Turn) -> Result<(SourceObservation, Media)> {
+    if let Record::Source(source) = capture {
+        // The stock overview is a full-frame resize of this saved PNG.
+        // The region is in 768 × 1024 overview coordinates on both routes.
+        ensure!(
+            source.purpose == "reader-saved-source"
+                && source.observation.evidence_procedure == super::settlement::STOCK_READER_ORIGIN
+                && source.conversation == user.conversation
+                && source.turn == user.id
+                && user.sources == [source.id]
+                && [source.width, source.height] == [1404, 1872]
+                && source.parent.is_none()
+                && source.crop.is_none()
+                && source.image.media_type == "image/png",
+            "selected marked question stock frame differs"
+        );
+        return Ok((source.observation.clone(), source.image.clone()));
+    }
+    ensure!(
+        matches!(capture, Record::ResidentCapture(_)),
+        "selected marked question requires an installed original"
+    );
+    capture_overview(capture, user)
 }
 
 pub(super) fn validate_receipt_shape(envelope: &Envelope, receipt: &Receipt) -> Result<()> {
@@ -459,8 +556,18 @@ pub(super) fn validate_receipt_shape(envelope: &Envelope, receipt: &Receipt) -> 
     Ledger::validate_observation(&mark.source)?;
     checked_region(mark.region)?;
     mark.overview.validate()?;
+    let frame_limit = if acknowledgment
+        .records
+        .contains(&acknowledgment.conversation)
+        && mark.source.evidence_procedure == super::settlement::STOCK_READER_ORIGIN
+    {
+        // At most one full 1404 × 1872 RGBA PNG, including encoding overhead.
+        11 * MAX_RECORD as u64
+    } else {
+        MAX_METADATA as u64
+    };
     ensure!(
-        (1..=MAX_METADATA as u64).contains(&mark.overview.bytes)
+        (1..=frame_limit).contains(&mark.overview.bytes)
             && matches!(
                 mark.overview.media_type.as_str(),
                 "image/png" | "image/jpeg"
@@ -486,7 +593,7 @@ pub(crate) fn modeled_source(
     }
 }
 
-fn capture_overview(capture: Record, user: &Turn) -> Result<(SourceObservation, Media)> {
+fn capture_overview(capture: &Record, user: &Turn) -> Result<(SourceObservation, Media)> {
     let (id, turn, conversation, source, overview) = match capture {
         Record::Capture(capture) => {
             let overview = capture
@@ -650,7 +757,7 @@ impl Ledger {
                 envelope.namespace == Namespace::Source && envelope.record_id == capture
             })
             .context("marked question capture absent")?;
-        let (source, overview) = capture_overview(Self::decode(evidence)?, turn)?;
+        let (source, overview) = capture_overview(&Self::decode(evidence)?, turn)?;
         Self::validate_observation(&source)?;
         ensure!(
             expected_source.is_none_or(|expected| expected == &source),
@@ -689,8 +796,9 @@ impl Ledger {
             .context("marked question association absent")?;
         let acknowledgment = receipt.acknowledgment;
         ensure!(
-            acknowledgment.conversation == conversation,
-            "foreign marked question"
+            acknowledgment.conversation == conversation
+                && !acknowledgment.records.contains(&conversation),
+            "foreign or selected marked question"
         );
         let interpreted = self.store.resolve_record(&mark.interpreted_turn, budget)?;
         let Record::Turn(user) = Self::decode(&interpreted)? else {
@@ -751,7 +859,7 @@ impl Ledger {
             capture.media_descriptors.contains(&mark.overview),
             "marked question overview absent from capture media"
         );
-        let (source, overview) = capture_overview(capture_record, &user)?;
+        let (source, overview) = capture_overview(&capture_record, &user)?;
         ensure!(
             source == mark.source && overview == mark.overview,
             "marked question overview differs"

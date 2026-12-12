@@ -93,6 +93,109 @@ fn stock_fixture_binding(
 
 #[cfg(feature = "installed-resident-output")]
 #[test]
+fn selected_stock_reader_retains_the_marked_region_on_reopen() -> Result<()> {
+    const QUESTION: &str = "G? unc. here";
+
+    #[derive(Default)]
+    struct Marked(usize);
+
+    impl LLMEngine for Marked {
+        fn add_text_content(&mut self, _: &str) {}
+        fn add_image_content(&mut self, _: &str) {}
+        fn clear_content(&mut self) {}
+        fn execute(&mut self) -> Result<String> {
+            panic!("selected marked request bypassed its guard");
+        }
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            handoff(&mut || {
+                self.0 += 1;
+                assert_eq!(self.0, 1, "marked-only question called the answer model");
+                Ok(())
+            })?;
+            Ok(format!("QUESTION: {QUESTION}\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\n---\nANSWER: NONE"))
+        }
+    }
+
+    let setup = Setup::new(MemoryMode::Off, true, false);
+    let f = &setup.f;
+    let paths = f.a.paths.clone();
+    let scope = setup.reader.scope().clone();
+    let document = f.document;
+    let source = Uuid::new_v4();
+    let conversation = Uuid::new_v4();
+    let receipt = stock_fixture_binding(document, source, Uuid::new_v4(), conversation)?;
+    let (policy, token) = ReaderPreferences::from_binding(
+        f.a.clone(),
+        setup.path.clone(),
+        &setup.reader,
+        std::time::Instant::now(),
+        f.binding.clone(),
+        |_| panic!("stock marked Reader fixture requires no activation transport"),
+    )?;
+    let mut model = Marked::default();
+    crate::workflow::run_selected_stock_fixture(
+        setup.reader.clone(),
+        policy,
+        token,
+        receipt,
+        &mut model,
+        &mut || Ok(()),
+        false,
+    )?;
+    assert_eq!(model.0, 1);
+
+    let Setup { f, reader, .. } = setup;
+    let CorrectionFixture { a, storage, .. } = f;
+    drop((a, reader));
+    let store = Store::open(paths)?;
+    let snapshot = store
+        .selected_snapshot(&scope, MAX_ITEMS)?
+        .context("stock history missing")?;
+    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+    let records = projection.inspect(conversation)?;
+    let user = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.outcome == Outcome::Interpreted => Some(turn),
+            _ => None,
+        })
+        .context("stock interpreted question missing")?;
+    assert_eq!(user.text.as_deref(), Some(QUESTION));
+    let capture = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Source(capture) if user.sources == [capture.id] => Some(capture),
+            _ => None,
+        })
+        .context("stock captured page missing")?;
+    let mark = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Receipt(receipt) => receipt.marked_question.as_deref(),
+            _ => None,
+        })
+        .context("stock marked region missing")?;
+    let mark = serde_json::to_value(mark)?;
+    assert_eq!(mark["region"], json!([12, 24, 48, 16]));
+    assert_eq!(mark["source"]["document"], json!(document));
+    assert_eq!(mark["source"]["page"], json!(source));
+    assert_eq!(mark["capture"]["record"], json!(capture.id));
+    assert_eq!(mark["interpreted_turn"]["record"], json!(user.id));
+    assert_eq!(mark["overview"], json!(capture.image));
+    drop((store, storage));
+    Ok(())
+}
+
+#[cfg(feature = "installed-resident-output")]
+#[test]
 fn selected_stock_reader_uses_only_other_confirmed_handwriting_examples() -> Result<()> {
     use super::corrections::{confirm, observed, png};
     use crate::{

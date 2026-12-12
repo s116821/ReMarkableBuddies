@@ -1487,6 +1487,28 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
         if capture.turn == question.id && question.sources == [capture.id])));
     let old_turn = projection.current_reference(Namespace::Conversation, question.id)?;
     let old_capture = projection.current_reference(Namespace::Source, question.sources[0])?;
+    let mark_for = |records: &[Record], user| -> Result<serde_json::Value> {
+        records
+            .iter()
+            .find_map(|record| match record {
+                Record::Receipt(receipt) if receipt.acknowledgment.records.contains(&user) => {
+                    receipt.marked_question.as_deref()
+                }
+                _ => None,
+            })
+            .map(serde_json::to_value)
+            .transpose()?
+            .context("selected marked-question evidence absent")
+    };
+    let first_mark = mark_for(&records, question.id)?;
+    assert_eq!(first_mark["region"], json!([12, 24, 48, 16]));
+    assert_eq!(first_mark["source"]["document"], json!(document));
+    assert_eq!(first_mark["source"]["page"], json!(source));
+    assert_eq!(
+        first_mark["interpreted_turn"]["revision"],
+        json!(old_turn.revision_id)
+    );
+    assert_eq!(first_mark["capture"]["object"], json!(old_capture.object));
 
     let (reader, policy, token) = writer(&store)?;
     let reused_writes = Rc::new(RefCell::new(Vec::new()));
@@ -1537,6 +1559,10 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
     assert_eq!(follow_up.role, Role::User);
     assert_eq!(follow_up.outcome, Outcome::Interpreted);
     assert_eq!(follow_up.text.as_deref(), Some(NEXT));
+    assert_eq!(mark_for(&records, old_turn.record_id)?, first_mark);
+    let follow_up_mark = mark_for(&records, follow_up.id)?;
+    assert_eq!(follow_up_mark["region"], json!([12, 24, 48, 16]));
+    assert_ne!(follow_up_mark["capture"], first_mark["capture"]);
     drop((store, storage));
     Ok(())
 }

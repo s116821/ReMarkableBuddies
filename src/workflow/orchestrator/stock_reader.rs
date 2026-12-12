@@ -1110,7 +1110,7 @@ fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, 
     match stock_recognition::<M>(response) {
         Ok((reading, intent)) => Ok((BoundAnalysis::Answer(reading), Some(intent))),
         Err(error) => match Orchestrator::<M>::validate_bound_reading(response) {
-            Ok(marked @ BoundAnalysis::MarkedOnly(_)) => Ok((marked, None)),
+            Ok(marked @ BoundAnalysis::MarkedOnly { .. }) => Ok((marked, None)),
             _ => Err(error),
         },
     }
@@ -1125,7 +1125,9 @@ fn admit_stock_reader(
     }
     match interpretation {
         BoundAnalysis::Answer(reading) => Ok(reading),
-        BoundAnalysis::MarkedOnly(_) => Err(RequestFailure(AttemptReason::UnclearRequest).into()),
+        BoundAnalysis::MarkedOnly { .. } => {
+            Err(RequestFailure(AttemptReason::UnclearRequest).into())
+        }
     }
 }
 
@@ -2309,12 +2311,13 @@ ANSWER: Deferred"#;
             )?;
 
             let marked_response = "QUESTION: G? unc. here\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\n---\nANSWER: NONE";
-            let (BoundAnalysis::MarkedOnly(marked), None) =
+            let (BoundAnalysis::MarkedOnly { question, region }, None) =
                 stock_interpretation::<crate::OpenAI>(marked_response)?
             else {
                 anyhow::bail!("expected an exact marked question without an answer");
             };
-            assert_eq!(marked, "G? unc. here");
+            assert_eq!(question, "G? unc. here");
+            assert_eq!(region, [12, 24, 48, 16]);
             assert!(stock_interpretation::<crate::OpenAI>(
                 &marked_response.replace("present", "absent")
             )
@@ -2339,7 +2342,7 @@ ANSWER: Deferred"#;
             let cases = [
                 (
                     Outcome::Interpreted,
-                    Some(marked.as_str()),
+                    Some(question.as_str()),
                     AttemptReason::UnclearRequest,
                 ),
                 (Outcome::Prepared, None, AttemptReason::UnclearRequest),

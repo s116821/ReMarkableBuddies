@@ -222,12 +222,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             BoundAnalysis::Answer(result) => {
                 self.run_prepared_with(&mut attempt, Some((result, history)))
             }
-            BoundAnalysis::MarkedOnly(question) => {
+            BoundAnalysis::MarkedOnly { question, region } => {
                 // A readable question with no usable target has no answer to
                 // generate. Keep the original Capture/Interpret and present
                 // only on a newly opened page that already owns first output.
                 (|| {
-                    attempt.interpret_with_selection(&self.ledger, &question, None)?;
+                    attempt.interpret_selected_marked(&question, region)?;
                     if let Some(page) = self.selected_first_answer.take() {
                         let selected = attempt.selected_first_answer()?;
                         let clarification = selected.retain_first_request_failure(
@@ -273,7 +273,10 @@ impl<M: LLMEngine> Orchestrator<M> {
         {
             let marked = Self::parse_marked_fragment(text)
                 .context("bound Reader marked question unavailable")?;
-            return Ok(BoundAnalysis::MarkedOnly(marked.text));
+            return Ok(BoundAnalysis::MarkedOnly {
+                question: marked.text,
+                region: marked.region,
+            });
         }
         let header = super::reader_intent::parse_ordinary_pdf_header(&text[..separator])?;
         let result =
