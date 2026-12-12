@@ -1819,7 +1819,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
             input,
             source,
             data,
-            &source_digest,
+            Some(&source_digest),
             end,
             observation,
             |input, observation, claim| {

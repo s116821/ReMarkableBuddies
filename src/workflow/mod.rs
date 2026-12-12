@@ -1018,15 +1018,18 @@ impl Workflow {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(super) fn wait_for_stock_reader(
         &mut self,
+        blank_start: bool,
     ) -> Result<crate::device::request_input::ReleasedReaderInput> {
         self.check_request_progress()?;
         let health = &mut self.service_health;
-        let released = self.device.wait_for_resident_reader(false, &mut || {
-            if let Some(health) = health {
-                health.progress()?;
-            }
-            Ok(())
-        })?;
+        let released =
+            self.device
+                .wait_for_resident_reader(false, Some(blank_start), &mut || {
+                    if let Some(health) = health {
+                        health.progress()?;
+                    }
+                    Ok(())
+                })?;
         log::info!("Stock Reader hold released");
         Ok(released)
     }
@@ -1066,16 +1069,18 @@ impl Workflow {
             let health = self.service_health.as_mut().expect("selected health owner");
             let owner = self.resident_source.as_mut().unwrap();
             let writer_enabled = config.is_none_or(|settings| settings.admits_writer(false));
-            let released = match self
-                .device
-                .wait_for_resident_reader(writer_enabled, &mut || owner.progress_idle(health))
-            {
-                Ok(released) => released,
-                Err(error) => {
-                    owner.fail_idle(health);
-                    return Err(error);
-                }
-            };
+            let released =
+                match self
+                    .device
+                    .wait_for_resident_reader(writer_enabled, None, &mut || {
+                        owner.progress_idle(health)
+                    }) {
+                    Ok(released) => released,
+                    Err(error) => {
+                        owner.fail_idle(health);
+                        return Err(error);
+                    }
+                };
             match owner.admits_release(&released, config) {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),

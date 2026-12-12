@@ -5,13 +5,13 @@ use crate::{
     config::Config,
     conversation::{
         AttemptReason, BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads,
-        HistoricalPageAssociationInspection, ImageUse, Ledger, Mode, Outcome, Record, Role,
-        SourceObservation, Turn,
+        HistoricalPageAssociation, HistoricalPageAssociationInspection, ImageUse, Ledger, Mode,
+        Outcome, Record, Role, SourceObservation, Turn,
     },
     device::{
         keyboard::Keyboard,
         native_text,
-        request_input::RequestInput,
+        request_input::{RequestInput, ResidentGesture},
         screenshot::Screenshot,
         stock_reader::{Notebook, Selection, StockMetadataCache, PROCEDURE, SAVE_PROCEDURE},
     },
@@ -60,15 +60,147 @@ impl<M: LLMEngine> Orchestrator<M> {
         log::info!("RM2 stock notebook Reader ready");
         loop {
             let _run = crate::measurement::Run::new();
-            let released = self.workflow.wait_for_stock_reader()?;
+            let released = self.workflow.wait_for_stock_reader(true)?;
             let deadline = released.released_at + Duration::from_secs(90);
-            if let Err(err) =
-                self.stock_question(config, local, &notebook, released.input, deadline)
-            {
+            let result = match released.gesture {
+                ResidentGesture::Reader => {
+                    self.stock_question(config, local, &notebook, released.input, deadline)
+                }
+                ResidentGesture::BlankStart => {
+                    self.stock_blank_start(&notebook, released.input, deadline)
+                }
+            };
+            if let Err(err) = result {
                 log::warn!("Stock notebook Reader stopped this request: {err:#}");
                 self.workflow.check_request_progress()?;
             }
         }
+    }
+
+    fn stock_blank_start(
+        &mut self,
+        notebook: &Notebook,
+        mut input: RequestInput,
+        deadline: Instant,
+    ) -> Result<()> {
+        let (source, scene) = notebook.observe_blank_start(&mut input)?;
+        if let Some(current) = stock_binding(&self.ledger, source.document(), source.page())? {
+            ensure!(
+                current.receipt().evidence_origin == PROCEDURE,
+                "Current page is not a stock Reader conversation"
+            );
+            require_target(&mut self.workflow, notebook, &source, &mut input)?;
+            return Ok(());
+        }
+        let opened =
+            self.open_stock_conversation(notebook, (&source, scene.as_deref()), input, deadline)?;
+        if !opened.inserted {
+            return Ok(());
+        }
+        let OpenedStockConversation {
+            mut input,
+            selection,
+            initial_scene,
+            ..
+        } = opened;
+        let target = StockOutputTarget {
+            notebook,
+            opened: &selection,
+            baseline: initial_scene.as_deref(),
+            inserted: true,
+        };
+        ensure!(
+            target.previous()?.is_none(),
+            "New stock conversation page is occupied"
+        );
+        let (mut output, text) =
+            StockWrite::prepare_reader(&target, &mut input, true, ResidentOutputText::Plain(""))?;
+        let end = deadline.min(Instant::now() + SAVE_BUDGET);
+        output.write(
+            &mut self.workflow,
+            &target,
+            &mut input,
+            &text,
+            target.revision().as_deref(),
+        )?;
+        output.wait_for_text(&target, None, &text, end, &mut || {
+            require_target(&mut self.workflow, notebook, &selection, &mut input)
+        })?;
+        Ok(())
+    }
+
+    fn open_stock_conversation(
+        &mut self,
+        notebook: &Notebook,
+        (source, scene): (&Selection, Option<&[u8]>),
+        input: RequestInput,
+        deadline: Instant,
+    ) -> Result<OpenedStockConversation> {
+        let order = source.order();
+        let index = order
+            .iter()
+            .position(|page| *page == source.page())
+            .context("Saved source outside order")?;
+        let existing_binding = order
+            .get(index + 1)
+            .map(|page| stock_binding(&self.ledger, source.document(), *page))
+            .transpose()?
+            .flatten();
+        let conversation = if let Some(binding) = &existing_binding {
+            let receipt = binding.receipt();
+            ensure!(
+                receipt.evidence_origin == PROCEDURE
+                    && receipt.source.document == source.document()
+                    && receipt.source.page == source.page(),
+                "Existing neighbor is not the bound stock Reader page"
+            );
+            receipt.conversation
+        } else {
+            ensure!(
+                index + 1 == order.len(),
+                "An unbound or occupied adjacent page cannot be used"
+            );
+            Uuid::new_v4()
+        };
+        let target = source.facts.order().get(index + 1).copied();
+        let (input, opened, operation) = notebook.open(
+            (source, scene),
+            input,
+            &self.ledger.store().paths.data,
+            target,
+            deadline,
+            &mut || self.workflow.check_request_progress(),
+        )?;
+        let initial_scene = notebook.scene(&opened)?;
+        let source_observation = SourceObservation {
+            document: source.document(),
+            page: source.page(),
+            session: source.session.clone(),
+            visit: source.visit.clone(),
+            content_revision: scene.map(digest),
+            order_revision: Some(digest(&serde_json::to_vec(&order)?)),
+            capability_revision: PROCEDURE.into(),
+            evidence_procedure: PROCEDURE.into(),
+        };
+        if let Some(operation) = operation {
+            bind_stock_opening(
+                &self.ledger,
+                (conversation, operation),
+                &opened,
+                order,
+                &source_observation,
+                initial_scene.as_deref(),
+            )?;
+        }
+        Ok(OpenedStockConversation {
+            conversation,
+            existing_binding,
+            input,
+            selection: opened,
+            initial_scene,
+            inserted: operation.is_some(),
+            source: source_observation,
+        })
     }
 
     fn stock_question(
@@ -84,107 +216,16 @@ impl<M: LLMEngine> Orchestrator<M> {
         let captured = notebook.capture(&mut input)?;
         let source = &captured.selection;
         let scene = &captured.scene;
-        let order = source.order();
-        let index = order
-            .iter()
-            .position(|page| *page == source.page())
-            .context("Saved source outside order")?;
-        let binding = order
-            .get(index + 1)
-            .map(|page| {
-                self.ledger.store().value(
-                    Namespace::Conversation,
-                    Ledger::binding_id(source.document(), *page),
-                )
-            })
-            .transpose()?
-            .flatten()
-            .map(|record| {
-                ensure!(
-                    record.actor_id == self.ledger.store().actor_id,
-                    "Saved page binding belongs to a different Store actor"
-                );
-                Ledger::decode(&record)
-            })
-            .transpose()?;
-        let (conversation, existing_binding) = if let Some(Record::Binding(binding)) = &binding {
-            let receipt = &binding.receipt;
-            ensure!(
-                receipt.evidence_origin == PROCEDURE
-                    && receipt.source.document == source.document()
-                    && receipt.source.page == source.page(),
-                "Existing neighbor is not the bound stock Reader page"
-            );
-            let target = *order.get(index + 1).context("Bound successor missing")?;
-            let HistoricalPageAssociationInspection::HistoricalCandidate(current) = self
-                .ledger
-                .inspect_page_association(binding.conversation, source.document(), target)?
-            else {
-                anyhow::bail!("Saved conversation binding is unresolved");
-            };
-            ensure!(
-                current.receipt() == receipt,
-                "Saved conversation owner changed"
-            );
-            (binding.conversation, Some(current))
-        } else {
-            ensure!(
-                binding.is_none() && index + 1 == order.len(),
-                "An unbound or occupied adjacent page cannot be used"
-            );
-            (Uuid::new_v4(), None)
-        };
-        let target = source.facts.order().get(index + 1).copied();
-        let (mut input, opened, operation) = notebook.open(
-            &captured,
-            input,
-            &self.ledger.store().paths.data,
-            target,
-            deadline,
-            &mut || self.workflow.check_request_progress(),
-        )?;
-        let initial_scene = notebook.scene(&opened)?;
-        let mut source_observation = SourceObservation {
-            document: source.document(),
-            page: source.page(),
-            session: source.session.clone(),
-            visit: source.visit.clone(),
-            content_revision: Some(digest(scene)),
-            order_revision: Some(digest(&serde_json::to_vec(&order)?)),
-            capability_revision: PROCEDURE.into(),
-            evidence_procedure: PROCEDURE.into(),
-        };
-        let history = if let Some(operation) = operation {
-            self.ledger
-                .create(conversation, Uuid::new_v4(), clock_ms()?)?;
-            let receipt = BindingReceipt {
-                operation,
-                conversation,
-                request_fingerprint: digest(&serde_json::to_vec(&source_observation)?),
-                adapter_fingerprint: PROCEDURE.into(),
-                source: source_observation.clone(),
-                intended_target: Some(opened.page()),
-                observed_document: opened.document(),
-                observed_page: opened.page(),
-                // The append state machine already witnessed this exact extension.
-                observed_order: order.iter().copied().chain([opened.page()]).collect(),
-                expected_order: order,
-                persisted_revision: revision(initial_scene.as_deref()),
-                observed_ms: clock_ms()?,
-                evidence_origin: PROCEDURE.into(),
-                acquisition: BindingAcquisition::Inserted,
-            };
-            let id = Ledger::binding_id(opened.document(), opened.page());
-            self.ledger.bind(
-                operation,
-                self.ledger
-                    .expected(Namespace::Conversation, conversation)?,
-                self.ledger.expected(Namespace::Conversation, id)?,
-                receipt,
-            )?;
-            None
-        } else {
-            let binding = existing_binding.context("Existing stock Reader binding missing")?;
+        let OpenedStockConversation {
+            conversation,
+            existing_binding,
+            mut input,
+            selection: opened,
+            initial_scene,
+            inserted,
+            source: mut source_observation,
+        } = self.open_stock_conversation(notebook, (source, Some(scene)), input, deadline)?;
+        let history = if let Some(binding) = existing_binding {
             let prior = self.ledger.inspect(conversation, false)?;
             const HISTORY_BYTES: usize = 24 * 1024;
             let turns = Ledger::recent_bound_reader_turns(
@@ -217,6 +258,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                     "Previous turns are conversation context only. Use the current request and source as authority. Give an explicit user correction priority over an earlier reply. A generated, awaiting-page, or reconcile-required reply has unconfirmed delivery. Use its text without assuming it was shown.\nPRIOR_CONVERSATION: {transcript}"
                 ))
             }
+        } else {
+            None
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
         let rendered = stock_source_png(&captured, deadline, &mut || {
@@ -225,7 +268,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let (png, patterned_revision) = match rendered {
             Ok(source) => source,
             Err(error) => {
-                if source.template != "Blank" && operation.is_some() && Instant::now() < deadline {
+                if source.template != "Blank" && inserted && Instant::now() < deadline {
                     self.workflow.check_request_progress()?;
                     let target = StockOutputTarget {
                         notebook,
@@ -312,7 +355,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             notebook,
             opened: &opened,
             baseline: initial_scene.as_deref(),
-            inserted: operation.is_some(),
+            inserted,
         };
         let mut staged_question = None;
         let mut research_evidence = None;
@@ -665,6 +708,80 @@ impl<M: LLMEngine> Orchestrator<M> {
             &stored_answer,
         )
     }
+}
+
+struct OpenedStockConversation {
+    conversation: Uuid,
+    existing_binding: Option<HistoricalPageAssociation>,
+    input: RequestInput,
+    selection: Selection,
+    initial_scene: Option<Vec<u8>>,
+    inserted: bool,
+    source: SourceObservation,
+}
+
+fn stock_binding(
+    ledger: &Ledger,
+    document: Uuid,
+    page: Uuid,
+) -> Result<Option<HistoricalPageAssociation>> {
+    let id = Ledger::binding_id(document, page);
+    let Some(record) = ledger.store().value(Namespace::Conversation, id)? else {
+        return Ok(None);
+    };
+    ensure!(
+        record.actor_id == ledger.store().actor_id,
+        "Saved page binding belongs to a different Store actor"
+    );
+    let Record::Binding(binding) = Ledger::decode(&record)? else {
+        anyhow::bail!("Saved page binding variant changed");
+    };
+    let HistoricalPageAssociationInspection::HistoricalCandidate(current) =
+        ledger.inspect_page_association(binding.conversation, document, page)?
+    else {
+        anyhow::bail!("Saved conversation binding is unresolved");
+    };
+    ensure!(
+        current.receipt() == &binding.receipt,
+        "Saved conversation owner changed"
+    );
+    Ok(Some(current))
+}
+
+fn bind_stock_opening(
+    ledger: &Ledger,
+    (conversation, operation): (Uuid, Uuid),
+    opened: &Selection,
+    order: Vec<Uuid>,
+    source_observation: &SourceObservation,
+    initial_scene: Option<&[u8]>,
+) -> Result<()> {
+    ledger.create(conversation, Uuid::new_v4(), clock_ms()?)?;
+    let receipt = BindingReceipt {
+        operation,
+        conversation,
+        request_fingerprint: digest(&serde_json::to_vec(&source_observation)?),
+        adapter_fingerprint: PROCEDURE.into(),
+        source: source_observation.clone(),
+        intended_target: Some(opened.page()),
+        observed_document: opened.document(),
+        observed_page: opened.page(),
+        // The append state machine already witnessed this exact extension.
+        observed_order: order.iter().copied().chain([opened.page()]).collect(),
+        expected_order: order,
+        persisted_revision: revision(initial_scene),
+        observed_ms: clock_ms()?,
+        evidence_origin: PROCEDURE.into(),
+        acquisition: BindingAcquisition::Inserted,
+    };
+    let id = Ledger::binding_id(opened.document(), opened.page());
+    ledger.bind(
+        operation,
+        ledger.expected(Namespace::Conversation, conversation)?,
+        ledger.expected(Namespace::Conversation, id)?,
+        receipt,
+    )?;
+    Ok(())
 }
 
 fn stock_source_png(
@@ -1065,6 +1182,84 @@ fn write_stock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stock_blank_opening_binds_an_empty_conversation_and_leaves_existing_turns() -> Result<()> {
+        use crate::storage::{Store, StorePaths};
+        use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+        use std::sync::Arc;
+
+        let receipt: BindingReceipt =
+            serde_json::from_slice(include_bytes!("../../../tests/fixtures/binding-v1.json"))?;
+        let source = SourceObservation {
+            content_revision: None,
+            ..receipt.source
+        };
+        let page =
+            |id: Uuid| PageUuid::parse(&id.to_string()).context("invalid stock fixture page");
+        let selection = Selection {
+            facts: ReaderFacts::new(
+                PageKey {
+                    document: page(source.document)?,
+                    page: page(receipt.observed_page)?,
+                },
+                vec![page(source.page)?, page(receipt.observed_page)?],
+            )
+            .map_err(|error| anyhow::anyhow!("fixture blank destination: {error:?}"))?,
+            session: "stock-blank-session".into(),
+            visit: "stock-blank-visit".into(),
+            template: "Blank".into(),
+        };
+        let path = std::env::temp_dir().join(format!("stock-blank-start-{}", Uuid::new_v4()));
+        let result = (|| {
+            let store = Store::open(StorePaths {
+                data: path.join("data"),
+                cache: path.join("cache"),
+                credentials: path.join("credentials"),
+            })?;
+            let ledger = Ledger::new(Arc::new(store));
+            bind_stock_opening(
+                &ledger,
+                (receipt.conversation, receipt.operation),
+                &selection,
+                vec![source.page],
+                &source,
+                None,
+            )?;
+            let lookup = || stock_binding(&ledger, selection.document(), selection.page());
+            let binding = lookup()?.context("blank binding was not saved")?;
+            assert_eq!(binding.receipt().source.content_revision, None);
+            assert!(ledger
+                .inspect(receipt.conversation, false)?
+                .iter()
+                .all(|record| !matches!(record, Record::Turn(_))));
+            assert_eq!(
+                unified_stock_reader_text(true, ResidentOutputText::Plain(""), |_| true),
+                format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE),
+            );
+            let question = turn(
+                receipt.conversation,
+                Uuid::new_v4(),
+                Role::User,
+                Outcome::Interpreted,
+                Some("Existing question".into()),
+            )?;
+            ledger.append(
+                Uuid::new_v4(),
+                ledger.expected(Namespace::Conversation, receipt.conversation)?,
+                question.clone(),
+                vec![],
+            )?;
+            let reopened = lookup()?.context("existing binding missing")?;
+            assert_eq!(reopened.binding_revision(), binding.binding_revision());
+            assert!(ledger.inspect(receipt.conversation, false)?.iter().any(
+                |record| matches!(record, Record::Turn(previous) if previous.id == question.id && previous.text == question.text)
+            ));
+            Ok(())
+        })();
+        std::fs::remove_dir_all(path)?;
+        result
+    }
 
     #[test]
     fn stock_answer_tail_uses_the_saved_answer_notice_only_for_keyboard_refusal() {
