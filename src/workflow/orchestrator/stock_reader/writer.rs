@@ -1,8 +1,8 @@
 //! Save an ordinary Writer draft from the captured stock notebook page.
 mod circled;
 mod export;
-pub(super) use circled::generate_circled;
-pub(super) use export::{export_current_page, PageSave};
+pub(super) use circled::{generate_circled, AfterDraft};
+pub(super) use export::{export_stock_draft, PageSave};
 
 use super::{clock_ms, stock_binding, Orchestrator, PROCEDURE};
 use crate::{

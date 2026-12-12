@@ -103,12 +103,15 @@ pub(in crate::workflow) fn parse_source_submission(
     let mut intent = match SourceIntent::deserialize(&response) {
         Ok(intent) => intent,
         Err(_)
-            if response["intent"] == "writer-circled"
-                && response["target"].is_null()
+            if response["target"].is_null()
                 && response.as_object().is_some_and(|fields| {
-                    fields
-                        .keys()
-                        .all(|key| matches!(key.as_str(), "intent" | "target" | "request"))
+                    let export = response["intent"] == "writer-export-circled"
+                        && response["separate_note"].is_boolean();
+                    (export || response["intent"] == "writer-circled")
+                        && fields.keys().all(|key| {
+                            matches!(key.as_str(), "intent" | "target" | "request")
+                                || (export && key == "separate_note")
+                        })
                 }) =>
         {
             let request = response["request"].as_str().unwrap_or_default();

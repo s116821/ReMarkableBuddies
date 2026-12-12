@@ -1491,12 +1491,25 @@ impl Ledger {
             "regional saved target correspondence differs"
         );
         if let Some(exact) = &region.installed_region {
-            let Record::ResidentCapture(capture) = &view.source else {
-                bail!("installed export region requires a resident original");
+            let (document, page) = match &view.source {
+                Record::ResidentCapture(capture) => (capture.before.document, capture.before.page),
+                Record::Source(source)
+                    if source.purpose == "writer-saved-source"
+                        && source.observation.evidence_procedure
+                            == settlement::STOCK_READER_ORIGIN
+                        && source.observation.capability_revision
+                            == settlement::STOCK_READER_ORIGIN
+                        && source.turn == region.turn
+                        && source.parent.is_none()
+                        && source.image == region.original =>
+                {
+                    (source.observation.document, source.observation.page)
+                }
+                _ => bail!("installed export region requires its original page capture"),
             };
             ensure!(
-                exact.document == capture.before.document
-                    && exact.page == capture.before.page
+                exact.document == document
+                    && exact.page == page
                     && Some(&exact.geometry) == view.target.candidate.geometry.as_ref(),
                 "installed export region differs from its historical target"
             );

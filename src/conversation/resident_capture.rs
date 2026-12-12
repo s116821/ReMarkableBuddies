@@ -134,23 +134,14 @@ impl ResidentSourceCapture {
         geometry: target::geometry::Geometry,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<target::InstalledRegionCapture> {
-        let dimensions = self.capture.dimensions();
-        let original = self.original_source_png();
-        let (masked, coverage_sha256) =
-            geometry.mask_with_coverage(original, dimensions, progress)?;
-        let region = target::InstalledRegion::new(
+        target::InstalledRegionCapture::from_png(
             self.document(),
             self.page(),
-            dimensions,
+            self.capture.dimensions(),
+            self.original_source_png(),
             geometry,
-            crate::storage::digest(&masked),
-            coverage_sha256,
-        )?;
-        Ok(target::InstalledRegionCapture {
-            region,
-            original_sha256: crate::storage::digest(original),
-            masked,
-        })
+            progress,
+        )
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]

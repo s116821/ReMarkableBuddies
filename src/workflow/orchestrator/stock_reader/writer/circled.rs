@@ -3,14 +3,25 @@ use crate::conversation::{
     target::{Candidate, RecordRef, TargetUse, Understanding},
     Record,
 };
+use crate::workflow::orchestrator::current_page_writer::{NoteExport, NoteScope};
+
+pub(in crate::workflow::orchestrator::stock_reader) enum AfterDraft {
+    Review,
+    Save {
+        scope: NoteScope,
+        export: NoteExport,
+        had_association: bool,
+    },
+    AmbiguousRegion,
+}
 
 pub(in crate::workflow::orchestrator::stock_reader) fn generate_circled<M: LLMEngine>(
     orchestrator: &mut Orchestrator<M>,
     dispatch: &Dispatch<'_>,
     input: DraftInput<'_>,
-    candidate: Candidate,
+    (candidate, export): (Candidate, Option<NoteExport>),
     deadline: Instant,
-) -> Result<WriterSelection> {
+) -> Result<(WriterSelection, AfterDraft)> {
     let ledger = &orchestrator.ledger;
     dispatch.require_ledger(ledger)?;
     let (config, model_profile) = dispatch.regional_writer_settings()?;
@@ -25,6 +36,43 @@ pub(in crate::workflow::orchestrator::stock_reader) fn generate_circled<M: LLMEn
     let store = ledger.store().clone();
     let owner = writer::Owner::acquire(&store).context("Writer is already active")?;
     let user_id = writer::stage(input.operation, "user");
+    let mut installed = None;
+    let mut after = AfterDraft::Review;
+    if let Some(export) = export {
+        let dimensions =
+            image::ImageReader::with_format(Cursor::new(&input.png), image::ImageFormat::Png)
+                .into_dimensions()?;
+        let geometry = candidate
+            .geometry
+            .clone()
+            .context("Circled save requires an outline")?;
+        let mut captured = crate::conversation::target::InstalledRegionCapture::from_png(
+            input.source.document,
+            input.source.page,
+            [dimensions.0, dimensions.1],
+            &input.png,
+            geometry,
+            &mut || orchestrator.workflow.check_request_progress(),
+        )?;
+        let previous = match export {
+            NoteExport::Update => ledger.installed_region_association(&captured.region),
+            NoteExport::Separate => Ok(None),
+        };
+        after = match previous {
+            Ok(prior) => {
+                if let Some(region) = &prior {
+                    captured.region.retain_association(region)?;
+                }
+                AfterDraft::Save {
+                    scope: NoteScope::Region(captured.region.id),
+                    export,
+                    had_association: prior.is_some(),
+                }
+            }
+            Err(_) => AfterDraft::AmbiguousRegion,
+        };
+        installed = Some(captured);
+    }
     let mut expected = input.retain_source_for(ledger, user_id)?;
     drop(input.png);
 
@@ -105,7 +153,7 @@ pub(in crate::workflow::orchestrator::stock_reader) fn generate_circled<M: LLMEn
             owner: &owner,
             limits: writer::target::StageLimits::shared(deadline),
             accepted: Some(&user),
-            installed_region: None,
+            installed_region: installed.as_ref(),
         },
         &mut produced,
     );
@@ -143,5 +191,5 @@ pub(in crate::workflow::orchestrator::stock_reader) fn generate_circled<M: LLMEn
             && scope.as_deref() == Some(about.as_str()),
         "Stock Writer draft differs from the captured selection"
     );
-    Ok(selected)
+    Ok((selected, after))
 }

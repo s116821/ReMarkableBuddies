@@ -1,24 +1,36 @@
 use super::*;
 use crate::{
     conversation::{
-        target::Candidate,
+        target::{Candidate, InstalledRegion},
         target_source::tests::{fixture, user as user_fixture},
         Record, TargetChange,
     },
     storage::{ObjectRef, Store},
     workflow::{
-        conversation_dispatch::TypedReplyDelivery, exchange_history::PageOwner,
-        resident_source::tests::circled_draft_model, selected_backend::RefusingBackend, Workflow,
+        conversation_dispatch::TypedReplyDelivery,
+        exchange_history::PageOwner,
+        orchestrator::current_page_writer::{NoteExport, NoteScope},
+        resident_source::tests::circled_draft_model,
+        selected_backend::RefusingBackend,
+        Workflow,
     },
 };
 use std::{sync::Arc, time::Duration};
 
 #[test]
 fn stock_circled_draft_reopens_with_its_exact_request_and_masked_source() -> Result<()> {
+    exercise_stock_circled(false)
+}
+
+#[test]
+fn explicit_stock_circled_save_exports_only_the_bound_region_once_across_reopen() -> Result<()> {
+    exercise_stock_circled(true)
+}
+
+fn exercise_stock_circled(save_now: bool) -> Result<()> {
     let (_files, ledger, conversation, _) = fixture();
     let (source, answer_page) = tests::bind(&ledger, conversation)?;
     let operation = Uuid::new_v4();
-    let request = "Make a note about the circled part for me to review before saving.";
     let about = "About: selected equation";
     let candidate: Candidate = serde_json::from_value(serde_json::json!({
         "subject": "selected equation",
@@ -31,6 +43,7 @@ fn stock_circled_draft_reopens_with_its_exact_request_and_masked_source() -> Res
     let mut png = Cursor::new(Vec::new());
     image::DynamicImage::ImageRgb8(original).write_to(&mut png, image::ImageFormat::Png)?;
     let png = png.into_inner();
+    let (model, request) = circled_draft_model(&png, save_now);
 
     let config = crate::config::Config {
         paths: ledger.store().paths.clone(),
@@ -52,26 +65,73 @@ fn stock_circled_draft_reopens_with_its_exact_request_and_masked_source() -> Res
         guidance: None,
         handwriting: None,
     };
-    let workflow = Workflow::with_device(Box::new(RefusingBackend::with_owned_fixture()), false);
-    let mut orchestrator = Orchestrator::new(workflow, circled_draft_model(&png), ledger);
-    let selected = generate_circled(
+    let workflow = || Workflow::with_device(Box::new(RefusingBackend::with_owned_fixture()), false);
+    let mut orchestrator = Orchestrator::new(workflow(), model, ledger);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let (selected, after_draft) = generate_circled(
         &mut orchestrator,
         &dispatch,
         input,
-        candidate.canonicalize()?,
-        Instant::now() + Duration::from_secs(90),
+        (
+            candidate.canonicalize()?,
+            save_now.then_some(NoteExport::Update),
+        ),
+        deadline,
     )?;
     let (draft, document, selected_about) = selected.presentation()?;
     assert_eq!(document, source.document);
     assert_eq!(selected_about.as_deref(), Some(about));
     assert_eq!(destination.counts(), (0, 0, 0));
-    drop((selected, orchestrator, dispatch));
+    let make_save = |scope, export, had_association| PageSave {
+        source: &source,
+        conversation,
+        answer_page,
+        operation,
+        scope,
+        export,
+        had_association,
+    };
+    let saved_region = if save_now {
+        let AfterDraft::Save {
+            scope,
+            export,
+            had_association,
+        } = after_draft
+        else {
+            anyhow::bail!("explicit circled save produced only a draft");
+        };
+        let NoteScope::Region(id) = scope else {
+            anyhow::bail!("circled save fell back to a wider source");
+        };
+        assert!(!had_association);
+        let (ready, status) = export_stock_draft(
+            &mut orchestrator,
+            &dispatch,
+            selected,
+            make_save(scope, export, had_association),
+            deadline,
+            || Ok(()),
+        )?;
+        assert_eq!(ready.draft_value()?.id, draft.id);
+        assert_eq!(status, "Saved to your configured note destination.");
+        assert_eq!(destination.counts(), (1, 1, 1));
+        Some(id)
+    } else {
+        assert!(!matches!(after_draft, AfterDraft::Save { .. }));
+        drop(selected);
+        None
+    };
+    drop((orchestrator, dispatch));
 
     let reopened = Ledger::new(Arc::new(Store::open_source_target_startup(&config)?));
     let records = reopened.inspect(conversation, false)?;
-    assert!(!records
+    let exports: Vec<_> = records
         .iter()
-        .any(|record| matches!(record, Record::Export(_))));
+        .filter_map(|record| match record {
+            Record::Export(export) => Some(export),
+            _ => None,
+        })
+        .collect();
     let requests: Vec<_> = records
         .iter()
         .filter_map(|record| match record {
@@ -113,6 +173,62 @@ fn stock_circled_draft_reopens_with_its_exact_request_and_masked_source() -> Res
     assert_eq!(masked.dimensions(), (192, 128));
     assert_eq!(masked.get_pixel(32, 32).0, [0; 3]);
     assert_eq!(masked.get_pixel(150, 32).0, [255; 3]);
+
+    if let Some(id) = saved_region {
+        let installed = region
+            .installed_region
+            .as_ref()
+            .context("missing installed region")?;
+        assert_eq!(installed.id, id);
+        assert_eq!(installed.document, source.document);
+        assert_eq!(installed.page, source.page);
+        assert_eq!(draft.sources, [region.id]);
+        let [association] = exports.as_slice() else {
+            anyhow::bail!("circled save did not retain exactly one export association");
+        };
+        assert_eq!(association.id, InstalledRegion::correlation(id));
+        assert_eq!(association.outcome, Outcome::Completed);
+        assert_eq!(
+            association.source_scope,
+            format!(
+                "normalized-document:{}:installed-region:{}:{id}",
+                source.document, source.page
+            )
+        );
+        assert_eq!(
+            destination.remote_note_content(
+                association
+                    .native_note
+                    .as_deref()
+                    .context("missing note id")?
+            ),
+            Some(format!(
+                "# Circled note {}\n\nAbout: selected equation\n\nSelected equation: 24 / 6 = 4.",
+                association.title_marker()
+            ))
+        );
+        let replay = reopened.select_writer_for_flow(
+            conversation,
+            draft.id,
+            reopened.expected(Namespace::Conversation, conversation)?,
+        )?;
+        let mut dispatch =
+            Dispatch::local(&config, &reopened)?.with_regional_writer_model("fixture".into());
+        dispatch.test_note_destination = Some(destination.clone());
+        let mut service = Orchestrator::new(workflow(), crate::writer::command::NoModel, reopened);
+        export_stock_draft(
+            &mut service,
+            &dispatch,
+            replay,
+            make_save(NoteScope::Region(id), NoteExport::Update, false),
+            deadline,
+            || Ok(()),
+        )?;
+        assert_eq!(destination.counts(), (1, 1, 1));
+        assert_eq!(destination.remote_note_count(), 1);
+        return Ok(());
+    }
+    assert!(exports.is_empty());
 
     let other: Candidate = serde_json::from_value(serde_json::json!({
         "subject": "later graph",

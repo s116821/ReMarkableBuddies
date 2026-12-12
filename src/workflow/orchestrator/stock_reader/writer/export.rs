@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     conversation::Record,
-    workflow::orchestrator::current_page_writer::{DraftSave, NoteExport},
+    workflow::orchestrator::current_page_writer::{DraftSave, NoteExport, NoteScope},
     writer_flow::Phase,
 };
 
@@ -10,10 +10,12 @@ pub(in crate::workflow::orchestrator::stock_reader) struct PageSave<'a> {
     pub(in crate::workflow::orchestrator::stock_reader) conversation: Uuid,
     pub(in crate::workflow::orchestrator::stock_reader) answer_page: Uuid,
     pub(in crate::workflow::orchestrator::stock_reader) operation: Uuid,
+    pub(in crate::workflow::orchestrator::stock_reader) scope: NoteScope,
     pub(in crate::workflow::orchestrator::stock_reader) export: NoteExport,
+    pub(in crate::workflow::orchestrator::stock_reader) had_association: bool,
 }
 
-pub(in crate::workflow::orchestrator::stock_reader) fn export_current_page<M: LLMEngine>(
+pub(in crate::workflow::orchestrator::stock_reader) fn export_stock_draft<M: LLMEngine>(
     orchestrator: &mut Orchestrator<M>,
     dispatch: &Dispatch<'_>,
     selected: WriterSelection,
@@ -30,9 +32,8 @@ pub(in crate::workflow::orchestrator::stock_reader) fn export_current_page<M: LL
             && draft.id == writer::stage(save.operation, "draft")
             && normalized.turn == writer::stage(save.operation, "user")
             && normalized.document.document == save.source.document
-            && matches!(normalized.selection, TextScope::Page { .. })
-            && normalized.region.is_none(),
-        "Stock save does not belong to this current-page draft"
+            && matches!(normalized.selection, TextScope::Page { .. }),
+        "Stock save does not belong to this page draft"
     );
     let id = writer::stage(save.operation, "source-evidence");
     let evidence = ledger
@@ -42,10 +43,29 @@ pub(in crate::workflow::orchestrator::stock_reader) fn export_current_page<M: LL
     let Record::Source(image) = Ledger::decode(&evidence)? else {
         anyhow::bail!("Stock Writer capture changed")
     };
+    let (capture_turn, region) = match (save.scope, normalized.region.as_ref()) {
+        (NoteScope::Page, None) => (writer::stage(save.operation, "source-capture"), None),
+        (NoteScope::Region(id), Some(source)) => {
+            let region = source
+                .installed_region
+                .as_ref()
+                .context("Stock Writer draft has no installed region")?;
+            ensure!(
+                region.id == id
+                    && region.document == save.source.document
+                    && region.page == save.source.page
+                    && source.original == image.image
+                    && source.dimensions == [image.width, image.height],
+                "Stock save refers to another circled region or original image"
+            );
+            (normalized.turn, Some(region))
+        }
+        _ => anyhow::bail!("Stock save scope differs from its draft"),
+    };
     ensure!(
         image.observation == *save.source
             && image.conversation == save.conversation
-            && image.turn == writer::stage(save.operation, "source-capture")
+            && image.turn == capture_turn
             && image.purpose == "writer-saved-source",
         "Stock save refers to another source capture"
     );
@@ -64,7 +84,9 @@ pub(in crate::workflow::orchestrator::stock_reader) fn export_current_page<M: LL
     let binding_head = ExpectedHeads([binding.binding_revision()].into());
     let capture_head = ExpectedHeads([evidence.revision_id].into());
     let draft_head = ExpectedHeads([selected.draft_revision()].into());
-    let intent = DraftSave::current_page(
+    let updating = matches!(save.export, NoteExport::Update);
+    let intent = DraftSave::new(
+        save.scope,
         save.source.document,
         save.source.page,
         save.operation,
@@ -88,6 +110,15 @@ pub(in crate::workflow::orchestrator::stock_reader) fn export_current_page<M: LL
             }
             if matches!(phase, Phase::BeforeExportAdmission | Phase::BeforeWritePoll) {
                 check_saved_ink()?;
+                if let Some(region) = region.filter(|_| updating) {
+                    let prior = ledger.installed_region_association(region)?;
+                    ensure!(
+                        prior
+                            .as_ref()
+                            .map_or(!save.had_association, |prior| prior.id == region.id),
+                        "Regional export association changed before writing"
+                    );
+                }
             }
         }
         Ok(())
@@ -163,14 +194,16 @@ mod tests {
             conversation,
             answer_page,
             operation,
+            scope: NoteScope::Page,
             export: NoteExport::Update,
+            had_association: false,
         };
         let draft = selected.draft_value()?;
         let another =
             service
                 .ledger
                 .select_writer_for_flow(conversation, draft.id, selected.root.clone())?;
-        assert!(export_current_page(
+        assert!(export_stock_draft(
             &mut service,
             &dispatch,
             another,
@@ -194,7 +227,7 @@ mod tests {
         }
         let mut checks = 0;
         let (ready, result) =
-            export_current_page(&mut service, &dispatch, selected, save(), deadline, || {
+            export_stock_draft(&mut service, &dispatch, selected, save(), deadline, || {
                 checks += 1;
                 ensure!(
                     std::fs::read(&saved_ink)?.as_slice() == original_ink,
@@ -268,7 +301,7 @@ mod tests {
             Dispatch::local(&config, &reopened)?.with_regional_writer_model("fixture".into());
         dispatch.test_note_destination = Some(destination.clone());
         let mut service = Orchestrator::new(workflow(), crate::writer::command::NoModel, reopened);
-        export_current_page(&mut service, &dispatch, replay, save(), deadline, || Ok(()))?;
+        export_stock_draft(&mut service, &dispatch, replay, save(), deadline, || Ok(()))?;
         assert_eq!(destination.counts(), (1, 1, 1));
         Ok(())
     }

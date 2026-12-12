@@ -44,11 +44,11 @@ impl NoteScope {
         }
     }
 
-    fn correlation(self, capture: &ResidentSourceCapture) -> Uuid {
+    fn correlation(self, document: Uuid, page: Uuid) -> Uuid {
         match self {
-            Self::Page => page_note(capture.document(), capture.page()),
+            Self::Page => page_note(document, page),
             Self::Region(id) => crate::conversation::target::InstalledRegion::correlation(id),
-            Self::Notebook => writer::stage(capture.document(), "whole-notebook-note"),
+            Self::Notebook => writer::stage(document, "whole-notebook-note"),
         }
     }
 
@@ -79,15 +79,16 @@ pub(super) struct DraftSave {
 }
 
 impl DraftSave {
-    pub(super) fn current_page(
+    pub(super) fn new(
+        scope: NoteScope,
         document: Uuid,
         page: Uuid,
         operation: Uuid,
         export: NoteExport,
     ) -> Self {
         Self {
-            scope: NoteScope::Page,
-            correlation: page_note(document, page),
+            scope,
+            correlation: scope.correlation(document, page),
             operation,
             export,
         }
@@ -319,12 +320,13 @@ impl<M: LLMEngine> Orchestrator<M> {
         deadline: Instant,
         mut check_saved_source: impl FnMut(&mut Workflow, &Ledger) -> Result<()>,
     ) -> Result<(WriterSelection, &'static str)> {
-        let intent = DraftSave {
-            scope: save.scope,
-            correlation: save.scope.correlation(save.capture),
-            operation: save.operation,
-            export: save.export,
-        };
+        let intent = DraftSave::new(
+            save.scope,
+            save.capture.document(),
+            save.capture.page(),
+            save.operation,
+            save.export,
+        );
         self.export_scoped_draft(dispatch, intent, selected, |workflow, ledger, phase| {
             require_same_resident_source(workflow, deadline)?;
             if matches!(phase, Phase::BeforeExportAdmission | Phase::BeforeWritePoll) {
@@ -516,7 +518,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 WriterCapture::Draft => writer::stage(operation, "conversation"),
                 WriterCapture::Save(scope) => self
                     .ledger
-                    .correlated_export_owner(scope.correlation(capture))?
+                    .correlated_export_owner(scope.correlation(capture.document(), capture.page()))?
                     .unwrap_or_else(|| scope.conversation(capture)),
                 WriterCapture::Clarification(_) => self
                     .ledger

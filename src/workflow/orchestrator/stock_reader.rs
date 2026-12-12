@@ -462,13 +462,28 @@ impl<M: LLMEngine> Orchestrator<M> {
                         guidance,
                         handwriting: handwriting.as_ref().and_then(|c| c.context.as_deref()),
                     };
-                    let (draft, export) = match action {
+                    let draft = match action {
                         submission::NoteAction::Page { export } => {
-                            (writer::generate(self, dispatch, note, deadline), export)
+                            writer::generate(self, dispatch, note, deadline).map(|selection| {
+                                let after = export.map_or(writer::AfterDraft::Review, |export| {
+                                    writer::AfterDraft::Save {
+                                        scope: super::current_page_writer::NoteScope::Page,
+                                        export,
+                                        had_association: false,
+                                    }
+                                });
+                                (selection, after)
+                            })
                         }
-                        submission::NoteAction::Circled(outline) => (
-                            writer::generate_circled(self, dispatch, note, outline, deadline),
-                            None,
+                        submission::NoteAction::Circled {
+                            target: outline,
+                            export,
+                        } => writer::generate_circled(
+                            self,
+                            dispatch,
+                            note,
+                            (outline, export),
+                            deadline,
                         ),
                         submission::NoteAction::Clarify(message) => {
                             writer::decline(&self.ledger, &note, message)?;
@@ -483,7 +498,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                             );
                         }
                     };
-                    let selection = match draft {
+                    let (selection, after) = match draft {
                         Ok(selection) => selection,
                         Err(err) => {
                             self.workflow.check_request_progress()?;
@@ -503,13 +518,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                             return Err(err);
                         }
                     };
-                    let (selection, status) = if let Some(export) = export {
+                    let (selection, status) = match after {
+                        writer::AfterDraft::Save { scope, export, had_association } => {
                         let save = writer::PageSave {
                             source: &source_observation,
                             conversation,
                             answer_page: opened.page(),
                             operation,
+                            scope,
                             export,
+                            had_association,
                         };
                         let check_saved_ink = || {
                             ensure!(
@@ -518,7 +536,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                             );
                             Ok(())
                         };
-                        match writer::export_current_page(
+                        match writer::export_stock_draft(
                             self,
                             dispatch,
                             selection,
@@ -541,8 +559,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                                 return Err(err);
                             }
                         }
-                    } else {
-                        (selection, None)
+                        }
+                        writer::AfterDraft::Review => (selection, None),
+                        writer::AfterDraft::AmbiguousRegion => (selection, Some("Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.")),
                     };
                     return writer_display::present(
                         &self.ledger,

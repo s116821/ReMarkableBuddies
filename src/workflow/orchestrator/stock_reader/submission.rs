@@ -7,8 +7,13 @@ use crate::conversation::target::Candidate;
 use anyhow::Result;
 
 pub(super) enum NoteAction {
-    Page { export: Option<NoteExport> },
-    Circled(Candidate),
+    Page {
+        export: Option<NoteExport>,
+    },
+    Circled {
+        target: Candidate,
+        export: Option<NoteExport>,
+    },
     Clarify(&'static str),
 }
 
@@ -41,7 +46,12 @@ pub(super) fn parse(reply: &str) -> Result<Routed> {
             },
         }),
         SourceIntent::WriterCircled { request, target } => Ok(Routed::Note {
-            request, guidance, action: NoteAction::Circled(target),
+            request, guidance, action: NoteAction::Circled { target, export: None },
+        }),
+        SourceIntent::WriterExportCircled { request, target, separate_note } => Ok(Routed::Note {
+            request, guidance, action: NoteAction::Circled {
+                target, export: Some(NoteExport::from_separate(separate_note)),
+            },
         }),
         SourceIntent::MissingCircledTarget { request } => Ok(Routed::Note {
             request,
@@ -144,18 +154,23 @@ mod tests {
             "guidance": { "marker": "inscribed-triangle", "origin": "handwriting", "text": "Keep the labels." }
         });
         assert!(matches!(parse(&reply.to_string())?,
-            Routed::Note { request, guidance: Some(guidance), action: NoteAction::Circled(outline) }
+            Routed::Note { request, guidance: Some(guidance), action: NoteAction::Circled { target: outline, export: None } }
             if request == wording && guidance == "Keep the labels." && outline.subject == "bridge diagram"
         ));
         reply["intent"] = json!("writer-export-circled");
-        reply["separate_note"] = json!(false);
-        assert!(matches!(
-            parse(&reply.to_string())?,
-            Routed::Note {
-                action: NoteAction::Clarify(_),
-                ..
-            }
-        ));
+        for separate in [false, true] {
+            reply["separate_note"] = json!(separate);
+            assert!(matches!(parse(&reply.to_string())?,
+                Routed::Note { action: NoteAction::Circled { target, export: Some(export) }, .. }
+                if target.subject == "bridge diagram" && matches!(export, NoteExport::Separate) == separate));
+        }
+        let mut missing = reply.clone();
+        missing["target"]["geometry"] = serde_json::Value::Null;
+        assert!(matches!(parse(&missing.to_string())?,
+            Routed::Note { request, action: NoteAction::Clarify(_), .. } if request == wording));
+        missing.as_object_mut().unwrap().remove("target");
+        assert!(matches!(parse(&missing.to_string())?,
+            Routed::Note { request, action: NoteAction::Clarify(_), .. } if request == wording));
         reply["intent"] = json!("writer-circled");
         reply.as_object_mut().unwrap().remove("separate_note");
         for components in [
