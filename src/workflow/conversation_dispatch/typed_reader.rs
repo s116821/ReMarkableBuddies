@@ -2,7 +2,7 @@ use super::{identifies_page_revision, same_page_visit, Dispatch, OutputPage, Req
 use crate::{
     conversation::{
         AttemptReason, ExpectedHeads, HistoricalPageAssociationInspection, Ledger, Mode, Outcome,
-        Record, SourceObservation, SubmittedUser, Turn,
+        Record, Role, SourceObservation, SubmittedUser, Turn,
     },
     device::native_page::NoOpenDocument,
     storage::{Namespace, Uuid},
