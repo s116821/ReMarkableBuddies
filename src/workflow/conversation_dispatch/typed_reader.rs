@@ -365,9 +365,12 @@ impl RequestScope {
         match observation {
             Err(error)
                 if composer_bound
-                    && error
+                    && (error
                         .downcast_ref::<NoOpenDocument>()
-                        .is_some_and(|closed| closed.session == self.source.session) =>
+                        .is_some_and(|closed| closed.session == self.source.session)
+                        || error
+                            .downcast_ref::<super::LeftSubmittedPage>()
+                            .is_some_and(|left| left.0.matches_source(&self.source))) =>
             {
                 Ok(None)
             }

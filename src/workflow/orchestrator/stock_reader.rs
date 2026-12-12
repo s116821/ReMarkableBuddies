@@ -41,6 +41,7 @@ mod replacement;
 pub(crate) mod research;
 mod selected;
 mod submission;
+mod typed;
 mod writer;
 mod writer_display;
 #[cfg(test)]

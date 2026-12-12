@@ -51,12 +51,18 @@ pub struct PageState {
     pub seal: String,
 }
 
+impl PageOwner {
+    pub(super) fn matches_source(&self, source: &SourceObservation) -> bool {
+        self.document == source.document
+            && self.page == source.page
+            && self.session == source.session
+            && self.visit == source.visit
+    }
+}
+
 impl PageState {
     pub(super) fn matches_source(&self, source: &SourceObservation) -> bool {
-        self.owner.document == source.document
-            && self.owner.page == source.page
-            && self.owner.session == source.session
-            && self.owner.visit == source.visit
+        self.owner.matches_source(source)
             && !self.seal.is_empty()
             && source.content_revision.as_deref() == Some(self.seal.as_str())
     }
