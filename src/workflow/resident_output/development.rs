@@ -2522,12 +2522,16 @@ pub(in crate::workflow) mod saved_reader {
         matches_reader_save(previous, saved, expected, false, 2)
     }
 
-    pub(in crate::workflow) fn matches_stock_typed_prefix(
+    /// Recover the exact top insertion from an independently established baseline.
+    /// A matching scene comparison does not establish Submit or editor custody.
+    pub(in crate::workflow) fn stock_typed_insertion(
         previous: &NativeText,
         saved: &NativeText,
-        expected: &str,
-    ) -> Result<bool> {
-        matches_reader_save(Some(previous), saved, expected, true, 2)
+    ) -> Result<String> {
+        let text = saved.text();
+        Ok(reader_insertion(previous, saved, &text, None, true, 2)?
+            .context("Saved stock typed insertion absent")?
+            .to_owned())
     }
 
     fn matches_reader_save(
@@ -2542,6 +2546,25 @@ pub(in crate::workflow) mod saved_reader {
             ensure!(expected.starts_with(&text), "Reader save text differs");
             return Ok(text == expected);
         };
+        Ok(reader_insertion(
+            previous,
+            saved,
+            &text,
+            Some(expected),
+            allow_mid_paragraph,
+            before_paragraphs,
+        )?
+        .is_some())
+    }
+
+    fn reader_insertion<'a>(
+        previous: &NativeText,
+        saved: &NativeText,
+        text: &'a str,
+        expected: Option<&str>,
+        allow_mid_paragraph: bool,
+        before_paragraphs: usize,
+    ) -> Result<Option<&'a str>> {
         let before = previous.text();
         let (_, mut history) = before
             .split_once("\n\n")
@@ -2556,13 +2579,15 @@ pub(in crate::workflow) mod saved_reader {
             // A title-only baseline has no earlier exchanges to order.
             let added = text
                 .strip_prefix(&before)
-                .filter(|added| expected.starts_with(*added))
+                .filter(|added| expected.is_none_or(|expected| expected.starts_with(*added)))
                 .context("Reader save changed the submitted text")?;
             ensure!(
                 crate::workflow::history::preserves_prior(previous, saved),
                 "Reader save changed the prior scene"
             );
-            return Ok(added == expected);
+            return Ok(expected
+                .is_none_or(|expected| added == expected)
+                .then_some(added));
         }
         // A distinct exchange must precede older history. The same watch and
         // original baseline also witness cumulative saves of this exchange.
@@ -2576,16 +2601,16 @@ pub(in crate::workflow) mod saved_reader {
             .and_then(|body| body.strip_suffix(history))
             .context("Reader save changed earlier conversation text")?;
         ensure!(
-            expected.starts_with(added)
+            expected.is_none_or(|expected| expected.starts_with(added))
                 && saved.root_layout == previous.root_layout
                 && saved.scene_records == previous.scene_records
                 && saved.paragraphs.starts_with(heading_paragraphs),
             "Reader save changed the submitted exchange or the prior scene"
         );
-        if added != expected {
-            return Ok(false);
+        if expected.is_some_and(|expected| added != expected) {
+            return Ok(None);
         }
-        let old_formatting_preserved = if expected.ends_with('\n') {
+        let old_formatting_preserved = if added.ends_with('\n') {
             saved.paragraphs.ends_with(older_paragraphs)
         } else if allow_mid_paragraph {
             // The editor can save after a single key. The first historical
@@ -2608,7 +2633,7 @@ pub(in crate::workflow) mod saved_reader {
             old_formatting_preserved,
             "Reader save changed earlier paragraph formatting"
         );
-        Ok(true)
+        Ok(Some(added))
     }
 
     impl ReaderSaveObservation for Watch {
