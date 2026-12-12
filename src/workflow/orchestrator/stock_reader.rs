@@ -1056,6 +1056,7 @@ struct StockSourceImages {
 }
 
 impl StockSourceImages {
+    #[cfg(test)]
     fn from_blank(scene: &[u8]) -> Result<Self> {
         Self::from_blank_with_layout(scene, true)
     }
