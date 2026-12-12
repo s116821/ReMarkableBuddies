@@ -25,6 +25,7 @@ use crate::{
 )]
 #[path = "../../../../../tests/support/note_export_http.rs"]
 mod http;
+#[path = "selected_note_save/reviewed.rs"]
 mod reviewed;
 
 #[test]

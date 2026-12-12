@@ -12,8 +12,9 @@ use crate::{
         sync::selected::{NotebookPhase, ReaderPreferences, RequestPreferences},
     },
 };
+pub(crate) use reviewed::ReviewedRegionUnclear;
 use std::{sync::Mutex, time::Instant};
-use target::{Action, InstalledRegion, TargetUse};
+use target::InstalledRegion;
 use tokio::sync::broadcast;
 
 pub(crate) struct SelectedNoteExport<'a> {
@@ -43,6 +44,7 @@ fn selected_region_association(
     projection: &SelectedDomainProjection,
     conversation: Uuid,
     current: &InstalledRegion,
+    reviewed_legacy_target: Option<Uuid>,
 ) -> Result<Option<Uuid>> {
     let (document, page) = (current.document, current.page);
     let installed = format!("normalized-document:{document}:installed-region:{page}:");
@@ -84,7 +86,9 @@ fn selected_region_association(
                 .context("selected regional export provenance absent")?;
             if current.same_footprint(region) {
                 ensure!(
-                    export.conversation == conversation && matched.is_none_or(|prior| prior == id),
+                    reviewed_legacy_target.is_none()
+                        && export.conversation == conversation
+                        && matched.is_none_or(|prior| prior == id),
                     "selected footprint has another note owner"
                 );
                 matched = Some(id);
@@ -97,6 +101,20 @@ fn selected_region_association(
             }
         } else if let Some(target) = export.source_scope.strip_prefix(&legacy) {
             let target = Uuid::parse_str(target)?;
+            if reviewed_legacy_target == Some(target) {
+                let correlation = export
+                    .capacities
+                    .as_ref()
+                    .map_or(export.id, |a| a.correlation);
+                ensure!(
+                    export.conversation == conversation
+                        && correlation == InstalledRegion::correlation(current.id)
+                        && matched.is_none_or(|prior| prior == current.id),
+                    "historical reviewed target belongs to another saved note"
+                );
+                matched = Some(current.id);
+                continue;
+            }
             let source = records()
                 .find_map(|record| match record {
                     Record::RegionSource(source)
@@ -108,17 +126,8 @@ fn selected_region_association(
                     _ => None,
                 })
                 .context("selected historical regional export provenance absent")?;
-            let used = TargetUse {
-                id: TargetUse::id(source.turn),
-                conversation: source.conversation,
-                turn: source.turn,
-                action: Action::Inherit,
-                target: Some(source.target.clone()),
-                about: None,
-                inline_body_sha256: None,
-            };
             let view = projection
-                .target_views(&[used])?
+                .target_views(&[source.export_target_use()])?
                 .pop()
                 .context("selected historical export target absent")?;
             let (prior_document, prior_page) = view
@@ -269,11 +278,17 @@ impl<'a> SelectedNoteExport<'a> {
                         crate::writer::note_from_draft(draft, &source, correlation, effect)?
                     }
                     SelectedNoteScope::Region { separate } => {
-                        let installed = source
-                            .region
-                            .as_ref()
-                            .and_then(|region| region.installed_region.as_ref())
-                            .context("selected stock region proof absent")?;
+                        let region = source.region.as_ref().context("selected regional source absent")?;
+                        let reconstructed;
+                        let installed = match &region.installed_region {
+                            Some(installed) => installed,
+                            None if matches!(purpose, ExportPurpose::Reviewed(_)) => {
+                                reconstructed = reviewed::historical_footprint(&p, &mut selected, reads, region, policy)
+                                    .context(ReviewedRegionUnclear)?;
+                                &reconstructed
+                            }
+                            None => bail!("selected stock region proof absent"),
+                        };
                         ensure!(
                             installed.document == receipt.source.document
                                 && installed.page == receipt.source.page,
@@ -285,8 +300,12 @@ impl<'a> SelectedNoteExport<'a> {
                                 crate::writer::stage(draft.exchange, "separate-installed-region-note"),
                             )
                         } else {
-                            let id = selected_region_association(&p, conversation, installed)?
-                                .unwrap_or(installed.id);
+                            let historical = region.installed_region.is_none().then_some(region.target.record);
+                            let owner = selected_region_association(&p, conversation, installed, historical);
+                            let id = match purpose {
+                                ExportPurpose::Reviewed(_) => owner.context(ReviewedRegionUnclear)?,
+                                ExportPurpose::Generated(..) => owner?,
+                            }.unwrap_or(installed.id);
                             (id, InstalledRegion::correlation(id))
                         };
                         let mut note =

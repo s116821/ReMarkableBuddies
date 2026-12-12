@@ -591,6 +591,8 @@ enum ReceivedInput<'a> {
 }
 
 pub(crate) const CONVERSATION_SOURCE: &str = "writer-bound-conversation-v1";
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) const UNCLEAR_REVIEWED_REGION: &str = "Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.";
 
 pub(crate) struct SubmittedReply {
     pub(crate) root: Uuid,

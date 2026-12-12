@@ -485,7 +485,7 @@ pub(in crate::workflow) fn export_reviewed_draft(
             false,
         ),
         Record::RegionSource(source) => {
-            const CLARIFY: &str = "Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.";
+            use crate::writer::UNCLEAR_REVIEWED_REGION as CLARIFY;
             let Ok(footprint) = ledger.reviewed_region_footprint(&source) else {
                 return Ok((selected, CLARIFY));
             };

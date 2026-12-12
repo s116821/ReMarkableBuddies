@@ -123,7 +123,14 @@ fn configured<'a>(
         Ok(journal) => journal,
         Err(error) => {
             log::debug!("Selected note draft retained without export admission: {error:#}");
-            return (token, UNVERIFIED);
+            return (
+                token,
+                if error.is::<crate::conversation::selected_note_export::ReviewedRegionUnclear>() {
+                    crate::writer::UNCLEAR_REVIEWED_REGION
+                } else {
+                    UNVERIFIED
+                },
+            );
         }
     };
     let message = match send(ledger, &destination, &journal, check_source) {

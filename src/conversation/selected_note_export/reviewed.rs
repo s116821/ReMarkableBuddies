@@ -1,6 +1,34 @@
 use super::super::selected_reviewed_save::SelectedReviewedSave;
 use super::*;
 
+#[derive(Debug)]
+pub(crate) struct ReviewedRegionUnclear;
+
+impl std::fmt::Display for ReviewedRegionUnclear {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::writer::UNCLEAR_REVIEWED_REGION)
+    }
+}
+
+pub(super) fn historical_footprint(
+    projection: &SelectedDomainProjection,
+    snapshot: &mut crate::storage::selection::SelectedSnapshot,
+    reads: &mut SelectedReadBudget,
+    source: &target::RegionSource,
+    policy: &ReaderPreferences,
+) -> Result<InstalledRegion> {
+    let view = projection
+        .target_views(&[source.export_target_use()])?
+        .pop()
+        .context("reviewed region target absent")?;
+    let reference = ObjectRef {
+        sha256: source.original.sha256.clone(),
+        bytes: source.original.bytes,
+    };
+    let bytes = notebook::selected::read_selected_media(snapshot, &reference, reads)?;
+    view.reviewed_region_footprint(source, &bytes, &mut || policy.require_result_time())
+}
+
 impl<'a> SelectedNoteExport<'a> {
     pub(crate) fn from_reviewed(
         reader: &'a SelectedAdmission,
