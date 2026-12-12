@@ -134,11 +134,34 @@ impl Notebook {
     }
 
     fn saved_selection(&self, session: String) -> Result<Selection> {
-        let saved = native_page::observed_navigation(&self.root, &self.settings, session)?;
-        let meta = self.root.join(format!("{}.metadata", saved.owner.document));
-        let content = self.root.join(format!("{}.content", saved.owner.document));
-        let meta = strict_json(&regular(&meta, 1024 * 1024)?)?;
-        let content = strict_json(&regular(&content, 1024 * 1024)?)?;
+        self.saved_selection_with(session, |path, limit| strict_json(&regular(path, limit)?))
+    }
+
+    fn saved_selection_with(
+        &self,
+        session: String,
+        mut read: impl FnMut(&Path, usize) -> Result<serde_json::Value>,
+    ) -> Result<Selection> {
+        let sample = |session, read: &mut _| {
+            native_page::observed_navigation_with(
+                &self.root,
+                &self.settings,
+                session,
+                read,
+                Self::validate_stock_selection,
+            )
+        };
+        let saved = sample(session.clone(), &mut read)?;
+        let current = sample(session, &mut read)?;
+        ensure!(current == saved, "Saved notebook selection changed");
+        Selection::from_saved(saved)
+    }
+
+    fn validate_stock_selection(
+        saved: &NavigationMetadata,
+        meta: &serde_json::Value,
+        content: &serde_json::Value,
+    ) -> Result<()> {
         ensure!(
             meta["type"] == "DocumentType"
                 && meta["deleted"] != true
@@ -155,14 +178,7 @@ impl Notebook {
                     })),
             "Stock Reader requires a portrait best-fit Blank notebook page"
         );
-        // Match the parsed shape against a fresh saved selection before handing it off.
-        let current = native_page::observed_navigation(
-            &self.root,
-            &self.settings,
-            saved.owner.session.clone(),
-        )?;
-        ensure!(current == saved, "Saved notebook selection changed");
-        Selection::from_saved(saved)
+        Ok(())
     }
 
     pub(crate) fn scene_path(&self, selection: &Selection) -> Result<PathBuf> {
@@ -430,10 +446,49 @@ mod tests {
             };
             fs::write(&content, serde_json::to_vec(&active(source))?)?;
             fs::write(&meta, br#"{"type":"DocumentType","lastOpenedPage":0}"#)?;
-            let selected = notebook.saved_selection("17:2".into())?;
+            let mut reads = Vec::new();
+            let selected = notebook.saved_selection_with("17:2".into(), |path, limit| {
+                reads.push(path.to_owned());
+                strict_json(&regular(path, limit)?)
+            })?;
+            assert_eq!(
+                reads,
+                [meta.clone(), content.clone(), meta.clone(), content.clone()]
+            );
             assert_eq!(selected.document(), document);
             assert_eq!(selected.order(), [source, successor]);
             assert_eq!(selected.page(), source);
+
+            let mut files_read = 0;
+            let changed = notebook.saved_selection_with("17:2".into(), |path, limit| {
+                files_read += 1;
+                if files_read == 4 {
+                    let mut changed = active(source);
+                    changed["customZoomOrientation"] = json!("portrait");
+                    fs::write(&content, serde_json::to_vec(&changed)?)?;
+                }
+                strict_json(&regular(path, limit)?)
+            });
+            assert_eq!(files_read, 4);
+            assert_eq!(
+                changed
+                    .expect_err("changed navigation sample was admitted")
+                    .to_string(),
+                "Saved notebook selection changed"
+            );
+
+            let mut files_read = 0;
+            let wrong_shape = notebook.saved_selection_with("17:2".into(), |path, limit| {
+                files_read += 1;
+                if files_read == 4 {
+                    let mut changed = active(source);
+                    changed["cPages"]["pages"][1]["template"]["value"] = json!("Grid");
+                    fs::write(&content, serde_json::to_vec(&changed)?)?;
+                }
+                strict_json(&regular(path, limit)?)
+            });
+            assert!(wrong_shape.is_err());
+
             fs::write(&content, serde_json::to_vec(&active(successor))?)?;
             assert!(notebook.saved_selection("17:2".into()).is_err());
             fs::write(&meta, br#"{"type":"DocumentType","lastOpenedPage":1}"#)?;
