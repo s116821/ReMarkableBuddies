@@ -384,7 +384,6 @@ fn receive<M: LLMEngine>(
         &opened.binding,
         &observation,
         png,
-        &mut || confirm_stock(notebook, &opened.selection, &mut input),
     )?;
     answer(
         workflow,
@@ -399,7 +398,6 @@ fn receive<M: LLMEngine>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn prepare(
     workflow: &mut Workflow,
     ledger: &Ledger,
@@ -408,7 +406,6 @@ fn prepare(
     binding: &SelectedBindingCandidate,
     observation: &SourceObservation,
     png: Vec<u8>,
-    confirm: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(Attempt, Vec<String>)> {
     let images = Screenshot::reader_images_from_owned_png(&png)?
         .into_iter()
@@ -423,7 +420,8 @@ fn prepare(
             policy.verify_locked(store, reader, token, &mut reads)?;
             policy.require_acquisition_time()?;
             workflow.check_request_progress()?;
-            confirm()?;
+            // The opening already confirmed this binding. The retained
+            // source and current selected token own Prepare after navigation.
             ResidentPrepared::new_stock_bound(
                 store,
                 token,
@@ -864,7 +862,6 @@ pub(crate) fn run_selected_stock_fixture(
         &binding,
         &source,
         png.into_inner(),
-        &mut || Ok(()),
     )?;
     let BoundAnalysis::Answer(reading) = recognize(
         &ledger,
