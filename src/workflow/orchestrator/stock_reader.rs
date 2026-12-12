@@ -729,35 +729,22 @@ impl<M: LLMEngine> Orchestrator<M> {
                 )?;
                 let delivery = match staged_question {
                     Some(Ok((mut output, prefix))) => (|| {
-                        let previous = target.previous()?;
-                        let end = deadline.min(Instant::now() + SAVE_BUDGET);
                         let revision = output.wait_for_text(
                             &target,
-                            previous.as_ref(),
+                            target.previous()?.as_ref(),
                             &prefix,
-                            end,
+                            Instant::now() + SAVE_BUDGET,
                             &mut || {
                                 require_target(&mut self.workflow, notebook, &opened, &mut input)
                             },
                         )?;
-                        let tail = format_answer_after_question(message);
                         output.write(
                             &mut self.workflow,
                             &target,
                             &mut input,
-                            &tail,
+                            &format_answer_after_question(message),
                             Some(&revision),
-                        )?;
-                        output.wait_for_text(
-                            &target,
-                            previous.as_ref(),
-                            &(prefix + &tail),
-                            end,
-                            &mut || {
-                                require_target(&mut self.workflow, notebook, &opened, &mut input)
-                            },
-                        )?;
-                        Ok(())
+                        )
                     })(),
                     Some(Err(error)) => Err(error),
                     None => present_stock_result_failure(
@@ -810,7 +797,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let prepared = (|| {
             require_target(&mut self.workflow, notebook, &opened, &mut input)?;
             let previous = target.previous()?;
-            let end = Instant::now() + SAVE_BUDGET;
+            let mut save_budget = SAVE_BUDGET;
             let staged_question = match (staged_question, heading) {
                 (None, Some(heading)) => Some(StockWrite::stage_question(
                     &target,
@@ -819,7 +806,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     previous.as_ref(),
                     Some(heading),
                     &reading,
-                    end,
+                    deadline,
                 )),
                 (staged, _) => staged,
             };
@@ -830,13 +817,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                         output.keyboard.supports_text(text)
                     });
                     let expected = prefix.clone() + &tail;
+                    let started = Instant::now();
                     let revision = output.wait_for_text(
                         &target,
                         previous.as_ref(),
                         &prefix,
-                        end,
+                        started + save_budget,
                         &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
                     )?;
+                    save_budget = save_budget.saturating_sub(started.elapsed());
                     (output, tail, expected, Some(revision), notice)
                 }
                 None => {
@@ -852,12 +841,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                             center: reading.selection.center,
                             about: reading.resident_about(true),
                         },
-                        end,
+                        deadline,
                     )?;
                     (output, text.clone(), text, revision, false)
                 }
             };
-            Ok((previous, end, prepared))
+            Ok((previous, save_budget, prepared))
         })();
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = self
             .ledger
@@ -873,7 +862,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             "Stock Reader answer binding changed"
         );
-        let (previous, end, (mut output, text, expected, before, notice)) =
+        let (previous, save_budget, (mut output, text, expected, before, notice)) =
             keep_unwritten_stock_answer(prepared, &self.ledger, &question, &binding, &saved)?;
         if notice {
             // The keyboard will receive only a notice. The full answer is unwritten.
@@ -886,9 +875,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &text,
                 before.as_deref(),
             )?;
-            output.wait_for_text(&target, previous.as_ref(), &expected, end, &mut || {
-                require_target(&mut self.workflow, notebook, &opened, &mut input)
-            })?;
+            output.wait_for_text(
+                &target,
+                previous.as_ref(),
+                &expected,
+                Instant::now() + save_budget,
+                &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
+            )?;
             return Ok(());
         }
         result = saved;
@@ -909,7 +902,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             before.as_deref(),
         )?;
         let mut guard = || require_target(&mut self.workflow, notebook, &opened, &mut input);
-        let saved = output.wait_for_text(&target, previous.as_ref(), &expected, end, &mut guard)?;
+        let saved = output.wait_for_text(
+            &target,
+            previous.as_ref(),
+            &expected,
+            Instant::now() + save_budget,
+            &mut guard,
+        )?;
         guard()?;
         self.ledger.complete_saved_reader_output(
             &pending,
@@ -1620,8 +1619,9 @@ fn present_stock_result_failure(
     let Some(heading) = heading else {
         return present_stock_failure(workflow, target, input, question, message);
     };
-    let end = deadline.min(Instant::now() + SAVE_BUDGET);
-    let (mut output, revision) = heading?.resume_heading(target, workflow, input, end)?;
+    let started = Instant::now();
+    let (mut output, revision) = heading?.resume_heading(target, workflow, input, deadline)?;
+    let save_budget = SAVE_BUDGET.saturating_sub(started.elapsed());
     let reply = format!("A: {message}\n");
     let exchange = question.map(|question| format_exchange(question, message));
     let text = exchange
@@ -1629,9 +1629,13 @@ fn present_stock_result_failure(
         .filter(|text| output.check_text(text).is_ok())
         .unwrap_or(&reply);
     output.write(workflow, target, input, text, Some(&revision))?;
-    output.wait_for_text(target, None, text, end, &mut || {
-        require_target(workflow, target.notebook, target.opened, input)
-    })?;
+    output.wait_for_text(
+        target,
+        None,
+        text,
+        deadline.min(Instant::now() + save_budget),
+        &mut || require_target(workflow, target.notebook, target.opened, input),
+    )?;
     Ok(())
 }
 
