@@ -1896,7 +1896,7 @@ impl SearchPeer {
         let requests = Arc::new(Mutex::new(vec![]));
         let captured = requests.clone();
         let worker = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(30);
+            // Drop stops the idle listener and joins this worker.
             loop {
                 if ended.load(AtomicOrdering::Relaxed) {
                     break;
@@ -1922,7 +1922,6 @@ impl SearchPeer {
                         stream.write_all(&body).unwrap();
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(Instant::now() < deadline, "fixture listener deadline");
                         thread::sleep(Duration::from_millis(2));
                     }
                     Err(e) => panic!("fixture listener: {e}"),
