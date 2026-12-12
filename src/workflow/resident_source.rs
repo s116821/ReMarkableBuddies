@@ -388,6 +388,25 @@ pub(crate) struct SelectedFirstOutputTarget {
 
 #[cfg(feature = "installed-resident-output")]
 impl SelectedFirstOutputTarget {
+    pub(in crate::workflow) fn for_stock(
+        binding: &crate::conversation::SelectedBindingCandidate,
+        opened: &crate::device::stock_reader::Selection,
+    ) -> Result<Self> {
+        let receipt = binding.receipt();
+        anyhow::ensure!(
+            receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+                && receipt.observed_document == opened.document()
+                && receipt.observed_page == opened.page()
+                && receipt.observed_order == opened.order()
+                && receipt.source.session == opened.session,
+            "selected stock output differs from its first opening"
+        );
+        Ok(Self {
+            conversation: receipt.conversation,
+            source: receipt.source.clone(),
+        })
+    }
+
     pub(crate) fn conversation(&self) -> crate::storage::Uuid {
         self.conversation
     }

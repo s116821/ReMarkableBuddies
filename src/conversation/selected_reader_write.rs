@@ -13,6 +13,7 @@ pub enum SelectedReaderText {
     Interpret,
     InterpretTarget { candidate: target::Candidate },
     Generate { assistant: Uuid },
+    GenerateAwaitingStockPage { assistant: Uuid },
 }
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SelectedReaderWrite {
@@ -54,7 +55,9 @@ fn input(request: &SelectedReaderWrite) -> Result<()> {
             && serde_json::to_vec(request)?.len() <= MAX_RECORD,
         "invalid selected Reader text request"
     );
-    if let SelectedReaderText::Generate { assistant } = request.kind {
+    if let SelectedReaderText::Generate { assistant }
+    | SelectedReaderText::GenerateAwaitingStockPage { assistant } = request.kind
+    {
         ensure!(
             !assistant.is_nil()
                 && assistant != request.root.record_id
@@ -257,7 +260,8 @@ fn prepare(
             written.outcome = Outcome::Interpreted;
             BTreeSet::from([request.user.revision_id])
         }
-        SelectedReaderText::Generate { assistant } => {
+        SelectedReaderText::Generate { assistant }
+        | SelectedReaderText::GenerateAwaitingStockPage { assistant } => {
             ensure!(
                 user.outcome == Outcome::Interpreted && user.text.is_some(),
                 "selected request not interpreted"
@@ -270,7 +274,38 @@ fn prepare(
             );
             written.id = *assistant;
             written.role = Role::Assistant;
-            written.outcome = Outcome::Generated;
+            written.outcome = if matches!(
+                request.kind,
+                SelectedReaderText::GenerateAwaitingStockPage { .. }
+            ) {
+                let binding = root
+                    .binding
+                    .context("selected stock answer destination absent")?;
+                let Some((_, Some(Record::Binding(binding)))) =
+                    projection.head(Namespace::Conversation, binding)
+                else {
+                    bail!("selected stock answer destination deleted")
+                };
+                let [source] = user.sources.as_slice() else {
+                    bail!("selected stock answer has ambiguous source")
+                };
+                ensure!(
+                    binding.receipt.evidence_origin == settlement::STOCK_READER_ORIGIN
+                        && binding.conversation == user.conversation
+                        && matches!(projection.head(Namespace::Source, *source), Some((_, Some(Record::Source(capture))))
+                            if capture.observation.evidence_procedure == settlement::STOCK_READER_ORIGIN
+                                && capture.observation.document == binding.receipt.source.document
+                                && capture.observation.page == binding.receipt.source.page),
+                    "selected stock answer source differs from its destination"
+                );
+                Outcome::AwaitingPage {
+                    document: binding.receipt.observed_document,
+                    page: binding.receipt.observed_page,
+                    prewrite: None,
+                }
+            } else {
+                Outcome::Generated
+            };
             written.sequence = root.next_sequence;
             written.sources.clear();
             written.correction_of = None;

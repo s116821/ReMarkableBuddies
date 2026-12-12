@@ -4,6 +4,10 @@ pub mod history;
 pub mod indicator;
 mod navigation;
 pub mod orchestrator;
+#[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use orchestrator::stock_reader::run_selected_stock_fixture;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use orchestrator::stock_reader::run_selected_stock_reader;
 #[cfg(all(
     test,
     target_os = "linux",
@@ -155,6 +159,20 @@ impl Workflow {
             Box::new(RealDevice::new(no_draw, trigger_corner, debug_dump)?),
             debug_dump,
         ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn selected_stock_runtime(
+        admission: std::sync::Arc<crate::conversation::SelectedAdmission>,
+        corner: crate::device::touch::TriggerCorner,
+        debug_dump: bool,
+    ) -> Result<Self> {
+        let mut workflow = Self::new(false, corner, debug_dump)?;
+        workflow.selected = Some(selected_backend::SelectedBackendFacade::new(
+            admission,
+            Box::new(selected_backend::RefusingBackend::new()),
+        ));
+        Ok(workflow)
     }
 
     pub fn with_device(device: Box<dyn DeviceBackend>, debug_dump: bool) -> Self {

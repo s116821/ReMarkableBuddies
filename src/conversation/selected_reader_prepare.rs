@@ -17,6 +17,25 @@ pub(crate) struct ResidentPreparedAcknowledgment {
     pub(crate) capture: IntentRecordRef,
 }
 
+enum Captured<'a> {
+    Resident(&'a ResidentSourceCapture),
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    Stock {
+        observation: &'a SourceObservation,
+        png: Vec<u8>,
+    },
+}
+
+impl Captured<'_> {
+    fn page(&self) -> (Uuid, Uuid) {
+        match self {
+            Self::Resident(capture) => (capture.document(), capture.page()),
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            Self::Stock { observation, .. } => (observation.document, observation.page),
+        }
+    }
+}
+
 impl ResidentPrepared {
     pub(crate) fn new(
         store: &Store,
@@ -26,7 +45,15 @@ impl ResidentPrepared {
         timestamp: u64,
     ) -> Result<Self> {
         Self::build(
-            store, accepted, capture, operation, operation, timestamp, false, None, None,
+            store,
+            accepted,
+            Captured::Resident(capture),
+            operation,
+            operation,
+            timestamp,
+            false,
+            None,
+            None,
         )
     }
 
@@ -45,7 +72,15 @@ impl ResidentPrepared {
     ) -> Result<Self> {
         let operation = crate::writer::selected::normalization_preparations(logical)[1];
         let mut packet = Self::build(
-            store, accepted, capture, operation, logical, timestamp, true, None, None,
+            store,
+            accepted,
+            Captured::Resident(capture),
+            operation,
+            logical,
+            timestamp,
+            true,
+            None,
+            None,
         )?;
         let fingerprint = Ledger::fingerprint(&(
             "selected-fresh-regional-prepare-v1",
@@ -75,6 +110,70 @@ impl ResidentPrepared {
         store: &Store,
         accepted: &SelectionToken,
         capture: &ResidentSourceCapture,
+        binding: &SelectedBindingCandidate,
+        operation: Uuid,
+        timestamp: u64,
+        writer_request: Option<String>,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<Self> {
+        Self::build_bound(
+            store,
+            accepted,
+            Captured::Resident(capture),
+            binding,
+            operation,
+            timestamp,
+            writer_request,
+            reads,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn new_stock_bound(
+        store: &Store,
+        accepted: &SelectionToken,
+        capture: (&SourceObservation, Vec<u8>),
+        binding: &SelectedBindingCandidate,
+        operation: Uuid,
+        timestamp: u64,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<Self> {
+        let (observation, png) = capture;
+        let receipt = binding.receipt();
+        ensure!(
+            receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+                && observation.evidence_procedure == receipt.evidence_origin
+                && observation.capability_revision == receipt.source.capability_revision
+                && observation.document == receipt.source.document
+                && observation.page == receipt.source.page
+                && observation
+                    .content_revision
+                    .as_deref()
+                    .is_some_and(crate::storage::valid_digest)
+                && observation
+                    .order_revision
+                    .as_deref()
+                    .is_some_and(crate::storage::valid_digest),
+            "selected stock capture differs from its binding"
+        );
+        Self::build_bound(
+            store,
+            accepted,
+            Captured::Stock { observation, png },
+            binding,
+            operation,
+            timestamp,
+            None,
+            reads,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    #[allow(clippy::too_many_arguments)]
+    fn build_bound(
+        store: &Store,
+        accepted: &SelectionToken,
+        capture: Captured<'_>,
         binding: &SelectedBindingCandidate,
         operation: Uuid,
         timestamp: u64,
@@ -164,7 +263,7 @@ impl ResidentPrepared {
     fn build(
         store: &Store,
         accepted: &SelectionToken,
-        capture: &ResidentSourceCapture,
+        capture: Captured<'_>,
         operation: Uuid,
         logical: Uuid,
         timestamp: u64,
@@ -173,9 +272,9 @@ impl ResidentPrepared {
         writer_request: Option<String>,
     ) -> Result<Self> {
         ensure!(!operation.is_nil(), "nil selected Prepare operation");
+        let (document, page) = capture.page();
         ensure!(
-            crate::memory::catalog::document_key(capture.document())?
-                == accepted.scope().key_sha256,
+            crate::memory::catalog::document_key(document)? == accepted.scope().key_sha256,
             "resident capture belongs to another selected document"
         );
         let id = |label: &str| Uuid::new_v5(&operation, label.as_bytes());
@@ -196,7 +295,6 @@ impl ResidentPrepared {
         } else {
             id("reader-prepare:capture")
         };
-        let prepared = capture.prepare_history(conversation, user, evidence_id)?;
         let sequence = existing.map_or(0, |(_, root)| root.next_sequence);
         ensure!(
             existing.is_none_or(|(_, root)| timestamp >= root.updated_ms),
@@ -240,7 +338,7 @@ impl ResidentPrepared {
             let envelope = Envelope {
                 envelope_version: FORMAT,
                 namespace,
-                domain_schema_version: if namespace == Namespace::Source {
+                domain_schema_version: if matches!(&record, Record::ResidentCapture(_)) {
                     TEXT_SOURCE_SCHEMA
                 } else {
                     SCHEMA
@@ -282,18 +380,59 @@ impl ResidentPrepared {
             vec![],
             BTreeSet::new(),
         )?;
-        let mut media = BTreeMap::from([(
-            prepared.evidence.original_png.sha256.clone(),
-            prepared.original_png,
-        )]);
-        for (image, bytes) in prepared.evidence.images.iter().zip(prepared.images) {
-            media.insert(image.media.sha256.clone(), bytes);
-        }
-        let descriptors = prepared.evidence.media()?;
+        let (value, descriptors, media) = match capture {
+            Captured::Resident(capture) => {
+                let prepared = capture.prepare_history(conversation, user, evidence_id)?;
+                let mut media = BTreeMap::from([(
+                    prepared.evidence.original_png.sha256.clone(),
+                    prepared.original_png,
+                )]);
+                for (image, bytes) in prepared.evidence.images.iter().zip(prepared.images) {
+                    media.insert(image.media.sha256.clone(), bytes);
+                }
+                let descriptors = prepared.evidence.media()?;
+                (
+                    Record::ResidentCapture(Box::new(prepared.evidence)),
+                    descriptors,
+                    media,
+                )
+            }
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            Captured::Stock { observation, png } => {
+                let original = Media {
+                    sha256: crate::storage::digest(&png),
+                    bytes: png.len() as u64,
+                    media_type: "image/png".into(),
+                };
+                Ledger::validate_image_bytes(&original, &png, 1404, 1872)?;
+                let media = BTreeMap::from([(original.sha256.clone(), png)]);
+                (
+                    Record::Source(ImageUse {
+                        id: evidence_id,
+                        conversation,
+                        turn: user,
+                        image: original.clone(),
+                        observation: observation.clone(),
+                        width: 1404,
+                        height: 1872,
+                        purpose: "reader-saved-source".into(),
+                        ordinal: 0,
+                        parent: None,
+                        parent_dimensions: None,
+                        crop: None,
+                        transform: [1.0 / 1404.0, 0.0, 0.0, 1.0 / 1872.0, 0.0, 0.0],
+                        target: None,
+                        captured_ms: timestamp,
+                    }),
+                    vec![original],
+                    media,
+                )
+            }
+        };
         let source = record(
             Namespace::Source,
             evidence_id,
-            Record::ResidentCapture(Box::new(prepared.evidence)),
+            value,
             descriptors,
             BTreeSet::new(),
         )?;
@@ -336,7 +475,7 @@ impl ResidentPrepared {
             ],
             media,
             acknowledgment,
-            source_binding: Ledger::binding_id(capture.document(), capture.page()),
+            source_binding: Ledger::binding_id(document, page),
         })
     }
 

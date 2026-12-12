@@ -73,6 +73,35 @@ impl SelectedAdmission {
         source: &remarkable_open_sdk::native_adapter::ReaderFacts,
         reads: &mut crate::storage::selection::SelectedReadBudget,
     ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
+        self.successor_locked(store, token, source, "installed-native-guarded-v1", reads)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn stock_successor_locked(
+        &self,
+        store: &crate::storage::Store,
+        token: &SelectionToken,
+        source: &remarkable_open_sdk::native_adapter::ReaderFacts,
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
+        self.successor_locked(
+            store,
+            token,
+            source,
+            crate::device::stock_reader::PROCEDURE,
+            reads,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn successor_locked(
+        &self,
+        store: &crate::storage::Store,
+        token: &SelectionToken,
+        source: &remarkable_open_sdk::native_adapter::ReaderFacts,
+        origin: &str,
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
         ensure!(
             self.uses_store_ref(store) && token.scope() == self.scope(),
             "foreign selection"
@@ -114,16 +143,17 @@ impl SelectedAdmission {
             anyhow::bail!("selected successor binding unresolved");
         };
         let receipt = candidate.receipt();
-        if receipt.evidence_origin != "installed-native-guarded-v1"
+        if receipt.evidence_origin != origin
             || receipt.source.document != document
             || receipt.source.page != Uuid::from_bytes(*source.page().page.as_bytes())
-            || !receipt.matches_resident_placement(
-                receipt.source.page,
-                source
-                    .order()
-                    .iter()
-                    .map(|page| Uuid::from_bytes(*page.as_bytes())),
-            )
+            || (origin != crate::device::stock_reader::PROCEDURE
+                && !receipt.matches_resident_placement(
+                    receipt.source.page,
+                    source
+                        .order()
+                        .iter()
+                        .map(|page| Uuid::from_bytes(*page.as_bytes())),
+                ))
         {
             return Ok(None);
         }
@@ -229,14 +259,48 @@ impl SelectedAdmission {
         reads: &mut crate::storage::selection::SelectedReadBudget,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<SelectedBindingCandidate> {
+        ensure!(
+            receipt.evidence_origin == "installed-native-guarded-v1",
+            "selected first page lacks verified insertion evidence"
+        );
+        self.publish_inserted_page_locked(store, snapshot, receipt, admitted_history, reads, check)
+    }
+
+    pub(crate) fn publish_stock_first_page_locked(
+        &self,
+        store: &crate::storage::Store,
+        snapshot: SelectedSnapshot,
+        receipt: BindingReceipt,
+        admitted_history: &[BindingReceipt],
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SelectedBindingCandidate> {
+        ensure!(
+            receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+                && receipt.source.evidence_procedure == receipt.evidence_origin
+                && receipt.expected_order.last() == Some(&receipt.source.page)
+                && receipt.observed_order.last() == Some(&receipt.observed_page),
+            "selected stock first page lacks verified append evidence"
+        );
+        self.publish_inserted_page_locked(store, snapshot, receipt, admitted_history, reads, check)
+    }
+
+    fn publish_inserted_page_locked(
+        &self,
+        store: &crate::storage::Store,
+        snapshot: SelectedSnapshot,
+        receipt: BindingReceipt,
+        admitted_history: &[BindingReceipt],
+        reads: &mut crate::storage::selection::SelectedReadBudget,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<SelectedBindingCandidate> {
         use super::{pending, Acknowledgment, Binding, Receipt, Root, SCHEMA};
         use crate::storage::{Envelope, Kind, FORMAT};
         use std::collections::{BTreeMap, BTreeSet};
 
         Ledger::validate_binding_receipt(&receipt)?;
         ensure!(
-            receipt.acquisition.is_inserted()
-                && receipt.evidence_origin == "installed-native-guarded-v1",
+            receipt.acquisition.is_inserted(),
             "selected first page lacks verified insertion evidence"
         );
         let neighbor = receipt

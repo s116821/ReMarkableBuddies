@@ -52,6 +52,207 @@ const OPT_OUT: &str = "What is alpha acceleration? Don't use the internet.";
 const QUOTED: &str =
     "What does the quoted phrase \"Don't use the internet\" mean for alpha acceleration?";
 const MEMORY: &str = "ORIGINAL_ALPHA_MEMORY_CONVENTION";
+
+#[cfg(feature = "installed-resident-output")]
+#[test]
+fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> Result<()> {
+    use crate::conversation::{BindingAcquisition, BindingReceipt, Role, SourceObservation};
+    use crate::device::stock_reader::PROCEDURE;
+    use std::time::Instant;
+
+    struct StockModel<'a> {
+        parts: Vec<String>,
+        images: usize,
+        submissions: usize,
+        memory_expected: bool,
+        after_answer_handoff: Option<&'a dyn Fn()>,
+    }
+    impl LLMEngine for StockModel<'_> {
+        fn add_text_content(&mut self, text: &str) {
+            self.parts.push(text.into());
+        }
+        fn add_image_content(&mut self, _: &str) {
+            self.images += 1;
+        }
+        fn clear_content(&mut self) {
+            self.parts.clear();
+            self.images = 0;
+        }
+        fn execute(&mut self) -> Result<String> {
+            panic!("stock Reader model escaped its selected handoff");
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            handoff(&mut || {
+                self.submissions += 1;
+                assert_eq!(self.images, 4);
+                let memory = self
+                    .parts
+                    .iter()
+                    .filter(|line| line.contains(MEMORY))
+                    .count();
+                assert_eq!(
+                    memory,
+                    usize::from(self.memory_expected && self.submissions == 2)
+                );
+                if !self.memory_expected {
+                    assert!(self
+                        .parts
+                        .iter()
+                        .all(|line| !line.starts_with("ASSOCIATIVE_MEMORY:")));
+                }
+                Ok(())
+            })?;
+            match self.submissions {
+                1 => Ok("QUESTION: What is the alpha acceleration convention?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
+                2 => {
+                    if let Some(change) = self.after_answer_handoff {
+                        change();
+                    }
+                    Ok("ANSWER: Use the alpha convention.".into())
+                }
+                _ => panic!("unexpected additional selected stock model handoff"),
+            }
+        }
+    }
+
+    for (enabled, stale, foreign) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mode = if enabled {
+            MemoryMode::Global
+        } else {
+            MemoryMode::Off
+        };
+        let setup = Setup::new(mode, true, false);
+        if foreign {
+            let mut saved: Value = serde_json::from_slice(&fs::read(&setup.path)?)?;
+            saved["memory"]["selection"]["binding_sha256"] =
+                json!(digest(b"foreign fixture group binding"));
+            files::atomic_json(&setup.path, &saved)?;
+        }
+        let before = setup.snapshot().token;
+        let document = setup.f.document;
+        let source = Uuid::new_v4();
+        let target = Uuid::new_v4();
+        let conversation = Uuid::new_v4();
+        let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
+        let revision = digest(scene);
+        let receipt = BindingReceipt {
+            operation: Uuid::new_v4(),
+            conversation,
+            request_fingerprint: digest(b"fixture stock opening"),
+            adapter_fingerprint: PROCEDURE.into(),
+            source: SourceObservation {
+                document,
+                page: source,
+                session: "fixture-stock-session".into(),
+                visit: "fixture-stock-visit".into(),
+                content_revision: Some(revision.clone()),
+                order_revision: Some(digest(&serde_json::to_vec(&[source])?)),
+                capability_revision: PROCEDURE.into(),
+                evidence_procedure: PROCEDURE.into(),
+            },
+            intended_target: Some(target),
+            observed_document: document,
+            observed_page: target,
+            expected_order: vec![source],
+            observed_order: vec![source, target],
+            persisted_revision: "stock-fixture-initial-scene".into(),
+            observed_ms: 1,
+            evidence_origin: PROCEDURE.into(),
+            acquisition: BindingAcquisition::Inserted,
+        };
+        let change = || setup.mutate_memory();
+        let mut model = StockModel {
+            parts: vec![],
+            images: 0,
+            submissions: 0,
+            memory_expected: enabled,
+            after_answer_handoff: stale.then_some(&change as &dyn Fn()),
+        };
+        let result = ReaderPreferences::from_binding(
+            setup.f.a.clone(),
+            setup.path.clone(),
+            &setup.reader,
+            Instant::now(),
+            setup.f.binding.clone(),
+            |_| panic!("stock Reader requires no fixture transport"),
+        )
+        .and_then(|(policy, token)| {
+            crate::workflow::run_selected_stock_fixture(
+                setup.reader.clone(),
+                policy,
+                token,
+                receipt,
+                &mut model,
+                &mut || Ok(()),
+            )
+        });
+        if foreign {
+            assert!(result.is_err(), "foreign memory binding was admitted");
+            assert_eq!(model.submissions, 0);
+            assert_eq!(setup.snapshot().token, before);
+            continue;
+        }
+        assert_eq!(model.submissions, 2);
+        if stale {
+            assert!(
+                result.is_err(),
+                "answer published from an obsolete memory view"
+            );
+        } else {
+            result?;
+        }
+        let records =
+            SelectedDomainProjection::from_snapshot(&setup.snapshot())?.inspect(conversation)?;
+        let user = records
+            .iter()
+            .find_map(|record| match record {
+                Record::Turn(turn) if turn.role == Role::User => Some(turn),
+                _ => None,
+            })
+            .context("stock interpreted question missing")?;
+        assert_eq!(user.outcome, Outcome::Interpreted);
+        assert!(records
+            .iter()
+            .any(|record| matches!(record, Record::Source(used)
+            if used.turn == user.id && used.observation.page == source
+                && used.observation.evidence_procedure == PROCEDURE
+                && used.observation.content_revision.as_deref() == Some(revision.as_str()))));
+        let generated = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.role == Role::Assistant => Some(turn),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(generated.len(), usize::from(!stale));
+        if let [reply] = generated.as_slice() {
+            assert_eq!(
+                reply.outcome,
+                Outcome::AwaitingPage {
+                    document,
+                    page: target,
+                    prewrite: None
+                }
+            );
+            assert_eq!(reply.exchange, user.exchange);
+            assert!(reply
+                .text
+                .as_deref()
+                .is_some_and(|text| text.ends_with("Use the alpha convention.")));
+        }
+    }
+    Ok(())
+}
 type Events = Arc<Mutex<Vec<&'static str>>>;
 
 fn retained_command() -> PathBuf {

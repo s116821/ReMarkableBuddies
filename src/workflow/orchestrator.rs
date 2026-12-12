@@ -29,7 +29,7 @@ pub(super) mod source_recognition;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod source_submission;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-mod stock_reader;
+pub(super) mod stock_reader;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod whole_notebook_writer;
 #[cfg(all(test, target_os = "linux", feature = "development-resident-bootstrap"))]
