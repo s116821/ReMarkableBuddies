@@ -211,9 +211,31 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
-        let (png, patterned_revision) = stock_source_png(&captured, deadline, &mut || {
+        let rendered = stock_source_png(&captured, deadline, &mut || {
             self.workflow.check_request_progress()
-        })?;
+        });
+        let (png, patterned_revision) = match rendered {
+            Ok(source) => source,
+            Err(error) => {
+                if source.template != "Blank" && operation.is_some() && Instant::now() < deadline {
+                    self.workflow.check_request_progress()?;
+                    let target = StockOutputTarget {
+                        notebook,
+                        opened: &opened,
+                        baseline: initial_scene.as_deref(),
+                        inserted: true,
+                    };
+                    if let Err(display) =
+                        present_source_failure(&mut self.workflow, &target, &mut input)
+                    {
+                        log::debug!(
+                            "Stock Reader could not show saved-source failure: {display:#}"
+                        );
+                    }
+                }
+                return Err(error);
+            }
+        };
         if let Some(revision) = patterned_revision {
             source_observation.content_revision = Some(revision);
         }
@@ -811,6 +833,20 @@ fn stock_page_text(first: bool, body: &str) -> String {
     } else {
         body.to_owned()
     }
+}
+
+fn present_source_failure(
+    workflow: &mut Workflow,
+    target: &StockOutputTarget<'_>,
+    input: &mut RequestInput,
+) -> Result<()> {
+    ensure!(
+        target.inserted && target.previous()?.is_none(),
+        "Stock Reader source failure requires an empty newly opened page"
+    );
+    let message =
+        crate::conversation_feedback::describe_reason(&AttemptReason::RequestFailed, false).2;
+    present_stock_failure(workflow, target, input, None, message)
 }
 
 fn present_stock_failure(

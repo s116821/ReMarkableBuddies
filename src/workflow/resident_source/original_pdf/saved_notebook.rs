@@ -270,7 +270,7 @@ impl Inputs<'_, '_> {
             TABLE_BYTES,
             Some(&mut bytes),
         )?;
-        crate::config::inspection::strict_json(&bytes)
+        Ok(crate::config::inspection::strict_json(&bytes)?)
     }
 
     fn registered_template(
