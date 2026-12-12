@@ -1960,6 +1960,195 @@ fn typed_followup_presents_the_question_and_answer_on_the_original_conversation(
 }
 
 #[test]
+fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<()> {
+    use super::exchange_history::{seed, ModeledPage};
+    use crate::conversation::CompletionEvidence;
+    use crate::workflow::conversation_dispatch::TypedReplyDelivery;
+    use crate::workflow::exchange_history::{
+        project, Content, Edit, EditAction, Effect, PageBackend, PageState, PresentationReceipt,
+        SubmittedReaderPage, TypedPageEdit,
+    };
+    use anyhow::Context as _;
+
+    struct SwitchedNotebook {
+        original: ModeledPage,
+        foreground: PageState,
+        original_save: Option<CompletionEvidence>,
+        wrong_notebook_save: bool,
+    }
+
+    impl PageBackend for SwitchedNotebook {
+        fn take_presentation(&mut self) -> Option<PresentationReceipt> {
+            None
+        }
+
+        fn observe(&mut self) -> Result<PageState> {
+            if self.original_save.is_some() {
+                return Ok(self.foreground.clone());
+            }
+            self.original.observe()
+        }
+
+        fn observe_verified_pair(&mut self, evidence: &CompletionEvidence) -> Result<PageState> {
+            ensure!(
+                self.original_save.as_ref() == Some(evidence),
+                "original saved pair changed"
+            );
+            self.original.observe()
+        }
+
+        fn apply(&mut self, edit: &Edit) -> Effect {
+            assert!(
+                self.original_save.is_none(),
+                "a second edit reached the keyboard"
+            );
+            self.original.apply(edit)
+        }
+
+        fn bind_completed_answer(
+            &mut self,
+            operation: Uuid,
+            verified: &PageState,
+            draft: Uuid,
+            completed: Uuid,
+        ) -> bool {
+            self.original
+                .bind_completed_answer(operation, verified, draft, completed)
+        }
+    }
+
+    impl SubmittedReaderPage for SwitchedNotebook {
+        fn observe_source(&mut self) -> Result<SourceObservation> {
+            if let Some(original) = &self.original_save {
+                return Ok(SourceObservation {
+                    document: self.foreground.owner.document,
+                    visit: self.foreground.owner.visit.clone(),
+                    ..original.observation.clone()
+                });
+            }
+            self.original.observe_source()
+        }
+
+        fn observe_typed_answer(
+            &mut self,
+            evidence: &CompletionEvidence,
+        ) -> Result<SourceObservation> {
+            ensure!(
+                self.original_save.as_ref() == Some(evidence),
+                "typed answer lacks its original save"
+            );
+            if self.wrong_notebook_save {
+                // Even identical text/page UUID/seal in B cannot settle A.
+                return self.observe_source();
+            }
+            Ok(evidence.observation.clone())
+        }
+
+        fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
+            let mut effect = self.apply(edit);
+            TypedPageEdit::Pending(Box::new(move || {
+                if let Effect::VerifiedPair { evidence, .. } = &mut effect {
+                    assert_eq!(edit.action, EditAction::PresentAnswer);
+                    // Switch foreground after the answer has finished sending.
+                    evidence.observation.evidence_procedure =
+                        crate::conversation::STOCK_SUBMITTED_READBACK.into();
+                    self.original_save = Some((**evidence).clone());
+                }
+                effect
+            }))
+        }
+    }
+
+    for wrong_notebook_save in [false, true] {
+        let files = SimulatorLedger::new();
+        let ledger = files.open()?;
+        let (conversation, owner, ..) = seed(&ledger, 1)?;
+        let history = project(&ledger, conversation, &owner, "draft still open")?.exchanges;
+        let original = PageState {
+            owner: owner.clone(),
+            content: Content {
+                header: "Buddy".into(),
+                composer: "draft still open".into(),
+                status: String::new(),
+                unrelated: "original ink".into(),
+                exchanges: history.clone(),
+            },
+            seal: "before question".into(),
+        };
+        let mut foreground = original.clone();
+        foreground.owner.document = Uuid::new_v4();
+        foreground.owner.visit = "notebook B".into();
+        foreground.content.unrelated = "notebook B ink".into();
+        let mut page = SwitchedNotebook {
+            original: ModeledPage {
+                state: original,
+                order_revision: None,
+                receipt: None,
+                fault: None,
+                calls: 0,
+                pair_operation: None,
+                on_source_read: None,
+                on_typed_save: None,
+                supports_answer: None,
+            },
+            foreground: foreground.clone(),
+            original_save: None,
+            wrong_notebook_save,
+        };
+        let source = page.observe_source()?;
+        let request = scope(&ledger, conversation, &source)?;
+        let submitted = submit_typed_question(&ledger, &request, "What comes next?")?;
+        let exchange = submitted.turn().exchange;
+        let answer = "Try the next page.";
+        let mut model = Model {
+            replies: [answer.to_owned()].into(),
+            ..Default::default()
+        };
+        let config = Config::default();
+        let mut dispatch = Dispatch::local(&config, &ledger)?;
+        let result =
+            dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
+        assert_eq!(page.original.calls, 2);
+        assert_eq!(page.observe()?, foreground);
+        assert_eq!(page.original.state.content.exchanges[1..], history);
+        assert_eq!(page.original.state.content.composer, "draft still open");
+        assert_eq!(model.seen.len(), 1);
+
+        let answer_id = writer::stage(exchange, "reader-draft");
+        let head = ledger
+            .store()
+            .value(Namespace::Conversation, answer_id)?
+            .context("typed answer absent")?;
+        let Record::Turn(saved) = Ledger::decode(&head)? else {
+            panic!("typed answer is not a turn");
+        };
+        assert_eq!(saved.text.as_deref(), Some(answer));
+        if wrong_notebook_save {
+            assert!(result.is_err());
+            assert_eq!(saved.outcome, Outcome::ReconcileRequired);
+            assert!(saved.completion.is_none());
+        } else {
+            assert_eq!(result?, TypedReplyDelivery::Confirmed);
+            assert_eq!(saved.outcome, Outcome::Completed);
+            let completion = saved.completion.context("original save missing")?;
+            assert_eq!(completion.native_operation, exchange);
+            assert_eq!(completion.observation.document, owner.document);
+            assert_eq!(completion.observation.page, owner.page);
+            assert_eq!(completion.observation.visit, owner.visit);
+            assert_eq!(
+                completion.observation.evidence_procedure,
+                crate::conversation::STOCK_SUBMITTED_READBACK
+            );
+            assert_eq!(
+                page.original.state.content.exchanges[0].turns[1].revision,
+                head.revision_id
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn unrenderable_typed_answer_survives_the_page_notice_and_reopen() -> Result<()> {
     use super::exchange_history::{seed, ModeledPage};
     use crate::workflow::conversation_dispatch::TypedReplyDelivery;

@@ -1605,16 +1605,7 @@ impl StockWrite {
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<SourceObservation> {
         let revision = self.wait_for_observation(end, progress, |output| {
-            let saved = output.observe_text(target, previous, expected)?;
-            let Some(revision) = saved else {
-                return Ok(None);
-            };
-            ensure!(
-                output.path == target.notebook.scene_path(target.opened)?,
-                "Submitted stock answer scene path differs"
-            );
-            target.notebook.check_saved_target(target.opened)?;
-            Ok(output.watch.stable()?.then_some(revision))
+            output.observe_submitted_answer(target, previous, expected)
         })?;
         progress()?;
         let opened = target.opened;
@@ -1628,6 +1619,23 @@ impl StockWrite {
             capability_revision: PROCEDURE.into(),
             evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
         })
+    }
+
+    fn observe_submitted_answer(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        previous: Option<&native_text::NativeText>,
+        expected: &str,
+    ) -> Result<Option<String>> {
+        let Some(revision) = self.observe_text(target, previous, expected)? else {
+            return Ok(None);
+        };
+        ensure!(
+            self.path == target.notebook.scene_path(target.opened)?,
+            "Submitted stock answer scene path differs"
+        );
+        target.notebook.check_saved_target(target.opened)?;
+        Ok(self.watch.stable()?.then_some(revision))
     }
 
     fn wait_for_observation(

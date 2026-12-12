@@ -73,6 +73,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             exchange: submitted.turn().exchange,
             output: None,
             prefix: String::new(),
+            submitted_answer: None,
         };
         dispatch.answer_typed_followup(&self.ledger, &mut self.llm, submitted, cleared, &mut page)
     }
@@ -88,6 +89,7 @@ struct StockTypedPage<'a> {
     exchange: Uuid,
     output: Option<StockWrite>,
     prefix: String,
+    submitted_answer: Option<(Selection, SourceObservation)>,
 }
 
 impl StockTypedPage<'_> {
@@ -258,21 +260,35 @@ impl StockTypedPage<'_> {
         let rest = write_stock_characters(&mut output.keyboard, &delta[1..], &mut guard);
         let released = output.keyboard.release_all();
         rest.and(released)?;
-        let seal = output.wait_for_text(
-            &target,
-            Some(&self.previous),
-            &expected,
-            Instant::now() + SAVE_BUDGET,
-            &mut || require_target(self.workflow, &self.notebook, &selected, &mut self.input),
-        )?;
-        require_target(self.workflow, &self.notebook, &selected, &mut self.input)?;
-        let observation = self.observation(&selected, seal.clone())?;
+        let end = Instant::now() + SAVE_BUDGET;
+        let (seal, submitted) = if edit.action == EditAction::PresentAnswer {
+            let observation = output.wait_for_submitted_answer(
+                &target,
+                Some(&self.previous),
+                &expected,
+                end,
+                &mut || self.workflow.check_request_progress(),
+            )?;
+            let seal = observation
+                .content_revision
+                .clone()
+                .context("Typed stock answer save has no revision")?;
+            (seal, Some(observation))
+        } else {
+            let seal =
+                output.wait_for_text(&target, Some(&self.previous), &expected, end, &mut || {
+                    require_target(self.workflow, &self.notebook, &selected, &mut self.input)
+                })?;
+            require_target(self.workflow, &self.notebook, &selected, &mut self.input)?;
+            (seal, None)
+        };
         self.state.content = edit.expected.clone();
         self.state.seal = seal;
         self.prefix = expected;
         self.output = Some(output);
         let page = Box::new(self.state.clone());
-        if edit.action == EditAction::PresentAnswer {
+        if let Some(observation) = submitted {
+            self.submitted_answer = Some((selected, observation.clone()));
             let answer = &edit.expected.exchanges[0].turns[1];
             Ok(Effect::VerifiedPair {
                 page,
@@ -330,6 +346,11 @@ impl PageBackend for StockTypedPage<'_> {
         Effect::Refused
     }
 
+    fn observe_verified_pair(&mut self, evidence: &CompletionEvidence) -> Result<PageState> {
+        self.observe_typed_answer(evidence)?;
+        Ok(self.state.clone())
+    }
+
     fn bind_completed_answer(
         &mut self,
         operation: Uuid,
@@ -358,6 +379,34 @@ impl PageBackend for StockTypedPage<'_> {
 }
 
 impl SubmittedReaderPage for StockTypedPage<'_> {
+    fn observe_typed_answer(&mut self, evidence: &CompletionEvidence) -> Result<SourceObservation> {
+        let (selected, original) = self
+            .submitted_answer
+            .as_ref()
+            .context("Typed stock answer was not submitted")?;
+        ensure!(
+            original == &evidence.observation && self.state.matches_source(original),
+            "Typed stock answer evidence changed"
+        );
+        let target = StockOutputTarget {
+            notebook: &self.notebook,
+            opened: selected,
+            baseline: Some(self.baseline),
+            inserted: false,
+        };
+        self.workflow.check_request_progress()?;
+        let revision = self
+            .output
+            .as_mut()
+            .context("Typed stock answer output absent")?
+            .observe_submitted_answer(&target, Some(&self.previous), &self.prefix)?;
+        ensure!(
+            revision.as_deref() == Some(self.state.seal.as_str()),
+            "Typed stock answer save changed before settlement"
+        );
+        Ok(original.clone())
+    }
+
     fn supports_typed_answer(&self, answer: &str) -> bool {
         self.output.as_ref().is_some_and(|output| {
             output
