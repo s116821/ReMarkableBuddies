@@ -97,6 +97,104 @@ pub(crate) fn render_stock_reader_page(
     Ok(image)
 }
 
+/// Compose a matching-aspect PDF page in the measured portrait viewport.
+#[cfg(feature = "stock-pdf-qualification")]
+pub(crate) fn render_stock_pdf_page(
+    pdf: &[u8],
+    count: usize,
+    index: usize,
+    scene: &[u8],
+) -> Result<Vec<u8>> {
+    use hayro::{
+        hayro_interpret::{util::TransformExt, InterpreterSettings},
+        hayro_syntax::{page::Rotation, Pdf},
+        kurbo::Affine,
+        vello_cpu::{
+            color::palette::css::WHITE, Pixmap, RasterizerSettings, RenderContext, Resources,
+            TargetInit,
+        },
+        RenderCache, RenderSettings,
+    };
+
+    let (scene, height) = saved_scene(scene)?;
+    ensure!(
+        height == DEFAULT_HEIGHT,
+        "Saved PDF ink exceeds the portrait page"
+    );
+    let pdf = Pdf::new(pdf.to_vec()).map_err(|_| anyhow::anyhow!("Unreadable original PDF"))?;
+    ensure!(
+        pdf.pages().len() == count,
+        "Original PDF page count changed"
+    );
+    let page = pdf
+        .pages()
+        .get(index)
+        .context("Original PDF page is missing")?;
+    let media = page.media_box();
+    let crop = page.crop_box();
+    let (width_pt, height_pt) = (crop.width(), crop.height());
+    let (width_px, height_px) = (f64::from(DEFAULT_WIDTH), f64::from(height));
+    let scale = width_px / width_pt;
+    // Hayro parses each box coordinate as f32. Allow only that rounding,
+    // amounting to less than a thousandth of a viewport pixel.
+    let aspect_error = (height_pt * scale - height_px).abs();
+    ensure!(
+        matches!(page.rotation(), Rotation::None)
+            && !page.raw().contains_key(b"UserUnit")
+            && [media.x0, media.y0, media.x1, media.y1] == [0.0, 0.0, width_pt, height_pt]
+            && crop.x0 == 0.0
+            && crop.y0 == 0.0
+            && width_pt.is_finite()
+            && height_pt.is_finite()
+            && width_pt > 0.0
+            && height_pt > 0.0
+            && aspect_error <= height_px * f64::from(f32::EPSILON),
+        "Unsupported stock PDF page geometry"
+    );
+    // Hayro's convenience renderer truncates the scaled floating-point size.
+    // Set the integer target directly so rounding cannot drop a row or column.
+    let viewport = (u16::try_from(DEFAULT_WIDTH)?, u16::try_from(height)?);
+    let mut context = RenderContext::new(viewport.0, viewport.1);
+    let transform = Affine::scale(scale) * page.initial_transform(true).to_kurbo();
+    hayro::render_into(
+        page,
+        &RenderCache::new(),
+        &InterpreterSettings::default(),
+        &RenderSettings::default(),
+        &mut context,
+        transform,
+    );
+    context.flush();
+    let mut raster = Pixmap::new(context.width(), context.height());
+    context.render_with(
+        &mut raster,
+        &mut Resources::default(),
+        RasterizerSettings {
+            target_init: TargetInit::Clear(WHITE),
+            ..Default::default()
+        },
+    );
+    ensure!(
+        (raster.width(), raster.height()) == viewport,
+        "Stock PDF raster dimensions differ from the ink viewport"
+    );
+    let paper = BackgroundImage {
+        width: DEFAULT_WIDTH,
+        height,
+        rgba: raster.data_as_u8_slice().to_vec(),
+    };
+    let image = remarkable_rm::render_page_with_background(
+        &scene,
+        RenderOptions {
+            width: DEFAULT_WIDTH,
+            height,
+        },
+        Some(&paper),
+    )?;
+    ensure!(image.len() <= MAX_PNG, "Saved PDF PNG budget exceeded");
+    Ok(image)
+}
+
 #[derive(Default)]
 pub(crate) struct NotebookRaster {
     originals: Vec<(Uuid, Vec<u8>)>,
