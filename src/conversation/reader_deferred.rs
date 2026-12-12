@@ -627,7 +627,7 @@ mod tests {
                     .unwrap();
                 assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
                     if turn.outcome == Outcome::Completed && turn.exchange == exchange
-                        && turn.completion.is_some_and(|e| e.observation.visit == "fresh-visit" && e.exact_text == "4")));
+                        && turn.completion.as_ref().is_some_and(|e| e.observation.visit == "fresh-visit" && e.exact_text == "4")));
             }
             Ok(())
         })();
