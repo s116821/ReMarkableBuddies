@@ -15,3 +15,6 @@ cicd/deploy/rm2-stock/*.sh text eol=lf
 
 src/handwriting/runtime-analysis-instructions.txt text eol=lf
 src/handwriting/runtime-verification-instructions.txt text eol=lf
+
+# Keep the byte-pinned stock PDF fixture unchanged on checkout.
+tests/fixtures/stock-pdf/page-turn.pdf binary
