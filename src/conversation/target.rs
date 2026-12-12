@@ -312,6 +312,34 @@ pub(crate) struct InstalledRegionCapture {
     pub(crate) masked: Vec<u8>,
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl InstalledRegionCapture {
+    pub(crate) fn from_png(
+        document: Uuid,
+        page: Uuid,
+        dimensions: [u32; 2],
+        original: &[u8],
+        geometry: geometry::Geometry,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Self> {
+        let (masked, coverage_sha256) =
+            geometry.mask_with_coverage(original, dimensions, progress)?;
+        let region = InstalledRegion::new(
+            document,
+            page,
+            dimensions,
+            geometry,
+            crate::storage::digest(&masked),
+            coverage_sha256,
+        )?;
+        Ok(Self {
+            region,
+            original_sha256: crate::storage::digest(original),
+            masked,
+        })
+    }
+}
+
 impl InstalledRegion {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn new(

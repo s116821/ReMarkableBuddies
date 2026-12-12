@@ -148,14 +148,14 @@ impl Ledger {
             .target_views(&[used])?
             .pop()
             .context("historical export target absent")?;
-        let Record::ResidentCapture(capture) = view.source else {
+        let Some((document, page)) = view.regional_original_page(prior) else {
             return Ok(true);
         };
         ensure!(
-            capture.before.document == current.document,
+            document == current.document,
             "historical export source document differs"
         );
-        if capture.before.page != current.page {
+        if page != current.page {
             return Ok(false);
         }
         let geometry = view

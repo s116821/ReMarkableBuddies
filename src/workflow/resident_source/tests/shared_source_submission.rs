@@ -462,14 +462,21 @@ pub(in crate::workflow) fn diagram_draft_model(
     (model, case.request(), case.draft())
 }
 
-pub(in crate::workflow) fn circled_draft_model(png: &[u8]) -> impl crate::LLMEngine {
-    routed_draft_model(
-        png,
-        Submission::SaveRegion(
-            RegionAction::Review,
-            RegionShape::Left,
-            INITIAL_CIRCLED_SAVE,
+pub(in crate::workflow) fn circled_draft_model(
+    png: &[u8],
+    save_now: bool,
+) -> (impl crate::LLMEngine, &'static str) {
+    let action = if save_now {
+        RegionAction::Save
+    } else {
+        RegionAction::Review
+    };
+    (
+        routed_draft_model(
+            png,
+            Submission::SaveRegion(action, RegionShape::Left, INITIAL_CIRCLED_SAVE),
         ),
+        action.request(),
     )
 }
 
@@ -905,7 +912,9 @@ impl SubmissionModel {
             (1, false) => {
                 assert!(!self.images.is_empty());
                 let intent = serde_json::json!({"version":1,"intent":"no-restriction"});
-                Ok(format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\nSELECTION_SUBJECT: 24 / 6\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred"))
+                Ok(format!(
+                    "QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\nSELECTION_SUBJECT: 24 / 6\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred"
+                ))
             }
             (2, false) => Ok(serde_json::json!({
                 "version": 1,
@@ -5127,7 +5136,10 @@ fn check_ordinary_submissions(
                     if missing_outline {
                         (Some(CIRCLE_NOTE), "No usable source selection was found.")
                     } else {
-                        (None, "I couldn't tell what you wanted. Clarify your request on the source page and try again.")
+                        (
+                            None,
+                            "I couldn't tell what you wanted. Clarify your request on the source page and try again.",
+                        )
                     }
                 }
                 (false, None) if reader_proposal.is_some() => {
