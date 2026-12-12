@@ -84,7 +84,7 @@ enum RegionAction {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RegionShape {
+pub(in crate::workflow) enum RegionShape {
     Left,
     LeftSubpixel,
     Right,
@@ -93,7 +93,7 @@ enum RegionShape {
     Competing,
 }
 impl RegionShape {
-    fn geometry(self) -> serde_json::Value {
+    pub(in crate::workflow) fn geometry(self) -> serde_json::Value {
         let polygon = |left, right| {
             serde_json::json!([
                 [left, 100000],
@@ -475,6 +475,20 @@ pub(in crate::workflow) fn circled_draft_model(
         routed_draft_model(
             png,
             Submission::SaveRegion(action, RegionShape::Left, INITIAL_CIRCLED_SAVE),
+        ),
+        action.request(),
+    )
+}
+
+pub(in crate::workflow) fn reviewed_circled_draft_model(
+    png: &[u8],
+    shape: RegionShape,
+) -> (impl crate::LLMEngine, &'static str) {
+    let action = RegionAction::Review;
+    (
+        routed_draft_model(
+            png,
+            Submission::SaveRegion(action, shape, EDITED_CIRCLED_SAVE + 1),
         ),
         action.request(),
     )

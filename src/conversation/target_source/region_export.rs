@@ -130,24 +130,65 @@ impl Ledger {
         Ok(matched.map(|(_, region)| region))
     }
 
+    fn original_export_target(
+        &self,
+        source: &RegionSource,
+    ) -> Result<crate::conversation::target::TargetView> {
+        let used = TargetUse {
+            id: TargetUse::id(source.turn),
+            conversation: source.conversation,
+            turn: source.turn,
+            action: Action::Inherit,
+            target: Some(source.target.clone()),
+            about: None,
+            inline_body_sha256: None,
+        };
+        self.target_views(&[used])?
+            .pop()
+            .context("historical export target absent")
+    }
+
+    pub(crate) fn reviewed_region_footprint(
+        &self,
+        source: &RegionSource,
+    ) -> Result<InstalledRegion> {
+        if let Some(region) = &source.installed_region {
+            return Ok(region.clone());
+        }
+        let view = self.original_export_target(source)?;
+        let (document, page) = view
+            .regional_original_page(source)
+            .context("reviewed region lacks a physical source page")?;
+        let geometry = view
+            .target
+            .candidate
+            .geometry
+            .context("reviewed region lacks an outline")?;
+        let original = self.store.read_object(&crate::storage::ObjectRef {
+            sha256: source.original.sha256.clone(),
+            bytes: source.original.bytes,
+        })?;
+        let captured = crate::conversation::target::InstalledRegionCapture::from_png(
+            document,
+            page,
+            source.dimensions,
+            &original,
+            geometry,
+            &mut || Ok(()),
+        )?;
+        ensure!(
+            captured.region.mask_sha256 == source.derived.sha256,
+            "reviewed region mask changed"
+        );
+        Ok(captured.region)
+    }
+
     fn historical_region_may_overlap(
         &self,
         prior: &RegionSource,
         current: &InstalledRegion,
     ) -> Result<bool> {
-        let used = TargetUse {
-            id: TargetUse::id(prior.turn),
-            conversation: prior.conversation,
-            turn: prior.turn,
-            action: Action::Inherit,
-            target: Some(prior.target.clone()),
-            about: None,
-            inline_body_sha256: None,
-        };
-        let view = self
-            .target_views(&[used])?
-            .pop()
-            .context("historical export target absent")?;
+        let view = self.original_export_target(prior)?;
         let Some((document, page)) = view.regional_original_page(prior) else {
             return Ok(true);
         };

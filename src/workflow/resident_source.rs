@@ -5323,6 +5323,7 @@ pub(crate) mod tests {
     #[cfg(feature = "installed-resident-output")]
     pub(in crate::workflow) use shared_source_submission::{
         circled_draft_model, current_page_save_model, diagram_draft_model,
+        reviewed_circled_draft_model, RegionShape,
     };
 
     #[cfg(feature = "installed-resident-output")]

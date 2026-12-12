@@ -9,8 +9,8 @@ use crate::{
     workflow::{
         conversation_dispatch::TypedReplyDelivery,
         exchange_history::PageOwner,
-        orchestrator::current_page_writer::{NoteExport, NoteScope},
-        resident_source::tests::circled_draft_model,
+        orchestrator::current_page_writer::{export_reviewed_draft, NoteExport, NoteScope},
+        resident_source::tests::{circled_draft_model, reviewed_circled_draft_model, RegionShape},
         selected_backend::RefusingBackend,
         Workflow,
     },
@@ -32,14 +32,21 @@ fn reviewed_stock_export_blocks_only_overlapping_selections_on_its_original_page
     exercise_stock_circled(StockCircled::ExportReviewed)
 }
 
+#[test]
+fn typed_save_of_a_reviewed_stock_circle_updates_the_same_note_and_separates_disjoint_ink(
+) -> Result<()> {
+    exercise_stock_circled(StockCircled::SaveThenReview)
+}
+
 enum StockCircled {
     Review,
     Save,
+    SaveThenReview,
     ExportReviewed,
 }
 
 fn exercise_stock_circled(case: StockCircled) -> Result<()> {
-    let save_now = matches!(case, StockCircled::Save);
+    let save_now = matches!(case, StockCircled::Save | StockCircled::SaveThenReview);
     let (_files, ledger, conversation, _) = fixture();
     let (source, answer_page) = tests::bind(&ledger, conversation)?;
     let operation = Uuid::new_v4();
@@ -49,6 +56,20 @@ fn exercise_stock_circled(case: StockCircled) -> Result<()> {
         "geometry": { "components": [[[100000,100000],[500000,100000],[500000,900000],[100000,900000]]] },
         "understanding": { "status": "interpreted" }
     }))?;
+    let original_outline = candidate
+        .geometry
+        .clone()
+        .context("original outline absent")?;
+    // Multi-part review retains the historical target-only source shape.
+    let mut candidate = candidate;
+    if matches!(case, StockCircled::ExportReviewed) {
+        candidate.geometry.as_mut().unwrap().components.push(vec![
+            [10000, 10000],
+            [40000, 10000],
+            [40000, 40000],
+            [10000, 40000],
+        ]);
+    }
     let candidate = candidate.canonicalize()?;
     let mut original = image::RgbImage::from_pixel(192, 128, image::Rgb([255; 3]));
     original.put_pixel(32, 32, image::Rgb([0; 3]));
@@ -236,6 +257,65 @@ fn exercise_stock_circled(case: StockCircled) -> Result<()> {
         )?;
         assert_eq!(destination.counts(), (1, 1, 1));
         assert_eq!(destination.remote_note_count(), 1);
+        if matches!(case, StockCircled::SaveThenReview) {
+            for (shape, expected_notes) in [
+                (RegionShape::Left, 1),
+                (RegionShape::Right, 2),
+                (RegionShape::Overlap, 2),
+            ] {
+                let (model, request) = reviewed_circled_draft_model(&png, shape);
+                let live = Ledger::new(service.ledger.store().clone());
+                let mut review = Orchestrator::new(workflow(), model, live);
+                let reviewed_operation = Uuid::new_v4();
+                let target = Candidate {
+                    geometry: Some(serde_json::from_value(shape.geometry())?),
+                    ..candidate.clone()
+                };
+                let input = DraftInput {
+                    conversation,
+                    operation: reviewed_operation,
+                    answer_page,
+                    expected_root: review
+                        .ledger
+                        .expected(Namespace::Conversation, conversation)?,
+                    source: &source,
+                    page_number: 1,
+                    png: png.clone(),
+                    request: request.into(),
+                    guidance: None,
+                    handwriting: None,
+                };
+                let before = destination.counts();
+                let (selected, after) =
+                    generate_circled(&mut review, &dispatch, input, (target, None), deadline)?;
+                assert!(matches!(after, AfterDraft::Review));
+                assert_eq!(destination.counts(), before);
+                let (_, status) = export_reviewed_draft(
+                    &dispatch,
+                    &review.ledger,
+                    selected,
+                    Uuid::new_v4(),
+                    |_| Ok(()),
+                )?;
+                if shape == RegionShape::Overlap {
+                    assert!(status.contains("couldn't match this selection"));
+                    assert_eq!(destination.counts(), before);
+                } else {
+                    assert_eq!(status, "Saved to your configured note destination.");
+                    assert_eq!(destination.counts().2, before.2 + 1);
+                }
+                assert_eq!(destination.remote_note_count(), expected_notes);
+                let association = review
+                    .ledger
+                    .export_association(conversation, InstalledRegion::correlation(id))?
+                    .unwrap();
+                assert_eq!(association.native_note, exports[0].native_note);
+                assert!(destination
+                    .remote_note_content(association.native_note.as_deref().unwrap())
+                    .unwrap()
+                    .contains("Regional draft revision"));
+            }
+        }
         return Ok(());
     }
     assert!(exports.is_empty());
@@ -275,7 +355,7 @@ fn exercise_stock_circled(case: StockCircled) -> Result<()> {
                 source.document, region.target.record
             )
         );
-        let left = candidate.geometry.context("missing original outline")?;
+        let left = original_outline;
         let right = other.geometry.context("missing disjoint outline")?;
         let association_for = |page, geometry| {
             let captured = crate::conversation::target::InstalledRegionCapture::from_png(

@@ -481,9 +481,10 @@ pub(in crate::workflow) fn export_reviewed_draft(
     ledger: &Ledger,
     selected: WriterSelection,
     operation: Uuid,
-    check: impl FnMut(Phase) -> Result<()>,
+    mut check: impl FnMut(Phase) -> Result<()>,
 ) -> Result<(WriterSelection, &'static str)> {
     use crate::conversation::Record;
+    let mut reviewed_region = None;
     let (correlation, update_source_page) = match selected.source_record()? {
         Record::ArchivedNormalizedSource(source) => (
             match source.selection {
@@ -494,13 +495,28 @@ pub(in crate::workflow) fn export_reviewed_draft(
             },
             false,
         ),
-        Record::RegionSource(source) => (
-            source.installed_region.as_ref().map_or_else(
-                || writer::stage(source.id, "reviewed-draft-note"),
-                |region| crate::conversation::target::InstalledRegion::correlation(region.id),
-            ),
-            false,
-        ),
+        Record::RegionSource(source) => {
+            const CLARIFY: &str = "Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.";
+            let Ok(footprint) = ledger.reviewed_region_footprint(&source) else {
+                return Ok((selected, CLARIFY));
+            };
+            let Ok(prior) = ledger.installed_region_association(&footprint) else {
+                return Ok((selected, CLARIFY));
+            };
+            let bound = source.installed_region.is_some();
+            // Historical drafts used the target record as their export scope.
+            // An existing remote note's scope is immutable.
+            if prior
+                .as_ref()
+                .is_some_and(|owner| !bound || owner.id != footprint.id)
+            {
+                return Ok((selected, CLARIFY));
+            }
+            let correlation =
+                crate::conversation::target::InstalledRegion::correlation(footprint.id);
+            reviewed_region = Some((footprint, bound, prior.is_some()));
+            (correlation, false)
+        }
         Record::NormalizedText(source)
             if source
                 .document
@@ -560,7 +576,24 @@ pub(in crate::workflow) fn export_reviewed_draft(
             update_source_page,
         },
         selected,
-        check,
+        |phase| {
+            check(phase)?;
+            if let Some((region, bound, had_prior)) = &reviewed_region {
+                // A new legacy-scope attempt already appears as historical after its admission.
+                if matches!(phase, Phase::BeforeAdmission | Phase::BeforeExportAdmission)
+                    || (*bound && phase == Phase::BeforeWritePoll)
+                {
+                    let current = ledger.installed_region_association(region)?;
+                    ensure!(
+                        current
+                            .as_ref()
+                            .map_or(!*had_prior, |old| *bound && old.id == region.id),
+                        "Reviewed region export association changed"
+                    );
+                }
+            }
+            Ok(())
+        },
     )
 }
 
