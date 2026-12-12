@@ -425,36 +425,43 @@ fn stock_reader_recognition_includes_bound_history_once_with_or_without_examples
     let mut engine = Engine::new();
     for examples in [None, Some(&confirmed)] {
         for history in [None, Some(prior)] {
-            crate::workflow::stock_recognition_inputs(
-                &mut engine,
-                &[target.to_owned()],
-                examples,
-                history,
-            )
-            .unwrap();
-            let text = engine
-                .parts
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert_eq!(
-                text.matches("PRIOR_CONVERSATION:").count(),
-                usize::from(history.is_some())
-            );
-            if history.is_some() {
-                assert!(text.contains(prior));
-            }
-            let images = engine
-                .parts
-                .iter()
-                .filter_map(|part| part["image_url"].as_str())
-                .collect::<Vec<_>>();
-            if examples.is_some() {
-                assert!(text.contains(r#""corrected_text":"m""#));
-                assert_eq!(images, [sample, target]);
-            } else {
-                assert_eq!(images, [target]);
+            for routing in [
+                None,
+                Some(crate::config::product::ExportDestination::Disabled),
+            ] {
+                crate::workflow::stock_recognition_inputs(
+                    &mut engine,
+                    &[target.to_owned()],
+                    examples,
+                    history,
+                    routing,
+                )
+                .unwrap();
+                let text = engine
+                    .parts
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_eq!(text.contains("writer-current-page"), routing.is_some());
+                assert_eq!(
+                    text.matches("PRIOR_CONVERSATION:").count(),
+                    usize::from(history.is_some())
+                );
+                if history.is_some() {
+                    assert!(text.contains(prior));
+                }
+                let images = engine
+                    .parts
+                    .iter()
+                    .filter_map(|part| part["image_url"].as_str())
+                    .collect::<Vec<_>>();
+                if examples.is_some() {
+                    assert!(text.contains(r#""corrected_text":"m""#));
+                    assert_eq!(images, [sample, target]);
+                } else {
+                    assert_eq!(images, [target]);
+                }
             }
         }
     }
