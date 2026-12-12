@@ -156,6 +156,8 @@ pub struct Store {
     _lease: Lease,
     inner: Mutex<Inner>,
     wake: Mutex<Option<SyncSender<()>>>,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    selected_winners: tokio::sync::broadcast::Sender<selection::SelectedWinnerEvent>,
     // Selected recognition holds a read guard across local proof and its effect.
     // Checkpoint writers take the write guard without acquiring domain gates.
     selected_checkpoint: std::sync::RwLock<()>,
@@ -425,6 +427,8 @@ impl Store {
                 selected_effect_pins: BTreeMap::new(),
             }),
             wake: Mutex::new(None),
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            selected_winners: tokio::sync::broadcast::channel(32).0,
             selected_checkpoint: std::sync::RwLock::new(()),
             export_active: std::sync::atomic::AtomicBool::new(false),
             writer_active: std::sync::atomic::AtomicBool::new(false),

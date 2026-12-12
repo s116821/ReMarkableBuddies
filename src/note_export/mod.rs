@@ -10,6 +10,8 @@ pub use run::{export, reconcile};
 pub(crate) use run::{
     export_with_owner, reconcile_with_owner, ExportControl, ExportPhase, Owner as ExportOwner,
 };
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use run::{SelectedExportJournal, SelectedExportView, WinnerWait};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,

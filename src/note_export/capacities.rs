@@ -1,7 +1,10 @@
 //! Capacities REST create, managed-group updates and exact-ID readback.
 mod content;
 use super::{
-    run::{dispatch, event, pending, report, selection_current, store_state, Owner},
+    run::{
+        dispatch, event, pending, report, selection_current, store_export_no_send,
+        store_export_state, Owner, SelectedExportJournal,
+    },
     *,
 };
 use crate::{
@@ -25,6 +28,23 @@ const API_ORIGIN: &str = "https://api.capacities.io/";
 pub(crate) const REST_VERSION_HEADER: &str = "x-capacities-api-version";
 pub(crate) const REST_VERSION: &str = "1.0.0";
 const MAX_RESPONSE: usize = 1024 * 1024;
+
+fn parse_origin(origin: &str, fixture: bool) -> Result<Url> {
+    let origin = Url::parse(origin).map_err(|_| Failure::InvalidInput)?;
+    if fixture
+        && (origin.scheme() != "http"
+            || origin.host_str() != Some("127.0.0.1")
+            || origin.port().is_none()
+            || origin.path() != "/"
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || !origin.username().is_empty()
+            || origin.password().is_some())
+    {
+        return Err(Failure::InvalidInput);
+    }
+    Ok(origin)
+}
 
 pub struct CapacitiesDestination {
     client: Option<Client>,
@@ -117,6 +137,14 @@ impl CapacitiesDestination {
         })
     }
 
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn with_loopback_origin(mut self, origin: Option<&str>) -> Result<Self> {
+        if let Some(origin) = origin {
+            self.origin = parse_origin(origin, true)?;
+        }
+        Ok(self)
+    }
+
     pub(super) fn enrolled(
         token: &str,
         space: Uuid,
@@ -124,11 +152,18 @@ impl CapacitiesDestination {
         tags: BTreeSet<Uuid>,
         deadline: std::time::Instant,
     ) -> Result<Self> {
-        if grant_id.is_nil() {
-            return Err(Failure::MissingCapacitiesCredentials);
-        }
-        let mut destination = Self::new(token, space, tags)?;
-        destination.grant_id = Some(grant_id);
+        Self::configured(space, grant_id, tags)?.authorize(token, deadline)
+    }
+
+    fn authorize(&self, token: &str, deadline: std::time::Instant) -> Result<Self> {
+        let mut destination = Self::build(
+            self.origin.as_str(),
+            token,
+            self.space,
+            self.tags.clone(),
+            cfg!(test) && self.origin.scheme() == "http",
+        )?;
+        destination.grant_id = self.grant_id;
         destination.deadline = Some(deadline);
         Ok(destination)
     }
@@ -151,19 +186,7 @@ impl CapacitiesDestination {
         tags: BTreeSet<Uuid>,
         fixture: bool,
     ) -> Result<Self> {
-        let origin = Url::parse(origin).map_err(|_| Failure::InvalidInput)?;
-        if fixture
-            && (origin.scheme() != "http"
-                || origin.host_str() != Some("127.0.0.1")
-                || origin.port().is_none()
-                || origin.path() != "/"
-                || origin.query().is_some()
-                || origin.fragment().is_some()
-                || !origin.username().is_empty()
-                || origin.password().is_some())
-        {
-            return Err(Failure::InvalidInput);
-        }
+        let origin = parse_origin(origin, fixture)?;
         if space.is_nil() || tags.len() > 16 || tags.iter().any(Uuid::is_nil) {
             return Err(Failure::InvalidInput);
         }
@@ -389,20 +412,25 @@ impl CapacitiesDestination {
             report.failure = failure;
             report
         };
-        if !owner.belongs_to(ledger)
-            || control.as_deref().is_some_and(|c| {
-                !c.input
-                    .as_ref()
-                    .is_some_and(|input| input.matches(note).unwrap_or(false))
-            })
-        {
+        if !owner.belongs_to(ledger) || control.as_deref().is_some_and(|c| !c.matches(note)) {
             return fallback(ExportStatus::Refused, Some(Failure::Storage));
         }
         if note.render(CorrelationLocation::Metadata).is_err() {
             return fallback(ExportStatus::Refused, Some(Failure::InvalidInput));
         }
         let id = CapacitiesAttempt::association_id(note.conversation, self.space, note.correlation);
-        let initial = match ledger.export_association(note.conversation, id) {
+        let selected = control.as_deref().and_then(|c| c.selected);
+        let view = match selected.map(|journal| journal.view(id)).transpose() {
+            Ok(view) => view,
+            Err(failure) => return fallback(ExportStatus::Refused, Some(failure)),
+        };
+        let current_association = || {
+            view.as_ref().map_or_else(
+                || ledger.export_association(note.conversation, id),
+                |view| Ok(view.current.clone()),
+            )
+        };
+        let initial = match current_association() {
             Ok(current) => current,
             Err(_) => return fallback(ExportStatus::Refused, Some(Failure::Storage)),
         };
@@ -415,7 +443,10 @@ impl CapacitiesDestination {
         let historical = match if original_prepared {
             Ok(None)
         } else {
-            ledger.historical_export_attempt(note.conversation, id, note.effect_operation)
+            view.as_ref().map_or_else(
+                || ledger.historical_export_attempt(note.conversation, id, note.effect_operation),
+                |view| Ok(view.historical.clone()),
+            )
         } {
             Ok(found) => found,
             Err(_) => return fallback(ExportStatus::Refused, Some(Failure::Storage)),
@@ -451,7 +482,7 @@ impl CapacitiesDestination {
         // Guarded Writer preparation has its own receipt fingerprint. A current
         // exact Prepared plan is unresolved custody, not a generic historical
         // receipt or permission to resend after an interrupted publication.
-        match ledger.export_association(note.conversation, id) {
+        match current_association() {
             Ok(Some(current))
                 if current.outcome == Outcome::Prepared
                     && current
@@ -485,15 +516,19 @@ impl CapacitiesDestination {
                 };
             }
             return self
-                .readback(ledger, found, &mut canceled, budget, None)
+                .readback(ledger, found, &mut canceled, budget, None, None)
                 .await;
         }
-        let expected = (|| {
-            let root = ledger.expected(Namespace::Conversation, note.conversation)?;
-            let heads = ledger.expected(Namespace::ExportAssociation, id)?;
-            let current = ledger.export_association(note.conversation, id)?;
-            Ok::<_, anyhow::Error>((root, heads, current))
-        })();
+        let expected = if let Some(view) = view {
+            Ok((view.root, view.heads, view.current))
+        } else {
+            (|| {
+                let root = ledger.expected(Namespace::Conversation, note.conversation)?;
+                let heads = ledger.expected(Namespace::ExportAssociation, id)?;
+                let current = ledger.export_association(note.conversation, id)?;
+                Ok::<_, anyhow::Error>((root, heads, current))
+            })()
+        };
         let Ok((root, heads, current)) = expected else {
             return fallback(ExportStatus::Refused, Some(Failure::Storage));
         };
@@ -533,7 +568,9 @@ impl CapacitiesDestination {
         if *canceled.borrow() || canceled.has_changed().is_err() {
             return fallback(ExportStatus::CanceledNoEffect, None);
         }
-        let admission = if let Some(c) = control.as_deref_mut() {
+        let fresh = if let Some(selected) = selected {
+            selected.publish(association.clone(), Some(heads))
+        } else if let Some(c) = control.as_deref_mut() {
             let Some(input) = c.input.take() else {
                 return fallback(ExportStatus::Refused, Some(Failure::Storage));
             };
@@ -544,25 +581,31 @@ impl CapacitiesDestination {
                     association.clone(),
                     input,
                 )
-                .map(|(result, fresh, guard)| {
+                .map(|(_, fresh, guard)| {
                     c.guard = guard;
-                    (result, fresh)
+                    fresh
                 })
+                .map_err(|_| Failure::Storage)
         } else {
-            ledger.associate_export_observed(
-                association.operation,
-                root,
-                heads,
-                association.clone(),
-            )
+            ledger
+                .associate_export_observed(association.operation, root, heads, association.clone())
+                .map(|(_, fresh)| fresh)
+                .map_err(|_| Failure::Storage)
         };
-        match admission {
-            Ok((_, true)) => {}
-            Ok((_, false)) => return report(&association, ExportStatus::ReconcileRequired),
-            Err(_) => return fallback(ExportStatus::Refused, Some(Failure::Storage)),
+        match fresh {
+            Ok(true) => {}
+            Ok(false) => return report(&association, ExportStatus::ReconcileRequired),
+            Err(failure) => return fallback(ExportStatus::Refused, Some(failure)),
         }
 
         event(&mut control, ExportPhase::AfterAdmission, ledger);
+        if let Some(selected) = selected {
+            match pending(selected.wait_for_winner(budget.end), &mut canceled, budget).await {
+                Ok(Some(())) => {}
+                Ok(None) => return no_send(ledger, association, None, &mut control),
+                Err(failure) => return no_send(ledger, association, Some(failure), &mut control),
+            }
+        }
         let authorized;
         let destination = if let Some(access) = access.as_deref_mut() {
             if *canceled.borrow() || canceled.has_changed().is_err() {
@@ -572,11 +615,7 @@ impl CapacitiesDestination {
                 return no_send(ledger, association, Some(Failure::Conflict), &mut control);
             }
             let selection = || {
-                if control.as_deref().is_some_and(|c| {
-                    !c.guard
-                        .as_ref()
-                        .is_some_and(|guard| guard.current(ledger).unwrap_or(false))
-                }) {
+                if control.as_deref().is_some_and(|c| !c.current(ledger)) {
                     Err(Failure::Conflict)
                 } else {
                     Ok(())
@@ -598,13 +637,7 @@ impl CapacitiesDestination {
                     return no_send(ledger, association, failure, &mut control);
                 }
             };
-            authorized = match Self::enrolled(
-                token.expose(),
-                self.space,
-                self.grant_id.expect("configured grant"),
-                self.tags.clone(),
-                budget.end,
-            ) {
+            authorized = match self.authorize(token.expose(), budget.end) {
                 Ok(destination) => destination,
                 Err(failure) => return no_send(ledger, association, Some(failure), &mut control),
             };
@@ -640,6 +673,7 @@ impl CapacitiesDestination {
             }
         }
 
+        let mut write_pin = None;
         let (result, polled) = dispatch(
             destination.write(
                 payload,
@@ -650,14 +684,16 @@ impl CapacitiesDestination {
             budget,
             &mut || {
                 event(&mut control, ExportPhase::BeforeWritePoll, ledger);
-                if selection_current(&mut control, ledger) {
-                    access.as_deref().map_or(Ok(()), Access::config_current)
-                } else {
-                    Err(Failure::Conflict)
+                if !selection_current(&mut control, ledger) {
+                    return Err(Failure::Conflict);
                 }
+                access.as_deref().map_or(Ok(()), Access::config_current)?;
+                write_pin = selected.map(|journal| journal.pin_write()).transpose()?;
+                Ok(())
             },
         )
         .await;
+        drop(write_pin);
         if let Some(c) = control.as_deref_mut() {
             c.observation.write_polled |= polled;
         }
@@ -669,7 +705,7 @@ impl CapacitiesDestination {
                     .expect("Capacities plan")
                     .write_rejection = Some(reason);
                 transition(&mut association, Outcome::Failed, "write-rejected");
-                if store_state(ledger, association.clone()).is_err() {
+                if store_export_state(ledger, selected, association.clone()).is_err() {
                     return with_failure(
                         &association,
                         ExportStatus::ReconcileRequired,
@@ -685,7 +721,7 @@ impl CapacitiesDestination {
                     .expect("Capacities plan")
                     .candidate = Some(candidate);
                 transition(&mut association, Outcome::ReconcileRequired, "candidate");
-                if store_state(ledger, association.clone()).is_err() {
+                if store_export_state(ledger, selected, association.clone()).is_err() {
                     return with_failure(
                         &association,
                         ExportStatus::ReconcileRequired,
@@ -699,6 +735,7 @@ impl CapacitiesDestination {
                         &mut canceled,
                         budget,
                         control.as_deref_mut().map(|c| &mut *c.observation),
+                        selected,
                     )
                     .await
             }
@@ -713,7 +750,7 @@ impl CapacitiesDestination {
                     "uncertain"
                 };
                 transition(&mut association, Outcome::ReconcileRequired, stage);
-                if store_state(ledger, association.clone()).is_err() {
+                if store_export_state(ledger, selected, association.clone()).is_err() {
                     return with_failure(
                         &association,
                         ExportStatus::ReconcileRequired,
@@ -768,6 +805,7 @@ impl CapacitiesDestination {
             &mut canceled,
             self.budget(),
             observation,
+            None,
         )
         .await
     }
@@ -788,6 +826,7 @@ impl CapacitiesDestination {
         canceled: &mut watch::Receiver<bool>,
         budget: Budget,
         observation: Option<&mut ExportObservation>,
+        selected: Option<&dyn SelectedExportJournal>,
     ) -> ExportReport {
         let Some(attempt) = association.capacities.as_ref() else {
             return with_failure(&association, ExportStatus::Conflict, Failure::Conflict);
@@ -814,7 +853,7 @@ impl CapacitiesDestination {
                 // transition before completing from read-only evidence.
                 if association.outcome == Outcome::Prepared {
                     transition(&mut association, Outcome::ReconcileRequired, "candidate");
-                    if store_state(ledger, association.clone()).is_err() {
+                    if store_export_state(ledger, selected, association.clone()).is_err() {
                         return with_failure(
                             &association,
                             ExportStatus::ReconcileRequired,
@@ -829,7 +868,7 @@ impl CapacitiesDestination {
                 }
                 association.native_note = Some(id.to_string());
                 transition(&mut association, Outcome::Completed, "completed");
-                if store_state(ledger, association.clone()).is_err() {
+                if store_export_state(ledger, selected, association.clone()).is_err() {
                     let mut result = with_failure(
                         &association,
                         ExportStatus::ReconcileRequired,
@@ -923,7 +962,12 @@ fn no_send(
     } else {
         transition(&mut association, Outcome::Canceled, "canceled-no-send");
     }
-    let saved = store_state(ledger, association.clone()).is_ok();
+    let saved = store_export_no_send(
+        ledger,
+        control.as_deref().and_then(|c| c.selected),
+        association.clone(),
+    )
+    .is_ok();
     if let Some(c) = control.as_deref_mut() {
         c.observation.no_send_recorded = Some(saved);
     }

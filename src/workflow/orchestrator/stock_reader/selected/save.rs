@@ -1,0 +1,130 @@
+//! Explicit stock saves share the selected draft and existing destination stages.
+use super::*;
+use crate::{
+    conversation::{selected_note_export::SelectedNoteExport, SelectedWriterAcknowledgment},
+    note_export::{
+        dispatch::{ConfiguredDestination, OwnedDestination},
+        ExportControl, ExportObservation, ExportOwner, ExportPhase, ExportReport, ExportStatus,
+    },
+    workflow::orchestrator::current_page_writer::{NoteExport, NoteScope},
+};
+
+pub(super) struct Save<'a> {
+    pub(super) choice: NoteExport,
+    pub(super) capture: &'a crate::device::stock_reader::CapturedSource,
+}
+
+pub(super) fn current_page(
+    ledger: &Ledger,
+    (reader, policy): (&SelectedAdmission, &ReaderPreferences),
+    binding: &SelectedBindingCandidate,
+    token: SelectionToken,
+    draft: &SelectedWriterAcknowledgment,
+    notebook: &Notebook,
+    save: Save<'_>,
+) -> (SelectionToken, &'static str) {
+    const UNVERIFIED: &str = "Draft saved. Export could not be verified.";
+    if !policy.config().admits_writer(true) {
+        return (token, "Draft saved. Note export is disabled.");
+    }
+    if save.capture.pdf.is_some() {
+        return (token, UNVERIFIED);
+    }
+    let saved = policy.saved_config_revision();
+    let destination = match ConfiguredDestination::selected(
+        policy.config(),
+        Some(&saved),
+        Some(ledger.store()),
+    ) {
+        Ok(destination) => destination,
+        Err(_) => {
+            return (
+                token,
+                "Draft saved. The configured note destination is unavailable.",
+            )
+        }
+    };
+    let operation = draft.written.exchange;
+    let source = &binding.receipt().source;
+    let correlation = match save.choice {
+        NoteExport::Update => NoteScope::Page.correlation(source.document, source.page),
+        NoteExport::Separate => NoteScope::Page.separate(operation),
+    };
+    let journal = match SelectedNoteExport::new(
+        reader,
+        policy,
+        binding,
+        token.clone(),
+        draft,
+        (
+            correlation,
+            crate::writer::stage(operation, "save-note-effect"),
+        ),
+    ) {
+        Ok(journal) => journal,
+        Err(error) => {
+            log::debug!("Selected note draft retained without export admission: {error:#}");
+            return (token, UNVERIFIED);
+        }
+    };
+    let check_source = || {
+        ensure!(
+            notebook.scene(&save.capture.selection)?.as_deref()
+                == Some(save.capture.scene.as_slice()),
+            "saved notebook source changed before export"
+        );
+        Ok(())
+    };
+    let message = match send(ledger, &destination, &journal, &check_source) {
+        Ok(report) if report.status == ExportStatus::VerifiedCurrent => {
+            "Saved to your configured note destination."
+        }
+        Ok(report) if report.status == ExportStatus::HistoricalCompleted => {
+            "This note was already saved."
+        }
+        Ok(report) if report.status == ExportStatus::ReconcileRequired => {
+            "The destination may have received the note. Check the destination before retrying."
+        }
+        _ => UNVERIFIED,
+    };
+    (journal.token().unwrap_or(token), message)
+}
+
+fn send(
+    ledger: &Ledger,
+    destination: &impl OwnedDestination,
+    journal: &SelectedNoteExport<'_>,
+    check_source: &(dyn Fn() -> Result<()> + Sync),
+) -> Result<ExportReport> {
+    let _writer = crate::writer::Owner::acquire(ledger.store()).context("Writer is busy")?;
+    let owner = ExportOwner::acquire(ledger).context("note export is busy")?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (cancel, canceled) = tokio::sync::watch::channel(false);
+    let mut observed = ExportObservation::default();
+    let mut progress = |phase, _: &Ledger| {
+        if matches!(
+            phase,
+            ExportPhase::BeforeAdmission | ExportPhase::BeforeWritePoll
+        ) && check_source().is_err()
+        {
+            cancel.send_replace(true);
+        }
+    };
+    let mut control = ExportControl {
+        input: None,
+        guard: None,
+        selected: Some(journal),
+        observation: &mut observed,
+        event: &mut progress,
+        deadline: Some(journal.deadline()),
+    };
+    Ok(runtime.block_on(destination.export_owned(
+        ledger,
+        journal.note(),
+        canceled,
+        &owner,
+        Some(&mut control),
+    )))
+}

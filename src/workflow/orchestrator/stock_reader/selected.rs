@@ -23,6 +23,7 @@ use crate::{
 };
 use std::{cell::RefCell, path::Path, sync::Arc};
 
+mod save;
 mod writer;
 
 pub(crate) fn run_selected_stock_reader(
@@ -461,12 +462,19 @@ fn receive<M: LLMEngine>(
                 request,
                 guidance,
                 action:
-                    action @ (submission::NoteAction::Page { export: None }
+                    action @ (submission::NoteAction::Page { .. }
                     | submission::NoteAction::Circled { export: None, .. }),
             }) => {
-                let outline = match action {
-                    submission::NoteAction::Circled { target, .. } => Some(target),
-                    _ => None,
+                let (outline, save) = match action {
+                    submission::NoteAction::Page { export } => (
+                        None,
+                        export.map(|choice| save::Save {
+                            choice,
+                            capture: &captured,
+                        }),
+                    ),
+                    submission::NoteAction::Circled { target, .. } => (Some(target), None),
+                    submission::NoteAction::Clarify(_) => unreachable!("matched a draft intent"),
                 };
                 return writer::draft(
                     workflow,
@@ -481,6 +489,7 @@ fn receive<M: LLMEngine>(
                     model,
                     (request, guidance, outline),
                     handwriting.as_ref(),
+                    save,
                 );
             }
             Ok(submission::Routed::Note { .. }) => {

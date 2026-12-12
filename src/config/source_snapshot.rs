@@ -11,9 +11,13 @@ pub struct SourceSnapshot {
 }
 impl SourceSnapshot {
     pub(super) fn observed(path: PathBuf, bytes: Option<&[u8]>) -> Self {
+        Self::observed_digest(path, bytes.map(digest))
+    }
+
+    pub(super) fn observed_digest(path: PathBuf, sha256: Option<String>) -> Self {
         Self {
             path,
-            sha256: bytes.map(digest),
+            sha256,
             live_revision: Arc::default(),
             live_preference: Arc::default(),
         }

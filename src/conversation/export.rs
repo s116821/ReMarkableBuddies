@@ -636,20 +636,38 @@ impl Ledger {
         let snapshot =
             self.store
                 .snapshot_revisions_matching(&[Namespace::ExportAssociation], 8, |e| {
-                    let payload = &e.payload["record"];
-                    e.record_id == correlation
-                        && [&payload["attempt"]["id"], &payload["capacities"]["id"]]
-                            .into_iter()
-                            .any(|id| {
-                                id.as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(effect)
-                            })
+                    export_revision_matches(e, correlation, effect)
                 })?;
+        let Some(a) = Self::historical_export_head(&snapshot, conversation, correlation)? else {
+            return Ok(None);
+        };
+        let fingerprint = Self::export_fingerprint(&a)?;
+        ensure!(
+            self.replay(a.operation, &fingerprint)?.is_some(),
+            "historical export receipt missing"
+        );
+        Ok(Some(a))
+    }
+
+    pub(super) fn export_fingerprint(association: &ExportAssociation) -> Result<String> {
+        Self::fingerprint(&("export", association))
+    }
+
+    pub(super) fn historical_export_head(
+        snapshot: &[Envelope],
+        conversation: Uuid,
+        correlation: Uuid,
+    ) -> Result<Option<ExportAssociation>> {
         if snapshot.is_empty() {
             return Ok(None);
         }
+        ensure!(
+            snapshot.len() <= 8,
+            "historical export revision bound exceeded"
+        );
         let mut heads: BTreeSet<_> = snapshot.iter().map(|e| e.revision_id).collect();
         let mut plan: Option<ExportAssociation> = None;
-        for e in &snapshot {
+        for e in snapshot {
             let Record::Export(a) = Self::decode(e)? else {
                 bail!("invalid historical export");
             };
@@ -689,11 +707,15 @@ impl Ledger {
         let Record::Export(a) = Self::decode(selected)? else {
             bail!("not an export");
         };
-        let fingerprint = Self::fingerprint(&("export", &a))?;
-        ensure!(
-            self.replay(a.operation, &fingerprint)?.is_some(),
-            "historical export receipt missing"
-        );
         Ok(Some(a))
     }
+}
+
+pub(super) fn export_revision_matches(entry: &Envelope, id: Uuid, effect: Uuid) -> bool {
+    let payload = &entry.payload["record"];
+    entry.namespace == Namespace::ExportAssociation
+        && entry.record_id == id
+        && [&payload["attempt"]["id"], &payload["capacities"]["id"]]
+            .into_iter()
+            .any(|value| value.as_str().and_then(|s| Uuid::parse_str(s).ok()) == Some(effect))
 }

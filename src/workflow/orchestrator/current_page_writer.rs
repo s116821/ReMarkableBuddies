@@ -44,7 +44,7 @@ impl NoteScope {
         }
     }
 
-    fn correlation(self, document: Uuid, page: Uuid) -> Uuid {
+    pub(super) fn correlation(self, document: Uuid, page: Uuid) -> Uuid {
         match self {
             Self::Page => page_note(document, page),
             Self::Region(id) => crate::conversation::target::InstalledRegion::correlation(id),
@@ -52,7 +52,7 @@ impl NoteScope {
         }
     }
 
-    fn separate(self, operation: Uuid) -> Uuid {
+    pub(super) fn separate(self, operation: Uuid) -> Uuid {
         writer::stage(
             operation,
             match self {

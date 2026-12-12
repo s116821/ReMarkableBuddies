@@ -412,6 +412,8 @@ impl Store {
                 selected_effect_pins: Default::default(),
             }),
             wake: Mutex::new(None),
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            selected_winners: tokio::sync::broadcast::channel(32).0,
             selected_checkpoint: std::sync::RwLock::new(()),
             export_active: std::sync::atomic::AtomicBool::new(false),
             writer_active: std::sync::atomic::AtomicBool::new(false),

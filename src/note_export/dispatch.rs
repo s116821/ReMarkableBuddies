@@ -98,6 +98,8 @@ pub(crate) struct ConfiguredCapacities {
     grant: Uuid,
     tags: BTreeSet<Uuid>,
     access: Mutex<Access>,
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    loopback_origin: Option<String>,
 }
 
 impl ConfiguredDestination {
@@ -124,6 +126,8 @@ impl ConfiguredDestination {
             grant,
             tags,
             access: Mutex::new(access),
+            #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+            loopback_origin: None,
         })))
     }
 
@@ -158,6 +162,15 @@ impl ConfiguredDestination {
             Self::Mem(_) => Ok(()),
             Self::Capacities(binding) => binding.access.get_mut().admit_actor(store.actor_id),
         }
+    }
+
+    #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn capacities_loopback(mut self, origin: &str) -> Self {
+        let Self::Capacities(binding) = &mut self else {
+            panic!("loopback Capacities fixture requires a configured grant");
+        };
+        binding.loopback_origin = Some(origin.to_owned());
+        self
     }
 
     pub(crate) fn original(
@@ -269,11 +282,15 @@ impl OwnedDestination for ConfiguredDestination {
                         note.effect_operation,
                     );
                 };
-                let destination = match capacities::CapacitiesDestination::configured(
+                let destination = capacities::CapacitiesDestination::configured(
                     binding.space,
                     binding.grant,
                     binding.tags.clone(),
-                ) {
+                );
+                #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+                let destination = destination
+                    .and_then(|d| d.with_loopback_origin(binding.loopback_origin.as_deref()));
+                let destination = match destination {
                     Ok(destination) => destination,
                     Err(failure) => {
                         return credential_report(note.correlation, note.effect_operation, failure)
