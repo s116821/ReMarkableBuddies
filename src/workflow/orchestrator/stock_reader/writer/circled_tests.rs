@@ -1,8 +1,13 @@
 use super::*;
 use crate::{
-    conversation::{target::Candidate, target_source::tests::fixture, Record},
+    conversation::{
+        target::Candidate,
+        target_source::tests::{fixture, user as user_fixture},
+        Record, TargetChange,
+    },
     storage::{ObjectRef, Store},
     workflow::{
+        conversation_dispatch::TypedReplyDelivery, exchange_history::PageOwner,
         resident_source::tests::circled_draft_model, selected_backend::RefusingBackend, Workflow,
     },
 };
@@ -108,5 +113,58 @@ fn stock_circled_draft_reopens_with_its_exact_request_and_masked_source() -> Res
     assert_eq!(masked.dimensions(), (192, 128));
     assert_eq!(masked.get_pixel(32, 32).0, [0; 3]);
     assert_eq!(masked.get_pixel(150, 32).0, [255; 3]);
+
+    let other: Candidate = serde_json::from_value(serde_json::json!({
+        "subject": "later graph",
+        "geometry": { "components": [[[600000,100000],[900000,100000],[900000,900000],[600000,900000]]] },
+        "understanding": { "status": "interpreted" }
+    }))?;
+    reopened.change_target(
+        Uuid::new_v4(),
+        reopened.expected(Namespace::Conversation, conversation)?,
+        user_fixture(conversation),
+        &TargetChange::Retarget {
+            source: writer::stage(operation, "source-evidence"),
+            candidate: other,
+        },
+    )?;
+    let request = "Make that note shorter.";
+    let refined = crate::simulator::submit_modeled_note(
+        &reopened,
+        conversation,
+        PageOwner {
+            document: source.document,
+            page: answer_page,
+            visit: "revision-visit".into(),
+            session: source.session.clone(),
+        },
+        request,
+        &[
+            r#"{"kind":"conversation-refinement"}"#,
+            "# Circled note\n\n24 / 6 = 4.",
+        ],
+    )?;
+    assert_eq!(refined.delivery?, TypedReplyDelivery::Confirmed);
+    let input = refined
+        .writer_input
+        .context("Writer refinement frame missing")?;
+    assert_eq!(input["request"], request);
+    assert_eq!(
+        input["selected_draft"],
+        "# Circled note\n\nSelected equation: 24 / 6 = 4."
+    );
+    assert_eq!(
+        input["source_provenance"]["region"]["target"],
+        serde_json::to_value(&region.target)?
+    );
+    assert_eq!(refined.visible.matches(about).count(), 1);
+    let note = reopened.writer_turn(writer::stage(refined.operation, "draft"), conversation)?;
+    assert_eq!(note.sources, [region.id]);
+    assert_eq!(
+        note.text.as_deref(),
+        Some("# Circled note\n\nAbout: selected equation\n\n24 / 6 = 4.")
+    );
+    assert_eq!(reopened.writer_turn(draft.id, conversation)?, draft);
+    assert_eq!(destination.counts(), (0, 0, 0));
     Ok(())
 }

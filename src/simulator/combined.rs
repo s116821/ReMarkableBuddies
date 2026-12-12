@@ -2364,10 +2364,9 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
 #[cfg(target_os = "linux")]
 #[test]
 fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
-    use super::exchange_history::{seed, ModeledPage};
+    use super::exchange_history::seed;
     use crate::workflow::{
-        conversation_dispatch::TypedReplyDelivery,
-        exchange_history::{project, Content, PageOwner, PageState, SubmittedReaderPage},
+        conversation_dispatch::TypedReplyDelivery, exchange_history::SubmittedReaderPage,
     };
     use anyhow::Context as _;
 
@@ -2378,32 +2377,8 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     let files = SimulatorLedger::new();
     let mut ledger = files.open_targets()?;
     let (conversation, owner, _, export, _) = seed(&ledger, 1)?;
-    let page = |ledger: &Ledger, conversation, owner: PageOwner| -> Result<ModeledPage> {
-        let exchanges = project(ledger, conversation, &owner, "")?.exchanges;
-        Ok(ModeledPage {
-            state: PageState {
-                owner,
-                content: Content {
-                    header: "ReMarkableBuddies".into(),
-                    composer: String::new(),
-                    status: String::new(),
-                    unrelated: "owner annotation".into(),
-                    exchanges,
-                },
-                seal: "fresh post-clear scene".into(),
-            },
-            order_revision: None,
-            receipt: None,
-            fault: None,
-            calls: 0,
-            pair_operation: None,
-            on_source_read: None,
-            on_typed_save: None,
-            supports_answer: Some(str::is_ascii),
-        })
-    };
     let config = Config::default();
-    let mut initial_page = page(&ledger, conversation, owner.clone())?;
+    let mut initial_page = modeled_note_page(&ledger, conversation, owner.clone())?;
     let source = initial_page.observe_source()?;
     let scope_before_draft = scope(&ledger, conversation, &source)?;
     let submitted = submit_typed_question(
@@ -2435,7 +2410,7 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     drop(ledger);
     ledger = files.open_targets()?;
 
-    let mut reopened_page = page(&ledger, conversation, owner.clone())?;
+    let mut reopened_page = modeled_note_page(&ledger, conversation, owner.clone())?;
     let before = reopened_page.state.content.exchanges.clone();
     let source = reopened_page.observe_source()?;
     let update = scope(&ledger, conversation, &source)?;
@@ -2528,7 +2503,7 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     );
 
     let (other, other_owner, ..) = seed(&ledger, 0)?;
-    let mut other_page = page(&ledger, other, other_owner)?;
+    let mut other_page = modeled_note_page(&ledger, other, other_owner)?;
     let source = other_page.observe_source()?;
     let missing = scope(&ledger, other, &source)?;
     let submitted = submit_typed_question(&ledger, &missing, REFINE)?;
@@ -2554,6 +2529,309 @@ fn typed_writer_refines_the_current_saved_note_after_reopening() -> Result<()> {
     );
     assert!(writer::latest_draft_id(&ledger, other, None)?.is_none());
     assert_eq!(ledger.writer_turn(original_id, conversation)?, original);
+    Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn modeled_note_page(
+    ledger: &Ledger,
+    conversation: Uuid,
+    owner: crate::workflow::exchange_history::PageOwner,
+) -> Result<super::exchange_history::ModeledPage> {
+    use super::exchange_history::ModeledPage;
+    use crate::workflow::exchange_history::{project, Content, PageState};
+
+    let exchanges = project(ledger, conversation, &owner, "")?.exchanges;
+    Ok(ModeledPage {
+        state: PageState {
+            owner,
+            content: Content {
+                header: "ReMarkableBuddies".into(),
+                composer: String::new(),
+                status: String::new(),
+                unrelated: "owner annotation".into(),
+                exchanges,
+            },
+            seal: "fresh post-clear scene".into(),
+        },
+        order_revision: None,
+        receipt: None,
+        fault: None,
+        calls: 0,
+        pair_operation: None,
+        on_source_read: None,
+        on_typed_save: None,
+        supports_answer: Some(str::is_ascii),
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct ModeledNote {
+    pub(crate) operation: Uuid,
+    pub(crate) delivery: Result<crate::workflow::conversation_dispatch::TypedReplyDelivery>,
+    pub(crate) visible: String,
+    pub(crate) writer_input: Option<Value>,
+    pub(crate) source: SourceObservation,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn submit_modeled_note(
+    ledger: &Ledger,
+    conversation: Uuid,
+    owner: crate::workflow::exchange_history::PageOwner,
+    text: &str,
+    replies: &[&str],
+) -> Result<ModeledNote> {
+    use crate::workflow::exchange_history::SubmittedReaderPage;
+    use anyhow::Context as _;
+
+    let mut page = modeled_note_page(ledger, conversation, owner)?;
+    let source = page.observe_source()?;
+    let request = scope(ledger, conversation, &source)?;
+    let submitted = submit_typed_question(ledger, &request, text)?;
+    let mut model = DraftModel(Model {
+        replies: replies.iter().map(|reply| (*reply).to_owned()).collect(),
+        ..Default::default()
+    });
+    let delivery = Dispatch::local(&Config::default(), ledger)?
+        .answer_typed_followup(ledger, &mut model, submitted, source, &mut page);
+    assert_eq!(model.0.seen.len(), replies.len());
+    let writer_input = model
+        .0
+        .seen
+        .get(1)
+        .map(|(parts, _)| {
+            Ok::<Value, anyhow::Error>(serde_json::from_str(
+                parts.last().context("Writer frame absent")?,
+            )?)
+        })
+        .transpose()?;
+    Ok(ModeledNote {
+        operation: request.operation,
+        delivery,
+        visible: page.state.content.exchanges[0].turns[1].text.clone(),
+        writer_input,
+        source: page.observe_source()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn typed_writer_refinement_cleanup_accepts_only_settled_lineage() -> Result<()> {
+    use super::exchange_history::seed_conversation;
+    use crate::conversation::CompletionEvidence;
+    use crate::workflow::conversation_dispatch::TypedReplyDelivery;
+    use anyhow::Context as _;
+
+    let files = SimulatorLedger::new();
+    let ledger = files.open()?;
+    let (conversation, owner, ..) = seed_conversation(&ledger, 1)?;
+    let mut visible = Vec::new();
+    for (request, kind, reply) in [
+        ("Make a note.", "conversation-draft", "# Note\n\nOriginal."),
+        (
+            "Make it shorter.",
+            "conversation-refinement",
+            "# Note\n\nShorter.",
+        ),
+        (
+            "Shorten it again.",
+            "conversation-refinement",
+            "# Note\n\nShort.",
+        ),
+        (
+            "Polish that.",
+            "conversation-refinement",
+            TYPED_WRITER_REFUSAL,
+        ),
+    ] {
+        let route = format!("{{\"kind\":\"{kind}\"}}");
+        let note = submit_modeled_note(
+            &ledger,
+            conversation,
+            owner.clone(),
+            request,
+            &[&route, reply],
+        )?;
+        let draft = ledger.writer_turn(writer::stage(note.operation, "draft"), conversation)?;
+        if reply == TYPED_WRITER_REFUSAL {
+            assert!(note.delivery.is_err());
+            assert_eq!(
+                note.visible,
+                crate::conversation_feedback::draft_failure_message()
+            );
+            assert_eq!(draft.outcome, Outcome::Failed);
+        } else {
+            assert_eq!(note.delivery?, TypedReplyDelivery::Confirmed);
+            assert_eq!(
+                note.writer_input.context("Writer call missing")?["request"],
+                request
+            );
+            assert_eq!(
+                note.visible,
+                crate::conversation_layout::writer_draft_text(reply, None)?
+            );
+            visible.push((draft, note.source));
+        }
+    }
+    let paths = ledger.store().paths.clone();
+    drop(ledger);
+    let cleanup = || -> Result<_> {
+        let mut session = crate::storage::conversation_cleanup::Session::open(
+            paths.clone(),
+            &Default::default(),
+        )?;
+        let snapshot = session.snapshot(conversation)?;
+        crate::conversation::cleanup::eligible(&snapshot, conversation, &mut session.budget)
+    };
+    let Err(refusal) = cleanup() else {
+        anyhow::bail!("an editable draft was eligible for cleanup");
+    };
+    assert!(
+        refusal.to_string().contains("unfinished response"),
+        "{refusal:#}"
+    );
+    let ledger = files.open()?;
+    // The modeled page has acknowledged exact display for each draft. Supply
+    // the ordinary completion fact to exercise cleanup of fully settled rows.
+    for (mut draft, observed) in visible {
+        draft.outcome = Outcome::Completed;
+        draft.completion = Some(CompletionEvidence {
+            native_operation: draft.exchange,
+            exact_text: draft.text.clone().context("displayed draft absent")?,
+            observation: observed,
+            procedure: "modeled-readback".into(),
+        });
+        ledger.advance(
+            Uuid::new_v4(),
+            ledger.expected(Namespace::Conversation, conversation)?,
+            ledger.expected(Namespace::Conversation, draft.id)?,
+            draft,
+        )?;
+    }
+    drop(ledger);
+    let eligible = cleanup()?;
+    assert_eq!(eligible.summary.turns, 10);
+    assert_eq!(eligible.summary.export_associations, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn typed_writer_refinement_keeps_the_latest_whole_notebook_draft_selected() -> Result<()> {
+    use super::exchange_history::seed_conversation;
+    use crate::{
+        conversation::TextScope,
+        retrieval::{NormalizedDocument, SourceFormat, SourceUnit},
+        writer::notebook::{command, runner},
+    };
+    use anyhow::Context as _;
+
+    let files = SimulatorLedger::new();
+    let ledger = files.open()?;
+    let (conversation, owner, ..) = seed_conversation(&ledger, 1)?;
+    let earlier = submit_modeled_note(
+        &ledger,
+        conversation,
+        owner.clone(),
+        "Make a note.",
+        &[
+            r#"{"kind":"conversation-draft"}"#,
+            "# Chat note\n\nOlder note.",
+        ],
+    )?;
+    earlier.delivery?;
+    let earlier = writer::stage(earlier.operation, "draft");
+    let path = files.0.join("notebook.json");
+    let bytes = serde_json::to_vec(&NormalizedDocument {
+        document: owner.document,
+        format: SourceFormat::Notebook,
+        source_sha256: "a".repeat(64),
+        extractor_revision: "fixture-v1".into(),
+        units: vec![SourceUnit {
+            page: Some(1),
+            section: None,
+            text: "Force = 10 N.".into(),
+        }],
+    })?;
+    std::fs::write(&path, &bytes)?;
+    let request = command::Request::GenerateNotebook(Box::new(command::Generate {
+        conversation,
+        operation: Uuid::new_v4(),
+        request: "Generate notes for the whole notebook.".into(),
+        document_file: path,
+        document_sha256: crate::storage::digest(&bytes),
+        selection: TextScope::SuppliedNotebook,
+        guidance: None,
+        max_model_calls: 2,
+        history_range: None,
+    }));
+    let paths = ledger.store().paths.clone();
+    drop(ledger);
+    let preferences = crate::config::Personalization::default().snapshot()?;
+    let (store, input) = crate::storage::Store::prepare_notebook_validated(paths, |ledger| {
+        command::prepare(ledger, &request, &preferences)
+    })?;
+    let command::Prepared::Fresh(input) = input else {
+        anyhow::bail!("expected a fresh whole-notebook generation");
+    };
+    let ledger = Ledger::new(std::sync::Arc::new(store));
+    let mut model = Model {
+        replies: [
+            "Force = 10 N. (page 1).".into(),
+            "# Force\n\nForce = 10 N.".into(),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let generated = runner::run(&ledger, &mut model, *input, &mut || false);
+    assert_eq!(
+        generated.report.status,
+        runner::Status::Generated,
+        "{:?}",
+        generated.report.failure
+    );
+    let latest = generated
+        .report
+        .draft
+        .context("archived notebook draft absent")?;
+    drop(generated);
+
+    let note = submit_modeled_note(
+        &ledger,
+        conversation,
+        owner,
+        "Make that note shorter.",
+        &[r#"{"kind":"conversation-refinement"}"#],
+    )?;
+    let message = crate::conversation_feedback::WHOLE_NOTEBOOK_DRAFT;
+    assert_eq!(note.delivery.unwrap_err().to_string(), message);
+    assert_eq!(note.visible, message);
+    assert_eq!(
+        writer::latest_draft_id(&ledger, conversation, None)?,
+        Some(latest)
+    );
+    let records = ledger.inspect(conversation, false)?;
+    assert!(!records
+        .iter()
+        .any(|record| matches!(record, Record::Export(_))));
+    assert_eq!(
+        records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.mode == Mode::Writer && turn.outcome == Outcome::Generated =>
+                    Some(turn.id),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        [earlier, latest],
+    );
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Turn(turn)
+        if turn.exchange == note.operation && turn.role == Role::User
+            && turn.text.as_deref() == Some("Make that note shorter."))));
     Ok(())
 }
 

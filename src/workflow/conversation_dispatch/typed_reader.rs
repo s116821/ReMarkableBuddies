@@ -228,8 +228,8 @@ impl Dispatch<'_> {
                 let (submission, mode, text) = *notice;
                 submission.check_current(ledger)?;
                 let user = submission.turn();
-                let id = if text == crate::conversation_feedback::MISSING_DRAFT {
-                    crate::conversation_feedback::missing_draft_reply_id(user.exchange)
+                let id = if crate::conversation_feedback::is_refinement_notice(text) {
+                    crate::conversation_feedback::refinement_notice_id(user.exchange)
                 } else {
                     crate::conversation_feedback::disabled_reply_id(user.exchange)
                 };
@@ -506,7 +506,7 @@ impl RequestScope {
         let notice = reply.failed
             && [
                 crate::conversation_feedback::disabled_reply_id(self.operation),
-                crate::conversation_feedback::missing_draft_reply_id(self.operation),
+                crate::conversation_feedback::refinement_notice_id(self.operation),
             ]
             .contains(&reply.head.0);
         ensure!(

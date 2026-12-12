@@ -598,19 +598,16 @@ impl<'a> Dispatch<'a> {
                 if self.admits(Mode::Writer, false) =>
             {
                 let refine = if matches!(answer, FollowupAnswer::ConversationRefinement) {
-                    let Some(draft) = writer::latest_draft_id(
-                        ledger,
-                        persisted_user.conversation,
-                        Some(persisted_user.sequence),
-                    )?
-                    else {
-                        return Ok(ReceivedReply::Notice(Box::new((
-                            submission,
-                            Mode::Writer,
-                            crate::conversation_feedback::MISSING_DRAFT,
-                        ))));
-                    };
-                    Some(draft)
+                    match writer::submitted_refinement(ledger, &persisted_user)? {
+                        Ok(draft) => Some(draft),
+                        Err(message) => {
+                            return Ok(ReceivedReply::Notice(Box::new((
+                                submission,
+                                Mode::Writer,
+                                message,
+                            ))));
+                        }
+                    }
                 } else {
                     None
                 };

@@ -428,15 +428,7 @@ impl Ledger {
             SubmittedUser::require_reader(saved)?;
             let (submitted_root, submitted_user) = submitted.heads();
             let exact_source = if let Some(prior) = &selected {
-                prior.sequence < saved.sequence
-                    && turn.correction_of == Some(prior.id)
-                    && match &source.region {
-                        Some(region) => {
-                            self.current_target_reference(saved.conversation)?.as_ref()
-                                == Some(&region.target)
-                        }
-                        None => true,
-                    }
+                prior.sequence < saved.sequence && turn.correction_of == Some(prior.id)
             } else {
                 source.region.is_none() && source.turn == saved.id
             };
