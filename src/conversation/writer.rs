@@ -363,6 +363,12 @@ impl Ledger {
             WriterUser::Regional(accepted) => {
                 Self::fingerprint(&("prepare-fresh-regional-writer-v1", &turn, &source, accepted))?
             }
+            WriterUser::Composer(accepted) if selected.is_some() => Self::fingerprint(&(
+                "prepare-composer-writer-refinement-v1",
+                accepted.turn_revision(),
+                &turn,
+                &source,
+            ))?,
             WriterUser::Composer(accepted) => Self::fingerprint(&(
                 "prepare-composer-writer-v1",
                 accepted.turn_revision(),
@@ -421,11 +427,14 @@ impl Ledger {
             let saved = submitted.turn();
             SubmittedUser::require_reader(saved)?;
             let (submitted_root, submitted_user) = submitted.heads();
+            let exact_source = if let Some(prior) = &selected {
+                prior.sequence < saved.sequence && turn.correction_of == Some(prior.id)
+            } else {
+                source.region.is_none() && source.turn == saved.id
+            };
             ensure!(
                 expected == submitted_root
-                    && selected.is_none()
-                    && source.region.is_none()
-                    && source.turn == saved.id
+                    && exact_source
                     && saved.id == turn.id
                     && saved.exchange == operation
                     && saved.conversation == turn.conversation

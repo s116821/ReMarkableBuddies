@@ -18,6 +18,7 @@ pub(crate) fn eligible(
     evidence::validate_cleanup(snapshot)?;
     let mut by_hash = BTreeMap::new();
     let mut by_revision = BTreeMap::new();
+    let mut first_turns = BTreeMap::new();
     for e in &snapshot.history {
         budget.charge(0, 1)?;
         by_revision.insert(e.revision_id, e);
@@ -54,6 +55,15 @@ pub(crate) fn eligible(
             "selected/future history excluded"
         );
         if let Some(r) = record {
+            if e.parents.is_empty()
+                && matches!(&r, Record::Turn(turn) if turn.mode == Mode::Writer
+                    && turn.role == Role::Assistant && turn.outcome == Outcome::Generated)
+            {
+                ensure!(
+                    first_turns.insert(e.record_id, e).is_none(),
+                    "ambiguous turn origin"
+                );
+            }
             let payload = &e.payload["record"];
             let belongs = match &r {
                 Record::Root(r) => r.id == target,
@@ -153,8 +163,11 @@ pub(crate) fn eligible(
                 .and_then(|record| source_link(record).map(|(id, _, _)| (id, record)))
         })
         .collect();
+    turns.sort_by_key(|(_, turn)| turn.sequence);
     let turns_by_id: BTreeMap<_, _> = turns.iter().map(|(_, turn)| (turn.id, *turn)).collect();
-    for (_, turn) in &turns {
+    let mut writer_users = BTreeMap::<Uuid, &Turn>::new();
+    let mut writer_drafts = BTreeSet::new();
+    for (envelope, turn) in &turns {
         for source_id in &turn.sources {
             budget.charge(0, 1)?;
             let record = current_sources
@@ -174,20 +187,82 @@ pub(crate) fn eligible(
                     );
                     validate_source_link(record, owner.context("Reader source owner absent")?)?;
                 }
-                Record::NormalizedText(source) if source.turn != turn.id => {
-                    let owner = turns_by_id.get(&source.turn).filter(|owner| {
-                        owner.role == Role::User
-                            && owner.mode == Mode::Writer
-                            && owner.exchange == turn.exchange
-                            && owner.sequence < turn.sequence
-                    });
+                Record::NormalizedText(source) => {
                     ensure!(
-                        turn.mode == Mode::Writer
-                            && turn.sources == [source.id]
-                            && crate::conversation_feedback::typed_reply_operation(turn).is_some(),
+                        turn.mode == Mode::Writer && turn.sources == [source.id],
                         "foreign inherited Writer source"
                     );
-                    validate_source_link(record, owner.context("Writer source owner absent")?)?;
+                    if turn.role == Role::User {
+                        if source.turn == turn.id {
+                            validate_source_link(record, turn)?;
+                        } else {
+                            let prior = turn
+                                .correction_of
+                                .and_then(|id| turns_by_id.get(&id))
+                                .filter(|draft| {
+                                    writer_drafts.contains(&draft.id)
+                                        && draft.exchange != turn.exchange
+                                        && draft.sources == [source.id]
+                                })
+                                .context(
+                                    "inherited Writer source lacks a verified earlier draft",
+                                )?;
+                            ensure!(
+                                root.binding.is_some()
+                                    && turn.id
+                                        == crate::writer::stage(turn.exchange, "composer-user")
+                                    && turn.outcome == Outcome::Interpreted
+                                    && envelope.parents.len() == 1,
+                                "inherited Writer source lacks a submitted refinement"
+                            );
+                            verify_typed_receipt(
+                                snapshot,
+                                (envelope, turn.conversation),
+                                (
+                                    crate::writer::stage(turn.exchange, "prepare-composer-writer"),
+                                    &[turn.id, source.id, prior.id],
+                                ),
+                                root.binding,
+                                &by_hash,
+                                &membership,
+                                budget,
+                            )?;
+                        }
+                        writer_users.insert(turn.exchange, turn);
+                    } else {
+                        let user = writer_users
+                            .get(&turn.exchange)
+                            .filter(|user| user.sources == [source.id])
+                            .context("Writer source owner absent")?;
+                        if crate::conversation_feedback::typed_reply_operation(turn).is_none() {
+                            let origin = first_turns
+                                .get(&turn.id)
+                                .context("Writer draft origin absent")?;
+                            ensure!(
+                                user.id == crate::writer::stage(turn.exchange, "composer-user")
+                                    && turn.id == crate::writer::stage(turn.exchange, "draft")
+                                    && matches!(
+                                        turn.outcome,
+                                        Outcome::Generated | Outcome::Completed
+                                    )
+                                    && matches!(decoded.get(&origin.revision_id), Some(Record::Turn(draft))
+                                        if draft.outcome == Outcome::Generated && draft.sources == turn.sources),
+                                "inherited Writer source lacks a typed draft"
+                            );
+                            let mut records = vec![turn.id, source.id];
+                            records.extend(user.correction_of);
+                            verify_typed_receipt(
+                                snapshot,
+                                (origin, turn.conversation),
+                                (crate::writer::stage(turn.exchange, "finish"), &records),
+                                root.binding,
+                                &by_hash,
+                                &membership,
+                                budget,
+                            )?;
+                            writer_drafts.insert(turn.id);
+                        }
+                    }
                 }
                 _ => validate_source_link(record, turn)?,
             }
@@ -226,8 +301,7 @@ pub(crate) fn eligible(
         if let Some((_, a)) = assistants.first() {
             ensure!(
                 a.sequence > user.sequence
-                    && (a.mode == user.mode
-                        || a.id == crate::conversation_feedback::disabled_reply_id(user.exchange)),
+                    && (a.mode == user.mode || crate::conversation_feedback::is_composer_notice(a)),
                 "foreign response"
             );
         }
@@ -457,20 +531,45 @@ fn verify_typed_reply(
 ) -> Result<()> {
     let operation = crate::conversation_feedback::typed_reply_operation(reply)
         .context("typed reply operation missing")?;
-    let disabled = reply.id == crate::conversation_feedback::disabled_reply_id(user.exchange);
+    let notice = crate::conversation_feedback::is_composer_notice(reply);
     ensure!(
         binding.is_some()
             && user.id == crate::writer::stage(user.exchange, "composer-user")
             && user.outcome == Outcome::Interpreted
             && user.sources == reply.sources
-            && user.mode == if disabled { Mode::Reader } else { Mode::Writer }
+            && user.mode == if notice { Mode::Reader } else { Mode::Writer }
             && user_envelope.actor_id == reply_envelope.actor_id
             && reply_envelope.parents.is_empty(),
         "typed reply differs from its submitted turn"
     );
+    let mut records = vec![reply.id];
+    records.extend(&user.sources);
+    if !notice {
+        records.extend(user.correction_of);
+    }
+    verify_typed_receipt(
+        snapshot,
+        (reply_envelope, reply.conversation),
+        (operation, &records),
+        binding,
+        by_hash,
+        membership,
+        budget,
+    )
+}
+
+fn verify_typed_receipt(
+    snapshot: &Snapshot,
+    (record, conversation): (&Envelope, Uuid),
+    (operation, expected_records): (Uuid, &[Uuid]),
+    binding: Option<Uuid>,
+    by_hash: &BTreeMap<String, &Envelope>,
+    membership: &BTreeMap<String, Vec<&crate::storage::Manifest>>,
+    budget: &mut crate::storage::conversation_cleanup::Budget,
+) -> Result<()> {
     let hash = snapshot
         .raw_hashes
-        .get(&reply_envelope.revision_id)
+        .get(&record.revision_id)
         .context("typed reply identity absent")?;
     let manifests = membership
         .get(hash)
@@ -480,14 +579,12 @@ fn verify_typed_reply(
     };
     let mut receipt = None;
     let mut root = None;
-    for record in &manifest.records {
+    for entry in &manifest.records {
         budget.charge(0, 1)?;
-        let Some(envelope) = by_hash.get(&record.sha256) else {
+        let Some(envelope) = by_hash.get(&entry.sha256) else {
             continue;
         };
-        if envelope.namespace != Namespace::Conversation
-            || envelope.actor_id != reply_envelope.actor_id
-        {
+        if envelope.namespace != Namespace::Conversation || envelope.actor_id != record.actor_id {
             continue;
         }
         if envelope.record_id == Ledger::receipt_id(operation) {
@@ -495,7 +592,7 @@ fn verify_typed_reply(
                 receipt.replace(*envelope).is_none(),
                 "ambiguous typed reply receipt"
             );
-        } else if envelope.record_id == user.conversation {
+        } else if envelope.record_id == conversation {
             ensure!(
                 root.replace(*envelope).is_none(),
                 "ambiguous typed reply root"
@@ -510,18 +607,14 @@ fn verify_typed_reply(
     let ack = receipt_record.acknowledgment;
     ensure!(
         ack.operation == operation
-            && ack.conversation == user.conversation
+            && ack.conversation == conversation
             && ack.binding == binding
-            && ack.records.contains(&reply.id)
-            && ack.records.len() == 1 + user.sources.len()
-            && user
-                .sources
-                .iter()
-                .all(|source| ack.records.contains(source))
+            && ack.records.len() == expected_records.len()
+            && expected_records.iter().all(|id| ack.records.contains(id))
             && ack.applied_root_revision == root.revision_id
             && root.parents.len() == 1
             && receipt.parents.is_empty()
-            && original_root(root, user.conversation)? == binding,
+            && original_root(root, conversation)? == binding,
         "typed reply receipt differs"
     );
     Ok(())

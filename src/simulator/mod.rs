@@ -1,5 +1,7 @@
 //! Deterministic Reader scenarios through the production orchestrator.
 mod combined;
+#[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use combined::submit_modeled_note;
 mod device;
 mod exchange_history;
 #[cfg(test)]

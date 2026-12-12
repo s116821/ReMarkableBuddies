@@ -7,6 +7,9 @@ const CANCELED_REQUEST: &str = "This request was canceled.";
 pub(crate) const SAVED_ANSWER_UNDISPLAYABLE: &str =
     "I saved the answer, but couldn't display it on this page.";
 pub(crate) const SAVED_DRAFT_NOTICE: &str = "Full draft saved in Buddy history.";
+pub(crate) const MISSING_DRAFT: &str = "There is no saved draft to refine in this conversation.";
+pub(crate) const WHOLE_NOTEBOOK_DRAFT: &str =
+    "This is a whole-notebook draft. Use Writer's notebook refinement to update it.";
 
 pub(crate) fn draft_failure_message() -> &'static str {
     describe_reason(&AttemptReason::RequestFailed, false).2
@@ -21,6 +24,27 @@ pub(crate) fn disabled_buddy_reply(mode: &Mode) -> &'static str {
 
 pub(crate) fn disabled_reply_id(exchange: Uuid) -> Uuid {
     crate::writer::stage(exchange, "composer-module-unavailable")
+}
+
+pub(crate) fn refinement_notice_id(exchange: Uuid) -> Uuid {
+    crate::writer::stage(exchange, "composer-refinement-notice")
+}
+
+pub(crate) fn is_refinement_notice(text: &str) -> bool {
+    matches!(text, MISSING_DRAFT | WHOLE_NOTEBOOK_DRAFT)
+}
+
+pub(crate) fn is_composer_notice(turn: &Turn) -> bool {
+    turn.role == Role::Assistant
+        && turn.outcome == Outcome::Failed
+        && turn.sources.is_empty()
+        && turn.correction_of.is_none()
+        && turn.completion.is_none()
+        && ((turn.id == disabled_reply_id(turn.exchange)
+            && turn.text.as_deref() == Some(disabled_buddy_reply(&turn.mode)))
+            || (turn.id == refinement_notice_id(turn.exchange)
+                && turn.mode == Mode::Writer
+                && turn.text.as_deref().is_some_and(is_refinement_notice)))
 }
 
 pub(crate) fn opened_reply_id(exchange: Uuid) -> Uuid {
@@ -67,23 +91,20 @@ pub(crate) fn typed_reply_operation(turn: &Turn) -> Option<Uuid> {
         && turn.outcome == Outcome::Failed
         && turn.correction_of.is_none()
         && turn.completion.is_none()
+        && turn.mode == Mode::Writer
+        && turn.id == crate::writer::stage(turn.exchange, "draft")
+        && turn.sources.len() == 1
+        && turn.text.as_deref() == Some(draft_failure_message())
     {
-        if turn.id == disabled_reply_id(turn.exchange)
-            && turn.sources.is_empty()
-            && turn.text.as_deref() == Some(disabled_buddy_reply(&turn.mode))
-        {
-            return Some(crate::writer::stage(
-                turn.exchange,
-                "composer-module-outcome",
-            ));
-        }
-        if turn.mode == Mode::Writer
-            && turn.id == crate::writer::stage(turn.exchange, "draft")
-            && turn.sources.len() == 1
-            && turn.text.as_deref() == Some(draft_failure_message())
-        {
-            return Some(crate::writer::stage(turn.exchange, "finish"));
-        }
+        return Some(crate::writer::stage(turn.exchange, "finish"));
+    }
+    if is_composer_notice(turn) {
+        let stage = if turn.id == refinement_notice_id(turn.exchange) {
+            "composer-refinement-unavailable"
+        } else {
+            "composer-module-outcome"
+        };
+        return Some(crate::writer::stage(turn.exchange, stage));
     }
     None
 }

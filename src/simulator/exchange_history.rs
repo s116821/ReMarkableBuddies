@@ -217,6 +217,33 @@ pub(super) fn seed(
     ledger: &Ledger,
     exchanges: usize,
 ) -> Result<(Uuid, PageOwner, Uuid, Uuid, Vec<u8>)> {
+    let (conversation, owner, source_id, png) = seed_conversation(ledger, exchanges)?;
+    let export = ExportAssociation {
+        id: Uuid::new_v4(),
+        conversation,
+        backend: "modeled-external".into(),
+        native_note: Some("existing-note".into()),
+        source_scope: "fixture".into(),
+        source_revision: "original".into(),
+        operation: Uuid::new_v4(),
+        outcome: Outcome::Completed,
+        attempt: None,
+        capacities: None,
+    };
+    let export_id = export.id;
+    ledger.associate_export(
+        export.operation,
+        ledger.expected(Namespace::Conversation, conversation)?,
+        Default::default(),
+        export,
+    )?;
+    Ok((conversation, owner, source_id, export_id, png))
+}
+
+pub(super) fn seed_conversation(
+    ledger: &Ledger,
+    exchanges: usize,
+) -> Result<(Uuid, PageOwner, Uuid, Vec<u8>)> {
     let conversation = Uuid::new_v4();
     let owner = PageOwner {
         document: Uuid::new_v4(),
@@ -317,21 +344,7 @@ pub(super) fn seed(
         });
         ledger.append(Uuid::new_v4(), root()?, answer, vec![])?;
     }
-    let export = ExportAssociation {
-        id: Uuid::new_v4(),
-        conversation,
-        backend: "modeled-external".into(),
-        native_note: Some("existing-note".into()),
-        source_scope: "fixture".into(),
-        source_revision: "original".into(),
-        operation: Uuid::new_v4(),
-        outcome: Outcome::Completed,
-        attempt: None,
-        capacities: None,
-    };
-    let export_id = export.id;
-    ledger.associate_export(export.operation, root()?, Default::default(), export)?;
-    Ok((conversation, owner, source_id, export_id, png))
+    Ok((conversation, owner, source_id, png))
 }
 
 fn run_case(case: Case, composer: &str, exchanges: usize) -> Result<()> {
