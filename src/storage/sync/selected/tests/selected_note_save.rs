@@ -361,20 +361,35 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
     let owner = ExportOwner::acquire(&ledger).context("fixture exporter busy")?;
     let (_cancel, canceled) = tokio::sync::watch::channel(false);
     let mut observed = ExportObservation::default();
-    let step_worker = || {
+    let step_worker = |regional_prepared: Option<SelectionToken>| {
         std::thread::scope(|threads| {
             threads
-                .spawn(|| -> Result<()> {
+                .spawn(|| -> Result<Vec<Duration>> {
                     let mut engine = fixture.correction.engine(fixture_store);
+                    let mut events = regional_prepared
+                        .as_ref()
+                        .map(|_| fixture_store.selected_winner_events());
+                    let mut steps = Vec::new();
                     for _ in 0..24 {
+                        let started = Instant::now();
                         engine.step()?;
-                        if fixture_store
+                        steps.push(started.elapsed());
+                        if let Some(events) = &mut events {
+                            // The exporter still verifies its own winner event.
+                            // Avoid reopening and hashing the entire closure again
+                            // just to see that the worker applied this preparation.
+                            while let Ok(event) = events.try_recv() {
+                                if regional_prepared.as_ref() == Some(&event.previous) {
+                                    return Ok(steps);
+                                }
+                            }
+                        } else if fixture_store
                             .selected_snapshot(&fixture.scope, MAX_ITEMS)?
                             .is_some_and(|selected| {
                                 selected.transaction.mutation == SelectionMutation::Activate
                             })
                         {
-                            return Ok(());
+                            return Ok(steps);
                         }
                     }
                     anyhow::bail!(
@@ -392,6 +407,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
                   observed: &mut ExportObservation| {
         let started = Instant::now();
         let mut phases = Vec::new();
+        let mut worker_steps = Vec::new();
         let mut after_admission = |phase: ExportPhase, ledger: &Ledger| {
             phases.push((phase, started.elapsed()));
             if !matches!(phase, ExportPhase::AfterAdmission) {
@@ -409,7 +425,9 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
             if supersede {
                 fixture.change(Change::Source);
             }
-            step_worker();
+            let regional_prepared =
+                circled.then(|| journal.token().expect("prepared stock export"));
+            worker_steps = step_worker(regional_prepared);
             phases.push((phase, started.elapsed()));
         };
         let mut control = ExportControl {
@@ -430,7 +448,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         ));
         if observed.write_polled != expect_write {
             eprintln!(
-                "selected export: backend={backend}, circled={circled}, superseded={supersede}, lose_ack={lose_ack}, remaining_at_entry={entry_remaining:?}, report={report:?}, phases (including Worker completion)={phases:?}, elapsed={:?}, destination_polled={}, selection_changed={}, no_send_recorded={:?}",
+                "selected export: backend={backend}, circled={circled}, superseded={supersede}, lose_ack={lose_ack}, remaining_at_entry={entry_remaining:?}, report={report:?}, phases (including Worker completion)={phases:?}, worker_steps={worker_steps:?}, elapsed={:?}, destination_polled={}, selection_changed={}, no_send_recorded={:?}",
                 started.elapsed(), observed.destination_polled, observed.selection_changed, observed.no_send_recorded,
             );
         }
