@@ -500,7 +500,7 @@ fn run_input<E: LLMEngine>(
     )?;
     if let (SourceProof::Regional(region), Some((user, _))) = (&frozen, fresh_capture) {
         ensure!(
-            region.target.introduced_by == user.record_id
+            region.target().introduced_by == user.record_id
                 && user.record_id == stage(fields.operation, "user"),
             "stock region does not belong to the submitted turn"
         );
@@ -635,7 +635,7 @@ fn continue_prepared<E: LLMEngine>(
     if let SourceProof::Regional(proof) = &receiving.source {
         page.document.extractor_revision = format!(
             "region-v1:{}",
-            digest(&serde_json::to_vec(&(&proof.reference, &extractor))?)
+            digest(&serde_json::to_vec(&(proof.reference(), &extractor))?)
         );
     }
     let text_scope = TextScope::Page { page: page_number };
@@ -698,7 +698,7 @@ fn continue_prepared<E: LLMEngine>(
                     store,
                     &token,
                     &prepare,
-                    (&proof.png, now()),
+                    (proof.png(), now()),
                     reads,
                     &mut || {
                         receiving.check_storage_time(NotebookPhase::Publication)?;

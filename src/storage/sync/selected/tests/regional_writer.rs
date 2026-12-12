@@ -247,7 +247,7 @@ fn run_cases(cases: &[Case]) {
             )
         })
         .unwrap();
-        let expected = STANDARD.encode(&proof.png);
+        let expected = STANDARD.encode(proof.png());
         let input = WriterTargetRequest {
             operation: Uuid::new_v4(),
             request: "Make a regional note".into(),
@@ -622,6 +622,7 @@ fn run_cases(cases: &[Case]) {
                 .exhaust_phase_reads_for_test(preference_consumer::NotebookPhase::Publication),
             _ => {}
         }
+        let masks_before = target::geometry::Geometry::mask_derivations_for_test();
         let result = writer::selected::run_target(
             &writer,
             &selection,
@@ -708,11 +709,16 @@ fn run_cases(cases: &[Case]) {
         if matches!(case, Case::Good | Case::Delayed | Case::ReaderCompleted) {
             let report = result.unwrap();
             assert_eq!(report.report.status, writer::Status::Generated, "{case:?}");
+            assert_eq!(
+                target::geometry::Geometry::mask_derivations_for_test() - masks_before,
+                1,
+                "standalone regional Writer derives its mask once"
+            );
             assert_eq!(model.calls.len(), 2);
             assert!(model.calls[0].len() == 1 && model.calls[0][0].ends_with(&expected));
             assert!(model.calls[1].is_empty());
             assert!(generated.unwrap().text.as_ref().unwrap().contains("About:"));
-            assert!(records.iter().any(|r|matches!(r,Record::RegionSource(s) if s.target==input.target&&s.derived.sha256==digest(&proof.png))));
+            assert!(records.iter().any(|r|matches!(r,Record::RegionSource(s) if s.target==input.target&&s.derived.sha256==digest(proof.png()))));
             if case == Case::Delayed {
                 assert_eq!(model.deadlines[0], norm_deadline);
             }

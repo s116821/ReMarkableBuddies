@@ -12,6 +12,12 @@ pub const MAX_PNG_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PIXELS: u64 = 8_000_000;
 pub const RECIPE: &str = "historical-original-mask-v1:image0.25.10/png0.18.1:rgb8-fast-nofilter";
 pub type Point = [u32; 2];
+
+#[cfg(test)]
+thread_local! {
+    static MASK_DERIVATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Geometry {
@@ -53,6 +59,11 @@ fn intersect(a: Point, b: Point, c: Point, d: Point) -> Result<bool> {
         || on_segment(c, d, b)?)
 }
 impl Geometry {
+    #[cfg(test)]
+    pub(crate) fn mask_derivations_for_test() -> usize {
+        MASK_DERIVATIONS.with(std::cell::Cell::get)
+    }
+
     pub fn canonicalize(mut self) -> Result<Self> {
         ensure!(
             !self.components.is_empty() && self.components.len() <= 8,
@@ -225,6 +236,8 @@ impl Geometry {
         progress: &mut dyn FnMut() -> Result<()>,
         record_coverage: bool,
     ) -> Result<(Vec<u8>, Option<String>)> {
+        #[cfg(test)]
+        MASK_DERIVATIONS.with(|count| count.set(count.get() + 1));
         self.validate()?;
         progress()?;
         let [width, height] = dimensions;
