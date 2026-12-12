@@ -748,21 +748,25 @@ fn main() -> Result<()> {
         remarkable_reader_buddy::simulator::run_any_file(&path)?;
         return Ok(());
     }
-    let mut config = Config::load(std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into))?;
+    let config = Config::load(std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into))?;
     use remarkable_reader_buddy::workflow::conversation_dispatch::{Dispatch, RuntimeRoute};
-    let saved_stock_config = if args.stock_notebook_reader {
+    if args.stock_notebook_reader {
         anyhow::ensure!(config.reader_enabled(), "Stock notebook Reader is disabled");
-        let saved = config.clone();
-        // This package selects the stock Reader in memory. The ordinary Store
-        // admission still verifies the existing source family and sync mode.
-        config.reader.selection = None;
-        if config.memory.selection.take().is_some() {
-            config.memory.enabled = false;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if config.reader.selection.is_some() {
+            return remarkable_reader_buddy::reader_runtime::run_installed_selected_stock(
+                config,
+                || {
+                    let mut logger =
+                        logging(args.log_level, std::env::var("RUST_LOG").ok().as_deref());
+                    logger
+                        .filter_module("ureq", log::LevelFilter::Off)
+                        .filter_module("ureq_proto", log::LevelFilter::Off)
+                        .init();
+                },
+            );
         }
-        Some(saved)
-    } else {
-        None
-    };
+    }
     let route = RuntimeRoute::for_config(&config);
     anyhow::ensure!(
         route.admits_startup(&config),
@@ -842,7 +846,7 @@ fn main() -> Result<()> {
             )?),
         ),
     };
-    store.snapshot_config(saved_stock_config.as_ref().unwrap_or(&config))?;
+    store.snapshot_config(&config)?;
     files::atomic_json(
         &store.paths.data.join("effective-config.json"),
         &effective.sources,

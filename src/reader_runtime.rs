@@ -541,6 +541,41 @@ pub fn run_installed_selected(
     Ok(true)
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub fn run_installed_selected_stock(
+    config: Config,
+    initialize_logging: impl FnOnce(),
+) -> Result<()> {
+    use crate::{
+        storage::sync::selected::ReaderPreferences,
+        workflow::resident_supervisor::health::NotificationEnvironment,
+    };
+    use std::time::Instant;
+
+    let scope = config
+        .reader
+        .selection
+        .as_ref()
+        .context("selected stock Reader scope absent")?;
+    let config_path = config
+        .saved_path()
+        .context("selected stock Reader configuration absent")?;
+    initialize_logging();
+    let store = Arc::new(Store::open_selected_target_preparation(&config)?);
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let (policy, token) = ReaderPreferences::open(
+        store.clone(),
+        config_path.to_owned(),
+        &reader,
+        Instant::now(),
+    )?;
+    let (store, reader, policy, token) = policy.promote_targets(store, reader, token)?;
+    let health = NotificationEnvironment::capture()
+        .connect()?
+        .context("selected stock Reader service health unavailable")?;
+    crate::workflow::run_selected_stock_reader(store, reader, config_path, health, policy, token)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InspectInput {

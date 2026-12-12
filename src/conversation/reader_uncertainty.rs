@@ -382,7 +382,7 @@ fn installed_reader_output(
         && head.actor_id == local_actor
         && expected.is_none_or(|expected| binding.receipt == *expected)
         && binding.receipt.acquisition.is_inserted()
-        && binding.receipt.evidence_origin == "installed-native-guarded-v1"
+        && settlement::installed_reader_origin(&binding.receipt.evidence_origin)
         && intent.conversation == binding.conversation
         && intent.source == binding.receipt.source
         && intent.media.is_empty()

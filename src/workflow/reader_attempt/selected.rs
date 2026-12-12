@@ -191,6 +191,8 @@ pub(in crate::workflow) struct Selected {
     model_stage: std::cell::Cell<u8>,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     bound_question: Option<String>,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    stock: bool,
     #[cfg(any(target_os = "linux", test))]
     handwriting: Option<crate::handwriting::ConfirmedContext>,
     #[cfg(target_os = "linux")]
@@ -255,6 +257,8 @@ impl Selected {
             model_stage: std::cell::Cell::new(0),
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             bound_question: None,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            stock: false,
             #[cfg(any(target_os = "linux", test))]
             handwriting: None,
             #[cfg(target_os = "linux")]
@@ -578,8 +582,44 @@ impl Selected {
             acknowledgment,
             policy,
             phase,
-            |_, _| Ok(()),
+            |_, source| {
+                anyhow::ensure!(
+                    matches!(source, Record::ResidentCapture(_)),
+                    "selected Reader Prepared resident source differs"
+                );
+                Ok(())
+            },
         )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn new_stock(
+        ledger: &Ledger,
+        workflow: &super::super::Workflow,
+        token: SelectionToken,
+        acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
+        policy: ReaderPreferences,
+        png_sha256: &str,
+    ) -> Result<(Self, Turn)> {
+        let (mut selected, turn) = Self::new_resident_with_source(
+            ledger,
+            workflow,
+            token,
+            acknowledgment,
+            policy,
+            ReaderPhase::Acquisition,
+            |_, source| {
+                anyhow::ensure!(
+                    matches!(source, Record::Source(image)
+                        if image.observation.evidence_procedure == crate::device::stock_reader::PROCEDURE
+                            && image.image.sha256 == png_sha256),
+                    "selected Reader Prepared stock source differs"
+                );
+                Ok(())
+            },
+        )?;
+        selected.stock = true;
+        Ok((selected, turn))
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -590,7 +630,7 @@ impl Selected {
         acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
         policy: ReaderPreferences,
         phase: ReaderPhase,
-        capture_selected: impl FnOnce(&IntentRecordRef, &ResidentCaptureHistory) -> Result<()>,
+        capture_selected: impl FnOnce(&IntentRecordRef, &Record) -> Result<()>,
     ) -> Result<(Self, Turn)> {
         let mut selected = Self::input(
             ledger,
@@ -619,12 +659,10 @@ impl Selected {
                     == acknowledgment.capture,
                 "selected Reader Prepared source differs"
             );
-            let Record::ResidentCapture(capture) =
-                projection.exact_reference(&acknowledgment.capture)?
-            else {
-                anyhow::bail!("selected Reader Prepared source differs");
-            };
-            capture_selected(&acknowledgment.capture, capture)?;
+            capture_selected(
+                &acknowledgment.capture,
+                projection.exact_reference(&acknowledgment.capture)?,
+            )?;
             let turn = selected.project_user(&projection)?;
             Self::require_prepared(&turn, selected.capture)?;
             Ok(turn)
@@ -659,6 +697,9 @@ impl Selected {
             policy,
             ReaderPhase::Acquisition,
             |reference, capture| {
+                let Record::ResidentCapture(capture) = capture else {
+                    anyhow::bail!("selected Reader Prepared resident source differs");
+                };
                 anyhow::ensure!(
                     capture.before.document == key.document
                         && capture.after.document == key.document
@@ -1006,6 +1047,17 @@ impl Selected {
         progress: &mut dyn FnMut() -> Result<()>,
         memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
     ) -> Result<String> {
+        self.execute_model_with_guard(engine, progress, memory, &mut || Ok(()))
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(in crate::workflow) fn execute_model_with_guard(
+        &self,
+        engine: &mut dyn crate::LLMEngine,
+        progress: &mut dyn FnMut() -> Result<()>,
+        memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
+        check_handoff: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<String> {
         #[cfg(target_os = "linux")]
         anyhow::ensure!(
             self.research.is_none(),
@@ -1041,6 +1093,7 @@ impl Selected {
                         std::time::Instant::now() < policy.deadline(),
                         "Reader request expired"
                     );
+                    check_handoff()?;
                     policy.start_model_wait()?;
                     submit()?;
                     submitted = true;
@@ -1395,6 +1448,7 @@ impl Selected {
             let verified = verified || research_intent.is_some();
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let verified = verified
+                || (!generated && self.stock && self.model_stage.get() == 1)
                 || self.bound_question.as_ref().is_some_and(|question| {
                     if generated {
                         self.interpretation.is_some() && self.model_stage.get() == 1

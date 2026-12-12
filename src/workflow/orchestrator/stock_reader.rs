@@ -34,6 +34,9 @@ use std::{
 
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
+mod selected;
+pub(crate) use selected::run_selected_stock_reader;
+
 impl<M: LLMEngine> Orchestrator<M> {
     /// Dedicated stock package entry. Native payloads and their profile are separate.
     pub fn run_stock_notebook_reader(&mut self, config: &Config) -> Result<()> {

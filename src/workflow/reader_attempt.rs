@@ -257,6 +257,27 @@ impl Attempt {
         Ok(Self::selected_input(workflow, selected, user, capture))
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn prepare_stock(
+        ledger: &Ledger,
+        workflow: &super::Workflow,
+        token: crate::storage::selection::SelectionToken,
+        acknowledgment: crate::conversation::selected_reader_prepare::ResidentPreparedAcknowledgment,
+        policy: crate::storage::sync::selected::ReaderPreferences,
+        png_sha256: &str,
+    ) -> Result<Self> {
+        let capture = acknowledgment.capture.record_id;
+        let (selected, user) = selected::Selected::new_stock(
+            ledger,
+            workflow,
+            token,
+            acknowledgment,
+            policy,
+            png_sha256,
+        )?;
+        Ok(Self::selected_input(workflow, selected, user, capture))
+    }
+
     #[cfg(target_os = "linux")]
     #[allow(dead_code)]
     pub(super) fn prepare_researched_resident(

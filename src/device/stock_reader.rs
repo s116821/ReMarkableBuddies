@@ -24,8 +24,9 @@ use std::{
 const ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const SETTINGS: &str = "/home/root/.config/remarkable/xochitl.conf";
 const SCENE_LIMIT: usize = 16 * 1024 * 1024;
-pub(crate) const PROCEDURE: &str = "rm2-3.29-stock-saved-notebook-v1";
-pub(crate) const SAVE_PROCEDURE: &str = "rm2-3.29-stock-exact-scene-readback-v1";
+pub(crate) use crate::conversation::{
+    STOCK_READER_ORIGIN as PROCEDURE, STOCK_READER_READBACK as SAVE_PROCEDURE,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Selection {
@@ -201,6 +202,28 @@ impl Notebook {
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
+        self.open_admitted(
+            captured,
+            input,
+            data,
+            target,
+            deadline,
+            progress,
+            &mut |_| Ok(()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_admitted(
+        &self,
+        captured: &CapturedSource,
+        input: RequestInput,
+        data: &Path,
+        target: Option<SdkUuid>,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+        before_handoff: &mut dyn FnMut(Uuid) -> Result<()>,
+    ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
         let mut input = input;
         let source = &captured.selection;
         progress()?;
@@ -226,6 +249,7 @@ impl Notebook {
                     .any(|pair| pair == [source.facts.page().page, target]),
                 "Bound page is not the immediate successor"
             );
+            before_handoff(Uuid::new_v4())?;
             stock_notebook::swipe(&mut input, LogicalDirection::Next, deadline, None, progress)?;
             stock_notebook::wait_for_adjacent_selection(
                 &source.facts,
@@ -262,6 +286,7 @@ impl Notebook {
                 deadline,
                 &mut observe,
                 |input, observation, claim| {
+                    before_handoff(operation)?;
                     stock_notebook::swipe(
                         input,
                         LogicalDirection::Next,

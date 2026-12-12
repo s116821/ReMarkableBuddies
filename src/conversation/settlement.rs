@@ -44,14 +44,39 @@ pub enum IntentUncertainty {
 }
 pub(super) const INSTALLED_FIRST_READER_READBACK: &str =
     "installed-quiet-fresh-scene-exact-readback-v1";
+pub(crate) const STOCK_READER_ORIGIN: &str = "rm2-3.29-stock-saved-notebook-v1";
+pub(crate) const STOCK_READER_READBACK: &str = "rm2-3.29-stock-exact-scene-readback-v1";
+
+pub(super) fn installed_reader_origin(origin: &str) -> bool {
+    matches!(origin, "installed-native-guarded-v1" | STOCK_READER_ORIGIN)
+}
+
+fn installed_reader_readback(procedure: &str) -> bool {
+    matches!(
+        procedure,
+        INSTALLED_FIRST_READER_READBACK | STOCK_READER_READBACK
+    )
+}
 
 pub(super) fn matches_installed_first_readback(
     binding: &BindingReceipt,
     saved: &SourceObservation,
 ) -> bool {
+    let procedure_matches = match binding.evidence_origin.as_str() {
+        "installed-native-guarded-v1" => {
+            saved.evidence_procedure == INSTALLED_FIRST_READER_READBACK
+        }
+        STOCK_READER_ORIGIN => {
+            saved.evidence_procedure == STOCK_READER_READBACK
+                && saved.order_revision.as_deref().is_some_and(|revision| {
+                    serde_json::to_vec(&binding.observed_order)
+                        .is_ok_and(|order| digest(&order) == revision)
+                })
+        }
+        _ => false,
+    };
     binding.acquisition.is_inserted()
-        && binding.evidence_origin == "installed-native-guarded-v1"
-        && saved.evidence_procedure == INSTALLED_FIRST_READER_READBACK
+        && procedure_matches
         && saved.document == binding.observed_document
         && saved.page == binding.observed_page
         && saved.session == binding.source.session
@@ -74,7 +99,7 @@ pub(super) fn installed_first_reader_settled(
     let Some(settlement) = outcome
         .settlement
         .as_ref()
-        .filter(|settlement| settlement.procedure == INSTALLED_FIRST_READER_READBACK)
+        .filter(|settlement| installed_reader_readback(&settlement.procedure))
     else {
         return Ok(false);
     };
@@ -91,7 +116,7 @@ pub(super) fn installed_first_reader_settled(
     ensure!(
         head.actor_id == store.actor_id
             && settlement.state == IntentSettlementState::VerifiedSubmitted
-            && settlement.origin == "installed-native-guarded-v1"
+            && installed_reader_origin(&settlement.origin)
             && outcome.outcome == Outcome::Completed
             && outcome.reason == AttemptReason::OutputPending
             && outcome.id == pending::pending_id(intent.operation)
@@ -131,7 +156,8 @@ pub(super) fn installed_first_reader_settled(
             && previous.outcome == Outcome::ReconcileRequired
             && completed.outcome == Outcome::Completed
             && evidence.native_operation == intent.operation
-            && evidence.procedure == INSTALLED_FIRST_READER_READBACK
+            && settlement.origin == binding.receipt.evidence_origin
+            && evidence.procedure == settlement.procedure
             && matches_installed_first_readback(&binding.receipt, &evidence.observation),
         "installed Reader completion differs from its write"
     );

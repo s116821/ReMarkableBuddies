@@ -268,6 +268,7 @@ impl Pending {
                 "selected Reader saved text differs from its original output"
             );
             let operation = Uuid::new_v4();
+            let completed_procedure = observation.evidence_procedure.clone();
             let mut turn = turn.clone();
             turn.completion = Some(CompletionEvidence {
                 native_operation: intent.operation,
@@ -293,7 +294,7 @@ impl Pending {
                     original_operation: intent.operation,
                     state: IntentSettlementState::VerifiedSubmitted,
                     reason: AttemptReason::OutputPending,
-                    procedure: settlement::INSTALLED_FIRST_READER_READBACK.into(),
+                    procedure: completed_procedure,
                     origin: binding.receipt.evidence_origin.clone(),
                     evidence: vec![self.binding.clone(), pending::pin(&completed)?],
                     media: vec![],
