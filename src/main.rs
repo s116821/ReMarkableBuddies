@@ -750,29 +750,25 @@ fn main() -> Result<()> {
     }
     let config = Config::load(std::env::var_os("REMARKABLE_BUDDIES_CONFIG").map(Into::into))?;
     use remarkable_reader_buddy::workflow::conversation_dispatch::{Dispatch, RuntimeRoute};
-    if args.stock_notebook_reader {
-        anyhow::ensure!(config.reader_enabled(), "Stock notebook Reader is disabled");
-        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        if config.reader.selection.is_some() {
-            return remarkable_reader_buddy::reader_runtime::run_installed_selected_stock(
-                config,
-                notification_environment,
-                || {
-                    let mut logger =
-                        logging(args.log_level, std::env::var("RUST_LOG").ok().as_deref());
-                    logger
-                        .filter_module("ureq", log::LevelFilter::Off)
-                        .filter_module("ureq_proto", log::LevelFilter::Off)
-                        .init();
-                },
-            );
-        }
-    }
     let route = RuntimeRoute::for_config(&config);
     anyhow::ensure!(
         route.admits_startup(&config),
         "Reader is disabled in saved settings and no Writer route is available"
     );
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    if args.stock_notebook_reader && config.reader.selection.is_some() {
+        return remarkable_reader_buddy::reader_runtime::run_installed_selected_stock(
+            config,
+            notification_environment,
+            || {
+                let mut logger = logging(args.log_level, std::env::var("RUST_LOG").ok().as_deref());
+                logger
+                    .filter_module("ureq", log::LevelFilter::Off)
+                    .filter_module("ureq_proto", log::LevelFilter::Off)
+                    .init();
+            },
+        );
+    }
     if config.reader_enabled() && config.reader.selection.is_none() {
         remarkable_reader_buddy::memory::context::admit_ordinary(&config.memory)?;
     }
@@ -795,9 +791,10 @@ fn main() -> Result<()> {
         )?
     };
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    let installed_writer = resident_selection
-        .as_ref()
-        .is_some_and(|selection| selection.has_installed_output());
+    let installed_writer = args.stock_notebook_reader
+        || resident_selection
+            .as_ref()
+            .is_some_and(|selection| selection.has_installed_output());
     #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
     let installed_writer = false;
     anyhow::ensure!(

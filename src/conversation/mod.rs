@@ -2003,14 +2003,21 @@ impl Ledger {
                     && original.text == turn.text
                     && matches!(original.outcome, Outcome::Prepared | Outcome::Interpreted)
                     && turn.outcome == Outcome::Failed
-                    && matches!(
-                        reason,
+                    && match reason {
+                        Some(AttemptReason::ReaderDisabled) => {
+                            original.outcome == Outcome::Interpreted
+                                && original
+                                    .text
+                                    .as_deref()
+                                    .is_some_and(|text| !text.trim().is_empty())
+                        }
                         Some(
                             AttemptReason::UnclearRequest
-                                | AttemptReason::RequestFailed
-                                | AttemptReason::ProviderFailure
-                        )
-                    )
+                            | AttemptReason::RequestFailed
+                            | AttemptReason::ProviderFailure,
+                        ) => true,
+                        _ => false,
+                    }
             } else if local_reader_failure {
                 interpreted_reader_terminal
             } else {
