@@ -947,7 +947,8 @@ ANSWER: Deferred",
                 Instant::now(),
                 setup.f.binding.clone(),
                 |_| panic!("stock Reader requires no fixture transport"),
-            )?;
+            )
+            .context("admit stock fixture preferences")?;
             crate::workflow::run_selected_stock_fixture(
                 setup.reader.clone(),
                 policy,
@@ -961,7 +962,8 @@ ANSWER: Deferred",
         if researches && !revoke {
             for question in PRIOR {
                 let mut prior = Model::new(Arc::new(Mutex::new(vec![])), question, true, false);
-                run(&mut prior, &mut || Ok(()))?;
+                run(&mut prior, &mut || Ok(()))
+                    .with_context(|| format!("seed historical stock question: {question}"))?;
             }
             assert_eq!(
                 setup
@@ -1003,7 +1005,13 @@ ANSWER: Deferred",
                 if binding.receipt.observed_page == target && binding.receipt.source.page == source)));
             Ok(())
         };
-        let result = run(&mut model, &mut confirm_opened);
+        let result = run(&mut model, &mut confirm_opened).with_context(|| {
+            format!(
+                "stock fixture research case disabled={disabled}, opt_out={opt_out}, revoke={revoke} after {} model handoffs and {} lookup constructions",
+                model.handoffs,
+                search.constructions(),
+            )
+        });
         if revoke {
             assert!(
                 result.is_err(),
