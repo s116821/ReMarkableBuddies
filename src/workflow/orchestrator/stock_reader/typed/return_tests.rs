@@ -2,7 +2,11 @@ use super::{
     digest, format_answer_after_question, format_question, native_text, read_revision_at,
     return_question_position, Result, Uuid,
 };
-use std::{fs, os::unix::fs::MetadataExt};
+use std::{
+    fs,
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+};
 
 #[test]
 fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -> Result<()> {
@@ -38,11 +42,16 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     assert!(return_question_position(&previous, "Double that").is_err());
 
     let directory = std::env::temp_dir().join(format!("stock-typed-return-{}", Uuid::new_v4()));
-    fs::create_dir(&directory)?;
+    fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let path = directory.join("answer.rm");
     let result = (|| -> Result<()> {
         let saved = scene(&format!("{prefix}{tail}{history}"));
-        fs::write(&path, &saved)?;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(&saved)?;
         let metadata = fs::metadata(&path)?;
         let owner = (metadata.uid(), metadata.gid());
         let baseline = digest(&original);
