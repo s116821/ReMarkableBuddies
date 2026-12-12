@@ -92,11 +92,29 @@ impl<M: LLMEngine> Orchestrator<M> {
             require_target(&mut self.workflow, notebook, &source, &mut input)?;
             return Ok(());
         }
-        let opened =
-            self.open_stock_conversation(notebook, (&source, scene.as_deref()), input, deadline)?;
-        if !opened.inserted {
+        let (opened, layout) = open_blank_with_output(
+            &source,
+            input,
+            |input| {
+                StockWrite::prepare_at(
+                    notebook.scene_path(&source)?,
+                    input,
+                    true,
+                    ResidentOutputText::Plain(""),
+                )
+            },
+            |input| {
+                self.open_stock_conversation(notebook, (&source, scene.as_deref()), input, deadline)
+            },
+        )?;
+        let Some((mut output, text)) = layout else {
+            ensure!(!opened.inserted, "Unexpected blank conversation insertion");
             return Ok(());
-        }
+        };
+        ensure!(
+            opened.inserted,
+            "Blank conversation destination was not newly inserted"
+        );
         let OpenedStockConversation {
             mut input,
             selection,
@@ -113,8 +131,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             target.previous()?.is_none(),
             "New stock conversation page is occupied"
         );
-        let (mut output, text) =
-            StockWrite::prepare_reader(&target, &mut input, true, ResidentOutputText::Plain(""))?;
+        let path = notebook.scene_path(&selection)?;
+        output.watch.select_created_sibling(&path)?;
+        output.path = path;
         let end = deadline.min(Instant::now() + SAVE_BUDGET);
         output.write(
             &mut self.workflow,
@@ -720,6 +739,20 @@ struct OpenedStockConversation {
     source: SourceObservation,
 }
 
+/// An existing neighbor needs navigation only. For an append, acquire the
+/// output devices first so a setup failure leaves the source ready for retry.
+fn open_blank_with_output<O, W>(
+    source: &Selection,
+    mut input: RequestInput,
+    prepare: impl FnOnce(&mut RequestInput) -> Result<W>,
+    open: impl FnOnce(RequestInput) -> Result<O>,
+) -> Result<(O, Option<W>)> {
+    let output = (source.facts.order().last() == Some(&source.facts.page().page))
+        .then(|| prepare(&mut input))
+        .transpose()?;
+    Ok((open(input)?, output))
+}
+
 fn stock_binding(
     ledger: &Ledger,
     document: Uuid,
@@ -916,11 +949,24 @@ impl StockWrite {
         new: bool,
         reader: ResidentOutputText<'_>,
     ) -> Result<(Self, String)> {
-        let keyboard = Keyboard::new(false, true);
+        Self::prepare_at(
+            target.notebook.scene_path(target.opened)?,
+            input,
+            new,
+            reader,
+        )
+    }
+
+    fn prepare_at(
+        path: PathBuf,
+        input: &mut RequestInput,
+        new: bool,
+        reader: ResidentOutputText<'_>,
+    ) -> Result<(Self, String)> {
+        let keyboard = Keyboard::try_new(false, true)?;
         let text = unified_stock_reader_text(new, reader, |text| {
             text.chars().count() <= KEYBOARD_MAX_CHARACTERS && keyboard.supports_text(text)
         });
-        let path = target.notebook.scene_path(target.opened)?;
         let watch = SceneEvents::new(path.clone())?;
         let mut output = Self {
             keyboard,
@@ -1182,6 +1228,55 @@ fn write_stock(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blank_preset_can_retry_after_keyboard_setup_refuses_before_append() -> Result<()> {
+        use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+        use std::cell::Cell;
+        let page = |n| PageUuid::parse(&Uuid::from_u128(n).to_string()).unwrap();
+        let origin = PageKey {
+            document: page(1),
+            page: page(2),
+        };
+        let selection = |order| -> Result<Selection> {
+            Ok(Selection {
+                facts: ReaderFacts::new(origin, order).map_err(|err| anyhow::anyhow!("{err:?}"))?,
+                session: "session".into(),
+                visit: "visit".into(),
+                template: "Blank".into(),
+            })
+        };
+        let source = selection(vec![origin.page])?;
+        let appends = Cell::new(0);
+        let fresh_input = || RequestInput::scripted(Vec::new());
+        let append = |_| {
+            appends.set(appends.get() + 1);
+            Ok(())
+        };
+        let rejected = open_blank_with_output(
+            &source,
+            fresh_input(),
+            |_| -> Result<()> { anyhow::bail!("virtual keyboard unavailable") },
+            append,
+        );
+        assert!(
+            matches!(rejected, Err(error) if error.to_string() == "virtual keyboard unavailable")
+        );
+        assert_eq!(appends.get(), 0);
+        let (_, keyboard) = open_blank_with_output(&source, fresh_input(), |_| Ok(true), append)?;
+        assert_eq!(keyboard, Some(true));
+        assert_eq!(appends.get(), 1);
+
+        let existing = selection(vec![origin.page, page(3)])?;
+        let (_, keyboard) = open_blank_with_output(
+            &existing,
+            fresh_input(),
+            |_| -> Result<()> { anyhow::bail!("existing conversation requested a keyboard") },
+            |_| Ok(()),
+        )?;
+        assert_eq!(keyboard, None);
+        Ok(())
+    }
 
     #[test]
     fn stock_blank_opening_binds_an_empty_conversation_and_leaves_existing_turns() -> Result<()> {
