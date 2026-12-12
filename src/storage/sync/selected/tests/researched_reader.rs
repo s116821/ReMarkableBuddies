@@ -93,6 +93,143 @@ fn stock_fixture_binding(
 
 #[cfg(feature = "installed-resident-output")]
 #[test]
+fn selected_stock_reader_retains_the_marked_region_on_reopen() -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    const QUESTION: &str = "G? unc. here";
+
+    #[derive(Default)]
+    struct Marked {
+        handoffs: usize,
+        overview: Option<String>,
+    }
+
+    impl LLMEngine for Marked {
+        fn add_text_content(&mut self, _: &str) {}
+        fn add_image_content(&mut self, image: &str) {
+            if self.overview.is_none() {
+                self.overview = Some(image.to_owned());
+            }
+        }
+        fn clear_content(&mut self) {}
+        fn execute(&mut self) -> Result<String> {
+            panic!("selected marked request bypassed its guard");
+        }
+        fn guarded_timeout(&self) -> Option<Duration> {
+            Some(Duration::from_secs(1))
+        }
+        fn execute_with_handoff(
+            &mut self,
+            progress: &mut dyn FnMut() -> Result<()>,
+            handoff: &mut ModelHandoff<'_>,
+        ) -> Result<String> {
+            progress()?;
+            handoff(&mut || {
+                self.handoffs += 1;
+                assert_eq!(
+                    self.handoffs, 1,
+                    "marked-only question called the answer model"
+                );
+                assert!(self.overview.is_some());
+                Ok(())
+            })?;
+            Ok(format!("QUESTION: {QUESTION}\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\n---\nANSWER: NONE"))
+        }
+    }
+
+    let setup = Setup::new(MemoryMode::Off, true, false);
+    let f = &setup.f;
+    let paths = f.a.paths.clone();
+    let scope = setup.reader.scope().clone();
+    let document = f.document;
+    let source = Uuid::new_v4();
+    let conversation = Uuid::new_v4();
+    let receipt = stock_fixture_binding(document, source, Uuid::new_v4(), conversation)?;
+    let (policy, token) = ReaderPreferences::from_binding(
+        f.a.clone(),
+        setup.path.clone(),
+        &setup.reader,
+        std::time::Instant::now(),
+        f.binding.clone(),
+        |_| panic!("stock marked Reader fixture requires no activation transport"),
+    )?;
+    let mut model = Marked::default();
+    crate::workflow::run_selected_stock_fixture(
+        setup.reader.clone(),
+        policy,
+        token,
+        receipt,
+        &mut model,
+        &mut || Ok(()),
+        false,
+    )?;
+    assert_eq!(model.handoffs, 1);
+    let sent_overview = STANDARD.decode(model.overview.context("model overview missing")?)?;
+
+    let Setup { f, reader, .. } = setup;
+    let CorrectionFixture { a, storage, .. } = f;
+    drop((a, reader));
+    let store = Store::open(paths)?;
+    let snapshot = store
+        .selected_snapshot(&scope, MAX_ITEMS)?
+        .context("stock history missing")?;
+    let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+    let records = projection.inspect(conversation)?;
+    let user = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.outcome == Outcome::Interpreted => Some(turn),
+            _ => None,
+        })
+        .context("stock interpreted question missing")?;
+    assert_eq!(user.text.as_deref(), Some(QUESTION));
+    let capture = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Source(capture) if user.sources == [capture.id] => Some(capture),
+            _ => None,
+        })
+        .context("stock captured page missing")?;
+    let mark = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Receipt(receipt) => receipt.marked_question.as_deref(),
+            _ => None,
+        })
+        .context("stock marked region missing")?;
+    let mark = serde_json::to_value(mark)?;
+    assert_eq!(mark["region"], json!([12, 24, 48, 16]));
+    assert_eq!(mark["source"]["document"], json!(document));
+    assert_eq!(mark["source"]["page"], json!(source));
+    assert_eq!(mark["capture"]["record"], json!(capture.id));
+    assert_eq!(mark["interpreted_turn"]["record"], json!(user.id));
+    let overview: crate::storage::Media = serde_json::from_value(mark["overview"].clone())?;
+    assert_ne!(overview.sha256, capture.image.sha256);
+    let read_image = |media: &crate::storage::Media| {
+        store.read_object(&crate::storage::ObjectRef {
+            sha256: media.sha256.clone(),
+            bytes: media.bytes,
+        })
+    };
+    let archived_overview = read_image(&overview)?;
+    assert_eq!(archived_overview, sent_overview);
+    let overview = image::load_from_memory(&archived_overview)?;
+    assert_eq!([overview.width(), overview.height()], [768, 1024]);
+
+    let original = image::load_from_memory(&read_image(&capture.image)?)?.into_rgba8();
+    let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    let expected =
+        crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
+    ensure!(
+        original == expected,
+        "original stock capture or ink changed"
+    );
+    drop((store, storage));
+    Ok(())
+}
+
+#[cfg(feature = "installed-resident-output")]
+#[test]
 fn selected_stock_reader_uses_only_other_confirmed_handwriting_examples() -> Result<()> {
     use super::corrections::{confirm, observed, png};
     use crate::{

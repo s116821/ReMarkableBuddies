@@ -43,7 +43,7 @@ pub(crate) use selected_writer::selected_stock_page_number;
 pub(crate) mod shared;
 pub use selected_reader_write::{
     SelectedReaderAcknowledgment, SelectedReaderPublication, SelectedReaderText,
-    SelectedReaderWrite,
+    SelectedReaderWrite, StockMarkedOverview,
 };
 pub use selected_writer::*;
 #[cfg(test)]
@@ -478,7 +478,12 @@ impl Ledger {
                 .admitted_intent
                 .as_ref()
                 .map(|i| i.media.clone())
-                .unwrap_or_default(),
+                .unwrap_or_else(|| {
+                    marked_question::selected_overview_media(receipt)
+                        .cloned()
+                        .into_iter()
+                        .collect()
+                }),
             Record::OutcomeFact(fact) => fact
                 .settlement
                 .as_ref()

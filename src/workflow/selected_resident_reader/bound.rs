@@ -30,14 +30,14 @@ pub(in crate::workflow) struct BoundReading {
 
 pub(in crate::workflow) enum BoundAnalysis {
     Answer(AnalysisResult),
-    MarkedOnly(String),
+    MarkedOnly { question: String, region: [i32; 4] },
 }
 
 impl BoundAnalysis {
     pub(in crate::workflow) fn question(&self) -> &str {
         match self {
             Self::Answer(result) => &result.question,
-            Self::MarkedOnly(question) => question,
+            Self::MarkedOnly { question, .. } => question,
         }
     }
 }

@@ -618,7 +618,7 @@ fn answer<M: LLMEngine>(
     } = display;
     let (reading, intent) = match interpretation {
         StockRecognition::Read(BoundAnalysis::Answer(reading), intent) => (reading, intent),
-        StockRecognition::Read(BoundAnalysis::MarkedOnly(_), _) => {
+        StockRecognition::Read(BoundAnalysis::MarkedOnly { .. }, _) => {
             let failure = attempt
                 .selected_first_answer()?
                 .retain_first_request_failure(&opened.binding, AttemptReason::UnclearRequest)?;
@@ -869,7 +869,20 @@ fn recognize_for_display<M: LLMEngine>(
     engine.clear_content();
     match response.and_then(|raw| stock_interpretation::<M>(&raw)) {
         Ok((interpretation, intent)) => {
-            attempt.interpret_with_selection(ledger, interpretation.question(), None)?;
+            match &interpretation {
+                BoundAnalysis::Answer(reading) => {
+                    attempt.interpret_with_selection(ledger, &reading.question, None)?;
+                }
+                BoundAnalysis::MarkedOnly { question, region } => {
+                    let overview = images
+                        .first()
+                        .context("stock recognition overview absent")?;
+                    let overview = crate::conversation::StockMarkedOverview::from_png(
+                        STANDARD.decode(overview)?,
+                    )?;
+                    attempt.interpret_selected_marked(question, *region, Some(overview))?;
+                }
+            }
             Ok(StockRecognition::Read(interpretation, intent))
         }
         Err(error) => {
@@ -1397,8 +1410,12 @@ pub(crate) fn run_selected_stock_fixture(
             assert!(failure.question.is_none());
             return Ok(());
         }
-        StockRecognition::Read(BoundAnalysis::MarkedOnly(_), _) => {
-            anyhow::bail!("fixture did not recognize a question with a target")
+        StockRecognition::Read(BoundAnalysis::MarkedOnly { question, .. }, _) => {
+            let failure = attempt
+                .selected_first_answer()?
+                .retain_first_request_failure(&binding, AttemptReason::UnclearRequest)?;
+            assert_eq!(failure.question.as_deref(), Some(question.as_str()));
+            return Ok(());
         }
     };
     if stage_reused {

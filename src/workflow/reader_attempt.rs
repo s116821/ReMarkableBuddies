@@ -911,6 +911,21 @@ impl Attempt {
         self.interpret_with_selection(ledger, text, None)
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn interpret_selected_marked(
+        &mut self,
+        text: &str,
+        region: [i32; 4],
+        stock_overview: Option<crate::conversation::StockMarkedOverview>,
+    ) -> Result<()> {
+        let selected = self
+            .selected
+            .as_mut()
+            .context("selected Reader attempt absent")?;
+        self.user = selected.write_marked(text, region, stock_overview)?.written;
+        Ok(())
+    }
+
     pub(super) fn interpret_with_selection(
         &mut self,
         ledger: &Ledger,
