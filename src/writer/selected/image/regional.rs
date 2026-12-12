@@ -151,9 +151,6 @@ impl<'a> Input<'a> {
     }
 }
 impl SourceProof {
-    pub fn regional(&self) -> bool {
-        matches!(self, Self::Regional(_))
-    }
     pub fn document(&self) -> Uuid {
         match self {
             Self::Capture { document, .. } => *document,

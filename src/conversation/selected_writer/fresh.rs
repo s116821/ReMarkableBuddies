@@ -116,13 +116,25 @@ impl SelectedAdmission {
         let Record::Turn(user) = current(&p, &prepared.user)? else {
             bail!("fresh interpretation user variant")
         };
+        let source = current(&p, &prepared.capture)?;
+        validate_fresh_region_capture(&p, user, source)?;
+        let original = match source {
+            Record::ResidentCapture(_) => user.outcome == Outcome::Prepared && user.text.is_none(),
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            Record::Source(_) => {
+                user.outcome == Outcome::Interpreted
+                    && user.text.as_deref() == Some(request.text.as_str())
+                    && matches!(candidate.understanding, target::Understanding::Interpreted)
+            }
+            _ => false,
+        };
         ensure!(
             user.mode == Mode::Writer
                 && user.role == Role::User
-                && user.outcome == Outcome::Prepared
-                && user.text.is_none()
+                && original
+                && user.conversation == root.id
+                && user.id == crate::writer::stage(user.exchange, "user")
                 && user.sources == vec![prepared.capture.record_id]
-                && user.sequence == 0
                 && request.operation
                     == crate::writer::stage(user.exchange, "target-interpretation")
                 && request.updated_ms >= root.updated_ms

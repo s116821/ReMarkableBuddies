@@ -460,8 +460,14 @@ fn receive<M: LLMEngine>(
             Ok(submission::Routed::Note {
                 request,
                 guidance,
-                action: submission::NoteAction::Page { export: None },
+                action:
+                    action @ (submission::NoteAction::Page { export: None }
+                    | submission::NoteAction::Circled { export: None, .. }),
             }) => {
+                let outline = match action {
+                    submission::NoteAction::Circled { target, .. } => Some(target),
+                    _ => None,
+                };
                 return writer::draft(
                     workflow,
                     ledger,
@@ -473,8 +479,7 @@ fn receive<M: LLMEngine>(
                     (&observation, png, captured.selection.order()),
                     engine,
                     model,
-                    request,
-                    guidance,
+                    (request, guidance, outline),
                     handwriting.as_ref(),
                 );
             }

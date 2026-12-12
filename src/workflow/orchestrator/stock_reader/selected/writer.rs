@@ -1,12 +1,15 @@
-//! Current-page drafts from the selected stock notebook's original saved capture.
+//! Drafts from the selected stock notebook's original saved capture.
 use super::*;
 use crate::{
     conversation::{
-        selected_stock_page_number, Mode, SelectedDomainProjection, SelectedWriterImage,
-        SelectedWriterPublication,
+        selected_stock_page_number, target::Candidate, Mode, SelectedDomainProjection,
+        SelectedReaderText, SelectedReaderWrite, SelectedWriterImage, SelectedWriterPublication,
     },
     storage::sync::selected::NotebookPhase,
-    writer::selected::{run_fresh_capture, Selection as WriterSelection, WriterImageRequest},
+    writer::selected::{
+        run_fresh_capture, run_fresh_stock_target, Selection as WriterSelection,
+        WriterImageRequest, WriterTargetRequest,
+    },
 };
 use std::cell::{Cell, RefCell};
 
@@ -122,13 +125,25 @@ pub(super) fn draft(
     (observation, png, order): (&SourceObservation, Vec<u8>, Vec<Uuid>),
     engine: &mut impl LLMEngine,
     model: &str,
-    request: String,
-    guidance: Option<String>,
+    (request, guidance, outline): (String, Option<String>, Option<Candidate>),
     handwriting: Option<&ConfirmedContext>,
 ) -> Result<()> {
     policy.require_unfenced_document()?;
     crate::writer::validate_request(&request)?;
     let page = selected_stock_page_number(observation, opened.binding.receipt(), &order)?;
+    let about = if let Some(outline) = &outline {
+        ensure!(
+            reader.writer_store().source_target_generation()?.is_some()
+                && matches!(
+                    outline.understanding,
+                    crate::conversation::target::Understanding::Interpreted
+                ),
+            "Selected stock circle requires the selected target family and a clear outline"
+        );
+        Some(outline.about()?)
+    } else {
+        None
+    };
     let token = opened.binding.selection();
     let operation = Uuid::new_v4();
     let (accepted, prepared) = {
@@ -165,36 +180,96 @@ pub(super) fn draft(
         .then(|| crate::memory::configured(ledger.store().clone(), &config.memory))
         .transpose()?;
     let runtime = RefCell::new(workflow);
-    let report = run_fresh_capture(
-        reader,
-        &WriterSelection {
-            accepted,
-            root: prepared.root,
-            refine: None,
-        },
-        &WriterImageRequest {
-            operation,
-            request: request.clone(),
-            guidance,
-            model_profile: model.to_owned(),
-            image: SelectedWriterImage {
-                source: prepared.capture,
-                turn: prepared.user,
-                ordinal: 0,
-                page,
+    // Source capture and mode custody outlive foreground moves. The stock
+    // input guard still vetoes keyboard output after a move or edit.
+    let progress = || {
+        runtime.borrow_mut().check_request_progress()?;
+        notebook.check_session(&opened.selection.session)
+    };
+    let report = if let Some(outline) = outline {
+        (|| {
+            let interpreted = SelectedReaderWrite {
+                operation: crate::writer::stage(operation, "target-interpretation"),
+                root: prepared.root.clone(),
+                user: prepared.user.clone(),
+                updated_ms: clock_ms()?,
+                text: request.clone(),
+                kind: SelectedReaderText::InterpretTarget { candidate: outline },
+            };
+            let (accepted, prepared, target) = {
+                let mut reads = policy.reads(ReaderPhase::Result)?;
+                with_ink_context(
+                    reader,
+                    policy,
+                    &accepted,
+                    handwriting,
+                    &mut reads,
+                    |store, reads| {
+                        reader.interpret_fresh_writer_locked(
+                            store,
+                            &accepted,
+                            &prepared,
+                            &interpreted,
+                            reads,
+                            &mut || {
+                                policy.require_result_time()?;
+                                progress()
+                            },
+                        )
+                    },
+                )?
+            };
+            run_fresh_stock_target(
+                reader,
+                &WriterSelection {
+                    accepted,
+                    root: prepared.root,
+                    refine: None,
+                },
+                (
+                    &WriterTargetRequest {
+                        operation,
+                        request: request.clone(),
+                        target,
+                        guidance,
+                        model_profile: model.to_owned(),
+                    },
+                    &prepared.user,
+                ),
+                engine,
+                preferences,
+                memory.as_deref(),
+                &mut || false,
+                &progress,
+            )
+        })()
+    } else {
+        run_fresh_capture(
+            reader,
+            &WriterSelection {
+                accepted,
+                root: prepared.root,
+                refine: None,
             },
-        },
-        engine,
-        preferences,
-        memory.as_deref(),
-        // Source capture and mode custody outlive foreground moves. The stock
-        // input guard still vetoes any keyboard output after a move or edit.
-        &mut || false,
-        &|| {
-            runtime.borrow_mut().check_request_progress()?;
-            notebook.check_session(&opened.selection.session)
-        },
-    );
+            &WriterImageRequest {
+                operation,
+                request: request.clone(),
+                guidance,
+                model_profile: model.to_owned(),
+                image: SelectedWriterImage {
+                    source: prepared.capture,
+                    turn: prepared.user,
+                    ordinal: 0,
+                    page,
+                },
+            },
+            engine,
+            preferences,
+            memory.as_deref(),
+            &mut || false,
+            &progress,
+        )
+    };
     let workflow = runtime.into_inner();
     let Display {
         target,
@@ -248,7 +323,7 @@ pub(super) fn draft(
         .text
         .as_deref()
         .context("selected stock Writer draft text missing")?;
-    let body = crate::conversation_layout::writer_draft_text(markdown, None)?;
+    let body = crate::conversation_layout::writer_draft_text(markdown, about.as_deref())?;
     if let Err(error) = present(
         workflow,
         reader,

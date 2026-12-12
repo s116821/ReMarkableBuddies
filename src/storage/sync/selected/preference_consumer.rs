@@ -352,15 +352,6 @@ impl RequestPreferences {
         Ok(())
     }
 
-    pub(crate) fn capture_writer_handwriting(
-        &self,
-        writer: &SelectedAdmission,
-        token: &SelectionToken,
-        target: &str,
-    ) -> Result<Option<crate::handwriting::ConfirmedContext>> {
-        self.capture_writer_targets(writer, token, &BTreeSet::from([target.to_owned()]))
-    }
-
     pub(crate) fn regional_cutoff(&self, offset: u64) -> Result<Instant> {
         ensure!(
             self.deadline.duration_since(self.admission_deadline) == Duration::from_secs(240),
@@ -374,22 +365,23 @@ impl RequestPreferences {
         writer: &SelectedAdmission,
         token: &SelectionToken,
         targets: &BTreeSet<String>,
+        phase: NotebookPhase,
     ) -> Result<Option<crate::handwriting::ConfirmedContext>> {
         self.require_writer(writer)?;
         let config = &self.effective.handwriting;
         if !config.enabled {
             return Ok(None);
         }
-        ensure!(
-            Instant::now() < self.admission_deadline,
-            "Writer image admission expired"
-        );
+        self.writer_image_phase_time(phase)?;
         let profile = config
             .profile
             .context("Writer handwriting profile absent")?;
-        let mut reads = self
-            .reads
-            .admission
+        let budget = match phase {
+            NotebookPhase::Admission => &self.reads.admission,
+            NotebookPhase::Handoff => &self.reads.handoff,
+            NotebookPhase::Publication => &self.reads.finish,
+        };
+        let mut reads = budget
             .lock()
             .map_err(|_| anyhow::anyhow!("Writer handwriting allowance unavailable"))?;
         let captured = SelectedContextOwner::capture_profile(
