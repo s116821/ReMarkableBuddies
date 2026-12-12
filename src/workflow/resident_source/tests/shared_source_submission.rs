@@ -473,6 +473,16 @@ pub(in crate::workflow) fn circled_draft_model(png: &[u8]) -> impl crate::LLMEng
     )
 }
 
+pub(in crate::workflow) fn current_page_save_model(
+    png: &[u8],
+) -> (impl crate::LLMEngine, &'static str, &'static str) {
+    (
+        routed_draft_model(png, Submission::Save(Save::Explicit)),
+        SAVE,
+        DRAFT,
+    )
+}
+
 fn routed_draft_model(png: &[u8], submission: Submission) -> SubmissionModel {
     SubmissionModel {
         guidance: None,
