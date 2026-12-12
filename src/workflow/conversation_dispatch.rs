@@ -79,7 +79,7 @@ pub struct Dispatch<'a> {
     regional_writer_model: Option<String>,
     input_events: std::collections::BTreeSet<Uuid>,
     #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
-    pub(super) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
+    pub(crate) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
 }
 
 enum ReaderInput<'a> {

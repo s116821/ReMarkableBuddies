@@ -2618,6 +2618,148 @@ pub(crate) fn submit_modeled_note(
 
 #[cfg(target_os = "linux")]
 #[test]
+fn typed_save_exports_the_exact_retained_refinement_without_a_model() -> Result<()> {
+    use super::exchange_history::seed_conversation;
+    use crate::workflow::{
+        conversation_dispatch::TypedReplyDelivery, exchange_history::SubmittedReaderPage,
+    };
+    use anyhow::Context as _;
+    use std::sync::Arc;
+
+    const ORIGINAL: &str = "# Note\n\nInitial wording that should not be exported.";
+    const REFINED: &str = "# Note\n\nOnly the refined wording.";
+    const SAVE: &str = "save that note";
+
+    for (has_draft, edited) in [(true, false), (true, true), (false, false)] {
+        let files = SimulatorLedger::new();
+        let ledger = files.open()?;
+        let (conversation, owner, ..) = seed_conversation(&ledger, 1)?;
+        let destination = Arc::new(crate::writer_flow::tests::Destination::default());
+        let earlier = if has_draft {
+            let initial = submit_modeled_note(
+                &ledger,
+                conversation,
+                owner.clone(),
+                "Make a note.",
+                &[r#"{"kind":"conversation-draft"}"#, ORIGINAL],
+            )?;
+            assert_eq!(initial.delivery?, TypedReplyDelivery::Confirmed);
+            let refined = submit_modeled_note(
+                &ledger,
+                conversation,
+                owner.clone(),
+                "Make it shorter.",
+                &[r#"{"kind":"conversation-refinement"}"#, REFINED],
+            )?;
+            assert_eq!(refined.delivery?, TypedReplyDelivery::Confirmed);
+            Some((initial.operation, refined.operation))
+        } else {
+            None
+        };
+        assert_eq!(destination.counts(), (0, 0, 0));
+        drop(ledger);
+
+        let mut correlation = None;
+        let can_export = has_draft && !edited;
+        for attempt in 0..if can_export { 2 } else { 1 } {
+            let ledger = files.open()?;
+            let mut page = modeled_note_page(&ledger, conversation, owner.clone())?;
+            if let Some((_, refined)) = earlier.filter(|_| edited) {
+                let id = writer::stage(refined, "draft");
+                let visible = page
+                    .state
+                    .content
+                    .exchanges
+                    .iter_mut()
+                    .flat_map(|exchange| &mut exchange.turns)
+                    .find(|turn| turn.id == id)
+                    .context("refined draft missing from modeled page")?;
+                visible.text = "User-edited draft text.".into();
+                page.state.seal = "user-edited scene".into();
+            }
+            let source = page.observe_source()?;
+            let request = scope(&ledger, conversation, &source)?;
+            let submitted = submit_typed_question(&ledger, &request, SAVE)?;
+            let user = submitted.turn().id;
+            let operation = submitted.turn().exchange;
+            let config = Config::default();
+            let mut dispatch = Dispatch::local(&config, &ledger)?;
+            dispatch.test_note_destination = Some(destination.clone());
+            let mut model = Model::default();
+            assert_eq!(
+                dispatch
+                    .answer_typed_followup(&ledger, &mut model, submitted, source, &mut page)?,
+                TypedReplyDelivery::Confirmed
+            );
+            assert!(model.seen.is_empty(), "saving a draft called the model");
+            let records = ledger.inspect(conversation, false)?;
+            let user_turns: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) if turn.exchange == operation && turn.role == Role::User => {
+                        Some(turn)
+                    }
+                    _ => None,
+                })
+                .collect();
+            let [user_turn] = user_turns.as_slice() else {
+                anyhow::bail!("save must use the already submitted User turn");
+            };
+            assert_eq!(user_turn.id, user);
+            assert_eq!(user_turn.text.as_deref(), Some(SAVE));
+            let exports: Vec<_> = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Export(export) => Some(export),
+                    _ => None,
+                })
+                .collect();
+            if can_export {
+                let [export] = exports.as_slice() else {
+                    anyhow::bail!("expected one current export association");
+                };
+                assert_eq!(export.outcome, Outcome::Completed);
+                assert_eq!(*correlation.get_or_insert(export.id), export.id);
+                assert_eq!(destination.remote_note_count(), 1);
+                if attempt == 0 {
+                    assert_eq!(destination.counts().2, 1);
+                    assert_eq!(
+                        page.state.content.status,
+                        "Saved to your configured note destination."
+                    );
+                }
+                assert_eq!(
+                    destination.remote_note_content(
+                        export
+                            .native_note
+                            .as_deref()
+                            .context("export note ID absent")?
+                    ),
+                    Some(REFINED.replacen("\n", &format!(" {}\n", export.title_marker()), 1))
+                );
+            } else {
+                assert!(exports.is_empty());
+                assert_eq!(destination.counts(), (0, 0, 0));
+                assert_eq!(page.state.content.status, "Which draft should I export?");
+            }
+            if let Some((initial, refined)) = earlier {
+                for (operation, markdown) in [(initial, ORIGINAL), (refined, REFINED)] {
+                    assert_eq!(
+                        ledger
+                            .writer_turn(writer::stage(operation, "draft"), conversation)?
+                            .text
+                            .as_deref(),
+                        Some(markdown)
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn typed_writer_refinement_cleanup_accepts_only_settled_lineage() -> Result<()> {
     use super::exchange_history::seed_conversation;
     use crate::conversation::CompletionEvidence;

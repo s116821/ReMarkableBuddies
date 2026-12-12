@@ -49,13 +49,11 @@ pub(super) fn save(
             submission.generation(),
             Namespace::Conversation,
             [binding, (user.id, submission.turn_revision())],
-            || Ok(()),
+            || (),
         )
     };
     let status = if !dispatch.admits(Mode::Writer, false) {
         crate::conversation_feedback::disabled_buddy_reply(&Mode::Writer)
-    } else if !dispatch.admits(Mode::Writer, true) {
-        "Draft saved. Note export is disabled."
     } else if let Some(selected) = select(ledger, submission, shown.as_ref())? {
         let (_, status) =
             export_reviewed_draft(dispatch, ledger, selected, user.exchange, |_| check_heads())?;
@@ -155,6 +153,10 @@ fn select(
                     .map(|(_, answer)| answer)
             });
             if let Some(answer) = answer {
+                // Source-page saves place the receipt above the rendered note.
+                let answer = answer
+                    .strip_prefix("Saved to your configured note destination.\n\n")
+                    .unwrap_or(answer);
                 let unchanged = [rendered.as_str(), plain.as_str(), SAVED_DRAFT_NOTICE]
                     .iter()
                     .any(|text| {
