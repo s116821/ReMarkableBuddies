@@ -814,10 +814,11 @@ pub(crate) fn run_selected_stock_fixture(
     };
     {
         use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
-        let document = PageUuid::from_bytes(*source.document.as_bytes());
-        let source_page = PageUuid::from_bytes(*source.page.as_bytes());
-        let target = PageUuid::from_bytes(*binding.receipt().observed_page.as_bytes());
-        let unrelated = PageUuid::from_bytes(*Uuid::new_v4().as_bytes());
+        let page = |id: Uuid| PageUuid::parse(&id.to_string()).context("invalid fixture page ID");
+        let document = page(source.document)?;
+        let source_page = page(source.page)?;
+        let target = page(binding.receipt().observed_page)?;
+        let unrelated = page(Uuid::new_v4())?;
         let order = ReaderFacts::new(
             PageKey {
                 document,
