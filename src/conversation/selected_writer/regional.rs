@@ -8,12 +8,14 @@ struct RegionalOrigin {
     reference: RecordRef,
     state: IntentRecordRef,
     document: Uuid,
+    stock_page: Option<Uuid>,
 }
 
 pub(crate) struct RegionalImage {
     origin: RegionalOrigin,
     png: Vec<u8>,
     derived: Media,
+    installed_region: Option<target::InstalledRegion>,
 }
 impl RegionalImage {
     pub(crate) fn target(&self) -> &SourceTarget {
@@ -36,6 +38,10 @@ impl RegionalImage {
         &self.derived
     }
 
+    pub(crate) fn installed_region(&self) -> Option<&target::InstalledRegion> {
+        self.installed_region.as_ref()
+    }
+
     pub(crate) fn admit(&self, region: target::RegionSource) -> Result<SelectedWriterSource> {
         region.validate()?;
         ensure!(
@@ -43,6 +49,7 @@ impl RegionalImage {
                 && region.original == self.target().source.original
                 && &region.derived == self.derived()
                 && region.dimensions == self.target().source.dimensions
+                && region.installed_region.as_ref() == self.installed_region()
                 && region.about == self.target().candidate.about()?,
             "regional admitted source differs"
         );
@@ -77,20 +84,44 @@ impl SelectedAdmission {
         store: &Store,
         accepted: &SelectionToken,
         root_ref: &IntentRecordRef,
-        reference: &RecordRef,
+        (reference, for_export): (&RecordRef, bool),
         reads: &mut SelectedReadBudget,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<RegionalImage> {
         let (origin, original) = self.selected_writer_region_source_locked(
             store, accepted, root_ref, reference, reads, progress,
         )?;
-        let png = origin
+        let geometry = origin
             .target
             .candidate
             .geometry
             .as_ref()
-            .context("regional geometry absent")?
-            .mask_png(&original, origin.target.source.dimensions, progress)?;
+            .context("regional geometry absent")?;
+        let dimensions = origin.target.source.dimensions;
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let captured = if for_export {
+            Some(target::InstalledRegionCapture::from_png(
+                origin.document,
+                origin
+                    .stock_page
+                    .context("regional export needs a stock capture")?,
+                dimensions,
+                &original,
+                geometry.clone(),
+                progress,
+            )?)
+        } else {
+            None
+        };
+        #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+        let captured: Option<target::InstalledRegionCapture> = {
+            ensure!(!for_export, "stock regional export is unavailable");
+            None
+        };
+        let (png, installed_region) = match captured {
+            Some(capture) => (capture.masked, Some(capture.region)),
+            None => (geometry.mask_png(&original, dimensions, progress)?, None),
+        };
         let derived = Media {
             sha256: digest(&png),
             bytes: png.len() as u64,
@@ -100,6 +131,7 @@ impl SelectedAdmission {
             origin,
             png,
             derived,
+            installed_region,
         })
     }
 
@@ -210,6 +242,13 @@ impl SelectedAdmission {
             document == source_document,
             "regional historical document differs"
         );
+        let stock_page = match &source {
+            Record::Source(image) if image.purpose == "writer-saved-source" => {
+                stock_capture_page(&p, user, image)?;
+                Some(image.observation.page)
+            }
+            _ => None,
+        };
         let target = target.clone();
         drop(p);
         let mut load = |media: &crate::storage::Media| {
@@ -254,6 +293,7 @@ impl SelectedAdmission {
                 reference: reference.clone(),
                 state,
                 document,
+                stock_page,
             },
             original,
         ))

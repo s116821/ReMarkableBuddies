@@ -236,6 +236,7 @@ pub(super) fn draft(
                         model_profile: model.to_owned(),
                     },
                     &prepared.user,
+                    save.is_some(),
                 ),
                 engine,
                 preferences,
@@ -318,7 +319,7 @@ pub(super) fn draft(
         "selected stock Writer publication differs from the original operation"
     );
     let (token, message) = if let Some(save) = save {
-        let (token, message) = super::save::current_page(
+        let (token, message) = super::save::stock_note(
             ledger,
             (reader, policy),
             &opened.binding,

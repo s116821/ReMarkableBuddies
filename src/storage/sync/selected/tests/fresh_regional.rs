@@ -639,7 +639,7 @@ fn run(fault: Fault, resident: bool) {
                     store,
                     &read.token,
                     &selection.root,
-                    &target_ref,
+                    (&target_ref, false),
                     &mut reads,
                     &mut || Ok(()),
                 )?;
@@ -771,12 +771,15 @@ fn run(fault: Fault, resident: bool) {
             store,
             &read.token,
             &root_ref,
-            &target::RecordRef {
-                namespace: target_ref.namespace,
-                record: target_ref.record_id,
-                revision: target_ref.revision_id,
-                object: target_ref.object,
-            },
+            (
+                &target::RecordRef {
+                    namespace: target_ref.namespace,
+                    record: target_ref.record_id,
+                    revision: target_ref.revision_id,
+                    object: target_ref.object,
+                },
+                false,
+            ),
             &mut reads,
             &mut || Ok(()),
         )

@@ -424,10 +424,11 @@ impl InstalledRegion {
     }
 
     pub(crate) fn scope(&self) -> String {
-        format!(
-            "normalized-document:{}:installed-region:{}:{}",
-            self.document, self.page, self.id
-        )
+        Self::scope_for(self.document, self.page, self.id)
+    }
+
+    pub(crate) fn scope_for(document: Uuid, page: Uuid, id: Uuid) -> String {
+        format!("normalized-document:{document}:installed-region:{page}:{id}")
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -867,6 +868,15 @@ pub(crate) fn validate_links(
                     && value.about == target.candidate.about()?,
                 "region original/target custody differs"
             );
+            if let Some(installed) = &value.installed_region {
+                let view = TargetView::new(value.target.clone(), *target, source)?;
+                ensure!(
+                    view.regional_original_page(value)
+                        == Some((installed.document, installed.page))
+                        && view.target.candidate.geometry.as_ref() == Some(&installed.geometry),
+                    "installed region differs from its original page or geometry"
+                );
+            }
             Ok(None)
         }
         _ => Ok(None),

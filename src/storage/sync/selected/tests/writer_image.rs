@@ -25,6 +25,7 @@ struct Model<'a> {
     writer: &'a SelectedAdmission,
     store: &'a Store,
     input: &'a WriterImageRequest,
+    preparation: Uuid,
     before: Option<(usize, &'a dyn Fn())>,
     after: Option<(usize, &'a dyn Fn())>,
     calls: Vec<Vec<String>>,
@@ -59,7 +60,7 @@ impl LLMEngine for Model<'_> {
         let ordinal = self.calls.len();
         assert!(self
             .store
-            .selected_receipt(self.writer.scope(), self.input.preparation())?
+            .selected_receipt(self.writer.scope(), self.preparation)?
             .is_some());
         if let Some((_, change)) = self.before.filter(|(stage, _)| *stage == ordinal) {
             change();
@@ -101,7 +102,20 @@ enum Change {
 
 impl WriterFixture {
     fn new(handwriting: bool) -> Self {
-        let f = CorrectionFixture::new();
+        Self::with_targets(handwriting, false)
+    }
+
+    fn with_targets(handwriting: bool, targets: bool) -> Self {
+        let mut f = CorrectionFixture::new();
+        if targets {
+            crate::storage::target_generation::prepare(
+                Arc::get_mut(&mut f.a).expect("fixture Store already shared"),
+                &digest(b"selected writer fixture configuration"),
+                crate::storage::target_generation::BaseKind::CompoundSelected,
+                |_| Ok(()),
+            )
+            .expect("fixture target family");
+        }
         let identity = catalog::Identity {
             group: f.binding.group,
             profile: f.owner.profile,
@@ -259,6 +273,7 @@ impl WriterFixture {
             writer: &self.writer,
             store: &self.correction.a,
             input,
+            preparation: input.preparation(),
             before: None,
             after: None,
             calls: Vec::new(),
@@ -3519,7 +3534,7 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             run_fresh_stock_target(
                 &reader,
                 &selection,
-                (&input, &draft.user),
+                (&input, &draft.user, false),
                 &mut model,
                 policy.writer_preferences(),
                 None,

@@ -463,17 +463,25 @@ fn receive<M: LLMEngine>(
                 guidance,
                 action:
                     action @ (submission::NoteAction::Page { .. }
-                    | submission::NoteAction::Circled { export: None, .. }),
+                    | submission::NoteAction::Circled { .. }),
             }) => {
                 let (outline, save) = match action {
                     submission::NoteAction::Page { export } => (
                         None,
                         export.map(|choice| save::Save {
                             choice,
+                            regional: false,
                             capture: &captured,
                         }),
                     ),
-                    submission::NoteAction::Circled { target, .. } => (Some(target), None),
+                    submission::NoteAction::Circled { target, export } => (
+                        Some(target),
+                        export.map(|choice| save::Save {
+                            choice,
+                            regional: true,
+                            capture: &captured,
+                        }),
+                    ),
                     submission::NoteAction::Clarify(_) => unreachable!("matched a draft intent"),
                 };
                 return writer::draft(

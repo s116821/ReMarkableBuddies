@@ -661,9 +661,7 @@ impl SelectedDomainProjection {
             anyhow::bail!("selected conversation root deleted or invalid")
         };
         let mut records: Vec<_> = self
-            .heads
-            .values()
-            .filter_map(|revision| self.records.get(revision))
+            .current_records()
             .filter(|record| conversation_id(record) == conversation)
             .cloned()
             .collect();
@@ -680,6 +678,11 @@ impl SelectedDomainProjection {
             _ => (1, 0),
         });
         Ok(records)
+    }
+    pub(super) fn current_records(&self) -> impl Iterator<Item = &Record> {
+        self.heads
+            .values()
+            .filter_map(|revision| self.records.get(revision))
     }
     pub fn head(&self, namespace: Namespace, id: Uuid) -> Option<(&Envelope, Option<&Record>)> {
         let revision = self.heads.get(&(namespace, id))?;

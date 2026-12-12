@@ -1,7 +1,10 @@
 //! Explicit stock saves share the selected draft and existing destination stages.
 use super::*;
 use crate::{
-    conversation::{selected_note_export::SelectedNoteExport, SelectedWriterAcknowledgment},
+    conversation::{
+        selected_note_export::{SelectedNoteExport, SelectedNoteScope},
+        SelectedWriterAcknowledgment,
+    },
     note_export::{
         dispatch::{ConfiguredDestination, OwnedDestination},
         ExportControl, ExportObservation, ExportOwner, ExportPhase, ExportReport, ExportStatus,
@@ -11,10 +14,11 @@ use crate::{
 
 pub(super) struct Save<'a> {
     pub(super) choice: NoteExport,
+    pub(super) regional: bool,
     pub(super) capture: &'a crate::device::stock_reader::CapturedSource,
 }
 
-pub(super) fn current_page(
+pub(super) fn stock_note(
     ledger: &Ledger,
     (reader, policy): (&SelectedAdmission, &ReaderPreferences),
     binding: &SelectedBindingCandidate,
@@ -46,9 +50,16 @@ pub(super) fn current_page(
     };
     let operation = draft.written.exchange;
     let source = &binding.receipt().source;
-    let correlation = match save.choice {
-        NoteExport::Update => NoteScope::Page.correlation(source.document, source.page),
-        NoteExport::Separate => NoteScope::Page.separate(operation),
+    let scope = match (save.regional, save.choice) {
+        (true, choice) => SelectedNoteScope::Region {
+            separate: matches!(choice, NoteExport::Separate),
+        },
+        (false, NoteExport::Update) => {
+            SelectedNoteScope::Page(NoteScope::Page.correlation(source.document, source.page))
+        }
+        (false, NoteExport::Separate) => {
+            SelectedNoteScope::Page(NoteScope::Page.separate(operation))
+        }
     };
     let journal = match SelectedNoteExport::new(
         reader,
@@ -56,10 +67,7 @@ pub(super) fn current_page(
         binding,
         token.clone(),
         draft,
-        (
-            correlation,
-            crate::writer::stage(operation, "save-note-effect"),
-        ),
+        (scope, crate::writer::stage(operation, "save-note-effect")),
     ) {
         Ok(journal) => journal,
         Err(error) => {

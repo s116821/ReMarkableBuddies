@@ -1,9 +1,11 @@
 use super::*;
 use crate::{
     conversation::{
-        selected_note_export::SelectedNoteExport, BindingAcquisition, BindingReceipt,
-        CapacitiesAttempt, Ledger, Outcome, Record, SelectedBindingInspection,
-        SelectedDomainProjection, SelectedWriterPublication, SourceObservation,
+        selected_note_export::{SelectedNoteExport, SelectedNoteScope},
+        target::{geometry::Geometry, parse_candidate},
+        BindingAcquisition, BindingReceipt, CapacitiesAttempt, Ledger, Outcome, Record,
+        SelectedBindingInspection, SelectedDomainProjection, SelectedReaderText,
+        SelectedReaderWrite, SelectedWriterPublication, SourceObservation,
     },
     device::stock_reader::PROCEDURE,
     note_export::{
@@ -13,7 +15,7 @@ use crate::{
         ExportControl, ExportObservation, ExportOwner, ExportPhase, ExportStatus,
     },
     storage::{selection::SelectionMutation, Fault},
-    writer::selected::run_fresh_capture,
+    writer::selected::{run_fresh_capture, run_fresh_stock_target, WriterTargetRequest},
 };
 
 #[allow(
@@ -26,20 +28,27 @@ mod http;
 #[test]
 fn selected_stock_note_export_uses_only_the_original_verified_worker_winner() -> Result<()> {
     for superseded in [false, true] {
-        exercise(superseded, false, false)?;
+        exercise(superseded, false, false, false)?;
     }
-    exercise(false, true, false)
+    exercise(false, true, false, false)
 }
 
 #[test]
 fn selected_stock_configured_capacities_save_verifies_content_and_reopens_without_replay(
 ) -> Result<()> {
-    exercise(false, false, true)
+    exercise(false, false, true, false)
 }
 
-fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
+#[test]
+fn selected_stock_circled_save_sends_the_masked_draft_and_respects_an_uncertain_write() -> Result<()>
+{
+    exercise(false, false, true, true)?;
+    exercise(false, true, false, true)
+}
+
+fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let fixture = WriterFixture::new(false);
+    let fixture = WriterFixture::with_targets(false, circled);
     let fixture_store = &fixture.correction.a;
     let document = fixture.correction.document;
     let api = http::Api::new();
@@ -122,7 +131,11 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
         evidence_origin: PROCEDURE.into(),
         acquisition: BindingAcquisition::Inserted,
     };
-    let exact_request = "Save a note from this page";
+    let exact_request = if circled {
+        "Save a note about the circled part"
+    } else {
+        "Save a note from this page"
+    };
     let binding = SelectedAdmission::with_gates(&[&fixture.writer], |store| {
         let mut reads = route::allowance();
         let snapshot = store
@@ -146,74 +159,146 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
     let pixels =
         crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
     let mut png = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(pixels).write_to(&mut png, image::ImageFormat::Png)?;
+    pixels.write_to(&mut png, image::ImageFormat::Png)?;
     let png = png.into_inner();
-    let generate =
-        |policy: &ReaderPreferences, token: &SelectionToken, operation: Uuid| -> Result<_> {
-            let SelectedBindingInspection::HistoricalCandidate(binding) = fixture
-                .writer
-                .inspect_buddy_binding(token, conversation, document, target)?
-            else {
-                anyhow::bail!("selected stock save lost the original page association");
-            };
-            let (accepted, prepared) =
-                SelectedAdmission::with_gates(&[&fixture.writer], |store| {
-                    let mut reads = route::allowance();
-                    ResidentPrepared::new_stock_bound(
+    let candidate = parse_candidate(r#"{"subject":"Left concept","geometry":{"components":[[[0,0],[500000,0],[500000,1000000],[0,1000000]]]},"understanding":{"status":"interpreted"}}"#)
+        .context("fixture circle is invalid")?;
+    let generate = |policy: &ReaderPreferences,
+                    token: &SelectionToken,
+                    operation: Uuid,
+                    revised: bool|
+     -> Result<_> {
+        let SelectedBindingInspection::HistoricalCandidate(binding) = fixture
+            .writer
+            .inspect_buddy_binding(token, conversation, document, target)?
+        else {
+            anyhow::bail!("selected stock save lost the original page association");
+        };
+        let mut revised_pixels = pixels.clone();
+        if revised {
+            revised_pixels.put_pixel(50, 400, image::Rgba([0, 0, 0, 255]));
+        }
+        let mut revision = std::io::Cursor::new(Vec::new());
+        let original = if revised {
+            revised_pixels.write_to(&mut revision, image::ImageFormat::Png)?;
+            revision.into_inner()
+        } else {
+            png.clone()
+        };
+        let (accepted, prepared, regional) =
+            SelectedAdmission::with_gates(&[&fixture.writer], |store| {
+                let mut reads = route::allowance();
+                let observed_ms = u64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)?
+                        .as_millis(),
+                )?;
+                let (accepted, prepared) = ResidentPrepared::new_stock_bound(
+                    store,
+                    token,
+                    (&observation, original.clone()),
+                    &binding,
+                    operation,
+                    observed_ms,
+                    Some((exact_request.into(), order.clone())),
+                    &mut reads,
+                )?
+                .publish_locked(store, token, &mut reads)?;
+                if !circled {
+                    return Ok((accepted, prepared, None));
+                }
+                let interpreted = SelectedReaderWrite {
+                    operation: writer::stage(operation, "target-interpretation"),
+                    root: prepared.root.clone(),
+                    user: prepared.user.clone(),
+                    updated_ms: observed_ms,
+                    text: exact_request.into(),
+                    kind: SelectedReaderText::InterpretTarget {
+                        candidate: candidate.clone(),
+                    },
+                };
+                fixture
+                    .writer
+                    .interpret_fresh_writer_locked(
                         store,
-                        token,
-                        (&observation, png.clone()),
-                        &binding,
-                        operation,
-                        u64::try_from(
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)?
-                                .as_millis(),
-                        )?,
-                        Some((exact_request.into(), order.clone())),
+                        &accepted,
+                        &prepared,
+                        &interpreted,
                         &mut reads,
-                    )?
-                    .publish_locked(store, token, &mut reads)
-                })?;
-            let input = WriterImageRequest {
+                        &mut || Ok(()),
+                    )
+                    .map(|(accepted, prepared, target)| (accepted, prepared, Some(target)))
+            })?;
+        let input = WriterImageRequest {
+            operation,
+            request: exact_request.into(),
+            guidance: None,
+            model_profile: "fixture".into(),
+            image: SelectedWriterImage {
+                source: prepared.capture,
+                turn: prepared.user.clone(),
+                ordinal: 0,
+                page: 1,
+            },
+        };
+        let mut model = fixture.model(&input);
+        let selection = Selection {
+            accepted,
+            root: prepared.root,
+            refine: None,
+        };
+        let report = if let Some(target) = regional {
+            let regional = WriterTargetRequest {
                 operation,
                 request: exact_request.into(),
+                target,
                 guidance: None,
                 model_profile: "fixture".into(),
-                image: SelectedWriterImage {
-                    source: prepared.capture,
-                    turn: prepared.user,
-                    ordinal: 0,
-                    page: 1,
-                },
             };
-            let mut model = fixture.model(&input);
-            let report = run_fresh_capture(
+            model.preparation = regional.preparation();
+            let masks = Geometry::mask_derivations_for_test();
+            let report = run_fresh_stock_target(
                 &fixture.writer,
-                &Selection {
-                    accepted,
-                    root: prepared.root,
-                    refine: None,
-                },
-                &input,
+                &selection,
+                (&regional, &prepared.user, true),
                 &mut model,
                 policy.writer_preferences(),
                 None,
                 &mut || false,
                 &|| Ok(()),
             )?;
-            let Some(SelectedWriterPublication::Published {
-                publication,
-                acknowledgment,
-            }) = report.publication
-            else {
-                anyhow::bail!("the selected stock Writer did not publish the draft");
-            };
-            assert_eq!(model.calls.len(), 2);
-            Ok((publication.token, acknowledgment))
+            assert_eq!(Geometry::mask_derivations_for_test() - masks, 1);
+            let derived = candidate.geometry.as_ref().unwrap().mask_png(
+                &original,
+                [1404, 1872],
+                &mut || Ok(()),
+            )?;
+            assert_eq!(model.calls[0], [STANDARD.encode(derived)]);
+            report
+        } else {
+            run_fresh_capture(
+                &fixture.writer,
+                &selection,
+                &input,
+                &mut model,
+                policy.writer_preferences(),
+                None,
+                &mut || false,
+                &|| Ok(()),
+            )?
         };
+        let Some(SelectedWriterPublication::Published {
+            publication,
+            acknowledgment,
+        }) = report.publication
+        else {
+            anyhow::bail!("the selected stock Writer did not publish the draft");
+        };
+        assert_eq!(model.calls.len(), 2);
+        Ok((publication.token, acknowledgment))
+    };
     let operation = Uuid::new_v4();
-    let (draft_token, acknowledgment) = generate(&policy, binding.selection(), operation)?;
+    let (draft_token, acknowledgment) = generate(&policy, binding.selection(), operation, false)?;
     let ledger = Ledger::new(fixture_store.clone());
     let correlation = Uuid::new_v4();
     let effect = writer::stage(operation, "save-note-effect");
@@ -232,20 +317,33 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
         }
     };
     let destination = open_destination(fixture_store)?;
-    let association = destination.association_id(conversation, correlation);
-    assert_eq!(destination.backend(), backend);
-    assert!(ledger
-        .export_association(conversation, association)?
-        .is_none());
-    assert!(api.state.lock().unwrap().requests.is_empty());
+    let scope = || {
+        if circled {
+            SelectedNoteScope::Region { separate: false }
+        } else {
+            SelectedNoteScope::Page(correlation)
+        }
+    };
     let journal = SelectedNoteExport::new(
         &fixture.writer,
         &policy,
         &binding,
         draft_token,
         &acknowledgment,
-        (correlation, effect),
+        (scope(), effect),
     )?;
+    let correlation = journal.note().correlation;
+    let association = destination.association_id(conversation, correlation);
+    assert_eq!(destination.backend(), backend);
+    assert!(ledger
+        .export_association(conversation, association)?
+        .is_none());
+    assert!(api.state.lock().unwrap().requests.is_empty());
+    if circled {
+        assert!(journal.note().source_scope.starts_with(&format!(
+            "normalized-document:{document}:installed-region:{source}:"
+        )));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -354,17 +452,28 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool) -> Result<()> {
             |_| panic!("established Reader opened new transport"),
         )?;
         let fresh = Uuid::new_v4();
-        let (draft_token, acknowledgment) = generate(&policy, &token, fresh)?;
-        let journal = SelectedNoteExport::new(
+        let (draft_token, acknowledgment) = generate(&policy, &token, fresh, circled)?;
+        let fresh_journal = SelectedNoteExport::new(
             &fixture.writer,
             &policy,
             &binding,
             draft_token,
             &acknowledgment,
-            (correlation, writer::stage(fresh, "save-note-effect")),
+            (scope(), writer::stage(fresh, "save-note-effect")),
         )?;
+        if circled {
+            assert_eq!(fresh_journal.note().correlation, journal.note().correlation);
+            assert_eq!(
+                fresh_journal.note().source_scope,
+                journal.note().source_scope
+            );
+            assert_ne!(
+                fresh_journal.note().source_revision,
+                journal.note().source_revision
+            );
+        }
         let mut fresh_observation = ExportObservation::default();
-        let report = export(&journal, false, &mut fresh_observation);
+        let report = export(&fresh_journal, false, &mut fresh_observation);
         if superseded {
             assert_eq!(report.status, ExportStatus::VerifiedCurrent);
             assert!(fresh_observation.write_polled);
