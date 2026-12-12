@@ -461,6 +461,18 @@ fn answer<M: LLMEngine>(
     preference: &crate::config::PersonalizationSnapshot,
     provider: Option<&dyn crate::memory::Provider>,
 ) -> Result<()> {
+    let display_scene = notebook
+        .scene(&opened.selection)
+        .inspect_err(|error| {
+            log::debug!("Selected stock presentation scene unavailable: {error:#}")
+        })
+        .ok();
+    let target = StockOutputTarget {
+        notebook,
+        opened: &opened.selection,
+        baseline: display_scene.as_ref().and_then(|scene| scene.as_deref()),
+        inserted: opened.fresh,
+    };
     let interpretation = recognize(
         ledger,
         engine,
@@ -478,23 +490,25 @@ fn answer<M: LLMEngine>(
             let failure = attempt
                 .selected_first_answer()?
                 .retain_first_request_failure(&opened.binding, AttemptReason::UnclearRequest)?;
-            return present_fresh_failure(workflow, notebook, &opened, input, &attempt, &failure);
+            return present_failure(
+                workflow,
+                &target,
+                input,
+                &attempt,
+                &opened.binding,
+                &failure,
+            );
         }
         StockRecognition::Failed(failure) => {
-            return present_fresh_failure(workflow, notebook, &opened, input, &attempt, &failure);
+            return present_failure(
+                workflow,
+                &target,
+                input,
+                &attempt,
+                &opened.binding,
+                &failure,
+            );
         }
-    };
-    let display_scene = notebook
-        .scene(&opened.selection)
-        .inspect_err(|error| {
-            log::debug!("Selected stock presentation scene unavailable: {error:#}")
-        })
-        .ok();
-    let target = StockOutputTarget {
-        notebook,
-        opened: &opened.selection,
-        baseline: display_scene.as_ref().and_then(|scene| scene.as_deref()),
-        inserted: opened.fresh,
     };
     let staged = if display_scene.is_some() {
         stage_question(
@@ -635,53 +649,64 @@ fn recognize<M: LLMEngine>(
     }
 }
 
-fn present_fresh_failure(
+fn present_failure(
     workflow: &mut Workflow,
-    notebook: &Notebook,
-    opened: &Opened,
+    target: &StockOutputTarget<'_>,
     input: &mut RequestInput,
     attempt: &Attempt,
+    binding: &SelectedBindingCandidate,
     failed: &FailureReply,
 ) -> Result<()> {
-    if !opened.fresh {
-        log::info!("Selected stock failure retained for the bound page");
-        return Ok(());
-    }
     let message = crate::conversation_feedback::describe_reason(&failed.reason, false).2;
     let text = failed.question.as_deref().map_or_else(
         || format!("A: {message}\n"),
         |question| format_exchange(question, message),
     );
     let display = (|| -> Result<()> {
-        confirm_stock(notebook, &opened.selection, input)?;
-        let scene = notebook.scene(&opened.selection)?;
-        let target = StockOutputTarget {
-            notebook,
-            opened: &opened.selection,
-            baseline: scene.as_deref(),
-            inserted: true,
-        };
-        ensure!(
-            target.previous()?.is_none()
-                && revision(target.baseline) == opened.binding.receipt().persisted_revision,
-            "selected stock failure destination changed"
-        );
-        let (mut output, text) =
-            StockWrite::prepare_reader(&target, input, true, ResidentOutputText::Plain(&text))?;
-        let pin = pin_stock_failure(attempt, failed)?;
-        confirm_stock(notebook, &opened.selection, input)?;
-        let result = output.write(
-            workflow,
-            &target,
+        confirm_stock(target.notebook, target.opened, input)?;
+        let previous = target.previous()?;
+        if target.inserted {
+            ensure!(
+                previous.is_none()
+                    && revision(target.baseline) == binding.receipt().persisted_revision,
+                "selected stock failure destination changed"
+            );
+        } else {
+            ensure!(
+                failed.locally_owned_binding && previous.is_some(),
+                "selected stock failure lacks its original owned destination or heading"
+            );
+            crate::workflow::resident_source::SelectedFirstOutputTarget::for_reused_stock(
+                binding,
+                target.opened,
+                &target.revision().context("selected reused scene absent")?,
+            )?;
+        }
+        let (mut output, text) = StockWrite::prepare_reader(
+            target,
             input,
-            &text,
-            target.revision().as_deref(),
-        );
+            target.inserted,
+            ResidentOutputText::Plain(&text),
+        )?;
+        if let Some(previous) = &previous {
+            output.cursor = StockCursor::AfterHeading(history_heading_steps(previous)?);
+        }
+        let end = attempt
+            .selected_first_answer()?
+            .output_deadline()?
+            .min(Instant::now() + SAVE_BUDGET);
+        let pin = pin_stock_failure(attempt, failed)?;
+        confirm_stock(target.notebook, target.opened, input)?;
+        output.write(workflow, target, input, &text, target.revision().as_deref())?;
         drop(pin);
-        result
+        output.wait_for_text(target, previous.as_ref(), &text, end, &mut || {
+            workflow.check_request_progress()?;
+            confirm_stock(target.notebook, target.opened, input)
+        })?;
+        Ok(())
     })();
     if let Err(error) = display {
-        log::info!("Selected stock failure retained without page output: {error:#}");
+        log::info!("Selected stock failure retained without confirmed page output: {error:#}");
     }
     Ok(())
 }
@@ -1007,7 +1032,11 @@ pub(crate) fn run_selected_stock_fixture(
         validate_handoff,
     )? {
         StockRecognition::Read(BoundAnalysis::Answer(reading)) => reading,
-        StockRecognition::Failed(_) => return Ok(()),
+        StockRecognition::Failed(failure) => {
+            assert!(failure.locally_owned_binding);
+            assert!(failure.question.is_none());
+            return Ok(());
+        }
         StockRecognition::Read(BoundAnalysis::MarkedOnly(_)) => {
             anyhow::bail!("fixture did not recognize a question with a target")
         }
