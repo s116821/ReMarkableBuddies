@@ -15,7 +15,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod circled_writer;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-mod current_page_writer;
+pub(super) mod current_page_writer;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(super) mod ordinary_pdf;
 #[cfg(target_os = "linux")]

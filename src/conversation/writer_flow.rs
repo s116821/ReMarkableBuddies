@@ -36,6 +36,11 @@ struct NotebookSelection {
     _fresh: Option<Box<notebook::NotebookFinalized>>,
 }
 impl WriterSelection {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn source_record(&self) -> Result<Record> {
+        Ledger::decode(&self.source)
+    }
+
     pub(crate) fn draft_revision(&self) -> Uuid {
         self.draft.revision_id
     }

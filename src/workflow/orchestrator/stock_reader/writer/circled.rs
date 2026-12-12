@@ -38,7 +38,12 @@ pub(in crate::workflow::orchestrator::stock_reader) fn generate_circled<M: LLMEn
     let user_id = writer::stage(input.operation, "user");
     let mut installed = None;
     let mut after = AfterDraft::Review;
-    if let Some(export) = export {
+    if export.is_some()
+        || candidate
+            .geometry
+            .as_ref()
+            .is_some_and(|g| g.components.len() == 1)
+    {
         let dimensions =
             image::ImageReader::with_format(Cursor::new(&input.png), image::ImageFormat::Png)
                 .into_dimensions()?;
@@ -54,22 +59,21 @@ pub(in crate::workflow::orchestrator::stock_reader) fn generate_circled<M: LLMEn
             geometry,
             &mut || orchestrator.workflow.check_request_progress(),
         )?;
-        let previous = match export {
-            NoteExport::Update => ledger.installed_region_association(&captured.region),
-            NoteExport::Separate => Ok(None),
+        let previous = match &export {
+            Some(NoteExport::Separate) => Ok(None),
+            _ => ledger.installed_region_association(&captured.region),
         };
-        after = match previous {
-            Ok(prior) => {
-                if let Some(region) = &prior {
-                    captured.region.retain_association(region)?;
-                }
-                AfterDraft::Save {
-                    scope: NoteScope::Region(captured.region.id),
-                    export,
-                    had_association: prior.is_some(),
-                }
-            }
-            Err(_) => AfterDraft::AmbiguousRegion,
+        if let Ok(Some(prior)) = &previous {
+            captured.region.retain_association(prior)?;
+        }
+        after = match (export, previous) {
+            (None, _) => AfterDraft::Review,
+            (Some(export), Ok(prior)) => AfterDraft::Save {
+                scope: NoteScope::Region(captured.region.id),
+                export,
+                had_association: prior.is_some(),
+            },
+            (Some(_), Err(_)) => AfterDraft::AmbiguousRegion,
         };
         installed = Some(captured);
     }
