@@ -1,10 +1,14 @@
 //! Selected publication for the existing configured note exporter.
 use super::*;
 use crate::{
-    note_export::PreparedNote,
+    note_export::{PreparedNote, SelectedExportView},
     storage::{
-        selection::{SelectedEffectPin, SelectedWinnerEvent, SelectionScope, SelectionToken},
+        selection::{
+            SelectedEffectPin, SelectedReadBudget, SelectedWinnerEvent, SelectionScope,
+            SelectionToken,
+        },
         sync::selected::{NotebookPhase, ReaderPreferences, RequestPreferences},
+        MAX_METADATA,
     },
 };
 use std::{sync::Mutex, time::Instant};
@@ -17,8 +21,14 @@ pub(crate) struct SelectedNoteExport<'a> {
     dependencies: [SelectionScope; 2],
     note: PreparedNote,
     pins: [IntentRecordRef; 4],
-    head: Mutex<(SelectionToken, bool)>,
+    head: Mutex<Head>,
     events: Mutex<Option<broadcast::Receiver<SelectedWinnerEvent>>>,
+}
+
+struct Head {
+    token: SelectionToken,
+    prepared: Option<IntentRecordRef>,
+    winner: bool,
 }
 
 impl<'a> SelectedNoteExport<'a> {
@@ -59,6 +69,7 @@ impl<'a> SelectedNoteExport<'a> {
                             == acknowledgment.root
                         && p.current_reference(Namespace::Conversation, draft.id)?
                             == acknowledgment.turn
+                        && matches!(p.exact_reference(&acknowledgment.turn)?, Record::Turn(stored) if stored == draft)
                         && p.document_ownership()?.get(&conversation)
                             == Some(&DocumentOwnership::Document(document))
                         && draft.conversation == conversation
@@ -102,7 +113,11 @@ impl<'a> SelectedNoteExport<'a> {
                 acknowledgment.turn.clone(),
                 source,
             ],
-            head: Mutex::new((token, false)),
+            head: Mutex::new(Head {
+                token,
+                prepared: None,
+                winner: false,
+            }),
             events: Mutex::new(Some(events)),
         })
     }
@@ -123,17 +138,7 @@ impl<'a> SelectedNoteExport<'a> {
         Ok(())
     }
 
-    pub(crate) fn publish(
-        &self,
-        association: ExportAssociation,
-        expected: Option<ExpectedHeads>,
-    ) -> Result<bool> {
-        let token = self
-            .head
-            .lock()
-            .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?
-            .0
-            .clone();
+    fn check_association(&self, association: &ExportAssociation) -> Result<()> {
         association.validate_attempt()?;
         ensure!(
             association.conversation == self.note.conversation
@@ -151,8 +156,88 @@ impl<'a> SelectedNoteExport<'a> {
                             .is_some_and(|a| a.id == self.note.effect_operation))),
             "selected note attempt differs from admitted content"
         );
-        let operation = association.operation;
-        let publication = self.policy.with_document_phase(
+        Ok(())
+    }
+
+    fn view(&self, id: Uuid) -> Result<SelectedExportView> {
+        let token = self.token()?;
+        self.policy.with_document_phase(
+            self.reader,
+            Some(&token),
+            NotebookPhase::Publication,
+            None,
+            None,
+            |store, reads| {
+                self.require_time()?;
+                let snapshot = store
+                    .selected_snapshot_with_budget(token.scope(), MAX_ITEMS, reads)?
+                    .context("selected note conversation absent")?
+                    .snapshot;
+                ensure!(snapshot.token == token, "selected note changed");
+                let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                let root = projection
+                    .current_reference(Namespace::Conversation, self.note.conversation)?;
+                ensure!(root == self.pins[0], "selected note root changed");
+                let prior = projection.head(Namespace::ExportAssociation, id);
+                let heads = ExpectedHeads(prior.iter().map(|(e, _)| e.revision_id).collect());
+                let current = match prior {
+                    Some((_, Some(Record::Export(association))))
+                        if association.conversation == self.note.conversation =>
+                    {
+                        Some(association.clone())
+                    }
+                    None => None,
+                    _ => bail!("selected export deleted, foreign or changed kind"),
+                };
+                let revisions = snapshot
+                    .selected_records
+                    .iter()
+                    .filter(|entry| {
+                        export::export_revision_matches(entry, id, self.note.effect_operation)
+                    })
+                    .take(9)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let historical =
+                    Ledger::historical_export_head(&revisions, self.note.conversation, id)?;
+                if let Some(association) = &historical {
+                    let Some((_, Some(Record::Receipt(receipt)))) = projection.head(
+                        Namespace::Conversation,
+                        Ledger::receipt_id(association.operation),
+                    ) else {
+                        bail!("selected export receipt missing");
+                    };
+                    ensure!(
+                        receipt.fingerprint == Ledger::export_fingerprint(association)?
+                            && receipt.acknowledgment.operation == association.operation
+                            && receipt.acknowledgment.conversation == association.conversation
+                            && receipt.acknowledgment.records == vec![id],
+                        "selected export receipt differs"
+                    );
+                }
+                Ok(SelectedExportView {
+                    root: ExpectedHeads(BTreeSet::from([root.revision_id])),
+                    heads,
+                    current,
+                    historical,
+                })
+            },
+        )
+    }
+
+    fn publish(
+        &self,
+        association: ExportAssociation,
+        expected: Option<ExpectedHeads>,
+    ) -> Result<bool> {
+        let prepared = expected.is_some();
+        let token = if prepared {
+            self.token()?
+        } else {
+            self.ready_token()?
+        };
+        self.check_association(&association)?;
+        let (next, reference) = self.policy.with_document_phase(
             self.reader,
             Some(&token),
             NotebookPhase::Publication,
@@ -204,64 +289,172 @@ impl<'a> SelectedNoteExport<'a> {
                     ),
                     _ => bail!("selected export deleted or changed kind"),
                 }
-                let fingerprint =
-                    Ledger::fingerprint(&("selected-note-export-v1", &association, &self.pins))?;
-                let id = association.id;
-                let ledger = Ledger::new(self.reader.writer_store().clone());
-                let export = ledger.envelope(
-                    Namespace::ExportAssociation,
-                    id,
+                self.commit(
+                    (store, &token, reads),
+                    association,
                     parents,
-                    Record::Export(association),
-                    vec![],
-                )?;
-                let receipt = ledger.envelope(
-                    Namespace::Conversation,
-                    Ledger::receipt_id(operation),
-                    ExpectedHeads::default(),
-                    Record::Receipt(Receipt {
-                        fingerprint,
-                        acknowledgment: Acknowledgment {
-                            operation,
-                            conversation: self.note.conversation,
-                            records: vec![id],
-                            applied_root_revision: self.pins[0].revision_id,
-                            binding: Some(self.pins[1].record_id),
-                        },
-                        admitted_intent: None,
-                        marked_question: None,
-                    }),
-                    vec![],
-                )?;
-                store.commit_selected_guarded(
-                    &token,
-                    operation,
-                    vec![export, receipt],
-                    BTreeMap::new(),
-                    reads,
-                    &[],
+                    self.pins[0].revision_id,
                     &mut || self.require_time(),
                 )
             },
+        )?;
+        let mut head = self
+            .head
+            .lock()
+            .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?;
+        head.token = next;
+        if prepared {
+            head.prepared = Some(reference);
+        }
+        Ok(true)
+    }
+
+    // Record only a proven no-send over our exact, still-selected Prepared
+    // revision. Newer document edits and a revoked send deadline cannot undo
+    // that proof. This path grants no destination or page authority.
+    fn settle_no_send(&self, association: ExportAssociation) -> Result<bool> {
+        self.check_association(&association)?;
+        let stage = match association.outcome {
+            Outcome::Canceled => "canceled-no-send",
+            Outcome::Failed => "failed-no-send",
+            _ => bail!("selected export no-send outcome differs"),
+        };
+        ensure!(
+            association
+                .attempt
+                .as_ref()
+                .is_some_and(|a| a.no_send && a.stage_id(stage) == association.operation)
+                || association
+                    .capacities
+                    .as_ref()
+                    .is_some_and(
+                        |a| CapacitiesAttempt::stage_id(a.id, stage) == association.operation
+                    ),
+            "selected export no-send operation differs"
+        );
+        let (original_token, prepared) = {
+            let state = self
+                .head
+                .lock()
+                .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?;
+            (
+                state.token.clone(),
+                state
+                    .prepared
+                    .clone()
+                    .context("no live export preparation")?,
+            )
+        };
+        let _mode = self
+            .reader
+            .reader_mode_lease()?
+            .context("shared export mode absent")?;
+        let (next, _) = SelectedAdmission::with_gates(&[self.reader], |store| {
+            let mut reads =
+                SelectedReadBudget::new(16, MAX_ITEMS as u64, 8 * (MAX_METADATA as u64), 0);
+            let snapshot = store
+                .selected_snapshot_with_budget(original_token.scope(), MAX_ITEMS, &mut reads)?
+                .context("selected note disappeared")?
+                .snapshot;
+            ensure!(
+                snapshot.token.store_generation() == original_token.store_generation(),
+                "selected Store generation changed"
+            );
+            let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+            let prior =
+                projection.current_reference(Namespace::ExportAssociation, association.id)?;
+            ensure!(
+                prior == prepared,
+                "selected export preparation was replaced"
+            );
+            let Record::Export(old) = projection.exact_reference(&prior)? else {
+                bail!("selected export preparation missing");
+            };
+            ensure!(
+                old.outcome == Outcome::Prepared,
+                "selected export is already settled"
+            );
+            association.validate_successor(old)?;
+            let root =
+                projection.current_reference(Namespace::Conversation, self.note.conversation)?;
+            ensure!(
+                projection.current_reference(Namespace::Conversation, self.pins[1].record_id)?
+                    == self.pins[1],
+                "selected note page binding changed"
+            );
+            self.commit(
+                (store, &snapshot.token, &mut reads),
+                association,
+                ExpectedHeads(BTreeSet::from([prior.revision_id])),
+                root.revision_id,
+                &mut || Ok(()),
+            )
+        })?;
+        let mut head = self
+            .head
+            .lock()
+            .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?;
+        head.token = next;
+        head.winner = false;
+        Ok(true)
+    }
+
+    fn commit(
+        &self,
+        (store, token, reads): (&Store, &SelectionToken, &mut SelectedReadBudget),
+        association: ExportAssociation,
+        parents: ExpectedHeads,
+        root: Uuid,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(SelectionToken, IntentRecordRef)> {
+        let id = association.id;
+        let operation = association.operation;
+        let fingerprint = Ledger::export_fingerprint(&association)?;
+        let ledger = Ledger::new(self.reader.writer_store().clone());
+        let export = ledger.envelope(
+            Namespace::ExportAssociation,
+            id,
+            parents,
+            Record::Export(association),
+            vec![],
+        )?;
+        let reference = pending::pin(&export)?;
+        let receipt = ledger.envelope(
+            Namespace::Conversation,
+            Ledger::receipt_id(operation),
+            ExpectedHeads::default(),
+            Record::Receipt(Receipt {
+                fingerprint,
+                acknowledgment: Acknowledgment {
+                    operation,
+                    conversation: self.note.conversation,
+                    records: vec![id],
+                    applied_root_revision: root,
+                    binding: Some(self.pins[1].record_id),
+                },
+                admitted_intent: None,
+                marked_question: None,
+            }),
+            vec![],
+        )?;
+        let publication = store.commit_selected_guarded(
+            token,
+            operation,
+            vec![export, receipt],
+            BTreeMap::new(),
+            reads,
+            &[],
+            check,
         )?;
         ensure!(
             !publication.replayed,
             "historical selected export cannot publish again"
         );
-        self.head
-            .lock()
-            .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?
-            .0 = publication.token;
-        Ok(true)
+        Ok((publication.token, reference))
     }
 
     pub(crate) async fn wait_for_winner(&self, deadline: Instant) -> Result<()> {
-        let original = self
-            .head
-            .lock()
-            .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?
-            .0
-            .clone();
+        let original = self.token()?;
         let mut events = self
             .events
             .lock()
@@ -281,11 +474,12 @@ impl<'a> SelectedNoteExport<'a> {
             winner.previous == original && winner.original_won,
             "selected note was superseded"
         );
-        *self
+        let mut head = self
             .head
             .lock()
-            .map_err(|_| anyhow::anyhow!("selected note head unavailable"))? =
-            (winner.current, true);
+            .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?;
+        head.token = winner.current;
+        head.winner = true;
         Ok(())
     }
 
@@ -326,7 +520,7 @@ impl<'a> SelectedNoteExport<'a> {
             .head
             .lock()
             .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?
-            .0
+            .token
             .clone())
     }
 
@@ -335,14 +529,26 @@ impl<'a> SelectedNoteExport<'a> {
             .head
             .lock()
             .map_err(|_| anyhow::anyhow!("selected note head unavailable"))?;
-        ensure!(head.1, "selected note has no live winning acknowledgement");
-        Ok(head.0.clone())
+        ensure!(
+            head.winner,
+            "selected note has no live winning acknowledgement"
+        );
+        Ok(head.token.clone())
     }
 }
 
 impl crate::note_export::SelectedExportJournal for SelectedNoteExport<'_> {
     fn matches(&self, note: &PreparedNote) -> bool {
         std::ptr::eq(self.note(), note)
+    }
+
+    fn view(&self, id: Uuid) -> crate::note_export::Result<SelectedExportView> {
+        SelectedNoteExport::view(self, id).map_err(|_| crate::note_export::Failure::Storage)
+    }
+
+    fn settle_no_send(&self, association: ExportAssociation) -> crate::note_export::Result<bool> {
+        SelectedNoteExport::settle_no_send(self, association)
+            .map_err(|_| crate::note_export::Failure::Storage)
     }
 
     fn publish(

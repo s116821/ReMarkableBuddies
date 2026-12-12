@@ -45,9 +45,18 @@ pub(crate) struct ExportControl<'a> {
 
 pub(crate) type WinnerWait<'a> = std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
+pub(crate) struct SelectedExportView {
+    pub(crate) root: ExpectedHeads,
+    pub(crate) heads: ExpectedHeads,
+    pub(crate) current: Option<ExportAssociation>,
+    pub(crate) historical: Option<ExportAssociation>,
+}
+
 /// The selected Store owns durable attempt phases and the live Worker admission.
 pub(crate) trait SelectedExportJournal: Sync {
     fn matches(&self, note: &PreparedNote) -> bool;
+    fn view(&self, id: Uuid) -> Result<SelectedExportView>;
+    fn settle_no_send(&self, association: ExportAssociation) -> Result<bool>;
     fn publish(
         &self,
         association: ExportAssociation,
@@ -210,12 +219,22 @@ fn finish_no_send_recorded(
     });
     let mut result = report(&a, status);
     result.failure = failure;
-    let recorded = store_export_state(ledger, selected, a).is_ok();
+    let recorded = store_export_no_send(ledger, selected, a).is_ok();
     if !recorded {
         result.status = ExportStatus::Refused;
         result.failure = Some(Failure::Storage);
     }
     (result, recorded)
+}
+pub(super) fn store_export_no_send(
+    ledger: &Ledger,
+    selected: Option<&dyn SelectedExportJournal>,
+    association: ExportAssociation,
+) -> Result<bool> {
+    if let Some(selected) = selected {
+        return selected.settle_no_send(association);
+    }
+    store_state(ledger, association)
 }
 fn no_send(
     control: &mut Option<&mut ExportControl<'_>>,
@@ -436,11 +455,28 @@ pub(crate) async fn export_with_owner(
             return refusal;
         }
     };
-    match ledger.historical_export_attempt(
-        note.conversation,
-        note.correlation,
-        note.effect_operation,
-    ) {
+    let selected = control.as_deref().and_then(|c| c.selected);
+    let view = match selected
+        .map(|journal| journal.view(note.correlation))
+        .transpose()
+    {
+        Ok(view) => view,
+        Err(failure) => {
+            refusal.failure = Some(failure);
+            return refusal;
+        }
+    };
+    let historical = view.as_ref().map_or_else(
+        || {
+            ledger.historical_export_attempt(
+                note.conversation,
+                note.correlation,
+                note.effect_operation,
+            )
+        },
+        |view| Ok(view.historical.clone()),
+    );
+    match historical {
         Ok(Some(previous)) => {
             if previous.backend != destination.backend()
                 || previous.source_scope != note.source_scope
@@ -476,14 +512,20 @@ pub(crate) async fn export_with_owner(
             return refusal;
         }
     }
-    let heads = match ledger.expected(Namespace::ExportAssociation, note.correlation) {
+    let heads = match view.as_ref().map_or_else(
+        || ledger.expected(Namespace::ExportAssociation, note.correlation),
+        |view| Ok(view.heads.clone()),
+    ) {
         Ok(heads) => heads,
         Err(_) => {
             refusal.failure = Some(Failure::Storage);
             return refusal;
         }
     };
-    let old = match ledger.export_association(note.conversation, note.correlation) {
+    let old = match view.map_or_else(
+        || ledger.export_association(note.conversation, note.correlation),
+        |view| Ok(view.current),
+    ) {
         Ok(old) => old,
         Err(_) => {
             refusal.failure = Some(Failure::Storage);
@@ -570,7 +612,6 @@ pub(crate) async fn export_with_owner(
     if control.is_some() && *canceled.borrow() {
         return report(&a, ExportStatus::CanceledNoEffect);
     }
-    let selected = control.as_deref().and_then(|c| c.selected);
     let fresh = if let Some(selected) = selected {
         selected.publish(a.clone(), Some(heads))
     } else if let Some(c) = control.as_deref_mut() {

@@ -2,8 +2,8 @@
 mod content;
 use super::{
     run::{
-        dispatch, event, pending, report, selection_current, store_export_state, Owner,
-        SelectedExportJournal,
+        dispatch, event, pending, report, selection_current, store_export_no_send,
+        store_export_state, Owner, SelectedExportJournal,
     },
     *,
 };
@@ -399,7 +399,18 @@ impl CapacitiesDestination {
             return fallback(ExportStatus::Refused, Some(Failure::InvalidInput));
         }
         let id = CapacitiesAttempt::association_id(note.conversation, self.space, note.correlation);
-        let initial = match ledger.export_association(note.conversation, id) {
+        let selected = control.as_deref().and_then(|c| c.selected);
+        let view = match selected.map(|journal| journal.view(id)).transpose() {
+            Ok(view) => view,
+            Err(failure) => return fallback(ExportStatus::Refused, Some(failure)),
+        };
+        let current_association = || {
+            view.as_ref().map_or_else(
+                || ledger.export_association(note.conversation, id),
+                |view| Ok(view.current.clone()),
+            )
+        };
+        let initial = match current_association() {
             Ok(current) => current,
             Err(_) => return fallback(ExportStatus::Refused, Some(Failure::Storage)),
         };
@@ -412,7 +423,10 @@ impl CapacitiesDestination {
         let historical = match if original_prepared {
             Ok(None)
         } else {
-            ledger.historical_export_attempt(note.conversation, id, note.effect_operation)
+            view.as_ref().map_or_else(
+                || ledger.historical_export_attempt(note.conversation, id, note.effect_operation),
+                |view| Ok(view.historical.clone()),
+            )
         } {
             Ok(found) => found,
             Err(_) => return fallback(ExportStatus::Refused, Some(Failure::Storage)),
@@ -448,7 +462,7 @@ impl CapacitiesDestination {
         // Guarded Writer preparation has its own receipt fingerprint. A current
         // exact Prepared plan is unresolved custody, not a generic historical
         // receipt or permission to resend after an interrupted publication.
-        match ledger.export_association(note.conversation, id) {
+        match current_association() {
             Ok(Some(current))
                 if current.outcome == Outcome::Prepared
                     && current
@@ -485,12 +499,16 @@ impl CapacitiesDestination {
                 .readback(ledger, found, &mut canceled, budget, None, None)
                 .await;
         }
-        let expected = (|| {
-            let root = ledger.expected(Namespace::Conversation, note.conversation)?;
-            let heads = ledger.expected(Namespace::ExportAssociation, id)?;
-            let current = ledger.export_association(note.conversation, id)?;
-            Ok::<_, anyhow::Error>((root, heads, current))
-        })();
+        let expected = if let Some(view) = view {
+            Ok((view.root, view.heads, view.current))
+        } else {
+            (|| {
+                let root = ledger.expected(Namespace::Conversation, note.conversation)?;
+                let heads = ledger.expected(Namespace::ExportAssociation, id)?;
+                let current = ledger.export_association(note.conversation, id)?;
+                Ok::<_, anyhow::Error>((root, heads, current))
+            })()
+        };
         let Ok((root, heads, current)) = expected else {
             return fallback(ExportStatus::Refused, Some(Failure::Storage));
         };
@@ -530,7 +548,6 @@ impl CapacitiesDestination {
         if *canceled.borrow() || canceled.has_changed().is_err() {
             return fallback(ExportStatus::CanceledNoEffect, None);
         }
-        let selected = control.as_deref().and_then(|c| c.selected);
         let fresh = if let Some(selected) = selected {
             selected.publish(association.clone(), Some(heads))
         } else if let Some(c) = control.as_deref_mut() {
@@ -931,7 +948,7 @@ fn no_send(
     } else {
         transition(&mut association, Outcome::Canceled, "canceled-no-send");
     }
-    let saved = store_export_state(
+    let saved = store_export_no_send(
         ledger,
         control.as_deref().and_then(|c| c.selected),
         association.clone(),

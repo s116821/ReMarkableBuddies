@@ -208,10 +208,6 @@ impl Destination {
         self.0.lock().unwrap().notes.len()
     }
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn write_count(&self) -> usize {
-        self.0.lock().unwrap().writes
-    }
-    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn remote_note_content(&self, id: &str) -> Option<String> {
         self.0
             .lock()

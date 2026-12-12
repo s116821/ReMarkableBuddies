@@ -30,16 +30,20 @@ pub(super) fn current_page(
     if save.capture.pdf.is_some() {
         return (token, UNVERIFIED);
     }
-    let destination =
-        match ConfiguredDestination::selected(policy.config(), None, Some(ledger.store())) {
-            Ok(destination) => destination,
-            Err(_) => {
-                return (
-                    token,
-                    "Draft saved. The configured note destination is unavailable.",
-                )
-            }
-        };
+    let saved = policy.saved_config_revision();
+    let destination = match ConfiguredDestination::selected(
+        policy.config(),
+        Some(&saved),
+        Some(ledger.store()),
+    ) {
+        Ok(destination) => destination,
+        Err(_) => {
+            return (
+                token,
+                "Draft saved. The configured note destination is unavailable.",
+            )
+        }
+    };
     let operation = draft.written.exchange;
     let source = &binding.receipt().source;
     let correlation = match save.choice {
