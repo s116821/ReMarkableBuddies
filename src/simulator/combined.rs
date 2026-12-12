@@ -2744,6 +2744,8 @@ fn exercise_typed_page(
             };
             assert_eq!(saves.try_iter().collect::<Vec<_>>(), expected);
         }
+        // Release the observer's Store handle before simulating a restart.
+        page.on_typed_save = None;
         drop((dispatch, ledger));
         let reopened = files.open()?;
         let answer = reopened.store().value(Namespace::Conversation, answer_id)?;
