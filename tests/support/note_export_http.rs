@@ -136,7 +136,7 @@ impl CapacitiesApi {
     }
 }
 
-fn capacities_ids(block: &mut Value, id: &str) {
+pub(super) fn capacities_ids(block: &mut Value, id: &str) {
     block["id"] = json!(id);
     if let Some(children) = block.get_mut("blocks").and_then(Value::as_array_mut) {
         for (index, child) in children.iter_mut().enumerate() {
@@ -350,7 +350,7 @@ impl Drop for Api {
         }
     }
 }
-fn request(socket: &mut TcpStream) -> (String, String, Value) {
+pub(super) fn request(socket: &mut TcpStream) -> (String, String, Value) {
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
     let end = loop {

@@ -8,8 +8,8 @@ use remarkable_reader_buddy::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{Read, Write},
+    collections::BTreeMap,
+    io::Write,
     net::TcpListener,
     path::PathBuf,
     sync::{
@@ -24,7 +24,7 @@ use tokio::sync::watch;
 mod capacities_flow;
 #[path = "support/note_export_http.rs"]
 mod note_export_http;
-use note_export_http::{wire, Api, CapacitiesApi};
+use note_export_http::{capacities_ids, request as read_fixture_request, wire, Api, CapacitiesApi};
 
 struct LocalStore(PathBuf);
 impl LocalStore {
@@ -1576,7 +1576,7 @@ fn joined_writer_actual_model_and_mem_http_create_restart_refine_update() {
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let (method, path, payload) = request(&mut socket);
+            let (method, path, payload) = read_fixture_request(&mut socket);
             assert_eq!(method, "POST");
             assert_eq!(path, "/v1/chat/completions");
             assert!(payload["messages"].is_array());
