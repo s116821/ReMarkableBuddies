@@ -5,6 +5,7 @@ use crate::{
     conversation::{
         receiving::{
             answer::{self, FollowupAttachments},
+            memory::{research::FrozenResearchContext, FrozenSourceMemoryContext},
             memory::{
                 research::{
                     openai::{OpenAIWebResearch, TransportOptions},
@@ -79,7 +80,7 @@ impl<'a> FollowupResearch<'a> {
     }
 }
 
-fn budget() -> CombinedBudget {
+pub(in crate::workflow) fn budget() -> CombinedBudget {
     CombinedBudget {
         max_encoded_bytes: 512 * 1024,
         max_tokens: 512 * 1024,
@@ -125,6 +126,48 @@ pub(in crate::workflow) fn once<T>(
     Ok(result)
 }
 
+pub(in crate::workflow) fn lookup_required(
+    context: FrozenSourceMemoryContext,
+    config: &Config,
+    search: &OrdinarySearch<'_>,
+    options: ResearchOptions,
+    deadline: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+    handoff: &mut ModelHandoff<'_>,
+) -> Result<FrozenResearchContext> {
+    let models = search
+        .resolve(config)
+        .map_err(|_| ResearchRefusal::Unavailable)?;
+    let (model, endpoint, credential) = models
+        .required_search()
+        .map_err(|_| ResearchRefusal::Unavailable)?;
+    let endpoint = search.endpoint(endpoint);
+    #[cfg(all(test, target_os = "linux", feature = "development-resident-bootstrap"))]
+    let endpoint = crate::workflow::orchestrator::researched_fixture::endpoint(endpoint)?;
+    #[cfg(not(all(test, target_os = "linux", feature = "development-resident-bootstrap")))]
+    let endpoint = endpoint.to_owned();
+    progress()?;
+    let mut progress = |_| progress();
+    let provider = OpenAIWebResearch::new(
+        model.into(),
+        endpoint,
+        credential.into(),
+        TransportOptions::default(),
+        &mut progress,
+    )?
+    .with_guarded_dispatch(handoff, deadline);
+    context.with_research(
+        ResearchInput {
+            policy: ResearchPolicy::Required,
+            directive: ResearchDirective::UsePolicy,
+            provider: Some(&provider),
+            options,
+        },
+        budget(),
+        |text| Ok(text.len()),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::workflow) fn answer(
     ledger: &Ledger,
@@ -166,58 +209,36 @@ pub(in crate::workflow) fn answer(
     };
     let directive = research.directive;
     let deadline = research.deadline;
-    let context = if directive == ResearchDirective::NoInternet
-        || policy == ResearchPolicy::Disabled
-    {
-        context.with_research(
-            ResearchInput {
-                policy,
-                directive,
-                provider: None,
-                options,
-            },
-            budget(),
-            count,
-        )?
-    } else {
-        let search = research
-            .search
-            .as_ref()
-            .ok_or(ResearchRefusal::Unavailable)?;
-        let models = search
-            .resolve(config)
-            .map_err(|_| ResearchRefusal::Unavailable)?;
-        let (model, endpoint, credential) = models
-            .required_search()
-            .map_err(|_| ResearchRefusal::Unavailable)?;
-        let endpoint = search.endpoint(endpoint);
-        #[cfg(all(test, target_os = "linux", feature = "development-resident-bootstrap"))]
-        let endpoint = crate::workflow::orchestrator::researched_fixture::endpoint(endpoint)?;
-        #[cfg(not(all(test, target_os = "linux", feature = "development-resident-bootstrap")))]
-        let endpoint = endpoint.to_owned();
-        check()?;
-        once(&submit, |handoff| {
-            let mut progress = |_| check();
-            let provider = OpenAIWebResearch::new(
-                model.into(),
-                endpoint,
-                credential.into(),
-                TransportOptions::default(),
-                &mut progress,
-            )?
-            .with_guarded_dispatch(handoff, deadline);
+    let context =
+        if directive == ResearchDirective::NoInternet || policy == ResearchPolicy::Disabled {
             context.with_research(
                 ResearchInput {
                     policy,
                     directive,
-                    provider: Some(&provider),
+                    provider: None,
                     options,
                 },
                 budget(),
                 count,
-            )
-        })?
-    };
+            )?
+        } else {
+            let search = research
+                .search
+                .as_ref()
+                .ok_or(ResearchRefusal::Unavailable)?;
+            check()?;
+            once(&submit, |handoff| {
+                lookup_required(
+                    context,
+                    config,
+                    search,
+                    options,
+                    deadline,
+                    &mut || check(),
+                    handoff,
+                )
+            })?
+        };
     check()?;
     let draft = once(&submit, |handoff| {
         answer::answer_followup_guarded(

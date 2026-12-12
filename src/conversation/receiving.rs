@@ -962,6 +962,82 @@ impl Ledger {
         )
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn stock_research_range(
+        records: &[Record],
+        binding: &BindingReceipt,
+        request: &Turn,
+        budget: &ContextBudget,
+    ) -> Result<TurnRange> {
+        let turns = Self::recent_bound_reader_turns(records, binding, true, budget, |turns| {
+            Ok(turns
+                .iter()
+                .filter_map(|turn| turn.text.as_deref())
+                .map(str::len)
+                .sum())
+        })?;
+        ensure!(
+            turns.last() == Some(request),
+            "Stock Reader research turn changed"
+        );
+        Ok(TurnRange {
+            start: turns
+                .first()
+                .context("Stock Reader research history absent")?
+                .sequence,
+            end_exclusive: request
+                .sequence
+                .checked_add(1)
+                .context("Stock Reader history overflow")?,
+        })
+    }
+
+    /// The selected stock source is a saved page capture. This supplies no
+    /// document index and does not give the frozen data view dispatch authority.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn selected_stock_research_context(
+        request: &Turn,
+        capture: Uuid,
+        binding: &BindingReceipt,
+        records: Vec<Record>,
+        media: &[crate::storage::ObjectRef],
+    ) -> Result<FrozenRequestContext> {
+        let context = ContextBudget {
+            max_text_bytes: 24 * 1024,
+            max_turns: 7,
+            provider_token_limit: Some(96 * 1024),
+        };
+        let range = Self::stock_research_range(&records, binding, request, &context)?;
+        Self::assemble_request_data(
+            request.conversation,
+            request.id,
+            Some(range),
+            RequestSource::CapturedPage {
+                origin_turn: request.id,
+                source_record: capture,
+            },
+            ReceivingBudget {
+                context,
+                max_encoded_bytes: 96 * 1024,
+                max_passage_bytes: 16 * 1024,
+                max_passages: 8,
+                neighbors: false,
+            },
+            None,
+            |text| Ok(text.len()),
+            records,
+            "selected-historical",
+            false,
+            false,
+            Some(binding),
+            |reference| {
+                media.iter().any(|object| {
+                    object.sha256 == reference.sha256 && object.bytes == reference.bytes
+                })
+            },
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn assemble_request_data(
         conversation: Uuid,

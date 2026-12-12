@@ -481,9 +481,9 @@ fn answer<M: LLMEngine>(
         // foreground move affects display, while owning-session loss stops work.
         &mut || notebook.check_session(&opened.selection.session),
     )?;
-    let reading = match interpretation {
-        StockRecognition::Read(BoundAnalysis::Answer(reading)) => reading,
-        StockRecognition::Read(BoundAnalysis::MarkedOnly(_)) => {
+    let (reading, intent) = match interpretation {
+        StockRecognition::Read(BoundAnalysis::Answer(reading), intent) => (reading, intent),
+        StockRecognition::Read(BoundAnalysis::MarkedOnly(_), _) => {
             let failure = attempt
                 .selected_first_answer()?
                 .retain_first_request_failure(&opened.binding, AttemptReason::UnclearRequest)?;
@@ -528,7 +528,7 @@ fn answer<M: LLMEngine>(
         engine,
         &mut attempt,
         &opened.binding,
-        &reading,
+        (&reading, intent),
         images,
         (
             opened.selection.document(),
@@ -600,7 +600,7 @@ fn answer<M: LLMEngine>(
 }
 
 enum StockRecognition {
-    Read(BoundAnalysis),
+    Read(BoundAnalysis, Option<Intent>),
     Failed(FailureReply),
 }
 
@@ -625,9 +625,9 @@ fn recognize<M: LLMEngine>(
     );
     engine.clear_content();
     match response.and_then(|raw| stock_interpretation::<M>(&raw)) {
-        Ok((interpretation, _)) => {
+        Ok((interpretation, intent)) => {
             attempt.interpret_with_selection(ledger, interpretation.question(), None)?;
-            Ok(StockRecognition::Read(interpretation))
+            Ok(StockRecognition::Read(interpretation, intent))
         }
         Err(error) => {
             let Some(failure) = error.downcast_ref::<RequestFailure>() else {
@@ -743,7 +743,7 @@ fn compose_answer<M: LLMEngine>(
     engine: &mut M,
     attempt: &mut Attempt,
     binding: &SelectedBindingCandidate,
-    reading: &AnalysisResult,
+    (reading, intent): (&AnalysisResult, Option<Intent>),
     images: &[String],
     (document, preference, history): (Uuid, &crate::config::PersonalizationSnapshot, Option<&str>),
     provider: Option<&dyn crate::memory::Provider>,
@@ -765,46 +765,68 @@ fn compose_answer<M: LLMEngine>(
                     },
                 "Selected stock Reader memory unavailable"
             );
-            Ok::<_, anyhow::Error>((provider, view))
+            Ok::<_, anyhow::Error>((provider, query, view))
         })
         .transpose()?;
-    let memory = memory.as_ref().map(|(provider, view)| (*provider, view));
-    let usable = memory
+    let memory = memory
+        .as_ref()
+        .map(|(provider, query, view)| (*provider, query, view));
+    let joined = memory.map(|(provider, _, view)| (provider, view));
+    let usable = joined
         .map(|(_, view)| view)
         .filter(|view| !view.context.facts.is_empty());
     let mut request_failure = None;
-    let answer = crate::memory::context::answer_with_resident_handoff(
-        engine,
-        &reading.question,
-        images,
-        usable,
-        preference,
-        (
-            history,
-            Some(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE),
+    let (policy, _) = attempt.selected_first_answer()?.first_output_admission()?;
+    let saved = policy.config().research_policy_snapshot()?.policy();
+    let answer = match research::requires_lookup(saved, intent) {
+        Ok(true) => research::answer_selected(
+            ledger,
+            engine,
+            attempt,
+            binding,
+            (&reading.question, preference),
+            memory,
+            progress,
         ),
-        &mut || {
-            attempt.model_progress()?;
-            progress()
-        },
-        &mut |engine, progress| {
-            let result = attempt.selected_first_answer()?.execute_model_with_guard(
-                engine,
-                progress,
-                memory,
-                &mut || Ok(()),
-            );
-            if let Err(error) = &result {
-                request_failure = error.downcast_ref::<RequestFailure>().cloned();
-            }
-            result
-        },
-    );
+        Ok(false) => crate::memory::context::answer_with_resident_handoff(
+            engine,
+            &reading.question,
+            images,
+            usable,
+            preference,
+            (
+                history,
+                Some(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE),
+            ),
+            &mut || {
+                attempt.model_progress()?;
+                progress()
+            },
+            &mut |engine, progress| {
+                let result = attempt.selected_first_answer()?.execute_model_with_guard(
+                    engine,
+                    progress,
+                    joined,
+                    &mut || Ok(()),
+                );
+                if let Err(error) = &result {
+                    request_failure = error.downcast_ref::<RequestFailure>().cloned();
+                }
+                result
+            },
+        ),
+        Err(error) => Err(error),
+    };
     let failure_reason = request_failure.map(|failure| failure.0).or_else(|| {
-        answer
-            .as_ref()
-            .is_err_and(|error| error.is::<crate::memory::context::InvalidAnswer>())
-            .then_some(AttemptReason::RequestFailed)
+        let error = answer.as_ref().err()?;
+        error
+            .downcast_ref::<RequestFailure>()
+            .map(|failure| failure.0.clone())
+            .or_else(|| {
+                error
+                    .is::<crate::memory::context::InvalidAnswer>()
+                    .then_some(AttemptReason::RequestFailed)
+            })
     });
     if let Some(reason) = failure_reason {
         progress()?;
@@ -819,7 +841,7 @@ fn compose_answer<M: LLMEngine>(
         attempt.defer_selected_stock_answer()?;
     }
     let text = Workflow::with_source_description(answer, reading.about.as_deref());
-    attempt.generated_with_memory(ledger, text, memory)?;
+    attempt.generated_with_memory(ledger, text, joined)?;
     Ok(StockAnswer::Generated { tail, notice })
 }
 
@@ -970,27 +992,12 @@ pub(crate) fn run_selected_stock_fixture(
     let source = receipt.source.clone();
     let preference = policy.config().personalization_snapshot()?;
     let provider = stock_memory(&reader, &policy)?;
-    let binding = {
-        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
-        let [catalog, preference] = policy.gates();
-        SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
-            let snapshot = policy.verify_snapshot_locked(store, &reader, &token, &mut reads)?;
-            reader.publish_stock_first_page_locked(
-                store,
-                snapshot,
-                receipt,
-                &[],
-                &mut reads,
-                &mut || Ok(()),
-            )
-        })?
-    };
-    let reused_visit = {
+    let (binding, reused_visit) = {
         use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
         let page = |id: Uuid| PageUuid::parse(&id.to_string()).context("invalid fixture page ID");
         let document = page(source.document)?;
         let source_page = page(source.page)?;
-        let target = page(binding.receipt().observed_page)?;
+        let target = page(receipt.observed_page)?;
         let unrelated = page(Uuid::new_v4())?;
         let order = ReaderFacts::new(
             PageKey {
@@ -1000,6 +1007,31 @@ pub(crate) fn run_selected_stock_fixture(
             vec![unrelated, source_page, target],
         )
         .map_err(|error| anyhow::anyhow!("fixture facts: {error:?}"))?;
+        let binding = {
+            let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+            let [catalog, preference] = policy.gates();
+            SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
+                let snapshot = policy.verify_snapshot_locked(store, &reader, &token, &mut reads)?;
+                if let Some((candidate, _, _)) =
+                    reader.stock_successor_locked(store, &token, &order, &mut reads)?
+                {
+                    ensure!(
+                        candidate.receipt() == &receipt,
+                        "fixture opened a different binding"
+                    );
+                    Ok(candidate)
+                } else {
+                    reader.publish_stock_first_page_locked(
+                        store,
+                        snapshot,
+                        receipt,
+                        &[],
+                        &mut reads,
+                        &mut || Ok(()),
+                    )
+                }
+            })?
+        };
         let mut reads = policy.reads(ReaderPhase::Acquisition)?;
         let [catalog, preference] = policy.gates();
         SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
@@ -1011,7 +1043,7 @@ pub(crate) fn run_selected_stock_fixture(
             assert_eq!(reused.binding_revision(), binding.binding_revision());
             Ok(())
         })?;
-        Selection {
+        let reused = Selection {
             facts: ReaderFacts::new(
                 PageKey {
                     document,
@@ -1023,7 +1055,8 @@ pub(crate) fn run_selected_stock_fixture(
             session: "fixture-stock-reopened-session".into(),
             visit: "fixture-stock-reopened-visit".into(),
             template: "Blank".into(),
-        }
+        };
+        (binding, reused)
     };
     let scene = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
     ensure!(
@@ -1039,7 +1072,7 @@ pub(crate) fn run_selected_stock_fixture(
         &source,
         StockSourceImages::from_blank(scene)?,
     )?;
-    let reading = match recognize(
+    let (reading, intent) = match recognize(
         &ledger,
         engine,
         &mut attempt,
@@ -1048,13 +1081,13 @@ pub(crate) fn run_selected_stock_fixture(
         &mut || Ok(()),
         validate_handoff,
     )? {
-        StockRecognition::Read(BoundAnalysis::Answer(reading)) => reading,
+        StockRecognition::Read(BoundAnalysis::Answer(reading), intent) => (reading, intent),
         StockRecognition::Failed(failure) => {
             assert!(failure.locally_owned_binding);
             assert!(failure.question.is_none());
             return Ok(());
         }
-        StockRecognition::Read(BoundAnalysis::MarkedOnly(_)) => {
+        StockRecognition::Read(BoundAnalysis::MarkedOnly(_), _) => {
             anyhow::bail!("fixture did not recognize a question with a target")
         }
     };
@@ -1076,7 +1109,7 @@ pub(crate) fn run_selected_stock_fixture(
         engine,
         &mut attempt,
         &binding,
-        &reading,
+        (&reading, intent),
         &images,
         (source.document, &preference, None),
         provider.as_deref(),
