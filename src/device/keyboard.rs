@@ -116,6 +116,11 @@ impl Keyboard {
         keys.insert(EvdevKey::KEY_ESC);
         keys.insert(EvdevKey::KEY_LEFT);
         keys.insert(EvdevKey::KEY_UP);
+        #[cfg(feature = "installed-resident-output")]
+        {
+            keys.insert(EvdevKey::KEY_HOME);
+            keys.insert(EvdevKey::KEY_RIGHT);
+        }
 
         keys.insert(EvdevKey::KEY_LEFTCTRL);
         keys.insert(EvdevKey::KEY_LEFTALT);
@@ -274,6 +279,11 @@ impl Keyboard {
         ] {
             keys.insert(key.code());
         }
+        #[cfg(feature = "installed-resident-output")]
+        {
+            keys.insert(EvdevKey::KEY_HOME.code());
+            keys.insert(EvdevKey::KEY_RIGHT.code());
+        }
         let events = keys
             .into_iter()
             .map(|code| InputEvent::new(EvdevEventType::KEY.0, code, 0))
@@ -422,6 +432,31 @@ impl Keyboard {
             .as_mut()
             .map(|device| device.get_syspath().map_err(Into::into))
             .transpose()
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn move_after_stock_heading(
+        &mut self,
+        heading_steps: usize,
+        guard: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.device.is_some() && (1..=32).contains(&heading_steps),
+            "Stock Reader cursor navigation unavailable"
+        );
+        let moved = (|| {
+            for (key, down) in stock_heading_keys(heading_steps) {
+                guard()?;
+                if down {
+                    self.key_down(key)?;
+                } else {
+                    self.key_up(key)?;
+                }
+            }
+            guard()
+        })();
+        let released = self.release_all();
+        moved.and(released)
     }
 
     /// Only the guarded history backend may call this after proving ownership.
@@ -582,10 +617,45 @@ impl Keyboard {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn stock_heading_keys(heading_steps: usize) -> impl Iterator<Item = (EvdevKey, bool)> {
+    [
+        (EvdevKey::KEY_LEFTCTRL, true),
+        (EvdevKey::KEY_HOME, true),
+        (EvdevKey::KEY_HOME, false),
+        (EvdevKey::KEY_LEFTCTRL, false),
+    ]
+    .into_iter()
+    .chain(
+        (0..heading_steps)
+            .flat_map(|_| [(EvdevKey::KEY_RIGHT, true), (EvdevKey::KEY_RIGHT, false)]),
+    )
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::Keyboard;
     use std::cell::Cell;
+
+    #[cfg(feature = "installed-resident-output")]
+    #[test]
+    fn stock_history_positioning_emits_only_non_selecting_cursor_keys() {
+        use super::{stock_heading_keys, EvdevKey};
+        let keys = stock_heading_keys(2).collect::<Vec<_>>();
+        assert_eq!(
+            keys,
+            [
+                (EvdevKey::KEY_LEFTCTRL, true),
+                (EvdevKey::KEY_HOME, true),
+                (EvdevKey::KEY_HOME, false),
+                (EvdevKey::KEY_LEFTCTRL, false),
+                (EvdevKey::KEY_RIGHT, true),
+                (EvdevKey::KEY_RIGHT, false),
+                (EvdevKey::KEY_RIGHT, true),
+                (EvdevKey::KEY_RIGHT, false),
+            ]
+        );
+    }
 
     #[test]
     fn installed_plain_text_preserves_key_events_and_skips_transition_waits() {
