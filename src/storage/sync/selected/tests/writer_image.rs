@@ -3319,12 +3319,12 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
 fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> Result<()> {
     use crate::{
         conversation::{
-            target::{geometry::Geometry, parse_candidate},
-            BindingAcquisition, BindingReceipt, Mode, Outcome, Record, Role,
-            SelectedDomainProjection, SelectedReaderText, SelectedReaderWrite,
+            target::geometry::Geometry, BindingAcquisition, BindingReceipt, Mode, Outcome, Record,
+            Role, SelectedDomainProjection, SelectedReaderText, SelectedReaderWrite,
             SelectedWriterPublication, SourceObservation,
         },
         device::stock_reader::PROCEDURE,
+        workflow::selected_stock_note_fixture,
         writer::selected::{run_fresh_capture, run_fresh_stock_target, WriterTargetRequest},
     };
     use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as SdkUuid};
@@ -3437,8 +3437,11 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
         order_revision: Some(digest(&serde_json::to_vec(&order)?)),
         ..initial
     };
-    let candidate = parse_candidate(r#"{"subject":"Left concept","geometry":{"components":[[[0,0],[500000,0],[500000,1000000],[0,1000000]]]},"understanding":{"status":"interpreted"}}"#)
-        .context("stock Writer fixture circle")?;
+    let route = selected_stock_note_fixture(
+        r#"{"intent":"writer-circled","request":"Make a note from inside the circle","target":{"subject":"Left concept","geometry":{"components":[[[100000,100000],[500000,100000],[500000,900000],[100000,900000]]]},"understanding":{"status":"interpreted"}}}"#,
+    )?.context("stock Writer fixture draft was not routed")?;
+    assert!(route.separate_export.is_none());
+    let candidate = route.outline.context("stock Writer fixture circle")?;
     let masked =
         candidate
             .geometry
@@ -3452,7 +3455,7 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
     for (index, circled) in [false, true, true].into_iter().enumerate() {
         let operation = Uuid::from_u128(0x00000000_0000_4000_8000_000000000512 + index as u128);
         let request = if circled {
-            "Make a note from inside the circle"
+            route.request.as_str()
         } else {
             "Make a note from this page"
         };

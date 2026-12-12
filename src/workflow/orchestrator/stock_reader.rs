@@ -47,6 +47,8 @@ mod writer_display;
 #[cfg(test)]
 pub(crate) use selected::run_selected_stock_fixture;
 pub(crate) use selected::run_selected_stock_reader;
+#[cfg(test)]
+pub(crate) use submission::selected_stock_note_fixture;
 
 impl<M: LLMEngine> Orchestrator<M> {
     /// Dedicated stock package entry. Native payloads and their profile are separate.

@@ -17,6 +17,46 @@ pub(super) enum NoteAction {
     Clarify(&'static str),
 }
 
+pub(super) struct NoteDraft {
+    pub(super) outline: Option<Candidate>,
+    pub(super) export: Option<NoteExport>,
+}
+
+impl NoteAction {
+    pub(super) fn into_draft(self) -> Option<NoteDraft> {
+        let (outline, export) = match self {
+            Self::Page { export } => (None, export),
+            Self::Circled { target, export } => (Some(target), export),
+            Self::Clarify(_) => return None,
+        };
+        Some(NoteDraft { outline, export })
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct StockNoteFixture {
+    pub request: String,
+    pub outline: Option<Candidate>,
+    pub separate_export: Option<bool>,
+}
+
+#[cfg(test)]
+pub(crate) fn selected_stock_note_fixture(reply: &str) -> Result<Option<StockNoteFixture>> {
+    let Routed::Note {
+        request, action, ..
+    } = parse(reply)?
+    else {
+        return Ok(None);
+    };
+    Ok(action.into_draft().map(|draft| StockNoteFixture {
+        request,
+        outline: draft.outline,
+        separate_export: draft
+            .export
+            .map(|choice| matches!(choice, NoteExport::Separate)),
+    }))
+}
+
 pub(super) enum Routed {
     Reader(String),
     Note {

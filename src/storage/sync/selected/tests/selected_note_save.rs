@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     conversation::{
         selected_note_export::{SelectedNoteExport, SelectedNoteScope},
-        target::{geometry::Geometry, parse_candidate},
+        target::geometry::Geometry,
         BindingAcquisition, BindingReceipt, CapacitiesAttempt, Ledger, Outcome, Record,
         SelectedBindingInspection, SelectedDomainProjection, SelectedReaderText,
         SelectedReaderWrite, SelectedWriterPublication, SourceObservation,
@@ -15,6 +15,7 @@ use crate::{
         ExportControl, ExportObservation, ExportOwner, ExportPhase, ExportStatus,
     },
     storage::{selection::SelectionMutation, Fault},
+    workflow::selected_stock_note_fixture,
     writer::selected::{run_fresh_capture, run_fresh_stock_target, WriterTargetRequest},
 };
 
@@ -42,6 +43,9 @@ fn selected_stock_configured_capacities_save_verifies_content_and_reopens_withou
 #[test]
 fn selected_stock_circled_save_sends_the_masked_draft_and_respects_an_uncertain_write() -> Result<()>
 {
+    assert!(selected_stock_note_fixture(
+        r#"{"intent":"writer-export-circled","request":"Save a note about the circled part","separate_note":false,"target":null}"#,
+    )?.is_none());
     exercise(false, false, true, true)?;
     exercise(false, true, false, true)
 }
@@ -131,11 +135,17 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         evidence_origin: PROCEDURE.into(),
         acquisition: BindingAcquisition::Inserted,
     };
-    let exact_request = if circled {
-        "Save a note about the circled part"
+    let reply = if circled {
+        r#"{"intent":"writer-export-circled","request":"Save a note about the circled part","separate_note":false,"target":{"subject":"Left concept","geometry":{"components":[[[100000,100000],[500000,100000],[500000,900000],[100000,900000]]]},"understanding":{"status":"interpreted"}}}"#
     } else {
-        "Save a note from this page"
+        r#"{"intent":"writer-export-current-page","request":"Save a note from this page","separate_note":false}"#
     };
+    let route = selected_stock_note_fixture(reply)?.context("stock save was not routed")?;
+    let exact_request = route.request.as_str();
+    let separate = route
+        .separate_export
+        .context("stock save lost its export intent")?;
+    assert_eq!(route.outline.is_some(), circled);
     let binding = SelectedAdmission::with_gates(&[&fixture.writer], |store| {
         let mut reads = route::allowance();
         let snapshot = store
@@ -161,8 +171,6 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
     let mut png = std::io::Cursor::new(Vec::new());
     pixels.write_to(&mut png, image::ImageFormat::Png)?;
     let png = png.into_inner();
-    let candidate = parse_candidate(r#"{"subject":"Left concept","geometry":{"components":[[[0,0],[500000,0],[500000,1000000],[0,1000000]]]},"understanding":{"status":"interpreted"}}"#)
-        .context("fixture circle is invalid")?;
     let generate = |policy: &ReaderPreferences,
                     token: &SelectionToken,
                     operation: Uuid,
@@ -176,7 +184,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
         };
         let mut revised_pixels = pixels.clone();
         if revised {
-            revised_pixels.put_pixel(50, 400, image::Rgba([0, 0, 0, 255]));
+            revised_pixels.put_pixel(200, 400, image::Rgba([0, 0, 0, 255]));
         }
         let mut revision = std::io::Cursor::new(Vec::new());
         let original = if revised {
@@ -204,9 +212,9 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
                     &mut reads,
                 )?
                 .publish_locked(store, token, &mut reads)?;
-                if !circled {
+                let Some(candidate) = route.outline.as_ref() else {
                     return Ok((accepted, prepared, None));
-                }
+                };
                 let interpreted = SelectedReaderWrite {
                     operation: writer::stage(operation, "target-interpretation"),
                     root: prepared.root.clone(),
@@ -268,11 +276,14 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
                 &|| Ok(()),
             )?;
             assert_eq!(Geometry::mask_derivations_for_test() - masks, 1);
-            let derived = candidate.geometry.as_ref().unwrap().mask_png(
-                &original,
-                [1404, 1872],
-                &mut || Ok(()),
-            )?;
+            let derived = route
+                .outline
+                .as_ref()
+                .unwrap()
+                .geometry
+                .as_ref()
+                .unwrap()
+                .mask_png(&original, [1404, 1872], &mut || Ok(()))?;
             assert_eq!(model.calls[0], [STANDARD.encode(derived)]);
             report
         } else {
@@ -319,7 +330,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -
     let destination = open_destination(fixture_store)?;
     let scope = || {
         if circled {
-            SelectedNoteScope::Region { separate: false }
+            SelectedNoteScope::Region { separate }
         } else {
             SelectedNoteScope::Page(correlation)
         }

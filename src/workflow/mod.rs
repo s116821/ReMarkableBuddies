@@ -7,7 +7,9 @@ pub mod orchestrator;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) use orchestrator::stock_reader::run_selected_stock_reader;
 #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
-pub(crate) use orchestrator::stock_reader::{run_selected_stock_fixture, stock_recognition_inputs};
+pub(crate) use orchestrator::stock_reader::{
+    run_selected_stock_fixture, selected_stock_note_fixture, stock_recognition_inputs,
+};
 #[cfg(all(
     test,
     target_os = "linux",
