@@ -395,25 +395,41 @@ fn receive<M: LLMEngine>(
     let rendered = stock_source_images(&captured, policy.acquisition_deadline(), &mut || {
         workflow.check_request_progress()
     });
-    let (page, paper_revision) = report_stock_source_failure(rendered, opened.fresh, || {
+    let scene = notebook.scene(&opened.selection).ok();
+    let target = scene.as_ref().map(|scene| StockOutputTarget {
+        notebook,
+        opened: &opened.selection,
+        baseline: scene.as_deref(),
+        inserted: opened.fresh,
+    });
+    let (page, paper_revision) = report_stock_source_failure(rendered, || {
         use crate::workflow::resident_source::SelectedFirstOutputTarget;
         workflow.check_request_progress()?;
         policy.require_acquisition_time()?;
         confirm_stock(notebook, &opened.selection, &mut input)?;
-        SelectedFirstOutputTarget::for_stock(&opened.binding, &opened.selection)?;
-        let scene = notebook.scene(&opened.selection)?;
-        ensure!(
-            revision(scene.as_deref()) == opened.binding.receipt().persisted_revision,
-            "Selected stock source failure destination changed"
-        );
-        let target = StockOutputTarget {
-            notebook,
-            opened: &opened.selection,
-            baseline: scene.as_deref(),
-            inserted: true,
-        };
+        let target = target
+            .as_ref()
+            .context("Selected stock destination unreadable")?;
+        if opened.fresh {
+            SelectedFirstOutputTarget::for_stock(&opened.binding, &opened.selection)?;
+            ensure!(
+                revision(target.baseline) == opened.binding.receipt().persisted_revision,
+                "Selected stock source failure destination changed"
+            );
+        } else {
+            policy.require_unfenced_document()?;
+            ensure!(
+                opened.binding.binding_actor() == reader.writer_store().actor_id,
+                "Reused stock conversation belongs to another tablet"
+            );
+            SelectedFirstOutputTarget::for_reused_stock(
+                &opened.binding,
+                &opened.selection,
+                &target.revision().context("Reused stock scene absent")?,
+            )?;
+        }
         let _pin = pin_stock_feedback(&policy, &reader, opened.binding.selection())?;
-        present_source_failure(workflow, &target, &mut input)
+        present_source_failure(workflow, target, &mut input)
     })?;
     if let Some(revision) = paper_revision {
         observation.content_revision = Some(revision);
@@ -425,13 +441,6 @@ fn receive<M: LLMEngine>(
         .into_iter()
         .map(|bytes| STANDARD.encode(bytes))
         .collect::<Vec<_>>();
-    let scene = notebook.scene(&opened.selection).ok();
-    let target = scene.as_ref().map(|scene| StockOutputTarget {
-        notebook,
-        opened: &opened.selection,
-        baseline: scene.as_deref(),
-        inserted: opened.fresh,
-    });
     let mut display = Display {
         target: target.as_ref(),
         input: &mut input,
