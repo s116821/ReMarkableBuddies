@@ -8,7 +8,6 @@ use crate::{
             SelectionToken,
         },
         sync::selected::{NotebookPhase, ReaderPreferences, RequestPreferences},
-        MAX_METADATA,
     },
 };
 use std::{sync::Mutex, time::Instant};
@@ -349,9 +348,8 @@ impl<'a> SelectedNoteExport<'a> {
             .reader
             .reader_mode_lease()?
             .context("shared export mode absent")?;
+        let mut reads = self.policy.selected_export_settlement_reads()?;
         let output_token = SelectedAdmission::with_gates(&[self.reader], |store| {
-            let mut reads =
-                SelectedReadBudget::new(16, MAX_ITEMS as u64, 8 * (MAX_METADATA as u64), 0);
             let snapshot = store
                 .selected_snapshot_with_budget(original_token.scope(), MAX_ITEMS, &mut reads)?
                 .context("selected note disappeared")?
@@ -551,6 +549,9 @@ impl crate::note_export::SelectedExportJournal for SelectedNoteExport<'_> {
 
     fn settle_no_send(&self, association: ExportAssociation) -> crate::note_export::Result<bool> {
         SelectedNoteExport::settle_no_send(self, association)
+            .inspect_err(|error| {
+                log::debug!("Could not record an unsent selected export: {error:#}")
+            })
             .map_err(|_| crate::note_export::Failure::Storage)
     }
 

@@ -697,6 +697,18 @@ impl RequestPreferences {
         self.check_joined_progress(Some((writer, token)))
     }
 
+    /// Settlement records a proven no-send even if the send window has
+    /// closed. It still spends the request's original publication allowance.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn selected_export_settlement_reads(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, SelectedReadBudget>> {
+        self.reads
+            .finish
+            .lock()
+            .map_err(|_| anyhow::anyhow!("selected export settlement allowance unavailable"))
+    }
+
     /// Consume this phase's original read allowance while holding the complete
     /// document/preference/memory gate set. The callback may synchronously
     /// submit or publish, but must never wait for a model response.
