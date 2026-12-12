@@ -20,7 +20,7 @@ use crate::{
     workflow::resident_output::{
         development::{
             saved_reader::{read_revision, SceneEvents},
-            unified_stock_reader_text,
+            unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
         },
         format_answer_after_question, format_exchange, ResidentOutputText,
     },
@@ -32,7 +32,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const MAX_KEYBOARD_WRITE: usize = 512;
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
 mod selected;
@@ -710,7 +709,7 @@ impl StockOutputTarget<'_> {
 
 fn stock_answer_tail(answer: &str, supports: impl FnOnce(&str) -> bool) -> (String, bool) {
     let tail = format_answer_after_question(answer);
-    if tail.chars().count() <= MAX_KEYBOARD_WRITE && supports(&tail) {
+    if tail.chars().count() <= KEYBOARD_MAX_CHARACTERS && supports(&tail) {
         (tail, false)
     } else {
         (
@@ -757,7 +756,7 @@ impl StockWrite {
     ) -> Result<(Self, String)> {
         let keyboard = Keyboard::new(false, true);
         let text = unified_stock_reader_text(new, reader, |text| {
-            text.chars().count() <= MAX_KEYBOARD_WRITE && keyboard.supports_text(text)
+            text.chars().count() <= KEYBOARD_MAX_CHARACTERS && keyboard.supports_text(text)
         });
         let path = target.notebook.scene_path(target.opened)?;
         let watch = SceneEvents::new(path.clone())?;
@@ -778,7 +777,7 @@ impl StockWrite {
 
     fn check_text(&self, text: &str) -> Result<()> {
         ensure!(
-            text.chars().count() <= MAX_KEYBOARD_WRITE && self.keyboard.supports_text(text),
+            text.chars().count() <= KEYBOARD_MAX_CHARACTERS && self.keyboard.supports_text(text),
             "Stock Reader output exceeds the keyboard's bounds"
         );
         Ok(())
@@ -900,7 +899,9 @@ fn present_stock_failure(
         question.map(|question| stock_page_text(first, &format_exchange(question, message)));
     let text = exchange
         .as_deref()
-        .filter(|text| text.chars().count() <= MAX_KEYBOARD_WRITE && keyboard.supports_text(text))
+        .filter(|text| {
+            text.chars().count() <= KEYBOARD_MAX_CHARACTERS && keyboard.supports_text(text)
+        })
         .unwrap_or(&reply);
     ensure!(
         keyboard.supports_text(text),

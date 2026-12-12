@@ -33,7 +33,7 @@ pub(in crate::workflow) const UNIFIED_BINDING_PROCEDURE: &str =
     "installed-full-admission-fresh-observe-unified-display-v1";
 pub(in crate::workflow) const UNWRITTEN_SCENE: &str = "installed-unwritten-scene-v1";
 const SCENE_LIMIT: u64 = 16 * 1024 * 1024;
-const KEYBOARD_MAX_CHARACTERS: usize = 512;
+pub(in crate::workflow) const KEYBOARD_MAX_CHARACTERS: usize = 512;
 const NATIVE_ROOT: &str = "/home/root/.local/share/remarkable/xochitl";
 const HEADING_ROWS: std::ops::Range<u32> = 110..330;
 const HEADING_COLUMNS: std::ops::Range<u32> = 200..1240;
