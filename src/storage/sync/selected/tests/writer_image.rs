@@ -1504,9 +1504,20 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
     assert_eq!(first_mark["region"], json!([12, 24, 48, 16]));
     assert_eq!(first_mark["source"]["document"], json!(document));
     assert_eq!(first_mark["source"]["page"], json!(source));
-    assert_eq!(
-        first_mark["interpreted_turn"]["revision"],
-        json!(old_turn.revision_id)
+    let interpreted: crate::storage::captured::RecordRef =
+        serde_json::from_value(first_mark["interpreted_turn"].clone())?;
+    assert_eq!(interpreted.record, old_turn.record_id);
+    // The clarification publishes a later User revision. The mark pins the
+    // interpretation that originally saved the region and wording together.
+    let original = projection.exact_reference(&crate::conversation::IntentRecordRef {
+        namespace: interpreted.namespace,
+        record_id: interpreted.record,
+        revision_id: interpreted.revision,
+        object: interpreted.object,
+    })?;
+    assert!(
+        matches!(original, Record::Turn(turn) if turn.text.as_deref() == Some(FIRST)
+        && turn.outcome == Outcome::Interpreted && turn.sources == [old_capture.record_id])
     );
     assert_eq!(first_mark["capture"]["object"], json!(old_capture.object));
 
