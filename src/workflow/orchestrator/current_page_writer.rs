@@ -72,10 +72,10 @@ pub(super) struct ResidentSave<'a> {
 }
 
 pub(super) struct DraftSave {
-    scope: NoteScope,
     correlation: Uuid,
     operation: Uuid,
-    export: NoteExport,
+    updating: bool,
+    update_source_page: bool,
 }
 
 impl DraftSave {
@@ -86,11 +86,16 @@ impl DraftSave {
         operation: Uuid,
         export: NoteExport,
     ) -> Self {
+        let updating = matches!(export, NoteExport::Update);
         Self {
-            scope,
-            correlation: scope.correlation(document, page),
+            correlation: if updating {
+                scope.correlation(document, page)
+            } else {
+                scope.separate(operation)
+            },
             operation,
-            export,
+            updating,
+            update_source_page: updating && scope == NoteScope::Page,
         }
     }
 }
@@ -341,155 +346,12 @@ impl<M: LLMEngine> Orchestrator<M> {
         dispatch: &Dispatch<'_>,
         save: DraftSave,
         selected: WriterSelection,
-        check_source: impl FnMut(&mut Workflow, &Ledger, Phase) -> Result<()>,
-    ) -> Result<(WriterSelection, &'static str)> {
-        use crate::note_export::dispatch::ConfiguredDestination;
-        let config = dispatch.config;
-        if !dispatch.admits(Mode::Writer, true) {
-            return Ok((selected, "Draft saved. Note export is disabled."));
-        }
-        let saved = config.saved_revision();
-        #[cfg(test)]
-        if let Some(destination) = &dispatch.test_note_destination {
-            return self.export_to_destination(
-                save,
-                selected,
-                config,
-                saved.as_ref(),
-                &crate::note_export::dispatch::LegacyDestination(destination.as_ref()),
-                check_source,
-            );
-        }
-        let destination = match ConfiguredDestination::selected(
-            config,
-            saved.as_ref(),
-            Some(self.ledger.store()),
-        ) {
-            Ok(destination) => destination,
-            Err(_) => {
-                return Ok((
-                    selected,
-                    "Draft saved. The configured note destination is unavailable.",
-                ))
-            }
-        };
-        self.export_to_destination(
-            save,
-            selected,
-            config,
-            saved.as_ref(),
-            &destination,
-            check_source,
-        )
-    }
-
-    fn export_to_destination(
-        &mut self,
-        save: DraftSave,
-        selected: WriterSelection,
-        config: &crate::config::Config,
-        saved: Option<&crate::config::SavedRevision>,
-        destination: &impl crate::note_export::dispatch::OwnedDestination,
         mut check_source: impl FnMut(&mut Workflow, &Ledger, Phase) -> Result<()>,
     ) -> Result<(WriterSelection, &'static str)> {
-        use crate::{
-            note_export::{ExportStatus, Failure},
-            writer_flow::{Request, Status},
-        };
-
         let ledger = Ledger::new(self.ledger.store().clone());
-        let draft = selected.draft_value()?;
-        let conversation = draft.conversation;
-        let current = save.correlation;
-        let updating = matches!(save.export, NoteExport::Update);
-        let correlation = if updating {
-            if ledger
-                .correlated_export_owner(current)?
-                .is_some_and(|owner| owner != conversation)
-            {
-                return Ok((selected, "Draft saved. An earlier save is linked to another conversation. Check that export before retrying."));
-            }
-            let correlation = match save.scope {
-                NoteScope::Page => {
-                    legacy_page_correlation(&ledger, &selected, conversation, current)?
-                }
-                NoteScope::Notebook | NoteScope::Region(_) => current,
-            };
-            let association = destination.association_id(conversation, correlation);
-            if ledger
-                .original_exports(conversation, correlation)?
-                .iter()
-                .any(|old| old.id != association || old.backend != destination.backend())
-            {
-                return Ok((selected, "Draft saved. An earlier save used a different destination. Check that export before retrying."));
-            }
-            correlation
-        } else {
-            save.scope.separate(save.operation)
-        };
-        let request = Request::ExportDraft {
-            conversation,
-            draft: draft.id,
-            correlation,
-            outer_operation: writer::stage(save.operation, "save-note"),
-            effect_operation: writer::stage(save.operation, "save-note-effect"),
-        };
-        let preference = config.personalization_snapshot()?;
-        let check = |phase| -> Result<()> {
-            check_source(&mut self.workflow, &ledger, phase)?;
-            if phase == Phase::BeforeAdmission {
-                ensure!(
-                    ledger.expected(Namespace::Conversation, conversation)? == selected.root,
-                    "Writer draft changed before export"
-                );
-                if updating {
-                    ensure!(
-                        ledger
-                            .correlated_export_owner(current)?
-                            .is_none_or(|owner| owner == conversation),
-                        "Note export owner changed"
-                    );
-                }
-            }
-            ensure!(
-                saved.is_none_or(|revision| revision.current()),
-                "Note destination configuration changed"
-            );
-            Ok(())
-        };
-        let report = crate::writer_flow::run_guarded_draft_export(
-            &ledger,
-            destination,
-            &request,
-            &preference,
-            check,
-        );
-        check_source(&mut self.workflow, &ledger, Phase::Complete)?;
-        let visible = ledger.select_writer_for_flow(
-            conversation,
-            draft.id,
-            ledger.expected(Namespace::Conversation, conversation)?,
-        )?;
-        ensure!(
-            selected.same_draft_and_source(&visible),
-            "Writer draft changed during export"
-        );
-        let limit_refused = report.export.is_some_and(|export| {
-            export.status == ExportStatus::Refused && export.failure == Some(Failure::RateLimited)
-        });
-        let result = match report.status {
-            Status::Exported | Status::HistoricalExport => {
-                "Saved to your configured note destination."
-            }
-            Status::ReconcileRequired => {
-                "The destination may have received the note. Check the destination before retrying."
-            }
-            Status::Refused if limit_refused => {
-                "Your note destination reached a limit. Try exporting again later."
-            }
-            _ => "Draft saved. Export could not be verified.",
-        };
-        Ok((visible, result))
+        export_draft(dispatch, &ledger, save, selected, |phase| {
+            check_source(&mut self.workflow, &ledger, phase)
+        })
     }
 
     pub(super) fn prepare_installed_writer_capture(
@@ -610,6 +472,248 @@ impl<M: LLMEngine> Orchestrator<M> {
     pub(super) fn require_same_resident_source(&mut self, deadline: Instant) -> Result<()> {
         require_same_resident_source(&mut self.workflow, deadline)
     }
+}
+
+/// Save the exact reviewed draft. Its original source survives refinements;
+/// this submission identifies the export attempt, independently of the note.
+pub(in crate::workflow) fn export_reviewed_draft(
+    dispatch: &Dispatch<'_>,
+    ledger: &Ledger,
+    selected: WriterSelection,
+    operation: Uuid,
+    check: impl FnMut(Phase) -> Result<()>,
+) -> Result<(WriterSelection, &'static str)> {
+    use crate::conversation::Record;
+    let (correlation, update_source_page) = match selected.source_record()? {
+        Record::ArchivedNormalizedSource(source) => (
+            match source.selection {
+                TextScope::SuppliedNotebook => {
+                    writer::stage(source.document, "whole-notebook-note")
+                }
+                TextScope::Page { .. } => writer::stage(source.id, "reviewed-draft-note"),
+            },
+            false,
+        ),
+        Record::RegionSource(source) => (
+            source.installed_region.as_ref().map_or_else(
+                || writer::stage(source.id, "reviewed-draft-note"),
+                |region| crate::conversation::target::InstalledRegion::correlation(region.id),
+            ),
+            false,
+        ),
+        Record::NormalizedText(source)
+            if source
+                .document
+                .extractor_revision
+                .starts_with(crate::retrieval::notebook::WRITER_DISPLAYED_VISUAL_REVISION) =>
+        {
+            let user = ledger.writer_turn(source.turn, source.conversation)?;
+            ensure!(
+                user.role == Role::User
+                    && user.sources.contains(&source.id)
+                    && user.id == writer::stage(user.exchange, "user"),
+                "Displayed Writer draft has no matching original request"
+            );
+            let capture_turn = writer::stage(user.exchange, "source-capture");
+            let captured = ledger
+                .store()
+                .value(
+                    Namespace::Source,
+                    writer::stage(user.exchange, "source-evidence"),
+                )?
+                .context("Displayed Writer draft has no saved page capture")?;
+            let document = source.document.document;
+            let page = match Ledger::decode(&captured)? {
+                Record::Source(image)
+                    if image.conversation == user.conversation
+                        && image.turn == capture_turn
+                        && image.purpose == "writer-saved-source"
+                        && image.observation.evidence_procedure
+                            == crate::conversation::STOCK_READER_ORIGIN
+                        && image.observation.capability_revision
+                            == crate::conversation::STOCK_READER_ORIGIN
+                        && image.observation.document == document =>
+                {
+                    image.observation.page
+                }
+                Record::ResidentCapture(image)
+                    if image.conversation == user.conversation
+                        && image.turn == capture_turn
+                        && image.before.document == document =>
+                {
+                    image.before.page
+                }
+                _ => anyhow::bail!("Displayed Writer draft belongs to another source capture"),
+            };
+            (page_note(document, page), true)
+        }
+        Record::NormalizedText(source) => (writer::stage(source.id, "reviewed-draft-note"), false),
+        _ => anyhow::bail!("Reviewed Writer draft has no exportable source"),
+    };
+    export_draft(
+        dispatch,
+        ledger,
+        DraftSave {
+            correlation,
+            operation,
+            updating: true,
+            update_source_page,
+        },
+        selected,
+        check,
+    )
+}
+
+fn export_draft(
+    dispatch: &Dispatch<'_>,
+    ledger: &Ledger,
+    save: DraftSave,
+    selected: WriterSelection,
+    check_source: impl FnMut(Phase) -> Result<()>,
+) -> Result<(WriterSelection, &'static str)> {
+    use crate::note_export::dispatch::ConfiguredDestination;
+    dispatch.require_ledger(ledger)?;
+    let config = dispatch.config;
+    if !dispatch.admits(Mode::Writer, true) {
+        return Ok((selected, "Draft saved. Note export is disabled."));
+    }
+    let saved = config.saved_revision();
+    #[cfg(test)]
+    if let Some(destination) = &dispatch.test_note_destination {
+        return export_to_destination(
+            ledger,
+            save,
+            selected,
+            config,
+            saved.as_ref(),
+            &crate::note_export::dispatch::LegacyDestination(destination.as_ref()),
+            check_source,
+        );
+    }
+    let destination =
+        match ConfiguredDestination::selected(config, saved.as_ref(), Some(ledger.store())) {
+            Ok(destination) => destination,
+            Err(_) => {
+                return Ok((
+                    selected,
+                    "Draft saved. The configured note destination is unavailable.",
+                ))
+            }
+        };
+    export_to_destination(
+        ledger,
+        save,
+        selected,
+        config,
+        saved.as_ref(),
+        &destination,
+        check_source,
+    )
+}
+
+fn export_to_destination(
+    ledger: &Ledger,
+    save: DraftSave,
+    selected: WriterSelection,
+    config: &crate::config::Config,
+    saved: Option<&crate::config::SavedRevision>,
+    destination: &impl crate::note_export::dispatch::OwnedDestination,
+    mut check_source: impl FnMut(Phase) -> Result<()>,
+) -> Result<(WriterSelection, &'static str)> {
+    use crate::{
+        note_export::{ExportStatus, Failure},
+        writer_flow::{Request, Status},
+    };
+
+    let draft = selected.draft_value()?;
+    let conversation = draft.conversation;
+    let current = save.correlation;
+    let updating = save.updating;
+    let correlation = if updating {
+        if ledger
+            .correlated_export_owner(current)?
+            .is_some_and(|owner| owner != conversation)
+        {
+            return Ok((selected, "Draft saved. An earlier save is linked to another conversation. Check that export before retrying."));
+        }
+        let correlation = if save.update_source_page {
+            legacy_page_correlation(ledger, &selected, conversation, current)?
+        } else {
+            current
+        };
+        let association = destination.association_id(conversation, correlation);
+        if ledger
+            .original_exports(conversation, correlation)?
+            .iter()
+            .any(|old| old.id != association || old.backend != destination.backend())
+        {
+            return Ok((selected, "Draft saved. An earlier save used a different destination. Check that export before retrying."));
+        }
+        correlation
+    } else {
+        current
+    };
+    let request = Request::ExportDraft {
+        conversation,
+        draft: draft.id,
+        correlation,
+        outer_operation: writer::stage(save.operation, "save-note"),
+        effect_operation: writer::stage(save.operation, "save-note-effect"),
+    };
+    let preference = config.personalization_snapshot()?;
+    let check = |phase| -> Result<()> {
+        check_source(phase)?;
+        if phase == Phase::BeforeAdmission {
+            ensure!(
+                ledger.expected(Namespace::Conversation, conversation)? == selected.root,
+                "Writer draft changed before export"
+            );
+            if updating {
+                ensure!(
+                    ledger
+                        .correlated_export_owner(current)?
+                        .is_none_or(|owner| owner == conversation),
+                    "Note export owner changed"
+                );
+            }
+        }
+        ensure!(
+            saved.is_none_or(|revision| revision.current()),
+            "Note destination configuration changed"
+        );
+        Ok(())
+    };
+    let report = crate::writer_flow::run_guarded_draft_export(
+        ledger,
+        destination,
+        &request,
+        &preference,
+        check,
+    );
+    check_source(Phase::Complete)?;
+    let visible = ledger.select_writer_for_flow(
+        conversation,
+        draft.id,
+        ledger.expected(Namespace::Conversation, conversation)?,
+    )?;
+    ensure!(
+        selected.same_draft_and_source(&visible),
+        "Writer draft changed during export"
+    );
+    let limit_refused = report.export.is_some_and(|export| {
+        export.status == ExportStatus::Refused && export.failure == Some(Failure::RateLimited)
+    });
+    let result = match report.status {
+        Status::Exported | Status::HistoricalExport => "Saved to your configured note destination.",
+        Status::ReconcileRequired => {
+            "The destination may have received the note. Check the destination before retrying."
+        }
+        Status::Refused if limit_refused => {
+            "Your note destination reached a limit. Try exporting again later."
+        }
+        _ => "Draft saved. Export could not be verified.",
+    };
+    Ok((visible, result))
 }
 
 fn legacy_page_correlation(

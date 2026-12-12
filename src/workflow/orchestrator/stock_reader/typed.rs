@@ -229,6 +229,13 @@ impl StockTypedPage<'_> {
             {
                 Some(crate::conversation_feedback::SAVED_DRAFT_NOTICE)
             }
+            (EditAction::PresentFeedback, status)
+                if !status.is_empty()
+                    && edit.operation
+                        == crate::writer::stage(exchange_id, "composer-export-status") =>
+            {
+                Some(status)
+            }
             _ => None,
         };
         if let Some(notice) = notice {

@@ -614,7 +614,7 @@ pub(crate) fn latest_draft_id(
     Ok(latest_draft(&ledger.inspect(conversation, false)?, before).map(|turn| turn.id))
 }
 
-fn latest_draft(records: &[Record], before: Option<u64>) -> Option<&Turn> {
+pub(crate) fn latest_draft(records: &[Record], before: Option<u64>) -> Option<&Turn> {
     records
         .iter()
         .filter_map(|record| match record {

@@ -23,6 +23,7 @@ use crate::{
 use anyhow::{bail, ensure, Result};
 pub(crate) use followup_research::FollowupResearch;
 use std::sync::Arc;
+const CHOOSE_DRAFT: &str = "Which draft should I export?";
 pub use typed_reader::TypedReplyDelivery;
 
 /// The original editor visit ended in the same live session. Detecting this
@@ -256,7 +257,7 @@ impl<'a> Dispatch<'a> {
         ensure!(self.admits(Mode::Writer, true), "Writer export disabled");
         admitted.check(ledger, observe)?;
         let Some(request @ Request::ExportDraft { .. }) = request else {
-            return Ok(ExportDecision::Clarify("Which draft should I export?"));
+            return Ok(ExportDecision::Clarify(CHOOSE_DRAFT));
         };
         ensure!(
             request.conversation() == admitted.conversation
