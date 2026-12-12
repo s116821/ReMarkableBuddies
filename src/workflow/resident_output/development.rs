@@ -2502,6 +2502,23 @@ pub(in crate::workflow) mod saved_reader {
         saved: &NativeText,
         expected: &str,
     ) -> Result<bool> {
+        matches_reader_save(previous, saved, expected, false)
+    }
+
+    pub(in crate::workflow) fn matches_stock_typed_prefix(
+        previous: &NativeText,
+        saved: &NativeText,
+        expected: &str,
+    ) -> Result<bool> {
+        matches_reader_save(Some(previous), saved, expected, true)
+    }
+
+    fn matches_reader_save(
+        previous: Option<&NativeText>,
+        saved: &NativeText,
+        expected: &str,
+        allow_mid_paragraph: bool,
+    ) -> Result<bool> {
         let text = saved.text();
         let Some(previous) = previous else {
             ensure!(expected.starts_with(&text), "Reader save text differs");
@@ -2544,8 +2561,27 @@ pub(in crate::workflow) mod saved_reader {
         if added != expected {
             return Ok(false);
         }
+        let old_formatting_preserved = if expected.ends_with('\n') {
+            saved.paragraphs.ends_with(older_paragraphs)
+        } else if allow_mid_paragraph {
+            // The editor can save after a single key. The first historical
+            // paragraph then shares its start with the newly inserted text.
+            saved
+                .paragraphs
+                .len()
+                .checked_sub(older_paragraphs.len())
+                .and_then(|start| saved.paragraphs[start..].split_first())
+                .zip(older_paragraphs.split_first())
+                .is_some_and(|((first, rest), (old_first, old_rest))| {
+                    first.style == old_first.style
+                        && first.characters.ends_with(&old_first.characters)
+                        && rest == old_rest
+                })
+        } else {
+            false
+        };
         ensure!(
-            expected.ends_with('\n') && saved.paragraphs.ends_with(older_paragraphs),
+            old_formatting_preserved,
             "Reader save changed earlier paragraph formatting"
         );
         Ok(true)

@@ -228,31 +228,84 @@ impl Dispatch<'_> {
             }
             _ => None,
         };
-        let Some((destination, current)) = destination else {
-            ledger.store().with_current_heads(
-                generation,
-                Namespace::Conversation,
-                [
-                    (scope.conversation, root),
-                    binding_head,
-                    user_head,
-                    (draft.id, draft_revision),
-                ],
-                || (),
-            )?;
-            let mut retained = draft;
-            retained.outcome = Outcome::AwaitingPage {
-                document: scope.source.document,
-                page: scope.source.page,
-                prewrite: None,
-            };
-            ledger.advance(
-                writer::stage(retained.id, "reader-awaiting-page"),
-                pending.root,
-                pending.revision,
-                retained,
-            )?;
-            return Ok(TypedReplyDelivery::AwaitingPage);
+        let answer_text = draft.text.as_deref().context("generated answer missing")?;
+        let (destination, current) = match destination {
+            Some(destination) if page.supports_typed_answer(answer_text) => destination,
+            unwritten => {
+                ledger.store().with_current_heads(
+                    generation,
+                    Namespace::Conversation,
+                    [
+                        (scope.conversation, root),
+                        binding_head,
+                        user_head,
+                        (draft.id, draft_revision),
+                    ],
+                    || (),
+                )?;
+                let mut retained = draft;
+                let awaiting = Outcome::AwaitingPage {
+                    document: scope.source.document,
+                    page: scope.source.page,
+                    prewrite: None,
+                };
+                retained.outcome = awaiting.clone();
+                let saved = ledger.advance(
+                    writer::stage(retained.id, "reader-awaiting-page"),
+                    pending.root,
+                    pending.revision,
+                    retained,
+                )?;
+                if let Some((before, _)) =
+                    unwritten.filter(|(page, _)| page.content.status.is_empty())
+                {
+                    // This status is a page-only notice. Its readback cannot complete
+                    // the saved answer, even when delivery of the notice succeeds.
+                    let mut expected = before.content.clone();
+                    expected.status =
+                        crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE.into();
+                    let edit = Edit {
+                        operation: writer::stage(operation, "composer-saved-answer-notice"),
+                        action: EditAction::PresentFeedback,
+                        before,
+                        expected,
+                    };
+                    let held = ledger
+                        .store()
+                        .value(Namespace::Conversation, pending.id)?
+                        .context("saved typed answer is no longer present")?;
+                    ensure!(
+                        held.parents.contains(&draft_revision)
+                            && matches!(Ledger::decode(&held)?, Record::Turn(turn)
+                            if turn.outcome == awaiting),
+                        "saved typed answer changed before its page notice"
+                    );
+                    let displayed = apply_edit(
+                        ledger,
+                        generation,
+                        [
+                            (scope.conversation, saved.historical.applied_root_revision),
+                            binding_head,
+                            user_head,
+                            (pending.id, held.revision_id),
+                        ],
+                        page,
+                        &edit,
+                    )?;
+                    match displayed {
+                        Ok(_) => {}
+                        Err(PageFailure::Refused) => {
+                            bail!("answer saved, but its page notice was refused")
+                        }
+                        Err(PageFailure::Unconfirmed(error)) => {
+                            return Err(
+                                error.context("answer saved, but its page notice was unconfirmed")
+                            )
+                        }
+                    }
+                }
+                return Ok(TypedReplyDelivery::AwaitingPage);
+            }
         };
         // Pin the verified current visit for the conditional write and its
         // readback. The original conversation and exchange stay unchanged.
@@ -261,11 +314,7 @@ impl Dispatch<'_> {
         let reply = PresentedTurn {
             id: draft.id,
             revision: draft_revision,
-            text: draft
-                .text
-                .as_deref()
-                .context("generated answer missing")?
-                .to_owned(),
+            text: answer_text.to_owned(),
             about: None,
         };
         let mut expected = destination.content.clone();
@@ -365,9 +414,12 @@ impl RequestScope {
         match observation {
             Err(error)
                 if composer_bound
-                    && error
+                    && (error
                         .downcast_ref::<NoOpenDocument>()
-                        .is_some_and(|closed| closed.session == self.source.session) =>
+                        .is_some_and(|closed| closed.session == self.source.session)
+                        || error
+                            .downcast_ref::<super::LeftSubmittedPage>()
+                            .is_some_and(|left| left.0.matches_source(&self.source))) =>
             {
                 Ok(None)
             }
@@ -520,12 +572,13 @@ fn apply_edit<const N: usize>(
     page: &mut impl SubmittedReaderPage,
     edit: &Edit,
 ) -> Result<Result<VerifiedEdit, PageFailure>> {
-    let effect =
+    let accepted =
         ledger
             .store()
             .with_current_heads(generation, Namespace::Conversation, heads, || {
-                page.apply(edit)
+                page.begin_typed_edit(edit)
             })?;
+    let effect = accepted.finish();
     Ok(match verify_edit_result(page, edit, effect) {
         Ok(Some(saved)) => Ok(saved),
         Ok(None) => Err(PageFailure::Refused),
