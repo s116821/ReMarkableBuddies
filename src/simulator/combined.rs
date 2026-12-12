@@ -2073,7 +2073,7 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             };
             let prior_user = typed_question(&earlier, "What is 24 / 6?");
             ledger.append(Uuid::new_v4(), earlier.root, prior_user.clone(), vec![])?;
-            let mut awaiting = Turn {
+            let awaiting = Turn {
                 id: awaiting_id,
                 role: Role::Assistant,
                 outcome: Outcome::Generated,
@@ -2083,9 +2083,16 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
             ledger.append(
                 Uuid::new_v4(),
                 ledger.expected(Namespace::Conversation, conversation)?,
-                awaiting.clone(),
+                awaiting,
                 vec![],
             )?;
+            let saved = ledger
+                .store()
+                .value(Namespace::Conversation, awaiting_id)?
+                .context("previous Reader answer missing")?;
+            let Record::Turn(mut awaiting) = Ledger::decode(&saved)? else {
+                anyhow::bail!("previous Reader answer is not a turn");
+            };
             awaiting.outcome = awaiting_page.clone();
             ledger.advance(
                 Uuid::new_v4(),
