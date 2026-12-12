@@ -802,7 +802,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             let mut save_budget = SAVE_BUDGET;
             // Research may legitimately finish after the acquisition deadline.
             let publication_deadline = Instant::now() + save_budget;
-            let staged_question = match (staged_question, heading) {
+            let staged = match (staged_question.take(), heading) {
                 (None, Some(heading)) => Some(StockWrite::stage_question(
                     &target,
                     &mut self.workflow,
@@ -814,7 +814,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 )),
                 (staged, _) => staged,
             };
-            let prepared = match staged_question {
+            let prepared = match staged {
                 Some(staged) => {
                     let (mut output, prefix) = staged?;
                     let (tail, notice) = stock_answer_tail(&reading.answer, |text| {
@@ -828,7 +828,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                         &prefix,
                         started + save_budget,
                         &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
-                    )?;
+                    );
+                    let revision = match revision {
+                        Ok(revision) => revision,
+                        Err(error) => {
+                            // No answer input has started. Keep the staged question's
+                            // original watch for one read-only deferral observation.
+                            staged_question = Some(Ok((output, prefix)));
+                            return Err(error);
+                        }
+                    };
                     save_budget = save_budget.saturating_sub(started.elapsed());
                     (output, tail, expected, Some(revision), notice)
                 }
@@ -867,11 +876,31 @@ impl<M: LLMEngine> Orchestrator<M> {
             "Stock Reader answer binding changed"
         );
         let (previous, save_budget, (mut output, text, expected, before, notice)) =
-            keep_unwritten_stock_answer(prepared, &self.ledger, &question, &binding, &saved)?;
+            keep_unwritten_stock_answer(
+                prepared,
+                &self.ledger,
+                &question,
+                &binding,
+                &saved,
+                || {
+                    let Some(Ok((mut output, prefix))) = staged_question else {
+                        return Ok(None);
+                    };
+                    output.observe_staged_question(&target, &prefix, &mut || {
+                        self.workflow.check_request_progress()?;
+                        notebook.check_session(&opened.session)
+                    })
+                },
+            )?;
         if notice {
-            // The keyboard will receive only a notice. The full answer is unwritten.
-            self.ledger
-                .defer_resident_reader_answer(saved, &question, &binding, None)?;
+            // Only the notice will be typed. The verified staged question is
+            // the historical baseline for the unwritten full answer.
+            self.ledger.defer_resident_reader_answer(
+                saved,
+                &question,
+                &binding,
+                before.as_deref(),
+            )?;
             output.write(
                 &mut self.workflow,
                 &target,
@@ -1218,12 +1247,17 @@ fn keep_unwritten_stock_answer<T>(
     question: &Turn,
     opened: &HistoricalPageAssociation,
     saved: &Turn,
+    observe_question: impl FnOnce() -> Result<Option<String>>,
 ) -> Result<T> {
     match preparation {
         Ok(prepared) => Ok(prepared),
         Err(error) => {
+            let scene = observe_question().unwrap_or_else(|error| {
+                log::debug!("Unwritten stock reply has no verified question scene: {error:#}");
+                None
+            });
             ledger
-                .defer_resident_reader_answer(saved.clone(), question, opened, None)
+                .defer_resident_reader_answer(saved.clone(), question, opened, scene.as_deref())
                 .with_context(|| {
                     format!("Could not retain the unwritten stock answer after: {error:#}")
                 })?;
@@ -1605,16 +1639,7 @@ impl StockWrite {
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<SourceObservation> {
         let revision = self.wait_for_observation(end, progress, |output| {
-            let saved = output.observe_text(target, previous, expected)?;
-            let Some(revision) = saved else {
-                return Ok(None);
-            };
-            ensure!(
-                output.path == target.notebook.scene_path(target.opened)?,
-                "Submitted stock answer scene path differs"
-            );
-            target.notebook.check_saved_target(target.opened)?;
-            Ok(output.watch.stable()?.then_some(revision))
+            output.observe_submitted_text(target, previous, expected)
         })?;
         progress()?;
         let opened = target.opened;
@@ -1628,6 +1653,38 @@ impl StockWrite {
             capability_revision: PROCEDURE.into(),
             evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
         })
+    }
+
+    fn observe_staged_question(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        prefix: &str,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<String>> {
+        progress()?;
+        // Drain already delivered events before a single sample. Changes
+        // during the read still make this optional evidence unavailable.
+        self.watch.ready()?;
+        let revision = self.observe_submitted_text(target, target.previous()?.as_ref(), prefix)?;
+        progress()?;
+        Ok(revision)
+    }
+
+    fn observe_submitted_text(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        previous: Option<&native_text::NativeText>,
+        expected: &str,
+    ) -> Result<Option<String>> {
+        let Some(revision) = self.observe_text(target, previous, expected)? else {
+            return Ok(None);
+        };
+        ensure!(
+            self.path == target.notebook.scene_path(target.opened)?,
+            "Submitted stock scene path differs"
+        );
+        target.notebook.check_saved_target(target.opened)?;
+        Ok(self.watch.stable()?.then_some(revision))
     }
 
     fn wait_for_observation(
@@ -2713,9 +2770,47 @@ ANSWER: Deferred"#;
         Ok(())
     }
 
+    // One RMv6 text root sourced from the ordinary staged-question formatter.
+    fn staged_question_scene(text: &str) -> Vec<u8> {
+        fn field(tag: u8, payload: &[u8]) -> Vec<u8> {
+            let mut bytes = vec![tag];
+            bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(payload);
+            bytes
+        }
+        let length = u8::try_from(text.len()).unwrap();
+        assert!(length < 128);
+        let mut string = vec![length, 1];
+        string.extend_from_slice(text.as_bytes());
+        let mut item = vec![0x2f, 1, 1, 0x3f, 0, 0, 0x4f, 0, 0, 0x54, 0, 0, 0, 0];
+        item.extend(field(0x6c, &string));
+        let mut sequence = vec![1];
+        sequence.extend(field(0x0c, &item));
+        let mut body = field(0x1c, &field(0x1c, &sequence));
+        body.extend(field(0x2c, &field(0x1c, &[0])));
+        let mut root = vec![0x1f, 0, 0];
+        root.extend(field(0x2c, &body));
+        root.extend(field(0x3c, &[0; 16]));
+        root.push(0x44);
+        root.extend(1.0_f32.to_le_bytes());
+        let mut scene = b"reMarkable .lines file, version=6          ".to_vec();
+        scene.extend_from_slice(&(root.len() as u32).to_le_bytes());
+        scene.extend([0, 1, 1, 7]);
+        scene.extend(root);
+        scene
+    }
+
     #[test]
     fn leaving_before_stock_answer_input_keeps_one_presentable_reply_on_reopen() -> Result<()> {
-        use crate::device::native_page::NoOpenDocument;
+        for (question_saved, answer_pending) in [(true, false), (false, false), (true, true)] {
+            stock_deferral_after_departure(question_saved, answer_pending)?;
+        }
+        Ok(())
+    }
+
+    fn stock_deferral_after_departure(question_saved: bool, answer_pending: bool) -> Result<()> {
+        use serde_json::json;
+        use std::{fs, os::unix::fs::MetadataExt as _};
 
         let path = std::env::temp_dir().join(format!("stock-answer-deferred-{}", Uuid::new_v4()));
         let open = || -> Result<Ledger> {
@@ -2760,30 +2855,122 @@ ANSWER: Deferred"#;
                 Ok(stored)
             };
             let question = append(Role::User, Outcome::Interpreted, "24 / 6")?;
+            let question_revision = ledger
+                .store()
+                .value(Namespace::Conversation, question.id)?
+                .context("interpreted question revision absent")?
+                .revision_id;
+            let prefix = unified_stock_reader_text(
+                true,
+                ResidentOutputText::ReaderQuestion {
+                    question: "24 / 6",
+                    about: None,
+                },
+                str::is_ascii,
+            );
+            let scene = staged_question_scene(&prefix);
+            assert_eq!(native_text::read(&scene)?.text(), prefix);
+
+            let other_document = Uuid::new_v4();
+            let order = &binding.receipt().observed_order;
+            let index = order.iter().position(|id| *id == page).unwrap();
+            for (document, visit) in [(document, "1:2"), (other_document, "1:3")] {
+                fs::create_dir(path.join(document.to_string()))?;
+                let pages = order.iter().enumerate().map(|(index, id)| json!({
+                    "id": id, "idx": {"value": index.to_string()}, "template": {"value": "Blank"}
+                })).collect::<Vec<_>>();
+                fs::write(
+                    path.join(format!("{document}.metadata")),
+                    serde_json::to_vec(&json!({"type":"DocumentType","lastOpenedPage":index}))?,
+                )?;
+                fs::write(
+                    path.join(format!("{document}.content")),
+                    serde_json::to_vec(&json!({
+                        "fileType": "notebook", "orientation": "portrait", "zoomMode": "bestFit",
+                        "cPages": {"lastOpened": {"value": page, "timestamp": visit}, "pages": pages}
+                    }))?,
+                )?;
+            }
+            let foreground = |document| {
+                fs::write(
+                    path.join("xochitl.conf"),
+                    format!("[General]\nLastOpen=@ByteArray({document})\n"),
+                )
+            };
+            foreground(document)?;
+            let notebook = Notebook::fixture(path.clone());
+            let opened = notebook.saved_selection("17:2".into())?;
+            let scene_path = notebook.scene_path(&opened)?;
+            let metadata = fs::metadata(scene_path.parent().context("notebook absent")?)?;
+            let target = StockOutputTarget {
+                notebook: &notebook,
+                opened: &opened,
+                baseline: None,
+                inserted: true,
+            };
+            let mut output = StockWrite {
+                keyboard: Keyboard::try_new(true, true)?,
+                watch: SceneEvents::new(scene_path.clone())?,
+                path: scene_path.clone(),
+                scene_owner: (metadata.uid(), metadata.gid()),
+                cursor: StockCursor::Body,
+                heading: None,
+            };
+            if question_saved {
+                fs::write(&scene_path, &scene)?;
+            }
+            foreground(other_document)?;
+            let other = notebook.saved_selection(opened.session.clone())?;
+            let other_path = notebook.scene_path(&other)?;
+            // A matching prefix on B cannot supply A's evidence.
+            fs::write(&other_path, &scene)?;
+
             let answer = append(Role::Assistant, Outcome::Generated, "4")?;
-            let settings = path.join("xochitl.conf");
-            std::fs::write(&settings, "[General]\nLastOpen=@ByteArray()\n")?;
-            let foreground =
-                crate::device::native_page::read_document_in_session(&settings, "test", || {
-                    Ok(true)
-                });
-            let error =
-                keep_unwritten_stock_answer(foreground, &ledger, &question, &binding, &answer)
-                    .unwrap_err();
-            assert!(error.is::<NoOpenDocument>());
+            if answer_pending {
+                let mut pending = answer.clone();
+                pending.outcome = Outcome::ReconcileRequired;
+                ledger.record_resident_output_pending(
+                    Uuid::new_v4(),
+                    root()?,
+                    ledger.expected(Namespace::Conversation, answer.id)?,
+                    pending,
+                )?;
+            }
+            let prepared =
+                opened.require_same_visit(&notebook.saved_selection(opened.session.clone())?);
+            let error = keep_unwritten_stock_answer(
+                prepared,
+                &ledger,
+                &question,
+                &binding,
+                &answer,
+                || output.observe_staged_question(&target, &prefix, &mut || Ok(())),
+            )
+            .unwrap_err();
+            if answer_pending {
+                assert!(format!("{error:#}").contains("Reader draft changed before deferral"));
+            } else {
+                assert_eq!(error.to_string(), "Stock Reader destination changed");
+            }
+            assert_eq!(notebook.saved_selection(opened.session.clone())?, other);
+            assert_eq!(fs::read(other_path)?, scene);
+            if question_saved {
+                assert_eq!(fs::read(scene_path)?, scene);
+            } else {
+                assert!(!scene_path.exists());
+            }
             drop(ledger);
 
             let reopened = open()?;
-            let presentation = reopened.presentation_context(
-                conversation,
-                &ContextBudget {
-                    max_text_bytes: 1024,
-                    max_turns: 8,
-                    provider_token_limit: Some(1024),
-                },
-                |turns| Ok(turns.len()),
-            )?;
-            let [user, reply] = presentation.turns.as_slice() else {
+            let records = reopened.inspect(conversation, false)?;
+            let turns = records
+                .iter()
+                .filter_map(|record| match record {
+                    Record::Turn(turn) => Some(turn),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let [user, reply] = turns.as_slice() else {
                 anyhow::bail!("expected one question and one answer after reopening")
             };
             assert_eq!(user.id, question.id);
@@ -2791,14 +2978,23 @@ ANSWER: Deferred"#;
                 (reply.id, reply.exchange, reply.text.as_deref()),
                 (answer.id, exchange, Some("4"))
             );
-            assert_eq!(
-                reply.outcome,
+            let outcome = if answer_pending {
+                Outcome::ReconcileRequired
+            } else {
                 Outcome::AwaitingPage {
                     document,
                     page,
-                    prewrite: None
+                    prewrite: question_saved.then(|| {
+                        Box::new(crate::conversation::ReaderPrewrite {
+                            binding_revision: binding.binding_revision(),
+                            question: question.id,
+                            question_revision,
+                            scene_sha256: digest(&scene),
+                        })
+                    }),
                 }
-            );
+            };
+            assert_eq!(reply.outcome, outcome);
             Ok(())
         })();
         let cleanup = std::fs::remove_dir_all(path);
