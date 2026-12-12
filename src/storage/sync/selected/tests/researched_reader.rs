@@ -828,6 +828,24 @@ fn selected_stock_reader_honors_research_policy_on_its_bound_page() -> Result<()
         answer_image: Option<String>,
         handoffs: usize,
     }
+    impl Model {
+        fn new(events: Events, question: &'static str, opt_out: bool, researches: bool) -> Self {
+            Self {
+                events,
+                question,
+                intent: if opt_out {
+                    json!({"version":1, "intent":"no-internet", "quote":"Don't use the internet."})
+                } else {
+                    json!({"version":1, "intent":"no-restriction"})
+                },
+                researches,
+                parts: vec![],
+                images: vec![],
+                answer_image: None,
+                handoffs: 0,
+            }
+        }
+    }
     impl LLMEngine for Model {
         fn add_text_content(&mut self, part: &str) {
             self.parts.push(part.into());
@@ -902,6 +920,12 @@ ANSWER: Deferred",
         }
     }
 
+    const PRIOR: [&str; 4] = [
+        "What was the first convention? Don't use the internet.",
+        "What was the second convention? Don't use the internet.",
+        "What was the third convention? Don't use the internet.",
+        "What was the fourth convention? Don't use the internet.",
+    ];
     for (disabled, opt_out, revoke) in [
         (false, false, false),
         (false, true, false),
@@ -915,6 +939,43 @@ ANSWER: Deferred",
         let target = Uuid::new_v4();
         let conversation = Uuid::new_v4();
         let receipt = stock_fixture_binding(document, source, target, conversation)?;
+        let run = |model: &mut Model, confirm: &mut dyn FnMut() -> Result<()>| {
+            let (policy, token) = ReaderPreferences::from_binding(
+                setup.f.a.clone(),
+                setup.path.clone(),
+                &setup.reader,
+                Instant::now(),
+                setup.f.binding.clone(),
+                |_| panic!("stock Reader requires no fixture transport"),
+            )?;
+            crate::workflow::run_selected_stock_fixture(
+                setup.reader.clone(),
+                policy,
+                token,
+                receipt.clone(),
+                model,
+                confirm,
+                true,
+            )
+        };
+        if researches && !revoke {
+            for question in PRIOR {
+                let mut prior = Model::new(Arc::new(Mutex::new(vec![])), question, true, false);
+                run(&mut prior, &mut || Ok(()))?;
+            }
+            assert_eq!(
+                setup
+                    .records(conversation)
+                    .iter()
+                    .filter(|record| matches!(
+                        record,
+                        Record::Turn(turn) if turn.outcome == Outcome::Interpreted
+                            || turn.outcome == Outcome::Completed
+                    ))
+                    .count(),
+                8
+            );
+        }
         let events = Arc::new(Mutex::new(vec![]));
         let change = revoke.then(|| {
             let path = setup.path.clone();
@@ -929,28 +990,12 @@ ANSWER: Deferred",
         if !researches {
             fs::remove_file(setup.f.a.paths.credentials.join("fixture_model_key"))?;
         }
-        let mut model = Model {
-            events: events.clone(),
-            question: if opt_out { OPT_OUT } else { QUESTION },
-            intent: if opt_out {
-                json!({"version":1, "intent":"no-internet", "quote":"Don't use the internet."})
-            } else {
-                json!({"version":1, "intent":"no-restriction"})
-            },
+        let mut model = Model::new(
+            events.clone(),
+            if opt_out { OPT_OUT } else { QUESTION },
+            opt_out,
             researches,
-            parts: vec![],
-            images: vec![],
-            answer_image: None,
-            handoffs: 0,
-        };
-        let (policy, token) = ReaderPreferences::from_binding(
-            setup.f.a.clone(),
-            setup.path.clone(),
-            &setup.reader,
-            Instant::now(),
-            setup.f.binding.clone(),
-            |_| panic!("stock Reader requires no fixture transport"),
-        )?;
+        );
         let mut confirm_opened = || {
             let records = SelectedDomainProjection::from_snapshot(&setup.snapshot())?
                 .inspect(conversation)?;
@@ -958,15 +1003,7 @@ ANSWER: Deferred",
                 if binding.receipt.observed_page == target && binding.receipt.source.page == source)));
             Ok(())
         };
-        let result = crate::workflow::run_selected_stock_fixture(
-            setup.reader.clone(),
-            policy,
-            token,
-            receipt,
-            &mut model,
-            &mut confirm_opened,
-            true,
-        );
+        let result = run(&mut model, &mut confirm_opened);
         if revoke {
             assert!(
                 result.is_err(),
@@ -1000,6 +1037,7 @@ ANSWER: Deferred",
             SelectedDomainProjection::from_snapshot(&setup.snapshot())?.inspect(conversation)?;
         let user = records
             .iter()
+            .rev()
             .find_map(|record| match record {
                 Record::Turn(turn) if turn.role == Role::User => Some(turn),
                 _ => None,
@@ -1008,6 +1046,7 @@ ANSWER: Deferred",
         assert_eq!(user.text.as_deref(), Some(model.question));
         let reply = records
             .iter()
+            .rev()
             .find_map(|record| match record {
                 Record::Turn(turn) if turn.role == Role::Assistant => Some(turn),
                 _ => None,
@@ -1028,6 +1067,16 @@ ANSWER: Deferred",
             assert_eq!(frame["scope"], "selected-historical");
             assert_eq!(frame["conversation"], conversation.to_string());
             assert_eq!(frame["request"]["text"], model.question);
+            let history = frame["history"]
+                .as_array()
+                .context("missing recent history")?;
+            assert_eq!(history.len(), 6);
+            let prior_questions = history
+                .iter()
+                .filter(|turn| turn["role"] == "user")
+                .map(|turn| turn["text"].as_str().context("missing prior question"))
+                .collect::<Result<Vec<_>>>()?;
+            assert_eq!(prior_questions, PRIOR[1..]);
             assert_eq!(frame["source"]["kind"], "captured-page");
             assert!(frame["retrieval"].is_null());
             let media = records

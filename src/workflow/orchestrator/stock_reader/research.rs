@@ -176,38 +176,12 @@ pub(crate) fn prepare(
         provider_token_limit: Some(96 * 1024),
     };
     let records = ledger.inspect(question.conversation, false)?;
-    let turns = Ledger::recent_bound_reader_turns(
-        &records,
-        binding.receipt(),
-        true,
-        &context_budget,
-        |turns| {
-            Ok(turns
-                .iter()
-                .filter_map(|turn| turn.text.as_deref())
-                .map(str::len)
-                .sum())
-        },
-    )?;
-    ensure!(
-        turns.last() == Some(question),
-        "Stock Reader research turn changed"
-    );
-    let start = turns
-        .first()
-        .context("Stock Reader research history absent")?
-        .sequence;
-    let end_exclusive = question
-        .sequence
-        .checked_add(1)
-        .context("Stock Reader history overflow")?;
+    let range =
+        Ledger::stock_research_range(&records, binding.receipt(), question, &context_budget)?;
     let prepared = ledger.prepare_declared_evidence(
         question.conversation,
         question.id,
-        Some(crate::conversation::TurnRange {
-            start,
-            end_exclusive,
-        }),
+        Some(range),
         SourceDirective::Explicit(RequestSource::CapturedPage {
             origin_turn: question.id,
             source_record: source,

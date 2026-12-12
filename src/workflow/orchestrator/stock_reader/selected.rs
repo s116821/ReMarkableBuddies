@@ -992,27 +992,12 @@ pub(crate) fn run_selected_stock_fixture(
     let source = receipt.source.clone();
     let preference = policy.config().personalization_snapshot()?;
     let provider = stock_memory(&reader, &policy)?;
-    let binding = {
-        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
-        let [catalog, preference] = policy.gates();
-        SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
-            let snapshot = policy.verify_snapshot_locked(store, &reader, &token, &mut reads)?;
-            reader.publish_stock_first_page_locked(
-                store,
-                snapshot,
-                receipt,
-                &[],
-                &mut reads,
-                &mut || Ok(()),
-            )
-        })?
-    };
-    let reused_visit = {
+    let (binding, reused_visit) = {
         use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
         let page = |id: Uuid| PageUuid::parse(&id.to_string()).context("invalid fixture page ID");
         let document = page(source.document)?;
         let source_page = page(source.page)?;
-        let target = page(binding.receipt().observed_page)?;
+        let target = page(receipt.observed_page)?;
         let unrelated = page(Uuid::new_v4())?;
         let order = ReaderFacts::new(
             PageKey {
@@ -1022,6 +1007,31 @@ pub(crate) fn run_selected_stock_fixture(
             vec![unrelated, source_page, target],
         )
         .map_err(|error| anyhow::anyhow!("fixture facts: {error:?}"))?;
+        let binding = {
+            let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+            let [catalog, preference] = policy.gates();
+            SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
+                let snapshot = policy.verify_snapshot_locked(store, &reader, &token, &mut reads)?;
+                if let Some((candidate, _, _)) =
+                    reader.stock_successor_locked(store, &token, &order, &mut reads)?
+                {
+                    ensure!(
+                        candidate.receipt() == &receipt,
+                        "fixture opened a different binding"
+                    );
+                    Ok(candidate)
+                } else {
+                    reader.publish_stock_first_page_locked(
+                        store,
+                        snapshot,
+                        receipt,
+                        &[],
+                        &mut reads,
+                        &mut || Ok(()),
+                    )
+                }
+            })?
+        };
         let mut reads = policy.reads(ReaderPhase::Acquisition)?;
         let [catalog, preference] = policy.gates();
         SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
@@ -1033,7 +1043,7 @@ pub(crate) fn run_selected_stock_fixture(
             assert_eq!(reused.binding_revision(), binding.binding_revision());
             Ok(())
         })?;
-        Selection {
+        let reused = Selection {
             facts: ReaderFacts::new(
                 PageKey {
                     document,
@@ -1045,7 +1055,8 @@ pub(crate) fn run_selected_stock_fixture(
             session: "fixture-stock-reopened-session".into(),
             visit: "fixture-stock-reopened-visit".into(),
             template: "Blank".into(),
-        }
+        };
+        (binding, reused)
     };
     let scene = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
     ensure!(
