@@ -576,14 +576,6 @@ struct StockWrite {
 }
 
 impl StockWrite {
-    fn prepare(
-        target: &StockOutputTarget<'_>,
-        input: &mut RequestInput,
-        text: &str,
-    ) -> Result<Self> {
-        Self::prepare_with_keyboard(target, input, text, Keyboard::new(false, true))
-    }
-
     fn prepare_reader(
         target: &StockOutputTarget<'_>,
         input: &mut RequestInput,
@@ -594,16 +586,6 @@ impl StockWrite {
         let text = unified_stock_reader_text(new, reader, |text| {
             text.chars().count() <= 512 && keyboard.supports_text(text)
         });
-        let output = Self::prepare_with_keyboard(target, input, &text, keyboard)?;
-        Ok((output, text))
-    }
-
-    fn prepare_with_keyboard(
-        target: &StockOutputTarget<'_>,
-        input: &mut RequestInput,
-        text: &str,
-        keyboard: Keyboard,
-    ) -> Result<Self> {
         let path = target.notebook.scene_path(target.opened)?;
         let watch = SceneEvents::new(path.clone())?;
         let mut output = Self {
@@ -611,13 +593,13 @@ impl StockWrite {
             path,
             watch,
         };
-        output.check_text(text)?;
+        output.check_text(&text)?;
         let keyboard_path = output
             .keyboard
             .owned_sysfs()?
             .context("Stock Reader keyboard unavailable")?;
         input.bind_owned_keyboard(&keyboard_path)?;
-        Ok(output)
+        Ok((output, text))
     }
 
     fn check_text(&self, text: &str) -> Result<()> {
