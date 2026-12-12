@@ -109,11 +109,14 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
         )?;
         let Some((mut output, text)) = layout else {
-            ensure!(!opened.inserted, "Unexpected blank conversation insertion");
+            ensure!(
+                opened.insertion.is_none(),
+                "Unexpected blank conversation insertion"
+            );
             return Ok(());
         };
         ensure!(
-            opened.inserted,
+            opened.insertion.is_some(),
             "Blank conversation destination was not newly inserted"
         );
         let OpenedStockConversation {
@@ -225,7 +228,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             input,
             selection: opened,
             initial_scene,
-            inserted: operation.is_some(),
+            insertion: operation,
             source: source_observation,
         })
     }
@@ -249,9 +252,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             mut input,
             selection: opened,
             initial_scene,
-            inserted,
+            insertion,
             source: mut source_observation,
         } = self.open_stock_conversation(notebook, (source, Some(scene)), input, deadline)?;
+        let inserted = insertion.is_some();
         let history = if let Some(binding) = &existing_binding {
             let prior = self.ledger.inspect(conversation, false)?;
             const HISTORY_BYTES: usize = 24 * 1024;
@@ -287,11 +291,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
         } else {
             None
-        };
-        let original_binding = match existing_binding {
-            Some(binding) => binding,
-            None => stock_binding(&self.ledger, opened.document(), opened.page())?
-                .context("New stock conversation binding missing")?,
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
         let rendered = stock_source_png(&captured, deadline, &mut || {
@@ -666,14 +665,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             };
             Ok((previous, save_budget, prepared))
         })();
-        let (previous, save_budget, (mut output, text, expected, before, notice)) =
-            keep_unwritten_stock_answer(
-                prepared,
-                &self.ledger,
-                &question,
-                &original_binding,
-                &saved,
-            )?;
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = self
             .ledger
             .inspect_page_association(conversation, opened.document(), opened.page())?
@@ -681,13 +672,19 @@ impl<M: LLMEngine> Orchestrator<M> {
             anyhow::bail!("Stock Reader answer binding changed");
         };
         ensure!(
-            binding.binding_revision() == original_binding.binding_revision(),
+            match (existing_binding, insertion) {
+                (Some(original), None) => binding.binding_revision() == original.binding_revision(),
+                (None, Some(operation)) => binding.receipt().operation == operation,
+                _ => false,
+            },
             "Stock Reader answer binding changed"
         );
+        let (previous, save_budget, (mut output, text, expected, before, notice)) =
+            keep_unwritten_stock_answer(prepared, &self.ledger, &question, &binding, &saved)?;
         if notice {
             // The keyboard will receive only a notice. The full answer is unwritten.
             self.ledger
-                .defer_resident_reader_answer(saved, &question, &original_binding, None)?;
+                .defer_resident_reader_answer(saved, &question, &binding, None)?;
             output.write(
                 &mut self.workflow,
                 &target,
@@ -756,7 +753,7 @@ struct OpenedStockConversation {
     input: RequestInput,
     selection: Selection,
     initial_scene: Option<Vec<u8>>,
-    inserted: bool,
+    insertion: Option<Uuid>,
     source: SourceObservation,
 }
 
