@@ -252,7 +252,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             inserted,
             source: mut source_observation,
         } = self.open_stock_conversation(notebook, (source, Some(scene)), input, deadline)?;
-        let history = if let Some(binding) = existing_binding {
+        let history = if let Some(binding) = &existing_binding {
             let prior = self.ledger.inspect(conversation, false)?;
             const HISTORY_BYTES: usize = 24 * 1024;
             let turns = Ledger::recent_bound_reader_turns(
@@ -287,6 +287,11 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
         } else {
             None
+        };
+        let original_binding = match existing_binding {
+            Some(binding) => binding,
+            None => stock_binding(&self.ledger, opened.document(), opened.page())?
+                .context("New stock conversation binding missing")?,
         };
         log::info!("Stock Reader saved destination selected before model dispatch");
         let rendered = stock_source_png(&captured, deadline, &mut || {
@@ -604,52 +609,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             self.ledger
                 .append(Uuid::new_v4(), root, result.clone(), vec![])?;
         }
-        // Keep the answer durable before input, including if the user has moved on.
-        require_target(&mut self.workflow, notebook, &opened, &mut input)?;
-        let previous = target.previous()?;
-        let mut save_budget = SAVE_BUDGET;
-        let (mut output, text, expected, before, notice) = match staged_question {
-            Some(staged) => {
-                let (mut output, prefix) = staged?;
-                let (tail, notice) =
-                    stock_answer_tail(&reading.answer, |text| output.keyboard.supports_text(text));
-                let expected = prefix.clone() + &tail;
-                let started = Instant::now();
-                let revision = output.wait_for_text(
-                    &target,
-                    previous.as_ref(),
-                    &prefix,
-                    started + save_budget,
-                    &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
-                )?;
-                save_budget = save_budget.saturating_sub(started.elapsed());
-                (output, tail, expected, Some(revision), notice)
-            }
-            None => {
-                ensure!(
-                    notebook.scene(&opened)? == initial_scene,
-                    "Stock Reader answer page was edited"
-                );
-                let (output, text) = StockWrite::prepare_reader(
-                    &target,
-                    &mut input,
-                    previous.is_none(),
-                    ResidentOutputText::Reader {
-                        question: &reading.question,
-                        answer: &reading.answer,
-                        center: reading.selection.center,
-                        about: reading.resident_about(true),
-                    },
-                )?;
-                (output, text.clone(), text, target.revision(), false)
-            }
-        };
-        let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = self
-            .ledger
-            .inspect_page_association(conversation, opened.document(), opened.page())?
-        else {
-            anyhow::bail!("Stock Reader answer binding changed");
-        };
         let current = self
             .ledger
             .store()
@@ -658,12 +617,77 @@ impl<M: LLMEngine> Orchestrator<M> {
         let Record::Turn(saved) = Ledger::decode(&current)? else {
             anyhow::bail!("Saved answer record changed");
         };
+        // The ledger assigned the sequence when it saved this exact generated answer.
+        result.sequence = saved.sequence;
+        ensure!(
+            saved == result,
+            "Saved stock answer changed before presentation"
+        );
+        let prepared = (|| {
+            require_target(&mut self.workflow, notebook, &opened, &mut input)?;
+            let previous = target.previous()?;
+            let mut save_budget = SAVE_BUDGET;
+            let prepared = match staged_question {
+                Some(staged) => {
+                    let (mut output, prefix) = staged?;
+                    let (tail, notice) = stock_answer_tail(&reading.answer, |text| {
+                        output.keyboard.supports_text(text)
+                    });
+                    let expected = prefix.clone() + &tail;
+                    let started = Instant::now();
+                    let revision = output.wait_for_text(
+                        &target,
+                        previous.as_ref(),
+                        &prefix,
+                        started + save_budget,
+                        &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
+                    )?;
+                    save_budget = save_budget.saturating_sub(started.elapsed());
+                    (output, tail, expected, Some(revision), notice)
+                }
+                None => {
+                    ensure!(
+                        notebook.scene(&opened)? == initial_scene,
+                        "Stock Reader answer page was edited"
+                    );
+                    let (output, text) = StockWrite::prepare_reader(
+                        &target,
+                        &mut input,
+                        previous.is_none(),
+                        ResidentOutputText::Reader {
+                            question: &reading.question,
+                            answer: &reading.answer,
+                            center: reading.selection.center,
+                            about: reading.resident_about(true),
+                        },
+                    )?;
+                    (output, text.clone(), text, target.revision(), false)
+                }
+            };
+            Ok((previous, save_budget, prepared))
+        })();
+        let (previous, save_budget, (mut output, text, expected, before, notice)) =
+            keep_unwritten_stock_answer(
+                prepared,
+                &self.ledger,
+                &question,
+                &original_binding,
+                &saved,
+            )?;
+        let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = self
+            .ledger
+            .inspect_page_association(conversation, opened.document(), opened.page())?
+        else {
+            anyhow::bail!("Stock Reader answer binding changed");
+        };
+        ensure!(
+            binding.binding_revision() == original_binding.binding_revision(),
+            "Stock Reader answer binding changed"
+        );
         if notice {
-            ensure!(
-                saved.outcome == Outcome::Generated
-                    && saved.text.as_deref() == Some(stored_answer.as_str()),
-                "Saved stock answer changed before its display notice"
-            );
+            // The keyboard will receive only a notice. The full answer is unwritten.
+            self.ledger
+                .defer_resident_reader_answer(saved, &question, &original_binding, None)?;
             output.write(
                 &mut self.workflow,
                 &target,
@@ -911,6 +935,27 @@ impl StockOutputTarget<'_> {
             "Selected successor contains unrelated content"
         );
         Ok(Some(prior))
+    }
+}
+
+/// Only use for page preparation before any input for the answer has been sent.
+fn keep_unwritten_stock_answer<T>(
+    preparation: Result<T>,
+    ledger: &Ledger,
+    question: &Turn,
+    opened: &HistoricalPageAssociation,
+    saved: &Turn,
+) -> Result<T> {
+    match preparation {
+        Ok(prepared) => Ok(prepared),
+        Err(error) => {
+            ledger
+                .defer_resident_reader_answer(saved.clone(), question, opened, None)
+                .with_context(|| {
+                    format!("Could not retain the unwritten stock answer after: {error:#}")
+                })?;
+            Err(error)
+        }
     }
 }
 
@@ -1554,6 +1599,98 @@ ANSWER: Deferred"#;
         );
         assert_eq!(reading.question, "What is the answer to this?");
         Ok(())
+    }
+
+    #[test]
+    fn leaving_before_stock_answer_input_keeps_one_presentable_reply_on_reopen() -> Result<()> {
+        use crate::device::native_page::NoOpenDocument;
+
+        let path = std::env::temp_dir().join(format!("stock-answer-deferred-{}", Uuid::new_v4()));
+        let open = || -> Result<Ledger> {
+            Ok(Ledger::new(Arc::new(Store::open(StorePaths {
+                data: path.join("data"),
+                cache: path.join("cache"),
+                credentials: path.join("credentials"),
+            })?)))
+        };
+        let run = (|| {
+            let mut receipt: BindingReceipt =
+                serde_json::from_slice(include_bytes!("../../../tests/fixtures/binding-v1.json"))?;
+            receipt.evidence_origin = PROCEDURE.into();
+            let (conversation, document, page) = (
+                receipt.conversation,
+                receipt.observed_document,
+                receipt.observed_page,
+            );
+            let ledger = open()?;
+            ledger.create(conversation, Uuid::new_v4(), 1)?;
+            let root = || ledger.expected(Namespace::Conversation, conversation);
+            ledger.bind(
+                receipt.operation,
+                root()?,
+                ExpectedHeads::default(),
+                receipt,
+            )?;
+            let binding =
+                stock_binding(&ledger, document, page)?.context("fixture binding missing")?;
+            let exchange = Uuid::new_v4();
+            let append = |role, outcome, text: &str| -> Result<Turn> {
+                let turn = turn(conversation, exchange, role, outcome, Some(text.into()))?;
+                let id = turn.id;
+                ledger.append(Uuid::new_v4(), root()?, turn, vec![])?;
+                let record = ledger
+                    .store()
+                    .value(Namespace::Conversation, id)?
+                    .context("fixture turn missing")?;
+                let Record::Turn(stored) = Ledger::decode(&record)? else {
+                    anyhow::bail!("fixture turn changed")
+                };
+                Ok(stored)
+            };
+            let question = append(Role::User, Outcome::Interpreted, "24 / 6")?;
+            let answer = append(Role::Assistant, Outcome::Generated, "4")?;
+            let settings = path.join("xochitl.conf");
+            std::fs::write(&settings, "[General]\nLastOpen=@ByteArray()\n")?;
+            let foreground =
+                crate::device::native_page::read_document_in_session(&settings, "test", || {
+                    Ok(true)
+                });
+            let error =
+                keep_unwritten_stock_answer(foreground, &ledger, &question, &binding, &answer)
+                    .unwrap_err();
+            assert!(error.is::<NoOpenDocument>());
+            drop(ledger);
+
+            let reopened = open()?;
+            let presentation = reopened.presentation_context(
+                conversation,
+                &ContextBudget {
+                    max_text_bytes: 1024,
+                    max_turns: 8,
+                    provider_token_limit: Some(1024),
+                },
+                |turns| Ok(turns.len()),
+            )?;
+            let [user, reply] = presentation.turns.as_slice() else {
+                anyhow::bail!("expected one question and one answer after reopening")
+            };
+            assert_eq!(user.id, question.id);
+            assert_eq!(
+                (reply.id, reply.exchange, reply.text.as_deref()),
+                (answer.id, exchange, Some("4"))
+            );
+            assert_eq!(
+                reply.outcome,
+                Outcome::AwaitingPage {
+                    document,
+                    page,
+                    prewrite: None
+                }
+            );
+            Ok(())
+        })();
+        let cleanup = std::fs::remove_dir_all(path);
+        run.and(cleanup.map_err(Into::into))
     }
 
     #[test]
