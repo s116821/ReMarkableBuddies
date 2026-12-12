@@ -114,7 +114,7 @@ impl Dispatch<'_> {
             TypedIntent::Reader => Mode::Reader,
             TypedIntent::ConversationDraft => Mode::Writer,
         };
-        ensure!(self.admits(mode, false), "{mode:?} disabled");
+        ensure!(self.admits(mode.clone(), false), "{mode:?} disabled");
 
         let shown = if let Some(before) = before {
             let question = PresentedTurn {
