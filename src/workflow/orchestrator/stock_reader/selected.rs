@@ -461,8 +461,21 @@ fn receive<M: LLMEngine>(
             Ok(submission::Routed::Note {
                 request,
                 guidance,
-                action: submission::NoteAction::Page { export },
+                action:
+                    action @ (submission::NoteAction::Page { .. }
+                    | submission::NoteAction::Circled { export: None, .. }),
             }) => {
+                let (outline, save) = match action {
+                    submission::NoteAction::Page { export } => (
+                        None,
+                        export.map(|choice| save::Save {
+                            choice,
+                            capture: &captured,
+                        }),
+                    ),
+                    submission::NoteAction::Circled { target, .. } => (Some(target), None),
+                    submission::NoteAction::Clarify(_) => unreachable!("matched a draft intent"),
+                };
                 return writer::draft(
                     workflow,
                     ledger,
@@ -474,13 +487,9 @@ fn receive<M: LLMEngine>(
                     (&observation, png, captured.selection.order()),
                     engine,
                     model,
-                    request,
-                    guidance,
+                    (request, guidance, outline),
                     handwriting.as_ref(),
-                    export.map(|choice| save::Save {
-                        choice,
-                        capture: &captured,
-                    }),
+                    save,
                 );
             }
             Ok(submission::Routed::Note { .. }) => {

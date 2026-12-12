@@ -229,6 +229,8 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
         Some(&mut control),
     ));
     assert_eq!(observed.write_polled, !superseded);
+    assert_eq!(observed.destination_polled, !superseded);
+    assert_eq!(destination.write_count(), usize::from(!superseded));
     assert_eq!(destination.remote_note_count(), usize::from(!superseded));
     let persisted = ledger
         .export_association(conversation, correlation)?
@@ -262,6 +264,10 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
         .any(|record| matches!(record, Record::Export(found) if found.id == correlation)));
     let original = journal.note().clone();
     let paths = fixture_store.paths.clone();
+    drop(owner);
+    drop(journal);
+    drop(policy);
+    drop(ledger);
     let WriterFixture {
         correction, writer, ..
     } = fixture;
@@ -270,7 +276,7 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
         storage: _storage,
         ..
     } = correction;
-    drop((owner, journal, policy, ledger, a, writer));
+    drop((a, writer));
     let reopened = Ledger::new(Arc::new(Store::open(paths)?));
     assert_eq!(
         reopened
@@ -291,5 +297,6 @@ fn exercise(superseded: bool, lose_ack: bool) -> Result<()> {
         ExportStatus::ReconcileRequired | ExportStatus::HistoricalCompleted
     ));
     assert_eq!(destination.remote_note_count(), usize::from(!superseded));
+    assert_eq!(destination.write_count(), usize::from(!superseded));
     Ok(())
 }
