@@ -2967,6 +2967,12 @@ fn typed_writer_refines_the_latest_archived_notebook_draft_after_reopen() -> Res
         .context("notebook refinement plan absent")?;
     assert_eq!(published.archive_id, source);
     assert_eq!(published.prior.as_ref().map(|prior| prior.0), Some(latest));
+    assert!(records
+        .iter()
+        .any(|record| matches!(record, Record::Receipt(receipt)
+        if receipt.acknowledgment.operation == note.operation
+            && receipt.acknowledgment.records.contains(&user.id)
+            && !receipt.acknowledgment.records.contains(&published.id))));
     let prep = writer::stage(note.operation, "prepare-composer-notebook");
     assert!(records
         .iter()
