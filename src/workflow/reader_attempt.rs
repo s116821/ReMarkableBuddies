@@ -431,7 +431,7 @@ impl Attempt {
     ) -> Result<crate::memory::QueryResult> {
         #[cfg(any(target_os = "linux", test))]
         if let Some(selected) = &self.selected {
-            return selected.query_memory(memory, query);
+            return selected.query_memory(memory, query, false);
         }
         memory.query_for_reader(query)
     }

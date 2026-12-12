@@ -128,25 +128,28 @@ pub(super) fn answer_selected(
             } else {
                 error
             }
-        })?;
+        })
+        .context("send selected stock web lookup")?;
     check()?;
-    let draft = selected.run_model_with_guard(
-        &mut check,
-        joined,
-        &mut confirm,
-        |progress, handoff, deadline| {
-            answer::answer_followup_guarded(
-                &context,
-                engine,
-                &images,
-                preference,
-                count,
-                &mut |_| progress(),
-                handoff,
-                deadline,
-            )
-        },
-    )?;
+    let draft = selected
+        .run_model_with_guard(
+            &mut check,
+            joined,
+            &mut confirm,
+            |progress, handoff, deadline| {
+                answer::answer_followup_guarded(
+                    &context,
+                    engine,
+                    &images,
+                    preference,
+                    count,
+                    &mut |_| progress(),
+                    handoff,
+                    deadline,
+                )
+            },
+        )
+        .context("send selected stock researched answer")?;
     check()?;
     answer::render_references(&draft)
 }
