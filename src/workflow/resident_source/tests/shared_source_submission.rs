@@ -3672,7 +3672,10 @@ fn check_ordinary_submissions(
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
         let notebook_heading = match failure {
             Some(SubmissionFailure::NotebookHeading(heading)) => Some(heading),
-            Some(SubmissionFailure::StockAssignedPage { .. }) => Some(NotebookHeading::SavedInk),
+            Some(
+                SubmissionFailure::StockAssignedPage { .. }
+                | SubmissionFailure::NativeInsertWithOrdinaryNeighbor,
+            ) => Some(NotebookHeading::SavedInk),
             _ => None,
         };
         let insert_before_neighbor = matches!(
@@ -3705,7 +3708,7 @@ fn check_ordinary_submissions(
             depart_after_opening && matches!(saved_readback, Some(SavedReadback::FirstScene(_)));
         let mode = if opening_refused {
             "reconnect-source-handoff-current-rejected"
-        } else if native_deleted {
+        } else if native_deleted || insert_before_neighbor {
             "reconnect-source-handoff-open-first-saved-notebook"
         } else if notebook_heading.is_some() {
             "reconnect-source-handoff-open-first-stock-notebook"
@@ -3778,9 +3781,7 @@ fn check_ordinary_submissions(
         .unwrap();
         let ordinary_source_fixture = notebook_heading
             .map(|heading| -> Result<_> {
-                use super::super::super::resident_output::development::{
-                    test_recognizes_ordinary_page, test_unwritten_notebook_revision,
-                };
+                use super::super::super::resident_output::development::test_unwritten_notebook_revision;
                 use crate::retrieval::notebook::saved_render::render_saved_blank_page_rows;
 
                 let root = base.join("stock-source");
@@ -3817,11 +3818,9 @@ fn check_ordinary_submissions(
                 let mut png = std::io::Cursor::new(Vec::new());
                 image::DynamicImage::ImageRgba8(capture)
                     .write_to(&mut png, image::ImageFormat::Png)?;
-                if matches!(heading, NotebookHeading::SavedInk) {
-                    assert!(
-                        !test_recognizes_ordinary_page(&root, &source_facts, png.get_ref(), false)?,
-                        "the same heading ink cannot relax successor classification"
-                    );
+                if insert_before_neighbor {
+                    // Both originals show the same ink but have distinct page IDs.
+                    std::fs::write(root.join(document.to_string()).join(format!("{buddy}.rm")), ink)?;
                 }
                 native.declare_displayed_writer_png(png.get_ref());
                 Ok(root)
@@ -5082,6 +5081,15 @@ fn check_ordinary_submissions(
             };
             assert_eq!(binding.receipt().expected_order, [page, buddy]);
             assert_eq!(binding.receipt().observed_order, [page, opened, buddy]);
+            let originals = base.join("stock-source").join(document.to_string());
+            for original in [page, buddy] {
+                let saved = std::fs::read(originals.join(format!("{original}.rm")))?;
+                assert_eq!(
+                    saved.as_slice(),
+                    include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm")
+                        .as_slice()
+                );
+            }
             let target = remarkable_open_sdk::PageKey {
                 document: document_key,
                 page: Uuid::parse(&opened.to_string()).unwrap(),

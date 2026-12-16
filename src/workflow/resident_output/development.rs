@@ -147,14 +147,12 @@ pub(in crate::workflow) fn test_recognizes_ordinary_page(
     root: &Path,
     facts: &ReaderFacts,
     pixels: &[u8],
-    acquired_source: bool,
 ) -> Result<bool> {
     let metadata = std::fs::metadata(root)?;
     NativeOutputBackend::recognizes_ordinary_page(
         root,
         (metadata.uid(), metadata.gid()),
         None,
-        acquired_source,
         facts,
         image::load_from_memory(pixels)?,
         false,
@@ -793,7 +791,6 @@ impl NativeOutputBackend {
         root: &Path,
         owner: (u32, u32),
         plan: Option<&Plan>,
-        acquired_source: bool,
         facts: &ReaderFacts,
         capture: image::DynamicImage,
         blank_start_source: bool,
@@ -819,10 +816,10 @@ impl NativeOutputBackend {
             })
         };
         let heading_clear = || clear(HEADING_ROWS.start, HEADING_ROWS.end);
-        let allow_saved_heading = cfg!(feature = "installed-resident-output")
-            && plan.is_none()
-            && acquired_source
-            && !blank_start_source;
+        // Saved handwriting can occupy the top of either ordinary page.
+        // This check never grants ownership of an existing conversation.
+        let allow_saved_heading =
+            cfg!(feature = "installed-resident-output") && plan.is_none() && !blank_start_source;
         use source_page::OrdinaryPage;
         let scene = Self::scene_path(root, facts);
         let ordinary = match page {
@@ -1194,7 +1191,6 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 Path::new(NATIVE_ROOT),
                 (0, 0),
                 None,
-                true,
                 source,
                 image::load_from_memory(png)?,
                 false,
@@ -1212,7 +1208,6 @@ impl ResidentOutputBackend for NativeOutputBackend {
             Path::new(NATIVE_ROOT),
             (0, 0),
             None,
-            false,
             facts,
             image::load_from_memory(png)?,
             false,
@@ -1678,7 +1673,6 @@ impl ResidentOutputBackend for NativeOutputBackend {
                 Path::new(NATIVE_ROOT),
                 (0, 0),
                 plan,
-                self.original.as_ref() == Some(facts),
                 facts,
                 capture,
                 blank_start_source,

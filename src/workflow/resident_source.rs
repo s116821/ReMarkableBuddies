@@ -6313,19 +6313,20 @@ pub(crate) mod tests {
             #[cfg(feature = "installed-resident-output")]
             if let Some((source, captured)) = &self.early_source {
                 self.conversation.set(Some(conversation));
+                let ordinary = || {
+                    use super::super::resident_output::development::test_recognizes_ordinary_page;
+                    if let Some(root) = &self.ordinary_source_fixture {
+                        if !test_recognizes_ordinary_page(root, _facts, _pixels).unwrap_or(false) {
+                            return PageUse::Unresolved;
+                        }
+                    }
+                    PageUse::ConfirmedNonBuddy
+                };
                 if source == _facts
                     || (self.unwritten_scene_root.is_some() && source.page() == _facts.page())
                 {
                     *captured.borrow_mut() = Some(crate::storage::digest(_pixels));
-                    if let Some(root) = &self.ordinary_source_fixture {
-                        use super::super::resident_output::development::test_recognizes_ordinary_page;
-                        if !test_recognizes_ordinary_page(root, _facts, _pixels, true)
-                            .unwrap_or(false)
-                        {
-                            return Ok(PageUse::Unresolved);
-                        }
-                    }
-                    return Ok(PageUse::ConfirmedNonBuddy);
+                    return Ok(ordinary());
                 }
                 if self.reject_stock_neighbor {
                     return Ok(PageUse::Unresolved);
@@ -6340,7 +6341,11 @@ pub(crate) mod tests {
                         crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(_)
                     )
                 {
-                    return Ok(PageUse::ConfirmedNonBuddy);
+                    return Ok(if self.native_insert_with_swipes {
+                        ordinary()
+                    } else {
+                        PageUse::ConfirmedNonBuddy
+                    });
                 }
                 return Ok(PageUse::RelevantBuddy);
             }
