@@ -989,11 +989,23 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
         )?;
         let completion = if notice {
-            // As for a typed follow-up, do not offer the same question for
-            // another write while this notice is waiting for its page save.
-            self.ledger
-                .defer_resident_reader_answer(saved, &question, &binding, None)?;
-            None
+            let seal = before.as_deref().context("Saved question scene missing")?;
+            let reply = self
+                .ledger
+                .deferred_reader_notice(saved, &question, &binding, seal)?;
+            self.ledger.write_reader_return(reply, true, |start| {
+                output.write_with_start(
+                    &mut self.workflow,
+                    &target,
+                    &mut input,
+                    &text,
+                    Some(seal),
+                    |recheck| {
+                        recheck()?;
+                        start()
+                    },
+                )
+            })?
         } else {
             result = saved;
             result.outcome = Outcome::ReconcileRequired;
@@ -1005,15 +1017,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                 self.ledger.expected(Namespace::Conversation, result.id)?,
                 result,
             )?;
+            output.write(
+                &mut self.workflow,
+                &target,
+                &mut input,
+                &text,
+                before.as_deref(),
+            )?;
             Some((pending, stored_answer))
         };
-        output.write(
-            &mut self.workflow,
-            &target,
-            &mut input,
-            &text,
-            before.as_deref(),
-        )?;
         self.stock_reply_saves.track(output.submitted(
             &target,
             previous,
@@ -3739,15 +3751,24 @@ ANSWER: Deferred"#;
             }
             let prepared =
                 opened.require_same_visit(&notebook.saved_selection(opened.session.clone())?);
-            let error = keep_unwritten_stock_answer(
-                prepared,
-                &ledger,
-                &question,
-                &binding,
-                &answer,
-                || output.observe_staged_question(&target, &prefix, &mut || Ok(())),
-            )
-            .unwrap_err();
+            let error = if generated.is_ascii() {
+                keep_unwritten_stock_answer(prepared, &ledger, &question, &binding, &answer, || {
+                    output.observe_staged_question(&target, &prefix, &mut || Ok(()))
+                })
+                .unwrap_err()
+            } else {
+                // Leave after preparing the foreground notice, before its first key.
+                let reply = ledger.deferred_reader_notice(
+                    answer.clone(),
+                    &question,
+                    &binding,
+                    &digest(&scene),
+                )?;
+                let Err(error) = ledger.write_reader_return(reply, true, |_| prepared) else {
+                    anyhow::bail!("A notice was submitted to the other document");
+                };
+                error
+            };
             if answer_pending {
                 assert!(format!("{error:#}").contains("Reader draft changed before deferral"));
             } else {
@@ -3812,20 +3833,7 @@ ANSWER: Deferred"#;
                 );
                 let (tail, notice) = stock_answer_tail(body, str::is_ascii);
                 assert_eq!(notice, !generated.is_ascii());
-                let returned = if notice {
-                    assert!(reopened
-                        .begin_reader_return(returned, || anyhow::bail!("left before first key"))
-                        .is_err());
-                    let current =
-                        stock_binding(&reopened, document, page)?.context("lost binding")?;
-                    reopened
-                        .unwritten_reader_reply(&current, &digest(&scene))?
-                        .context("unsent notice should still be available")?
-                } else {
-                    returned
-                };
-                let claimed = reopened.begin_reader_return(returned, || Ok(()))?;
-                let completion = reopened.submitted_reader_return(claimed, notice)?;
+                let completion = reopened.write_reader_return(returned, notice, |start| start())?;
                 assert_eq!(completion.is_none(), notice);
                 let bound = stock_binding(&reopened, document, page)?.context("lost binding")?;
                 assert!(reopened

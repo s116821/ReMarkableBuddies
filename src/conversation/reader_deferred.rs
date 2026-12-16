@@ -28,8 +28,8 @@ impl UnwrittenReaderReply {
     }
 }
 
-pub(crate) struct ClaimedReaderReply {
-    pub(crate) pending: PendingResidentReaderOutput,
+struct ClaimedReaderReply {
+    pending: PendingResidentReaderOutput,
     awaiting: Turn,
     heads: Captured,
 }
@@ -159,29 +159,33 @@ impl Ledger {
         }))
     }
 
-    /// Reserve this question before sending either the answer or its notice.
-    pub(crate) fn begin_reader_return(
+    /// Reserve before moving the cursor. A refusal before the first character
+    /// leaves the saved question eligible. An uncertain write stays claimed.
+    pub(crate) fn write_reader_return(
         &self,
         reply: UnwrittenReaderReply,
-        recheck: impl FnOnce() -> Result<()>,
-    ) -> Result<ClaimedReaderReply> {
-        let claimed = self.claim_unwritten_reader_reply(reply)?;
-        if let Err(error) = recheck() {
-            self.release_unwritten_reader_reply(claimed)
-                .context("Could not release the unsent Reader answer")?;
-            return Err(error);
-        }
-        Ok(claimed)
-    }
-
-    /// After the final key release a notice leaves the full answer in history.
-    /// The old question scene can no longer start another write, even before a save.
-    pub(crate) fn submitted_reader_return(
-        &self,
-        mut claim: ClaimedReaderReply,
         notice: bool,
+        write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<Option<(PendingResidentReaderOutput, String)>> {
+        let mut claim = self.claim_unwritten_reader_reply(reply)?;
+        let mut started = false;
+        let result = write(&mut || {
+            claim.heads.with_current(&self.store, || {
+                ensure!(!started, "Reader reply already started");
+                started = true;
+                Ok(())
+            })
+        });
+        if !started {
+            self.release_unwritten_reader_reply(claim)
+                .context("Could not release the unsent Reader answer")?;
+            result?;
+            bail!("Reader reply was never submitted");
+        }
+        result?;
         if notice {
+            // Only feedback was sent. Keep the full answer without making the
+            // same question eligible again while the editor saves the notice.
             let Outcome::AwaitingPage { prewrite, .. } = &mut claim.awaiting.outcome else {
                 bail!("Expected a saved Reader answer");
             };
@@ -193,6 +197,29 @@ impl Ledger {
             claim.pending,
             claim.awaiting.text.context("Saved answer has no text")?,
         )))
+    }
+
+    pub(crate) fn deferred_reader_notice(
+        &self,
+        draft: Turn,
+        question: &Turn,
+        binding: &HistoricalPageAssociation,
+        scene: &str,
+    ) -> Result<UnwrittenReaderReply> {
+        let saved = self.defer_resident_reader_answer(draft, question, binding, Some(scene))?;
+        let bound = binding.receipt();
+        let HistoricalPageAssociationInspection::HistoricalCandidate(current) = self
+            .inspect_page_association(
+                bound.conversation,
+                bound.observed_document,
+                bound.observed_page,
+            )?
+        else {
+            bail!("Saved answer binding unavailable");
+        };
+        self.unwritten_reader_reply(&current, scene)?
+            .filter(|reply| reply.draft == saved)
+            .context("Saved notice no longer belongs to this question")
     }
 
     /// Claim the original answer before the first key. A crash never replays a claimed write.
