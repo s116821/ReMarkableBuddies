@@ -360,6 +360,10 @@ pub trait ResidentOutputBackend {
         Ok(false)
     }
 
+    /// A backend can swipe between pages and still insert through the native adapter.
+    #[cfg(feature = "installed-resident-output")]
+    fn requires_stock_append(&self) -> Result<bool>;
+
     #[cfg(feature = "installed-resident-output")]
     fn confirms_notebook_page_deleted(&self, _source: &ReaderFacts, _target: Uuid) -> Result<bool> {
         Ok(false)

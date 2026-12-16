@@ -2698,7 +2698,7 @@ impl ResidentSourceOwner {
         let (conversation, after_deleted) = if recovering.is_none()
             && recover_confirmed
             && association.is_none()
-            && (!backend.uses_stock_notebook_navigation()?
+            && (!backend.requires_stock_append()?
                 || fresh.order().last() == Some(&fresh.page().page))
         {
             fresh_opening_conversation(ledger, backend, &fresh, conversation, &mut || {
@@ -2830,7 +2830,7 @@ impl ResidentSourceOwner {
             let mut reuse = None;
             if let Some(next) = original.order().get(source_index + 1).copied() {
                 #[cfg(feature = "installed-resident-output")]
-                if recover_confirmed && backend.uses_stock_notebook_navigation()? {
+                if recover_confirmed && backend.requires_stock_append()? {
                     use crate::conversation::{
                         HistoricalPageAssociationInspection::{HistoricalCandidate, Unresolved},
                         HistoricalPageAssociationUnresolved::BindingMissing,
@@ -2914,7 +2914,7 @@ impl ResidentSourceOwner {
                 let observed = self.output_observe(health, end)?;
                 exact(&observed, &original)?;
                 #[cfg(feature = "installed-resident-output")]
-                if backend.uses_stock_notebook_navigation()? {
+                if backend.requires_stock_append()? {
                     // Stock append is only for a captured Reader question on the final
                     // page. An uncertain result never falls back to resident insertion.
                     if !recover_confirmed || original.order().last() != Some(&original.page().page)
@@ -5540,6 +5540,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         stock_navigation: Option<Rc<RefCell<Vec<LogicalDirection>>>>,
         #[cfg(feature = "installed-resident-output")]
+        native_insert_with_swipes: bool,
+        #[cfg(feature = "installed-resident-output")]
         reject_stock_neighbor: bool,
         #[cfg(feature = "installed-resident-output")]
         ordinary_neighbor: bool,
@@ -6366,6 +6368,12 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         fn uses_stock_notebook_navigation(&self) -> Result<bool> {
             Ok(self.stock_notebook_page.is_some() || self.stock_navigation.is_some())
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn requires_stock_append(&self) -> Result<bool> {
+            Ok(self.stock_notebook_page.is_some()
+                || (self.stock_navigation.is_some() && !self.native_insert_with_swipes))
         }
 
         #[cfg(feature = "installed-resident-output")]

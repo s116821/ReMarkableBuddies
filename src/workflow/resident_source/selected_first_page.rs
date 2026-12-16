@@ -107,7 +107,7 @@ impl ResidentSourceOwner {
             self.installed_output_selected() && self.captured_source.as_ref() == Some(source),
             "selected opening requires its current installed source"
         );
-        let stock = backend.uses_stock_notebook_navigation()?;
+        let stock = backend.requires_stock_append()?;
         if !stock {
             self.require_no_stock_first_page_attempt(source)?;
         }

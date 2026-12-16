@@ -967,7 +967,8 @@ impl NativeOutputBackend {
         operation: Uuid,
     ) -> Result<NewPageEvidence<'static>> {
         ensure!(
-            self.uses_stock_notebook_navigation()?
+            self.requires_stock_append()?
+                && self.uses_stock_notebook_navigation()?
                 && self.pin.new_page_display() == DisplayFormat::Unified,
             "live stock Blank page requires installed unified notebook output"
         );
@@ -1768,6 +1769,15 @@ impl ResidentOutputBackend for NativeOutputBackend {
         }
         self.pin.current()?;
         crate::device::stock_notebook::matches_firmware()
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn requires_stock_append(&self) -> Result<bool> {
+        let OutputPin::Installed(pin) = self.pin.as_ref() else {
+            return Ok(false);
+        };
+        pin.current()?;
+        Ok(!pin.supports_insert_after)
     }
 
     #[cfg(feature = "installed-resident-output")]
