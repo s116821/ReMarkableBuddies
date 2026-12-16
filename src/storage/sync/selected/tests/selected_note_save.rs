@@ -15,7 +15,7 @@ use crate::{
         ExportControl, ExportObservation, ExportOwner, ExportPhase, ExportStatus,
     },
     storage::{selection::SelectionMutation, Fault},
-    workflow::selected_stock_note_fixture,
+    workflow::{selected_stock_note_fixture, stock_writer_fixture},
     writer::selected::{run_fresh_capture, run_fresh_stock_target, WriterTargetRequest},
 };
 
@@ -31,15 +31,15 @@ mod reviewed;
 #[test]
 fn selected_stock_note_export_uses_only_the_original_verified_worker_winner() -> Result<()> {
     for superseded in [false, true] {
-        exercise(superseded, false, false, false)?;
+        exercise(superseded, false, false, Input::Page)?;
     }
-    exercise(false, true, false, false)
+    exercise(false, true, false, Input::Page)
 }
 
 #[test]
 fn selected_stock_configured_capacities_save_verifies_content_and_reopens_without_replay(
 ) -> Result<()> {
-    exercise(false, false, true, false)
+    exercise(false, false, true, Input::Page)
 }
 
 #[test]
@@ -48,26 +48,40 @@ fn selected_stock_circled_save_sends_the_masked_draft_and_respects_an_uncertain_
     assert!(selected_stock_note_fixture(
         r#"{"intent":"writer-export-circled","request":"Save a note about the circled part","separate_note":false,"target":null}"#,
     )?.is_none());
-    exercise(false, false, true, true).context("circled Capacities save and reopen")?;
-    exercise(false, true, false, true).context("circled Mem save with a lost acknowledgment")
+    exercise(false, false, true, Input::Circled).context("circled Capacities save and reopen")?;
+    exercise(false, true, false, Input::Circled)
+        .context("circled Mem save with a lost acknowledgment")
 }
 
-fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -> Result<()> {
-    exercise_with_reviewed(superseded, lose_ack, capacities, circled, false)
+#[cfg(feature = "stock-pdf-qualification")]
+#[test]
+fn selected_stock_saves_the_captured_annotated_pdf_after_leaving_the_notebook() -> Result<()> {
+    exercise(false, false, false, Input::AnnotatedPdf)
+}
+
+#[cfg(feature = "stock-pdf-qualification")]
+#[test]
+fn selected_stock_saves_a_circled_annotated_pdf_only_with_the_captured_original() -> Result<()> {
+    exercise(false, false, false, Input::CircledAnnotatedPdf)
 }
 
 #[test]
 fn selected_typed_reviewed_save_uses_the_existing_draft_and_destination() -> Result<()> {
-    exercise_with_reviewed(false, false, true, false, true)
+    exercise(false, false, true, Input::Reviewed)
 }
 
-fn exercise_with_reviewed(
-    superseded: bool,
-    lose_ack: bool,
-    capacities: bool,
-    circled: bool,
-    reviewed: bool,
-) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum Input {
+    Reviewed,
+    Page,
+    Circled,
+    AnnotatedPdf,
+    CircledAnnotatedPdf,
+}
+
+fn exercise(superseded: bool, lose_ack: bool, capacities: bool, input: Input) -> Result<()> {
+    let circled_pdf = input == Input::CircledAnnotatedPdf;
+    let circled = input == Input::Circled || circled_pdf;
     use std::os::unix::fs::PermissionsExt;
     let fixture = WriterFixture::with_targets(false, circled);
     let fixture_store = &fixture.correction.a;
@@ -139,7 +153,7 @@ fn exercise_with_reviewed(
     let conversation = Uuid::new_v4();
     let order = vec![source, target];
     let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
-    let observation = SourceObservation {
+    let mut observation = SourceObservation {
         document,
         page: source,
         session: "selected-stock-note-save".into(),
@@ -148,6 +162,18 @@ fn exercise_with_reviewed(
         order_revision: Some(digest(&serde_json::to_vec(&[source])?)),
         capability_revision: PROCEDURE.into(),
         evidence_procedure: PROCEDURE.into(),
+    };
+    let pdf = if input == Input::AnnotatedPdf || circled_pdf {
+        let (notebook, capture, original_path) = stock_writer_fixture::capture(
+            &fixture.correction.storage.0.join("stock"),
+            &observation,
+            target,
+            stock_writer_fixture::PageFormat::Pdf,
+        )?;
+        observation.content_revision = Some(capture.revision()?);
+        Some((notebook, capture, original_path))
+    } else {
+        None
     };
     let receipt = BindingReceipt {
         operation: Uuid::new_v4(),
@@ -196,11 +222,15 @@ fn exercise_with_reviewed(
         order_revision: Some(digest(&serde_json::to_vec(&order)?)),
         ..observation
     };
-    let pixels =
-        crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
-    let mut png = std::io::Cursor::new(Vec::new());
-    pixels.write_to(&mut png, image::ImageFormat::Png)?;
-    let png = png.into_inner();
+    let png = if let Some((_, capture, _)) = &pdf {
+        stock_writer_fixture::rendered_png(capture)?
+    } else {
+        let pixels =
+            crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png)?;
+        png.into_inner()
+    };
     let (policy, request_token) = if circled {
         // An existing stock conversation is test setup. Let the Worker publish
         // that earlier state before starting the new handwritten save.
@@ -221,12 +251,10 @@ fn exercise_with_reviewed(
         else {
             anyhow::bail!("selected stock save lost the original page association");
         };
-        let mut revised_pixels = pixels.clone();
-        if revised {
-            revised_pixels.put_pixel(200, 400, image::Rgba([0, 0, 0, 255]));
-        }
-        let mut revision = std::io::Cursor::new(Vec::new());
         let original = if revised {
+            let mut revised_pixels = image::load_from_memory(&png)?.to_rgba8();
+            revised_pixels.put_pixel(200, 400, image::Rgba([0, 0, 0, 255]));
+            let mut revision = std::io::Cursor::new(Vec::new());
             revised_pixels.write_to(&mut revision, image::ImageFormat::Png)?;
             revision.into_inner()
         } else {
@@ -330,6 +358,13 @@ fn exercise_with_reviewed(
                 .as_ref()
                 .unwrap()
                 .mask_png(&original, [1404, 1872], &mut || Ok(()))?;
+            if circled_pdf {
+                let masked = image::load_from_memory(&derived)?.into_rgb8();
+                // The selected area contains the printed title on PDF page two.
+                // Its solid black square lies outside the user's outline.
+                assert!((830..905).any(|y| (165..650).any(|x| masked.get_pixel(x, y)[0] < 100)));
+                assert_eq!(masked.get_pixel(1068, 1404).0, [255; 3]);
+            }
             assert_eq!(model.calls[0], [STANDARD.encode(derived)]);
             report
         } else {
@@ -415,7 +450,7 @@ fn exercise_with_reviewed(
         })
         .unwrap()
     };
-    if reviewed {
+    if input == Input::Reviewed {
         return reviewed::exercise(
             reviewed::ReviewedCase {
                 fixture: &fixture,
@@ -433,6 +468,62 @@ fn exercise_with_reviewed(
                 step_worker(None);
             },
         );
+    }
+    if let Some((notebook, captured, original_path)) = pdf {
+        let save = |token, destination| {
+            stock_writer_fixture::save_page(
+                &ledger,
+                (&fixture.writer, &policy),
+                &binding,
+                token,
+                &acknowledgment,
+                (&notebook, &captured, route.outline.is_some()),
+                destination,
+            )
+        };
+        if circled_pdf {
+            let original_pdf = captured.pdf.as_deref().context("captured PDF absent")?;
+            // The file still parses and renders identically, but these are no
+            // longer the original bytes that produced the reviewed draft.
+            std::fs::write(&original_path, [original_pdf, b"\n"].concat())?;
+            let (retained, message) = save(draft_token.clone(), open_destination(fixture_store)?);
+            assert_eq!(retained, draft_token);
+            assert_eq!(message, "Draft saved. Export could not be verified.");
+            assert!(api.state.lock().unwrap().requests.is_empty());
+            std::fs::write(&original_path, original_pdf)?;
+        }
+        // Start the normal sync Worker on the export's prepared commit.
+        let (wake, commits) = std::sync::mpsc::sync_channel(1);
+        fixture_store.set_wake(Some(wake));
+        let scope = &fixture.scope;
+        let wait = policy.deadline().saturating_duration_since(Instant::now());
+        let message = std::thread::scope(|threads| {
+            let worker = threads.spawn(move || {
+                if commits.recv_timeout(wait).is_ok() {
+                    let prepared = fixture_store
+                        .selected_snapshot(scope, MAX_ITEMS)
+                        .unwrap()
+                        .expect("prepared stock export");
+                    step_worker(Some(prepared.token));
+                }
+            });
+            let (_, message) = save(draft_token, destination);
+            fixture_store.set_wake(None);
+            worker.join().expect("fixture Worker panicked");
+            message
+        });
+        assert_eq!(message, "Saved to your configured note destination.");
+        assert_eq!(api.count("POST"), 1);
+        let state = api.state.lock().unwrap();
+        assert!(state
+            .notes
+            .values()
+            .next()
+            .context("destination note absent")?["content"]
+            .as_str()
+            .context("destination note content absent")?
+            .contains("x = 7"));
+        return Ok(());
     }
     let scope = || {
         if circled {

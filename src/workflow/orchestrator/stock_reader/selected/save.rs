@@ -28,19 +28,9 @@ pub(super) fn stock_note(
     binding: &SelectedBindingCandidate,
     token: SelectionToken,
     draft: &SelectedWriterAcknowledgment,
-    notebook: &Notebook,
-    save: Save<'_>,
+    (notebook, save): (&Notebook, Save<'_>),
+    open_destination: impl FnOnce() -> crate::note_export::Result<ConfiguredDestination>,
 ) -> (SelectionToken, &'static str) {
-    if save.capture.pdf.is_some() {
-        return (
-            token,
-            if policy.config().admits_writer(true) {
-                UNVERIFIED
-            } else {
-                DISABLED
-            },
-        );
-    }
     let operation = draft.written.exchange;
     let source = &binding.receipt().source;
     let scope = match (save.regional, save.choice) {
@@ -53,14 +43,6 @@ pub(super) fn stock_note(
         (false, NoteExport::Separate) => {
             SelectedNoteScope::Page(NoteScope::Page.separate(operation))
         }
-    };
-    let check_source = || {
-        ensure!(
-            notebook.scene(&save.capture.selection)?.as_deref()
-                == Some(save.capture.scene.as_slice()),
-            "saved notebook source changed before export"
-        );
-        Ok(())
     };
     configured(
         ledger,
@@ -76,7 +58,8 @@ pub(super) fn stock_note(
                 (scope, crate::writer::stage(operation, "save-note-effect")),
             )
         },
-        &check_source,
+        &|| notebook.check_writer_source(save.capture),
+        open_destination,
     )
 }
 
@@ -92,6 +75,18 @@ pub(super) fn reviewed(
         submitted.token().clone(),
         || SelectedNoteExport::from_reviewed(reader, policy, binding, submitted),
         &|| Ok(()),
+        || destination(ledger, policy),
+    )
+}
+
+pub(super) fn destination(
+    ledger: &Ledger,
+    policy: &ReaderPreferences,
+) -> crate::note_export::Result<ConfiguredDestination> {
+    ConfiguredDestination::selected(
+        policy.config(),
+        Some(&policy.saved_config_revision()),
+        Some(ledger.store()),
     )
 }
 
@@ -101,16 +96,12 @@ fn configured<'a>(
     token: SelectionToken,
     prepare: impl FnOnce() -> Result<SelectedNoteExport<'a>>,
     check_source: &(dyn Fn() -> Result<()> + Sync),
+    open_destination: impl FnOnce() -> crate::note_export::Result<ConfiguredDestination>,
 ) -> (SelectionToken, &'static str) {
     if !policy.config().admits_writer(true) {
         return (token, DISABLED);
     }
-    let saved = policy.saved_config_revision();
-    let destination = match ConfiguredDestination::selected(
-        policy.config(),
-        Some(&saved),
-        Some(ledger.store()),
-    ) {
+    let destination = match open_destination() {
         Ok(destination) => destination,
         Err(_) => {
             return (

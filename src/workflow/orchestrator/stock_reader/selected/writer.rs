@@ -325,8 +325,8 @@ pub(super) fn draft(
             &opened.binding,
             publication.token,
             &acknowledgment,
-            notebook,
-            save,
+            (notebook, save),
+            || super::save::destination(ledger, policy),
         );
         (token, Some(message))
     } else {
