@@ -248,7 +248,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             exchange: submitted.turn().exchange,
             output: None,
             prefix: String::new(),
-            submitted_answer: None,
+            readback: TypedReadback::None,
         };
         let delivery = dispatch.answer_typed_followup(
             &self.ledger,
@@ -257,15 +257,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             cleared,
             &mut page,
         )?;
-        if delivery == TypedReplyDelivery::Confirmed {
-            if let Some((_, observation, saved_page)) = page.submitted_answer {
-                self.stock_typed_baseline = Some(StockTypedBaseline {
-                    observation,
-                    binding_revision: bound.binding_revision(),
-                    page: saved_page,
-                });
-            }
-        }
+        self.stock_typed_baseline = page
+            .readback
+            .into_baseline(delivery, bound.binding_revision());
         Ok(delivery)
     }
 }
@@ -280,7 +274,48 @@ struct StockTypedPage<'a> {
     exchange: Uuid,
     output: Option<StockWrite>,
     prefix: String,
-    submitted_answer: Option<(Selection, SourceObservation, native_text::NativeText)>,
+    readback: TypedReadback,
+}
+
+enum TypedReadback {
+    None,
+    Answer(Box<Selection>, SourceObservation, native_text::NativeText),
+    Feedback(SourceObservation, native_text::NativeText),
+}
+
+impl TypedReadback {
+    fn foreground(
+        action: EditAction,
+        selected: &Selection,
+        seal: &str,
+        page: native_text::NativeText,
+    ) -> Result<Self> {
+        Ok(if action == EditAction::PresentFeedback {
+            Self::Feedback(stock_observation(selected, seal.to_owned())?, page)
+        } else {
+            Self::None
+        })
+    }
+
+    fn into_baseline(
+        self,
+        delivery: TypedReplyDelivery,
+        binding_revision: Uuid,
+    ) -> Option<StockTypedBaseline> {
+        let (observation, page) = match self {
+            Self::Answer(_, observation, page) if delivery == TypedReplyDelivery::Confirmed => {
+                (observation, page)
+            }
+            // A saved notice is editable even when the full answer is still pending.
+            Self::Feedback(observation, page) => (observation, page),
+            _ => return None,
+        };
+        Some(StockTypedBaseline {
+            observation,
+            binding_revision,
+            page,
+        })
+    }
 }
 
 fn stock_observation(selected: &Selection, seal: String) -> Result<SourceObservation> {
@@ -490,11 +525,13 @@ impl StockTypedPage<'_> {
                 .context("Typed stock answer save has no revision")?;
             (seal, Some((observation, saved_page)))
         } else {
-            let seal =
-                output.wait_for_text(&target, Some(&self.previous), &expected, end, &mut || {
-                    require_target(self.workflow, &self.notebook, &selected, &mut self.input)
-                })?;
-            require_target(self.workflow, &self.notebook, &selected, &mut self.input)?;
+            let mut guard =
+                || require_target(self.workflow, &self.notebook, &selected, &mut self.input);
+            let (seal, saved_page) = output.wait_for_observation(end, &mut guard, |output| {
+                output.observe_text(&target, Some(&self.previous), &expected)
+            })?;
+            guard()?;
+            self.readback = TypedReadback::foreground(edit.action, &selected, &seal, saved_page)?;
             (seal, None)
         };
         self.state.content = edit.expected.clone();
@@ -503,7 +540,8 @@ impl StockTypedPage<'_> {
         self.output = Some(output);
         let page = Box::new(self.state.clone());
         if let Some((observation, saved_page)) = submitted {
-            self.submitted_answer = Some((selected, observation.clone(), saved_page));
+            self.readback =
+                TypedReadback::Answer(Box::new(selected), observation.clone(), saved_page);
             let answer = &edit.expected.exchanges[0].turns[1];
             Ok(Effect::VerifiedPair {
                 page,
@@ -595,10 +633,9 @@ impl PageBackend for StockTypedPage<'_> {
 
 impl SubmittedReaderPage for StockTypedPage<'_> {
     fn observe_typed_answer(&mut self, evidence: &CompletionEvidence) -> Result<SourceObservation> {
-        let (selected, original, _) = self
-            .submitted_answer
-            .as_ref()
-            .context("Typed stock answer was not submitted")?;
+        let TypedReadback::Answer(selected, original, _) = &self.readback else {
+            anyhow::bail!("Typed stock answer was not submitted");
+        };
         ensure!(
             original == &evidence.observation && self.state.matches_source(original),
             "Typed stock answer evidence changed"

@@ -574,7 +574,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         writer::AfterDraft::Review => (selection, None),
                         writer::AfterDraft::AmbiguousRegion => (selection, Some("Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.")),
                     };
-                    return writer_display::present(
+                    self.stock_typed_baseline = Some(writer_display::present(
                         &self.ledger,
                         &mut self.workflow,
                         &target,
@@ -584,7 +584,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                         &request,
                         status,
                         deadline,
-                    );
+                    )?);
+                    return Ok(());
                 }
                 Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
                 Err(err) => Some(Err(err)),

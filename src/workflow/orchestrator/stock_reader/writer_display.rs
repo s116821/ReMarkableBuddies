@@ -1,7 +1,7 @@
 use super::{
     format_exchange, require_target, stock_page_text, EarlyStockHeading,
     HistoricalPageAssociationInspection, Ledger, RequestInput, ResidentOutputText,
-    StockOutputTarget, StockWrite, Workflow, PROCEDURE, SAVE_BUDGET,
+    StockOutputTarget, StockTypedBaseline, StockWrite, Workflow, PROCEDURE, SAVE_BUDGET,
 };
 use crate::{
     conversation::WriterSelection, conversation_feedback::SAVED_DRAFT_NOTICE,
@@ -25,7 +25,7 @@ pub(super) fn present(
     request: &str,
     export_result: Option<&str>,
     deadline: Instant,
-) -> Result<()> {
+) -> Result<StockTypedBaseline> {
     let (draft, document, about) = selection.presentation()?;
     ensure!(
         document == target.opened.document(),
@@ -71,14 +71,14 @@ pub(super) fn present(
     );
     ensure!(Instant::now() < deadline, "Stock Writer request expired");
     output.write(workflow, target, input, &text, revision.as_deref())?;
-    output.wait_for_text(
+    output.wait_for_draft_baseline(
         target,
+        binding.binding_revision(),
         previous.as_ref(),
         &text,
         deadline.min(Instant::now() + SAVE_BUDGET),
         &mut || require_target(workflow, target.notebook, target.opened, input),
-    )?;
-    Ok(())
+    )
 }
 
 fn with_export_result(result: Option<&str>, body: &str) -> String {
