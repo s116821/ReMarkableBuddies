@@ -10,26 +10,35 @@ use crate::{
             Content, Edit, EditAction, Effect, PageBackend, PageOwner, PageState,
             PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
         },
-        resident_output::format_question,
+        resident_output::{format_question, ReaderAbout},
     },
 };
 
-fn return_question_position(
+pub(super) fn return_question_position(
     previous: &native_text::NativeText,
     question: &str,
+    about: Option<&str>,
 ) -> Result<(usize, usize)> {
     let heading = history_heading_steps(previous)?;
-    let question = format_question(question);
+    let text = previous.text();
+    let (_, body) = text.split_once("\n\n").context("Saved heading absent")?;
+    // The initial write can omit an About line the keyboard cannot render.
+    // Reuse the same formatter and match the exact prefix on the saved page.
+    let question = unified_stock_reader_text(
+        false,
+        ResidentOutputText::ReaderQuestion {
+            question,
+            about: about.map(ReaderAbout::PreparedLine),
+        },
+        |described| body.starts_with(described),
+    );
     ensure!(
         question.is_ascii() && question.len() <= KEYBOARD_MAX_CHARACTERS,
         "Saved question exceeds stock keyboard positioning"
     );
     ensure!(
-        previous
-            .text()
-            .split_once("\n\n")
-            .is_some_and(|(_, body)| body.starts_with(&question)),
-        "Saved typed question is no longer first on the page"
+        body.starts_with(&question),
+        "Saved question is no longer first on the page"
     );
     Ok((
         heading + question.len(),
@@ -207,7 +216,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         self.answer_stock_typed_followup(dispatch, submitted, cleared, &scene, input)
     }
 
-    pub(super) fn resume_stock_typed_answer(
+    pub(super) fn resume_stock_reader_answer(
         &mut self,
         notebook: &Notebook,
         selected: &Selection,
@@ -217,13 +226,15 @@ impl<M: LLMEngine> Orchestrator<M> {
         deadline: Instant,
     ) -> Result<()> {
         let seal = digest(scene);
-        let Some(reply) = self.ledger.unwritten_typed_reply(binding, &seal)? else {
+        let Some(reply) = self.ledger.unwritten_reader_reply(binding, &seal)? else {
             return Ok(());
         };
         self.stock_typed_baseline = None;
         let previous = native_text::read(scene)?;
-        let (cursor, before_paragraphs) = return_question_position(&previous, &reply.question)?;
-        let tail = format_answer_after_question(&reply.answer);
+        let (about, body) = reply.display_parts()?;
+        let (cursor, before_paragraphs) =
+            return_question_position(&previous, &reply.question, about)?;
+        let tail = format_answer_after_question(body);
         let target = StockOutputTarget {
             notebook,
             opened: selected,
@@ -246,13 +257,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             |recheck| {
                 ensure!(
                     Instant::now() < deadline,
-                    "Typed answer return expired before writing"
+                    "Reader answer return expired before writing"
                 );
-                let claimed = self.ledger.claim_unwritten_typed_reply(reply)?;
+                let claimed = self.ledger.claim_unwritten_reader_reply(reply)?;
                 if let Err(error) = recheck() {
                     self.ledger
-                        .release_unwritten_typed_reply(claimed)
-                        .context("Could not release the unsent typed answer")?;
+                        .release_unwritten_reader_reply(claimed)
+                        .context("Could not release the unsent Reader answer")?;
                     return Err(error);
                 }
                 pending = Some(claimed);

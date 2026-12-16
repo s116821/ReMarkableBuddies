@@ -2,28 +2,45 @@
 use super::*;
 use crate::storage::{captured::Captured, conditional::Refused};
 
-pub(crate) struct UnwrittenTypedReply {
+pub(crate) struct UnwrittenReaderReply {
     pub(crate) question: String,
     pub(crate) answer: String,
+    handwritten: bool,
     draft: Turn,
     root: Uuid,
     revision: Uuid,
     captured: Captured,
 }
 
-pub(crate) struct ClaimedTypedReply {
+impl UnwrittenReaderReply {
+    /// A source reply stores the About line with the answer but renders it above
+    /// the question. Typed answers are literal, even if they start with "About:".
+    pub(crate) fn display_parts(&self) -> Result<(Option<&str>, &str)> {
+        if !self.handwritten {
+            return Ok((None, &self.answer));
+        }
+        let (about, body) = self
+            .answer
+            .split_once('\n')
+            .filter(|(line, _)| line.starts_with("About: "))
+            .context("Saved source answer has no description")?;
+        Ok((Some(about), body))
+    }
+}
+
+pub(crate) struct ClaimedReaderReply {
     pub(crate) pending: PendingResidentReaderOutput,
     awaiting: Turn,
     heads: Captured,
 }
 
 impl Ledger {
-    /// Recover only a local typed answer whose verified question is still on this page.
-    pub(crate) fn unwritten_typed_reply(
+    /// Recover only a local Reader answer whose verified question is still on this page.
+    pub(crate) fn unwritten_reader_reply(
         &self,
         binding: &HistoricalPageAssociation,
         scene: &str,
-    ) -> Result<Option<UnwrittenTypedReply>> {
+    ) -> Result<Option<UnwrittenReaderReply>> {
         let bound = binding.receipt();
         if !bound.acquisition.is_inserted()
             || bound.evidence_origin != crate::device::stock_reader::PROCEDURE
@@ -59,8 +76,8 @@ impl Ledger {
                 && *page == bound.observed_page
                 && proof.binding_revision == binding.binding_revision()
                 && proof.scene_sha256 == scene
-                && proof.question == crate::writer::stage(turn.exchange, "composer-user")
-                && turn.id == crate::writer::stage(turn.exchange, "reader-draft");
+                && turn.role == Role::Assistant
+                && turn.mode == Mode::Reader;
             if !matches {
                 return None;
             }
@@ -86,7 +103,7 @@ impl Ledger {
                 .iter()
                 .map(|(head, _)| head)
                 .find(|head| head.record_id == id)
-                .context("Saved typed answer record missing")
+                .context("Saved Reader answer record missing")
         };
         let question = head(proof.question)?;
         let saved = head(draft.id)?;
@@ -97,18 +114,42 @@ impl Ledger {
                 && head(binding_id)?.revision_id == proof.binding_revision
                 && head(bound.conversation)?.revision_id == binding.root_revision()
                 && matches!(Self::decode(saved)?, Record::Turn(current) if current == draft),
-            "Saved typed answer no longer belongs to the current question"
+            "Saved Reader answer no longer belongs to the current question"
         );
         let Record::Turn(question) = Self::decode(question)? else {
             bail!("Saved question is not a turn");
         };
-        SubmittedUser::require_reader(&question)?;
         ensure!(
             question.exchange == draft.exchange && question.conversation == bound.conversation,
-            "Saved typed question belongs to another exchange"
+            "Saved Reader question belongs to another exchange"
         );
+        let composer = question.id == crate::writer::stage(draft.exchange, "composer-user");
+        let typed_draft = draft.id == crate::writer::stage(draft.exchange, "reader-draft");
+        if composer || typed_draft {
+            ensure!(
+                composer && typed_draft,
+                "Mismatched saved composer exchange"
+            );
+            SubmittedUser::require_reader(&question)?;
+        } else {
+            let [source] = question.sources.as_slice() else {
+                return Ok(None);
+            };
+            let Some(image) = self.store.value(Namespace::Source, *source)? else {
+                return Ok(None);
+            };
+            if image.actor_id != self.store.actor_id
+                || question.outcome != Outcome::Interpreted
+                || question.correction_of.is_some()
+                || !matches!(Self::decode(&image)?, Record::Source(capture)
+                    if receiving::stock_captured_page_matches(&capture, &question, bound))
+            {
+                return Ok(None);
+            }
+        }
         let revision = saved.revision_id;
-        Ok(Some(UnwrittenTypedReply {
+        Ok(Some(UnwrittenReaderReply {
+            handwritten: !composer,
             question: question.text.context("Saved question has no text")?,
             answer: draft.text.clone().context("Saved answer has no text")?,
             draft,
@@ -119,10 +160,10 @@ impl Ledger {
     }
 
     /// Claim the original answer before the first key. A crash never replays a claimed write.
-    pub(crate) fn claim_unwritten_typed_reply(
+    pub(crate) fn claim_unwritten_reader_reply(
         &self,
-        original: UnwrittenTypedReply,
-    ) -> Result<ClaimedTypedReply> {
+        original: UnwrittenReaderReply,
+    ) -> Result<ClaimedReaderReply> {
         let mut turn = original.draft.clone();
         turn.updated_ms = turn.updated_ms.max(
             std::time::SystemTime::now()
@@ -133,7 +174,14 @@ impl Ledger {
         let updated_ms = turn.updated_ms;
         turn.outcome = Outcome::ReconcileRequired;
         let (pending, published) = self.publish_reader_output_pending(
-            crate::writer::stage(original.revision, "return-to-typed-question"),
+            crate::writer::stage(
+                original.revision,
+                if original.handwritten {
+                    "return-to-source-question"
+                } else {
+                    "return-to-typed-question"
+                },
+            ),
             ExpectedHeads([original.root].into()),
             ExpectedHeads([original.revision].into()),
             turn,
@@ -143,7 +191,7 @@ impl Ledger {
         heads.advance(published)?;
         let mut awaiting = original.draft;
         awaiting.updated_ms = updated_ms;
-        Ok(ClaimedTypedReply {
+        Ok(ClaimedReaderReply {
             pending,
             awaiting,
             heads,
@@ -151,7 +199,7 @@ impl Ledger {
     }
 
     /// Only a live writer which has attempted zero answer keys can release its claim.
-    pub(crate) fn release_unwritten_typed_reply(&self, claim: ClaimedTypedReply) -> Result<()> {
+    pub(crate) fn release_unwritten_reader_reply(&self, claim: ClaimedReaderReply) -> Result<()> {
         // The claim published its own receipt and outcome fact alongside the root and draft.
         // Pin those two new records as well as the original question and page binding.
         let current = self.store.capture_values(
@@ -579,27 +627,28 @@ mod tests {
                 };
                 let binding = refresh()?;
                 assert!(ledger
-                    .unwritten_typed_reply(&binding, &digest(b"edited"))?
+                    .unwritten_reader_reply(&binding, &digest(b"edited"))?
                     .is_none());
                 let seal = digest(b"scene");
                 let reply = ledger
-                    .unwritten_typed_reply(&binding, &seal)?
+                    .unwritten_reader_reply(&binding, &seal)?
                     .context("saved answer absent after restart")?;
-                let stale = ledger.unwritten_typed_reply(&binding, &seal)?.unwrap();
+                let stale = ledger.unwritten_reader_reply(&binding, &seal)?.unwrap();
+                assert_eq!(reply.display_parts()?, (None, "4"));
                 assert_eq!(
                     (reply.question.as_str(), reply.answer.as_str()),
                     ("24 / 6", "4")
                 );
-                let claim = ledger.claim_unwritten_typed_reply(reply)?;
-                assert!(ledger.claim_unwritten_typed_reply(stale).is_err());
-                assert!(ledger.unwritten_typed_reply(&refresh()?, &seal)?.is_none());
+                let claim = ledger.claim_unwritten_reader_reply(reply)?;
+                assert!(ledger.claim_unwritten_reader_reply(stale).is_err());
+                assert!(ledger.unwritten_reader_reply(&refresh()?, &seal)?.is_none());
                 let original_claim = claim.pending.acknowledgment.operation;
-                ledger.release_unwritten_typed_reply(claim)?;
+                ledger.release_unwritten_reader_reply(claim)?;
                 let returned = ledger
-                    .unwritten_typed_reply(&refresh()?, &seal)?
+                    .unwritten_reader_reply(&refresh()?, &seal)?
                     .context("An answer refused before the first key should remain available")?;
                 assert_eq!(returned.answer, "4");
-                let claim = ledger.claim_unwritten_typed_reply(returned)?;
+                let claim = ledger.claim_unwritten_reader_reply(returned)?;
                 assert_ne!(claim.pending.acknowledgment.operation, original_claim);
                 let profile = crate::device::stock_reader::PROCEDURE;
                 let observation = SourceObservation {
@@ -620,7 +669,7 @@ mod tests {
                     observation,
                     "4",
                 )?;
-                assert!(ledger.release_unwritten_typed_reply(claim).is_err());
+                assert!(ledger.release_unwritten_reader_reply(claim).is_err());
                 let saved = ledger
                     .store()
                     .value(Namespace::Conversation, draft.id)?
