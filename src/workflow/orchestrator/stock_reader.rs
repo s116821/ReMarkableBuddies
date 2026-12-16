@@ -1132,8 +1132,9 @@ fn bind_stock_opening(
         anyhow::bail!("New stock conversation binding is unresolved");
     };
     ensure!(
-        binding.kind == crate::storage::Kind::Value,
-        "New stock conversation binding was removed"
+        matches!(Ledger::decode(binding)?, Record::Binding(current)
+            if current.conversation == conversation && current.receipt.operation == operation),
+        "New stock conversation binding changed"
     );
     Ok(StockInsertion {
         operation,
