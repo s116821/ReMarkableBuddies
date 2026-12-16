@@ -198,7 +198,6 @@ impl<M: LLMEngine> Orchestrator<M> {
         let path = notebook.scene_path(&selection)?;
         output.scene.watch.select_created_sibling(&path)?;
         output.scene.path = path;
-        let end = deadline.min(Instant::now() + SAVE_BUDGET);
         output.write(
             &mut self.workflow,
             &target,
@@ -206,16 +205,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             &text,
             target.revision().as_deref(),
         )?;
-        self.stock_typed_baseline = output
-            .wait_for_draft_baseline(
-                &target,
-                insertion.binding_revision,
-                None,
-                &text,
-                end,
-                &mut || require_target(&mut self.workflow, notebook, &selection, &mut input),
-            )?
-            .remember(&self.ledger);
+        self.stock_reply_saves.track(output.submitted(
+            &target,
+            None,
+            text,
+            insertion.binding_revision,
+            ReaderReadback::Baseline(insertion.root_revision),
+        ));
         Ok(())
     }
 
@@ -632,7 +628,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         writer::AfterDraft::Notebook(result) => (selection, result),
                         writer::AfterDraft::AmbiguousRegion => (selection, Some("Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.")),
                     };
-                    self.stock_typed_baseline = writer_display::present(
+                    let save = writer_display::present(
                         &self.ledger,
                         &mut self.workflow,
                         &target,
@@ -642,8 +638,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                         &request,
                         status,
                         deadline,
-                    )?
-                    .remember(&self.ledger);
+                    )?;
+                    self.stock_reply_saves.track(save);
                     return Ok(());
                 }
                 Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
@@ -1046,6 +1042,7 @@ impl<M: LLMEngine> Orchestrator<M> {
 struct StockInsertion {
     operation: Uuid,
     binding_revision: Uuid,
+    root_revision: Uuid,
 }
 
 struct OpenedStockConversation {
@@ -1161,6 +1158,7 @@ fn bind_stock_opening(
     Ok(StockInsertion {
         operation,
         binding_revision: binding.revision_id,
+        root_revision: published.historical.applied_root_revision,
     })
 }
 
@@ -1852,11 +1850,24 @@ impl StockWrite {
         end: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(SourceObservation, native_text::NativeText)> {
-        let (revision, page) = self.wait_for_observation(end, progress, |output| {
+        let (revision, page) =
+            self.wait_for_submitted_text(target, previous, expected, end, progress)?;
+        Ok((submitted_observation(target.opened, revision)?, page))
+    }
+
+    fn wait_for_submitted_text(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        previous: Option<&native_text::NativeText>,
+        expected: &str,
+        end: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(String, native_text::NativeText)> {
+        let saved = self.wait_for_observation(end, progress, |output| {
             output.observe_submitted_text(target, previous, SavedText::SubmittedReply(expected))
         })?;
         progress()?;
-        Ok((submitted_observation(target.opened, revision)?, page))
+        Ok(saved)
     }
 
     fn observe_staged_question(
@@ -2017,7 +2028,7 @@ impl StockReplySaves {
                 // Wait for another save event without replaying any input.
                 Err(error) if error.is::<InexactSave>() => return None,
                 Err(error) => {
-                    log::warn!("Stock answer save unconfirmed: {error:#}");
+                    log::warn!("Stock page save unconfirmed: {error:#}");
                     None
                 }
             };
@@ -2036,7 +2047,6 @@ struct StockReplySave {
     previous: Option<native_text::NativeText>,
     expected: String,
     binding_revision: Uuid,
-    // A saved notice establishes the next draft baseline but cannot complete an answer.
     completion: ReaderReadback,
 }
 
@@ -2076,7 +2086,7 @@ impl StockReplySave {
                 )?;
                 (observation, root)
             }
-            ReaderReadback::Notice(root) => {
+            ReaderReadback::Baseline(root) => {
                 (typed::stock_observation(&self.opened, revision)?, *root)
             }
         };
@@ -3887,7 +3897,7 @@ ANSWER: Deferred"#;
                 let (tail, notice) = stock_answer_tail(body, str::is_ascii);
                 assert_eq!(notice, !generated.is_ascii());
                 let completion = reopened.write_reader_return(returned, notice, |start| start())?;
-                assert_eq!(matches!(completion, ReaderReadback::Notice(_)), notice);
+                assert_eq!(matches!(completion, ReaderReadback::Baseline(_)), notice);
                 let bound = stock_binding(&reopened, document, page)?.context("lost binding")?;
                 assert!(reopened
                     .unwritten_reader_reply(&bound, &digest(&scene))?

@@ -145,30 +145,6 @@ impl StockTypedBaseline {
     }
 }
 
-impl StockWrite {
-    /// Keep the same verified scene as the starting point for the next edit.
-    /// A title or notice is not an answer receipt.
-    pub(super) fn wait_for_draft_baseline(
-        &mut self,
-        target: &StockOutputTarget<'_>,
-        binding_revision: Uuid,
-        previous: Option<&native_text::NativeText>,
-        expected: &str,
-        end: Instant,
-        guard: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<StockTypedBaseline> {
-        let (seal, page) = self.wait_for_observation(end, guard, |output| {
-            output.observe_text(target, previous, SavedText::Exact(expected))
-        })?;
-        Ok(StockTypedBaseline {
-            observation: stock_observation(target.opened, seal)?,
-            binding_revision,
-            root_revision: None,
-            page,
-        })
-    }
-}
-
 impl<M: LLMEngine> Orchestrator<M> {
     /// Read an edit above the last verified content on the same bound page.
     pub fn stock_typed_draft(&self) -> Result<Option<(SourceObservation, String)>> {
@@ -392,21 +368,68 @@ struct StockTypedPage<'a> {
 enum TypedReadback {
     None,
     Answer(Box<Selection>, SourceObservation, native_text::NativeText),
-    Feedback(SourceObservation, native_text::NativeText),
+    Feedback(Box<Selection>, SourceObservation, native_text::NativeText),
 }
 
 impl TypedReadback {
-    fn foreground(
+    fn after_save(
         action: EditAction,
         selected: &Selection,
         seal: &str,
         page: native_text::NativeText,
     ) -> Result<Self> {
-        Ok(if action == EditAction::PresentFeedback {
-            Self::Feedback(stock_observation(selected, seal.to_owned())?, page)
-        } else {
-            Self::None
+        Ok(match action {
+            EditAction::PresentAnswer => Self::Answer(
+                Box::new(selected.clone()),
+                submitted_observation(selected, seal.to_owned())?,
+                page,
+            ),
+            EditAction::PresentFeedback => Self::Feedback(
+                Box::new(selected.clone()),
+                stock_observation(selected, seal.to_owned())?,
+                page,
+            ),
+            _ => Self::None,
         })
+    }
+
+    // The final verification is read-only. The current foreground page may
+    // already be different from the one that received the keys.
+    fn recheck(
+        &self,
+        notebook: &Notebook,
+        baseline: &[u8],
+        previous: &native_text::NativeText,
+        output: &mut StockWrite,
+        prefix: &str,
+        check_session: impl Fn(&str) -> Result<()>,
+    ) -> Result<&SourceObservation> {
+        let (selected, original) = match self {
+            Self::Answer(selected, original, _) | Self::Feedback(selected, original, _) => {
+                (selected, original)
+            }
+            Self::None => anyhow::bail!("No terminal stock presentation"),
+        };
+        let target = StockOutputTarget {
+            notebook,
+            opened: selected,
+            baseline: Some(baseline),
+            inserted: false,
+        };
+        check_session(&selected.session)?;
+        let revision = output.observe_submitted_text(
+            &target,
+            Some(previous),
+            SavedText::SubmittedReply(prefix),
+        )?;
+        ensure!(
+            revision
+                .as_ref()
+                .is_some_and(|(seal, _)| original.content_revision.as_ref() == Some(seal)),
+            "Typed stock save changed before settlement"
+        );
+        check_session(&selected.session)?;
+        Ok(original)
     }
 
     fn into_baseline(
@@ -419,7 +442,7 @@ impl TypedReadback {
                 (observation, page)
             }
             // A saved notice is editable even when the full answer is still pending.
-            Self::Feedback(observation, page) => (observation, page),
+            Self::Feedback(_, observation, page) => (observation, page),
             _ => return None,
         };
         Some(StockTypedBaseline {
@@ -445,6 +468,23 @@ pub(super) fn stock_observation(selected: &Selection, seal: String) -> Result<So
 }
 
 impl StockTypedPage<'_> {
+    fn recheck_display(&mut self) -> Result<SourceObservation> {
+        self.workflow.check_request_progress()?;
+        let original = self.readback.recheck(
+            &self.notebook,
+            self.baseline,
+            &self.previous,
+            self.output.as_mut().context("Typed stock output absent")?,
+            &self.prefix,
+            |session| self.notebook.check_session(session),
+        )?;
+        ensure!(
+            self.state.matches_source(original),
+            "Typed stock page changed"
+        );
+        Ok(original.clone())
+    }
+
     fn delta(state: &PageState, exchange_id: Uuid, edit: &Edit) -> Result<String> {
         ensure!(edit.before == *state, "Typed stock edit baseline differs");
         let [exchange] = edit.expected.exchanges.as_slice() else {
@@ -621,8 +661,11 @@ impl StockTypedPage<'_> {
         let released = output.keyboard.release_all();
         rest.and(released)?;
         let end = Instant::now() + SAVE_BUDGET;
-        let (seal, submitted) = if edit.action == EditAction::PresentAnswer {
-            let (observation, saved_page) = output.wait_for_submitted_answer(
+        let (seal, saved_page) = if matches!(
+            edit.action,
+            EditAction::PresentAnswer | EditAction::PresentFeedback
+        ) {
+            output.wait_for_submitted_text(
                 &target,
                 Some(&self.previous),
                 &expected,
@@ -631,37 +674,30 @@ impl StockTypedPage<'_> {
                     self.workflow.check_request_progress()?;
                     self.notebook.check_session(&selected.session)
                 },
-            )?;
-            let seal = observation
-                .content_revision
-                .clone()
-                .context("Typed stock answer save has no revision")?;
-            (seal, Some((observation, saved_page)))
+            )?
         } else {
             let mut guard =
                 || require_target(self.workflow, &self.notebook, &selected, &mut self.input);
-            let (seal, saved_page) = output.wait_for_observation(end, &mut guard, |output| {
+            let saved = output.wait_for_observation(end, &mut guard, |output| {
                 output.observe_text(&target, Some(&self.previous), SavedText::Exact(&expected))
             })?;
             guard()?;
-            self.readback = TypedReadback::foreground(edit.action, &selected, &seal, saved_page)?;
-            (seal, None)
+            saved
         };
+        self.readback = TypedReadback::after_save(edit.action, &selected, &seal, saved_page)?;
         self.state.content = edit.expected.clone();
         self.state.seal = seal;
         self.prefix = expected;
         self.output = Some(output);
         let page = Box::new(self.state.clone());
-        if let Some((observation, saved_page)) = submitted {
-            self.readback =
-                TypedReadback::Answer(Box::new(selected), observation.clone(), saved_page);
+        if let TypedReadback::Answer(_, observation, _) = &self.readback {
             let answer = &edit.expected.exchanges[0].turns[1];
             Ok(Effect::VerifiedPair {
                 page,
                 evidence: Box::new(CompletionEvidence {
                     native_operation: edit.operation,
                     exact_text: answer.text.clone(),
-                    observation,
+                    observation: observation.clone(),
                     procedure: SAVE_PROCEDURE.into(),
                 }),
             })
@@ -694,16 +730,15 @@ impl PageBackend for StockTypedPage<'_> {
     }
 
     fn observe(&mut self) -> Result<PageState> {
-        let current = self.observe_source()?;
-        let owner = &self.state.owner;
-        ensure!(
-            owner.document == current.document
-                && owner.page == current.page
-                && owner.session == current.session
-                && owner.visit == current.visit
-                && current.content_revision.as_deref() == Some(self.state.seal.as_str()),
-            "Typed stock page changed"
-        );
+        if matches!(self.readback, TypedReadback::Feedback(..)) {
+            self.recheck_display()?;
+        } else {
+            let current = self.observe_source()?;
+            ensure!(
+                self.state.matches_source(&current),
+                "Typed stock page changed"
+            );
+        }
         Ok(self.state.clone())
     }
 
@@ -746,38 +781,12 @@ impl PageBackend for StockTypedPage<'_> {
 
 impl SubmittedReaderPage for StockTypedPage<'_> {
     fn observe_typed_answer(&mut self, evidence: &CompletionEvidence) -> Result<SourceObservation> {
-        let TypedReadback::Answer(selected, original, _) = &self.readback else {
-            anyhow::bail!("Typed stock answer was not submitted");
-        };
         ensure!(
-            original == &evidence.observation && self.state.matches_source(original),
+            matches!(&self.readback, TypedReadback::Answer(_, original, _)
+                if original == &evidence.observation),
             "Typed stock answer evidence changed"
         );
-        let target = StockOutputTarget {
-            notebook: &self.notebook,
-            opened: selected,
-            baseline: Some(self.baseline),
-            inserted: false,
-        };
-        self.workflow.check_request_progress()?;
-        self.notebook.check_session(&selected.session)?;
-        let revision = self
-            .output
-            .as_mut()
-            .context("Typed stock answer output absent")?
-            .observe_submitted_text(
-                &target,
-                Some(&self.previous),
-                SavedText::SubmittedReply(&self.prefix),
-            )?;
-        ensure!(
-            revision
-                .as_ref()
-                .is_some_and(|(seal, _)| *seal == self.state.seal),
-            "Typed stock answer save changed before settlement"
-        );
-        self.notebook.check_session(&selected.session)?;
-        Ok(original.clone())
+        self.recheck_display()
     }
 
     fn supports_typed_answer(&self, answer: &str) -> bool {
