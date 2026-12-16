@@ -152,13 +152,12 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, input: Input) ->
     let target = Uuid::new_v4();
     let conversation = Uuid::new_v4();
     let order = vec![source, target];
-    let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
     let mut observation = SourceObservation {
         document,
         page: source,
         session: "selected-stock-note-save".into(),
         visit: "verified-save-source".into(),
-        content_revision: Some(digest(scene)),
+        content_revision: Some(digest(STOCK_INK)),
         order_revision: Some(digest(&serde_json::to_vec(&[source])?)),
         capability_revision: PROCEDURE.into(),
         evidence_procedure: PROCEDURE.into(),
@@ -225,11 +224,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, input: Input) ->
     let png = if let Some((_, capture, _)) = &pdf {
         stock_writer_fixture::rendered_png(capture)?
     } else {
-        let pixels =
-            crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(scene, 1872)?;
-        let mut png = std::io::Cursor::new(Vec::new());
-        pixels.write_to(&mut png, image::ImageFormat::Png)?;
-        png.into_inner()
+        STOCK_INK_PNG.to_vec()
     };
     let (policy, request_token) = if circled {
         // An existing stock conversation is test setup. Let the Worker publish
