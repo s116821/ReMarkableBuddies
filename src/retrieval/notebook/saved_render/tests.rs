@@ -1,7 +1,7 @@
 use super::*;
 
 const HEADER: &[u8] = b"reMarkable .lines file, version=6          ";
-const WHITE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1404 1872"><rect width="100%" height="100%" fill="#fff"/></svg>"##;
+pub(crate) const WHITE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1404 1872"><rect width="100%" height="100%" fill="#fff"/></svg>"##;
 const NONWHITE: &[u8] =
     br##"<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#000"/></svg>"##;
 
@@ -17,7 +17,7 @@ fn subblock(target: &mut Vec<u8>, tag: u8, payload: &[u8]) {
     target.extend(payload);
 }
 
-fn scene(stroke: Option<(f32, u32)>) -> Vec<u8> {
+pub(crate) fn scene(stroke: Option<(f32, u32)>) -> Vec<u8> {
     scene_with_samples(stroke.map(|(y, tool)| (y, tool, &[-20.0, 20.0][..])))
 }
 

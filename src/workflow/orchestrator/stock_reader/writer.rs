@@ -1,6 +1,7 @@
 //! Save an ordinary Writer draft from the captured stock notebook page.
 mod circled;
 mod export;
+pub(super) mod notebook;
 pub(super) use circled::{generate_circled, AfterDraft};
 pub(super) use export::{export_stock_draft, PageSave};
 
@@ -12,7 +13,7 @@ use crate::{
     },
     handwriting::ConfirmedContext,
     llm::LLMEngine,
-    retrieval::notebook,
+    retrieval::notebook::admit_target,
     storage::{digest, Media, Namespace, Uuid},
     workflow::conversation_dispatch::Dispatch,
     writer,
@@ -158,7 +159,7 @@ pub(super) fn generate<M: LLMEngine>(
         Ok(())
     };
     let normalized = (|| -> Result<_> {
-        let page = notebook::admit_target(input.page_number, input.png, &mut |_| progress())?;
+        let page = admit_target(input.page_number, input.png, &mut |_| progress())?;
         let document = page.normalize_displayed_writer(
             input.source.document,
             model_profile,
@@ -400,9 +401,8 @@ mod tests {
         .context("unreadable input unexpectedly generated a draft")?;
         assert!(format!("{unreadable:#}").contains("notebook page unreadable"));
         let declined = Uuid::new_v4();
-        let other_request = "Export this notebook.";
-        let message =
-            "I can draft a note from this page. That note action isn't available here yet.";
+        let other_request = "Save this somewhere.";
+        let message = crate::workflow::orchestrator::current_page_writer::EXPORT_CLARIFICATION;
         let expected = orchestrator
             .ledger
             .expected(Namespace::Conversation, conversation)?;

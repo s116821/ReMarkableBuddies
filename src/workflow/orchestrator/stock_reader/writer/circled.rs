@@ -7,6 +7,7 @@ use crate::workflow::orchestrator::current_page_writer::{NoteExport, NoteScope};
 
 pub(in crate::workflow::orchestrator::stock_reader) enum AfterDraft {
     Review,
+    Notebook(Option<&'static str>),
     Save {
         scope: NoteScope,
         export: NoteExport,

@@ -491,6 +491,37 @@ impl<M: LLMEngine> Orchestrator<M> {
                         handwriting: handwriting.as_ref().and_then(|c| c.context.as_deref()),
                     };
                     let draft = match action {
+                        submission::NoteAction::Notebook { export } => {
+                            // A new conversation may have changed the order since capture.
+                            // Keep the handwritten page as the request and guidance source.
+                            let facts = remarkable_open_sdk::native_adapter::ReaderFacts::new(
+                                source.facts.page(),
+                                opened.facts.order().to_vec(),
+                            )
+                            .map_err(|error| anyhow::anyhow!("Notebook source order: {error:?}"))?;
+                            writer::notebook::run(
+                                self,
+                                dispatch,
+                                note,
+                                export,
+                                &facts,
+                                deadline,
+                                &mut || {
+                                    input.require_quiet()?;
+                                    let current = notebook.select_in(&opened.session)?;
+                                    opened.require_same_visit(&current)?;
+                                    ensure!(
+                                        current.facts.order() == opened.facts.order(),
+                                        "Notebook order changed"
+                                    );
+                                    notebook.check_writer_source(&captured)?;
+                                    input.require_quiet()
+                                },
+                            )
+                            .map(|(selection, result)| {
+                                (selection, writer::AfterDraft::Notebook(result))
+                            })
+                        }
                         submission::NoteAction::Page { export } => {
                             writer::generate(self, dispatch, note, deadline).map(|selection| {
                                 let after = export.map_or(writer::AfterDraft::Review, |export| {
@@ -537,7 +568,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                                 heading,
                                 deadline,
                                 Some(&request),
-                                writer::draft_failure_message(),
+                                writer::notebook::failure_message(&err),
                             ) {
                                 log::debug!(
                                     "Stock Writer could not show its failure reply: {display:#}"
@@ -582,6 +613,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         }
                         }
                         writer::AfterDraft::Review => (selection, None),
+                        writer::AfterDraft::Notebook(result) => (selection, result),
                         writer::AfterDraft::AmbiguousRegion => (selection, Some("Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.")),
                     };
                     self.stock_typed_baseline = Some(writer_display::present(

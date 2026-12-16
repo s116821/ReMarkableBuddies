@@ -10,6 +10,9 @@ pub(super) enum NoteAction {
     Page {
         export: Option<NoteExport>,
     },
+    Notebook {
+        export: Option<NoteExport>,
+    },
     Circled {
         target: Candidate,
         export: Option<NoteExport>,
@@ -27,7 +30,8 @@ impl NoteAction {
         let (outline, export) = match self {
             Self::Page { export } => (None, export),
             Self::Circled { target, export } => (Some(target), export),
-            Self::Clarify(_) => return None,
+            // The selected page renderer must never narrow a notebook to one page.
+            Self::Notebook { .. } | Self::Clarify(_) => return None,
         };
         Some(NoteDraft { outline, export })
     }
@@ -85,6 +89,14 @@ pub(super) fn parse(reply: &str) -> Result<Routed> {
                 export: Some(NoteExport::from_separate(separate_note)),
             },
         }),
+        SourceIntent::WriterWholeNotebook { request } => Ok(Routed::Note {
+            request, guidance, action: NoteAction::Notebook { export: None },
+        }),
+        SourceIntent::WriterExportWholeNotebook { request, separate_note } => Ok(Routed::Note {
+            request, guidance, action: NoteAction::Notebook {
+                export: Some(NoteExport::from_separate(separate_note)),
+            },
+        }),
         SourceIntent::WriterCircled { request, target } => Ok(Routed::Note {
             request, guidance, action: NoteAction::Circled { target, export: None },
         }),
@@ -101,14 +113,7 @@ pub(super) fn parse(reply: &str) -> Result<Routed> {
         SourceIntent::ClarifyExport { request } => Ok(Routed::Note {
             request, guidance: None, action: NoteAction::Clarify(EXPORT_CLARIFICATION),
         }),
-        other => match other.writer_exchange() {
-            Some((request, _)) => Ok(Routed::Note {
-                request: request.to_owned(),
-                guidance: None,
-                action: NoteAction::Clarify("That note action isn't available here yet."),
-            }),
-            None => Err(unclear().into()),
-        },
+        SourceIntent::Reader { .. } | SourceIntent::Unresolved => Err(unclear().into()),
     }
 }
 
@@ -155,7 +160,18 @@ mod tests {
         assert!(matches!(
             parse(r#"{"intent":"writer-whole-notebook","request":"Summarize all pages."}"#)?,
             Routed::Note {
-                action: NoteAction::Clarify(_),
+                action: NoteAction::Notebook { export: None },
+                ..
+            }
+        ));
+        assert!(matches!(
+            parse(
+                r#"{"intent":"writer-export-whole-notebook","request":"Save a separate notebook summary.","separate_note":true}"#
+            )?,
+            Routed::Note {
+                action: NoteAction::Notebook {
+                    export: Some(NoteExport::Separate)
+                },
                 ..
             }
         ));
