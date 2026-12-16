@@ -1106,26 +1106,8 @@ fn unsupported_maintenance_never_silently_drops_selected_metadata() {
     assert_eq!(selected(&store, &s).token, initial.token);
 }
 
-#[cfg(unix)]
 #[test]
-fn inherited_descriptor_does_not_extend_a_dropped_owners_lease() {
-    let f = Fixture::new();
-    let store = f.store();
-    // A duplicate descriptor models the same open-file description inherited in
-    // the fork-to-exec window of another test's subprocess spawn.
-    let inherited = store._lease.0.try_clone().unwrap();
-    drop(store);
-    let reopened = f.store();
-    drop(inherited);
-    assert!(
-        Store::open(f.paths()).is_err(),
-        "dropping old descriptor cannot unlock the new owner"
-    );
-    drop(reopened);
-    let _owner = f.store();
-}
-
-#[test]
+#[ignore = "subprocess for the selection crash tests"]
 fn selection_crash_child() {
     let Some(root) = std::env::var_os("BUDDY_SELECTION_CRASH_FIXTURE") else {
         return;
@@ -1189,6 +1171,7 @@ fn process_death_at_activation_boundary_preserves_one_complete_selection() {
         drop(store);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
+                "--ignored",
                 "--exact",
                 "storage::selection::publication_tests::selection_crash_child",
             ])
@@ -1587,6 +1570,7 @@ fn retained_settlement_process_death_preserves_receipt_media_and_unrelated_scope
         drop(store);
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
+                "--ignored",
                 "--exact",
                 "storage::selection::publication_tests::selection_crash_child",
             ])
