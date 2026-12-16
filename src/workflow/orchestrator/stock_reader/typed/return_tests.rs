@@ -9,6 +9,97 @@ use std::{
 };
 
 #[test]
+fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<()> {
+    use super::super::{
+        tests::staged_question_scene, Keyboard, Notebook, SceneEvents, Selection, StockCursor,
+        StockOutputTarget, StockWrite, SAVE_BUDGET,
+    };
+    use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+    use std::time::Instant;
+
+    let id = || PageUuid::parse(&Uuid::new_v4().to_string()).unwrap();
+    let key = PageKey {
+        document: id(),
+        page: id(),
+    };
+    let opened = Selection {
+        facts: ReaderFacts::new(key, vec![id(), key.page, id()]).unwrap(),
+        session: "stock-session".into(),
+        visit: "new-page".into(),
+        template: "Blank".into(),
+        pdf: None,
+    };
+    let root = std::env::temp_dir().join(format!("stock-draft-{}", Uuid::new_v4()));
+    let directory = root.join(key.document.to_string());
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    let result = (|| -> Result<()> {
+        let notebook = Notebook::fixture(root.clone());
+        let path = notebook.scene_path(&opened)?;
+        let metadata = fs::metadata(&directory)?;
+        let target = StockOutputTarget {
+            notebook: &notebook,
+            opened: &opened,
+            baseline: None,
+            inserted: true,
+        };
+        let binding = Uuid::new_v4();
+        let title = crate::conversation_layout::CONVERSATION_TITLE;
+        let notice = format!(
+            "{}{}",
+            format_question("24 / 6?"),
+            format_answer_after_question(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE)
+        );
+        for history in ["", notice.as_str()] {
+            let text = format!("{title}\n\n{history}");
+            let scene = staged_question_scene(&text);
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?
+                .write_all(&scene)?;
+            let mut output = StockWrite {
+                keyboard: Keyboard::try_new(true, true)?,
+                watch: SceneEvents::new(path.clone())?,
+                path: path.clone(),
+                scene_owner: (metadata.uid(), metadata.gid()),
+                cursor: StockCursor::Body,
+                heading: None,
+                before_paragraphs: 2,
+            };
+            let baseline = output.wait_for_draft_baseline(
+                &target,
+                binding,
+                None,
+                &text,
+                Instant::now() + SAVE_BUDGET,
+                &mut || Ok(()),
+            )?;
+            assert_eq!(baseline.observation.content_revision, Some(digest(&scene)));
+            assert_eq!(baseline.observation.evidence_procedure, super::PROCEDURE);
+            assert!(baseline
+                .draft(binding, &baseline.observation, &scene)?
+                .is_none());
+            let draft = "  Explain this\n\n";
+            let edited = staged_question_scene(&format!("{title}\n\n{draft}{history}"));
+            let current = super::stock_observation(&opened, digest(&edited))?;
+            assert_eq!(
+                baseline.draft(binding, &current, &edited)?.as_deref(),
+                Some(draft)
+            );
+            assert!(baseline.draft(Uuid::new_v4(), &current, &edited)?.is_none());
+        }
+        Ok(())
+    })();
+    fs::remove_dir_all(root)?;
+    result
+}
+
+#[test]
 fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -> Result<()> {
     let title = crate::conversation_layout::CONVERSATION_TITLE;
     let question = "Double that.";
