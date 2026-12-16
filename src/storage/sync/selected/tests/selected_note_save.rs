@@ -48,8 +48,8 @@ fn selected_stock_circled_save_sends_the_masked_draft_and_respects_an_uncertain_
     assert!(selected_stock_note_fixture(
         r#"{"intent":"writer-export-circled","request":"Save a note about the circled part","separate_note":false,"target":null}"#,
     )?.is_none());
-    exercise(false, false, true, true)?;
-    exercise(false, true, false, true)
+    exercise(false, false, true, true).context("circled Capacities save and reopen")?;
+    exercise(false, true, false, true).context("circled Mem save with a lost acknowledgment")
 }
 
 fn exercise(superseded: bool, lose_ack: bool, capacities: bool, circled: bool) -> Result<()> {
@@ -232,9 +232,11 @@ fn exercise_with_reviewed(
         } else {
             png.clone()
         };
-        let (accepted, prepared, regional) =
-            SelectedAdmission::with_gates(&[&fixture.writer], |store| {
-                let mut reads = route::allowance();
+        let [catalog, preferences] = policy.gates();
+        let (accepted, prepared, regional) = {
+            let mut reads = policy.reads(ReaderPhase::Result)?;
+            SelectedAdmission::with_gates(&[&fixture.writer, catalog, preferences], |store| {
+                policy.verify_locked(store, &fixture.writer, token, &mut reads)?;
                 let observed_ms = u64::try_from(
                     std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)?
@@ -249,11 +251,14 @@ fn exercise_with_reviewed(
                     observed_ms,
                     Some((exact_request.into(), order.clone())),
                     &mut reads,
-                )?
-                .publish_locked(store, token, &mut reads)?;
+                )
+                .context("prepare the original stock capture")?
+                .publish_locked(store, token, &mut reads)
+                .context("commit the original stock capture")?;
                 let Some(candidate) = route.outline.as_ref() else {
                     return Ok((accepted, prepared, None));
                 };
+                policy.verify_locked(store, &fixture.writer, &accepted, &mut reads)?;
                 let interpreted = SelectedReaderWrite {
                     operation: writer::stage(operation, "target-interpretation"),
                     root: prepared.root.clone(),
@@ -275,7 +280,9 @@ fn exercise_with_reviewed(
                         &mut || Ok(()),
                     )
                     .map(|(accepted, prepared, target)| (accepted, prepared, Some(target)))
-            })?;
+                    .context("commit the stock interpretation")
+            })?
+        };
         let input = WriterImageRequest {
             operation,
             request: exact_request.into(),
@@ -348,7 +355,8 @@ fn exercise_with_reviewed(
         Ok((publication.token, acknowledgment))
     };
     let operation = Uuid::new_v4();
-    let (draft_token, acknowledgment) = generate(&policy, &request_token, operation, false)?;
+    let (draft_token, acknowledgment) = generate(&policy, &request_token, operation, false)
+        .context("generate the first stock draft")?;
     let ledger = Ledger::new(fixture_store.clone());
     let correlation = Uuid::new_v4();
     let effect = writer::stage(operation, "save-note-effect");
@@ -565,7 +573,8 @@ fn exercise_with_reviewed(
             |_| panic!("established Reader opened new transport"),
         )?;
         let fresh = Uuid::new_v4();
-        let (draft_token, acknowledgment) = generate(&policy, &token, fresh, circled)?;
+        let (draft_token, acknowledgment) = generate(&policy, &token, fresh, circled)
+            .context("generate a fresh stock draft after reopening")?;
         let fresh_journal = SelectedNoteExport::new(
             &fixture.writer,
             &policy,
