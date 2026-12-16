@@ -1254,7 +1254,7 @@ fn finish_page(
         })?;
         return confirm_stock(target.notebook, target.opened, input);
     };
-    let saved =
+    let (saved, _) =
         output.wait_for_submitted_answer(target, previous.as_ref(), &full, end, &mut || {
             workflow.check_request_progress()?;
             target.notebook.check_session(&target.opened.session)
