@@ -55,7 +55,13 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
         for history in ["", notice.as_str()] {
             let text = format!("{title}\n\n{history}");
             let scene = staged_question_scene(&text);
-            fs::write(&path, &scene)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?
+                .write_all(&scene)?;
             let mut output = StockWrite {
                 keyboard: Keyboard::try_new(true, true)?,
                 watch: SceneEvents::new(path.clone())?,
