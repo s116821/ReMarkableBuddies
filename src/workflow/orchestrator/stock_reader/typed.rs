@@ -234,49 +234,42 @@ impl<M: LLMEngine> Orchestrator<M> {
         let (about, body) = reply.display_parts()?;
         let (cursor, before_paragraphs) =
             return_question_position(&previous, &reply.question, about)?;
-        let tail = format_answer_after_question(body);
         let target = StockOutputTarget {
             notebook,
             opened: selected,
             baseline: Some(scene),
             inserted: false,
         };
+        // Bind the actual keyboard before selecting the answer or its short notice.
+        // Passing the full reply into prepare_reader would reject it before that choice.
         let (mut output, _) =
-            StockWrite::prepare_reader(&target, input, false, ResidentOutputText::Plain(&tail))?;
-        output.check_text(&tail)?;
+            StockWrite::prepare_reader(&target, input, false, ResidentOutputText::Plain(""))?;
+        let (tail, notice) = stock_answer_tail(body, |text| output.keyboard.supports_text(text));
         output.cursor = StockCursor::AfterHeading(cursor);
         output.scene.before_paragraphs = before_paragraphs;
-        let answer = reply.answer.clone();
-        let mut pending = None;
-        output.write_with_start(
-            &mut self.workflow,
-            &target,
-            input,
-            &tail,
-            Some(&seal),
-            |recheck| {
-                ensure!(
-                    Instant::now() < deadline,
-                    "Reader answer return expired before writing"
-                );
-                let claimed = self.ledger.claim_unwritten_reader_reply(reply)?;
-                if let Err(error) = recheck() {
-                    self.ledger
-                        .release_unwritten_reader_reply(claimed)
-                        .context("Could not release the unsent Reader answer")?;
-                    return Err(error);
-                }
-                pending = Some(claimed);
-                Ok(())
-            },
-        )?;
+        let completion = self.ledger.write_reader_return(reply, notice, |start| {
+            output.write_with_start(
+                &mut self.workflow,
+                &target,
+                input,
+                &tail,
+                Some(&seal),
+                |recheck| {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "Reader answer return expired before writing"
+                    );
+                    recheck()?;
+                    start()
+                },
+            )
+        })?;
         self.stock_reply_saves.track(output.submitted(
             &target,
             Some(previous),
             tail,
-            pending.context("Saved answer was never claimed")?.pending,
             binding.binding_revision(),
-            answer,
+            completion,
         ));
         Ok(())
     }

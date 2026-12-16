@@ -896,9 +896,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         let prepared = (|| {
             require_target(&mut self.workflow, notebook, &opened, &mut input)?;
             let previous = target.previous()?;
-            let mut save_budget = SAVE_BUDGET;
             // Research may legitimately finish after the acquisition deadline.
-            let publication_deadline = Instant::now() + save_budget;
+            let publication_deadline = Instant::now() + SAVE_BUDGET;
             let staged = match (staged_question.take(), heading) {
                 (None, Some(heading)) => Some(StockWrite::stage_question(
                     &target,
@@ -918,12 +917,11 @@ impl<M: LLMEngine> Orchestrator<M> {
                         output.keyboard.supports_text(text)
                     });
                     let expected = prefix.clone() + &tail;
-                    let started = Instant::now();
                     let revision = output.wait_for_text(
                         &target,
                         previous.as_ref(),
                         &prefix,
-                        started + save_budget,
+                        Instant::now() + SAVE_BUDGET,
                         &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
                     );
                     let revision = match revision {
@@ -935,7 +933,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                             return Err(error);
                         }
                     };
-                    save_budget = save_budget.saturating_sub(started.elapsed());
                     (output, tail, expected, Some(revision), notice)
                 }
                 None => {
@@ -956,7 +953,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     (output, text.clone(), text, revision, false)
                 }
             };
-            Ok((previous, save_budget, prepared))
+            Ok((previous, prepared))
         })();
         let HistoricalPageAssociationInspection::HistoricalCandidate(binding) = self
             .ledger
@@ -975,31 +972,50 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             "Stock Reader answer binding changed"
         );
-        let (previous, save_budget, (mut output, text, expected, before, notice)) =
-            keep_unwritten_stock_answer(
-                prepared,
-                &self.ledger,
-                &question,
-                &binding,
-                &saved,
-                || {
-                    let Some(Ok((mut output, prefix))) = staged_question else {
-                        return Ok(None);
-                    };
-                    output.observe_staged_question(&target, &prefix, &mut || {
-                        self.workflow.check_request_progress()?;
-                        notebook.check_session(&opened.session)
-                    })
-                },
-            )?;
-        if notice {
-            // Only the notice will be typed. The verified staged question is
-            // the historical baseline for the unwritten full answer.
-            self.ledger.defer_resident_reader_answer(
-                saved,
-                &question,
-                &binding,
-                before.as_deref(),
+        let (previous, (mut output, text, expected, before, notice)) = keep_unwritten_stock_answer(
+            prepared,
+            &self.ledger,
+            &question,
+            &binding,
+            &saved,
+            || {
+                let Some(Ok((mut output, prefix))) = staged_question else {
+                    return Ok(None);
+                };
+                output.observe_staged_question(&target, &prefix, &mut || {
+                    self.workflow.check_request_progress()?;
+                    notebook.check_session(&opened.session)
+                })
+            },
+        )?;
+        let completion = if notice {
+            let seal = before.as_deref().context("Saved question scene missing")?;
+            let reply = self
+                .ledger
+                .deferred_reader_notice(saved, &question, &binding, seal)?;
+            self.ledger.write_reader_return(reply, true, |start| {
+                output.write_with_start(
+                    &mut self.workflow,
+                    &target,
+                    &mut input,
+                    &text,
+                    Some(seal),
+                    |recheck| {
+                        recheck()?;
+                        start()
+                    },
+                )
+            })?
+        } else {
+            result = saved;
+            result.outcome = Outcome::ReconcileRequired;
+            result.updated_ms = clock_ms()?;
+            let pending = self.ledger.record_resident_output_pending(
+                Uuid::new_v4(),
+                self.ledger
+                    .expected(Namespace::Conversation, conversation)?,
+                self.ledger.expected(Namespace::Conversation, result.id)?,
+                result,
             )?;
             output.write(
                 &mut self.workflow,
@@ -1008,41 +1024,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &text,
                 before.as_deref(),
             )?;
-            // A notice is the visible page for the next edit, not delivery of the full answer.
-            self.stock_typed_baseline = Some(output.wait_for_draft_baseline(
-                &target,
-                binding.binding_revision(),
-                previous.as_ref(),
-                &expected,
-                Instant::now() + save_budget,
-                &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
-            )?);
-            return Ok(());
-        }
-        result = saved;
-        result.outcome = Outcome::ReconcileRequired;
-        result.updated_ms = clock_ms()?;
-        let pending = self.ledger.record_resident_output_pending(
-            Uuid::new_v4(),
-            self.ledger
-                .expected(Namespace::Conversation, conversation)?,
-            self.ledger.expected(Namespace::Conversation, result.id)?,
-            result,
-        )?;
-        output.write(
-            &mut self.workflow,
-            &target,
-            &mut input,
-            &text,
-            before.as_deref(),
-        )?;
+            Some((pending, stored_answer))
+        };
         self.stock_reply_saves.track(output.submitted(
             &target,
             previous,
             expected,
-            pending,
             binding.binding_revision(),
-            stored_answer,
+            completion,
         ));
         Ok(())
     }
@@ -1929,9 +1918,8 @@ impl StockWrite {
         target: &StockOutputTarget<'_>,
         previous: Option<native_text::NativeText>,
         expected: String,
-        pending: crate::conversation::PendingResidentReaderOutput,
         binding_revision: Uuid,
-        answer: String,
+        completion: Option<(crate::conversation::PendingResidentReaderOutput, String)>,
     ) -> StockReplySave {
         let (baseline, previous) = match self.heading {
             Some((revision, heading)) => (Some(revision), Some(heading)),
@@ -1943,9 +1931,8 @@ impl StockWrite {
             baseline,
             previous,
             expected,
-            pending,
             binding_revision,
-            answer,
+            completion,
         }
     }
 }
@@ -2035,9 +2022,9 @@ struct StockReplySave {
     baseline: Option<String>,
     previous: Option<native_text::NativeText>,
     expected: String,
-    pending: crate::conversation::PendingResidentReaderOutput,
     binding_revision: Uuid,
-    answer: String,
+    // A saved notice establishes the next draft baseline but cannot complete an answer.
+    completion: Option<(crate::conversation::PendingResidentReaderOutput, String)>,
 }
 
 impl StockReplySave {
@@ -2063,15 +2050,20 @@ impl StockReplySave {
             return Ok(None);
         }
         check_session(&self.opened.session)?;
-        let observation = submitted_observation(&self.opened, revision)?;
-        ledger.complete_saved_reader_output(
-            &self.pending,
-            self.binding_revision,
-            &self.opened.session,
-            PROCEDURE,
-            observation.clone(),
-            &self.answer,
-        )?;
+        let observation = if let Some((pending, answer)) = &self.completion {
+            let observation = submitted_observation(&self.opened, revision)?;
+            ledger.complete_saved_reader_output(
+                pending,
+                self.binding_revision,
+                &self.opened.session,
+                PROCEDURE,
+                observation.clone(),
+                answer,
+            )?;
+            observation
+        } else {
+            typed::stock_observation(&self.opened, revision)?
+        };
         Ok(Some(StockTypedBaseline {
             observation,
             binding_revision: self.binding_revision,
@@ -3583,8 +3575,13 @@ ANSWER: Deferred"#;
     fn leaving_before_stock_answer_input_keeps_one_presentable_reply_on_reopen() -> Result<()> {
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_luma8(1404, 1872).write_to(&mut png, image::ImageFormat::Png)?;
-        for (question_saved, answer_pending) in [(true, false), (false, false), (true, true)] {
-            stock_deferral_after_departure(question_saved, answer_pending, png.get_ref())?;
+        for (question_saved, answer_pending, answer) in [
+            (true, false, "4"),
+            (true, false, "24 ÷ 6 = 4"),
+            (false, false, "4"),
+            (true, true, "4"),
+        ] {
+            stock_deferral_after_departure(question_saved, answer_pending, answer, png.get_ref())?;
         }
         Ok(())
     }
@@ -3592,6 +3589,7 @@ ANSWER: Deferred"#;
     fn stock_deferral_after_departure(
         question_saved: bool,
         answer_pending: bool,
+        generated: &str,
         png: &[u8],
     ) -> Result<()> {
         use serde_json::json;
@@ -3739,7 +3737,7 @@ ANSWER: Deferred"#;
             // A matching prefix on B cannot supply A's evidence.
             fs::write(&other_path, &scene)?;
 
-            let stored = Workflow::with_source_description("4".into(), Some(about));
+            let stored = Workflow::with_source_description(generated.into(), Some(about));
             let answer = append(Role::Assistant, Outcome::Generated, &stored)?;
             if answer_pending {
                 let mut pending = answer.clone();
@@ -3753,15 +3751,24 @@ ANSWER: Deferred"#;
             }
             let prepared =
                 opened.require_same_visit(&notebook.saved_selection(opened.session.clone())?);
-            let error = keep_unwritten_stock_answer(
-                prepared,
-                &ledger,
-                &question,
-                &binding,
-                &answer,
-                || output.observe_staged_question(&target, &prefix, &mut || Ok(())),
-            )
-            .unwrap_err();
+            let error = if generated.is_ascii() {
+                keep_unwritten_stock_answer(prepared, &ledger, &question, &binding, &answer, || {
+                    output.observe_staged_question(&target, &prefix, &mut || Ok(()))
+                })
+                .unwrap_err()
+            } else {
+                // Leave after preparing the foreground notice, before its first key.
+                let reply = ledger.deferred_reader_notice(
+                    answer.clone(),
+                    &question,
+                    &binding,
+                    &digest(&scene),
+                )?;
+                let Err(error) = ledger.write_reader_return(reply, true, |_| prepared) else {
+                    anyhow::bail!("A notice was submitted to the other document");
+                };
+                error
+            };
             if answer_pending {
                 assert!(format!("{error:#}").contains("Reader draft changed before deferral"));
             } else {
@@ -3815,7 +3822,7 @@ ANSWER: Deferred"#;
             if question_saved && !answer_pending {
                 let returned = returned.context("saved handwritten reply missing on return")?;
                 let (label, body) = returned.display_parts()?;
-                assert_eq!((label, body), (Some(about), "4"));
+                assert_eq!((label, body), (Some(about), generated));
                 let previous = native_text::read(&scene)?;
                 let position =
                     typed::return_question_position(&previous, &returned.question, label)?;
@@ -3824,14 +3831,15 @@ ANSWER: Deferred"#;
                     typed::return_question_position(&previous, prompt, Some("About: wrong"))
                         .is_err()
                 );
-                let tail = format_answer_after_question(body);
-                let claim = reopened.claim_unwritten_reader_reply(returned)?;
+                let (tail, notice) = stock_answer_tail(body, str::is_ascii);
+                assert_eq!(notice, !generated.is_ascii());
+                let completion = reopened.write_reader_return(returned, notice, |start| start())?;
+                assert_eq!(completion.is_none(), notice);
                 let bound = stock_binding(&reopened, document, page)?.context("lost binding")?;
                 assert!(reopened
                     .unwritten_reader_reply(&bound, &digest(&scene))?
                     .is_none());
-                // Model the stock editor saving just the answer after the question.
-                // Verify the actual readback and settle the original, labeled ledger turn.
+                // The stock editor saves only the new tail after the original question.
                 foreground(document)?;
                 let selected = notebook.saved_selection(opened.session.clone())?;
                 let returning = StockOutputTarget {
@@ -3846,9 +3854,8 @@ ANSWER: Deferred"#;
                     &returning,
                     Some(previous),
                     tail,
-                    claim.pending,
                     bound.binding_revision(),
-                    stored.clone(),
+                    completion,
                 ));
                 foreground(other_document)?;
                 let session = |value: &str| {
@@ -3856,7 +3863,12 @@ ANSWER: Deferred"#;
                     Ok(())
                 };
                 assert!(saves.progress(&notebook, &reopened, session).is_none());
-                let full = staged_question_scene(&format!("{prefix}\nA: 4\n"));
+                let shown = if notice {
+                    crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+                } else {
+                    generated
+                };
+                let full = staged_question_scene(&format!("{prefix}\nA: {shown}\n"));
                 fs::write(&other_path, &full)?;
                 assert!(saves
                     .progress(&notebook, &reopened, |_| panic!("B woke A"))
@@ -3883,12 +3895,25 @@ ANSWER: Deferred"#;
                     .is_none());
                 assert_eq!(notebook.saved_selection(opened.session.clone())?, other);
                 assert_eq!(fs::read(&other_path)?, full);
+                let latest = stock_binding(&reopened, document, page)?.context("lost binding")?;
+                assert!(reopened
+                    .unwritten_reader_reply(&latest, &digest(&full))?
+                    .is_none());
                 let saved = reopened
                     .store()
                     .value(Namespace::Conversation, answer.id)?
                     .unwrap();
+                let expected = if notice {
+                    Outcome::AwaitingPage {
+                        document,
+                        page,
+                        prewrite: None,
+                    }
+                } else {
+                    Outcome::Completed
+                };
                 assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
-                    if turn.outcome == Outcome::Completed && turn.text.as_ref() == Some(&stored)));
+                    if turn.outcome == expected && turn.text.as_ref() == Some(&stored)));
             } else {
                 assert!(returned.is_none());
             }
