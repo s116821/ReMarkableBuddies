@@ -85,6 +85,35 @@ fn fixture_engine(wire: &Wire, store: Arc<Store>, group: Uuid, batch: usize) -> 
     Engine::new(store, policy, transport, binding, cancel).unwrap()
 }
 
+#[test]
+fn selected_resumable_upload_uses_only_the_remaining_batch() -> Result<()> {
+    use crate::storage::drive::RESUMABLE_THRESHOLD;
+
+    let fixture = corrections::CorrectionFixture::new();
+    let bytes = vec![42; usize::try_from(2 * RESUMABLE_THRESHOLD + 1)?];
+    let hash = digest(&bytes);
+    let mut worker = fixture.engine(&fixture.a);
+    let mut budget = 2;
+    assert!(worker.upload(bytes.clone(), &mut budget)?.is_none());
+    assert_eq!(
+        budget, 0,
+        "session setup and first chunk each spend an item"
+    );
+    let original_id = worker.checkpoint.uploads[&hash].id.clone();
+    assert!(!worker.checkpoint.uploads[&hash].complete);
+
+    let mut resumed = fixture.engine(&fixture.a);
+    let mut budget = 2;
+    let (id, reference) = resumed
+        .upload(bytes, &mut budget)?
+        .context("remaining two chunks did not complete the original upload")?;
+    assert_eq!(budget, 0);
+    assert_eq!(id, original_id);
+    assert_eq!(reference.sha256, hash);
+    assert!(resumed.checkpoint.uploads[&hash].complete);
+    Ok(())
+}
+
 fn step_resident_media_transfer(mut engine: Engine, key: &str, steps: usize, publisher: bool) {
     let started = Instant::now();
     let mut saw_partial_receive = false;
