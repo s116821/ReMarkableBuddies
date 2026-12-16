@@ -1,6 +1,6 @@
 use super::super::{
-    tests::staged_question_scene, Keyboard, Notebook, SceneEvents, Selection, StockCursor,
-    StockOutputTarget, StockScene, StockWrite, SAVE_BUDGET,
+    tests::staged_question_scene, Keyboard, Notebook, SavedText, SceneEvents, Selection,
+    StockCursor, StockOutputTarget, StockScene, StockWrite, SAVE_BUDGET,
 };
 use super::{
     digest, format_answer_after_question, format_question, native_text, read_revision_at,
@@ -163,7 +163,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             let question = format_question(request);
             let partial = staged_question_scene(&format!("{title}\n\n{question}{draft}"));
             let (seal, page) = save(&partial)?
-                .observe_text(&reused, Some(&writer.page), &question)?
+                .observe_text(&reused, Some(&writer.page), SavedText::Exact(&question))?
                 .expect("saved question above the Writer draft");
             assert!(TypedReadback::foreground(
                 EditAction::PresentUser,
@@ -177,7 +177,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             let prefix = format!("{question}{}", format_answer_after_question(notice));
             let saved = staged_question_scene(&format!("{title}\n\n{prefix}{draft}"));
             let (seal, page) = save(&saved)?
-                .observe_text(&reused, Some(&writer.page), &prefix)?
+                .observe_text(&reused, Some(&writer.page), SavedText::Exact(&prefix))?
                 .expect("complete saved notice above the Writer draft");
             assert_eq!(seal, digest(&saved));
             let feedback =
@@ -255,7 +255,7 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
                 owner,
                 Some(&baseline),
                 Some(&previous),
-                &tail,
+                SavedText::SubmittedReply(&tail),
                 false,
                 before_paragraphs,
             )
@@ -281,10 +281,34 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
             .draft(binding_revision, &baseline.observation, &saved)?
             .is_none());
 
-        let draft = "  double that again\n\n";
+        let draft = "  double that again — please\n\n";
         let prior = baseline.page.text();
         let (_, old_history) = prior.split_once("\n\n").unwrap();
         let edited = scene(&format!("{title}\n\n{draft}{old_history}"));
+        fs::write(&path, &edited)?;
+        let (seal, projected) = readback()?.expect("answer and next edit saved together");
+        assert_eq!(seal, digest(&edited));
+        assert_eq!(projected, baseline.page);
+        // An uninterrupted turn verifies the whole exchange against the older
+        // history, rather than just the answer against the staged question.
+        let older = scene(&format!("{title}\n\n{history}"));
+        let exchange = super::format_exchange(question, "8");
+        let verify = |expected| {
+            read_revision_at(
+                &path,
+                owner,
+                Some(&digest(&older)),
+                Some(&native_text::read(&older)?),
+                expected,
+                false,
+                2,
+            )
+        };
+        assert!(verify(SavedText::Exact(&exchange)).is_err());
+        assert_eq!(
+            verify(SavedText::SubmittedReply(&exchange))?,
+            Some((seal, projected))
+        );
         let current = super::SourceObservation {
             content_revision: Some(digest(&edited)),
             evidence_procedure: super::PROCEDURE.into(),
@@ -321,8 +345,8 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         fs::write(
             &path,
             scene(&format!(
-                "{prefix}{tail}{}",
-                history.replace("A: 4", "A: 5")
+                "{title}\n\n{draft}{}",
+                old_history.replace("A: 4", "A: 5")
             )),
         )?;
         assert!(
@@ -330,7 +354,7 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
             "changed earlier answer must not settle"
         );
 
-        fs::write(&path, &saved[..saved.len() - stroke.len()])?;
+        fs::write(&path, &edited[..edited.len() - stroke.len()])?;
         assert!(readback().is_err(), "missing pen stroke must not settle");
         Ok(())
     })();

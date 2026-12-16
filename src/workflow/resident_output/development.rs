@@ -2518,10 +2518,31 @@ pub(in crate::workflow) mod saved_reader {
         expected: &str,
         first_notebook: bool,
     ) -> Result<Option<String>> {
-        Ok(
-            read_revision_at(path, owner, baseline, previous, expected, first_notebook, 2)?
-                .map(|(revision, _)| revision),
-        )
+        Ok(read_revision_at(
+            path,
+            owner,
+            baseline,
+            previous,
+            SavedText::Exact(expected),
+            first_notebook,
+            2,
+        )?
+        .map(|(revision, _)| revision))
+    }
+
+    pub(in crate::workflow) enum SavedText<'a> {
+        Exact(&'a str),
+        // After the final key release the next edit can share the answer save.
+        SubmittedReply(&'a str),
+    }
+
+    #[derive(Debug)]
+    pub(in crate::workflow) struct InexactSave;
+
+    impl std::fmt::Display for InexactSave {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Saved scene does not match the complete exchange")
+        }
     }
 
     pub(in crate::workflow) fn read_revision_at(
@@ -2529,7 +2550,7 @@ pub(in crate::workflow) mod saved_reader {
         owner: (u32, u32),
         baseline: Option<&str>,
         previous: Option<&NativeText>,
-        expected: &str,
+        expected: SavedText<'_>,
         first_notebook: bool,
         before_paragraphs: usize,
     ) -> Result<Option<(String, NativeText)>> {
@@ -2542,7 +2563,7 @@ pub(in crate::workflow) mod saved_reader {
         if baseline == Some(revision.as_str()) {
             return Ok(None);
         }
-        let saved = match native_text::read(&bytes) {
+        let mut saved = match native_text::read(&bytes) {
             Ok(saved) => saved,
             Err(_)
                 if first_notebook
@@ -2552,10 +2573,61 @@ pub(in crate::workflow) mod saved_reader {
             }
             Err(error) => return Err(error),
         };
+        let expected = match expected {
+            SavedText::Exact(text) => text,
+            SavedText::SubmittedReply(text) => {
+                project_reply_baseline(&mut saved, previous, text)?;
+                text
+            }
+        };
         Ok(
-            matches_reader_save(previous, &saved, expected, false, before_paragraphs)?
+            matches_reader_save(previous, &saved, expected, false, before_paragraphs)
+                .context(InexactSave)?
                 .then_some((revision, saved)),
         )
+    }
+
+    // The sole possible extra span starts immediately below the heading. Remove
+    // it only from the in-memory comparison, then require the entire original
+    // exchange, history, layout and ink to match. Keep the real file digest.
+    fn project_reply_baseline(
+        saved: &mut NativeText,
+        previous: Option<&NativeText>,
+        expected: &str,
+    ) -> Result<()> {
+        let characters = |page: &NativeText| {
+            page.paragraphs
+                .iter()
+                .map(|p| p.characters.len() + 1)
+                .sum::<usize>()
+                .saturating_sub(1)
+        };
+        let complete = previous.map_or(0, characters) + expected.chars().count();
+        let mut extra = characters(saved).saturating_sub(complete);
+        if extra == 0 {
+            return Ok(());
+        }
+        let [title, spacer, body @ ..] = saved.paragraphs.as_mut_slice() else {
+            anyhow::bail!("Saved reply heading absent");
+        };
+        ensure!(
+            title
+                .characters
+                .iter()
+                .map(|c| c.value)
+                .eq(crate::conversation_layout::CONVERSATION_TITLE.chars())
+                && spacer.characters.is_empty(),
+            "Saved reply heading changed"
+        );
+        for (lines, paragraph) in body.iter_mut().enumerate() {
+            if extra <= paragraph.characters.len() {
+                paragraph.characters.drain(..extra);
+                saved.paragraphs.drain(2..2 + lines);
+                return Ok(());
+            }
+            extra -= paragraph.characters.len() + 1;
+        }
+        anyhow::bail!("Saved reply has no conversation body")
     }
 
     // Compare the complete saved page with its pre-render state. A matching
