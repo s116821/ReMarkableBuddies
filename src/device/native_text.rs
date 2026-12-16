@@ -359,7 +359,7 @@ fn root(mut reader: Reader<'_>) -> Result<NativeText> {
 }
 
 pub fn read(bytes: &[u8]) -> Result<NativeText> {
-    parse_page(bytes, false)?.context("No native text root")
+    parse_page(bytes, SceneCheck::Read)?.context("No native text root")
 }
 
 /// Positive evidence of the observed RMv6 no-text scene format.
@@ -370,15 +370,30 @@ pub fn read(bytes: &[u8]) -> Result<NativeText> {
     feature = "development-input-diagnostics"
 ))]
 pub(crate) fn recognizes_ink_only(bytes: &[u8]) -> Result<bool> {
-    Ok(parse_page(bytes, false)?.is_none())
+    Ok(parse_page(bytes, SceneCheck::Read)?.is_none())
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn recognizes_empty_scene(bytes: &[u8]) -> Result<bool> {
-    Ok(parse_page(bytes, true)?.is_none())
+    Ok(parse_page(bytes, SceneCheck::Empty)?.is_none())
 }
 
-fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
+/// Validate the same supported blocks as an empty target, but keep occupied
+/// pages intact. This result is never permission to write to the neighbor.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn preserved_neighbor_text(bytes: &[u8]) -> Result<Option<NativeText>> {
+    parse_page(bytes, SceneCheck::Preserve)
+}
+
+#[derive(PartialEq)]
+enum SceneCheck {
+    Read,
+    Empty,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    Preserve,
+}
+
+fn parse_page(bytes: &[u8], check: SceneCheck) -> Result<Option<NativeText>> {
     ensure!(
         bytes.len() <= MAX_FILE,
         "Native file exceeds diagnostic limit"
@@ -409,10 +424,10 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
             (0 | 1 | 3 | 4 | 9, 1, 1) | (2, 1, 2) | (5, 2, 2) | (10 | 13, 0, 1)
         );
         known_ink_scene &= known_ink_block;
-        if require_empty {
+        if check != SceneCheck::Read {
             ensure!(
                 known_ink_block || (kind, minimum, version) == (7, 1, 1),
-                "Unknown native block in blank notebook scene"
+                "Unknown native block in notebook scene"
             );
             // Tree nodes and empty layer references are compatible with a blank
             // page. A content block contributes evidence only after the whole
@@ -468,7 +483,7 @@ fn parse_page(bytes: &[u8], require_empty: bool) -> Result<Option<NativeText>> {
             "Unknown native no-text scene"
         );
     }
-    if contains_content {
+    if contains_content && check == SceneCheck::Empty {
         return Err(PageContainsContent.into());
     }
     Ok(text)
@@ -487,17 +502,17 @@ mod tests {
     fn occupied_notebook_requires_a_complete_supported_scene() {
         let ink = include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm");
         for scene in [APPLIED, ink.as_slice()] {
-            assert!(parse_page(scene, true)
+            assert!(parse_page(scene, SceneCheck::Empty)
                 .unwrap_err()
                 .is::<PageContainsContent>());
-            assert!(!parse_page(&scene[..scene.len() - 1], true)
+            assert!(!parse_page(&scene[..scene.len() - 1], SceneCheck::Empty)
                 .unwrap_err()
                 .is::<PageContainsContent>());
         }
 
         let mut invalid_root = HEADER.to_vec();
         invalid_root.extend_from_slice(&[1, 0, 0, 0, 0, 1, 1, 7, 0]);
-        assert!(!parse_page(&invalid_root, true)
+        assert!(!parse_page(&invalid_root, SceneCheck::Empty)
             .unwrap_err()
             .is::<PageContainsContent>());
     }

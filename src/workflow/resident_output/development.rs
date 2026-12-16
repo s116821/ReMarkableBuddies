@@ -793,15 +793,25 @@ impl NativeOutputBackend {
         owner: (u32, u32),
         neighbor: &ReaderFacts,
     ) -> Result<bool> {
-        // A Blank notebook page may not have a scene until the first stroke.
-        // Match the saved page ID and complete order to the live source before
-        // accepting an unwritten or ink-only neighbor. Never write to it.
+        // The caller has ruled out a binding. A supported neighbor stays
+        // untouched even when it has typed notes. Never use its text to
+        // establish ownership or as input to the model.
         let saved = Self::saved_page_table(root, neighbor, owner)?;
         let content = crate::config::inspection::strict_json(&saved)?;
         Ok(content["fileType"] == "notebook"
             && source_page::ordinary_page(&content, neighbor, true)?
                 == Some(source_page::OrdinaryPage::Notebook)
-            && Self::stable_ink_only(&Self::scene_path(root, neighbor), owner, true, |_| Ok(true))?
+            && Self::stable_scene(&Self::scene_path(root, neighbor), owner, true, |bytes| {
+                let Some(text) = crate::device::native_text::preserved_neighbor_text(bytes)? else {
+                    return Ok(true);
+                };
+                // A possible unbound conversation remains unresolved.
+                let body = text.text();
+                Ok(!matches!(
+                    body.trim_start().lines().next().map(str::trim_end),
+                    Some(LEGACY_TITLE | crate::conversation_layout::CONVERSATION_TITLE)
+                ))
+            })?
             && saved == Self::saved_page_table(root, neighbor, owner)?)
     }
 
@@ -845,11 +855,17 @@ impl NativeOutputBackend {
                 match (heading_clear(), allow_saved_heading) {
                     (true, _) => {
                         let allow_missing_ink = blank_start_source && clear(110, 1720);
-                        Self::stable_ink_only(&scene, owner, allow_missing_ink, |_| Ok(true))?
+                        Self::stable_scene(
+                            &scene,
+                            owner,
+                            allow_missing_ink,
+                            crate::device::native_text::recognizes_ink_only,
+                        )?
                     }
                     #[cfg(feature = "installed-resident-output")]
-                    (false, true) => Self::stable_ink_only(&scene, owner, false, |saved| {
-                        Self::heading_matches_saved_ink(&image, saved)
+                    (false, true) => Self::stable_scene(&scene, owner, false, |saved| {
+                        Ok(crate::device::native_text::recognizes_ink_only(saved)?
+                            && Self::heading_matches_saved_ink(&image, saved)?)
                     })?,
                     (false, _) => false,
                 }
@@ -862,8 +878,14 @@ impl NativeOutputBackend {
                 if !allow_missing_ink && (!heading_clear() || clear(330, 1720)) {
                     return Ok(false);
                 }
-                let check_ink =
-                    || Self::stable_ink_only(&scene, owner, allow_missing_ink, |_| Ok(true));
+                let check_ink = || {
+                    Self::stable_scene(
+                        &scene,
+                        owner,
+                        allow_missing_ink,
+                        crate::device::native_text::recognizes_ink_only,
+                    )
+                };
                 if plan.is_none() {
                     crate::workflow::resident_source::original_pdf::confirms_installed_pdf_page(
                         facts, check_ink,
@@ -906,11 +928,11 @@ impl NativeOutputBackend {
         }))
     }
 
-    fn stable_ink_only(
+    fn stable_scene(
         path: &Path,
         owner: (u32, u32),
         allow_missing: bool,
-        corroborate: impl FnOnce(&[u8]) -> Result<bool>,
+        accepts: impl FnOnce(&[u8]) -> Result<bool>,
     ) -> Result<bool> {
         let read = || match Self::read_native_asset(path, SCENE_LIMIT, owner, false) {
             Err(error)
@@ -925,7 +947,7 @@ impl NativeOutputBackend {
         };
         let scene = read()?;
         if let Some(bytes) = &scene {
-            if !crate::device::native_text::recognizes_ink_only(bytes)? || !corroborate(bytes)? {
+            if !accepts(bytes)? {
                 return Ok(false);
             }
         }
@@ -3132,7 +3154,13 @@ mod tests {
             assert!(ordinary()?);
             let text = include_bytes!("../../../tests/fixtures/native-history/applied.rm");
             std::fs::write(&scene, text)?;
-            assert!(!ordinary()?, "unbound text cannot prove ordinary ink");
+            assert!(!ordinary()?, "a possible conversation stays unresolved");
+            let note = crate::workflow::orchestrator::stock_reader::tests::staged_question_scene;
+            std::fs::write(&scene, note(crate::conversation_layout::CONVERSATION_TITLE))?;
+            assert!(!ordinary()?);
+            let typed = note("Meeting notes");
+            std::fs::write(&scene, &typed[..typed.len() - 1])?;
+            assert!(ordinary().is_err());
             Ok(())
         })();
         std::fs::remove_dir_all(root)?;
