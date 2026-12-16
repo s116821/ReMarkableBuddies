@@ -2066,17 +2066,16 @@ fn selected_generation_feature_rejects_legacy_unknown_or_foreign_headers() {
 }
 
 #[test]
+#[ignore = "fixture for the documented cross-version Reader check"]
 fn selected_reader_qualification_fixture() {
     let Some(root) = std::env::var_os("BUDDY_SELECTED_READER_QUALIFICATION") else {
         return;
     };
-    let f = Fixture(PathBuf::from(root));
+    // The caller owns this directory, including when setup fails.
+    let f = std::mem::ManuallyDrop::new(Fixture(PathBuf::from(root)));
     let store = f.store();
     let s = scope();
     initialize(&store, &s, &[record(&store)]);
-    // The caller owns this disposable fixture and verifies an old reader against
-    // it. Preserve only on this explicitly selected fixture path, never user data.
-    std::mem::forget(f);
 }
 
 #[test]
