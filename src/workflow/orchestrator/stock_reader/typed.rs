@@ -247,7 +247,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let (tail, notice) = stock_answer_tail(body, |text| output.keyboard.supports_text(text));
         output.cursor = StockCursor::AfterHeading(cursor);
         output.scene.before_paragraphs = before_paragraphs;
-        let mut completion = None;
+        let mut claim = None;
         output.write_with_start(
             &mut self.workflow,
             &target,
@@ -259,10 +259,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                     Instant::now() < deadline,
                     "Reader answer return expired before writing"
                 );
-                completion = self.ledger.begin_reader_return(reply, notice, recheck)?;
+                claim = Some(self.ledger.begin_reader_return(reply, recheck)?);
                 Ok(())
             },
         )?;
+        let completion = self
+            .ledger
+            .submitted_reader_return(claim.context("Saved answer was never claimed")?, notice)?;
         self.stock_reply_saves.track(output.submitted(
             &target,
             Some(previous),

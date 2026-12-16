@@ -2078,13 +2078,10 @@ impl Ledger {
                     && original.mode == Mode::Reader
                     && original.outcome == Outcome::ReconcileRequired
                     && original.text == turn.text
-                    && matches!(
-                        turn.outcome,
-                        Outcome::AwaitingPage {
-                            prewrite: Some(_),
-                            ..
-                        }
-                    )
+                    // A rejected first key preserves the question proof. A sent
+                    // notice consumes it without claiming delivery of the answer.
+                    && matches!(turn.outcome, Outcome::AwaitingPage { document, page, .. }
+                        if root.binding == Some(Self::binding_id(document, page)))
             } else if stock_reader_failure {
                 root.binding.is_some()
                     && original.role == Role::User

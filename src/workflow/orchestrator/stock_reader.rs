@@ -989,14 +989,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
         )?;
         let completion = if notice {
-            // Only the notice will be typed. The verified staged question is
-            // the historical baseline for the unwritten full answer.
-            self.ledger.defer_resident_reader_answer(
-                saved,
-                &question,
-                &binding,
-                before.as_deref(),
-            )?;
+            // As for a typed follow-up, do not offer the same question for
+            // another write while this notice is waiting for its page save.
+            self.ledger
+                .defer_resident_reader_answer(saved, &question, &binding, None)?;
             None
         } else {
             result = saved;
@@ -3816,18 +3812,25 @@ ANSWER: Deferred"#;
                 );
                 let (tail, notice) = stock_answer_tail(body, str::is_ascii);
                 assert_eq!(notice, !generated.is_ascii());
-                let completion = reopened.begin_reader_return(returned, notice, || Ok(()))?;
+                let returned = if notice {
+                    assert!(reopened
+                        .begin_reader_return(returned, || anyhow::bail!("left before first key"))
+                        .is_err());
+                    let current =
+                        stock_binding(&reopened, document, page)?.context("lost binding")?;
+                    reopened
+                        .unwritten_reader_reply(&current, &digest(&scene))?
+                        .context("unsent notice should still be available")?
+                } else {
+                    returned
+                };
+                let claimed = reopened.begin_reader_return(returned, || Ok(()))?;
+                let completion = reopened.submitted_reader_return(claimed, notice)?;
                 assert_eq!(completion.is_none(), notice);
                 let bound = stock_binding(&reopened, document, page)?.context("lost binding")?;
-                let duplicate = reopened.unwritten_reader_reply(&bound, &digest(&scene))?;
-                if notice {
-                    let duplicate = duplicate.context("notice consumed the full answer")?;
-                    assert!(reopened
-                        .begin_reader_return(duplicate, true, || panic!("duplicate notice"))
-                        .is_err());
-                } else {
-                    assert!(duplicate.is_none());
-                }
+                assert!(reopened
+                    .unwritten_reader_reply(&bound, &digest(&scene))?
+                    .is_none());
                 // The stock editor saves only the new tail after the original question.
                 foreground(document)?;
                 let selected = notebook.saved_selection(opened.session.clone())?;
@@ -3892,7 +3895,15 @@ ANSWER: Deferred"#;
                     .store()
                     .value(Namespace::Conversation, answer.id)?
                     .unwrap();
-                let expected = if notice { outcome } else { Outcome::Completed };
+                let expected = if notice {
+                    Outcome::AwaitingPage {
+                        document,
+                        page,
+                        prewrite: None,
+                    }
+                } else {
+                    Outcome::Completed
+                };
                 assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
                     if turn.outcome == expected && turn.text.as_ref() == Some(&stored)));
             } else {
