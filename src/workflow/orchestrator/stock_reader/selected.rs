@@ -149,16 +149,16 @@ fn open_bound(
             let bound = reader.stock_successor_locked(store, token, &source.facts, &mut reads)?;
             let history = if bound.is_none() {
                 policy.require_unfenced_document()?;
-                ensure!(
-                    source.order().last() == Some(&source.page()),
-                    "selected stock neighbor is not an admitted Buddy page"
-                );
+                let neighbor = source
+                    .order()
+                    .windows(2)
+                    .find_map(|pair| (pair[0] == source.page()).then_some(pair[1]));
                 let (_, prior) = reader.selected_first_page_locked(
                     store,
                     token,
                     &snapshot,
                     (source.document(), source.page()),
-                    None,
+                    neighbor,
                     &mut reads,
                 )?;
                 prior

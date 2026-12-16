@@ -291,10 +291,8 @@ impl SelectedAdmission {
     ) -> Result<SelectedBindingCandidate> {
         ensure!(
             receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
-                && receipt.source.evidence_procedure == receipt.evidence_origin
-                && receipt.expected_order.last() == Some(&receipt.source.page)
-                && receipt.observed_order.last() == Some(&receipt.observed_page),
-            "selected stock first page lacks verified append evidence"
+                && receipt.source.evidence_procedure == receipt.evidence_origin,
+            "selected stock first page lacks verified insertion evidence"
         );
         self.publish_inserted_page_locked(store, snapshot, receipt, admitted_history, reads, check)
     }

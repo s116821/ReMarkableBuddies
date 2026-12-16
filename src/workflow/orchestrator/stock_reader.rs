@@ -118,7 +118,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             return Ok(());
         }
         let (opened, layout) = open_blank_with_output(
-            &source,
+            stock_adjacent_binding(&self.ledger, &source)?.is_none(),
             input,
             |input| {
                 StockWrite::prepare_at(
@@ -212,13 +212,11 @@ impl<M: LLMEngine> Orchestrator<M> {
             );
             receipt.conversation
         } else {
-            ensure!(
-                index + 1 == order.len(),
-                "An unbound or occupied adjacent page cannot be used"
-            );
             Uuid::new_v4()
         };
-        let target = source.facts.order().get(index + 1).copied();
+        let target = existing_binding
+            .as_ref()
+            .map(|_| source.facts.order()[index + 1]);
         let after_deleted = if target.is_none() {
             replacement::ordinary_predecessor(&self.ledger, &source.facts, |page| {
                 notebook.confirms_page_deleted(source, page)
@@ -1013,17 +1011,29 @@ struct OpenedStockConversation {
     source: SourceObservation,
 }
 
-/// An existing neighbor needs navigation only. For an append, acquire the
-/// output devices first so a setup failure leaves the source ready for retry.
-fn open_blank_with_output<O, W>(
+fn stock_adjacent_binding(
+    ledger: &Ledger,
     source: &Selection,
+) -> Result<Option<HistoricalPageAssociation>> {
+    match source
+        .order()
+        .windows(2)
+        .find_map(|pair| (pair[0] == source.page()).then_some(pair[1]))
+    {
+        Some(page) => stock_binding(ledger, source.document(), page),
+        None => Ok(None),
+    }
+}
+
+/// Only a bound conversation needs navigation alone. For any insertion, acquire
+/// the output devices first so a setup failure leaves the source ready for retry.
+fn open_blank_with_output<O, W>(
+    inserting: bool,
     mut input: RequestInput,
     prepare: impl FnOnce(&mut RequestInput) -> Result<W>,
     open: impl FnOnce(RequestInput) -> Result<O>,
 ) -> Result<(O, Option<W>)> {
-    let output = (source.facts.order().last() == Some(&source.facts.page().page))
-        .then(|| prepare(&mut input))
-        .transpose()?;
+    let output = inserting.then(|| prepare(&mut input)).transpose()?;
     Ok((open(input)?, output))
 }
 
@@ -2922,24 +2932,8 @@ LastOpen=@ByteArray({document})
     }
 
     #[test]
-    fn blank_preset_can_retry_after_keyboard_setup_refuses_before_append() -> Result<()> {
-        use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+    fn blank_preset_can_retry_after_keyboard_setup_refuses_before_insertion() -> Result<()> {
         use std::cell::Cell;
-        let page = |n| PageUuid::parse(&Uuid::from_u128(n).to_string()).unwrap();
-        let origin = PageKey {
-            document: page(1),
-            page: page(2),
-        };
-        let selection = |order| -> Result<Selection> {
-            Ok(Selection {
-                facts: ReaderFacts::new(origin, order).map_err(|err| anyhow::anyhow!("{err:?}"))?,
-                session: "session".into(),
-                visit: "visit".into(),
-                template: "Blank".into(),
-                pdf: None,
-            })
-        };
-        let source = selection(vec![origin.page])?;
         let appends = Cell::new(0);
         let fresh_input = || RequestInput::scripted(Vec::new());
         let append = |_| {
@@ -2947,7 +2941,7 @@ LastOpen=@ByteArray({document})
             Ok(())
         };
         let rejected = open_blank_with_output(
-            &source,
+            true,
             fresh_input(),
             |_| -> Result<()> { anyhow::bail!("virtual keyboard unavailable") },
             append,
@@ -2956,13 +2950,12 @@ LastOpen=@ByteArray({document})
             matches!(rejected, Err(error) if error.to_string() == "virtual keyboard unavailable")
         );
         assert_eq!(appends.get(), 0);
-        let (_, keyboard) = open_blank_with_output(&source, fresh_input(), |_| Ok(true), append)?;
+        let (_, keyboard) = open_blank_with_output(true, fresh_input(), |_| Ok(true), append)?;
         assert_eq!(keyboard, Some(true));
         assert_eq!(appends.get(), 1);
 
-        let existing = selection(vec![origin.page, page(3)])?;
         let (_, keyboard) = open_blank_with_output(
-            &existing,
+            false,
             fresh_input(),
             |_| -> Result<()> { anyhow::bail!("existing conversation requested a keyboard") },
             |_| Ok(()),
@@ -3013,6 +3006,26 @@ LastOpen=@ByteArray({document})
             })?;
             let ledger = Ledger::new(Arc::new(store));
             require_unbound_stock_source(ledger.store(), &selection)?;
+            let on_source = |order: &[Uuid]| -> Result<Selection> {
+                Ok(Selection {
+                    facts: ReaderFacts::new(
+                        PageKey {
+                            document: page(source.document)?,
+                            page: page(source.page)?,
+                        },
+                        order
+                            .iter()
+                            .copied()
+                            .map(page)
+                            .collect::<Result<Vec<_>>>()?,
+                    )
+                    .map_err(|error| anyhow::anyhow!("fixture source order: {error:?}"))?,
+                    ..selection.clone()
+                })
+            };
+            // The ordinary page on the right must not skip keyboard preparation.
+            let original = on_source(&receipt.expected_order)?;
+            assert!(stock_adjacent_binding(&ledger, &original)?.is_none());
             // The observed neighbor was absent from this stale pre-insertion order.
             let stale = bind_stock_opening(
                 &ledger,
@@ -3041,6 +3054,10 @@ LastOpen=@ByteArray({document})
             assert!(require_unbound_stock_source(ledger.store(), &selection).is_err());
             let lookup = || stock_binding(&ledger, selection.document(), selection.page());
             let binding = lookup()?.context("blank binding was not saved")?;
+            assert_eq!(
+                stock_adjacent_binding(&ledger, &on_source(&receipt.observed_order)?)?,
+                Some(binding.clone())
+            );
             assert_eq!(binding.receipt().observed_order, receipt.observed_order);
             assert_eq!(binding.receipt().source.content_revision, None);
             let first_root = ledger
