@@ -3196,6 +3196,15 @@ LastOpen=@ByteArray({document})
             let question = submitted.turn();
             let reopened = lookup()?.context("existing binding missing")?;
             assert_eq!(reopened.binding_revision(), binding.binding_revision());
+            // Whole-notebook Writer must exclude only this Buddy page from the three pages.
+            assert_eq!(
+                ledger.notebook_page_associations(
+                    source.document,
+                    &receipt.observed_order,
+                    || Ok(())
+                )?,
+                [reopened]
+            );
             assert!(ledger.inspect(receipt.conversation, false)?.iter().any(
                 |record| matches!(record, Record::Turn(previous) if previous.id == question.id && previous.text == question.text)
             ));

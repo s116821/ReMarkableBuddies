@@ -257,7 +257,7 @@ impl Ledger {
                 anyhow::bail!("Notebook ownership key does not contain a binding");
             };
             ensure!(
-                binding.receipt.evidence_origin == "installed-native-guarded-v1",
+                super::settlement::installed_reader_origin(&binding.receipt.evidence_origin),
                 "Notebook Buddy ownership lacks installed evidence"
             );
             let Some(&page) = ids.get(&head.record_id) else {
