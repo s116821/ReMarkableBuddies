@@ -129,32 +129,9 @@ impl WriterSelection {
         let Record::NotebookPlan(plan) = Ledger::decode(&selected.plan)? else {
             bail!("notebook plan absent")
         };
-        ensure!(
-            draft.mode == Mode::Writer
-                && draft.role == Role::Assistant
-                && draft.outcome == Outcome::Generated
-                && draft.conversation == source.conversation
-                && draft.sources == vec![source.id]
-                && draft.exchange == plan.operation
-                && plan.conversation == draft.conversation
-                && plan.archive_id == source.id,
-            "invalid notebook final selection"
-        );
+        validate_archived_draft(&draft, &source, &plan)?;
         let bytes = source.load(&selected.live)?;
         plan.validate_source(&source, &bytes)?;
-        plan.export_revision(
-            draft.id,
-            draft
-                .text
-                .as_deref()
-                .context("notebook draft text absent")?,
-        )?;
-        crate::writer::parse_draft(
-            draft
-                .text
-                .as_deref()
-                .context("notebook draft text absent")?,
-        )?;
         Ok((draft, *source, *plan))
     }
     #[cfg(target_os = "linux")]
@@ -178,6 +155,60 @@ impl WriterSelection {
     }
 }
 
+pub(super) fn validate_archived_draft(
+    draft: &Turn,
+    source: &ArchivedNormalizedSource,
+    plan: &notebook::NotebookPlan,
+) -> Result<()> {
+    ensure!(
+        draft.mode == Mode::Writer
+            && draft.role == Role::Assistant
+            && draft.outcome == Outcome::Generated
+            && draft.conversation == source.conversation
+            && draft.sources == [source.id]
+            && draft.exchange == plan.operation
+            && plan.conversation == draft.conversation
+            && plan.archive_id == source.id,
+        "invalid notebook final selection"
+    );
+    let text = draft
+        .text
+        .as_deref()
+        .context("notebook draft text absent")?;
+    plan.export_revision(draft.id, text)?;
+    crate::writer::parse_draft(text)?;
+    Ok(())
+}
+
+pub(super) fn archived_note_from_draft(
+    draft: &Turn,
+    source: &ArchivedNormalizedSource,
+    plan: &notebook::NotebookPlan,
+    correlation: Uuid,
+    effect: Uuid,
+) -> Result<crate::note_export::PreparedNote> {
+    let text = draft
+        .text
+        .as_deref()
+        .context("notebook draft text absent")?;
+    let (title, markdown) = crate::writer::parse_draft(text)?;
+    let scope = match source.selection {
+        TextScope::Page { page } => format!("page:{page}"),
+        TextScope::SuppliedNotebook => "supplied-notebook".into(),
+    };
+    let note = crate::note_export::PreparedNote {
+        conversation: draft.conversation,
+        correlation,
+        effect_operation: effect,
+        source_scope: format!("normalized-document:{}:{scope}", source.document),
+        source_revision: plan.export_revision(draft.id, text)?,
+        title: title.into(),
+        markdown: markdown.into(),
+    };
+    note.render(crate::note_export::CorrelationLocation::Title)?;
+    Ok(note)
+}
+
 pub(crate) struct WriterExportInput {
     grant: WriterFlowGrant,
     pub(crate) selection: WriterSelection,
@@ -189,29 +220,13 @@ impl WriterExportInput {
     pub(crate) fn note(&self) -> Result<crate::note_export::PreparedNote> {
         if self.selection.notebook.is_some() {
             let (draft, source, plan) = self.selection.notebook_values()?;
-            let text = draft
-                .text
-                .as_deref()
-                .context("notebook draft text absent")?;
-            let (title, markdown) = crate::writer::parse_draft(text)?;
-            let note = crate::note_export::PreparedNote {
-                conversation: draft.conversation,
-                correlation: self.grant.correlation,
-                effect_operation: self.grant.effect,
-                source_scope: format!(
-                    "normalized-document:{}:{}",
-                    source.document,
-                    match source.selection {
-                        TextScope::Page { page } => format!("page:{page}"),
-                        TextScope::SuppliedNotebook => "supplied-notebook".into(),
-                    }
-                ),
-                source_revision: plan.export_revision(draft.id, text)?,
-                title: title.into(),
-                markdown: markdown.into(),
-            };
-            note.render(crate::note_export::CorrelationLocation::Title)?;
-            return Ok(note);
+            return archived_note_from_draft(
+                &draft,
+                &source,
+                &plan,
+                self.grant.correlation,
+                self.grant.effect,
+            );
         }
         let (draft, source) = self.selection.values()?;
         crate::writer::note_from_draft(&draft, &source, self.grant.correlation, self.grant.effect)

@@ -326,13 +326,7 @@ pub(super) fn draft(
             publication.token,
             &acknowledgment,
             (notebook, save),
-            || {
-                crate::note_export::dispatch::ConfiguredDestination::selected(
-                    policy.config(),
-                    Some(&policy.saved_config_revision()),
-                    Some(ledger.store()),
-                )
-            },
+            || super::save::destination(ledger, policy),
         );
         (token, Some(message))
     } else {
@@ -357,7 +351,7 @@ pub(super) fn draft(
         workflow,
         reader,
         policy,
-        opened,
+        &opened.binding,
         target,
         (input, heading),
         (token, operation),
@@ -413,7 +407,7 @@ fn present_failure(
         workflow,
         reader,
         policy,
-        opened,
+        &opened.binding,
         target,
         (input, heading),
         (token, operation),
@@ -422,11 +416,11 @@ fn present_failure(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn present(
+pub(super) fn present(
     workflow: &mut Workflow,
     reader: &SelectedAdmission,
     policy: &ReaderPreferences,
-    opened: &Opened,
+    binding: &SelectedBindingCandidate,
     target: &StockOutputTarget<'_>,
     (input, heading): (&mut RequestInput, EarlyStockHeading),
     (token, operation): (SelectionToken, Uuid),
@@ -437,17 +431,17 @@ fn present(
     use crate::workflow::resident_source::SelectedFirstOutputTarget;
     if target.inserted {
         ensure!(
-            revision(target.baseline) == opened.binding.receipt().persisted_revision,
+            revision(target.baseline) == binding.receipt().persisted_revision,
             "selected stock Writer first scene changed"
         );
-        SelectedFirstOutputTarget::for_stock(&opened.binding, target.opened)?;
+        SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
     } else {
         ensure!(
             previous.is_some(),
             "selected stock Writer page lacks an existing heading"
         );
         SelectedFirstOutputTarget::for_reused_stock(
-            &opened.binding,
+            binding,
             target.opened,
             &target
                 .revision()

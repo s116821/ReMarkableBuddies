@@ -405,6 +405,15 @@ impl Notebook {
         Ok(())
     }
 
+    /// Determine the stored document type without consulting the foreground page.
+    pub(crate) fn is_saved_notebook(&self, document: Uuid) -> Result<bool> {
+        let content = read_stock_metadata(
+            &self.root.join(format!("{document}.content")),
+            native_page::META_LIMIT,
+        )?;
+        Ok(content["fileType"] == "notebook")
+    }
+
     pub(crate) fn scene_path(&self, selection: &Selection) -> Result<PathBuf> {
         self.page_scene_path(selection.facts.page())
     }

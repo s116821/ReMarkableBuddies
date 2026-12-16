@@ -25,6 +25,8 @@ use crate::{
 )]
 #[path = "../../../../../tests/support/note_export_http.rs"]
 mod http;
+#[path = "selected_note_save/reviewed.rs"]
+mod reviewed;
 
 #[test]
 fn selected_stock_note_export_uses_only_the_original_verified_worker_winner() -> Result<()> {
@@ -56,8 +58,14 @@ fn selected_stock_saves_the_captured_annotated_pdf_after_leaving_the_notebook() 
     exercise(false, false, false, Input::AnnotatedPdf)
 }
 
+#[test]
+fn selected_typed_reviewed_save_uses_the_existing_draft_and_destination() -> Result<()> {
+    exercise(false, false, true, Input::Reviewed)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Input {
+    Reviewed,
     Page,
     Circled,
     AnnotatedPdf,
@@ -418,6 +426,25 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, input: Input) ->
         })
         .unwrap()
     };
+    if input == Input::Reviewed {
+        return reviewed::exercise(
+            reviewed::ReviewedCase {
+                fixture: &fixture,
+                api: &api,
+                destination: &destination,
+                draft: &acknowledgment,
+                observation: SourceObservation {
+                    page: target,
+                    visit: "verified-typed-save-visit".into(),
+                    content_revision: Some(digest(b"verified post-clear Buddy scene")),
+                    ..observation
+                },
+            },
+            || {
+                step_worker(None);
+            },
+        );
+    }
     if let Some((notebook, captured)) = pdf {
         // Start the normal sync Worker on the export's prepared commit.
         let (wake, commits) = std::sync::mpsc::sync_channel(1);

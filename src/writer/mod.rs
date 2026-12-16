@@ -591,6 +591,8 @@ enum ReceivedInput<'a> {
 }
 
 pub(crate) const CONVERSATION_SOURCE: &str = "writer-bound-conversation-v1";
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) const UNCLEAR_REVIEWED_REGION: &str = "Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.";
 
 pub(crate) struct SubmittedReply {
     pub(crate) root: Uuid,
@@ -604,6 +606,42 @@ pub(crate) struct SubmittedReply {
 pub(crate) enum SubmittedRefinement {
     Inline(Uuid),
     Notebook(Uuid),
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+/// A complete command, never a substring of quoted text, an old turn or an edit request.
+pub(crate) fn is_reviewed_save_command(text: &str) -> bool {
+    let normalized = text
+        .trim()
+        .trim_end_matches(['.', '!'])
+        .to_ascii_lowercase();
+    let words: Vec<_> = normalized.split_ascii_whitespace().collect();
+    let words = words.strip_prefix(&["please"]).unwrap_or(&words);
+    let words = words.strip_suffix(&["please"]).unwrap_or(words);
+    matches!(
+        words,
+        [
+            "save" | "export",
+            "the" | "this" | "that" | "my",
+            "note" | "draft"
+        ] | [
+            "save" | "export",
+            "the" | "this" | "my",
+            "current" | "latest",
+            "note" | "draft"
+        ]
+    )
+}
+
+pub(crate) fn page_conversation(document: Uuid, page: Uuid) -> Uuid {
+    stage(
+        Ledger::binding_id(document, page),
+        "source-page-conversation",
+    )
+}
+
+pub(crate) fn page_note(document: Uuid, page: Uuid) -> Uuid {
+    stage(page_conversation(document, page), "current-page-note")
 }
 
 pub(crate) fn latest_draft_id(

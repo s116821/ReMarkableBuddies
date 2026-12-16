@@ -8,7 +8,7 @@ use crate::{
     llm::LLMEngine,
     retrieval::notebook,
     storage::{Namespace, Uuid},
-    writer,
+    writer::{self, page_conversation, page_note},
     writer_flow::Phase,
 };
 use anyhow::{ensure, Context, Result};
@@ -111,17 +111,6 @@ pub(super) const EXPORT_CLARIFICATION: &str =
 
 pub(super) fn source_conversation(capture: &ResidentSourceCapture) -> Uuid {
     page_conversation(capture.document(), capture.page())
-}
-
-fn page_conversation(document: Uuid, page: Uuid) -> Uuid {
-    writer::stage(
-        Ledger::binding_id(document, page),
-        "source-page-conversation",
-    )
-}
-
-fn page_note(document: Uuid, page: Uuid) -> Uuid {
-    writer::stage(page_conversation(document, page), "current-page-note")
 }
 
 pub(super) struct PreparedWriterCapture {
@@ -496,7 +485,7 @@ pub(in crate::workflow) fn export_reviewed_draft(
             false,
         ),
         Record::RegionSource(source) => {
-            const CLARIFY: &str = "Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.";
+            use crate::writer::UNCLEAR_REVIEWED_REGION as CLARIFY;
             let Ok(footprint) = ledger.reviewed_region_footprint(&source) else {
                 return Ok((selected, CLARIFY));
             };

@@ -9,30 +9,6 @@ use crate::{
     },
 };
 
-/// A complete command, never a substring of quoted text, an old turn or an edit request.
-pub(super) fn is_save_command(text: &str) -> bool {
-    let normalized = text
-        .trim()
-        .trim_end_matches(['.', '!'])
-        .to_ascii_lowercase();
-    let words: Vec<_> = normalized.split_ascii_whitespace().collect();
-    let words = words.strip_prefix(&["please"]).unwrap_or(&words);
-    let words = words.strip_suffix(&["please"]).unwrap_or(words);
-    matches!(
-        words,
-        [
-            "save" | "export",
-            "the" | "this" | "that" | "my",
-            "note" | "draft"
-        ] | [
-            "save" | "export",
-            "the" | "this" | "my",
-            "current" | "latest",
-            "note" | "draft"
-        ]
-    )
-}
-
 pub(super) fn save(
     dispatch: &Dispatch<'_>,
     ledger: &Ledger,
@@ -143,30 +119,13 @@ fn select(
             }
             _ => None,
         }) {
-            // The stock page preserves older turns as text. Only compare a positively
-            // identifiable exchange. Other turns and compact draft notices can follow it.
-            let question = format!("Q: {request}\n\nA: ");
-            let history = &shown.content.unrelated;
-            let answer = history.strip_prefix(&question).or_else(|| {
-                history
-                    .split_once(&format!("\n{question}"))
-                    .map(|(_, answer)| answer)
-            });
-            if let Some(answer) = answer {
-                // Source-page saves place the receipt above the rendered note.
-                let answer = answer
-                    .strip_prefix("Saved to your configured note destination.\n\n")
-                    .unwrap_or(answer);
-                let unchanged = [rendered.as_str(), plain.as_str(), SAVED_DRAFT_NOTICE]
-                    .iter()
-                    .any(|text| {
-                        answer
-                            .strip_prefix(*text)
-                            .is_some_and(|suffix| suffix == "\n" || suffix.starts_with("\nQ: "))
-                    });
-                if !unchanged {
-                    return Ok(None);
-                }
+            if !crate::conversation_layout::stock_draft_matches(
+                &shown.content.unrelated,
+                request,
+                &rendered,
+                &plain,
+            ) {
+                return Ok(None);
             }
         }
     }
