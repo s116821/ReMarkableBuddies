@@ -3690,12 +3690,12 @@ fn check_ordinary_submissions(
         let original_ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
         let neighbor_scene = match failure {
             Some(SubmissionFailure::NativeInsertWithOrdinaryNeighbor { typed }) => Some(if typed {
-                crate::workflow::orchestrator::stock_reader::tests::staged_question_scene(
-                    "Meeting notes",
-                )
+                // An ordinary page can contain even the exact old heading.
+                include_bytes!("../../../../tests/fixtures/native-history/tagged-deleted.rm")
+                    .as_slice()
             } else {
                 // Identical ink on two different page IDs.
-                original_ink.to_vec()
+                original_ink.as_slice()
             }),
             _ => None,
         };
@@ -3836,7 +3836,7 @@ fn check_ordinary_submissions(
                 let mut png = std::io::Cursor::new(Vec::new());
                 image::DynamicImage::ImageRgba8(capture)
                     .write_to(&mut png, image::ImageFormat::Png)?;
-                if let Some(neighbor) = &neighbor_scene {
+                if let Some(neighbor) = neighbor_scene {
                     std::fs::write(root.join(document.to_string()).join(format!("{buddy}.rm")), neighbor)?;
                 }
                 native.declare_displayed_writer_png(png.get_ref());
@@ -5089,7 +5089,7 @@ fn check_ordinary_submissions(
         let conversation = was_classified
             .get()
             .context("source classification absent")?;
-        if let Some(neighbor) = &neighbor_scene {
+        if let Some(neighbor) = neighbor_scene {
             assert_ne!(opened, buddy);
             let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
                 ledger.inspect_page_association(conversation, document, opened)?
@@ -5099,10 +5099,7 @@ fn check_ordinary_submissions(
             assert_eq!(binding.receipt().expected_order, [page, buddy]);
             assert_eq!(binding.receipt().observed_order, [page, opened, buddy]);
             let originals = base.join("stock-source").join(document.to_string());
-            for (original, expected) in [
-                (page, original_ink.as_slice()),
-                (buddy, neighbor.as_slice()),
-            ] {
+            for (original, expected) in [(page, original_ink.as_slice()), (buddy, neighbor)] {
                 let saved = std::fs::read(originals.join(format!("{original}.rm")))?;
                 assert_eq!(saved.as_slice(), expected);
             }

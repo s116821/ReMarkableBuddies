@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_TEXT_ITEMS: u64 = 1_024;
 const MAX_TEXT_BYTES: usize = 8_192;
 
-pub(super) fn scene(bytes: &[u8], default_layout: bool) -> Result<Option<Page>> {
+fn text_root(bytes: &[u8]) -> Result<Option<RootText>> {
     ensure!(
         bytes.len() <= MAX_SCENE_BYTES,
         "saved scene exceeds byte budget"
@@ -35,13 +35,28 @@ pub(super) fn scene(bytes: &[u8], default_layout: bool) -> Result<Option<Page>> 
                 block.header.current_version == 1 && root.is_none(),
                 "unsupported saved text root"
             );
-            ensure!(default_layout, "unsupported stock document text settings");
             root = Some(read_text(&mut block.body)?);
         }
     }
-    let Some(root) = root else {
+    Ok(root)
+}
+
+/// A page that stays in place needs a supported scene, not a raster or a
+/// display-fit check. Its text never becomes part of the submitted source.
+#[cfg(target_os = "linux")]
+pub(crate) fn supports_text_neighbor(bytes: &[u8]) -> Result<bool> {
+    let Some(root) = text_root(bytes)? else {
+        return Ok(false);
+    };
+    account_for_drawables(bytes, &root.layout()?)?;
+    Ok(true)
+}
+
+pub(super) fn scene(bytes: &[u8], default_layout: bool) -> Result<Option<Page>> {
+    let Some(root) = text_root(bytes)? else {
         return Ok(None);
     };
+    ensure!(default_layout, "unsupported stock document text settings");
     let layout = root.layout()?;
     check_text_extent(&root, &layout)?;
     let live_lines = account_for_drawables(bytes, &layout)?;

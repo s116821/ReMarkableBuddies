@@ -2280,7 +2280,7 @@ fn write_stock_characters(
 }
 
 #[cfg(test)]
-pub(in crate::workflow) mod tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -3542,7 +3542,7 @@ ANSWER: Deferred"#;
     }
 
     // One RMv6 text root sourced from the ordinary staged-question formatter.
-    pub(in crate::workflow) fn staged_question_scene(text: &str) -> Vec<u8> {
+    pub(super) fn staged_question_scene(text: &str) -> Vec<u8> {
         fn field(tag: u8, payload: &[u8]) -> Vec<u8> {
             let mut bytes = vec![tag];
             bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());

@@ -28,6 +28,8 @@ const EDGE_MARGIN: f32 = 24.0;
 mod paper;
 #[cfg(feature = "installed-resident-output")]
 mod stock_text;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use stock_text::supports_text_neighbor;
 
 /// Borrowed bytes from the same pinned read used for the saved-source revision.
 pub(crate) struct SavedPage<'a> {
