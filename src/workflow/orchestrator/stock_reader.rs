@@ -3593,7 +3593,7 @@ ANSWER: Deferred"#;
             assert_eq!(notebook.saved_selection(opened.session.clone())?, other);
             assert_eq!(fs::read(other_path)?, scene);
             if question_saved {
-                assert_eq!(fs::read(scene_path)?, scene);
+                assert_eq!(fs::read(&scene_path)?, scene);
             } else {
                 assert!(!scene_path.exists());
             }
@@ -3647,12 +3647,48 @@ ANSWER: Deferred"#;
                     typed::return_question_position(&previous, prompt, Some("About: wrong"))
                         .is_err()
                 );
+                let tail = format_answer_after_question(body);
                 let claim = reopened.claim_unwritten_reader_reply(returned)?;
                 let bound = stock_binding(&reopened, document, page)?.context("lost binding")?;
                 assert!(reopened
                     .unwritten_reader_reply(&bound, &digest(&scene))?
                     .is_none());
-                assert!(claim.pending.acknowledgment.records.contains(&answer.id));
+                // Model the stock editor saving just the answer after the question.
+                // Verify the actual readback and settle the original, labeled ledger turn.
+                foreground(document)?;
+                let selected = notebook.saved_selection(opened.session.clone())?;
+                let returning = StockOutputTarget {
+                    notebook: &notebook,
+                    opened: &selected,
+                    baseline: Some(&scene),
+                    inserted: false,
+                };
+                output.before_paragraphs = position.1;
+                fs::write(
+                    &scene_path,
+                    staged_question_scene(&format!("{prefix}\nA: 4\n")),
+                )?;
+                let (observation, _) = output.wait_for_submitted_answer(
+                    &returning,
+                    Some(&previous),
+                    &tail,
+                    Instant::now() + SAVE_BUDGET,
+                    &mut || Ok(()),
+                )?;
+                reopened.complete_saved_reader_output(
+                    &claim.pending,
+                    bound.binding_revision(),
+                    &selected.session,
+                    PROCEDURE,
+                    observation,
+                    &stored,
+                )?;
+                let saved = reopened
+                    .store()
+                    .value(Namespace::Conversation, answer.id)?
+                    .unwrap();
+                assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
+                    if turn.outcome == Outcome::Completed && turn.text.as_ref() == Some(&stored)));
             } else {
                 assert!(returned.is_none());
             }
