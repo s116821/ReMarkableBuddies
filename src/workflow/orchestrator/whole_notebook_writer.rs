@@ -15,7 +15,7 @@ use crate::{
     },
     storage::Uuid,
     workflow::{
-        conversation_dispatch::{NotebookVisit, RequestScope},
+        conversation_dispatch::{NotebookVisit, PendingOutput, RequestScope},
         resident_output::{format_exchange, ResidentOutputText},
         saved_notebook::{
             acquire_saved_notebook, acquire_saved_notebook_with_pages, NotebookSourceAcquisition,
@@ -54,11 +54,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             .context("installed Writer page owner unavailable")?
             .opened_source_order()?;
         let facts = opened_facts.as_ref().unwrap_or(captured_facts);
-        let order: Vec<_> = facts
-            .order()
-            .iter()
-            .map(|page| Uuid::from_bytes(*page.as_bytes()))
-            .collect();
         let acquisition_deadline = self
             .workflow
             .resident_source
@@ -70,44 +65,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .as_mut()
                     .context("installed Writer service health unavailable")?,
             )?;
-        let mut raster = NotebookRaster::default();
-        let saved = admitted_source(acquire_saved_notebook_with_pages(
+        let pages = NotebookPages::acquire(
+            self,
             facts,
-            &self.ledger,
-            acquisition_deadline,
-            &mut || self.workflow.check_request_progress(),
-            &mut |page| {
-                raster.push(
-                    SavedPage {
-                        id: Uuid::from_bytes(*page.page.as_bytes()),
-                        scene: page.scene,
-                        template_svg: page.template_svg,
-                        template_png: page.template_png,
-                    },
-                    &mut || {
-                        ensure!(
-                            Instant::now() < acquisition_deadline,
-                            "notebook render expired"
-                        );
-                        Ok(())
-                    },
-                )
-            },
-        ))?;
-        let buddy_pages: BTreeSet<_> = facts
-            .order()
-            .iter()
-            .filter(|id| !saved.original_pages().contains(id))
-            .map(|id| Uuid::from_bytes(*id.as_bytes()))
-            .collect();
-        let reopened = read_saved_source(
-            &mut self.workflow,
-            &self.ledger,
-            facts,
+            &mut source,
+            model_profile,
             acquisition_deadline,
         )?;
-        ensure!(reopened == saved, "saved notebook changed during rendering");
-        saved.bind_content_revision(&mut source)?;
 
         let (capture_operation, _) = capture.writer_page_input()?;
         let operation = writer::stage(capture_operation, "whole-notebook");
@@ -128,47 +92,19 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
         )?;
         let generation_deadline = deadline - Duration::from_secs(60);
-        let (report, pending) = raster.images(source.document, &order, &buddy_pages, |images| {
-            source.order_revision = Some(images.order_revision()?);
-            let admitted = RequestScope {
+        let (pending, saved) = pages.generate(
+            self,
+            dispatch,
+            (&request, guidance.as_deref()),
+            RequestScope {
                 conversation,
                 operation,
                 root: expected,
-                source: source.clone(),
-            };
-            let receipt = NotebookSourceReceipt {
-                saved_source_revision: saved.revision().to_owned(),
-                ordered_image_sha256: images.image_digest()?,
-            };
-            let mut engine = writer::ModelStage::for_notebook(&mut self.llm, generation_deadline);
-            dispatch.whole_notebook(
-                &self.ledger,
-                &mut engine,
-                &request,
-                guidance.as_deref(),
-                images,
-                &receipt,
-                model_profile,
-                &self.personalization,
-                &admitted,
-                &mut ResidentNotebookVisit {
-                    workflow: &mut self.workflow,
-                    ledger: &self.ledger,
-                    facts,
-                    source: &source,
-                    saved: &saved,
-                    deadline: generation_deadline,
-                },
-            )
-        })?;
-        drop(raster);
-        ensure!(
-            report.status == writer::notebook::runner::Status::Generated,
-            "whole-notebook Writer draft is unresolved ({:?}, {:?})",
-            report.status,
-            report.failure
-        );
-        let pending = pending.context("whole-notebook Writer did not generate a fresh draft")?;
+                source,
+            },
+            generation_deadline,
+            |workflow| require_same_resident_source(workflow, generation_deadline),
+        )?;
         if let Some(export) = export {
             let selected = pending.notebook_selection(&self.ledger)?;
             let (selected, result) = self.export_resident_draft(
@@ -227,7 +163,133 @@ impl<M: LLMEngine> Orchestrator<M> {
     }
 }
 
-struct ResidentNotebookVisit<'a> {
+/// Both installed entry points use the same saved pages, ordered images and
+/// notebook runner. Each supplies its own check of the currently open page.
+pub(super) struct NotebookPages<'a> {
+    facts: &'a ReaderFacts,
+    model_profile: &'a str,
+    saved: SavedNotebookSource,
+    raster: NotebookRaster,
+}
+
+impl<'a> NotebookPages<'a> {
+    pub(super) fn acquire<M: LLMEngine>(
+        owner: &mut Orchestrator<M>,
+        facts: &'a ReaderFacts,
+        source: &mut SourceObservation,
+        model_profile: &'a str,
+        acquisition_deadline: Instant,
+    ) -> Result<Self> {
+        let mut raster = NotebookRaster::default();
+        let saved = admitted_source(acquire_saved_notebook_with_pages(
+            facts,
+            &owner.ledger,
+            acquisition_deadline,
+            &mut || owner.workflow.check_request_progress(),
+            &mut |page| {
+                raster.push(
+                    SavedPage {
+                        id: Uuid::from_bytes(*page.page.as_bytes()),
+                        scene: page.scene,
+                        template_svg: page.template_svg,
+                        template_png: page.template_png,
+                    },
+                    &mut || {
+                        ensure!(
+                            Instant::now() < acquisition_deadline,
+                            "notebook render expired"
+                        );
+                        Ok(())
+                    },
+                )
+            },
+        ))?;
+        let reopened = read_saved_source(
+            &mut owner.workflow,
+            &owner.ledger,
+            facts,
+            acquisition_deadline,
+        )?;
+        ensure!(reopened == saved, "saved notebook changed during rendering");
+        saved.bind_content_revision(source)?;
+        Ok(Self {
+            facts,
+            model_profile,
+            saved,
+            raster,
+        })
+    }
+
+    pub(super) fn generate<M: LLMEngine>(
+        self,
+        owner: &mut Orchestrator<M>,
+        dispatch: &Dispatch<'_>,
+        (request, guidance): (&str, Option<&str>),
+        mut admitted: RequestScope,
+        generation_deadline: Instant,
+        mut check_visit: impl FnMut(&mut Workflow) -> Result<()>,
+    ) -> Result<(PendingOutput, SavedNotebookSource)> {
+        let Self {
+            facts,
+            model_profile,
+            saved,
+            raster,
+        } = self;
+        let order: Vec<_> = facts
+            .order()
+            .iter()
+            .map(|page| Uuid::from_bytes(*page.as_bytes()))
+            .collect();
+        let buddy_pages: BTreeSet<_> = facts
+            .order()
+            .iter()
+            .filter(|id| !saved.original_pages().contains(id))
+            .map(|id| Uuid::from_bytes(*id.as_bytes()))
+            .collect();
+        let (report, pending) =
+            raster.images(admitted.source.document, &order, &buddy_pages, |images| {
+                admitted.source.order_revision = Some(images.order_revision()?);
+                let receipt = NotebookSourceReceipt {
+                    saved_source_revision: saved.revision().to_owned(),
+                    ordered_image_sha256: images.image_digest()?,
+                };
+                let mut engine =
+                    writer::ModelStage::for_notebook(&mut owner.llm, generation_deadline);
+                dispatch.whole_notebook(
+                    &owner.ledger,
+                    &mut engine,
+                    request,
+                    guidance,
+                    images,
+                    &receipt,
+                    model_profile,
+                    &owner.personalization,
+                    &admitted,
+                    &mut InstalledNotebookVisit {
+                        check_visit: &mut check_visit,
+                        workflow: &mut owner.workflow,
+                        ledger: &owner.ledger,
+                        facts,
+                        source: &admitted.source,
+                        saved: &saved,
+                        deadline: generation_deadline,
+                    },
+                )
+            })?;
+        drop(raster);
+        ensure!(
+            report.status == writer::notebook::runner::Status::Generated,
+            "whole-notebook Writer draft is unresolved ({:?}, {:?})",
+            report.status,
+            report.failure
+        );
+        let pending = pending.context("whole-notebook Writer did not generate a fresh draft")?;
+        Ok((pending, saved))
+    }
+}
+
+struct InstalledNotebookVisit<'a> {
+    check_visit: &'a mut dyn FnMut(&mut Workflow) -> Result<()>,
     workflow: &'a mut Workflow,
     ledger: &'a Ledger,
     facts: &'a ReaderFacts,
@@ -236,14 +298,14 @@ struct ResidentNotebookVisit<'a> {
     deadline: Instant,
 }
 
-impl NotebookVisit for ResidentNotebookVisit<'_> {
+impl NotebookVisit for InstalledNotebookVisit<'_> {
     fn observe(&mut self) -> Result<SourceObservation> {
         let current = read_saved_source(self.workflow, self.ledger, self.facts, self.deadline)?;
         ensure!(
             current.original_pages() == self.saved.original_pages(),
             "notebook source page ownership changed"
         );
-        require_same_resident_source(self.workflow, self.deadline)?;
+        (self.check_visit)(self.workflow)?;
         let mut observed = self.source.clone();
         current.bind_content_revision(&mut observed)?;
         Ok(observed)
@@ -254,7 +316,7 @@ impl NotebookVisit for ResidentNotebookVisit<'_> {
     }
 }
 
-fn read_saved_source(
+pub(super) fn read_saved_source(
     workflow: &mut Workflow,
     ledger: &Ledger,
     facts: &ReaderFacts,

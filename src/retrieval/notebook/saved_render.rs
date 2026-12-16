@@ -621,4 +621,4 @@ fn ink_bottom(line: &Line, deleted: Option<&BTreeSet<CrdtId>>) -> Result<f32> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
