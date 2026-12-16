@@ -244,6 +244,13 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    /// The neighbor comes from the live ordered inventory, not a page turn.
+    /// This can only authorize leaving it untouched during insertion.
+    fn saved_neighbor_is_ordinary(&self, _neighbor: &ReaderFacts) -> Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn selected_neighbor_is_ordinary(&self, _facts: &ReaderFacts, _png: &[u8]) -> Result<bool> {
         Ok(false)
     }

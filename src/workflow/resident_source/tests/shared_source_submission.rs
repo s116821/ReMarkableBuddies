@@ -4607,11 +4607,11 @@ fn check_ordinary_submissions(
                 continue;
             }
             if insert_before_neighbor {
-                assert_eq!(navigation.borrow().as_slice(), &[Next, Previous]);
-                assert_eq!(
-                    std::fs::read_to_string(lag_log)?,
-                    format!("{page}\n{buddy}\n")
+                assert!(
+                    navigation.borrow().is_empty(),
+                    "do not visit the ordinary neighbor"
                 );
+                assert!(!lag_log.exists());
             } else {
                 assert_eq!(navigation.borrow().as_slice(), &[Next]);
                 assert_eq!(std::fs::read_to_string(lag_log)?, format!("{page}\n"));

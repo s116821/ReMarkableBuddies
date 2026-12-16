@@ -2827,28 +2827,54 @@ impl ResidentSourceOwner {
                 .iter()
                 .position(|id| *id == original.page().page)
                 .unwrap();
-            let mut reuse = None;
-            if let Some(next) = original.order().get(source_index + 1).copied() {
-                #[cfg(feature = "installed-resident-output")]
-                if recover_confirmed && backend.requires_stock_append()? {
+            let neighbor = original
+                .order()
+                .get(source_index + 1)
+                .map(|&page| {
+                    ReaderFacts::new(
+                        PageKey {
+                            document: original.page().document,
+                            page,
+                        },
+                        original.order().to_vec(),
+                    )
+                })
+                .transpose()
+                .map_err(|error| anyhow::anyhow!("target facts: {error:?}"))?;
+            #[cfg(feature = "installed-resident-output")]
+            let neighbor = match neighbor {
+                Some(next) if recover_confirmed => {
                     use crate::conversation::{
                         HistoricalPageAssociationInspection::{HistoricalCandidate, Unresolved},
                         HistoricalPageAssociationUnresolved::BindingMissing,
                     };
                     use crate::storage::Uuid as StoredUuid;
 
-                    // The recovery branch has already handled acknowledged insertions.
-                    // Stock cannot insert here, so only an existing binding warrants a turn.
+                    // Only a native insertion can preserve a page between two
+                    // originals. A known ordinary neighbor need never be displayed.
                     match ledger.inspect_page_association(
                         conversation,
                         StoredUuid::from_bytes(*original.page().document.as_bytes()),
-                        StoredUuid::from_bytes(*next.as_bytes()),
+                        StoredUuid::from_bytes(*next.page().page.as_bytes()),
                     )? {
-                        HistoricalCandidate(_) => {}
-                        Unresolved(BindingMissing) => return Ok(Err(Outcome::Unavailable)),
+                        HistoricalCandidate(_) => Some(next),
+                        Unresolved(BindingMissing) if backend.requires_stock_append()? => {
+                            return Ok(Err(Outcome::Unavailable));
+                        }
+                        Unresolved(BindingMissing) if association.is_none() => {
+                            if backend.saved_neighbor_is_ordinary(&next)? {
+                                None
+                            } else {
+                                Some(next)
+                            }
+                        }
                         Unresolved(_) => return Ok(Err(Outcome::Unresolved)),
                     }
                 }
+                other => other,
+            };
+            let mut reuse = None;
+            if let Some(expected) = neighbor {
                 let observed = self.output_navigate(
                     health,
                     backend,
@@ -2857,14 +2883,6 @@ impl ResidentSourceOwner {
                     end,
                     before_effect,
                 )?;
-                let expected = ReaderFacts::new(
-                    PageKey {
-                        document: original.page().document,
-                        page: next,
-                    },
-                    original.order().to_vec(),
-                )
-                .map_err(|error| anyhow::anyhow!("target facts: {error:?}"))?;
                 exact(&observed, &expected)?;
                 let role = self.output_role(
                     health,
@@ -6091,6 +6109,17 @@ pub(crate) mod tests {
                 crate::storage::digest(png),
                 revision,
             )
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn saved_neighbor_is_ordinary(&self, facts: &ReaderFacts) -> Result<bool> {
+            use super::super::resident_output::development::NativeOutputBackend;
+            use std::os::unix::fs::MetadataExt;
+            let Some(root) = self.ordinary_source_fixture.as_ref() else {
+                return Ok(false);
+            };
+            let owner = std::fs::metadata(root)?;
+            NativeOutputBackend::saved_notebook_neighbor(root, (owner.uid(), owner.gid()), facts)
         }
 
         #[cfg(feature = "installed-resident-output")]
