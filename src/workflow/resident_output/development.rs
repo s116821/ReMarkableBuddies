@@ -793,15 +793,17 @@ impl NativeOutputBackend {
         owner: (u32, u32),
         neighbor: &ReaderFacts,
     ) -> Result<bool> {
-        // A Blank notebook page may not have a scene until the first stroke.
-        // Match the saved page ID and complete order to the live source before
-        // accepting an unwritten or ink-only neighbor. Never write to it.
+        // The caller checked the binding by ID. Preserve supported notes in
+        // place, including a user-typed heading that resembles a conversation.
         let saved = Self::saved_page_table(root, neighbor, owner)?;
         let content = crate::config::inspection::strict_json(&saved)?;
         Ok(content["fileType"] == "notebook"
             && source_page::ordinary_page(&content, neighbor, true)?
                 == Some(source_page::OrdinaryPage::Notebook)
-            && Self::stable_ink_only(&Self::scene_path(root, neighbor), owner, true, |_| Ok(true))?
+            && Self::stable_scene(&Self::scene_path(root, neighbor), owner, true, |bytes| {
+                Ok(crate::device::native_text::recognizes_ink_only(bytes)?
+                    || crate::retrieval::notebook::saved_render::supports_text_neighbor(bytes)?)
+            })?
             && saved == Self::saved_page_table(root, neighbor, owner)?)
     }
 
@@ -912,6 +914,17 @@ impl NativeOutputBackend {
         allow_missing: bool,
         corroborate: impl FnOnce(&[u8]) -> Result<bool>,
     ) -> Result<bool> {
+        Self::stable_scene(path, owner, allow_missing, |bytes| {
+            Ok(crate::device::native_text::recognizes_ink_only(bytes)? && corroborate(bytes)?)
+        })
+    }
+
+    fn stable_scene(
+        path: &Path,
+        owner: (u32, u32),
+        allow_missing: bool,
+        accepts: impl FnOnce(&[u8]) -> Result<bool>,
+    ) -> Result<bool> {
         let read = || match Self::read_native_asset(path, SCENE_LIMIT, owner, false) {
             Err(error)
                 if allow_missing
@@ -925,7 +938,7 @@ impl NativeOutputBackend {
         };
         let scene = read()?;
         if let Some(bytes) = &scene {
-            if !crate::device::native_text::recognizes_ink_only(bytes)? || !corroborate(bytes)? {
+            if !accepts(bytes)? {
                 return Ok(false);
             }
         }
@@ -3130,9 +3143,16 @@ mod tests {
             std::fs::write(&scene, ink)?;
             assert_eq!(read()?.2, crate::storage::digest(ink));
             assert!(ordinary()?);
-            let text = include_bytes!("../../../tests/fixtures/native-history/applied.rm");
+            let text = include_bytes!("../../../tests/fixtures/native-history/tagged-deleted.rm");
             std::fs::write(&scene, text)?;
-            assert!(!ordinary()?, "unbound text cannot prove ordinary ink");
+            assert!(ordinary()?, "a title alone never establishes ownership");
+            std::fs::write(&scene, &text[..text.len() - 1])?;
+            assert!(ordinary().is_err());
+            let mut invalid = text.to_vec();
+            // A complete block header with a malformed stroke payload.
+            invalid.extend_from_slice(&[1, 0, 0, 0, 0, 2, 2, 5, 0]);
+            std::fs::write(&scene, invalid)?;
+            assert!(ordinary().is_err());
             Ok(())
         })();
         std::fs::remove_dir_all(root)?;

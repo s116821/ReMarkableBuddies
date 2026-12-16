@@ -2697,7 +2697,9 @@ enum SubmissionFailure {
     StockAdjacentPage {
         reject_after_visit: bool,
     },
-    NativeInsertWithOrdinaryNeighbor,
+    NativeInsertWithOrdinaryNeighbor {
+        typed: bool,
+    },
     InterruptBeforeBinding {
         edited: bool,
     },
@@ -3167,7 +3169,14 @@ fn installed_reader_stock_adjacent_navigation_requires_a_binding_and_waits_for_s
             (true, swipe_only(false)),
             (false, swipe_only(false)),
             (true, swipe_only(true)),
-            (false, SubmissionFailure::NativeInsertWithOrdinaryNeighbor),
+            (
+                false,
+                SubmissionFailure::NativeInsertWithOrdinaryNeighbor { typed: false },
+            ),
+            (
+                false,
+                SubmissionFailure::NativeInsertWithOrdinaryNeighbor { typed: true },
+            ),
         ]
         .map(|(reuse, case)| (None, Submission::Reader, reuse, false, Some(case), None)),
         false,
@@ -3674,14 +3683,23 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::NotebookHeading(heading)) => Some(heading),
             Some(
                 SubmissionFailure::StockAssignedPage { .. }
-                | SubmissionFailure::NativeInsertWithOrdinaryNeighbor,
+                | SubmissionFailure::NativeInsertWithOrdinaryNeighbor { .. },
             ) => Some(NotebookHeading::SavedInk),
             _ => None,
         };
-        let insert_before_neighbor = matches!(
-            failure,
-            Some(SubmissionFailure::NativeInsertWithOrdinaryNeighbor)
-        );
+        let original_ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
+        let neighbor_scene = match failure {
+            Some(SubmissionFailure::NativeInsertWithOrdinaryNeighbor { typed }) => Some(if typed {
+                // An ordinary page can contain even the exact old heading.
+                include_bytes!("../../../../tests/fixtures/native-history/tagged-deleted.rm")
+                    .as_slice()
+            } else {
+                // Identical ink on two different page IDs.
+                original_ink.as_slice()
+            }),
+            _ => None,
+        };
+        let insert_before_neighbor = neighbor_scene.is_some();
         let stock_adjacent = upgraded_binding.is_some()
             || insert_before_neighbor
             || matches!(failure, Some(SubmissionFailure::StockAdjacentPage { .. }));
@@ -3786,7 +3804,7 @@ fn check_ordinary_submissions(
 
                 let root = base.join("stock-source");
                 test_unwritten_notebook_revision(&root, &source_facts)?;
-                let ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
+                let ink = original_ink;
                 let mut capture = render_saved_blank_page_rows(ink, 1872)?;
                 if matches!(heading, NotebookHeading::SavedInk) {
                     let clipped = render_saved_blank_page_rows(ink, 331)?;
@@ -3818,9 +3836,8 @@ fn check_ordinary_submissions(
                 let mut png = std::io::Cursor::new(Vec::new());
                 image::DynamicImage::ImageRgba8(capture)
                     .write_to(&mut png, image::ImageFormat::Png)?;
-                if insert_before_neighbor {
-                    // Both originals show the same ink but have distinct page IDs.
-                    std::fs::write(root.join(document.to_string()).join(format!("{buddy}.rm")), ink)?;
+                if let Some(neighbor) = neighbor_scene {
+                    std::fs::write(root.join(document.to_string()).join(format!("{buddy}.rm")), neighbor)?;
                 }
                 native.declare_displayed_writer_png(png.get_ref());
                 Ok(root)
@@ -5072,7 +5089,7 @@ fn check_ordinary_submissions(
         let conversation = was_classified
             .get()
             .context("source classification absent")?;
-        if insert_before_neighbor {
+        if let Some(neighbor) = neighbor_scene {
             assert_ne!(opened, buddy);
             let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
                 ledger.inspect_page_association(conversation, document, opened)?
@@ -5082,13 +5099,9 @@ fn check_ordinary_submissions(
             assert_eq!(binding.receipt().expected_order, [page, buddy]);
             assert_eq!(binding.receipt().observed_order, [page, opened, buddy]);
             let originals = base.join("stock-source").join(document.to_string());
-            for original in [page, buddy] {
+            for (original, expected) in [(page, original_ink.as_slice()), (buddy, neighbor)] {
                 let saved = std::fs::read(originals.join(format!("{original}.rm")))?;
-                assert_eq!(
-                    saved.as_slice(),
-                    include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm")
-                        .as_slice()
-                );
+                assert_eq!(saved.as_slice(), expected);
             }
             let target = remarkable_open_sdk::PageKey {
                 document: document_key,
