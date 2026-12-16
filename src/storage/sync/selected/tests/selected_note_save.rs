@@ -130,6 +130,9 @@ fn exercise_with_reviewed(
         .expect_err("Worker acceptance must invalidate the old pinned preference revision");
     assert_eq!(stale.to_string(), "preference progress selection changed");
     drop(pending);
+    if circled {
+        settle_fixture_document(&fixture, "unrelated setup capture")?;
+    }
     let (policy, token) = open_policy()?;
     let source = Uuid::new_v4();
     let target = Uuid::new_v4();
@@ -198,6 +201,15 @@ fn exercise_with_reviewed(
     let mut png = std::io::Cursor::new(Vec::new());
     pixels.write_to(&mut png, image::ImageFormat::Png)?;
     let png = png.into_inner();
+    let (policy, request_token) = if circled {
+        // An existing stock conversation is test setup. Let the Worker publish
+        // that earlier state before starting the new handwritten save.
+        drop(policy);
+        settle_fixture_document(&fixture, "existing stock binding")?;
+        open_policy()?
+    } else {
+        (policy, binding.selection().clone())
+    };
     let generate = |policy: &ReaderPreferences,
                     token: &SelectionToken,
                     operation: Uuid,
@@ -336,7 +348,7 @@ fn exercise_with_reviewed(
         Ok((publication.token, acknowledgment))
     };
     let operation = Uuid::new_v4();
-    let (draft_token, acknowledgment) = generate(&policy, binding.selection(), operation, false)?;
+    let (draft_token, acknowledgment) = generate(&policy, &request_token, operation, false)?;
     let ledger = Ledger::new(fixture_store.clone());
     let correlation = Uuid::new_v4();
     let effect = writer::stage(operation, "save-note-effect");
@@ -689,19 +701,43 @@ fn accept_fixture_preferences(fixture: &WriterFixture, pending: &ReaderPreferenc
         .selected_snapshot(preferences.scope(), MAX_ITEMS)?
         .context("fixture shared preferences absent")?
         .token;
+    accept_fixture_selection(fixture, &original, "preferences")?;
+    Ok(())
+}
+
+fn settle_fixture_document(fixture: &WriterFixture, setup: &str) -> Result<()> {
+    let snapshot = fixture
+        .correction
+        .a
+        .selected_snapshot(&fixture.scope, MAX_ITEMS)?
+        .context("fixture document absent before save")?;
+    if snapshot.transaction.mutation != SelectionMutation::Activate {
+        let started = Instant::now();
+        let steps = accept_fixture_selection(fixture, &snapshot.token, setup)?;
+        eprintln!(
+            "selected circled-save setup: {setup} settled in {steps} Worker steps ({:?})",
+            started.elapsed(),
+        );
+    }
+    Ok(())
+}
+
+fn accept_fixture_selection(
+    fixture: &WriterFixture,
+    original: &SelectionToken,
+    setup: &str,
+) -> Result<usize> {
+    let store = &fixture.correction.a;
     let mut events = store.selected_winner_events();
     let mut worker = fixture.correction.engine(store);
-    for _ in 0..24 {
+    for steps in 1..=24 {
         worker.step()?;
         while let Ok(event) = events.try_recv() {
-            if event.previous == original {
-                assert!(
-                    event.original_won,
-                    "fixture preferences lost their own slot"
-                );
-                return Ok(());
+            if &event.previous == original {
+                ensure!(event.original_won, "fixture {setup} lost its own slot");
+                return Ok(steps);
             }
         }
     }
-    anyhow::bail!("the shared Worker did not accept the fixture preferences");
+    anyhow::bail!("the shared Worker did not accept fixture {setup}");
 }
