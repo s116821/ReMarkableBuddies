@@ -1,22 +1,23 @@
+use super::super::{
+    tests::staged_question_scene, Keyboard, Notebook, SceneEvents, Selection, StockCursor,
+    StockOutputTarget, StockWrite, SAVE_BUDGET,
+};
 use super::{
     digest, format_answer_after_question, format_question, native_text, read_revision_at,
-    return_question_position, Result, Uuid,
+    return_question_position, stock_observation, EditAction, Result, TypedReadback,
+    TypedReplyDelivery, Uuid,
 };
+use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
 use std::{
     fs,
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    time::Instant,
 };
 
-#[test]
-fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<()> {
-    use super::super::{
-        tests::staged_question_scene, Keyboard, Notebook, SceneEvents, Selection, StockCursor,
-        StockOutputTarget, StockWrite, SAVE_BUDGET,
-    };
-    use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
-    use std::time::Instant;
-
+fn with_saved_page(
+    test: impl FnOnce(&StockOutputTarget<'_>, &dyn Fn(&[u8]) -> Result<StockWrite>) -> Result<()>,
+) -> Result<()> {
     let id = || PageUuid::parse(&Uuid::new_v4().to_string()).unwrap();
     let key = PageKey {
         document: id(),
@@ -45,6 +46,32 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
             baseline: None,
             inserted: true,
         };
+        test(&target, &|scene| {
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?
+                .write_all(scene)?;
+            Ok(StockWrite {
+                keyboard: Keyboard::try_new(true, true)?,
+                watch: SceneEvents::new(path.clone())?,
+                path: path.clone(),
+                scene_owner: (metadata.uid(), metadata.gid()),
+                cursor: StockCursor::Body,
+                heading: None,
+                before_paragraphs: 2,
+            })
+        })
+    })();
+    fs::remove_dir_all(root)?;
+    result
+}
+
+#[test]
+fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<()> {
+    with_saved_page(|target, save| {
         let binding = Uuid::new_v4();
         let title = crate::conversation_layout::CONVERSATION_TITLE;
         let notice = format!(
@@ -55,24 +82,8 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
         for history in ["", notice.as_str()] {
             let text = format!("{title}\n\n{history}");
             let scene = staged_question_scene(&text);
-            fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&path)?
-                .write_all(&scene)?;
-            let mut output = StockWrite {
-                keyboard: Keyboard::try_new(true, true)?,
-                watch: SceneEvents::new(path.clone())?,
-                path: path.clone(),
-                scene_owner: (metadata.uid(), metadata.gid()),
-                cursor: StockCursor::Body,
-                heading: None,
-                before_paragraphs: 2,
-            };
-            let baseline = output.wait_for_draft_baseline(
-                &target,
+            let baseline = save(&scene)?.wait_for_draft_baseline(
+                target,
                 binding,
                 None,
                 &text,
@@ -86,7 +97,7 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
                 .is_none());
             let draft = "  Explain this\n\n";
             let edited = staged_question_scene(&format!("{title}\n\n{draft}{history}"));
-            let current = super::stock_observation(&opened, digest(&edited))?;
+            let current = stock_observation(target.opened, digest(&edited))?;
             assert_eq!(
                 baseline.draft(binding, &current, &edited)?.as_deref(),
                 Some(draft)
@@ -94,9 +105,95 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
             assert!(baseline.draft(Uuid::new_v4(), &current, &edited)?.is_none());
         }
         Ok(())
-    })();
-    fs::remove_dir_all(root)?;
-    result
+    })
+}
+
+#[test]
+fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Result<()> {
+    use crate::{conversation_feedback, conversation_layout};
+    with_saved_page(|target, save| {
+        let title = conversation_layout::CONVERSATION_TITLE;
+        let binding = Uuid::new_v4();
+        let draft = super::format_exchange(
+            "Note",
+            conversation_layout::writer_draft_text("# One\n\nInk", None)?,
+        );
+        let first = format!("{title}\n\n{draft}");
+        let initial = staged_question_scene(&first);
+        let writer = save(&initial)?.wait_for_draft_baseline(
+            target,
+            binding,
+            None,
+            &first,
+            Instant::now() + SAVE_BUDGET,
+            &mut || Ok(()),
+        )?;
+        let reused = StockOutputTarget {
+            notebook: target.notebook,
+            opened: target.opened,
+            baseline: Some(&initial),
+            inserted: false,
+        };
+        for (request, notice, delivery) in [
+            (
+                "save that note",
+                "Saved to your configured note destination.",
+                TypedReplyDelivery::Confirmed,
+            ),
+            (
+                "revise",
+                conversation_feedback::SAVED_DRAFT_NOTICE,
+                TypedReplyDelivery::AwaitingPage,
+            ),
+            (
+                "why?",
+                conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+                TypedReplyDelivery::AwaitingPage,
+            ),
+        ] {
+            let typed = staged_question_scene(&format!("{title}\n\n{request}\n{draft}"));
+            let current = stock_observation(target.opened, digest(&typed))?;
+            assert_eq!(
+                writer.draft(binding, &current, &typed)?,
+                Some(format!("{request}\n"))
+            );
+
+            let question = format_question(request);
+            let partial = staged_question_scene(&format!("{title}\n\n{question}{draft}"));
+            let (seal, page) = save(&partial)?
+                .observe_text(&reused, Some(&writer.page), &question)?
+                .expect("saved question above the Writer draft");
+            assert!(TypedReadback::foreground(
+                EditAction::PresentUser,
+                target.opened,
+                &seal,
+                page
+            )?
+            .into_baseline(delivery, binding)
+            .is_none());
+
+            let prefix = format!("{question}{}", format_answer_after_question(notice));
+            let saved = staged_question_scene(&format!("{title}\n\n{prefix}{draft}"));
+            let (seal, page) = save(&saved)?
+                .observe_text(&reused, Some(&writer.page), &prefix)?
+                .expect("complete saved notice above the Writer draft");
+            assert_eq!(seal, digest(&saved));
+            let feedback =
+                TypedReadback::foreground(EditAction::PresentFeedback, target.opened, &seal, page)?;
+            assert!(matches!(feedback, TypedReadback::Feedback(..)));
+            let baseline = feedback
+                .into_baseline(delivery, binding)
+                .expect("verified feedback remains editable");
+            assert_eq!(baseline.observation.evidence_procedure, super::PROCEDURE);
+            let next = staged_question_scene(&format!("{title}\n\nwhy?\n{prefix}{draft}"));
+            let current = stock_observation(target.opened, digest(&next))?;
+            assert_eq!(
+                baseline.draft(binding, &current, &next)?.as_deref(),
+                Some("why?\n")
+            );
+        }
+        Ok(())
+    })
 }
 
 #[test]
