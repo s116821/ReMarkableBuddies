@@ -85,22 +85,17 @@ impl<M: LLMEngine> Orchestrator<M> {
             let _run = crate::measurement::Run::new();
             // Listen for the next hold as soon as the last key is released. The
             // previous answer can still be confirmed while another page is open.
-            let mut saving = self.stock_reply_save.take();
             let released = self.workflow.wait_for_stock_reader(true, || {
-                if let Some(save) = saving.as_mut() {
-                    match save.confirm(&notebook, &self.ledger, |session| {
-                        notebook.check_session(session)
-                    }) {
-                        Ok(None) => return,
-                        Ok(Some(baseline)) => self.stock_typed_baseline = Some(baseline),
-                        Err(err) => log::warn!("Stock answer save unconfirmed: {err:#}"),
-                    }
-                    saving = None;
+                if let Some(baseline) =
+                    self.stock_reply_saves
+                        .progress(&notebook, &self.ledger, |session| {
+                            notebook.check_session(session)
+                        })
+                {
+                    // A newer title, Writer draft or notice owns its own baseline.
+                    self.stock_typed_baseline.get_or_insert(baseline);
                 }
             })?;
-            // A newer request owns the editor. An unconfirmed write remains
-            // in reconciliation and must never cause another keyboard attempt.
-            drop(saving);
             let deadline = released.released_at + Duration::from_secs(90);
             let result = match released.gesture {
                 ResidentGesture::Reader => {
@@ -1041,7 +1036,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &text,
             before.as_deref(),
         )?;
-        self.stock_reply_save = Some(output.submitted(
+        self.stock_reply_saves.track(output.submitted(
             &target,
             previous,
             expected,
@@ -1994,7 +1989,47 @@ fn submitted_observation(opened: &Selection, revision: String) -> Result<SourceO
     Ok(observation)
 }
 
-pub(super) struct StockReplySave {
+/// Keep the current write and one overlapping save. A gesture alone never
+/// retires a watch. Only the newest submission can establish a draft baseline.
+/// Earlier unconfirmed writes stay in the ledger for reconciliation.
+#[derive(Default)]
+pub(super) struct StockReplySaves {
+    current: Option<Box<StockReplySave>>,
+    previous: Option<Box<StockReplySave>>,
+}
+
+impl StockReplySaves {
+    fn track(&mut self, save: StockReplySave) {
+        if let Some(older) = self.current.replace(Box::new(save)) {
+            self.previous = Some(older);
+        }
+    }
+
+    fn progress(
+        &mut self,
+        notebook: &Notebook,
+        ledger: &Ledger,
+        check_session: impl Fn(&str) -> Result<()>,
+    ) -> Option<StockTypedBaseline> {
+        let poll = |slot: &mut Option<Box<StockReplySave>>| {
+            let result = slot.as_mut()?.confirm(notebook, ledger, &check_session);
+            let baseline = match result {
+                Ok(None) => return None,
+                Ok(done) => done,
+                Err(error) => {
+                    log::warn!("Stock answer save unconfirmed: {error:#}");
+                    None
+                }
+            };
+            *slot = None;
+            baseline
+        };
+        let _ = poll(&mut self.previous);
+        poll(&mut self.current)
+    }
+}
+
+struct StockReplySave {
     scene: StockScene,
     opened: Selection,
     baseline: Option<String>,
@@ -3806,40 +3841,46 @@ ANSWER: Deferred"#;
                     inserted: false,
                 };
                 output.scene.before_paragraphs = position.1;
-                let mut save = output.submitted(
+                let mut saves = StockReplySaves::default();
+                saves.track(output.submitted(
                     &returning,
                     Some(previous),
                     tail,
                     claim.pending,
                     bound.binding_revision(),
                     stored.clone(),
-                );
+                ));
                 foreground(other_document)?;
                 let session = |value: &str| {
                     ensure!(value == selected.session, "unexpected render session");
                     Ok(())
                 };
-                assert!(save.confirm(&notebook, &reopened, session)?.is_none());
+                assert!(saves.progress(&notebook, &reopened, session).is_none());
                 let full = staged_question_scene(&format!("{prefix}\nA: 4\n"));
                 fs::write(&other_path, &full)?;
-                assert!(save
-                    .confirm(&notebook, &reopened, |_| panic!("B woke A"))?
+                assert!(saves
+                    .progress(&notebook, &reopened, |_| panic!("B woke A"))
                     .is_none());
                 fs::write(
                     &scene_path,
                     staged_question_scene(&format!("{prefix}\nA: ")),
                 )?;
-                assert!(save.confirm(&notebook, &reopened, session)?.is_none());
+                assert!(saves.progress(&notebook, &reopened, session).is_none());
+                assert!(saves.current.is_some());
                 let replacement = path.join(document.to_string()).join("next.tmp");
                 fs::write(&replacement, &full)?;
                 fs::rename(replacement, &scene_path)?;
-                let baseline = save
-                    .confirm(&notebook, &reopened, session)?
+                let baseline = saves
+                    .progress(&notebook, &reopened, session)
                     .context("late save missing")?;
                 assert_eq!(baseline.observation.document, document);
                 assert_eq!(baseline.observation.content_revision, Some(digest(&full)));
                 assert_eq!(baseline.page, native_text::read(&full)?);
-                assert!(save.confirm(&notebook, &reopened, session)?.is_none());
+                assert!(saves.current.is_none());
+                fs::write(&scene_path, &full)?;
+                assert!(saves
+                    .progress(&notebook, &reopened, |_| panic!("duplicate confirmation"))
+                    .is_none());
                 assert_eq!(notebook.saved_selection(opened.session.clone())?, other);
                 assert_eq!(fs::read(&other_path)?, full);
                 let saved = reopened

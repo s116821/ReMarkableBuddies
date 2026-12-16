@@ -270,7 +270,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 Ok(())
             },
         )?;
-        self.stock_reply_save = Some(output.submitted(
+        self.stock_reply_saves.track(output.submitted(
             &target,
             Some(previous),
             tail,
