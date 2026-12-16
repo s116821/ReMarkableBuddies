@@ -118,13 +118,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             );
             require_target(&mut self.workflow, notebook, &source, &mut input)?;
             if let (true, Some(scene)) = (reader_enabled, scene.as_deref()) {
-                self.resume_stock_typed_answer(
+                self.resume_stock_reader_answer(
                     notebook, &source, scene, &current, &mut input, deadline,
                 )?;
             }
             return Ok(());
         }
-        let (opened, layout) = open_blank_with_output(
+        let (mut opened, layout) = open_blank_with_output(
             stock_adjacent_binding(&self.ledger, &source)?.is_none(),
             input,
             |input| {
@@ -145,10 +145,20 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
         )?;
         let Some((mut output, text)) = layout else {
-            ensure!(
-                opened.insertion.is_none(),
-                "Unexpected blank conversation insertion"
-            );
+            let binding = opened
+                .existing_binding
+                .as_ref()
+                .context("Expected the existing stock conversation")?;
+            if let (true, Some(scene)) = (reader_enabled, opened.initial_scene.as_deref()) {
+                self.resume_stock_reader_answer(
+                    notebook,
+                    &opened.selection,
+                    scene,
+                    binding,
+                    &mut opened.input,
+                    deadline,
+                )?;
+            }
             return Ok(());
         };
         let insertion = opened
@@ -612,24 +622,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             Uuid::new_v4(),
             expected_root,
             question.clone(),
-            vec![ImageUse {
-                id: source_id,
-                conversation,
-                turn: question.id,
-                image: media,
-                observation: source_observation,
-                stock_page_order: None,
-                width: 1404,
-                height: 1872,
-                purpose: "reader-saved-source".into(),
-                ordinal: 0,
-                parent: None,
-                parent_dimensions: None,
-                crop: None,
-                transform: [1.0 / 1404.0, 0.0, 0.0, 1.0 / 1872.0, 0.0, 0.0],
-                target: None,
-                captured_ms: question.created_ms,
-            }],
+            vec![stock_reader_capture(
+                &question,
+                source_id,
+                media,
+                source_observation,
+            )],
         )?;
         let stored = self
             .ledger
@@ -1293,6 +1291,32 @@ fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, 
             Ok(marked @ BoundAnalysis::MarkedOnly { .. }) => Ok((marked, None)),
             _ => Err(error),
         },
+    }
+}
+
+fn stock_reader_capture(
+    question: &Turn,
+    id: Uuid,
+    image: Media,
+    observation: SourceObservation,
+) -> ImageUse {
+    ImageUse {
+        id,
+        conversation: question.conversation,
+        turn: question.id,
+        image,
+        observation,
+        stock_page_order: None,
+        width: 1404,
+        height: 1872,
+        purpose: "reader-saved-source".into(),
+        ordinal: 0,
+        parent: None,
+        parent_dimensions: None,
+        crop: None,
+        transform: [1.0 / 1404.0, 0.0, 0.0, 1.0 / 1872.0, 0.0, 0.0],
+        target: None,
+        captured_ms: question.created_ms,
     }
 }
 
@@ -2220,24 +2244,7 @@ mod tests {
                 None,
             )?;
             user.sources.push(source_id);
-            let capture = ImageUse {
-                id: source_id,
-                conversation,
-                turn: user.id,
-                image: original.clone(),
-                observation: source.clone(),
-                stock_page_order: None,
-                width: 1404,
-                height: 1872,
-                purpose: "reader-saved-source".into(),
-                ordinal: 0,
-                parent: None,
-                parent_dimensions: None,
-                crop: None,
-                transform: [1.0 / 1404.0, 0.0, 0.0, 1.0 / 1872.0, 0.0, 0.0],
-                target: None,
-                captured_ms: user.created_ms,
-            };
+            let capture = stock_reader_capture(&user, source_id, original.clone(), source.clone());
             ledger.append(Uuid::new_v4(), root()?, user.clone(), vec![capture])?;
             let saved = ledger
                 .store()
@@ -3399,13 +3406,19 @@ ANSWER: Deferred"#;
 
     #[test]
     fn leaving_before_stock_answer_input_keeps_one_presentable_reply_on_reopen() -> Result<()> {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_luma8(1404, 1872).write_to(&mut png, image::ImageFormat::Png)?;
         for (question_saved, answer_pending) in [(true, false), (false, false), (true, true)] {
-            stock_deferral_after_departure(question_saved, answer_pending)?;
+            stock_deferral_after_departure(question_saved, answer_pending, png.get_ref())?;
         }
         Ok(())
     }
 
-    fn stock_deferral_after_departure(question_saved: bool, answer_pending: bool) -> Result<()> {
+    fn stock_deferral_after_departure(
+        question_saved: bool,
+        answer_pending: bool,
+        png: &[u8],
+    ) -> Result<()> {
         use serde_json::json;
         use std::{fs, os::unix::fs::MetadataExt as _};
 
@@ -3421,6 +3434,11 @@ ANSWER: Deferred"#;
             let mut receipt: BindingReceipt =
                 serde_json::from_slice(include_bytes!("../../../tests/fixtures/binding-v1.json"))?;
             receipt.evidence_origin = PROCEDURE.into();
+            receipt.source.capability_revision = PROCEDURE.into();
+            receipt.source.evidence_procedure = PROCEDURE.into();
+            receipt.source.content_revision = Some(digest(b"original handwriting"));
+            receipt.source.order_revision =
+                Some(digest(&serde_json::to_vec(&receipt.expected_order)?));
             let (conversation, document, page) = (
                 receipt.conversation,
                 receipt.observed_document,
@@ -3439,9 +3457,26 @@ ANSWER: Deferred"#;
                 stock_binding(&ledger, document, page)?.context("fixture binding missing")?;
             let exchange = Uuid::new_v4();
             let append = |role, outcome, text: &str| -> Result<Turn> {
-                let turn = turn(conversation, exchange, role, outcome, Some(text.into()))?;
+                let mut turn = turn(conversation, exchange, role, outcome, Some(text.into()))?;
                 let id = turn.id;
-                ledger.append(Uuid::new_v4(), root()?, turn, vec![])?;
+                let mut images = Vec::new();
+                if turn.role == Role::User {
+                    let media = Media {
+                        sha256: digest(png),
+                        bytes: png.len() as u64,
+                        media_type: "image/png".into(),
+                    };
+                    ledger.stage_image(&media, png)?;
+                    let source_id = Uuid::new_v4();
+                    turn.sources.push(source_id);
+                    images.push(stock_reader_capture(
+                        &turn,
+                        source_id,
+                        media,
+                        binding.receipt().source.clone(),
+                    ));
+                }
+                ledger.append(Uuid::new_v4(), root()?, turn, images)?;
                 let record = ledger
                     .store()
                     .value(Namespace::Conversation, id)?
@@ -3451,7 +3486,9 @@ ANSWER: Deferred"#;
                 };
                 Ok(stored)
             };
-            let question = append(Role::User, Outcome::Interpreted, "24 / 6")?;
+            let prompt = "What is the answer to this?";
+            let about = "About: 24 / 6";
+            let question = append(Role::User, Outcome::Interpreted, prompt)?;
             let question_revision = ledger
                 .store()
                 .value(Namespace::Conversation, question.id)?
@@ -3460,8 +3497,10 @@ ANSWER: Deferred"#;
             let prefix = unified_stock_reader_text(
                 true,
                 ResidentOutputText::ReaderQuestion {
-                    question: "24 / 6",
-                    about: None,
+                    question: prompt,
+                    about: Some(crate::workflow::resident_output::ReaderAbout::PreparedLine(
+                        about,
+                    )),
                 },
                 str::is_ascii,
             );
@@ -3523,7 +3562,8 @@ ANSWER: Deferred"#;
             // A matching prefix on B cannot supply A's evidence.
             fs::write(&other_path, &scene)?;
 
-            let answer = append(Role::Assistant, Outcome::Generated, "4")?;
+            let stored = Workflow::with_source_description("4".into(), Some(about));
+            let answer = append(Role::Assistant, Outcome::Generated, &stored)?;
             if answer_pending {
                 let mut pending = answer.clone();
                 pending.outcome = Outcome::ReconcileRequired;
@@ -3574,7 +3614,7 @@ ANSWER: Deferred"#;
             assert_eq!(user.id, question.id);
             assert_eq!(
                 (reply.id, reply.exchange, reply.text.as_deref()),
-                (answer.id, exchange, Some("4"))
+                (answer.id, exchange, Some(stored.as_str()))
             );
             let outcome = if answer_pending {
                 Outcome::ReconcileRequired
@@ -3593,6 +3633,29 @@ ANSWER: Deferred"#;
                 }
             };
             assert_eq!(reply.outcome, outcome);
+            let binding = stock_binding(&reopened, document, page)?.context("lost binding")?;
+            let returned = reopened.unwritten_reader_reply(&binding, &digest(&scene))?;
+            if question_saved && !answer_pending {
+                let returned = returned.context("saved handwritten reply missing on return")?;
+                let (label, body) = returned.display_parts()?;
+                assert_eq!((label, body), (Some(about), "4"));
+                let previous = native_text::read(&scene)?;
+                let position =
+                    typed::return_question_position(&previous, &returned.question, label)?;
+                assert_eq!(position, (prefix.len(), 4));
+                assert!(
+                    typed::return_question_position(&previous, prompt, Some("About: wrong"))
+                        .is_err()
+                );
+                let claim = reopened.claim_unwritten_reader_reply(returned)?;
+                let bound = stock_binding(&reopened, document, page)?.context("lost binding")?;
+                assert!(reopened
+                    .unwritten_reader_reply(&bound, &digest(&scene))?
+                    .is_none());
+                assert!(claim.pending.acknowledgment.records.contains(&answer.id));
+            } else {
+                assert!(returned.is_none());
+            }
             Ok(())
         })();
         let cleanup = std::fs::remove_dir_all(path);

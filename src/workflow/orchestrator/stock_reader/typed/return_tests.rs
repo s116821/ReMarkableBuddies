@@ -223,11 +223,15 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     };
     let original = scene(&format!("{prefix}{history}"));
     let previous = native_text::read(&original)?;
-    let (cursor, before_paragraphs) = return_question_position(&previous, question)?;
+    let (cursor, before_paragraphs) = return_question_position(&previous, question, None)?;
     assert_eq!(cursor, prefix.len());
     assert_eq!(before_paragraphs, 3);
-    assert!(return_question_position(&previous, "What is 24 / 6?").is_err());
-    assert!(return_question_position(&previous, "Double that").is_err());
+    assert_eq!(
+        return_question_position(&previous, question, Some("About: omitted"))?,
+        (cursor, before_paragraphs)
+    );
+    assert!(return_question_position(&previous, "What is 24 / 6?", None).is_err());
+    assert!(return_question_position(&previous, "Double that", None).is_err());
 
     let directory = std::env::temp_dir().join(format!("stock-typed-return-{}", Uuid::new_v4()));
     fs::DirBuilder::new().mode(0o700).create(&directory)?;
