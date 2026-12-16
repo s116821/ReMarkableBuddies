@@ -3126,6 +3126,7 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
     let document = fixture.correction.document;
     let source = Uuid::new_v4();
     let answer = Uuid::new_v4();
+    let neighbor = Uuid::new_v4();
     let scene = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
     let png = {
         let pixels =
@@ -3140,7 +3141,7 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
         session: "fixture-stock-writer-session".into(),
         visit: "fixture-stock-writer-visit".into(),
         content_revision: Some(digest(scene)),
-        order_revision: Some(digest(&serde_json::to_vec(&[source])?)),
+        order_revision: Some(digest(&serde_json::to_vec(&[source, neighbor])?)),
         capability_revision: PROCEDURE.into(),
         evidence_procedure: PROCEDURE.into(),
     };
@@ -3153,8 +3154,8 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
         intended_target: Some(answer),
         observed_document: document,
         observed_page: answer,
-        expected_order: vec![source],
-        observed_order: vec![source, answer],
+        expected_order: vec![source, neighbor],
+        observed_order: vec![source, answer, neighbor],
         persisted_revision: "stock-writer-fixture".into(),
         observed_ms: 3,
         evidence_origin: PROCEDURE.into(),
@@ -3179,7 +3180,7 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
         .collect();
     let moved = added_pages.into_iter().chain([source, answer]).collect();
     let mut expected_notes = 0;
-    for (order, page) in [(vec![source, answer], 1), (grown, 1), (moved, 17)] {
+    for (order, page) in [(vec![source, answer, neighbor], 1), (grown, 1), (moved, 17)] {
         let facts = ReaderFacts::new(
             PageKey {
                 document: sdk(document),

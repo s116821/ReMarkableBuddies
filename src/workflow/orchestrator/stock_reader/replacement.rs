@@ -2,7 +2,7 @@ use super::*;
 use crate::device::stock_notebook::retained_operation;
 use remarkable_open_sdk::native_adapter::ReaderFacts;
 
-/// Walk only the local appends for this source. An absent journal means the
+/// Walk only the local insertions for this source. An absent journal means the
 /// next insertion is fresh. An unacknowledged journal can never be replayed.
 pub(super) fn ordinary_predecessor(
     ledger: &Ledger,
@@ -29,17 +29,13 @@ pub(super) fn deleted_target(
     let document = Uuid::from_bytes(*source.page().document.as_bytes());
     let page = Uuid::from_bytes(*source.page().page.as_bytes());
     let target = receipt.observed_page;
+    Ledger::validate_binding_receipt(receipt)?;
     ensure!(
         receipt.evidence_origin == PROCEDURE
             && receipt.acquisition == BindingAcquisition::Inserted
             && receipt.source.document == document
             && receipt.observed_document == document
             && receipt.source.page == page
-            && receipt.expected_order.last() == Some(&page)
-            && receipt
-                .observed_order
-                .strip_prefix(receipt.expected_order.as_slice())
-                == Some(&[target])
             && !source
                 .order()
                 .iter()
@@ -48,6 +44,35 @@ pub(super) fn deleted_target(
         "deletion of the previously bound stock page is unconfirmed"
     );
     Ok(target)
+}
+
+#[cfg(test)]
+#[test]
+fn deleted_middle_conversation_requires_the_original_successor_to_be_preserved() -> Result<()> {
+    use remarkable_open_sdk::{PageKey, Uuid as PageUuid};
+
+    let mut receipt: BindingReceipt =
+        serde_json::from_slice(include_bytes!("../../../../tests/fixtures/binding-v1.json"))?;
+    receipt.evidence_origin = PROCEDURE.into();
+    receipt.source.evidence_procedure = PROCEDURE.into();
+    let sdk = |id: Uuid| PageUuid::parse(&id.to_string()).unwrap();
+    let source = ReaderFacts::new(
+        PageKey {
+            document: sdk(receipt.source.document),
+            page: sdk(receipt.source.page),
+        },
+        receipt.expected_order.iter().copied().map(sdk).collect(),
+    )
+    .map_err(|error| anyhow::anyhow!("invalid original order: {error:?}"))?;
+    let target = receipt.observed_page;
+    assert_eq!(
+        deleted_target(&source, &receipt, |id| Ok(id == target))?,
+        target
+    );
+    assert!(deleted_target(&source, &receipt, |_| Ok(false)).is_err());
+    receipt.observed_order.swap(1, 2);
+    assert!(deleted_target(&source, &receipt, |_| Ok(true)).is_err());
+    Ok(())
 }
 
 #[cfg(test)]

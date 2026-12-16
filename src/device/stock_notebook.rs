@@ -374,18 +374,30 @@ pub(crate) fn live_successor(
     if current == source {
         return Ok(None);
     }
-    let Some([added]) = current.order().strip_prefix(source.order()) else {
-        anyhow::bail!("live notebook order changed ambiguously");
-    };
+    let index = source
+        .order()
+        .iter()
+        .position(|id| *id == source.page().page)
+        .context("source page missing from notebook order")?
+        + 1;
+    let before = source.order();
+    let after = current.order();
+    ensure!(
+        after.len() == before.len() + 1
+            && after[..index] == before[..index]
+            && after[index + 1..] == before[index..],
+        "live notebook order changed ambiguously"
+    );
+    let added = after[index];
     let selected = current.page();
     ensure!(
         selected.document == source.page().document
-            && source.order().last() == Some(&source.page().page)
+            && !before.contains(&added)
             && added.as_bytes() != &[0; 16]
-            && [source.page().page, *added].contains(&selected.page),
+            && [source.page().page, added].contains(&selected.page),
         "live source or adjacent page changed"
     );
-    Ok(Some((*added, selected.page == *added)))
+    Ok(Some((added, selected.page == added)))
 }
 
 struct Swipe {
@@ -530,6 +542,33 @@ mod tests {
             Some(claim.source.operation)
         );
         Ok(())
+    }
+
+    #[test]
+    fn middle_insertion_preserves_both_sides_and_requires_new_identity() {
+        let id = |n| SdkUuid::parse(&Uuid::from_u128(n).to_string()).unwrap();
+        let (document, source, target, other, first) = (id(1), id(2), id(3), id(4), id(5));
+        let facts = |page, order| ReaderFacts::new(PageKey { document, page }, order).unwrap();
+        let original = facts(source, vec![first, source, other]);
+        let inserted = vec![first, source, target, other];
+        assert_eq!(
+            live_successor(&original, &facts(target, inserted.clone())).unwrap(),
+            Some((target, true))
+        );
+        assert_eq!(
+            live_successor(&original, &facts(source, inserted)).unwrap(),
+            Some((target, false))
+        );
+        assert!(live_successor(
+            &original,
+            &facts(target, vec![first, source, other, target])
+        )
+        .is_err());
+        assert!(live_successor(
+            &original,
+            &facts(target, vec![other, source, target, first])
+        )
+        .is_err());
     }
 
     #[test]
