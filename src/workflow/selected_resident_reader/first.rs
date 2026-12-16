@@ -54,7 +54,7 @@ pub(in crate::workflow) fn open_using(
     let [catalog, preference] = policy.gates();
     let gates = [reader, catalog, preference];
     let store_owner = reader.writer_store();
-    let history = if backend.uses_stock_notebook_navigation()? {
+    let history = if backend.requires_stock_append()? {
         let mut reads = policy.reads(ReaderPhase::Acquisition)?;
         SelectedAdmission::with_gates(&gates, |store| {
             let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;

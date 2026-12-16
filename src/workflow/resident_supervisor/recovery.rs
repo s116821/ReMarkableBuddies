@@ -35,6 +35,8 @@ struct ApprovedOutput {
     firmware: &'static str,
     native_profile_sha256: &'static str,
     adapter_sha256: &'static str,
+    #[cfg(feature = "installed-resident-output")]
+    supports_insert_after: bool,
 }
 
 // The shipped RM2 output approval binds the firmware to both native artifacts.
@@ -46,6 +48,8 @@ const PACKAGED_OUTPUT: ApprovedOutput = ApprovedOutput {
     firmware: "3.28.0.172",
     native_profile_sha256: "f49f297717cc09cf21fad47e52d47a4faad0c84f4fed4f98ca69ddb41b96b146",
     adapter_sha256: "8fc60498eb404f5a833d4b4ec4c99b76080f146012c76eb1ea7cb55d44b2b62c",
+    #[cfg(feature = "installed-resident-output")]
+    supports_insert_after: true,
 };
 
 struct Layout {

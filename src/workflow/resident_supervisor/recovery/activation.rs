@@ -140,6 +140,8 @@ impl FixtureRecoveryProfile {
 pub struct InstalledOutput {
     profile: Pinned,
     firmware: String,
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) supports_insert_after: bool,
     digest: [u8; 32],
     native_profile: [u8; 32],
     adapter: [u8; 32],
@@ -272,6 +274,8 @@ impl InstalledReaderSelection {
         Ok(Some(InstalledOutput {
             profile,
             firmware,
+            #[cfg(feature = "installed-resident-output")]
+            supports_insert_after: PACKAGED_OUTPUT.supports_insert_after,
             digest: self.digest,
             native_profile: installation.profile.native_profile_sha256,
             adapter: installation.profile.adapter_sha256,

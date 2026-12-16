@@ -2226,6 +2226,7 @@ struct PageFirstModel {
     title_save: Option<TitleSave>,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
+    preserved_neighbor: Option<ConversationId>,
     switch_notebook: Option<NotebookSwitch>,
     source_digest: Rc<RefCell<Option<String>>>,
     first: bool,
@@ -2363,7 +2364,12 @@ impl crate::LLMEngine for PageFirstModel {
             // The old router-first order reaches this gate before the marker.
             let opened = std::fs::read_to_string(&self.observed_open_page)
                 .context("provider reached before a Buddy page was observed")?;
-            assert!(ConversationId::parse_str(&opened).is_ok());
+            let opened = ConversationId::parse_str(&opened)?;
+            assert_ne!(
+                Some(opened),
+                self.preserved_neighbor,
+                "provider reached on the ordinary neighbor"
+            );
             if self.inner.steps.get() == 0 {
                 let digest = crate::storage::digest(&STANDARD.decode(&self.inner.images[0])?);
                 assert_eq!(
@@ -2691,6 +2697,7 @@ enum SubmissionFailure {
     StockAdjacentPage {
         reject_after_visit: bool,
     },
+    NativeInsertWithOrdinaryNeighbor,
     InterruptBeforeBinding {
         edited: bool,
     },
@@ -3153,17 +3160,16 @@ fn installed_reader_reopens_a_verified_conversation_after_an_adapter_update() ->
 #[test]
 fn installed_reader_stock_adjacent_navigation_requires_a_binding_and_waits_for_selection(
 ) -> Result<()> {
+    let swipe_only =
+        |reject_after_visit| SubmissionFailure::StockAdjacentPage { reject_after_visit };
     check_ordinary_submissions(
-        [(true, false), (false, false), (true, true)].map(|(reuse, reject_after_visit)| {
-            (
-                None,
-                Submission::Reader,
-                reuse,
-                false,
-                Some(SubmissionFailure::StockAdjacentPage { reject_after_visit }),
-                None,
-            )
-        }),
+        [
+            (true, swipe_only(false)),
+            (false, swipe_only(false)),
+            (true, swipe_only(true)),
+            (false, SubmissionFailure::NativeInsertWithOrdinaryNeighbor),
+        ]
+        .map(|(reuse, case)| (None, Submission::Reader, reuse, false, Some(case), None)),
         false,
         None,
     )
@@ -3379,7 +3385,6 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 None,
                 None,
             ),
-            (None, Submission::Reader, false, false, None, None),
             (None, Submission::Reader, true, false, None, None),
             (
                 None,
@@ -3670,7 +3675,12 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::StockAssignedPage { .. }) => Some(NotebookHeading::SavedInk),
             _ => None,
         };
+        let insert_before_neighbor = matches!(
+            failure,
+            Some(SubmissionFailure::NativeInsertWithOrdinaryNeighbor)
+        );
         let stock_adjacent = upgraded_binding.is_some()
+            || insert_before_neighbor
             || matches!(failure, Some(SubmissionFailure::StockAdjacentPage { .. }));
         let reject_stock_neighbor = matches!(
             failure,
@@ -4205,8 +4215,9 @@ fn check_ordinary_submissions(
             }),
             stock_content_after_append,
             stock_navigation: stock_navigation.clone(),
+            native_insert_with_swipes: insert_before_neighbor,
             reject_stock_neighbor,
-            ordinary_neighbor: native_deleted,
+            ordinary_neighbor: native_deleted || insert_before_neighbor,
             unwritten_scene_root: matches!(saved_readback, Some(SavedReadback::FirstScene(_)))
                 .then(|| base.join("stock-notebook")),
             first_scene_save: saved_readback.and_then(|readback| match readback {
@@ -4225,7 +4236,8 @@ fn check_ordinary_submissions(
                     interrupt_restore: false,
                 }),
             rendered_text: Some(written.clone()),
-            rendered_pages: confirms_deletion_writes.then(|| rendered_pages.clone()),
+            rendered_pages: (confirms_deletion_writes || insert_before_neighbor)
+                .then(|| rendered_pages.clone()),
             stage_early_title: title_save.is_some() || reuse,
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
@@ -4330,6 +4342,7 @@ fn check_ordinary_submissions(
                 text: vec![],
             },
             observed_open_page: observed_open_page.clone(),
+            preserved_neighbor: insert_before_neighbor.then_some(buddy),
             switch_notebook: (switch_page
                 && saved_readback != Some(SavedReadback::EditedWhileAnswering))
             .then_some(NotebookSwitch {
@@ -4564,9 +4577,12 @@ fn check_ordinary_submissions(
         if let Some(navigation) = stock_navigation {
             use remarkable_open_sdk::navigation::LogicalDirection::{Next, Previous};
             assert!(!store.paths.data.join("stock-notebook-append").exists());
-            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            assert_eq!(
+                super::super::super::resident_client::attempts(&store)?.len(),
+                usize::from(insert_before_neighbor),
+            );
             let lag_log = position.with_file_name("stock-selection-lagged");
-            if !reuse || reject_stock_neighbor {
+            if !insert_before_neighbor && (!reuse || reject_stock_neighbor) {
                 let error = result.expect_err("a rejected successor cannot open a conversation");
                 let outcome = if reject_stock_neighbor {
                     assert_eq!(navigation.borrow().as_slice(), &[Next, Previous]);
@@ -4591,9 +4607,17 @@ fn check_ordinary_submissions(
                 std::fs::remove_dir_all(base)?;
                 continue;
             }
-            assert_eq!(navigation.borrow().as_slice(), &[Next]);
-            assert_eq!(std::fs::read_to_string(lag_log)?, format!("{page}\n"));
-            assert!(position.exists());
+            if insert_before_neighbor {
+                assert_eq!(navigation.borrow().as_slice(), &[Next, Previous]);
+                assert_eq!(
+                    std::fs::read_to_string(lag_log)?,
+                    format!("{page}\n{buddy}\n")
+                );
+            } else {
+                assert_eq!(navigation.borrow().as_slice(), &[Next]);
+                assert_eq!(std::fs::read_to_string(lag_log)?, format!("{page}\n"));
+                assert!(position.exists());
+            }
             assert!(result.is_ok(), "{case}: {result:#?}");
         }
         if let Some(
@@ -5049,6 +5073,21 @@ fn check_ordinary_submissions(
         let conversation = was_classified
             .get()
             .context("source classification absent")?;
+        if insert_before_neighbor {
+            assert_ne!(opened, buddy);
+            let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                ledger.inspect_page_association(conversation, document, opened)?
+            else {
+                anyhow::bail!("newly inserted page has no binding");
+            };
+            assert_eq!(binding.receipt().expected_order, [page, buddy]);
+            assert_eq!(binding.receipt().observed_order, [page, opened, buddy]);
+            let target = remarkable_open_sdk::PageKey {
+                document: document_key,
+                page: Uuid::parse(&opened.to_string()).unwrap(),
+            };
+            assert_eq!(rendered_pages.borrow().as_slice(), &[target]);
+        }
         let records = ledger.inspect(conversation, false)?;
         let stored_answer = if restored_actor.is_some() {
             "About: 24 / 6\nFour."
@@ -5891,6 +5930,7 @@ fn check_reopened_replacement(
         title_save: None,
         question_display: None,
         observed_open_page: observed.clone(),
+        preserved_neighbor: None,
         switch_notebook: None,
         source_digest: digest,
         first: true,
