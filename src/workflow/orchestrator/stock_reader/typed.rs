@@ -245,7 +245,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             StockWrite::prepare_reader(&target, input, false, ResidentOutputText::Plain(&tail))?;
         output.check_text(&tail)?;
         output.cursor = StockCursor::AfterHeading(cursor);
-        output.before_paragraphs = before_paragraphs;
+        output.scene.before_paragraphs = before_paragraphs;
         let answer = reply.answer.clone();
         let mut pending = None;
         output.write_with_start(
@@ -270,29 +270,14 @@ impl<M: LLMEngine> Orchestrator<M> {
                 Ok(())
             },
         )?;
-        let (observation, page) = output.wait_for_submitted_answer(
+        self.stock_reply_save = Some(output.submitted(
             &target,
-            Some(&previous),
-            &tail,
-            deadline.min(Instant::now() + SAVE_BUDGET),
-            &mut || {
-                self.workflow.check_request_progress()?;
-                notebook.check_session(&selected.session)
-            },
-        )?;
-        self.ledger.complete_saved_reader_output(
-            &pending.context("Saved answer was never claimed")?.pending,
+            Some(previous),
+            tail,
+            pending.context("Saved answer was never claimed")?.pending,
             binding.binding_revision(),
-            &selected.session,
-            PROCEDURE,
-            observation.clone(),
-            &answer,
-        )?;
-        self.stock_typed_baseline = Some(StockTypedBaseline {
-            observation,
-            binding_revision: binding.binding_revision(),
-            page,
-        });
+            answer,
+        ));
         Ok(())
     }
 
@@ -589,12 +574,12 @@ impl StockTypedPage<'_> {
         let until = Instant::now() + SAVE_BUDGET;
         loop {
             require_target(self.workflow, &self.notebook, &selected, &mut self.input)?;
-            output.watch.ready()?;
+            output.scene.watch.ready()?;
             let scene = self
                 .notebook
                 .scene(&selected)?
                 .context("Typed stock scene disappeared")?;
-            if output.watch.stable()? {
+            if output.scene.watch.stable()? {
                 if digest(&scene) != self.state.seal {
                     confirm_started_prefix(
                         &self.previous,

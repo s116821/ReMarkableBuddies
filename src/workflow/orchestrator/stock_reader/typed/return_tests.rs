@@ -1,6 +1,6 @@
 use super::super::{
     tests::staged_question_scene, Keyboard, Notebook, SceneEvents, Selection, StockCursor,
-    StockOutputTarget, StockWrite, SAVE_BUDGET,
+    StockOutputTarget, StockScene, StockWrite, SAVE_BUDGET,
 };
 use super::{
     digest, format_answer_after_question, format_question, native_text, read_revision_at,
@@ -56,12 +56,14 @@ fn with_saved_page(
                 .write_all(scene)?;
             Ok(StockWrite {
                 keyboard: Keyboard::try_new(true, true)?,
-                watch: SceneEvents::new(path.clone())?,
-                path: path.clone(),
-                scene_owner: (metadata.uid(), metadata.gid()),
+                scene: StockScene {
+                    watch: SceneEvents::new(path.clone())?,
+                    path: path.clone(),
+                    scene_owner: (metadata.uid(), metadata.gid()),
+                    before_paragraphs: 2,
+                },
                 cursor: StockCursor::Body,
                 heading: None,
-                before_paragraphs: 2,
             })
         })
     })();
