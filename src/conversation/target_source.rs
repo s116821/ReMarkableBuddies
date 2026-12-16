@@ -1453,7 +1453,7 @@ impl Ledger {
 mod region_export;
 
 impl TargetView {
-    fn regional_original_page(&self, region: &RegionSource) -> Option<(Uuid, Uuid)> {
+    pub(super) fn regional_original_page(&self, region: &RegionSource) -> Option<(Uuid, Uuid)> {
         if self.target.conversation != region.conversation
             || self.target.source.original != region.original
             || self.target.source.dimensions != region.dimensions

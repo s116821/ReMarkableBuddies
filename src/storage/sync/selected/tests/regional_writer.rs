@@ -241,7 +241,7 @@ fn run_cases(cases: &[Case]) {
                 store,
                 &selection.accepted,
                 &selection.root,
-                &reference,
+                (&reference, false),
                 &mut budget,
                 &mut || Ok(()),
             )

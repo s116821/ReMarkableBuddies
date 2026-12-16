@@ -344,7 +344,7 @@ impl<'a> FreshOperation<'a> {
                 store,
                 &token,
                 &prepared.root,
-                &target_ref,
+                (&target_ref, false),
                 reads,
                 &mut || check(),
             )?);

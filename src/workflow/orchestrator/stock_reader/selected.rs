@@ -24,7 +24,11 @@ use crate::{
 use std::{cell::RefCell, path::Path, sync::Arc};
 
 mod save;
+mod typed;
+pub use typed::SharedStockSave;
 mod writer;
+#[cfg(test)]
+pub(crate) mod writer_fixture;
 
 pub(crate) fn run_selected_stock_reader(
     store: Arc<Store>,
@@ -461,38 +465,30 @@ fn receive<M: LLMEngine>(
             Ok(submission::Routed::Note {
                 request,
                 guidance,
-                action:
-                    action @ (submission::NoteAction::Page { .. }
-                    | submission::NoteAction::Circled { export: None, .. }),
+                action,
             }) => {
-                let (outline, save) = match action {
-                    submission::NoteAction::Page { export } => (
-                        None,
-                        export.map(|choice| save::Save {
-                            choice,
-                            capture: &captured,
-                        }),
-                    ),
-                    submission::NoteAction::Circled { target, .. } => (Some(target), None),
-                    submission::NoteAction::Clarify(_) => unreachable!("matched a draft intent"),
-                };
-                return writer::draft(
-                    workflow,
-                    ledger,
-                    &reader,
-                    &policy,
-                    notebook,
-                    &opened,
-                    display,
-                    (&observation, png, captured.selection.order()),
-                    engine,
-                    model,
-                    (request, guidance, outline),
-                    handwriting.as_ref(),
-                    save,
-                );
-            }
-            Ok(submission::Routed::Note { .. }) => {
+                if let Some(draft) = action.into_draft() {
+                    let save = draft.export.map(|choice| save::Save {
+                        choice,
+                        regional: draft.outline.is_some(),
+                        capture: &captured,
+                    });
+                    return writer::draft(
+                        workflow,
+                        ledger,
+                        &reader,
+                        &policy,
+                        notebook,
+                        &opened,
+                        display,
+                        (&observation, png, captured.selection.order()),
+                        engine,
+                        model,
+                        (request, guidance, draft.outline),
+                        handwriting.as_ref(),
+                        save,
+                    );
+                }
                 Some(Err(RequestFailure(AttemptReason::UnclearRequest).into()))
             }
             Err(error) if error.is::<RequestFailure>() => Some(Err(error)),

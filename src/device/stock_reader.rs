@@ -367,8 +367,11 @@ impl Notebook {
         Ok((template.to_owned(), pdf))
     }
 
-    /// Verify the original output's saved identity independently of selection.
-    pub(crate) fn check_saved_target(&self, target: &Selection) -> Result<()> {
+    fn saved_page_layout(
+        &self,
+        target: &Selection,
+        expected_order: Option<&[SdkUuid]>,
+    ) -> Result<(String, Option<PdfLayout>)> {
         let document = target.document();
         let page = target.page().to_string();
         let metadata = read_stock_metadata(
@@ -380,16 +383,35 @@ impl Notebook {
             native_page::META_LIMIT,
         )?;
         let order = native_page::ordered_pages(&content)?;
+        if let Some(expected) = expected_order {
+            ensure!(
+                order
+                    .iter()
+                    .map(|entry| SdkUuid::parse(&entry.id))
+                    .eq(expected.iter().copied().map(Some)),
+                "Submitted stock notebook page changed"
+            );
+        }
+        self.stock_page(&page, &order, &metadata, &content)
+    }
+
+    /// Verify the original output's saved identity independently of selection.
+    pub(crate) fn check_saved_target(&self, target: &Selection) -> Result<()> {
         ensure!(
-            order
-                .iter()
-                .map(|entry| SdkUuid::parse(&entry.id))
-                .eq(target.facts.order().iter().copied().map(Some),)
-                && self.stock_page(&page, &order, &metadata, &content)?
-                    == (target.template.clone(), target.pdf.clone()),
+            self.saved_page_layout(target, Some(target.facts.order()))?
+                == (target.template.clone(), target.pdf.clone()),
             "Submitted stock notebook page changed"
         );
         Ok(())
+    }
+
+    /// Determine the stored document type without consulting the foreground page.
+    pub(crate) fn is_saved_notebook(&self, document: Uuid) -> Result<bool> {
+        let content = read_stock_metadata(
+            &self.root.join(format!("{document}.content")),
+            native_page::META_LIMIT,
+        )?;
+        Ok(content["fileType"] == "notebook")
     }
 
     pub(crate) fn scene_path(&self, selection: &Selection) -> Result<PathBuf> {
@@ -765,6 +787,32 @@ impl Notebook {
                 "Original stock PDF ink changed"
             );
         }
+        Ok(())
+    }
+
+    /// Writer exports the source page captured before opening the conversation.
+    pub(crate) fn check_writer_source(&self, captured: &CapturedSource) -> Result<()> {
+        if captured.pdf.is_some() {
+            let expected = captured
+                .selection
+                .pdf
+                .as_ref()
+                .context("Missing captured PDF layout")?;
+            let (_, layout) = self.saved_page_layout(&captured.selection, None)?;
+            let layout = layout.context("Original stock PDF page unavailable")?;
+            ensure!(
+                expected.index.is_some()
+                    && layout.index == expected.index
+                    && layout.count == expected.count,
+                "Original stock PDF page mapping changed"
+            );
+            return self.check_captured_pdf(captured);
+        }
+        ensure!(
+            captured.selection.pdf.is_none()
+                && self.scene(&captured.selection)?.as_deref() == Some(captured.scene.as_slice()),
+            "Saved source ink changed before note export"
+        );
         Ok(())
     }
 }

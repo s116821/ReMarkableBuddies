@@ -17,23 +17,23 @@ pub struct WriterTargetRequest {
 }
 impl WriterTargetRequest {
     pub(crate) fn validate(&self, root: &IntentRecordRef) -> Result<()> {
-        Input::Regional(self).validate(root)
+        Input::Regional(self, false).validate(root)
     }
     pub(crate) fn preparation(&self) -> Uuid {
-        Input::Regional(self).preparation()
+        Input::Regional(self, false).preparation()
     }
     pub(crate) fn preparation_fingerprint(
         &self,
         root: &IntentRecordRef,
         selection: &IntentSelectionEvidence,
     ) -> Result<String> {
-        Input::Regional(self).preparation_fingerprint(root, selection)
+        Input::Regional(self, false).preparation_fingerprint(root, selection)
     }
 }
 #[derive(Clone, Copy)]
 pub(super) enum Input<'a> {
     Capture(&'a WriterImageRequest),
-    Regional(&'a WriterTargetRequest),
+    Regional(&'a WriterTargetRequest, bool),
 }
 pub(super) struct Fields {
     pub operation: Uuid,
@@ -59,7 +59,7 @@ impl<'a> Input<'a> {
                 guidance: r.guidance.clone(),
                 model_profile: r.model_profile.clone(),
             },
-            Self::Regional(r) => Fields {
+            Self::Regional(r, _) => Fields {
                 operation: r.operation,
                 request: r.request.clone(),
                 guidance: r.guidance.clone(),
@@ -68,13 +68,13 @@ impl<'a> Input<'a> {
         }
     }
     pub fn regional(&self) -> bool {
-        matches!(self, Self::Regional(_))
+        matches!(self, Self::Regional(..))
     }
     pub fn validate(&self, root: &IntentRecordRef) -> Result<()> {
         if let Self::Capture(r) = self {
             return r.validate(root);
         }
-        let Self::Regional(r) = self else {
+        let Self::Regional(r, _) = self else {
             unreachable!()
         };
         let reference = IntentRecordRef {
@@ -104,7 +104,7 @@ impl<'a> Input<'a> {
     pub fn preparation(&self) -> Uuid {
         match self {
             Self::Capture(r) => r.preparation(),
-            Self::Regional(r) => normalization_preparations(r.operation)[1],
+            Self::Regional(r, _) => normalization_preparations(r.operation)[1],
         }
     }
     pub fn preparation_fingerprint(
@@ -114,7 +114,7 @@ impl<'a> Input<'a> {
     ) -> Result<String> {
         match self {
             Self::Capture(r) => r.preparation_fingerprint(root, selection),
-            Self::Regional(r) => Ok(digest(&serde_json::to_vec(&(
+            Self::Regional(r, _) => Ok(digest(&serde_json::to_vec(&(
                 "selected-writer-region-v1",
                 r,
                 root,
@@ -142,9 +142,14 @@ impl<'a> Input<'a> {
                     png: value.png,
                 })
             }
-            Self::Regional(r) => Ok(SourceProof::Regional(Box::new(
+            Self::Regional(r, for_export) => Ok(SourceProof::Regional(Box::new(
                 writer.selected_writer_region_locked(
-                    store, token, root, &r.target, reads, progress,
+                    store,
+                    token,
+                    root,
+                    (&r.target, *for_export),
+                    reads,
+                    progress,
                 )?,
             ))),
         }
@@ -235,7 +240,7 @@ impl SourceProof {
             normalized_sha256: digest(&serde_json::to_vec(&normalized.document.units)?),
             about: r.target().candidate.about()?,
             normalized,
-            installed_region: None,
+            installed_region: r.installed_region().cloned(),
             normalization_proof: target::NormalizationProof {
                 profile: serde_json::to_value(&page.profile)?,
                 prompt_sha256: page.prompt_sha256.clone(),
@@ -260,7 +265,7 @@ pub(crate) fn run_target<E: LLMEngine>(
     run_input(
         writer,
         selection,
-        Input::Regional(input),
+        Input::Regional(input, false),
         engine,
         &preferences,
         memory,

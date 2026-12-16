@@ -1,5 +1,7 @@
 //! Selected publication for the existing configured note exporter.
 use super::*;
+mod reviewed;
+use super::selected_reviewed_save::{reviewed_archived_note, SelectedReviewedSave};
 use crate::{
     note_export::{PreparedNote, SelectedExportView},
     storage::{
@@ -10,7 +12,9 @@ use crate::{
         sync::selected::{NotebookPhase, ReaderPreferences, RequestPreferences},
     },
 };
+pub(crate) use reviewed::ReviewedRegionUnclear;
 use std::{sync::Mutex, time::Instant};
+use target::InstalledRegion;
 use tokio::sync::broadcast;
 
 pub(crate) struct SelectedNoteExport<'a> {
@@ -19,7 +23,7 @@ pub(crate) struct SelectedNoteExport<'a> {
     deadline: Instant,
     dependencies: [SelectionScope; 2],
     note: PreparedNote,
-    pins: [IntentRecordRef; 4],
+    pins: Vec<IntentRecordRef>,
     head: Mutex<Head>,
     events: Mutex<Option<broadcast::Receiver<SelectedWinnerEvent>>>,
 }
@@ -30,6 +34,132 @@ struct Head {
     winner: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SelectedNoteScope {
+    Page(Uuid),
+    Region { separate: bool },
+}
+
+fn selected_region_association(
+    projection: &SelectedDomainProjection,
+    conversation: Uuid,
+    current: &InstalledRegion,
+    reviewed_legacy_target: Option<Uuid>,
+) -> Result<Option<Uuid>> {
+    let (document, page) = (current.document, current.page);
+    let installed = format!("normalized-document:{document}:installed-region:{page}:");
+    let legacy = format!("normalized-document:{document}:target:");
+    let mut matched = None;
+    let records = || projection.current_records();
+    for export in records().filter_map(|record| match record {
+        Record::Export(export) => Some(export),
+        _ => None,
+    }) {
+        if matches!(export.outcome, Outcome::Canceled | Outcome::Failed)
+            && export.native_note.is_none()
+            && export
+                .attempt
+                .as_ref()
+                .is_some_and(|attempt| attempt.no_send)
+        {
+            continue;
+        }
+        if let Some(id) = export.source_scope.strip_prefix(&installed) {
+            let id = Uuid::parse_str(id)?;
+            let correlation = export
+                .capacities
+                .as_ref()
+                .map_or(export.id, |a| a.correlation);
+            if correlation != InstalledRegion::correlation(id) {
+                continue;
+            }
+            let region = records()
+                .find_map(|record| match record {
+                    Record::RegionSource(source) if source.conversation == export.conversation => {
+                        source
+                            .installed_region
+                            .as_ref()
+                            .filter(|region| region.id == id)
+                    }
+                    _ => None,
+                })
+                .context("selected regional export provenance absent")?;
+            if current.same_footprint(region) {
+                ensure!(
+                    reviewed_legacy_target.is_none()
+                        && export.conversation == conversation
+                        && matched.is_none_or(|prior| prior == id),
+                    "selected footprint has another note owner"
+                );
+                matched = Some(id);
+            } else {
+                ensure!(
+                    current.dimensions == region.dimensions
+                        && !current.geometry.overlaps(&region.geometry)?,
+                    "selected footprint overlaps another exported region"
+                );
+            }
+        } else if let Some(target) = export.source_scope.strip_prefix(&legacy) {
+            let target = Uuid::parse_str(target)?;
+            if reviewed_legacy_target == Some(target) {
+                let correlation = export
+                    .capacities
+                    .as_ref()
+                    .map_or(export.id, |a| a.correlation);
+                ensure!(
+                    export.conversation == conversation
+                        && correlation == InstalledRegion::correlation(current.id)
+                        && matched.is_none_or(|prior| prior == current.id),
+                    "historical reviewed target belongs to another saved note"
+                );
+                matched = Some(current.id);
+                continue;
+            }
+            let source = records()
+                .find_map(|record| match record {
+                    Record::RegionSource(source)
+                        if source.conversation == export.conversation
+                            && source.target.record == target =>
+                    {
+                        Some(source)
+                    }
+                    _ => None,
+                })
+                .context("selected historical regional export provenance absent")?;
+            let view = projection
+                .target_views(&[source.export_target_use()])?
+                .pop()
+                .context("selected historical export target absent")?;
+            let (prior_document, prior_page) = view
+                .regional_original_page(source)
+                .context("selected historical export page absent")?;
+            ensure!(
+                prior_document == document,
+                "selected historical export document differs"
+            );
+            if prior_page == page {
+                let geometry = view
+                    .target
+                    .candidate
+                    .geometry
+                    .context("selected historical export geometry absent")?;
+                ensure!(
+                    current.dimensions == source.dimensions
+                        && !current.geometry.overlaps(&geometry)?,
+                    "selected footprint may overlap a historical export"
+                );
+            }
+        }
+    }
+    Ok(matched)
+}
+
+#[derive(Clone, Copy)]
+enum ExportPurpose<'a> {
+    Generated(&'a SelectedWriterAcknowledgment, SelectedNoteScope, Uuid),
+    Reviewed(&'a SelectedReviewedSave),
+}
+
 impl<'a> SelectedNoteExport<'a> {
     pub(crate) fn new(
         reader: &'a SelectedAdmission,
@@ -37,10 +167,33 @@ impl<'a> SelectedNoteExport<'a> {
         binding: &SelectedBindingCandidate,
         token: SelectionToken,
         acknowledgment: &SelectedWriterAcknowledgment,
-        (correlation, effect): (Uuid, Uuid),
+        (scope, effect): (SelectedNoteScope, Uuid),
     ) -> Result<Self> {
+        Self::prepare(
+            reader,
+            policy,
+            binding,
+            token,
+            ExportPurpose::Generated(acknowledgment, scope, effect),
+        )
+    }
+
+    fn prepare(
+        reader: &'a SelectedAdmission,
+        policy: &'a ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        token: SelectionToken,
+        purpose: ExportPurpose<'_>,
+    ) -> Result<Self> {
+        let (root, turn, draft) = match purpose {
+            ExportPurpose::Generated(ack, _, _) => (&ack.root, &ack.turn, &ack.written),
+            ExportPurpose::Reviewed(submitted) => {
+                let draft = submitted.draft().context("Shared note draft absent")?;
+                (submitted.root(), &draft.turn, &draft.written)
+            }
+        };
         let events = reader.writer_store().selected_winner_events();
-        let (note, binding_ref, source) = policy.writer_preferences().with_document_phase(
+        let (note, pins) = policy.writer_preferences().with_document_phase(
             reader,
             Some(&token),
             NotebookPhase::Publication,
@@ -48,7 +201,7 @@ impl<'a> SelectedNoteExport<'a> {
             None,
             |store, reads| {
                 policy.require_result_time()?;
-                let selected = store
+                let mut selected = store
                     .selected_snapshot_with_budget(token.scope(), MAX_ITEMS, reads)?
                     .context("selected note draft absent")?
                     .snapshot;
@@ -61,14 +214,13 @@ impl<'a> SelectedNoteExport<'a> {
                     Namespace::Conversation,
                     Ledger::binding_id(document, receipt.observed_page),
                 )?;
-                let draft = &acknowledgment.written;
                 ensure!(
                     binding_ref.revision_id == binding.binding_revision()
                         && p.current_reference(Namespace::Conversation, conversation)?
-                            == acknowledgment.root
+                            == *root
                         && p.current_reference(Namespace::Conversation, draft.id)?
-                            == acknowledgment.turn
-                        && matches!(p.exact_reference(&acknowledgment.turn)?, Record::Turn(stored) if stored == draft)
+                            == *turn
+                        && matches!(p.exact_reference(turn)?, Record::Turn(stored) if stored == draft)
                         && p.document_ownership()?.get(&conversation)
                             == Some(&DocumentOwnership::Document(document))
                         && draft.conversation == conversation
@@ -81,23 +233,96 @@ impl<'a> SelectedNoteExport<'a> {
                     bail!("selected note source cardinality differs");
                 };
                 let source_ref = p.current_reference(Namespace::Source, *source)?;
-                let source = WriterSource::decode(
-                    p.head(Namespace::Source, *source)
-                        .and_then(|(_, record)| record)
-                        .context("selected note source absent")?
-                        .clone(),
-                )?;
+                let source_record = p.exact_reference(&source_ref)?;
+                let mut pins = vec![root.clone(), binding_ref.clone(), turn.clone(), source_ref.clone()];
+                let (scope, effect) = match purpose {
+                    ExportPurpose::Generated(_, scope, effect) => (Some(scope), effect),
+                    ExportPurpose::Reviewed(submitted) => {
+                        let reviewed = submitted.draft().context("Shared reviewed note absent")?;
+                        let user = submitted.user();
+                        ensure!(
+                            submitted.binding() == &binding_ref
+                                && binding.root_revision() == submitted.prior_root().revision_id
+                                && reviewed.source == source_ref
+                                && p.current_reference(Namespace::Conversation, user.id)? == *submitted.user_ref()
+                                && matches!(p.exact_reference(submitted.user_ref())?, Record::Turn(value) if value == user)
+                                && user.conversation == conversation
+                                && user.sequence > draft.sequence,
+                            "Shared typed Save or reviewed source changed"
+                        );
+                        pins.push(submitted.user_ref().clone());
+                        let effect = crate::writer::stage(user.exchange, "save-note-effect");
+                        if let Record::ArchivedNormalizedSource(archive) = source_record {
+                            let (note, plan) = reviewed_archived_note(&p, &mut selected, reads, draft, archive, effect)?;
+                            pins.push(plan);
+                            return Ok((note, pins));
+                        }
+                        (None, effect)
+                    }
+                };
+                let source = WriterSource::decode(source_record.clone())?;
                 ensure!(
                     source.conversation == conversation
                         && source.document.document == document
-                        && matches!(source.selection, TextScope::Page { .. }),
+                        && (matches!(source.selection, TextScope::Page { .. })
+                            || matches!(purpose, ExportPurpose::Reviewed(_))),
                     "selected note source changed"
                 );
-                Ok((
-                    crate::writer::note_from_draft(draft, &source, correlation, effect)?,
-                    binding_ref,
-                    source_ref,
-                ))
+                let scope = match scope {
+                    Some(scope) => scope,
+                    None => reviewed::scope(&p, &source, receipt)?,
+                };
+                let note = match scope {
+                    SelectedNoteScope::Page(correlation) => {
+                        ensure!(source.region.is_none(), "expected a whole-page draft");
+                        crate::writer::note_from_draft(draft, &source, correlation, effect)?
+                    }
+                    SelectedNoteScope::Region { separate } => {
+                        let region = source.region.as_ref().context("selected regional source absent")?;
+                        let reconstructed;
+                        let installed = match &region.installed_region {
+                            Some(installed) => installed,
+                            None if matches!(purpose, ExportPurpose::Reviewed(_)) => {
+                                reconstructed = reviewed::historical_footprint(&p, &mut selected, reads, region, policy)
+                                    .context(ReviewedRegionUnclear)?;
+                                &reconstructed
+                            }
+                            None => bail!("selected stock region proof absent"),
+                        };
+                        ensure!(
+                            installed.document == receipt.source.document
+                                && installed.page == receipt.source.page,
+                            "selected stock region belongs to another source page"
+                        );
+                        let (id, correlation) = if separate {
+                            (
+                                installed.id,
+                                crate::writer::stage(draft.exchange, "separate-installed-region-note"),
+                            )
+                        } else {
+                            let historical = region.installed_region.is_none().then_some(region.target.record);
+                            let owner = selected_region_association(&p, conversation, installed, historical);
+                            let id = match purpose {
+                                ExportPurpose::Reviewed(_) => owner.context(ReviewedRegionUnclear)?,
+                                ExportPurpose::Generated(..) => owner?,
+                            }.unwrap_or(installed.id);
+                            (id, InstalledRegion::correlation(id))
+                        };
+                        let mut note =
+                            crate::writer::note_from_draft(draft, &source, correlation, effect)?;
+                        if id != installed.id {
+                            // The publication pins the new draft and masked bytes. The
+                            // destination keeps its original scope when ink changes.
+                            note.source_scope = InstalledRegion::scope_for(
+                                installed.document,
+                                installed.page,
+                                id,
+                            );
+                        }
+                        note
+                    }
+                };
+                Ok((note, pins))
             },
         )?;
         Ok(Self {
@@ -106,12 +331,7 @@ impl<'a> SelectedNoteExport<'a> {
             deadline: policy.result_deadline(),
             dependencies: policy.gates().map(|gate| gate.scope().clone()),
             note,
-            pins: [
-                acknowledgment.root.clone(),
-                binding_ref,
-                acknowledgment.turn.clone(),
-                source,
-            ],
+            pins,
             head: Mutex::new(Head {
                 token,
                 prepared: None,

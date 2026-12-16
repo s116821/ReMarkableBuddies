@@ -25,6 +25,7 @@ struct Model<'a> {
     writer: &'a SelectedAdmission,
     store: &'a Store,
     input: &'a WriterImageRequest,
+    preparation: Uuid,
     before: Option<(usize, &'a dyn Fn())>,
     after: Option<(usize, &'a dyn Fn())>,
     calls: Vec<Vec<String>>,
@@ -59,7 +60,7 @@ impl LLMEngine for Model<'_> {
         let ordinal = self.calls.len();
         assert!(self
             .store
-            .selected_receipt(self.writer.scope(), self.input.preparation())?
+            .selected_receipt(self.writer.scope(), self.preparation)?
             .is_some());
         if let Some((_, change)) = self.before.filter(|(stage, _)| *stage == ordinal) {
             change();
@@ -101,7 +102,20 @@ enum Change {
 
 impl WriterFixture {
     fn new(handwriting: bool) -> Self {
-        let f = CorrectionFixture::new();
+        Self::with_targets(handwriting, false)
+    }
+
+    fn with_targets(handwriting: bool, targets: bool) -> Self {
+        let mut f = CorrectionFixture::new();
+        if targets {
+            crate::storage::target_generation::prepare(
+                Arc::get_mut(&mut f.a).expect("fixture Store already shared"),
+                &digest(b"selected writer fixture configuration"),
+                crate::storage::target_generation::BaseKind::CompoundSelected,
+                |_| Ok(()),
+            )
+            .expect("fixture target family");
+        }
         let identity = catalog::Identity {
             group: f.binding.group,
             profile: f.owner.profile,
@@ -259,6 +273,7 @@ impl WriterFixture {
             writer: &self.writer,
             store: &self.correction.a,
             input,
+            preparation: input.preparation(),
             before: None,
             after: None,
             calls: Vec::new(),
@@ -3305,12 +3320,12 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
 fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> Result<()> {
     use crate::{
         conversation::{
-            target::{geometry::Geometry, parse_candidate},
-            BindingAcquisition, BindingReceipt, Mode, Outcome, Record, Role,
-            SelectedDomainProjection, SelectedReaderText, SelectedReaderWrite,
+            target::geometry::Geometry, BindingAcquisition, BindingReceipt, Mode, Outcome, Record,
+            Role, SelectedDomainProjection, SelectedReaderText, SelectedReaderWrite,
             SelectedWriterPublication, SourceObservation,
         },
         device::stock_reader::PROCEDURE,
+        workflow::selected_stock_note_fixture,
         writer::selected::{run_fresh_capture, run_fresh_stock_target, WriterTargetRequest},
     };
     use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as SdkUuid};
@@ -3423,8 +3438,11 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
         order_revision: Some(digest(&serde_json::to_vec(&order)?)),
         ..initial
     };
-    let candidate = parse_candidate(r#"{"subject":"Left concept","geometry":{"components":[[[0,0],[500000,0],[500000,1000000],[0,1000000]]]},"understanding":{"status":"interpreted"}}"#)
-        .context("stock Writer fixture circle")?;
+    let route = selected_stock_note_fixture(
+        r#"{"intent":"writer-circled","request":"Make a note from inside the circle","target":{"subject":"Left concept","geometry":{"components":[[[100000,100000],[500000,100000],[500000,900000],[100000,900000]]]},"understanding":{"status":"interpreted"}}}"#,
+    )?.context("stock Writer fixture draft was not routed")?;
+    assert!(route.separate_export.is_none());
+    let candidate = route.outline.context("stock Writer fixture circle")?;
     let masked =
         candidate
             .geometry
@@ -3438,7 +3456,7 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
     for (index, circled) in [false, true, true].into_iter().enumerate() {
         let operation = Uuid::from_u128(0x00000000_0000_4000_8000_000000000512 + index as u128);
         let request = if circled {
-            "Make a note from inside the circle"
+            route.request.as_str()
         } else {
             "Make a note from this page"
         };
@@ -3520,7 +3538,7 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             run_fresh_stock_target(
                 &reader,
                 &selection,
-                (&input, &draft.user),
+                (&input, &draft.user, false),
                 &mut model,
                 policy.writer_preferences(),
                 None,

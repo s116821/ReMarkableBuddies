@@ -397,7 +397,7 @@ pub(crate) fn run_fresh_capture<E: LLMEngine>(
 pub(crate) fn run_fresh_stock_target<E: LLMEngine>(
     writer: &SelectedAdmission,
     selection: &Selection,
-    (input, user): (&WriterTargetRequest, &IntentRecordRef),
+    (input, user, for_export): (&WriterTargetRequest, &IntentRecordRef, bool),
     engine: &mut E,
     preferences: &RequestPreferences,
     memory: Option<&dyn crate::memory::Provider>,
@@ -407,7 +407,7 @@ pub(crate) fn run_fresh_stock_target<E: LLMEngine>(
     run_input(
         writer,
         selection,
-        Input::Regional(input),
+        Input::Regional(input, for_export),
         engine,
         preferences,
         memory,
