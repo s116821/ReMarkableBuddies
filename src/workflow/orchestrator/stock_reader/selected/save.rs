@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     conversation::{
         selected_note_export::{SelectedNoteExport, SelectedNoteScope},
+        selected_reviewed_save::SelectedReviewedSave,
         SelectedWriterAcknowledgment,
     },
     note_export::{
@@ -11,6 +12,9 @@ use crate::{
     },
     workflow::orchestrator::current_page_writer::{NoteExport, NoteScope},
 };
+
+const UNVERIFIED: &str = "Draft saved. Export could not be verified.";
+const DISABLED: &str = "Draft saved. Note export is disabled.";
 
 pub(super) struct Save<'a> {
     pub(super) choice: NoteExport,
@@ -24,30 +28,9 @@ pub(super) fn stock_note(
     binding: &SelectedBindingCandidate,
     token: SelectionToken,
     draft: &SelectedWriterAcknowledgment,
-    notebook: &Notebook,
-    save: Save<'_>,
+    (notebook, save): (&Notebook, Save<'_>),
+    open_destination: impl FnOnce() -> crate::note_export::Result<ConfiguredDestination>,
 ) -> (SelectionToken, &'static str) {
-    const UNVERIFIED: &str = "Draft saved. Export could not be verified.";
-    if !policy.config().admits_writer(true) {
-        return (token, "Draft saved. Note export is disabled.");
-    }
-    if save.capture.pdf.is_some() {
-        return (token, UNVERIFIED);
-    }
-    let saved = policy.saved_config_revision();
-    let destination = match ConfiguredDestination::selected(
-        policy.config(),
-        Some(&saved),
-        Some(ledger.store()),
-    ) {
-        Ok(destination) => destination,
-        Err(_) => {
-            return (
-                token,
-                "Draft saved. The configured note destination is unavailable.",
-            )
-        }
-    };
     let operation = draft.written.exchange;
     let source = &binding.receipt().source;
     let scope = match (save.regional, save.choice) {
@@ -61,29 +44,87 @@ pub(super) fn stock_note(
             SelectedNoteScope::Page(NoteScope::Page.separate(operation))
         }
     };
-    let journal = match SelectedNoteExport::new(
-        reader,
+    configured(
+        ledger,
         policy,
-        binding,
         token.clone(),
-        draft,
-        (scope, crate::writer::stage(operation, "save-note-effect")),
-    ) {
+        || {
+            SelectedNoteExport::new(
+                reader,
+                policy,
+                binding,
+                token.clone(),
+                draft,
+                (scope, crate::writer::stage(operation, "save-note-effect")),
+            )
+        },
+        &|| notebook.check_writer_source(save.capture),
+        open_destination,
+    )
+}
+
+pub(super) fn reviewed(
+    ledger: &Ledger,
+    (reader, policy): (&SelectedAdmission, &ReaderPreferences),
+    binding: &SelectedBindingCandidate,
+    submitted: &SelectedReviewedSave,
+) -> (SelectionToken, &'static str) {
+    configured(
+        ledger,
+        policy,
+        submitted.token().clone(),
+        || SelectedNoteExport::from_reviewed(reader, policy, binding, submitted),
+        &|| Ok(()),
+        || destination(ledger, policy),
+    )
+}
+
+pub(super) fn destination(
+    ledger: &Ledger,
+    policy: &ReaderPreferences,
+) -> crate::note_export::Result<ConfiguredDestination> {
+    ConfiguredDestination::selected(
+        policy.config(),
+        Some(&policy.saved_config_revision()),
+        Some(ledger.store()),
+    )
+}
+
+fn configured<'a>(
+    ledger: &Ledger,
+    policy: &ReaderPreferences,
+    token: SelectionToken,
+    prepare: impl FnOnce() -> Result<SelectedNoteExport<'a>>,
+    check_source: &(dyn Fn() -> Result<()> + Sync),
+    open_destination: impl FnOnce() -> crate::note_export::Result<ConfiguredDestination>,
+) -> (SelectionToken, &'static str) {
+    if !policy.config().admits_writer(true) {
+        return (token, DISABLED);
+    }
+    let destination = match open_destination() {
+        Ok(destination) => destination,
+        Err(_) => {
+            return (
+                token,
+                "Draft saved. The configured note destination is unavailable.",
+            )
+        }
+    };
+    let journal = match prepare() {
         Ok(journal) => journal,
         Err(error) => {
             log::debug!("Selected note draft retained without export admission: {error:#}");
-            return (token, UNVERIFIED);
+            return (
+                token,
+                if error.is::<crate::conversation::selected_note_export::ReviewedRegionUnclear>() {
+                    crate::writer::UNCLEAR_REVIEWED_REGION
+                } else {
+                    UNVERIFIED
+                },
+            );
         }
     };
-    let check_source = || {
-        ensure!(
-            notebook.scene(&save.capture.selection)?.as_deref()
-                == Some(save.capture.scene.as_slice()),
-            "saved notebook source changed before export"
-        );
-        Ok(())
-    };
-    let message = match send(ledger, &destination, &journal, &check_source) {
+    let message = match send(ledger, &destination, &journal, check_source) {
         Ok(report) if report.status == ExportStatus::VerifiedCurrent => {
             "Saved to your configured note destination."
         }

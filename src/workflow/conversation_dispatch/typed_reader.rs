@@ -179,7 +179,7 @@ impl Dispatch<'_> {
         };
 
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-        if composer_bound && reviewed_note::is_save_command(text) {
+        if composer_bound && writer::is_reviewed_save_command(text) {
             return reviewed_note::save(
                 self,
                 ledger,

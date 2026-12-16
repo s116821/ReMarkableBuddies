@@ -23,7 +23,7 @@ use crate::{
 use anyhow::{bail, ensure, Result};
 pub(crate) use followup_research::FollowupResearch;
 use std::sync::Arc;
-const CHOOSE_DRAFT: &str = "Which draft should I export?";
+pub(super) const CHOOSE_DRAFT: &str = "Which draft should I export?";
 pub use typed_reader::TypedReplyDelivery;
 
 /// The original editor visit ended in the same live session. Detecting this
