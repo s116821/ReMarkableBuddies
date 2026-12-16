@@ -96,7 +96,7 @@ pub(crate) fn save_page(
     binding: &SelectedBindingCandidate,
     token: SelectionToken,
     draft: &SelectedWriterAcknowledgment,
-    page: (&Notebook, &CapturedSource),
+    (notebook, capture, regional): (&Notebook, &CapturedSource, bool),
     destination: ConfiguredDestination,
 ) -> (SelectionToken, &'static str) {
     super::save::stock_note(
@@ -106,11 +106,11 @@ pub(crate) fn save_page(
         token,
         draft,
         (
-            page.0,
+            notebook,
             super::save::Save {
                 choice: NoteExport::Update,
-                regional: false,
-                capture: page.1,
+                regional,
+                capture,
             },
         ),
         || Ok(destination),
