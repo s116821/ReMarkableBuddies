@@ -524,6 +524,7 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, input: Input) ->
                   supersede: bool,
                   expect_write: bool,
                   observed: &mut ExportObservation| {
+        let prior_drive_requests = fixture.correction.wire.requests().len();
         let started = Instant::now();
         let mut phases = Vec::new();
         let mut worker_steps = Vec::new();
@@ -566,8 +567,16 @@ fn exercise(superseded: bool, lose_ack: bool, capacities: bool, input: Input) ->
             Some(&mut control),
         ));
         if observed.write_polled != expect_write {
+            let resumable_requests = fixture
+                .correction
+                .wire
+                .requests()
+                .iter()
+                .skip(prior_drive_requests)
+                .filter(|request| request.contains("/upload/drive/v3/session/"))
+                .count();
             eprintln!(
-                "selected export: backend={backend}, circled={circled}, superseded={supersede}, lose_ack={lose_ack}, remaining_at_entry={entry_remaining:?}, report={report:?}, phases (including Worker completion)={phases:?}, worker_steps={worker_steps:?}, elapsed={:?}, destination_polled={}, selection_changed={}, no_send_recorded={:?}",
+                "selected export: backend={backend}, circled={circled}, superseded={supersede}, lose_ack={lose_ack}, remaining_at_entry={entry_remaining:?}, report={report:?}, phases (including Worker completion)={phases:?}, worker_steps={worker_steps:?}, resumable_requests={resumable_requests}, elapsed={:?}, destination_polled={}, selection_changed={}, no_send_recorded={:?}",
                 started.elapsed(), observed.destination_polled, observed.selection_changed, observed.no_send_recorded,
             );
         }

@@ -25,7 +25,6 @@ impl Engine {
         if *budget == 0 {
             return Ok(None);
         }
-        *budget -= 1;
         if !self.checkpoint.uploads.contains_key(&reference.sha256) {
             let id = self.transport.allocate()?;
             self.checkpoint.uploads.insert(
@@ -49,21 +48,33 @@ impl Engine {
         } else {
             UploadSession::default()
         };
-        let result =
-            self.transport
-                .upload(&id, &tag, &mut files::Source::Memory(bytes), &mut session)?;
-        files::atomic_json(&session_path, &session)?;
-        if matches!(result, UploadProgress::Complete) {
-            self.checkpoint
-                .uploads
-                .get_mut(&reference.sha256)
-                .unwrap()
-                .complete = true;
-            self.save()?;
-            Ok(Some((id, reference)))
-        } else {
-            Ok(None)
+        let mut source = files::Source::Memory(bytes);
+        while *budget > 0 {
+            *budget -= 1;
+            let had_session = session.uri.is_some();
+            let offset = session.offset;
+            let result = self
+                .transport
+                .upload(&id, &tag, &mut source, &mut session)?;
+            files::atomic_json(&session_path, &session)?;
+            match result {
+                UploadProgress::Complete => {
+                    self.checkpoint
+                        .uploads
+                        .get_mut(&reference.sha256)
+                        .unwrap()
+                        .complete = true;
+                    self.save()?;
+                    return Ok(Some((id, reference)));
+                }
+                // Continue only after opening a session or advancing its
+                // offset. Each continuation spends another item in this batch.
+                UploadProgress::Pending
+                    if session.uri.is_some() && (!had_session || session.offset > offset) => {}
+                UploadProgress::Pending | UploadProgress::Expired => break,
+            }
         }
+        Ok(None)
     }
     pub(super) fn publish_scope(
         &mut self,
