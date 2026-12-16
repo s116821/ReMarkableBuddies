@@ -113,10 +113,10 @@ fn with_saved_page(
                 assert_eq!(session, opened.session);
                 Ok(())
             };
-            assert!(pending.confirm(&notebook, &ledger, &check)?.is_none());
+            assert!(pending.confirm(&notebook, &ledger, check)?.is_none());
             fs::write(&path, scene)?;
             let saved = pending
-                .confirm(&notebook, &ledger, &check)?
+                .confirm(&notebook, &ledger, check)?
                 .expect("saved presentation");
             assert_eq!(saved.root_revision, Some(revision));
             assert_eq!(saved.observation.content_revision, Some(digest(scene)));
