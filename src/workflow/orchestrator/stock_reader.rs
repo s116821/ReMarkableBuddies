@@ -37,6 +37,12 @@ use std::{
 
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
+pub(super) struct StockTypedBaseline {
+    observation: SourceObservation,
+    binding_revision: Uuid,
+    page: native_text::NativeText,
+}
+
 mod replacement;
 pub(crate) mod research;
 mod selected;
@@ -340,6 +346,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             deadline,
         )?;
         let inserted = insertion.is_some();
+        self.stock_typed_baseline = None;
         let history = if let Some(binding) = &existing_binding {
             let prior = self.ledger.inspect(conversation, false)?;
             const HISTORY_BYTES: usize = 24 * 1024;
@@ -978,7 +985,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &text,
             before.as_deref(),
         )?;
-        let saved = output.wait_for_submitted_answer(
+        let (saved, page) = output.wait_for_submitted_answer(
             &target,
             previous.as_ref(),
             &expected,
@@ -993,9 +1000,15 @@ impl<M: LLMEngine> Orchestrator<M> {
             binding.binding_revision(),
             &opened.session,
             PROCEDURE,
-            saved,
+            saved.clone(),
             &stored_answer,
-        )
+        )?;
+        self.stock_typed_baseline = Some(StockTypedBaseline {
+            observation: saved,
+            binding_revision: binding.binding_revision(),
+            page,
+        });
+        Ok(())
     }
 }
 
@@ -1521,7 +1534,7 @@ impl StockWrite {
             return Ok(true);
         }
         let revision = self.observe_text(target, None, &stock_page_text(true, ""))?;
-        let Some(revision) = revision else {
+        let Some((revision, _)) = revision else {
             return Ok(false);
         };
         self.remember_heading(target, revision)?;
@@ -1742,9 +1755,11 @@ impl StockWrite {
         end: Instant,
         guard: &mut dyn FnMut() -> Result<()>,
     ) -> Result<String> {
-        self.wait_for_observation(end, guard, |output| {
-            output.observe_text(target, previous, expected)
-        })
+        Ok(self
+            .wait_for_observation(end, guard, |output| {
+                output.observe_text(target, previous, expected)
+            })?
+            .0)
     }
 
     /// Only after the last guarded keyboard write and its releases succeeded.
@@ -1756,22 +1771,25 @@ impl StockWrite {
         expected: &str,
         end: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<SourceObservation> {
-        let revision = self.wait_for_observation(end, progress, |output| {
+    ) -> Result<(SourceObservation, native_text::NativeText)> {
+        let (revision, page) = self.wait_for_observation(end, progress, |output| {
             output.observe_submitted_text(target, previous, expected)
         })?;
         progress()?;
         let opened = target.opened;
-        Ok(SourceObservation {
-            document: opened.document(),
-            page: opened.page(),
-            session: opened.session.clone(),
-            visit: opened.visit.clone(),
-            content_revision: Some(revision),
-            order_revision: Some(digest(&serde_json::to_vec(&opened.order())?)),
-            capability_revision: PROCEDURE.into(),
-            evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
-        })
+        Ok((
+            SourceObservation {
+                document: opened.document(),
+                page: opened.page(),
+                session: opened.session.clone(),
+                visit: opened.visit.clone(),
+                content_revision: Some(revision),
+                order_revision: Some(digest(&serde_json::to_vec(&opened.order())?)),
+                capability_revision: PROCEDURE.into(),
+                evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
+            },
+            page,
+        ))
     }
 
     fn observe_staged_question(
@@ -1786,7 +1804,7 @@ impl StockWrite {
         self.watch.ready()?;
         let revision = self.observe_submitted_text(target, target.previous()?.as_ref(), prefix)?;
         progress()?;
-        Ok(revision)
+        Ok(revision.map(|(revision, _)| revision))
     }
 
     fn observe_submitted_text(
@@ -1794,7 +1812,7 @@ impl StockWrite {
         target: &StockOutputTarget<'_>,
         previous: Option<&native_text::NativeText>,
         expected: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, native_text::NativeText)>> {
         let Some(revision) = self.observe_text(target, previous, expected)? else {
             return Ok(None);
         };
@@ -1806,12 +1824,12 @@ impl StockWrite {
         Ok(self.watch.stable()?.then_some(revision))
     }
 
-    fn wait_for_observation(
+    fn wait_for_observation<T>(
         &mut self,
         end: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
-        mut observe: impl FnMut(&mut Self) -> Result<Option<String>>,
-    ) -> Result<String> {
+        mut observe: impl FnMut(&mut Self) -> Result<Option<T>>,
+    ) -> Result<T> {
         loop {
             progress()?;
             if let Some(revision) = observe(self)? {
@@ -1826,7 +1844,7 @@ impl StockWrite {
         target: &StockOutputTarget<'_>,
         previous: Option<&native_text::NativeText>,
         expected: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, native_text::NativeText)>> {
         let (baseline, previous) = match &self.heading {
             Some((revision, heading)) => (Some(revision.clone()), Some(heading)),
             None => (target.revision(), previous),
@@ -2438,7 +2456,7 @@ LastOpen=@ByteArray({document})
             );
 
             fs::write(&path, answer)?;
-            let saved = output.wait_for_submitted_answer(
+            let (saved, saved_page) = output.wait_for_submitted_answer(
                 &target,
                 None,
                 &expected,
@@ -2453,6 +2471,7 @@ LastOpen=@ByteArray({document})
                 crate::conversation::STOCK_SUBMITTED_READBACK
             );
             assert_eq!(saved.content_revision, Some(digest(answer)));
+            assert_eq!(saved_page, native_text::read(answer)?);
             assert!(fs::read(&path)? == answer.as_slice());
 
             fs::write(&path, b"interrupted scene save")?;

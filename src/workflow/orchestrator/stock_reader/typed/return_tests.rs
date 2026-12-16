@@ -66,7 +66,63 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
                 before_paragraphs,
             )
         };
-        assert_eq!(readback()?, Some(digest(&saved)));
+        let (revision, page) = readback()?.expect("complete saved answer");
+        assert_eq!(revision, digest(&saved));
+        let binding_revision = Uuid::new_v4();
+        let baseline = super::StockTypedBaseline {
+            binding_revision,
+            observation: super::SourceObservation {
+                document: Uuid::new_v4(),
+                page: Uuid::new_v4(),
+                visit: "answer visit".into(),
+                session: "tablet session".into(),
+                content_revision: Some(revision),
+                order_revision: None,
+                capability_revision: super::PROCEDURE.into(),
+                evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
+            },
+            page,
+        };
+        assert!(baseline
+            .draft(binding_revision, &baseline.observation, &saved)?
+            .is_none());
+
+        let draft = "  double that again\n\n";
+        let prior = baseline.page.text();
+        let (_, old_history) = prior.split_once("\n\n").unwrap();
+        let edited = scene(&format!("{title}\n\n{draft}{old_history}"));
+        let current = super::SourceObservation {
+            content_revision: Some(digest(&edited)),
+            evidence_procedure: super::PROCEDURE.into(),
+            ..baseline.observation.clone()
+        };
+        assert_eq!(
+            baseline
+                .draft(binding_revision, &current, &edited)?
+                .as_deref(),
+            Some(draft)
+        );
+        assert!(baseline.draft(Uuid::new_v4(), &current, &edited)?.is_none());
+        for other in [
+            super::SourceObservation {
+                document: Uuid::new_v4(),
+                ..current.clone()
+            },
+            super::SourceObservation {
+                page: Uuid::new_v4(),
+                ..current.clone()
+            },
+            super::SourceObservation {
+                visit: "new visit".into(),
+                ..current.clone()
+            },
+            super::SourceObservation {
+                session: "new session".into(),
+                ..current.clone()
+            },
+        ] {
+            assert!(baseline.draft(binding_revision, &other, &edited)?.is_none());
+        }
 
         fs::write(
             &path,

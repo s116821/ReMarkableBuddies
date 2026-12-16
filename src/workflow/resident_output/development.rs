@@ -2474,7 +2474,10 @@ pub(in crate::workflow) mod saved_reader {
         expected: &str,
         first_notebook: bool,
     ) -> Result<Option<String>> {
-        read_revision_at(path, owner, baseline, previous, expected, first_notebook, 2)
+        Ok(
+            read_revision_at(path, owner, baseline, previous, expected, first_notebook, 2)?
+                .map(|(revision, _)| revision),
+        )
     }
 
     pub(in crate::workflow) fn read_revision_at(
@@ -2485,7 +2488,7 @@ pub(in crate::workflow) mod saved_reader {
         expected: &str,
         first_notebook: bool,
         before_paragraphs: usize,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(String, NativeText)>> {
         let Some(bytes) =
             NativeOutputBackend::read_native_asset(path, SCENE_LIMIT, owner, baseline.is_none())?
         else {
@@ -2507,7 +2510,7 @@ pub(in crate::workflow) mod saved_reader {
         };
         Ok(
             matches_reader_save(previous, &saved, expected, false, before_paragraphs)?
-                .then_some(revision),
+                .then_some((revision, saved)),
         )
     }
 

@@ -37,7 +37,55 @@ fn return_question_position(
     ))
 }
 
+impl StockTypedBaseline {
+    fn draft(
+        &self,
+        binding_revision: Uuid,
+        current: &SourceObservation,
+        scene: &[u8],
+    ) -> Result<Option<String>> {
+        let saved = &self.observation;
+        if self.binding_revision != binding_revision
+            || saved.document != current.document
+            || saved.page != current.page
+            || saved.session != current.session
+            || saved.visit != current.visit
+            || saved.content_revision == current.content_revision
+        {
+            return Ok(None);
+        }
+        let text =
+            crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
+                &self.page,
+                &native_text::read(scene)?,
+            )?;
+        Ok((!text.trim().is_empty()).then_some(text))
+    }
+}
+
 impl<M: LLMEngine> Orchestrator<M> {
+    /// Read an edit above the last confirmed answer on the same bound page.
+    pub fn stock_typed_draft(&self) -> Result<Option<(SourceObservation, String)>> {
+        let Some(baseline) = &self.stock_typed_baseline else {
+            return Ok(None);
+        };
+        let saved = &baseline.observation;
+        let notebook = Notebook::installed()?.for_typed_reply();
+        let Some((selected, scene)) =
+            notebook.submitted_scene(saved.document, saved.page, &saved.session, &saved.visit)?
+        else {
+            return Ok(None);
+        };
+        let Some(binding) = stock_binding(&self.ledger, selected.document(), selected.page())?
+        else {
+            return Ok(None);
+        };
+        let current = stock_observation(&selected, digest(&scene))?;
+        Ok(baseline
+            .draft(binding.binding_revision(), &current, &scene)?
+            .map(|draft| (current, draft)))
+    }
+
     pub(super) fn resume_stock_typed_answer(
         &mut self,
         notebook: &Notebook,
@@ -51,6 +99,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let Some(reply) = self.ledger.unwritten_typed_reply(binding, &seal)? else {
             return Ok(());
         };
+        self.stock_typed_baseline = None;
         let previous = native_text::read(scene)?;
         let (cursor, before_paragraphs) = return_question_position(&previous, &reply.question)?;
         let tail = format_answer_after_question(&reply.answer);
@@ -89,7 +138,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 Ok(())
             },
         )?;
-        let observation = output.wait_for_submitted_answer(
+        let (observation, page) = output.wait_for_submitted_answer(
             &target,
             Some(&previous),
             &tail,
@@ -104,9 +153,15 @@ impl<M: LLMEngine> Orchestrator<M> {
             binding.binding_revision(),
             &selected.session,
             PROCEDURE,
-            observation,
+            observation.clone(),
             &answer,
-        )
+        )?;
+        self.stock_typed_baseline = Some(StockTypedBaseline {
+            observation,
+            binding_revision: binding.binding_revision(),
+            page,
+        });
+        Ok(())
     }
 
     /// The editor owns Submit and conditional clearing. Its verified post-clear
@@ -159,6 +214,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             seal: digest(cleared_scene),
         };
+        self.stock_typed_baseline = None;
         let mut page = StockTypedPage {
             notebook: Notebook::installed()?.for_typed_reply(),
             workflow: &mut self.workflow,
@@ -171,7 +227,23 @@ impl<M: LLMEngine> Orchestrator<M> {
             prefix: String::new(),
             submitted_answer: None,
         };
-        dispatch.answer_typed_followup(&self.ledger, &mut self.llm, submitted, cleared, &mut page)
+        let delivery = dispatch.answer_typed_followup(
+            &self.ledger,
+            &mut self.llm,
+            submitted,
+            cleared,
+            &mut page,
+        )?;
+        if delivery == TypedReplyDelivery::Confirmed {
+            if let Some((_, observation, saved_page)) = page.submitted_answer {
+                self.stock_typed_baseline = Some(StockTypedBaseline {
+                    observation,
+                    binding_revision: bound.binding_revision(),
+                    page: saved_page,
+                });
+            }
+        }
+        Ok(delivery)
     }
 }
 
@@ -185,23 +257,23 @@ struct StockTypedPage<'a> {
     exchange: Uuid,
     output: Option<StockWrite>,
     prefix: String,
-    submitted_answer: Option<(Selection, SourceObservation)>,
+    submitted_answer: Option<(Selection, SourceObservation, native_text::NativeText)>,
+}
+
+fn stock_observation(selected: &Selection, seal: String) -> Result<SourceObservation> {
+    Ok(SourceObservation {
+        document: selected.document(),
+        page: selected.page(),
+        visit: selected.visit.clone(),
+        session: selected.session.clone(),
+        order_revision: Some(digest(&serde_json::to_vec(&selected.order())?)),
+        content_revision: Some(seal),
+        capability_revision: PROCEDURE.into(),
+        evidence_procedure: PROCEDURE.into(),
+    })
 }
 
 impl StockTypedPage<'_> {
-    fn observation(&self, selected: &Selection, seal: String) -> Result<SourceObservation> {
-        Ok(SourceObservation {
-            document: selected.document(),
-            page: selected.page(),
-            visit: selected.visit.clone(),
-            session: selected.session.clone(),
-            order_revision: Some(digest(&serde_json::to_vec(&selected.order())?)),
-            content_revision: Some(seal),
-            capability_revision: PROCEDURE.into(),
-            evidence_procedure: PROCEDURE.into(),
-        })
-    }
-
     fn delta(state: &PageState, exchange_id: Uuid, edit: &Edit) -> Result<String> {
         ensure!(edit.before == *state, "Typed stock edit baseline differs");
         let [exchange] = edit.expected.exchanges.as_slice() else {
@@ -379,7 +451,7 @@ impl StockTypedPage<'_> {
         rest.and(released)?;
         let end = Instant::now() + SAVE_BUDGET;
         let (seal, submitted) = if edit.action == EditAction::PresentAnswer {
-            let observation = output.wait_for_submitted_answer(
+            let (observation, saved_page) = output.wait_for_submitted_answer(
                 &target,
                 Some(&self.previous),
                 &expected,
@@ -393,7 +465,7 @@ impl StockTypedPage<'_> {
                 .content_revision
                 .clone()
                 .context("Typed stock answer save has no revision")?;
-            (seal, Some(observation))
+            (seal, Some((observation, saved_page)))
         } else {
             let seal =
                 output.wait_for_text(&target, Some(&self.previous), &expected, end, &mut || {
@@ -407,8 +479,8 @@ impl StockTypedPage<'_> {
         self.prefix = expected;
         self.output = Some(output);
         let page = Box::new(self.state.clone());
-        if let Some(observation) = submitted {
-            self.submitted_answer = Some((selected, observation.clone()));
+        if let Some((observation, saved_page)) = submitted {
+            self.submitted_answer = Some((selected, observation.clone(), saved_page));
             let answer = &edit.expected.exchanges[0].turns[1];
             Ok(Effect::VerifiedPair {
                 page,
@@ -500,7 +572,7 @@ impl PageBackend for StockTypedPage<'_> {
 
 impl SubmittedReaderPage for StockTypedPage<'_> {
     fn observe_typed_answer(&mut self, evidence: &CompletionEvidence) -> Result<SourceObservation> {
-        let (selected, original) = self
+        let (selected, original, _) = self
             .submitted_answer
             .as_ref()
             .context("Typed stock answer was not submitted")?;
@@ -522,7 +594,9 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
             .context("Typed stock answer output absent")?
             .observe_submitted_text(&target, Some(&self.previous), &self.prefix)?;
         ensure!(
-            revision.as_deref() == Some(self.state.seal.as_str()),
+            revision
+                .as_ref()
+                .is_some_and(|(seal, _)| *seal == self.state.seal),
             "Typed stock answer save changed before settlement"
         );
         self.notebook.check_session(&selected.session)?;
@@ -545,7 +619,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
             .with_context(|| {
                 crate::workflow::conversation_dispatch::LeftSubmittedPage(owner.clone())
             })?;
-        self.observation(&selected, digest(&scene))
+        stock_observation(&selected, digest(&scene))
     }
 
     fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
