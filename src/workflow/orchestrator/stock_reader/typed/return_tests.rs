@@ -265,6 +265,7 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         let binding_revision = Uuid::new_v4();
         let baseline = super::StockTypedBaseline {
             binding_revision,
+            root_revision: None,
             observation: super::SourceObservation {
                 document: Uuid::new_v4(),
                 page: Uuid::new_v4(),

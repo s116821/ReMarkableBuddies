@@ -1,5 +1,6 @@
 //! Submit and present a typed turn on its existing stock conversation page.
 use super::*;
+mod boundary;
 #[cfg(test)]
 mod return_tests;
 use crate::{
@@ -47,19 +48,22 @@ pub(super) fn return_question_position(
 }
 
 impl StockTypedBaseline {
-    fn draft(
+    fn matches_visit(&self, binding_revision: Uuid, current: &SourceObservation) -> bool {
+        let saved = &self.observation;
+        self.binding_revision == binding_revision
+            && saved.document == current.document
+            && saved.page == current.page
+            && saved.session == current.session
+            && saved.visit == current.visit
+    }
+
+    pub(super) fn draft(
         &self,
         binding_revision: Uuid,
         current: &SourceObservation,
         scene: &[u8],
     ) -> Result<Option<String>> {
-        let saved = &self.observation;
-        if self.binding_revision != binding_revision
-            || saved.document != current.document
-            || saved.page != current.page
-            || saved.session != current.session
-            || saved.visit != current.visit
-        {
+        if !self.matches_visit(binding_revision, current) {
             return Ok(None);
         }
         // The first observed save can already include the next draft. Compare
@@ -80,7 +84,6 @@ impl StockTypedBaseline {
         mut read: impl FnMut() -> Result<(Selection, Vec<u8>)>,
         clear_if_current: impl FnOnce(&SourceObservation) -> Result<()>,
     ) -> Result<(SubmittedUser, SourceObservation, Vec<u8>)> {
-        let baseline = active.as_ref().context("Stock draft baseline absent")?;
         let (selected, scene) = read()?;
         let current = stock_observation(&selected, digest(&scene))?;
         ensure!(
@@ -93,6 +96,8 @@ impl StockTypedBaseline {
             binding.receipt().evidence_origin == PROCEDURE,
             "Stock draft binding changed"
         );
+        let baseline = Self::for_visit(active.as_ref(), ledger, &binding, &current, &scene)?
+            .context("Stock draft baseline absent")?;
         let draft = baseline
             .draft(binding.binding_revision(), &current, &scene)?
             .context("No current stock draft to submit")?;
@@ -115,7 +120,12 @@ impl StockTypedBaseline {
 
         // Once retained, the same visible draft cannot become another turn,
         // even if the editor loses its acknowledgement and Submit gets a new ID.
-        let original = active.take().context("Stock draft baseline absent")?;
+        let original = match baseline {
+            std::borrow::Cow::Borrowed(_) => {
+                active.take().context("Stock draft baseline absent")?
+            }
+            std::borrow::Cow::Owned(recovered) => recovered,
+        };
         let confirm_clear = || -> Result<_> {
             submitted.check_current(ledger)?;
             clear_if_current(&current)?;
@@ -153,6 +163,7 @@ impl StockWrite {
         Ok(StockTypedBaseline {
             observation: stock_observation(target.opened, seal)?,
             binding_revision,
+            root_revision: None,
             page,
         })
     }
@@ -161,21 +172,33 @@ impl StockWrite {
 impl<M: LLMEngine> Orchestrator<M> {
     /// Read an edit above the last verified content on the same bound page.
     pub fn stock_typed_draft(&self) -> Result<Option<(SourceObservation, String)>> {
-        let Some(baseline) = &self.stock_typed_baseline else {
-            return Ok(None);
-        };
-        let saved = &baseline.observation;
         let notebook = Notebook::installed()?.for_typed_reply();
-        let Some((selected, scene)) =
-            notebook.submitted_scene(saved.document, saved.page, &saved.session, &saved.visit)?
+        let visit = notebook.select()?;
+        let Some(binding) = stock_binding(&self.ledger, visit.document(), visit.page())?
+            .filter(|binding| binding.receipt().evidence_origin == PROCEDURE)
         else {
             return Ok(None);
         };
-        let Some(binding) = stock_binding(&self.ledger, selected.document(), selected.page())?
+        let Some((selected, scene)) = notebook.submitted_scene(
+            visit.document(),
+            visit.page(),
+            &visit.session,
+            &visit.visit,
+        )?
         else {
             return Ok(None);
         };
         let current = stock_observation(&selected, digest(&scene))?;
+        let Some(baseline) = StockTypedBaseline::for_visit(
+            self.stock_typed_baseline.as_ref(),
+            &self.ledger,
+            &binding,
+            &current,
+            &scene,
+        )?
+        else {
+            return Ok(None);
+        };
         Ok(baseline
             .draft(binding.binding_revision(), &current, &scene)?
             .map(|draft| (current, draft)))
@@ -347,7 +370,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         )?;
         self.stock_typed_baseline = page
             .readback
-            .into_baseline(delivery, bound.binding_revision());
+            .into_baseline(delivery, bound.binding_revision())
+            .and_then(|baseline| baseline.remember(&self.ledger));
         Ok(delivery)
     }
 }
@@ -401,6 +425,7 @@ impl TypedReadback {
         Some(StockTypedBaseline {
             observation,
             binding_revision,
+            root_revision: None,
             page,
         })
     }

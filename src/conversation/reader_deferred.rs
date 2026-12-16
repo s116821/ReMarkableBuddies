@@ -34,6 +34,12 @@ struct ClaimedReaderReply {
     heads: Captured,
 }
 
+/// The revision to settle or verify when the editor eventually saves.
+pub(crate) enum ReaderReadback {
+    Answer(PendingResidentReaderOutput, String),
+    Notice(Uuid),
+}
+
 impl Ledger {
     /// Recover only a local Reader answer whose verified question is still on this page.
     pub(crate) fn unwritten_reader_reply(
@@ -166,7 +172,7 @@ impl Ledger {
         reply: UnwrittenReaderReply,
         notice: bool,
         write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
-    ) -> Result<Option<(PendingResidentReaderOutput, String)>> {
+    ) -> Result<ReaderReadback> {
         let mut claim = self.claim_unwritten_reader_reply(reply)?;
         let mut started = false;
         let result = write(&mut || {
@@ -190,13 +196,14 @@ impl Ledger {
                 bail!("Expected a saved Reader answer");
             };
             *prewrite = None;
-            self.release_unwritten_reader_reply(claim)?;
-            return Ok(None);
+            return self
+                .release_unwritten_reader_reply(claim)
+                .map(ReaderReadback::Notice);
         }
-        Ok(Some((
+        Ok(ReaderReadback::Answer(
             claim.pending,
             claim.awaiting.text.context("Saved answer has no text")?,
-        )))
+        ))
     }
 
     pub(crate) fn deferred_reader_notice(
@@ -262,7 +269,7 @@ impl Ledger {
     }
 
     /// Only a live writer which has attempted zero answer keys can release its claim.
-    fn release_unwritten_reader_reply(&self, claim: ClaimedReaderReply) -> Result<()> {
+    fn release_unwritten_reader_reply(&self, claim: ClaimedReaderReply) -> Result<Uuid> {
         // The claim published its own receipt and outcome fact alongside the root and draft.
         // Pin those two new records as well as the original question and page binding.
         let current = self.store.capture_values(
@@ -283,7 +290,7 @@ impl Ledger {
         let (revision, _) = pending
             .revisions
             .context("Original answer claim revision missing")?;
-        self.advance_with_capture(
+        let (commit, _) = self.advance_with_capture(
             crate::writer::stage(pending.acknowledgment.operation, "no-answer-key-attempted"),
             ExpectedHeads([pending.acknowledgment.applied_root_revision].into()),
             ExpectedHeads([revision].into()),
@@ -295,7 +302,7 @@ impl Ledger {
             None,
             None,
         )?;
-        Ok(())
+        Ok(commit.historical.applied_root_revision)
     }
     fn first_scene_operation(binding: &HistoricalPageAssociation) -> Uuid {
         crate::writer::stage(binding.receipt().operation, "resident-first-scene-output")

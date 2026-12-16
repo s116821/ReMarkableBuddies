@@ -2576,7 +2576,8 @@ pub(in crate::workflow) mod saved_reader {
         let expected = match expected {
             SavedText::Exact(text) => text,
             SavedText::SubmittedReply(text) => {
-                project_reply_baseline(&mut saved, previous, text)?;
+                let complete = previous.map_or(0, scene_characters) + text.chars().count();
+                project_reply_baseline(&mut saved, complete)?;
                 text
             }
         };
@@ -2587,23 +2588,22 @@ pub(in crate::workflow) mod saved_reader {
         )
     }
 
+    pub(in crate::workflow) fn scene_characters(page: &NativeText) -> usize {
+        page.paragraphs
+            .iter()
+            .map(|p| p.characters.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1)
+    }
+
     // The sole possible extra span starts immediately below the heading. Remove
     // it only from the in-memory comparison, then require the entire original
     // exchange, history, layout and ink to match. Keep the real file digest.
-    fn project_reply_baseline(
+    pub(in crate::workflow) fn project_reply_baseline(
         saved: &mut NativeText,
-        previous: Option<&NativeText>,
-        expected: &str,
+        complete: usize,
     ) -> Result<()> {
-        let characters = |page: &NativeText| {
-            page.paragraphs
-                .iter()
-                .map(|p| p.characters.len() + 1)
-                .sum::<usize>()
-                .saturating_sub(1)
-        };
-        let complete = previous.map_or(0, characters) + expected.chars().count();
-        let mut extra = characters(saved).saturating_sub(complete);
+        let mut extra = scene_characters(saved).saturating_sub(complete);
         if extra == 0 {
             return Ok(());
         }
