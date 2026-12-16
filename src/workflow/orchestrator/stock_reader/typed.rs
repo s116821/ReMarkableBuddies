@@ -1,4 +1,4 @@
-//! Present one already-submitted typed turn on its existing stock conversation page.
+//! Submit and present a typed turn on its existing stock conversation page.
 use super::*;
 #[cfg(test)]
 mod return_tests;
@@ -61,6 +61,68 @@ impl StockTypedBaseline {
             )?;
         Ok((!text.trim().is_empty()).then_some(text))
     }
+
+    pub(super) fn submit(
+        active: &mut Option<Self>,
+        ledger: &Ledger,
+        operation: Uuid,
+        expected: &SourceObservation,
+        mut read: impl FnMut() -> Result<(Selection, Vec<u8>)>,
+        clear_if_current: impl FnOnce(&SourceObservation) -> Result<()>,
+    ) -> Result<(SubmittedUser, SourceObservation, Vec<u8>)> {
+        let baseline = active.as_ref().context("Stock draft baseline absent")?;
+        let (selected, scene) = read()?;
+        let current = stock_observation(&selected, digest(&scene))?;
+        ensure!(
+            !operation.is_nil() && &current == expected,
+            "Stock Submit no longer matches this edit"
+        );
+        let binding = stock_binding(ledger, current.document, current.page)?
+            .context("Submitted stock page has no local binding")?;
+        ensure!(
+            binding.receipt().evidence_origin == PROCEDURE,
+            "Stock draft binding changed"
+        );
+        let draft = baseline
+            .draft(binding.binding_revision(), &current, &scene)?
+            .context("No current stock draft to submit")?;
+        let mut user = turn(
+            binding.receipt().conversation,
+            operation,
+            Role::User,
+            Outcome::Interpreted,
+            Some(draft.clone()),
+        )?;
+        user.id = crate::writer::stage(operation, "composer-user");
+        let submitted = ledger.submit_composer_draft_at(
+            ExpectedHeads([binding.root_revision()].into()),
+            user,
+            &draft,
+            current.document,
+            current.page,
+            &current.visit,
+        )?;
+
+        // Once retained, the same visible draft cannot become another turn,
+        // even if the editor loses its acknowledgement and Submit gets a new ID.
+        let original = active.take().context("Stock draft baseline absent")?;
+        let confirm_clear = || -> Result<_> {
+            submitted.check_current(ledger)?;
+            clear_if_current(&current)?;
+            let (selected, cleared_scene) = read()?;
+            let cleared = stock_observation(&selected, digest(&cleared_scene))?;
+            ensure!(
+                cleared.document == current.document
+                    && cleared.page == current.page
+                    && cleared.session == current.session
+                    && cleared.visit == current.visit
+                    && native_text::read(&cleared_scene)? == original.page,
+                "Stock editor did not restore the original conversation"
+            );
+            Ok((submitted, cleared, cleared_scene))
+        };
+        confirm_clear().context("Typed turn saved but draft clearing unconfirmed")
+    }
 }
 
 impl StockWrite {
@@ -107,6 +169,42 @@ impl<M: LLMEngine> Orchestrator<M> {
         Ok(baseline
             .draft(binding.binding_revision(), &current, &scene)?
             .map(|draft| (current, draft)))
+    }
+
+    /// Called only for an explicit Submit. Reuse its operation ID on redelivery.
+    /// The editor clears just this revision and acknowledges its saved change.
+    pub fn submit_stock_typed_followup(
+        &mut self,
+        dispatch: &mut Dispatch<'_>,
+        operation: Uuid,
+        expected: &SourceObservation,
+        mut input: RequestInput,
+        clear_if_current: impl FnOnce(&SourceObservation, &mut RequestInput) -> Result<()>,
+    ) -> Result<TypedReplyDelivery> {
+        dispatch.require_ledger(&self.ledger)?;
+        ensure!(
+            dispatch.admits(Mode::Reader, false) || dispatch.admits(Mode::Writer, false),
+            "No enabled Buddy for stock Submit"
+        );
+        let notebook = Notebook::installed()?.for_typed_reply();
+        let (submitted, cleared, scene) = StockTypedBaseline::submit(
+            &mut self.stock_typed_baseline,
+            &self.ledger,
+            operation,
+            expected,
+            || {
+                notebook
+                    .submitted_scene(
+                        expected.document,
+                        expected.page,
+                        &expected.session,
+                        &expected.visit,
+                    )?
+                    .context("Stock draft visit ended")
+            },
+            |current| clear_if_current(current, &mut input),
+        )?;
+        self.answer_stock_typed_followup(dispatch, submitted, cleared, &scene, input)
     }
 
     pub(super) fn resume_stock_typed_answer(
@@ -318,7 +416,7 @@ impl TypedReadback {
     }
 }
 
-fn stock_observation(selected: &Selection, seal: String) -> Result<SourceObservation> {
+pub(super) fn stock_observation(selected: &Selection, seal: String) -> Result<SourceObservation> {
     Ok(SourceObservation {
         document: selected.document(),
         page: selected.page(),
