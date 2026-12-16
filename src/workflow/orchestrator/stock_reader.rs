@@ -3940,15 +3940,25 @@ ANSWER: Deferred"#;
                 )?;
                 assert!(saves.progress(&notebook, &reopened, session).is_none());
                 assert!(saves.current.is_some());
+                if notice {
+                    // This turn wins before the editor saves the earlier notice.
+                    reopened.append(
+                        Uuid::new_v4(),
+                        ExpectedHeads([bound.root_revision()].into()),
+                        turn(
+                            conversation,
+                            Uuid::new_v4(),
+                            Role::User,
+                            Outcome::Interpreted,
+                            Some("New question".into()),
+                        )?,
+                        vec![],
+                    )?;
+                }
                 let replacement = path.join(document.to_string()).join("next.tmp");
                 fs::write(&replacement, &full)?;
                 fs::rename(replacement, &scene_path)?;
-                let baseline = saves
-                    .progress(&notebook, &reopened, session)
-                    .context("late save missing")?;
-                assert_eq!(baseline.observation.document, document);
-                assert_eq!(baseline.observation.content_revision, Some(digest(&full)));
-                assert_eq!(baseline.page, native_text::read(&answer_only)?);
+                let baseline = saves.progress(&notebook, &reopened, session);
                 assert!(saves.current.is_none());
                 fs::write(&scene_path, &full)?;
                 assert!(saves
@@ -3976,22 +3986,13 @@ ANSWER: Deferred"#;
                 assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
                     if turn.outcome == expected && turn.text.as_ref() == Some(&stored)));
                 if notice {
-                    // A late readback must not reassign an old notice to a newer turn.
-                    assert_eq!(baseline.root_revision, Some(latest.root_revision()));
-                    reopened.append(
-                        Uuid::new_v4(),
-                        ExpectedHeads([latest.root_revision()].into()),
-                        turn(
-                            conversation,
-                            Uuid::new_v4(),
-                            Role::User,
-                            Outcome::Interpreted,
-                            Some("New question".into()),
-                        )?,
-                        vec![],
-                    )?;
-                    assert!(baseline.remember(&reopened).is_none());
+                    assert_ne!(bound.root_revision(), latest.root_revision());
+                    assert!(baseline.is_none());
                 } else {
+                    let baseline = baseline.context("late save missing")?;
+                    assert_eq!(baseline.observation.document, document);
+                    assert_eq!(baseline.observation.content_revision, Some(digest(&full)));
+                    assert_eq!(baseline.page, native_text::read(&answer_only)?);
                     drop(baseline);
                     drop(reopened);
                     let restarted = open()?;
