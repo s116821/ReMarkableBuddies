@@ -1024,6 +1024,7 @@ impl Workflow {
     pub(super) fn wait_for_stock_reader(
         &mut self,
         blank_start: bool,
+        mut on_idle: impl FnMut(),
     ) -> Result<crate::device::request_input::ReleasedReaderInput> {
         self.check_request_progress()?;
         let health = &mut self.service_health;
@@ -1033,6 +1034,7 @@ impl Workflow {
                     if let Some(health) = health {
                         health.progress()?;
                     }
+                    on_idle();
                     Ok(())
                 })?;
         log::info!("Stock Reader hold released");

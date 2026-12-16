@@ -83,7 +83,19 @@ impl<M: LLMEngine> Orchestrator<M> {
         log::info!("RM2 stock notebook {role} ready");
         loop {
             let _run = crate::measurement::Run::new();
-            let released = self.workflow.wait_for_stock_reader(true)?;
+            // Listen for the next hold as soon as the last key is released. The
+            // previous answer can still be confirmed while another page is open.
+            let released = self.workflow.wait_for_stock_reader(true, || {
+                if let Some(baseline) =
+                    self.stock_reply_saves
+                        .progress(&notebook, &self.ledger, |session| {
+                            notebook.check_session(session)
+                        })
+                {
+                    // A newer title, Writer draft or notice owns its own baseline.
+                    self.stock_typed_baseline.get_or_insert(baseline);
+                }
+            })?;
             let deadline = released.released_at + Duration::from_secs(90);
             let result = match released.gesture {
                 ResidentGesture::Reader => {
@@ -182,8 +194,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             "New stock conversation page is occupied"
         );
         let path = notebook.scene_path(&selection)?;
-        output.watch.select_created_sibling(&path)?;
-        output.path = path;
+        output.scene.watch.select_created_sibling(&path)?;
+        output.scene.path = path;
         let end = deadline.min(Instant::now() + SAVE_BUDGET);
         output.write(
             &mut self.workflow,
@@ -1024,29 +1036,14 @@ impl<M: LLMEngine> Orchestrator<M> {
             &text,
             before.as_deref(),
         )?;
-        let (saved, page) = output.wait_for_submitted_answer(
+        self.stock_reply_saves.track(output.submitted(
             &target,
-            previous.as_ref(),
-            &expected,
-            Instant::now() + save_budget,
-            &mut || {
-                self.workflow.check_request_progress()?;
-                notebook.check_session(&opened.session)
-            },
-        )?;
-        self.ledger.complete_saved_reader_output(
-            &pending,
+            previous,
+            expected,
+            pending,
             binding.binding_revision(),
-            &opened.session,
-            PROCEDURE,
-            saved.clone(),
-            &stored_answer,
-        )?;
-        self.stock_typed_baseline = Some(StockTypedBaseline {
-            observation: saved,
-            binding_revision: binding.binding_revision(),
-            page,
-        });
+            stored_answer,
+        ));
         Ok(())
     }
 }
@@ -1520,11 +1517,15 @@ struct StockRecognitionDisplay<'request, 'page> {
 
 struct StockWrite {
     keyboard: Keyboard,
+    scene: StockScene,
+    cursor: StockCursor,
+    heading: Option<(String, native_text::NativeText)>,
+}
+
+struct StockScene {
     path: PathBuf,
     watch: SceneEvents,
     scene_owner: (u32, u32),
-    cursor: StockCursor,
-    heading: Option<(String, native_text::NativeText)>,
     // Normally insert just below the heading. A resumed reply follows its saved question.
     before_paragraphs: usize,
 }
@@ -1737,12 +1738,14 @@ impl StockWrite {
         let watch = SceneEvents::new(path.clone())?;
         let mut output = Self {
             keyboard,
-            path,
-            watch,
-            scene_owner: (0, 0),
+            scene: StockScene {
+                path,
+                watch,
+                scene_owner: (0, 0),
+                before_paragraphs: 2,
+            },
             cursor: StockCursor::Body,
             heading: None,
-            before_paragraphs: 2,
         };
         output.check_text(&text)?;
         let keyboard_path = output
@@ -1793,7 +1796,7 @@ impl StockWrite {
         guard()?;
         let mut require_revision = || -> Result<()> {
             ensure!(
-                !self.watch.ready()?
+                !self.scene.watch.ready()?
                     && target
                         .notebook
                         .scene(target.opened)?
@@ -1858,20 +1861,7 @@ impl StockWrite {
             output.observe_submitted_text(target, previous, expected)
         })?;
         progress()?;
-        let opened = target.opened;
-        Ok((
-            SourceObservation {
-                document: opened.document(),
-                page: opened.page(),
-                session: opened.session.clone(),
-                visit: opened.visit.clone(),
-                content_revision: Some(revision),
-                order_revision: Some(digest(&serde_json::to_vec(&opened.order())?)),
-                capability_revision: PROCEDURE.into(),
-                evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
-            },
-            page,
-        ))
+        Ok((submitted_observation(target.opened, revision)?, page))
     }
 
     fn observe_staged_question(
@@ -1883,7 +1873,7 @@ impl StockWrite {
         progress()?;
         // Drain already delivered events before a single sample. Changes
         // during the read still make this optional evidence unavailable.
-        self.watch.ready()?;
+        self.scene.watch.ready()?;
         let revision = self.observe_submitted_text(target, target.previous()?.as_ref(), prefix)?;
         progress()?;
         Ok(revision.map(|(revision, _)| revision))
@@ -1898,12 +1888,10 @@ impl StockWrite {
         let Some(revision) = self.observe_text(target, previous, expected)? else {
             return Ok(None);
         };
-        ensure!(
-            self.path == target.notebook.scene_path(target.opened)?,
-            "Submitted stock scene path differs"
-        );
-        target.notebook.check_saved_target(target.opened)?;
-        Ok(self.watch.stable()?.then_some(revision))
+        Ok(self
+            .scene
+            .saved_target(target.notebook, target.opened)?
+            .then_some(revision))
     }
 
     fn wait_for_observation<T>(
@@ -1917,7 +1905,7 @@ impl StockWrite {
             if let Some(revision) = observe(self)? {
                 return Ok(revision);
             }
-            self.watch.wait_for_save(end, progress)?;
+            self.scene.watch.wait_for_save(end, progress)?;
         }
     }
 
@@ -1931,10 +1919,57 @@ impl StockWrite {
             Some((revision, heading)) => (Some(revision.clone()), Some(heading)),
             None => (target.revision(), previous),
         };
+        self.scene.observe(baseline.as_deref(), previous, expected)
+    }
+
+    /// Consume the writer after the final key release. Only the readback
+    /// state survives, so a late save can never move focus or replay input.
+    fn submitted(
+        self,
+        target: &StockOutputTarget<'_>,
+        previous: Option<native_text::NativeText>,
+        expected: String,
+        pending: crate::conversation::PendingResidentReaderOutput,
+        binding_revision: Uuid,
+        answer: String,
+    ) -> StockReplySave {
+        let (baseline, previous) = match self.heading {
+            Some((revision, heading)) => (Some(revision), Some(heading)),
+            None => (target.revision(), previous),
+        };
+        StockReplySave {
+            scene: self.scene,
+            opened: target.opened.clone(),
+            baseline,
+            previous,
+            expected,
+            pending,
+            binding_revision,
+            answer,
+        }
+    }
+}
+
+impl StockScene {
+    fn saved_target(&mut self, notebook: &Notebook, opened: &Selection) -> Result<bool> {
+        ensure!(
+            self.path == notebook.scene_path(opened)?,
+            "Submitted stock scene path differs"
+        );
+        notebook.check_saved_target(opened)?;
+        self.watch.stable()
+    }
+
+    fn observe(
+        &mut self,
+        baseline: Option<&str>,
+        previous: Option<&native_text::NativeText>,
+        expected: &str,
+    ) -> Result<Option<(String, native_text::NativeText)>> {
         let revision = read_revision_at(
             &self.path,
             self.scene_owner,
-            baseline.as_deref(),
+            baseline,
             previous,
             expected,
             previous.is_none(),
@@ -1945,6 +1980,103 @@ impl StockWrite {
         } else {
             Ok(None)
         }
+    }
+}
+
+fn submitted_observation(opened: &Selection, revision: String) -> Result<SourceObservation> {
+    let mut observation = typed::stock_observation(opened, revision)?;
+    observation.evidence_procedure = crate::conversation::STOCK_SUBMITTED_READBACK.into();
+    Ok(observation)
+}
+
+/// Keep the current write and one overlapping save. A gesture alone never
+/// retires a watch. Only the newest submission can establish a draft baseline.
+/// Earlier unconfirmed writes stay in the ledger for reconciliation.
+#[derive(Default)]
+pub(super) struct StockReplySaves {
+    current: Option<Box<StockReplySave>>,
+    previous: Option<Box<StockReplySave>>,
+}
+
+impl StockReplySaves {
+    fn track(&mut self, save: StockReplySave) {
+        if let Some(older) = self.current.replace(Box::new(save)) {
+            self.previous = Some(older);
+        }
+    }
+
+    fn progress(
+        &mut self,
+        notebook: &Notebook,
+        ledger: &Ledger,
+        check_session: impl Fn(&str) -> Result<()>,
+    ) -> Option<StockTypedBaseline> {
+        let poll = |slot: &mut Option<Box<StockReplySave>>| {
+            let result = slot.as_mut()?.confirm(notebook, ledger, &check_session);
+            let baseline = match result {
+                Ok(None) => return None,
+                Ok(done) => done,
+                Err(error) => {
+                    log::warn!("Stock answer save unconfirmed: {error:#}");
+                    None
+                }
+            };
+            *slot = None;
+            baseline
+        };
+        let _ = poll(&mut self.previous);
+        poll(&mut self.current)
+    }
+}
+
+struct StockReplySave {
+    scene: StockScene,
+    opened: Selection,
+    baseline: Option<String>,
+    previous: Option<native_text::NativeText>,
+    expected: String,
+    pending: crate::conversation::PendingResidentReaderOutput,
+    binding_revision: Uuid,
+    answer: String,
+}
+
+impl StockReplySave {
+    fn confirm(
+        &mut self,
+        notebook: &Notebook,
+        ledger: &Ledger,
+        check_session: impl Fn(&str) -> Result<()>,
+    ) -> Result<Option<StockTypedBaseline>> {
+        if !self.scene.watch.ready()? {
+            return Ok(None);
+        }
+        check_session(&self.opened.session)?;
+        let Some((revision, page)) = self.scene.observe(
+            self.baseline.as_deref(),
+            self.previous.as_ref(),
+            &self.expected,
+        )?
+        else {
+            return Ok(None);
+        };
+        if !self.scene.saved_target(notebook, &self.opened)? {
+            return Ok(None);
+        }
+        check_session(&self.opened.session)?;
+        let observation = submitted_observation(&self.opened, revision)?;
+        ledger.complete_saved_reader_output(
+            &self.pending,
+            self.binding_revision,
+            &self.opened.session,
+            PROCEDURE,
+            observation.clone(),
+            &self.answer,
+        )?;
+        Ok(Some(StockTypedBaseline {
+            observation,
+            binding_revision: self.binding_revision,
+            page,
+        }))
     }
 }
 
@@ -2476,12 +2608,14 @@ LastOpen=@ByteArray({document})
             let metadata = fs::metadata(path.parent().context("fixture notebook absent")?)?;
             let mut output = StockWrite {
                 keyboard: Keyboard::try_new(true, true)?,
-                watch: SceneEvents::new(path.clone())?,
-                path: path.clone(),
-                scene_owner: (metadata.uid(), metadata.gid()),
+                scene: StockScene {
+                    watch: SceneEvents::new(path.clone())?,
+                    path: path.clone(),
+                    scene_owner: (metadata.uid(), metadata.gid()),
+                    before_paragraphs: 2,
+                },
                 cursor: StockCursor::Body,
                 heading: None,
-                before_paragraphs: 2,
             };
 
             // This complete save also contains pen strokes. They may have
@@ -3587,12 +3721,14 @@ ANSWER: Deferred"#;
             };
             let mut output = StockWrite {
                 keyboard: Keyboard::try_new(true, true)?,
-                watch: SceneEvents::new(scene_path.clone())?,
-                path: scene_path.clone(),
-                scene_owner: (metadata.uid(), metadata.gid()),
+                scene: StockScene {
+                    watch: SceneEvents::new(scene_path.clone())?,
+                    path: scene_path.clone(),
+                    scene_owner: (metadata.uid(), metadata.gid()),
+                    before_paragraphs: 2,
+                },
                 cursor: StockCursor::Body,
                 heading: None,
-                before_paragraphs: 2,
             };
             if question_saved {
                 fs::write(&scene_path, &scene)?;
@@ -3632,7 +3768,7 @@ ANSWER: Deferred"#;
                 assert_eq!(error.to_string(), "Stock Reader destination changed");
             }
             assert_eq!(notebook.saved_selection(opened.session.clone())?, other);
-            assert_eq!(fs::read(other_path)?, scene);
+            assert_eq!(fs::read(&other_path)?, scene);
             if question_saved {
                 assert_eq!(fs::read(&scene_path)?, scene);
             } else {
@@ -3704,26 +3840,49 @@ ANSWER: Deferred"#;
                     baseline: Some(&scene),
                     inserted: false,
                 };
-                output.before_paragraphs = position.1;
+                output.scene.before_paragraphs = position.1;
+                let mut saves = StockReplySaves::default();
+                saves.track(output.submitted(
+                    &returning,
+                    Some(previous),
+                    tail,
+                    claim.pending,
+                    bound.binding_revision(),
+                    stored.clone(),
+                ));
+                foreground(other_document)?;
+                let session = |value: &str| {
+                    ensure!(value == selected.session, "unexpected render session");
+                    Ok(())
+                };
+                assert!(saves.progress(&notebook, &reopened, session).is_none());
+                let full = staged_question_scene(&format!("{prefix}\nA: 4\n"));
+                fs::write(&other_path, &full)?;
+                assert!(saves
+                    .progress(&notebook, &reopened, |_| panic!("B woke A"))
+                    .is_none());
                 fs::write(
                     &scene_path,
-                    staged_question_scene(&format!("{prefix}\nA: 4\n")),
+                    staged_question_scene(&format!("{prefix}\nA: ")),
                 )?;
-                let (observation, _) = output.wait_for_submitted_answer(
-                    &returning,
-                    Some(&previous),
-                    &tail,
-                    Instant::now() + SAVE_BUDGET,
-                    &mut || Ok(()),
-                )?;
-                reopened.complete_saved_reader_output(
-                    &claim.pending,
-                    bound.binding_revision(),
-                    &selected.session,
-                    PROCEDURE,
-                    observation,
-                    &stored,
-                )?;
+                assert!(saves.progress(&notebook, &reopened, session).is_none());
+                assert!(saves.current.is_some());
+                let replacement = path.join(document.to_string()).join("next.tmp");
+                fs::write(&replacement, &full)?;
+                fs::rename(replacement, &scene_path)?;
+                let baseline = saves
+                    .progress(&notebook, &reopened, session)
+                    .context("late save missing")?;
+                assert_eq!(baseline.observation.document, document);
+                assert_eq!(baseline.observation.content_revision, Some(digest(&full)));
+                assert_eq!(baseline.page, native_text::read(&full)?);
+                assert!(saves.current.is_none());
+                fs::write(&scene_path, &full)?;
+                assert!(saves
+                    .progress(&notebook, &reopened, |_| panic!("duplicate confirmation"))
+                    .is_none());
+                assert_eq!(notebook.saved_selection(opened.session.clone())?, other);
+                assert_eq!(fs::read(&other_path)?, full);
                 let saved = reopened
                     .store()
                     .value(Namespace::Conversation, answer.id)?

@@ -166,6 +166,8 @@ pub struct Orchestrator<M: LLMEngine = OpenAI> {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     stock_typed_baseline: Option<stock_reader::StockTypedBaseline>,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    stock_reply_saves: stock_reader::StockReplySaves,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     selected_first_answer: Option<super::selected_resident_reader::bound::FirstAnswerPage>,
 }
 struct ModelContent<'a, M: LLMEngine>(&'a mut M);
@@ -340,6 +342,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             ordinary_book_cache: None,
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             stock_typed_baseline: None,
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            stock_reply_saves: stock_reader::StockReplySaves::default(),
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             selected_first_answer: None,
             personalization: crate::config::Personalization::default()
