@@ -787,6 +787,24 @@ impl NativeOutputBackend {
         Ok(revision)
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn saved_notebook_neighbor(
+        root: &Path,
+        owner: (u32, u32),
+        neighbor: &ReaderFacts,
+    ) -> Result<bool> {
+        // A Blank notebook page may not have a scene until the first stroke.
+        // Match the saved page ID and complete order to the live source before
+        // accepting an unwritten or ink-only neighbor. Never write to it.
+        let saved = Self::saved_page_table(root, neighbor, owner)?;
+        let content = crate::config::inspection::strict_json(&saved)?;
+        Ok(content["fileType"] == "notebook"
+            && source_page::ordinary_page(&content, neighbor, true)?
+                == Some(source_page::OrdinaryPage::Notebook)
+            && Self::stable_ink_only(&Self::scene_path(root, neighbor), owner, true, |_| Ok(true))?
+            && saved == Self::saved_page_table(root, neighbor, owner)?)
+    }
+
     fn recognizes_ordinary_page(
         root: &Path,
         owner: (u32, u32),
@@ -1199,6 +1217,15 @@ impl ResidentOutputBackend for NativeOutputBackend {
         );
         self.original = Some(source.clone());
         Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn saved_neighbor_is_ordinary(&self, neighbor: &ReaderFacts) -> Result<bool> {
+        if !matches!(self.pin.as_ref(), OutputPin::Installed(_)) {
+            return Ok(false);
+        }
+        self.pin.current()?;
+        Self::saved_notebook_neighbor(Path::new(NATIVE_ROOT), (0, 0), neighbor)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -3082,7 +3109,9 @@ mod tests {
             let metadata = std::fs::metadata(&root)?;
             let owner = (metadata.uid(), metadata.gid());
             let read = || NativeOutputBackend::stock_source_scene(&root, &source, owner);
+            let ordinary = || NativeOutputBackend::saved_notebook_neighbor(&root, owner, &source);
             assert!(read().unwrap_err().is::<StockSwipeBeforeDispatch>());
+            assert!(ordinary()?, "an unwritten page can remain to the right");
 
             let table = root.join(format!("{document}.content"));
             let saved = std::fs::read(&table)?;
@@ -3090,6 +3119,7 @@ mod tests {
             unsupported["orientation"] = serde_json::json!("landscape");
             std::fs::write(&table, serde_json::to_vec(&unsupported)?)?;
             assert!(read().unwrap_err().is::<StockSwipeBeforeDispatch>());
+            assert!(!ordinary()?);
             std::fs::write(&table, saved)?;
 
             let scene = NativeOutputBackend::scene_path(&root, &source);
@@ -3099,6 +3129,10 @@ mod tests {
             let ink = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
             std::fs::write(&scene, ink)?;
             assert_eq!(read()?.2, crate::storage::digest(ink));
+            assert!(ordinary()?);
+            let text = include_bytes!("../../../tests/fixtures/native-history/applied.rm");
+            std::fs::write(&scene, text)?;
+            assert!(!ordinary()?, "unbound text cannot prove ordinary ink");
             Ok(())
         })();
         std::fs::remove_dir_all(root)?;

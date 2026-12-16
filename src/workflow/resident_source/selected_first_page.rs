@@ -253,22 +253,26 @@ impl ResidentSourceOwner {
                     source.order().to_vec(),
                 )
                 .map_err(|error| anyhow::anyhow!("selected neighbor identity: {error:?}"))?;
-                let observed = self.output_navigate(
-                    health,
-                    backend,
-                    source,
-                    LogicalDirection::Next,
-                    end,
-                    check,
-                )?;
-                exact(&observed, &neighbor)?;
-                let pixels = self.output_capture(health, &neighbor, end)?;
-                let ordinary = backend.selected_neighbor_is_ordinary(&neighbor, pixels.png());
-                self.return_from_neighbor(health, backend, &neighbor, source, end, check)?;
-                ensure!(
-                    ordinary?,
-                    "selected neighbor is not a verified ordinary page"
-                );
+                if backend.saved_neighbor_is_ordinary(&neighbor)? {
+                    exact(&self.output_observe(health, end)?, source)?;
+                } else {
+                    let observed = self.output_navigate(
+                        health,
+                        backend,
+                        source,
+                        LogicalDirection::Next,
+                        end,
+                        check,
+                    )?;
+                    exact(&observed, &neighbor)?;
+                    let pixels = self.output_capture(health, &neighbor, end)?;
+                    let ordinary = backend.selected_neighbor_is_ordinary(&neighbor, pixels.png());
+                    self.return_from_neighbor(health, backend, &neighbor, source, end, check)?;
+                    ensure!(
+                        ordinary?,
+                        "selected neighbor is not a verified ordinary page"
+                    );
+                }
             }
             let insertion = InsertAfter {
                 source: source.clone(),
