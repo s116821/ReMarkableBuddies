@@ -151,10 +151,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             );
             return Ok(());
         };
-        ensure!(
-            opened.insertion.is_some(),
-            "Blank conversation destination was not newly inserted"
-        );
+        let insertion = opened
+            .insertion
+            .context("Blank conversation destination was not newly inserted")?;
+        self.stock_typed_baseline = None;
         let OpenedStockConversation {
             mut input,
             selection,
@@ -182,9 +182,14 @@ impl<M: LLMEngine> Orchestrator<M> {
             &text,
             target.revision().as_deref(),
         )?;
-        output.wait_for_text(&target, None, &text, end, &mut || {
-            require_target(&mut self.workflow, notebook, &selection, &mut input)
-        })?;
+        self.stock_typed_baseline = Some(output.wait_for_draft_baseline(
+            &target,
+            insertion.binding_revision,
+            None,
+            &text,
+            end,
+            &mut || require_target(&mut self.workflow, notebook, &selection, &mut input),
+        )?);
         Ok(())
     }
 
@@ -259,23 +264,25 @@ impl<M: LLMEngine> Orchestrator<M> {
             capability_revision: PROCEDURE.into(),
             evidence_procedure: PROCEDURE.into(),
         };
-        if let Some(operation) = operation {
-            bind_stock_opening(
+        let insertion = if let Some(operation) = operation {
+            Some(bind_stock_opening(
                 &self.ledger,
                 (conversation, operation),
                 &opened,
                 order,
                 &source_observation,
                 initial_scene.as_deref(),
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         Ok(OpenedStockConversation {
             conversation,
             existing_binding,
             input,
             selection: opened,
             initial_scene,
-            insertion: operation,
+            insertion,
             source: source_observation,
         })
     }
@@ -917,7 +924,10 @@ impl<M: LLMEngine> Orchestrator<M> {
         ensure!(
             match (existing_binding, insertion) {
                 (Some(original), None) => binding.binding_revision() == original.binding_revision(),
-                (None, Some(operation)) => binding.receipt().operation == operation,
+                (None, Some(inserted)) => {
+                    binding.receipt().operation == inserted.operation
+                        && binding.binding_revision() == inserted.binding_revision
+                }
                 _ => false,
             },
             "Stock Reader answer binding changed"
@@ -955,13 +965,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &text,
                 before.as_deref(),
             )?;
-            output.wait_for_text(
+            // A notice is the visible page for the next edit, not delivery of the full answer.
+            self.stock_typed_baseline = Some(output.wait_for_draft_baseline(
                 &target,
+                binding.binding_revision(),
                 previous.as_ref(),
                 &expected,
                 Instant::now() + save_budget,
                 &mut || require_target(&mut self.workflow, notebook, &opened, &mut input),
-            )?;
+            )?);
             return Ok(());
         }
         result = saved;
@@ -1008,13 +1020,19 @@ impl<M: LLMEngine> Orchestrator<M> {
     }
 }
 
+#[derive(Debug)]
+struct StockInsertion {
+    operation: Uuid,
+    binding_revision: Uuid,
+}
+
 struct OpenedStockConversation {
     conversation: Uuid,
     existing_binding: Option<HistoricalPageAssociation>,
     input: RequestInput,
     selection: Selection,
     initial_scene: Option<Vec<u8>>,
-    insertion: Option<Uuid>,
+    insertion: Option<StockInsertion>,
     source: SourceObservation,
 }
 
@@ -1092,7 +1110,7 @@ fn bind_stock_opening(
     order: Vec<Uuid>,
     source_observation: &SourceObservation,
     initial_scene: Option<&[u8]>,
-) -> Result<()> {
+) -> Result<StockInsertion> {
     let receipt = BindingReceipt {
         operation,
         conversation,
@@ -1109,8 +1127,18 @@ fn bind_stock_opening(
         evidence_origin: PROCEDURE.into(),
         acquisition: BindingAcquisition::Inserted,
     };
-    ledger.create_bound_conversation(receipt)?;
-    Ok(())
+    let published = ledger.create_bound_conversation(receipt)?;
+    let [binding] = published.current_binding.as_slice() else {
+        anyhow::bail!("New stock conversation binding is unresolved");
+    };
+    ensure!(
+        binding.kind == crate::storage::Kind::Value,
+        "New stock conversation binding was removed"
+    );
+    Ok(StockInsertion {
+        operation,
+        binding_revision: binding.revision_id,
+    })
 }
 
 #[derive(Debug)]
@@ -3067,7 +3095,7 @@ LastOpen=@ByteArray({document})
                 .store()
                 .value(Namespace::Conversation, receipt.conversation)?
                 .is_none());
-            bind_stock_opening(
+            let inserted = bind_stock_opening(
                 &ledger,
                 (receipt.conversation, receipt.operation),
                 &selection,
@@ -3078,6 +3106,8 @@ LastOpen=@ByteArray({document})
             assert!(require_unbound_stock_source(ledger.store(), &selection).is_err());
             let lookup = || stock_binding(&ledger, selection.document(), selection.page());
             let binding = lookup()?.context("blank binding was not saved")?;
+            assert_eq!(inserted.binding_revision, binding.binding_revision());
+            assert_eq!(inserted.operation, receipt.operation);
             assert_eq!(
                 stock_adjacent_binding(&ledger, &on_source(&receipt.observed_order)?)?,
                 Some(binding.clone())

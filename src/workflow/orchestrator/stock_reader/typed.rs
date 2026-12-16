@@ -63,8 +63,31 @@ impl StockTypedBaseline {
     }
 }
 
+impl StockWrite {
+    /// Keep the same verified scene as the starting point for the next edit.
+    /// A title or notice is not an answer receipt.
+    pub(super) fn wait_for_draft_baseline(
+        &mut self,
+        target: &StockOutputTarget<'_>,
+        binding_revision: Uuid,
+        previous: Option<&native_text::NativeText>,
+        expected: &str,
+        end: Instant,
+        guard: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<StockTypedBaseline> {
+        let (seal, page) = self.wait_for_observation(end, guard, |output| {
+            output.observe_text(target, previous, expected)
+        })?;
+        Ok(StockTypedBaseline {
+            observation: stock_observation(target.opened, seal)?,
+            binding_revision,
+            page,
+        })
+    }
+}
+
 impl<M: LLMEngine> Orchestrator<M> {
-    /// Read an edit above the last confirmed answer on the same bound page.
+    /// Read an edit above the last verified content on the same bound page.
     pub fn stock_typed_draft(&self) -> Result<Option<(SourceObservation, String)>> {
         let Some(baseline) = &self.stock_typed_baseline else {
             return Ok(None);
