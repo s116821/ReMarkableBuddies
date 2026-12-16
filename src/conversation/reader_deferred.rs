@@ -159,8 +159,30 @@ impl Ledger {
         }))
     }
 
+    /// Only an answer write can complete a turn. A notice is page feedback.
+    pub(crate) fn begin_reader_return(
+        &self,
+        reply: UnwrittenReaderReply,
+        notice: bool,
+        recheck: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<(PendingResidentReaderOutput, String)>> {
+        if notice {
+            self.claim_saved_answer_notice(&reply)?;
+            recheck()?;
+            return Ok(None);
+        }
+        let answer = reply.answer.clone();
+        let claimed = self.claim_unwritten_reader_reply(reply)?;
+        if let Err(error) = recheck() {
+            self.release_unwritten_reader_reply(claimed)
+                .context("Could not release the unsent Reader answer")?;
+            return Err(error);
+        }
+        Ok(Some((claimed.pending, answer)))
+    }
+
     /// Claim the original answer before the first key. A crash never replays a claimed write.
-    pub(crate) fn claim_unwritten_reader_reply(
+    fn claim_unwritten_reader_reply(
         &self,
         original: UnwrittenReaderReply,
     ) -> Result<ClaimedReaderReply> {
@@ -199,7 +221,7 @@ impl Ledger {
     }
 
     /// Only a live writer which has attempted zero answer keys can release its claim.
-    pub(crate) fn release_unwritten_reader_reply(&self, claim: ClaimedReaderReply) -> Result<()> {
+    fn release_unwritten_reader_reply(&self, claim: ClaimedReaderReply) -> Result<()> {
         // The claim published its own receipt and outcome fact alongside the root and draft.
         // Pin those two new records as well as the original question and page binding.
         let current = self.store.capture_values(
@@ -283,31 +305,65 @@ impl Ledger {
                 && matches!(Self::decode(root)?, Record::Root(current) if current.binding == Some(id)),
             "first scene binding changed"
         );
-        let operation = Self::first_scene_operation(binding);
+        self.claim_scene_output(
+            &captured,
+            Self::first_scene_operation(binding),
+            receipt.conversation,
+            root.revision_id,
+            id,
+            Self::fingerprint(&(
+                "resident-first-scene-output",
+                id,
+                binding.binding_revision(),
+            ))?,
+        )
+    }
+
+    /// Reserve feedback once without claiming delivery of the saved answer.
+    /// The captured heads pin the binding, question, reply and conversation.
+    fn claim_saved_answer_notice(&self, reply: &UnwrittenReaderReply) -> Result<()> {
+        let Outcome::AwaitingPage { document, page, .. } = &reply.draft.outcome else {
+            bail!("Expected an unwritten Reader answer");
+        };
+        self.claim_scene_output(
+            &reply.captured,
+            crate::writer::stage(reply.revision, "stock-saved-answer-notice"),
+            reply.draft.conversation,
+            reply.root,
+            Self::binding_id(*document, *page),
+            Self::fingerprint(&("stock-saved-answer-notice", reply.draft.id, reply.revision))?,
+        )
+    }
+
+    fn claim_scene_output(
+        &self,
+        captured: &Captured,
+        operation: Uuid,
+        conversation: Uuid,
+        root: Uuid,
+        binding: Uuid,
+        fingerprint: String,
+    ) -> Result<()> {
         let claim = self.envelope(
             Namespace::Conversation,
             Self::receipt_id(operation),
             ExpectedHeads::default(),
             Record::Receipt(Receipt {
-                fingerprint: Self::fingerprint(&(
-                    "resident-first-scene-output",
-                    id,
-                    binding.binding_revision(),
-                ))?,
+                fingerprint,
                 acknowledgment: Acknowledgment {
                     operation,
-                    conversation: receipt.conversation,
+                    conversation,
                     records: vec![],
-                    applied_root_revision: root.revision_id,
-                    binding: Some(id),
+                    applied_root_revision: root,
+                    binding: Some(binding),
                 },
                 admitted_intent: None,
                 marked_question: None,
             }),
             vec![],
         )?;
-        let (_, fresh) = self.store.commit_captured(&captured, vec![claim], true)?;
-        ensure!(fresh, "unwritten scene baseline is already closed");
+        let (_, fresh) = self.store.commit_captured(captured, vec![claim], true)?;
+        ensure!(fresh, "Reader page output already claimed");
         Ok(())
     }
 
