@@ -2,7 +2,7 @@
 mod content;
 use super::{
     run::{
-        dispatch, event, pending, report, selection_current, store_export_no_send,
+        dispatch, event, guard_write, pending, report, selection_current, store_export_no_send,
         store_export_state, Owner, SelectedExportJournal,
     },
     *,
@@ -611,9 +611,8 @@ impl CapacitiesDestination {
             if *canceled.borrow() || canceled.has_changed().is_err() {
                 return no_send(ledger, association, None, &mut control);
             }
-            if !selection_current(&mut control, ledger) {
-                return no_send(ledger, association, Some(Failure::Conflict), &mut control);
-            }
+            // Access checks this before reading the grant and again when
+            // refreshing it. Avoid a second document read before that call.
             let selection = || {
                 if control.as_deref().is_some_and(|c| !c.current(ledger)) {
                     Err(Failure::Conflict)
@@ -632,6 +631,9 @@ impl CapacitiesDestination {
             {
                 Ok(token) => token,
                 Err(failure) => {
+                    if failure == Failure::Conflict {
+                        selection_current(&mut control, ledger);
+                    }
                     let failure =
                         (!*canceled.borrow() && canceled.has_changed().is_ok()).then_some(failure);
                     return no_send(ledger, association, failure, &mut control);
@@ -684,12 +686,8 @@ impl CapacitiesDestination {
             budget,
             &mut || {
                 event(&mut control, ExportPhase::BeforeWritePoll, ledger);
-                if !selection_current(&mut control, ledger) {
-                    return Err(Failure::Conflict);
-                }
-                access.as_deref().map_or(Ok(()), Access::config_current)?;
-                write_pin = selected.map(|journal| journal.pin_write()).transpose()?;
-                Ok(())
+                write_pin = guard_write(&mut control, ledger, Failure::Conflict)?;
+                access.as_deref().map_or(Ok(()), Access::config_current)
             },
         )
         .await;

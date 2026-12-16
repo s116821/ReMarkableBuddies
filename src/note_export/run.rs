@@ -64,6 +64,8 @@ pub(crate) trait SelectedExportJournal: Sync {
     ) -> Result<bool>;
     fn wait_for_winner(&self, deadline: Instant) -> WinnerWait<'_>;
     fn current(&self) -> bool;
+    /// Check the same live winner and document as current(), then hold
+    /// the selection and its dependencies through the external write.
     fn pin_write(&self) -> Result<Box<dyn Send + '_>>;
 }
 
@@ -106,6 +108,26 @@ pub(super) fn selection_current(
     control.observation.selection_changed |= !current;
     current
 }
+
+pub(super) fn guard_write<'a>(
+    control: &mut Option<&mut ExportControl<'a>>,
+    ledger: &Ledger,
+    stale: Failure,
+) -> Result<Option<Box<dyn Send + 'a>>> {
+    if let Some(journal) = control.as_deref().and_then(|c| c.selected) {
+        // Pinning already validates the document under the same gates.
+        // Only a failed pin needs a separate check to distinguish a stale
+        // selection from an operation that was already claimed.
+        return journal.pin_write().map(Some).inspect_err(|_| {
+            selection_current(control, ledger);
+        });
+    }
+    if !selection_current(control, ledger) {
+        return Err(stale);
+    }
+    Ok(None)
+}
+
 impl Drop for Owner<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Release);
@@ -832,12 +854,8 @@ pub(crate) async fn export_with_owner(
     let mut write_pin = None;
     let mut before_poll = || {
         event(&mut control, ExportPhase::BeforeWritePoll, ledger);
-        if selection_current(&mut control, ledger) {
-            write_pin = selected.map(|journal| journal.pin_write()).transpose()?;
-            Ok(())
-        } else {
-            Err(Failure::Storage)
-        }
+        write_pin = guard_write(&mut control, ledger, Failure::Storage)?;
+        Ok(())
     };
     let (result, polled) = match attempt.action {
         ExportAction::Create => {
