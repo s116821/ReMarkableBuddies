@@ -3130,24 +3130,85 @@ LastOpen=@ByteArray({document})
                 unified_stock_reader_text(true, ResidentOutputText::Plain(""), |_| true),
                 format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE),
             );
-            let question = turn(
-                receipt.conversation,
-                Uuid::new_v4(),
-                Role::User,
-                Outcome::Interpreted,
-                Some("Existing question".into()),
+            let title = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+            let original = staged_question_scene(&title);
+            let initial = typed::stock_observation(&selection, digest(&original))?;
+            let page = native_text::read(&original)?;
+            let baseline = || {
+                Some(StockTypedBaseline {
+                    observation: initial.clone(),
+                    binding_revision: binding.binding_revision(),
+                    page: page.clone(),
+                })
+            };
+            let mut active = baseline();
+            let draft = "  Existing question  ";
+            let edited = staged_question_scene(&format!("{title}{draft}"));
+            let expected = typed::stock_observation(&selection, digest(&edited))?;
+            let operation = Uuid::new_v4();
+            let read_edit = || Ok((selection.clone(), edited.clone()));
+            let reject_clear = |_: &SourceObservation| -> Result<()> { panic!("unexpected clear") };
+            assert!(StockTypedBaseline::submit(
+                &mut active,
+                &ledger,
+                operation,
+                &initial,
+                read_edit,
+                reject_clear,
+            )
+            .is_err());
+            let mut scenes = [edited.clone(), original.clone()].into_iter();
+            let (submitted, cleared, scene) = StockTypedBaseline::submit(
+                &mut active,
+                &ledger,
+                operation,
+                &expected,
+                || Ok((selection.clone(), scenes.next().unwrap())),
+                |current| {
+                    assert_eq!(current, &expected);
+                    assert!(ledger.inspect(receipt.conversation, false)?.iter().any(
+                        |record| matches!(record, Record::Turn(user) if user.text.as_deref() == Some(draft))
+                    ));
+                    Ok(())
+                },
             )?;
-            ledger.append(
-                Uuid::new_v4(),
-                ledger.expected(Namespace::Conversation, receipt.conversation)?,
-                question.clone(),
-                vec![],
-            )?;
+            assert_eq!(cleared, initial);
+            assert_eq!(scene, original);
+            assert!(active.is_none());
+            active = baseline();
+            assert!(StockTypedBaseline::submit(
+                &mut active,
+                &ledger,
+                operation,
+                &expected,
+                read_edit,
+                reject_clear,
+            )
+            .is_err());
+            submitted.check_current(&ledger)?;
+            let question = submitted.turn();
             let reopened = lookup()?.context("existing binding missing")?;
             assert_eq!(reopened.binding_revision(), binding.binding_revision());
             assert!(ledger.inspect(receipt.conversation, false)?.iter().any(
                 |record| matches!(record, Record::Turn(previous) if previous.id == question.id && previous.text == question.text)
             ));
+            // Even an editor acknowledgement is insufficient if the text remains.
+            let failed = StockTypedBaseline::submit(
+                &mut active,
+                &ledger,
+                Uuid::new_v4(),
+                &expected,
+                read_edit,
+                |_| Ok(()),
+            );
+            assert_eq!(
+                failed
+                    .err()
+                    .context("unchanged scene accepted")?
+                    .to_string(),
+                "Typed turn saved but draft clearing unconfirmed"
+            );
+            assert!(active.is_none());
             Ok(())
         })();
         std::fs::remove_dir_all(path)?;
