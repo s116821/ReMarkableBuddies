@@ -59,10 +59,11 @@ impl StockTypedBaseline {
             || saved.page != current.page
             || saved.session != current.session
             || saved.visit != current.visit
-            || saved.content_revision == current.content_revision
         {
             return Ok(None);
         }
+        // The first observed save can already include the next draft. Compare
+        // the actual edit with the verified conversation even at that revision.
         let text =
             crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
                 &self.page,
@@ -147,7 +148,7 @@ impl StockWrite {
         guard: &mut dyn FnMut() -> Result<()>,
     ) -> Result<StockTypedBaseline> {
         let (seal, page) = self.wait_for_observation(end, guard, |output| {
-            output.observe_text(target, previous, expected)
+            output.observe_text(target, previous, SavedText::Exact(expected))
         })?;
         Ok(StockTypedBaseline {
             observation: stock_observation(target.opened, seal)?,
@@ -615,7 +616,7 @@ impl StockTypedPage<'_> {
             let mut guard =
                 || require_target(self.workflow, &self.notebook, &selected, &mut self.input);
             let (seal, saved_page) = output.wait_for_observation(end, &mut guard, |output| {
-                output.observe_text(&target, Some(&self.previous), &expected)
+                output.observe_text(&target, Some(&self.previous), SavedText::Exact(&expected))
             })?;
             guard()?;
             self.readback = TypedReadback::foreground(edit.action, &selected, &seal, saved_page)?;
@@ -739,7 +740,11 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
             .output
             .as_mut()
             .context("Typed stock answer output absent")?
-            .observe_submitted_text(&target, Some(&self.previous), &self.prefix)?;
+            .observe_submitted_text(
+                &target,
+                Some(&self.previous),
+                SavedText::SubmittedReply(&self.prefix),
+            )?;
         ensure!(
             revision
                 .as_ref()

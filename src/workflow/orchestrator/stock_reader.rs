@@ -21,7 +21,7 @@ use crate::{
         reader_intent::Intent,
         resident_output::{
             development::{
-                saved_reader::{read_revision_at, SceneEvents},
+                saved_reader::{read_revision_at, SavedText, SceneEvents},
                 unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
             },
             format_answer_after_question, format_exchange, ResidentOutputText,
@@ -1605,7 +1605,8 @@ impl StockWrite {
         if self.heading.is_some() {
             return Ok(true);
         }
-        let revision = self.observe_text(target, None, &stock_page_text(true, ""))?;
+        let revision =
+            self.observe_text(target, None, SavedText::Exact(&stock_page_text(true, "")))?;
         let Some((revision, _)) = revision else {
             return Ok(false);
         };
@@ -1831,7 +1832,7 @@ impl StockWrite {
     ) -> Result<String> {
         Ok(self
             .wait_for_observation(end, guard, |output| {
-                output.observe_text(target, previous, expected)
+                output.observe_text(target, previous, SavedText::Exact(expected))
             })?
             .0)
     }
@@ -1847,7 +1848,7 @@ impl StockWrite {
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(SourceObservation, native_text::NativeText)> {
         let (revision, page) = self.wait_for_observation(end, progress, |output| {
-            output.observe_submitted_text(target, previous, expected)
+            output.observe_submitted_text(target, previous, SavedText::SubmittedReply(expected))
         })?;
         progress()?;
         Ok((submitted_observation(target.opened, revision)?, page))
@@ -1863,7 +1864,11 @@ impl StockWrite {
         // Drain already delivered events before a single sample. Changes
         // during the read still make this optional evidence unavailable.
         self.scene.watch.ready()?;
-        let revision = self.observe_submitted_text(target, target.previous()?.as_ref(), prefix)?;
+        let revision = self.observe_submitted_text(
+            target,
+            target.previous()?.as_ref(),
+            SavedText::Exact(prefix),
+        )?;
         progress()?;
         Ok(revision.map(|(revision, _)| revision))
     }
@@ -1872,7 +1877,7 @@ impl StockWrite {
         &mut self,
         target: &StockOutputTarget<'_>,
         previous: Option<&native_text::NativeText>,
-        expected: &str,
+        expected: SavedText<'_>,
     ) -> Result<Option<(String, native_text::NativeText)>> {
         let Some(revision) = self.observe_text(target, previous, expected)? else {
             return Ok(None);
@@ -1902,7 +1907,7 @@ impl StockWrite {
         &mut self,
         target: &StockOutputTarget<'_>,
         previous: Option<&native_text::NativeText>,
-        expected: &str,
+        expected: SavedText<'_>,
     ) -> Result<Option<(String, native_text::NativeText)>> {
         let (baseline, previous) = match &self.heading {
             Some((revision, heading)) => (Some(revision.clone()), Some(heading)),
@@ -1951,7 +1956,7 @@ impl StockScene {
         &mut self,
         baseline: Option<&str>,
         previous: Option<&native_text::NativeText>,
-        expected: &str,
+        expected: SavedText<'_>,
     ) -> Result<Option<(String, native_text::NativeText)>> {
         let revision = read_revision_at(
             &self.path,
@@ -2041,7 +2046,7 @@ impl StockReplySave {
         let Some((revision, page)) = self.scene.observe(
             self.baseline.as_deref(),
             self.previous.as_ref(),
-            &self.expected,
+            SavedText::SubmittedReply(&self.expected),
         )?
         else {
             return Ok(None);
@@ -3868,17 +3873,26 @@ ANSWER: Deferred"#;
                 } else {
                     generated
                 };
-                let full = staged_question_scene(&format!("{prefix}\nA: {shown}\n"));
+                let text = format!("{prefix}\nA: {shown}\n");
+                let answer_only = staged_question_scene(&text);
+                // The first save can include a new edit above the complete answer.
+                let full = if notice {
+                    answer_only.clone()
+                } else {
+                    staged_question_scene(&text.replacen("\n\n", "\n\ndouble that", 1))
+                };
                 fs::write(&other_path, &full)?;
                 assert!(saves
                     .progress(&notebook, &reopened, |_| panic!("B woke A"))
                     .is_none());
-                fs::write(
-                    &scene_path,
-                    staged_question_scene(&format!("{prefix}\nA: ")),
-                )?;
-                assert!(saves.progress(&notebook, &reopened, session).is_none());
-                assert!(saves.current.is_some());
+                if notice {
+                    fs::write(
+                        &scene_path,
+                        staged_question_scene(&format!("{prefix}\nA: ")),
+                    )?;
+                    assert!(saves.progress(&notebook, &reopened, session).is_none());
+                    assert!(saves.current.is_some());
+                }
                 let replacement = path.join(document.to_string()).join("next.tmp");
                 fs::write(&replacement, &full)?;
                 fs::rename(replacement, &scene_path)?;
@@ -3887,7 +3901,7 @@ ANSWER: Deferred"#;
                     .context("late save missing")?;
                 assert_eq!(baseline.observation.document, document);
                 assert_eq!(baseline.observation.content_revision, Some(digest(&full)));
-                assert_eq!(baseline.page, native_text::read(&full)?);
+                assert_eq!(baseline.page, native_text::read(&answer_only)?);
                 assert!(saves.current.is_none());
                 fs::write(&scene_path, &full)?;
                 assert!(saves
@@ -3914,6 +3928,33 @@ ANSWER: Deferred"#;
                 };
                 assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
                     if turn.outcome == expected && turn.text.as_ref() == Some(&stored)));
+                if !notice {
+                    // Only an explicit Submit may consume the draft, even when its
+                    // revision is identical to the answer's completion evidence.
+                    assert!(!reopened.inspect(conversation, false)?.iter().any(
+                        |record| matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("double that"))
+                    ));
+                    foreground(document)?;
+                    let current = typed::stock_observation(&selected, digest(&full))?;
+                    let (submitted, _, _) = StockTypedBaseline::submit(
+                        &mut Some(baseline),
+                        &reopened,
+                        Uuid::new_v4(),
+                        &current,
+                        || {
+                            Ok((
+                                notebook.saved_selection(selected.session.clone())?,
+                                fs::read(&scene_path)?,
+                            ))
+                        },
+                        |edit| {
+                            assert_eq!(edit, &current);
+                            fs::write(&scene_path, &answer_only)?;
+                            Ok(())
+                        },
+                    )?;
+                    assert_eq!(submitted.turn().text.as_deref(), Some("double that"));
+                }
             } else {
                 assert!(returned.is_none());
             }
