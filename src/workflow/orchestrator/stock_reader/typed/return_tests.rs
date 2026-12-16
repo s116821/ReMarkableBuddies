@@ -1,22 +1,30 @@
 use super::super::{
-    tests::staged_question_scene, Keyboard, Notebook, SavedText, SceneEvents, Selection,
-    StockCursor, StockOutputTarget, StockScene, StockWrite, SAVE_BUDGET,
+    tests::staged_question_scene, Keyboard, Ledger, Notebook, ReaderReadback, SavedText,
+    SceneEvents, Selection, StockCursor, StockOutputTarget, StockScene, StockTypedBaseline,
+    StockWrite, SAVE_BUDGET,
 };
 use super::{
     digest, format_answer_after_question, format_question, native_text, read_revision_at,
     return_question_position, stock_observation, EditAction, Result, TypedReadback,
     TypedReplyDelivery, Uuid,
 };
+use crate::storage::{Store, StorePaths};
 use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+use serde_json::json;
 use std::{
     fs,
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    sync::Arc,
     time::Instant,
 };
 
 fn with_saved_page(
-    test: impl FnOnce(&StockOutputTarget<'_>, &dyn Fn(&[u8]) -> Result<StockWrite>) -> Result<()>,
+    test: impl FnOnce(
+        &StockOutputTarget<'_>,
+        &dyn Fn(&[u8]) -> Result<StockWrite>,
+        &dyn Fn(Uuid, &str, &[u8]) -> Result<StockTypedBaseline>,
+    ) -> Result<()>,
 ) -> Result<()> {
     let id = || PageUuid::parse(&Uuid::new_v4().to_string()).unwrap();
     let key = PageKey {
@@ -38,6 +46,32 @@ fn with_saved_page(
         .create(&directory)?;
     let result = (|| -> Result<()> {
         let notebook = Notebook::fixture(root.clone());
+        let ledger = Ledger::new(Arc::new(Store::open(StorePaths {
+            data: root.join("data"),
+            cache: root.join("cache"),
+            credentials: root.join("credentials"),
+        })?));
+        let pages = opened
+            .order()
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                json!({
+                    "id": id, "idx": {"value": i.to_string()}, "template": {"value": "Blank"}
+                })
+            })
+            .collect::<Vec<_>>();
+        fs::write(
+            root.join(format!("{}.metadata", key.document)),
+            serde_json::to_vec(&json!({"type": "DocumentType"}))?,
+        )?;
+        fs::write(
+            root.join(format!("{}.content", key.document)),
+            serde_json::to_vec(&json!({
+                "fileType": "notebook", "orientation": "portrait", "zoomMode": "bestFit",
+                "cPages": {"pages": pages}
+            }))?,
+        )?;
         let path = notebook.scene_path(&opened)?;
         let metadata = fs::metadata(&directory)?;
         let target = StockOutputTarget {
@@ -46,7 +80,7 @@ fn with_saved_page(
             baseline: None,
             inserted: true,
         };
-        test(&target, &|scene| {
+        let save = |scene: &[u8]| -> Result<StockWrite> {
             fs::OpenOptions::new()
                 .write(true)
                 .create(true)
@@ -65,6 +99,30 @@ fn with_saved_page(
                 cursor: StockCursor::Body,
                 heading: None,
             })
+        };
+        test(&target, &save, &|binding, expected, scene| {
+            let revision = Uuid::new_v4();
+            let mut pending = save(&[])?.submitted(
+                &target,
+                None,
+                expected.into(),
+                binding,
+                ReaderReadback::Baseline(revision),
+            );
+            let check = |session: &str| {
+                assert_eq!(session, opened.session);
+                Ok(())
+            };
+            assert!(pending.confirm(&notebook, &ledger, &check)?.is_none());
+            fs::write(&path, scene)?;
+            let saved = pending
+                .confirm(&notebook, &ledger, &check)?
+                .expect("saved presentation");
+            assert_eq!(saved.root_revision, Some(revision));
+            assert_eq!(saved.observation.content_revision, Some(digest(scene)));
+            assert_eq!(saved.observation.evidence_procedure, super::PROCEDURE);
+            assert_eq!(saved.page.text(), expected);
+            Ok(saved)
         })
     })();
     fs::remove_dir_all(root)?;
@@ -73,7 +131,7 @@ fn with_saved_page(
 
 #[test]
 fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<()> {
-    with_saved_page(|target, save| {
+    with_saved_page(|target, _, present| {
         let binding = Uuid::new_v4();
         let title = crate::conversation_layout::CONVERSATION_TITLE;
         let notice = format!(
@@ -84,16 +142,7 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
         for history in ["", notice.as_str()] {
             let text = format!("{title}\n\n{history}");
             let scene = staged_question_scene(&text);
-            let baseline = save(&scene)?.wait_for_draft_baseline(
-                target,
-                binding,
-                None,
-                &text,
-                Instant::now() + SAVE_BUDGET,
-                &mut || Ok(()),
-            )?;
-            assert_eq!(baseline.observation.content_revision, Some(digest(&scene)));
-            assert_eq!(baseline.observation.evidence_procedure, super::PROCEDURE);
+            let baseline = present(binding, &text, &scene)?;
             assert!(baseline
                 .draft(binding, &baseline.observation, &scene)?
                 .is_none());
@@ -105,6 +154,11 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
                 Some(draft)
             );
             assert!(baseline.draft(Uuid::new_v4(), &current, &edited)?.is_none());
+            let together = present(binding, &text, &edited)?;
+            assert_eq!(
+                together.draft(binding, &current, &edited)?.as_deref(),
+                Some(draft)
+            );
         }
         Ok(())
     })
@@ -113,7 +167,7 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
 #[test]
 fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Result<()> {
     use crate::{conversation_feedback, conversation_layout};
-    with_saved_page(|target, save| {
+    with_saved_page(|target, save, present| {
         let title = conversation_layout::CONVERSATION_TITLE;
         let binding = Uuid::new_v4();
         let draft = super::format_exchange(
@@ -122,14 +176,14 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
         );
         let first = format!("{title}\n\n{draft}");
         let initial = staged_question_scene(&first);
-        let writer = save(&initial)?.wait_for_draft_baseline(
-            target,
-            binding,
-            None,
-            &first,
-            Instant::now() + SAVE_BUDGET,
-            &mut || Ok(()),
-        )?;
+        let edited = staged_question_scene(&format!("{title}\n\nrevise\n{draft}"));
+        let writer = present(binding, &first, &edited)?;
+        assert_eq!(
+            writer
+                .draft(binding, &writer.observation, &edited)?
+                .as_deref(),
+            Some("revise\n")
+        );
         let reused = StockOutputTarget {
             notebook: target.notebook,
             opened: target.opened,
@@ -165,7 +219,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             let (seal, page) = save(&partial)?
                 .observe_text(&reused, Some(&writer.page), SavedText::Exact(&question))?
                 .expect("saved question above the Writer draft");
-            assert!(TypedReadback::foreground(
+            assert!(TypedReadback::after_save(
                 EditAction::PresentUser,
                 target.opened,
                 &seal,
@@ -175,22 +229,45 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             .is_none());
 
             let prefix = format!("{question}{}", format_answer_after_question(notice));
-            let saved = staged_question_scene(&format!("{title}\n\n{prefix}{draft}"));
-            let (seal, page) = save(&saved)?
-                .observe_text(&reused, Some(&writer.page), SavedText::Exact(&prefix))?
-                .expect("complete saved notice above the Writer draft");
+            let saved = staged_question_scene(&format!("{title}\n\nwhy?\n{prefix}{draft}"));
+            let mut output = save(&saved)?;
+            let (seal, page) = output.wait_for_submitted_text(
+                &reused,
+                Some(&writer.page),
+                &prefix,
+                Instant::now() + SAVE_BUDGET,
+                &mut || Ok(()),
+            )?;
             assert_eq!(seal, digest(&saved));
             let feedback =
-                TypedReadback::foreground(EditAction::PresentFeedback, target.opened, &seal, page)?;
+                TypedReadback::after_save(EditAction::PresentFeedback, target.opened, &seal, page)?;
             assert!(matches!(feedback, TypedReadback::Feedback(..)));
+            // The fixture has no foreground selection. Only the originally
+            // saved page can verify the notice, even if the user navigates.
+            let recheck = |output: &mut StockWrite| {
+                feedback.recheck(
+                    target.notebook,
+                    &initial,
+                    &writer.page,
+                    output,
+                    &prefix,
+                    |session| {
+                        assert_eq!(session, target.opened.session);
+                        Ok(())
+                    },
+                )
+            };
+            assert_eq!(recheck(&mut output)?.content_revision.as_ref(), Some(&seal));
+            let changed = staged_question_scene(&format!("{title}\n\n{prefix}{draft}"));
+            assert!(recheck(&mut save(&changed)?).is_err());
             let baseline = feedback
                 .into_baseline(delivery, binding)
                 .expect("verified feedback remains editable");
             assert_eq!(baseline.observation.evidence_procedure, super::PROCEDURE);
-            let next = staged_question_scene(&format!("{title}\n\nwhy?\n{prefix}{draft}"));
-            let current = stock_observation(target.opened, digest(&next))?;
             assert_eq!(
-                baseline.draft(binding, &current, &next)?.as_deref(),
+                baseline
+                    .draft(binding, &baseline.observation, &saved)?
+                    .as_deref(),
                 Some("why?\n")
             );
         }

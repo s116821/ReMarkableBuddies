@@ -37,7 +37,8 @@ struct ClaimedReaderReply {
 /// The revision to settle or verify when the editor eventually saves.
 pub(crate) enum ReaderReadback {
     Answer(PendingResidentReaderOutput, String),
-    Notice(Uuid),
+    /// A title, Writer result or notice can establish an edit boundary only.
+    Baseline(Uuid),
 }
 
 impl Ledger {
@@ -198,7 +199,7 @@ impl Ledger {
             *prewrite = None;
             return self
                 .release_unwritten_reader_reply(claim)
-                .map(ReaderReadback::Notice);
+                .map(ReaderReadback::Baseline);
         }
         Ok(ReaderReadback::Answer(
             claim.pending,
