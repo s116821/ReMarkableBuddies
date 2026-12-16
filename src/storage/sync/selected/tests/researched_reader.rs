@@ -815,11 +815,7 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
         ExpectedHeads::default(),
         binding.clone(),
     )?;
-    let ink = include_bytes!("../../../../../tests/fixtures/notebook-ink/pens-small.rm");
-    let image = crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(ink, 1872)?;
-    let mut png = Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(image).write_to(&mut png, image::ImageFormat::Png)?;
-    let png = png.into_inner();
+    let png = STOCK_INK_PNG.to_vec();
     let media = Media {
         sha256: digest(&png),
         bytes: png.len() as u64,

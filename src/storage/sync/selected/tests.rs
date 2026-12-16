@@ -8,6 +8,22 @@ mod readiness;
 mod researched_reader;
 mod writer_image;
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+const STOCK_INK: &[u8] = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
+
+// Only the unmodified input is shared. Each test owns its captures, masks and revisions.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+static STOCK_INK_PNG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+    let pixels =
+        crate::retrieval::notebook::saved_render::render_saved_blank_page_rows(STOCK_INK, 1872)
+            .expect("render stock ink fixture");
+    let mut png = std::io::Cursor::new(Vec::new());
+    pixels
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode stock ink fixture");
+    png.into_inner()
+});
+
 struct Fixture(PathBuf);
 impl Fixture {
     fn new() -> Self {
