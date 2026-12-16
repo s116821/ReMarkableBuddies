@@ -2536,6 +2536,15 @@ pub(in crate::workflow) mod saved_reader {
         SubmittedReply(&'a str),
     }
 
+    #[derive(Debug)]
+    pub(in crate::workflow) struct InexactSave;
+
+    impl std::fmt::Display for InexactSave {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Saved scene does not match the complete exchange")
+        }
+    }
+
     pub(in crate::workflow) fn read_revision_at(
         path: &Path,
         owner: (u32, u32),
@@ -2572,7 +2581,8 @@ pub(in crate::workflow) mod saved_reader {
             }
         };
         Ok(
-            matches_reader_save(previous, &saved, expected, false, before_paragraphs)?
+            matches_reader_save(previous, &saved, expected, false, before_paragraphs)
+                .context(InexactSave)?
                 .then_some((revision, saved)),
         )
     }

@@ -21,7 +21,7 @@ use crate::{
         reader_intent::Intent,
         resident_output::{
             development::{
-                saved_reader::{read_revision_at, SavedText, SceneEvents},
+                saved_reader::{read_revision_at, InexactSave, SavedText, SceneEvents},
                 unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
             },
             format_answer_after_question, format_exchange, ResidentOutputText,
@@ -2008,6 +2008,9 @@ impl StockReplySaves {
             let baseline = match result {
                 Ok(None) => return None,
                 Ok(done) => done,
+                // A draft alongside a partial answer has no unique split yet.
+                // Wait for another save event without replaying any input.
+                Err(error) if error.is::<InexactSave>() => return None,
                 Err(error) => {
                     log::warn!("Stock answer save unconfirmed: {error:#}");
                     None
@@ -3875,24 +3878,23 @@ ANSWER: Deferred"#;
                 };
                 let text = format!("{prefix}\nA: {shown}\n");
                 let answer_only = staged_question_scene(&text);
-                // The first save can include a new edit above the complete answer.
-                let full = if notice {
-                    answer_only.clone()
+                // The editor can save a new top edit while the answer is arriving.
+                let edited = if notice {
+                    prefix.clone()
                 } else {
-                    staged_question_scene(&text.replacen("\n\n", "\n\ndouble that", 1))
+                    prefix.replacen("\n\n", "\n\ndouble that", 1)
                 };
+                let full = staged_question_scene(&format!("{edited}\nA: {shown}\n"));
                 fs::write(&other_path, &full)?;
                 assert!(saves
                     .progress(&notebook, &reopened, |_| panic!("B woke A"))
                     .is_none());
-                if notice {
-                    fs::write(
-                        &scene_path,
-                        staged_question_scene(&format!("{prefix}\nA: ")),
-                    )?;
-                    assert!(saves.progress(&notebook, &reopened, session).is_none());
-                    assert!(saves.current.is_some());
-                }
+                fs::write(
+                    &scene_path,
+                    staged_question_scene(&format!("{edited}\nA: ")),
+                )?;
+                assert!(saves.progress(&notebook, &reopened, session).is_none());
+                assert!(saves.current.is_some());
                 let replacement = path.join(document.to_string()).join("next.tmp");
                 fs::write(&replacement, &full)?;
                 fs::rename(replacement, &scene_path)?;
