@@ -169,11 +169,19 @@ fn send(
         event: &mut progress,
         deadline: Some(journal.deadline()),
     };
-    Ok(runtime.block_on(destination.export_owned(
+    let report = runtime.block_on(destination.export_owned(
         ledger,
         journal.note(),
         canceled,
         &owner,
         Some(&mut control),
-    )))
+    ));
+    #[cfg(test)]
+    if report.status != ExportStatus::VerifiedCurrent {
+        eprintln!(
+            "Stock save: status={:?}, failure={:?}, destination_polled={}, write_polled={}, no_send_recorded={:?}",
+            report.status, report.failure, observed.destination_polled, observed.write_polled, observed.no_send_recorded
+        );
+    }
+    Ok(report)
 }
