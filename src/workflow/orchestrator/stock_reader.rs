@@ -6,7 +6,7 @@ use crate::{
     conversation::{
         AttemptReason, BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads,
         HistoricalPageAssociation, HistoricalPageAssociationInspection, ImageUse, Ledger, Mode,
-        Outcome, Record, Role, SourceObservation, Turn,
+        Outcome, ReaderReadback, Record, Role, SourceObservation, Turn,
     },
     device::{
         keyboard::Keyboard,
@@ -37,9 +37,11 @@ use std::{
 
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
+#[derive(Clone)]
 pub(super) struct StockTypedBaseline {
     observation: SourceObservation,
     binding_revision: Uuid,
+    root_revision: Option<Uuid>,
     page: native_text::NativeText,
 }
 
@@ -204,14 +206,16 @@ impl<M: LLMEngine> Orchestrator<M> {
             &text,
             target.revision().as_deref(),
         )?;
-        self.stock_typed_baseline = Some(output.wait_for_draft_baseline(
-            &target,
-            insertion.binding_revision,
-            None,
-            &text,
-            end,
-            &mut || require_target(&mut self.workflow, notebook, &selection, &mut input),
-        )?);
+        self.stock_typed_baseline = output
+            .wait_for_draft_baseline(
+                &target,
+                insertion.binding_revision,
+                None,
+                &text,
+                end,
+                &mut || require_target(&mut self.workflow, notebook, &selection, &mut input),
+            )?
+            .remember(&self.ledger);
         Ok(())
     }
 
@@ -628,7 +632,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         writer::AfterDraft::Notebook(result) => (selection, result),
                         writer::AfterDraft::AmbiguousRegion => (selection, Some("Draft saved. I couldn't match this selection to one earlier save. Check the earlier note or ask for a separate one.")),
                     };
-                    self.stock_typed_baseline = Some(writer_display::present(
+                    self.stock_typed_baseline = writer_display::present(
                         &self.ledger,
                         &mut self.workflow,
                         &target,
@@ -638,7 +642,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                         &request,
                         status,
                         deadline,
-                    )?);
+                    )?
+                    .remember(&self.ledger);
                     return Ok(());
                 }
                 Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
@@ -1024,7 +1029,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &text,
                 before.as_deref(),
             )?;
-            Some((pending, stored_answer))
+            ReaderReadback::Answer(pending, stored_answer)
         };
         self.stock_reply_saves.track(output.submitted(
             &target,
@@ -1924,7 +1929,7 @@ impl StockWrite {
         previous: Option<native_text::NativeText>,
         expected: String,
         binding_revision: Uuid,
-        completion: Option<(crate::conversation::PendingResidentReaderOutput, String)>,
+        completion: ReaderReadback,
     ) -> StockReplySave {
         let (baseline, previous) = match self.heading {
             Some((revision, heading)) => (Some(revision), Some(heading)),
@@ -2020,7 +2025,7 @@ impl StockReplySaves {
             baseline
         };
         let _ = poll(&mut self.previous);
-        poll(&mut self.current)
+        poll(&mut self.current).and_then(|baseline| baseline.remember(ledger))
     }
 }
 
@@ -2032,7 +2037,7 @@ struct StockReplySave {
     expected: String,
     binding_revision: Uuid,
     // A saved notice establishes the next draft baseline but cannot complete an answer.
-    completion: Option<(crate::conversation::PendingResidentReaderOutput, String)>,
+    completion: ReaderReadback,
 }
 
 impl StockReplySave {
@@ -2058,23 +2063,27 @@ impl StockReplySave {
             return Ok(None);
         }
         check_session(&self.opened.session)?;
-        let observation = if let Some((pending, answer)) = &self.completion {
-            let observation = submitted_observation(&self.opened, revision)?;
-            ledger.complete_saved_reader_output(
-                pending,
-                self.binding_revision,
-                &self.opened.session,
-                PROCEDURE,
-                observation.clone(),
-                answer,
-            )?;
-            observation
-        } else {
-            typed::stock_observation(&self.opened, revision)?
+        let (observation, root) = match &self.completion {
+            ReaderReadback::Answer(pending, answer) => {
+                let observation = submitted_observation(&self.opened, revision)?;
+                let root = ledger.complete_saved_reader_output(
+                    pending,
+                    self.binding_revision,
+                    &self.opened.session,
+                    PROCEDURE,
+                    observation.clone(),
+                    answer,
+                )?;
+                (observation, root)
+            }
+            ReaderReadback::Notice(root) => {
+                (typed::stock_observation(&self.opened, revision)?, *root)
+            }
         };
         Ok(Some(StockTypedBaseline {
             observation,
             binding_revision: self.binding_revision,
+            root_revision: Some(root),
             page,
         }))
     }
@@ -3226,12 +3235,14 @@ LastOpen=@ByteArray({document})
         };
         let path = std::env::temp_dir().join(format!("stock-blank-start-{}", Uuid::new_v4()));
         let result = (|| {
-            let store = Store::open(StorePaths {
-                data: path.join("data"),
-                cache: path.join("cache"),
-                credentials: path.join("credentials"),
-            })?;
-            let ledger = Ledger::new(Arc::new(store));
+            let open = || {
+                Store::open(StorePaths {
+                    data: path.join("data"),
+                    cache: path.join("cache"),
+                    credentials: path.join("credentials"),
+                })
+            };
+            let ledger = Ledger::new(Arc::new(open()?));
             require_unbound_stock_source(ledger.store(), &selection)?;
             let on_source = |order: &[Uuid]| -> Result<Selection> {
                 Ok(Selection {
@@ -3311,6 +3322,7 @@ LastOpen=@ByteArray({document})
                 Some(StockTypedBaseline {
                     observation: initial.clone(),
                     binding_revision: binding.binding_revision(),
+                    root_revision: Some(binding.root_revision()),
                     page: page.clone(),
                 })
             };
@@ -3349,6 +3361,21 @@ LastOpen=@ByteArray({document})
             assert_eq!(scene, original);
             assert!(active.is_none());
             active = baseline();
+            // A newer turn must invalidate the live baseline even if the editor
+            // is still in the same visit and assigns a fresh operation.
+            assert!(StockTypedBaseline::submit(
+                &mut active,
+                &ledger,
+                Uuid::new_v4(),
+                &expected,
+                read_edit,
+                reject_clear,
+            )
+            .is_err());
+            let mut next = baseline().context("blank page unavailable")?;
+            next.root_revision = Some(lookup()?.context("blank binding missing")?.root_revision());
+            active = next.remember(&ledger);
+            assert!(active.is_some());
             assert!(StockTypedBaseline::submit(
                 &mut active,
                 &ledger,
@@ -3375,6 +3402,9 @@ LastOpen=@ByteArray({document})
                 |record| matches!(record, Record::Turn(previous) if previous.id == question.id && previous.text == question.text)
             ));
             // Even an editor acknowledgement is insufficient if the text remains.
+            let second = staged_question_scene(&format!("{title}Another question"));
+            let expected = typed::stock_observation(&selection, digest(&second))?;
+            let read_edit = || Ok((selection.clone(), second.clone()));
             let failed = StockTypedBaseline::submit(
                 &mut active,
                 &ledger,
@@ -3391,6 +3421,21 @@ LastOpen=@ByteArray({document})
                 "Typed turn saved but draft clearing unconfirmed"
             );
             assert!(active.is_none());
+            drop(ledger);
+            let restarted = Ledger::new(Arc::new(open()?));
+            // A new operation ID must not send that still-visible edit again.
+            assert!(StockTypedBaseline::submit(
+                &mut None,
+                &restarted,
+                Uuid::new_v4(),
+                &expected,
+                read_edit,
+                reject_clear,
+            )
+            .is_err());
+            assert_eq!(restarted.inspect(receipt.conversation, false)?.iter().filter(
+                |record| matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Another question"))
+            ).count(), 1);
             Ok(())
         })();
         std::fs::remove_dir_all(path)?;
@@ -3842,7 +3887,7 @@ ANSWER: Deferred"#;
                 let (tail, notice) = stock_answer_tail(body, str::is_ascii);
                 assert_eq!(notice, !generated.is_ascii());
                 let completion = reopened.write_reader_return(returned, notice, |start| start())?;
-                assert_eq!(completion.is_none(), notice);
+                assert_eq!(matches!(completion, ReaderReadback::Notice(_)), notice);
                 let bound = stock_binding(&reopened, document, page)?.context("lost binding")?;
                 assert!(reopened
                     .unwritten_reader_reply(&bound, &digest(&scene))?
@@ -3895,15 +3940,25 @@ ANSWER: Deferred"#;
                 )?;
                 assert!(saves.progress(&notebook, &reopened, session).is_none());
                 assert!(saves.current.is_some());
+                if notice {
+                    // This turn wins before the editor saves the earlier notice.
+                    reopened.append(
+                        Uuid::new_v4(),
+                        ExpectedHeads([bound.root_revision()].into()),
+                        turn(
+                            conversation,
+                            Uuid::new_v4(),
+                            Role::User,
+                            Outcome::Interpreted,
+                            Some("New question".into()),
+                        )?,
+                        vec![],
+                    )?;
+                }
                 let replacement = path.join(document.to_string()).join("next.tmp");
                 fs::write(&replacement, &full)?;
                 fs::rename(replacement, &scene_path)?;
-                let baseline = saves
-                    .progress(&notebook, &reopened, session)
-                    .context("late save missing")?;
-                assert_eq!(baseline.observation.document, document);
-                assert_eq!(baseline.observation.content_revision, Some(digest(&full)));
-                assert_eq!(baseline.page, native_text::read(&answer_only)?);
+                let baseline = saves.progress(&notebook, &reopened, session);
                 assert!(saves.current.is_none());
                 fs::write(&scene_path, &full)?;
                 assert!(saves
@@ -3930,17 +3985,52 @@ ANSWER: Deferred"#;
                 };
                 assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
                     if turn.outcome == expected && turn.text.as_ref() == Some(&stored)));
-                if !notice {
-                    // Only an explicit Submit may consume the draft, even when its
-                    // revision is identical to the answer's completion evidence.
-                    assert!(!reopened.inspect(conversation, false)?.iter().any(
+                if notice {
+                    assert_ne!(bound.root_revision(), latest.root_revision());
+                    assert!(baseline.is_none());
+                } else {
+                    let baseline = baseline.context("late save missing")?;
+                    assert_eq!(baseline.observation.document, document);
+                    assert_eq!(baseline.observation.content_revision, Some(digest(&full)));
+                    assert_eq!(baseline.page, native_text::read(&answer_only)?);
+                    drop(baseline);
+                    drop(reopened);
+                    let restarted = open()?;
+                    foreground(document)?;
+                    let selected = notebook.saved_selection("19:4".into())?;
+                    let binding =
+                        stock_binding(&restarted, document, page)?.context("lost binding")?;
+                    let current = typed::stock_observation(&selected, digest(&full))?;
+                    // A single save already contained both the reply and the next draft.
+                    let restored =
+                        StockTypedBaseline::for_visit(None, &restarted, &binding, &current, &full)?
+                            .context("lost draft across restart")?;
+                    assert_eq!(
+                        restored
+                            .draft(binding.binding_revision(), &current, &full)?
+                            .as_deref(),
+                        Some("double that")
+                    );
+                    assert_eq!(restored.page, native_text::read(&answer_only)?);
+                    assert_eq!(fs::read(&scene_path)?, full);
+                    assert!(!restarted.inspect(conversation, false)?.iter().any(
                         |record| matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("double that"))
                     ));
-                    foreground(document)?;
-                    let current = typed::stock_observation(&selected, digest(&full))?;
+                    let changed = staged_question_scene(&format!("{edited}\nA: 5\n"));
+                    let edit = typed::stock_observation(&selected, digest(&changed))?;
+                    assert!(StockTypedBaseline::for_visit(
+                        None, &restarted, &binding, &edit, &changed
+                    )?
+                    .is_none());
+                    let continued = staged_question_scene(&format!(
+                        "{}\nA: {shown}\n",
+                        edited.replacen("double that", "double that please", 1)
+                    ));
+                    fs::write(&scene_path, &continued)?;
+                    let current = typed::stock_observation(&selected, digest(&continued))?;
                     let (submitted, _, _) = StockTypedBaseline::submit(
-                        &mut Some(baseline),
-                        &reopened,
+                        &mut None,
+                        &restarted,
                         Uuid::new_v4(),
                         &current,
                         || {
@@ -3955,7 +4045,8 @@ ANSWER: Deferred"#;
                             Ok(())
                         },
                     )?;
-                    assert_eq!(submitted.turn().text.as_deref(), Some("double that"));
+                    assert_eq!(submitted.turn().text.as_deref(), Some("double that please"));
+                    assert_eq!(fs::read(&scene_path)?, answer_only);
                 }
             } else {
                 assert!(returned.is_none());

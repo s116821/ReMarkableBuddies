@@ -26,6 +26,8 @@ pub(crate) mod selected_reader_output;
 pub(crate) use pending::tests::{fixture_defer_pending_for_worker, fixture_pending_for_worker};
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 mod reader_deferred;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use reader_deferred::ReaderReadback;
 #[cfg(test)]
 mod reader_dispatch;
 pub(crate) mod reader_plan;
@@ -1737,7 +1739,7 @@ impl Ledger {
         render_profile: &str,
         observation: SourceObservation,
         answer: &str,
-    ) -> Result<()> {
+    ) -> Result<Uuid> {
         // The page binding survives a restart. Each new answer belongs to the
         // session that rendered it and must be observed in that same session.
         ensure!(
@@ -1832,7 +1834,7 @@ impl Ledger {
             procedure: observation.evidence_procedure.clone(),
             observation,
         });
-        self.advance_with_capture(
+        let (commit, _) = self.advance_with_capture(
             Uuid::new_v4(),
             ExpectedHeads([pending.applied_root_revision].into()),
             ExpectedHeads([draft.revision_id].into()),
@@ -1844,7 +1846,7 @@ impl Ledger {
             None,
             None,
         )?;
-        Ok(())
+        Ok(commit.historical.applied_root_revision)
     }
 
     /// Retain one failed stock request and its canned reply in the same commit.

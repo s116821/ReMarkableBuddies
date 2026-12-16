@@ -3611,7 +3611,8 @@ fn seed_verified_reply(
             evidence_procedure: "installed-quiet-reused-scene-exact-readback-v1".into(),
         },
         "Earlier answer",
-    )
+    )?;
+    Ok(())
 }
 
 fn check_ordinary_submissions(
