@@ -6,13 +6,13 @@ mod navigation;
 pub mod orchestrator;
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) use orchestrator::stock_reader::run_selected_stock_reader;
-#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-pub use orchestrator::stock_reader::SharedStockSave;
 #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) use orchestrator::stock_reader::{
     run_selected_stock_fixture, selected_stock_note_fixture, stock_recognition_inputs,
     stock_writer_fixture,
 };
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub use orchestrator::stock_reader::{SharedStockReader, SharedStockSave};
 #[cfg(all(
     test,
     target_os = "linux",

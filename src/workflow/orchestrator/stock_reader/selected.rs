@@ -25,7 +25,7 @@ use std::{cell::RefCell, path::Path, sync::Arc};
 
 mod save;
 mod typed;
-pub use typed::SharedStockSave;
+pub use typed::{SharedStockReader, SharedStockSave};
 mod writer;
 #[cfg(test)]
 pub(crate) mod writer_fixture;

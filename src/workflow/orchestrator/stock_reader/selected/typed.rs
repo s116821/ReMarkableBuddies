@@ -1,13 +1,121 @@
-//! Deliver a newly submitted shared-notebook Save on its existing Buddy page.
+//! Explicit editor submissions on an existing shared Buddy page.
 use super::*;
 use crate::{
     conversation::{
-        selected_reviewed_save::{submit, SelectedReviewedSave},
+        receiving::FrozenRequestContext,
+        selected_reviewed_save::{
+            submit, submit_reader, SelectedReviewedSave, SelectedSubmittedReader,
+        },
         SelectedBindingInspection, Turn,
     },
     conversation_layout::{stock_draft_matches, writer_draft_text},
     workflow::conversation_dispatch::{TypedReplyDelivery, CHOOSE_DRAFT},
 };
+
+/// A typed question retained in shared storage before the editor clears the draft.
+pub struct SharedStockReader {
+    reader: Arc<SelectedAdmission>,
+    policy: ReaderPreferences,
+    binding: SelectedBindingCandidate,
+    submitted: SelectedSubmittedReader,
+    previous: native_text::NativeText,
+}
+
+impl SharedStockReader {
+    pub fn user(&self) -> &Turn {
+        self.submitted.user()
+    }
+
+    pub fn user_revision(&self) -> Uuid {
+        self.submitted.user_ref().revision_id
+    }
+
+    fn commit(
+        reader: Arc<SelectedAdmission>,
+        (policy, token): (ReaderPreferences, SelectionToken),
+        (conversation, operation): (Uuid, Uuid),
+        observation: &SourceObservation,
+        baseline: &[u8],
+        edited: &[u8],
+    ) -> Result<Self> {
+        ensure!(
+            !operation.is_nil()
+                && observation.content_revision.as_deref() == Some(digest(edited).as_str()),
+            "Shared Reader Submit no longer matches this edit"
+        );
+        let binding = bound_page(&reader, &token, conversation, observation)?;
+        let previous = native_text::read(baseline)?;
+        history_heading_steps(&previous)?;
+        let text =
+            crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
+                &previous,
+                &native_text::read(edited)?,
+            )?;
+        let mut user = turn(
+            conversation,
+            operation,
+            Role::User,
+            Outcome::Interpreted,
+            Some(text.clone()),
+        )?;
+        user.id = crate::writer::stage(operation, "composer-user");
+        let submitted = submit_reader(&reader, &policy, &binding, observation, user, &text)?;
+        Ok(Self {
+            reader,
+            policy,
+            binding,
+            submitted,
+            previous,
+        })
+    }
+
+    fn check_clear(&self, cleared: &SourceObservation, scene: &[u8]) -> Result<()> {
+        let page = checked_scene(self.submitted.visit(), cleared, scene)?;
+        ensure!(
+            page == self.previous,
+            "Shared Reader clear changed the conversation"
+        );
+        Ok(())
+    }
+}
+
+fn bound_page(
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+    conversation: Uuid,
+    observation: &SourceObservation,
+) -> Result<SelectedBindingCandidate> {
+    let SelectedBindingInspection::HistoricalCandidate(binding) = reader.inspect_buddy_binding(
+        token,
+        conversation,
+        observation.document,
+        observation.page,
+    )?
+    else {
+        anyhow::bail!("Shared Submit requires a bound conversation page")
+    };
+    Ok(*binding)
+}
+
+fn checked_scene(
+    origin: &SourceObservation,
+    cleared: &SourceObservation,
+    scene: &[u8],
+) -> Result<native_text::NativeText> {
+    ensure!(
+        cleared.document == origin.document
+            && cleared.page == origin.page
+            && cleared.visit == origin.visit
+            && cleared.session == origin.session
+            && cleared.capability_revision == PROCEDURE
+            && cleared.evidence_procedure == PROCEDURE
+            && cleared.content_revision.as_deref() == Some(digest(scene).as_str()),
+        "Shared stock visit or post-clear scene differs"
+    );
+    let page = native_text::read(scene)?;
+    history_heading_steps(&page)?;
+    Ok(page)
+}
 
 /// The selected Store has durably accepted this editor submission. Only the
 /// original commit supplies the second half of the stock Save handoff.
@@ -29,14 +137,10 @@ impl SharedStockSave {
 }
 
 impl Workflow {
-    /// Retain a deliberate editor Save before the editor clears its input.
-    pub fn submit_shared_stock_save(
+    fn shared_composer(
         &self,
         config_path: &Path,
-        observation: &SourceObservation,
-        user: Turn,
-        text: &str,
-    ) -> Result<SharedStockSave> {
+    ) -> Result<(Arc<SelectedAdmission>, ReaderPreferences, SelectionToken)> {
         let reader = self
             .selected
             .as_ref()
@@ -48,21 +152,69 @@ impl Workflow {
             &reader,
             Instant::now(),
         )?;
-        let SelectedBindingInspection::HistoricalCandidate(binding) = reader
-            .inspect_buddy_binding(
-                &token,
-                user.conversation,
-                observation.document,
-                observation.page,
-            )?
-        else {
-            anyhow::bail!("Shared typed Save requires a bound conversation page")
-        };
+        Ok((reader, policy, token))
+    }
+
+    /// Called by the editor only on Submit. The operation identifies this edit
+    /// across retries. The baseline is the conversation before typing began.
+    pub fn submit_shared_stock_reader(
+        &self,
+        config_path: &Path,
+        conversation: Uuid,
+        operation: Uuid,
+        observation: &SourceObservation,
+        baseline: &[u8],
+        edited: &[u8],
+    ) -> Result<SharedStockReader> {
+        let (reader, policy, token) = self.shared_composer(config_path)?;
+        SharedStockReader::commit(
+            reader,
+            (policy, token),
+            (conversation, operation),
+            observation,
+            baseline,
+            edited,
+        )
+    }
+
+    /// Consume the original submission once the editor has restored the page.
+    /// This prepares context only and does not send a request to the provider.
+    pub fn prepare_shared_stock_reader(
+        &self,
+        submission: SharedStockReader,
+        cleared: &SourceObservation,
+        cleared_scene: &[u8],
+    ) -> Result<FrozenRequestContext> {
+        let current = self
+            .selected
+            .as_ref()
+            .context("Shared service absent")?
+            .admission();
+        ensure!(
+            Arc::ptr_eq(&submission.reader, &current),
+            "Shared service changed after submission"
+        );
+        submission.check_clear(cleared, cleared_scene)?;
+        submission
+            .submitted
+            .context(&current, &submission.policy, &submission.binding)
+    }
+
+    /// Retain a deliberate editor Save before the editor clears its input.
+    pub fn submit_shared_stock_save(
+        &self,
+        config_path: &Path,
+        observation: &SourceObservation,
+        user: Turn,
+        text: &str,
+    ) -> Result<SharedStockSave> {
+        let (reader, policy, token) = self.shared_composer(config_path)?;
+        let binding = bound_page(&reader, &token, user.conversation, observation)?;
         let submitted = submit(&reader, &policy, &binding, observation, user, text)?;
         Ok(SharedStockSave {
             reader,
             policy,
-            binding: *binding,
+            binding,
             submitted,
         })
     }
@@ -92,21 +244,12 @@ impl Workflow {
             "Shared service changed after submission"
         );
         let ledger = Ledger::new(reader.writer_store().clone());
-        let origin = submitted.visit();
         ensure!(
-            cleared.document == origin.document
-                && cleared.page == origin.page
-                && cleared.visit == origin.visit
-                && cleared.session == origin.session
-                && cleared.capability_revision == PROCEDURE
-                && cleared.evidence_procedure == PROCEDURE
-                && cleared.content_revision.as_deref() == Some(digest(cleared_scene).as_str())
-                && binding.binding_revision() == submitted.binding().revision_id
+            binding.binding_revision() == submitted.binding().revision_id
                 && binding.receipt().conversation == submitted.user().conversation,
-            "Submitted shared stock visit, owner or post-clear scene differs"
+            "Submitted shared stock owner differs"
         );
-        let previous = native_text::read(cleared_scene)?;
-        history_heading_steps(&previous)?;
+        let previous = checked_scene(submitted.visit(), &cleared, cleared_scene)?;
         let text = previous.text();
         let (_, history) = text
             .split_once("\n\n")
@@ -178,5 +321,54 @@ impl Workflow {
                 TypedReplyDelivery::AwaitingPage
             }
         })
+    }
+}
+
+#[cfg(test)]
+impl SharedStockReader {
+    pub(crate) fn check_arithmetic_followup(
+        reader: Arc<SelectedAdmission>,
+        preferences: (ReaderPreferences, SelectionToken),
+        receipt: &BindingReceipt,
+        saved: &str,
+    ) -> Result<()> {
+        use super::super::tests::staged_question_scene;
+        let workflow = Workflow::selected_owned_reader_fixture(reader.clone());
+        let baseline = staged_question_scene(saved);
+        let edited = staged_question_scene(&saved.replacen("\n\n", "\n\ndouble that", 1));
+        let mut observation = SourceObservation {
+            document: receipt.observed_document,
+            page: receipt.observed_page,
+            session: "typed-session".into(),
+            visit: "typed-visit".into(),
+            order_revision: Some(digest(&serde_json::to_vec(&receipt.observed_order)?)),
+            content_revision: Some(digest(&edited)),
+            capability_revision: PROCEDURE.into(),
+            evidence_procedure: PROCEDURE.into(),
+        };
+        let submission = Self::commit(
+            reader,
+            preferences,
+            (receipt.conversation, Uuid::new_v4()),
+            &observation,
+            &baseline,
+            &edited,
+        )?;
+        let submitted = submission.user().clone();
+        assert_eq!(submitted.text.as_deref(), Some("double that"));
+        assert!(submitted.sources.is_empty());
+        assert!(submission.check_clear(&observation, &edited).is_err());
+        observation.content_revision = Some(digest(&baseline));
+        let mut other = observation.clone();
+        other.page = Uuid::new_v4();
+        assert!(submission.check_clear(&other, &baseline).is_err());
+        let request = workflow.prepare_shared_stock_reader(submission, &observation, &baseline)?;
+        assert_eq!(request.request(), &submitted);
+        let [question, answer] = request.history() else {
+            anyhow::bail!("Expected exactly the first exchange in prior history")
+        };
+        assert_eq!(question.text.as_deref(), Some("24 / 6"));
+        assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+        Ok(())
     }
 }
