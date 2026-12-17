@@ -61,6 +61,19 @@ fn fingerprint(
     Ok(format!("{:x}", hash.finalize()))
 }
 
+fn save_boundary(
+    ledger: &Ledger,
+    binding: &HistoricalPageAssociation,
+    observation: &SourceObservation,
+    page: &native_text::NativeText,
+) -> Result<()> {
+    let boundary = Boundary {
+        characters: scene_characters(page),
+        fingerprint: fingerprint(ledger, binding, page)?,
+    };
+    files::atomic_json(&path(ledger, observation), &boundary)
+}
+
 impl StockTypedBaseline {
     pub(in crate::workflow::orchestrator::stock_reader) fn remember(
         mut self,
@@ -78,18 +91,46 @@ impl StockTypedBaseline {
             return None;
         }
         self.root_revision = Some(binding.root_revision());
-        if self.save_boundary(ledger, &binding).is_err() {
+        if save_boundary(ledger, &binding, saved, &self.page).is_err() {
             log::warn!("Could not cache the conversation for draft recovery");
         }
         Some(self)
     }
 
-    fn save_boundary(&self, ledger: &Ledger, binding: &HistoricalPageAssociation) -> Result<()> {
-        let boundary = Boundary {
-            characters: scene_characters(&self.page),
-            fingerprint: fingerprint(ledger, binding, &self.page)?,
+    pub(in crate::workflow) fn remember_native_reply(
+        ledger: &Ledger,
+        observation: SourceObservation,
+        binding_revision: Uuid,
+        root_revision: Uuid,
+        page: native_text::NativeText,
+    ) -> bool {
+        let Ok(Some(binding)) = stock_binding(ledger, observation.document, observation.page)
+        else {
+            return false;
         };
-        files::atomic_json(&path(ledger, &self.observation), &boundary)
+        let receipt = binding.receipt();
+        binding.binding_revision() == binding_revision
+            && binding.root_revision() == root_revision
+            && receipt.observed_document == observation.document
+            && receipt.observed_page == observation.page
+            && receipt.evidence_origin == "installed-native-guarded-v1"
+            && save_boundary(ledger, &binding, &observation, &page).is_ok()
+    }
+
+    pub(in crate::workflow) fn native_draft(
+        ledger: &Ledger,
+        current: &SourceObservation,
+        scene: &[u8],
+    ) -> Result<Option<String>> {
+        let Some(binding) = stock_binding(ledger, current.document, current.page)?
+            .filter(|binding| binding.receipt().evidence_origin == "installed-native-guarded-v1")
+        else {
+            return Ok(None);
+        };
+        let Some(baseline) = Self::for_visit(None, ledger, &binding, current, scene)? else {
+            return Ok(None);
+        };
+        baseline.draft(binding.binding_revision(), current, scene)
     }
 
     pub(in crate::workflow::orchestrator::stock_reader) fn for_visit<'a>(

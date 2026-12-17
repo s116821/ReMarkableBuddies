@@ -2227,7 +2227,8 @@ impl ResidentRenderer for Renderer {
             release?;
             pulse()
         })?;
-        lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
+        let mut released = false;
+        let closing = lease.step(|pulse: &mut dyn FnMut() -> Result<()>| {
             let installed = matches!(self.pin.as_ref(), OutputPin::Installed(_));
             let result = (|| -> Result<()> {
                 for (ch, start) in text_characters_with_start(&text, installed) {
@@ -2248,8 +2249,14 @@ impl ResidentRenderer for Renderer {
             let release = self.keyboard.borrow_mut().release_all();
             result?;
             release?;
-            pulse()
-        })?;
+            released = true;
+            Ok(())
+        });
+        if released {
+            lease.after_text_release(closing)?;
+        } else {
+            closing?;
+        }
         Ok(Some(text))
     }
 }
@@ -2415,6 +2422,38 @@ pub(in crate::workflow) mod saved_reader {
         )
     }
 
+    pub(in crate::workflow) fn draft(
+        ledger: &Ledger,
+        runtime: &RuntimeIdentity,
+        target: &ReaderFacts,
+    ) -> Result<Option<(SourceObservation, String)>> {
+        use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
+
+        let owner = current_owner(runtime)?;
+        ensure!(
+            owner.document == target.page().document.to_string()
+                && owner.page == target.page().page.to_string(),
+            "Reader draft is no longer on the captured page"
+        );
+        let scene = NativeOutputBackend::page_file(target)?;
+        let current = SourceObservation {
+            document: stored(target.page().document),
+            page: stored(target.page().page),
+            session: runtime_session(runtime),
+            visit: owner.visit.clone(),
+            content_revision: Some(crate::storage::digest(&scene)),
+            order_revision: None,
+            capability_revision: hex(&runtime.profile_sha256),
+            evidence_procedure: "installed-saved-draft-v1".into(),
+        };
+        let draft = StockTypedBaseline::native_draft(ledger, &current, &scene)?;
+        ensure!(
+            current_owner(runtime)? == owner,
+            "Reader draft visit changed"
+        );
+        Ok(draft.map(|text| (current, text)))
+    }
+
     impl Watch {
         pub(super) fn new(
             runtime: &RuntimeIdentity,
@@ -2446,18 +2485,19 @@ pub(in crate::workflow) mod saved_reader {
             })
         }
 
-        fn read_scene(&self, expected: &str) -> Result<Option<String>> {
+        fn read_scene(&self, expected: SavedText<'_>) -> Result<Option<(String, NativeText)>> {
             ensure!(
                 current_owner(&self.runtime)? == self.owner,
                 "Reader save visit changed"
             );
-            let observed = read_revision(
+            let observed = read_revision_at(
                 &self.scene.path,
                 (0, 0),
                 self.baseline.as_deref(),
                 self.previous.as_ref(),
                 expected,
                 self.first_notebook,
+                2,
             )?;
             ensure!(
                 current_owner(&self.runtime)? == self.owner,
@@ -2511,7 +2551,8 @@ pub(in crate::workflow) mod saved_reader {
         Ok((Some(revision), Some(previous)))
     }
 
-    pub(in crate::workflow) fn read_revision(
+    #[cfg(test)]
+    fn read_revision(
         path: &Path,
         owner: (u32, u32),
         baseline: Option<&str>,
@@ -2784,7 +2825,7 @@ pub(in crate::workflow) mod saved_reader {
 
         fn check_prefix(&mut self, expected: &str) -> Result<bool> {
             self.scene.drain()?;
-            let snapshot = self.read_scene(expected);
+            let snapshot = self.read_scene(SavedText::Exact(expected));
             Ok(self.scene.stable()? && snapshot?.is_some())
         }
 
@@ -2801,7 +2842,7 @@ pub(in crate::workflow) mod saved_reader {
                     "Reader question save deadline expired",
                 )?;
                 self.scene.drain()?;
-                let snapshot = self.read_scene(expected);
+                let snapshot = self.read_scene(SavedText::Exact(expected));
                 if !self.scene.stable()? {
                     continue;
                 }
@@ -2813,17 +2854,35 @@ pub(in crate::workflow) mod saved_reader {
         }
 
         fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
+            Ok(self
+                .read_saved(SavedText::Exact(expected))?
+                .map(|save| save.observation))
+        }
+
+        fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+            self.read_saved(SavedText::SubmittedReply(expected))
+        }
+    }
+
+    impl Watch {
+        fn read_saved(&mut self, expected: SavedText<'_>) -> Result<Option<ReaderReplySave>> {
             if !self.scene.ready()? {
                 return Ok(None);
             }
+            let submitted = matches!(expected, SavedText::SubmittedReply(_));
             let readback = self.read_scene(expected);
             if !self.scene.stable()? {
                 return Ok(None);
             }
-            let Some(revision) = readback? else {
-                return Ok(None);
+            let (revision, page) = match readback {
+                Ok(Some(saved)) => saved,
+                Ok(None) => return Ok(None),
+                // A partial reply and an early draft cannot be split yet.
+                // Only a new save event can advance this observation.
+                Err(error) if submitted && error.is::<InexactSave>() => return Ok(None),
+                Err(error) => return Err(error),
             };
-            Ok(Some(SourceObservation {
+            let observation = SourceObservation {
                 document: self.owner.document.parse()?,
                 page: self.owner.page.parse()?,
                 session: format!("{}:{}", self.runtime.boot, self.owner.session),
@@ -2831,12 +2890,18 @@ pub(in crate::workflow) mod saved_reader {
                 content_revision: Some(revision),
                 order_revision: None,
                 capability_revision: hex(&self.runtime.profile_sha256),
-                evidence_procedure: if self.previous.is_some() {
+                evidence_procedure: if submitted {
+                    crate::conversation::INSTALLED_SUBMITTED_READBACK
+                } else if self.previous.is_some() {
                     "installed-quiet-reused-scene-exact-readback-v1"
                 } else {
                     "installed-quiet-fresh-scene-exact-readback-v1"
                 }
                 .into(),
+            };
+            Ok(Some(ReaderReplySave {
+                observation,
+                baseline: submitted.then_some(page),
             }))
         }
     }

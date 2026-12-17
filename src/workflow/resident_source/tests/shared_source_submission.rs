@@ -3,7 +3,10 @@ use crate::conversation::{
     BindingAcquisition, BindingReceipt, ContextBudget, ExpectedHeads,
     HistoricalPageAssociationInspection, Mode, Outcome, Role, SourceObservation, Turn,
 };
-use crate::workflow::{conversation_dispatch::Dispatch, selected_backend::RefusingBackend};
+use crate::workflow::{
+    conversation_dispatch::Dispatch, orchestrator::stock_reader::staged_question_scene,
+    selected_backend::RefusingBackend,
+};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 const NOTE: &str = "Make a note from this page.";
@@ -2879,6 +2882,23 @@ pub(super) struct SavedScene {
     pub(super) evidence_procedure: &'static str,
 }
 
+const UNSENT_READER_DRAFT: &str = "Unsent follow-up\n\n";
+
+impl SavedScene {
+    fn observation(&self, saved: &str, procedure: &str) -> SourceObservation {
+        SourceObservation {
+            document: self.document,
+            page: self.page,
+            session: self.session.clone(),
+            visit: "fixture-open-page-visit".into(),
+            content_revision: Some(crate::storage::digest(saved.as_bytes())),
+            order_revision: None,
+            capability_revision: crate::storage::digest(b"profile"),
+            evidence_procedure: procedure.into(),
+        }
+    }
+}
+
 impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
     fn verify_prewrite(&mut self) -> Result<()> {
         let scene = self.scene.borrow();
@@ -2921,15 +2941,45 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         if added != expected {
             return Ok(None);
         }
-        Ok(Some(SourceObservation {
-            document: self.document,
-            page: self.page,
-            session: self.session.clone(),
-            visit: "fixture-open-page-visit".into(),
-            content_revision: Some(crate::storage::digest(saved.as_bytes())),
-            order_revision: None,
-            capability_revision: crate::storage::digest(b"profile"),
-            evidence_procedure: self.evidence_procedure.into(),
+        Ok(Some(self.observation(&saved, self.evidence_procedure)))
+    }
+
+    fn observe_submitted_reply(
+        &mut self,
+        expected: &str,
+    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+        use crate::{
+            conversation::INSTALLED_SUBMITTED_READBACK,
+            device::native_text,
+            workflow::resident_output::{
+                development::saved_reader::project_reply_baseline, ReaderReplySave,
+            },
+        };
+
+        if self.evidence_procedure != INSTALLED_SUBMITTED_READBACK {
+            return Ok(self.observe(expected)?.map(|observation| ReaderReplySave {
+                observation,
+                baseline: None,
+            }));
+        }
+        let scene = self.scene.borrow();
+        let Some(saved) = scene.last().filter(|saved| *saved != &self.previous) else {
+            return Ok(None);
+        };
+        let bytes = staged_question_scene(saved);
+        let mut baseline = native_text::read(&bytes)?;
+        project_reply_baseline(
+            &mut baseline,
+            self.previous.chars().count() + expected.chars().count(),
+        )?;
+        if baseline.text().strip_prefix(&self.previous) != Some(expected) {
+            return Ok(None);
+        }
+        let mut observation = self.observation(saved, INSTALLED_SUBMITTED_READBACK);
+        observation.content_revision = Some(crate::storage::digest(&bytes));
+        Ok(Some(ReaderReplySave {
+            observation,
+            baseline: Some(baseline),
         }))
     }
 }
@@ -2941,6 +2991,7 @@ pub(super) struct SavedSceneOutput {
     pub(super) conversation: ConversationId,
     pub(super) fail_after_answer_input: bool,
     pub(super) fail_title_input: bool,
+    pub(super) edit_at_release: bool,
 }
 
 impl ResidentRenderer for SavedSceneOutput {
@@ -2987,6 +3038,15 @@ impl ResidentRenderer for SavedSceneOutput {
             !self.fail_after_answer_input || typed != "\nA: Four.\n",
             "fixture lost the answer input acknowledgment"
         );
+        if self.edit_at_release && typed.ends_with("Four.\n") {
+            lease.after_text_release(Err(
+                crate::workflow::resident_source::ForegroundInterrupted.into(),
+            ))?;
+            assert!(
+                lease.current().is_err(),
+                "a submitted reply cannot emit more keys"
+            );
+        }
         Ok(Some(typed))
     }
 }
@@ -2997,6 +3057,7 @@ enum SavedReadback {
     DuringRenderThenCleanup,
     FirstScene(FirstSceneSave),
     ConfirmedBeforeLeaving,
+    WithUnsentDraft,
     EditedWhileAnswering,
     DestinationDeleted,
     Exact,
@@ -3352,6 +3413,7 @@ fn deleting_the_conversation_page_keeps_the_answer_off_the_handwritten_source() 
 fn installed_reader_followup_distinguishes_exact_and_unconfirmed_saves() -> Result<()> {
     for readback in [
         SavedReadback::Exact,
+        SavedReadback::WithUnsentDraft,
         SavedReadback::Edited,
         SavedReadback::Missing,
         SavedReadback::ReplyOnly,
@@ -4271,8 +4333,12 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
-            saved_reader_procedure: cleanup_settled
-                .then_some("installed-quiet-fresh-scene-exact-readback-v1"),
+            saved_reader_procedure: match saved_readback {
+                Some(SavedReadback::WithUnsentDraft) => {
+                    Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
+                }
+                _ => cleanup_settled.then_some("installed-quiet-fresh-scene-exact-readback-v1"),
+            },
             fail_after_answer_input: uncertain_answer,
             legacy_answer_binding,
             old_binding_producer: upgraded_binding.is_some(),
@@ -5776,6 +5842,34 @@ fn check_ordinary_submissions(
                             .borrow_mut()
                             .push(format!("{previous}{}", written.borrow().concat()));
                     }
+                    SavedReadback::WithUnsentDraft => {
+                        let complete = written.borrow().concat();
+                        let heading =
+                            format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+                        let body = complete
+                            .strip_prefix(&heading)
+                            .context("fixture reply omitted its heading")?;
+                        let partial = body
+                            .strip_suffix("Four.\n")
+                            .context("fixture reply omitted its answer")?;
+                        scene
+                            .borrow_mut()
+                            .push(format!("{heading}{UNSENT_READER_DRAFT}{partial}Fo"));
+                        workflow
+                            .resident_source
+                            .as_mut()
+                            .unwrap()
+                            .progress_idle(workflow.service_health.as_mut().unwrap())?;
+                        assert!(workflow
+                            .resident_source
+                            .as_ref()
+                            .unwrap()
+                            .reader_save
+                            .is_some());
+                        scene
+                            .borrow_mut()
+                            .push(format!("{heading}{UNSENT_READER_DRAFT}{body}"));
+                    }
                     SavedReadback::Edited => {
                         let saved = if reuse {
                             format!(
@@ -5831,8 +5925,53 @@ fn check_ordinary_submissions(
             }
             let complete = matches!(
                 readback,
-                SavedReadback::DuringRender | SavedReadback::FirstScene(_) | SavedReadback::Exact
+                SavedReadback::DuringRender
+                    | SavedReadback::FirstScene(_)
+                    | SavedReadback::Exact
+                    | SavedReadback::WithUnsentDraft
             );
+            if readback == SavedReadback::WithUnsentDraft {
+                use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
+
+                let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
+                let bytes = staged_question_scene(scene.borrow().last().unwrap());
+                let raw_digest = crate::storage::digest(&bytes);
+                let records = reopened.inspect(conversation, false)?;
+                let current = records
+                    .iter()
+                    .find_map(|record| match record {
+                        Record::Turn(turn)
+                            if turn.role == Role::Assistant
+                                && turn.outcome == Outcome::Completed
+                                && turn.text.as_deref() == Some(stored_answer) =>
+                        {
+                            turn.completion.as_ref().map(|receipt| &receipt.observation)
+                        }
+                        _ => None,
+                    })
+                    .context("ordinary answer did not settle with the unsent draft present")?;
+                assert_eq!(
+                    current.content_revision.as_deref(),
+                    Some(raw_digest.as_str())
+                );
+                assert_eq!(
+                    current.evidence_procedure,
+                    crate::conversation::INSTALLED_SUBMITTED_READBACK
+                );
+                assert!(!records.iter().any(|record| matches!(record, Record::Turn(turn)
+                    if turn.text.as_deref().is_some_and(|text| text.contains(UNSENT_READER_DRAFT.trim())))));
+                let mut visit = current.clone();
+                visit.visit = "reopened-editor".into();
+                assert_eq!(
+                    StockTypedBaseline::native_draft(&reopened, &visit, &bytes)?.as_deref(),
+                    Some(UNSENT_READER_DRAFT),
+                );
+                let changed = staged_question_scene(
+                    &scene.borrow().last().unwrap().replace("Four.", "Five."),
+                );
+                visit.content_revision = Some(crate::storage::digest(&changed));
+                assert!(StockTypedBaseline::native_draft(&reopened, &visit, &changed)?.is_none());
+            }
             if !cleanup_settled && !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,

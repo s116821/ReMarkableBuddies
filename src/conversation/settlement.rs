@@ -44,6 +44,9 @@ pub enum IntentUncertainty {
 }
 pub(super) const INSTALLED_FIRST_READER_READBACK: &str =
     "installed-quiet-fresh-scene-exact-readback-v1";
+// Ordinary installed output can share a file save with a subsequent edit.
+// This does not authorize settling a selected first-write transaction.
+pub(crate) const INSTALLED_SUBMITTED_READBACK: &str = "installed-submitted-scene-readback-v1";
 pub(crate) const STOCK_READER_ORIGIN: &str = "rm2-3.29-stock-saved-notebook-v1";
 pub(crate) const STOCK_READER_READBACK: &str = "rm2-3.29-stock-exact-scene-readback-v1";
 // This observation records the original write visit, not the foreground at save.

@@ -47,6 +47,14 @@ pub(super) fn runtime_session(runtime: &RuntimeIdentity) -> String {
     format!("{}:{}:{}", runtime.boot, runtime.pid, runtime.start_ticks)
 }
 
+/// The file revision witnesses the whole save. The optional baseline excludes
+/// any new draft the editor saved together with the submitted reply.
+#[cfg(feature = "installed-resident-output")]
+pub struct ReaderReplySave {
+    pub observation: crate::conversation::SourceObservation,
+    pub baseline: Option<crate::device::native_text::NativeText>,
+}
+
 /// A nonblocking saved-scene observation armed before typing.
 #[cfg(feature = "installed-resident-output")]
 pub trait ReaderSaveObservation {
@@ -56,6 +64,15 @@ pub trait ReaderSaveObservation {
 
     fn observe(&mut self, expected: &str)
         -> Result<Option<crate::conversation::SourceObservation>>;
+
+    /// Called only after the last answer key. Exact-only observers still
+    /// require quiet input and cannot supply a boundary for a new draft.
+    fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+        Ok(self.observe(expected)?.map(|observation| ReaderReplySave {
+            observation,
+            baseline: None,
+        }))
+    }
 
     /// Check the exact already-submitted prefix without waiting for a save.
     fn check_prefix(&mut self, expected: &str) -> Result<bool> {

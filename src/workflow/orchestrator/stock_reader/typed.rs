@@ -146,6 +146,15 @@ impl StockTypedBaseline {
 }
 
 impl<M: LLMEngine> Orchestrator<M> {
+    /// Inspect a draft during a native page capture. Only a separate Submit
+    /// action may retain a turn or clear text in the editor.
+    pub fn native_typed_draft(&self) -> Result<Option<(SourceObservation, String)>> {
+        let Some(owner) = self.workflow.resident_source.as_ref() else {
+            return Ok(None);
+        };
+        owner.native_typed_draft(&self.ledger)
+    }
+
     /// Read an edit above the last verified content on the same bound page.
     pub fn stock_typed_draft(&self) -> Result<Option<(SourceObservation, String)>> {
         let notebook = Notebook::installed()?.for_typed_reply();
