@@ -445,6 +445,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         Refused,
         Long,
         Math,
+        Division,
         Invalid(&'static str),
     }
 
@@ -513,6 +514,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     Answer::Valid => Ok("QUESTION: What is the alpha acceleration convention?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
                     Answer::Refused => Err(crate::llm::ProviderRefused.into()),
                     Answer::Math => Ok("QUESTION: Under the alpha convention, what is 2 × 3?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: multiplication\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
+                    Answer::Division => Ok("QUESTION: 24 / 6\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: arithmetic\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
                     Answer::Long => unreachable!("fixture recognition variant"),
                     Answer::Invalid(raw) => Ok(raw.into()),
                 },
@@ -522,6 +524,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     }
                     match self.answer {
                         Answer::Valid if matches!(self.recognition, Answer::Math) => Ok("ANSWER: 6.".into()),
+                        Answer::Division => Ok("ANSWER: 4".into()),
                         Answer::Valid => Ok("ANSWER: Use the alpha convention.".into()),
                         Answer::Long => Ok(format!("ANSWER: {}", "a".repeat(513))),
                         Answer::Math => Ok("ANSWER: 2 × 3 = 6.".into()),
@@ -537,6 +540,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
     use crate::conversation::AttemptReason;
     for (enabled, stale, foreign, recognition, answer) in [
         (true, false, false, Answer::Valid, Answer::Valid),
+        (true, false, false, Answer::Division, Answer::Division),
         (true, false, false, Answer::Valid, Answer::Long),
         (true, false, false, Answer::Valid, Answer::Math),
         (true, false, false, Answer::Math, Answer::Valid),
@@ -587,9 +591,13 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 (recognition, answer),
                 (Answer::Valid, Answer::Valid | Answer::Long | Answer::Math)
                     | (Answer::Math, Answer::Valid)
+                    | (Answer::Division, Answer::Division)
             );
-        let settle_reused =
-            stage_reused && matches!((recognition, answer), (Answer::Valid, Answer::Valid));
+        let settle_reused = stage_reused
+            && matches!(
+                (recognition, answer),
+                (Answer::Valid, Answer::Valid) | (Answer::Division, Answer::Division)
+            );
         let document = setup.f.document;
         let source = Uuid::new_v4();
         let target = Uuid::new_v4();
@@ -623,7 +631,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 setup.reader.clone(),
                 policy,
                 token,
-                receipt,
+                receipt.clone(),
                 &mut model,
                 &mut || Ok(()),
                 stage_reused,
@@ -635,7 +643,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             assert_eq!(setup.snapshot().token, before);
             continue;
         }
-        let recognized = matches!(recognition, Answer::Valid | Answer::Math);
+        let recognized = matches!(recognition, Answer::Valid | Answer::Math | Answer::Division);
         assert_eq!(model.submissions, if recognized { 2 } else { 1 });
         if stale {
             assert!(
@@ -658,12 +666,13 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             user.text.as_deref(),
             match recognition {
                 Answer::Valid => Some("What is the alpha acceleration convention?"),
+                Answer::Division => Some("24 / 6"),
                 Answer::Math => Some("Under the alpha convention, what is 2 × 3?"),
                 _ => None,
             }
         );
         let failure = match if recognized { answer } else { recognition } {
-            Answer::Valid | Answer::Long | Answer::Math => None,
+            Answer::Valid | Answer::Long | Answer::Math | Answer::Division => None,
             Answer::Refused => Some((
                 AttemptReason::ProviderFailure,
                 "The response service could not complete this request.",
@@ -726,6 +735,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 );
             }
             let expected = match answer {
+                Answer::Division => "4".into(),
                 Answer::Long => "a".repeat(513),
                 Answer::Math => "2 × 3 = 6.".into(),
                 Answer::Valid if matches!(recognition, Answer::Math) => "6.".into(),
@@ -735,6 +745,23 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 .text
                 .as_deref()
                 .is_some_and(|text| text.ends_with(&expected)));
+            if matches!(answer, Answer::Division) {
+                let preferences = ReaderPreferences::from_binding(
+                    setup.f.a.clone(),
+                    setup.path.clone(),
+                    &setup.reader,
+                    Instant::now(),
+                    setup.f.binding.clone(),
+                    |_| panic!("typed follow-up opened a new transport"),
+                )?;
+                crate::workflow::SharedStockReader::check_arithmetic_followup(
+                    setup.reader.clone(),
+                    preferences,
+                    &receipt,
+                    user,
+                    reply,
+                )?;
+            }
             if stage_reused && !settle_reused {
                 assert!(reply.completion.is_none());
             }

@@ -332,10 +332,12 @@ impl SharedStockReader {
         reader: Arc<SelectedAdmission>,
         preferences: (ReaderPreferences, SelectionToken),
         receipt: &BindingReceipt,
-        saved: &str,
+        original_question: &Turn,
+        original_answer: &Turn,
     ) -> Result<()> {
         use super::super::tests::staged_question_scene;
         let workflow = Workflow::selected_owned_reader_fixture(reader.clone());
+        let saved = "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n";
         let baseline = staged_question_scene(saved);
         let edited = staged_question_scene(&saved.replacen("\n\n", "\n\ndouble that", 1));
         let mut observation = SourceObservation {
@@ -378,8 +380,8 @@ impl SharedStockReader {
         let [question, answer] = request.history() else {
             anyhow::bail!("Expected exactly the first exchange in prior history")
         };
-        assert_eq!(question.text.as_deref(), Some("24 / 6"));
-        assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
+        assert_eq!(question, original_question);
+        assert_eq!(answer, original_answer);
         Ok(())
     }
 }

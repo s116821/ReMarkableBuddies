@@ -2105,25 +2105,6 @@ fn check_installed_selected_first_page(
                         if turn.role == Role::Assistant
                             && turn.outcome == Outcome::Completed
                             && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == target))));
-                    if stock_append && !replace_deleted {
-                        let reader =
-                            Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
-                        let preferences = ReaderPreferences::from_binding(
-                            store.clone(),
-                            path.clone(),
-                            &reader,
-                            Instant::now(),
-                            group_binding.clone(),
-                            |_| panic!("typed follow-up opened a new transport"),
-                        )?;
-                        crate::workflow::SharedStockReader::check_arithmetic_followup(
-                            reader,
-                            preferences,
-                            &binding.receipt,
-                            &saved.borrow().concat(),
-                        )?;
-                        assert_eq!(calls.get(), 2, "typed Submit repeated source recognition");
-                    }
                     if replace_deleted {
                         let old_conversation = binding.conversation;
                         let original_records = serde_json::to_value(&records)?;
