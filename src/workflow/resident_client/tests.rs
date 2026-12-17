@@ -171,6 +171,31 @@ fn observed_and_unknown_replies_never_release_conversation() {
         assert_eq!(attempts(&store).unwrap()[0].reply, Some(reply));
         assert!(finish(&store, &original, Outcome::NotDispatched {}).is_err());
         assert!(claim(&store, conversation, &request(51, 14)).is_err());
+
+        // A draft acknowledgement has its own reservation on the same
+        // conversation. A lost clear cannot replay or release navigation.
+        let receipt = |n| Frame {
+            operation: OperationId(id(n)),
+            message: Message::Request(Command::AcknowledgeDraft {
+                draft: OperationId(id(n)),
+                retained: true,
+            }),
+            ..original.clone()
+        };
+        let clear = receipt(52);
+        claim(&store, conversation, &clear).unwrap();
+        assert!(claim(&store, conversation, &receipt(53)).is_err());
+        finish(
+            &store,
+            &clear,
+            Outcome::HistoricalReply {
+                frame: encode(&response(&clear, Reply::DraftCleared)).unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(claim(&store, conversation, &clear).is_err());
+        claim(&store, conversation, &receipt(53)).unwrap();
+        assert!(claim(&store, conversation, &request(51, 14)).is_err());
     }
 }
 

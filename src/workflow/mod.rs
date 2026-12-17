@@ -1079,9 +1079,21 @@ impl Workflow {
                 match self
                     .device
                     .wait_for_resident_reader(writer_enabled, None, &mut || {
-                        owner.progress_idle(health)
+                        owner.progress_idle(health)?;
+                        #[cfg(feature = "installed-resident-output")]
+                        if config.is_some_and(|settings| {
+                            use conversation_dispatch::RuntimeRoute;
+                            RuntimeRoute::for_config(settings) == RuntimeRoute::OrdinaryLocal
+                        }) {
+                            owner.check_editor(health)?;
+                        }
+                        Ok(())
                     }) {
                     Ok(released) => released,
+                    #[cfg(feature = "installed-resident-output")]
+                    Err(error) if error.is::<resident_source::editor::Submitted>() => {
+                        return Ok(true)
+                    }
                     Err(error) => {
                         owner.fail_idle(health);
                         return Err(error);

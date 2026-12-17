@@ -49,6 +49,20 @@ pub(super) fn return_question_position(
 }
 
 impl StockTypedBaseline {
+    pub(in crate::workflow) fn observation(&self) -> &SourceObservation {
+        &self.observation
+    }
+
+    pub(in crate::workflow) fn draft_boundary(&self) -> Result<(String, String)> {
+        history_heading_steps(&self.page)?;
+        let text = self.page.text();
+        let (_, after) = text.split_once("\n\n").context("Saved heading absent")?;
+        Ok((
+            text[..text.len() - after.len()].to_owned(),
+            after.to_owned(),
+        ))
+    }
+
     fn matches_visit(&self, binding_revision: Uuid, current: &SourceObservation) -> bool {
         let saved = &self.observation;
         self.binding_revision == binding_revision
@@ -56,6 +70,31 @@ impl StockTypedBaseline {
             && saved.page == current.page
             && saved.session == current.session
             && saved.visit == current.visit
+    }
+
+    fn retain_draft(
+        ledger: &Ledger,
+        binding: &HistoricalPageAssociation,
+        operation: Uuid,
+        current: &SourceObservation,
+        draft: &str,
+    ) -> Result<SubmittedUser> {
+        let mut user = turn(
+            binding.receipt().conversation,
+            operation,
+            Role::User,
+            Outcome::Interpreted,
+            Some(draft.to_owned()),
+        )?;
+        user.id = crate::writer::stage(operation, "composer-user");
+        ledger.submit_composer_draft_at(
+            ExpectedHeads([binding.root_revision()].into()),
+            user,
+            draft,
+            current.document,
+            current.page,
+            &current.visit,
+        )
     }
 
     pub(super) fn draft(
@@ -142,22 +181,7 @@ impl StockTypedBaseline {
         let draft = baseline
             .draft(binding.binding_revision(), &current, &scene)?
             .context("No current draft to submit")?;
-        let mut user = turn(
-            binding.receipt().conversation,
-            operation,
-            Role::User,
-            Outcome::Interpreted,
-            Some(draft.clone()),
-        )?;
-        user.id = crate::writer::stage(operation, "composer-user");
-        let submitted = ledger.submit_composer_draft_at(
-            ExpectedHeads([binding.root_revision()].into()),
-            user,
-            &draft,
-            current.document,
-            current.page,
-            &current.visit,
-        )?;
+        let submitted = Self::retain_draft(ledger, &binding, operation, &current, &draft)?;
 
         // Once retained, the same visible draft cannot become another turn,
         // even if the editor loses its acknowledgement and Submit gets a new ID.
@@ -221,6 +245,58 @@ impl<M: LLMEngine> Orchestrator<M> {
         input: RequestInput,
         clear_if_current: impl FnOnce(&SourceObservation, &str) -> Result<()>,
     ) -> Result<TypedReplyDelivery> {
+        self.deliver_native_typed_followup(
+            dispatch,
+            operation,
+            expected,
+            input,
+            None,
+            |_, _, _, current, draft| clear_if_current(current, draft),
+        )
+        .map(|(delivery, _)| delivery)
+    }
+
+    /// Retain the deliberate live editor submission before asking it to clear.
+    pub(in crate::workflow) fn submit_live_typed_followup(
+        &mut self,
+        dispatch: &mut Dispatch<'_>,
+        operation: Uuid,
+        armed: StockTypedBaseline,
+        text: String,
+        input: RequestInput,
+        clear_if_current: impl FnOnce(
+            &mut Workflow,
+            &mut RequestInput,
+            Uuid,
+            &SourceObservation,
+            &str,
+        ) -> Result<()>,
+    ) -> Result<(TypedReplyDelivery, Option<StockTypedBaseline>)> {
+        self.deliver_native_typed_followup(
+            dispatch,
+            operation,
+            armed.observation(),
+            input,
+            Some((&armed, text)),
+            clear_if_current,
+        )
+    }
+
+    fn deliver_native_typed_followup(
+        &mut self,
+        dispatch: &mut Dispatch<'_>,
+        operation: Uuid,
+        expected: &SourceObservation,
+        input: RequestInput,
+        live: Option<(&StockTypedBaseline, String)>,
+        clear_if_current: impl FnOnce(
+            &mut Workflow,
+            &mut RequestInput,
+            Uuid,
+            &SourceObservation,
+            &str,
+        ) -> Result<()>,
+    ) -> Result<(TypedReplyDelivery, Option<StockTypedBaseline>)> {
         dispatch.require_ledger(&self.ledger)?;
         ensure!(
             dispatch.admits(Mode::Reader, false) || dispatch.admits(Mode::Writer, false),
@@ -242,16 +318,80 @@ impl<M: LLMEngine> Orchestrator<M> {
                     "Submitted native page changed"
                 );
                 input.require_quiet()?;
-                let (submitted, cleared, scene) = StockTypedBaseline::submit_native(
-                    &self.ledger,
-                    operation,
-                    expected,
-                    || draft_scene(identity, &selected.facts),
-                    |current, draft| {
+                let (submitted, cleared, scene) = if let Some((armed, text)) = live {
+                    ensure!(!operation.is_nil(), "Live Submit operation is absent");
+                    let binding = armed.current_native_binding(&self.ledger)?;
+                    let conversation = binding.receipt().conversation;
+                    crate::workflow::resident_client::require_draft_available(self.ledger.store(), conversation)?;
+                    let submitted = StockTypedBaseline::retain_draft(
+                        &self.ledger,
+                        &binding,
+                        operation,
+                        expected,
+                        &text,
+                    )?;
+                    let confirm_clear = || -> Result<_> {
+                        submitted.check_current(&self.ledger)?;
                         input.require_quiet()?;
-                        clear_if_current(current, draft)
-                    },
-                )?;
+                        // Arm the same-page watch before the editor can save the clear.
+                        let mut watch = notebook
+                            .scene_path(&selected)
+                            .and_then(SceneEvents::new)
+                            .ok();
+                        clear_if_current(workflow, input, conversation, expected, &text)?;
+                        let deadline = Instant::now() + SAVE_BUDGET;
+                        let mut progress = || {
+                            workflow.check_request_progress()?;
+                            input.require_quiet()
+                        };
+                        loop {
+                            progress()?;
+                            let (cleared, scene) = draft_scene(identity, &selected.facts)?;
+                            ensure!(
+                                armed.matches_visit(binding.binding_revision(), &cleared)
+                                    && cleared.capability_revision == expected.capability_revision,
+                                "Editor visit changed after clearing the draft"
+                            );
+                            if let Some(watch) = &mut watch {
+                                if !watch.stable()? {
+                                    watch.wait_for_save(deadline, &mut progress)?;
+                                    continue;
+                                }
+                            }
+                            let page = native_text::read(&scene)?;
+                            if page == armed.page {
+                                return Ok((submitted, cleared, scene));
+                            }
+                            // A saved copy of this draft can precede the clear save.
+                            ensure!(
+                                crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
+                                    &armed.page, &page,
+                                )? == text,
+                                "Editor changed more than the submitted draft"
+                            );
+                            watch
+                                .as_mut()
+                                .context("Editor clear save is pending without a scene watch")?
+                                .wait_for_save(deadline, &mut progress)?;
+                        }
+                    };
+                    confirm_clear().context("Typed turn saved but draft clearing unconfirmed")?
+                } else {
+                    StockTypedBaseline::submit_native(
+                        &self.ledger,
+                        operation,
+                        expected,
+                        || draft_scene(identity, &selected.facts),
+                        |current, draft| {
+                            input.require_quiet()?;
+                            let conversation = stock_binding(&self.ledger, current.document, current.page)?
+                                .context("Submitted page has no local binding")?
+                                .receipt()
+                                .conversation;
+                            clear_if_current(workflow, input, conversation, current, draft)
+                        },
+                    )?
+                };
                 let conversation = submitted.turn().conversation;
                 let mut page = StockTypedPage::new(
                     notebook,
@@ -285,8 +425,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
         )?;
         // A failed cache update cannot turn a delivered reply into a retry.
-        if !matches!(readback, TypedReadback::None)
-            && !StockTypedBaseline::remember_typed_reply(
+        let next = if matches!(readback, TypedReadback::None) {
+            None
+        } else {
+            let next = StockTypedBaseline::remember_typed_reply(
                 &self.ledger,
                 conversation,
                 operation,
@@ -294,11 +436,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                 readback,
                 reply_id,
             )
-            .unwrap_or(false)
-        {
-            log::warn!("Could not cache the visible native reply for the next edit");
-        }
-        delivery
+            .unwrap_or(None);
+            if next.is_none() {
+                log::warn!("Could not cache the visible native reply for the next edit");
+            }
+            next
+        };
+        delivery.map(|delivery| (delivery, next))
     }
 
     /// Read an edit above the last verified content on the same bound page.
