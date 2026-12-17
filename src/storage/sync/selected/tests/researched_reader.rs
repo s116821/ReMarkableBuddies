@@ -512,7 +512,8 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 1 => match self.recognition {
                     Answer::Valid => Ok("QUESTION: What is the alpha acceleration convention?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
                     Answer::Refused => Err(crate::llm::ProviderRefused.into()),
-                    Answer::Long | Answer::Math => unreachable!("fixture recognition variant"),
+                    Answer::Math => Ok("QUESTION: Under the alpha convention, what is 2 × 3?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: multiplication\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
+                    Answer::Long => unreachable!("fixture recognition variant"),
                     Answer::Invalid(raw) => Ok(raw.into()),
                 },
                 2 => {
@@ -520,6 +521,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                         change();
                     }
                     match self.answer {
+                        Answer::Valid if matches!(self.recognition, Answer::Math) => Ok("ANSWER: 6.".into()),
                         Answer::Valid => Ok("ANSWER: Use the alpha convention.".into()),
                         Answer::Long => Ok(format!("ANSWER: {}", "a".repeat(513))),
                         Answer::Math => Ok("ANSWER: 2 × 3 = 6.".into()),
@@ -537,6 +539,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         (true, false, false, Answer::Valid, Answer::Valid),
         (true, false, false, Answer::Valid, Answer::Long),
         (true, false, false, Answer::Valid, Answer::Math),
+        (true, false, false, Answer::Math, Answer::Valid),
         (false, false, false, Answer::Valid, Answer::Valid),
         (true, true, false, Answer::Valid, Answer::Valid),
         (true, false, true, Answer::Valid, Answer::Valid),
@@ -583,8 +586,10 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             && matches!(
                 (recognition, answer),
                 (Answer::Valid, Answer::Valid | Answer::Long | Answer::Math)
+                    | (Answer::Math, Answer::Valid)
             );
-        let settle_reused = stage_reused && matches!(answer, Answer::Valid);
+        let settle_reused =
+            stage_reused && matches!((recognition, answer), (Answer::Valid, Answer::Valid));
         let document = setup.f.document;
         let source = Uuid::new_v4();
         let target = Uuid::new_v4();
@@ -630,7 +635,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             assert_eq!(setup.snapshot().token, before);
             continue;
         }
-        let recognized = matches!(recognition, Answer::Valid);
+        let recognized = matches!(recognition, Answer::Valid | Answer::Math);
         assert_eq!(model.submissions, if recognized { 2 } else { 1 });
         if stale {
             assert!(
@@ -651,7 +656,11 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             .context("stock interpreted question missing")?;
         assert_eq!(
             user.text.as_deref(),
-            recognized.then_some("What is the alpha acceleration convention?")
+            match recognition {
+                Answer::Valid => Some("What is the alpha acceleration convention?"),
+                Answer::Math => Some("Under the alpha convention, what is 2 × 3?"),
+                _ => None,
+            }
         );
         let failure = match if recognized { answer } else { recognition } {
             Answer::Valid | Answer::Long | Answer::Math => None,
@@ -719,6 +728,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             let expected = match answer {
                 Answer::Long => "a".repeat(513),
                 Answer::Math => "2 × 3 = 6.".into(),
+                Answer::Valid if matches!(recognition, Answer::Math) => "6.".into(),
                 _ => "Use the alpha convention.".into(),
             };
             assert!(reply
