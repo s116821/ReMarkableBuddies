@@ -1,12 +1,14 @@
 //! Owned vendor process. Service takeover/restoration remains the caller's job.
 use super::*;
 use crate::workflow::resident_supervisor::service::companion::{self as broker, BrokerOwner};
+use crate::workflow::resident_supervisor::service::vendor::CompanionIdentity;
 use std::os::unix::process::CommandExt;
 mod group;
 
 /// An explicit launch selection, not a firmware capability claim. Installed
 /// admission must independently pin both original services before using this.
 pub struct Profile {
+    pub(super) identity: CompanionIdentity,
     executable: Artifact,
     size: u64,
     arguments: Vec<String>,
@@ -18,6 +20,7 @@ impl Profile {
     pub(super) fn fixture(path: PathBuf, arguments: Vec<String>, broker_file: PathBuf) -> Self {
         let bytes = fs::read(&path).unwrap();
         Self {
+            identity: CompanionIdentity::Rm2_3_28_0_172,
             executable: Artifact {
                 path,
                 sha256: Sha256::digest(&bytes).into(),
@@ -27,17 +30,15 @@ impl Profile {
             broker_file: Some(broker_file),
         }
     }
-    pub fn rm2_3_28_0_172() -> Self {
+    pub fn for_vendor(identity: CompanionIdentity) -> Self {
+        let (path, sha256, size) = identity.executable();
         Self {
+            identity,
             executable: Artifact {
-                path: "/usr/bin/rm-sync".into(),
-                sha256: [
-                    0x1c, 0xaf, 0x64, 0x93, 0xcc, 0xe2, 0x13, 0x2a, 0xf8, 0x9a, 0x93, 0x77, 0x67,
-                    0x9c, 0x19, 0x00, 0x5b, 0xef, 0x1c, 0x5b, 0x0e, 0x65, 0x8f, 0x70, 0x4f, 0x95,
-                    0xb4, 0xfd, 0xbd, 0x07, 0x13, 0x8c,
-                ],
+                path: path.into(),
+                sha256,
             },
-            size: 3_409_308,
+            size,
             arguments: Vec::new(),
             #[cfg(test)]
             broker_file: None,

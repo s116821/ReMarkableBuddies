@@ -282,7 +282,12 @@ impl ObserverSetup {
             .companion
             .as_deref()
             .map(|record| {
-                vendor::OriginalCompanion::load(record, deadline).map(std::sync::Arc::new)
+                vendor::OriginalCompanion::load(
+                    vendor::CompanionIdentity::Rm2_3_28_0_172,
+                    record,
+                    deadline,
+                )
+                .map(std::sync::Arc::new)
             })
             .transpose()?;
         let services = std::sync::Arc::new(ObserverServices {

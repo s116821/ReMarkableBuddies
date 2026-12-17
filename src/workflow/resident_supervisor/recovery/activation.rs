@@ -275,7 +275,7 @@ impl InstalledReaderSelection {
             profile,
             firmware,
             #[cfg(feature = "installed-resident-output")]
-            supports_insert_after: PACKAGED_OUTPUT.supports_insert_after,
+            supports_insert_after: installation.profile.output_policy().supports_insert_after,
             digest: self.digest,
             native_profile: installation.profile.native_profile_sha256,
             adapter: installation.profile.adapter_sha256,
@@ -604,15 +604,16 @@ impl Session {
             stock == service::observe(STOCK, deadline)?,
             "stock changed during admission"
         );
+        let vendor_id = installation.profile.vendor();
         let companion_record = installation
             .profile
             .companion
             .as_ref()
-            .map(|_| service::vendor::OriginalCompanion::inspect(deadline))
+            .map(|_| service::vendor::OriginalCompanion::inspect(vendor_id, deadline))
             .transpose()?;
         let vendor = companion_record
             .as_deref()
-            .map(|record| service::vendor::OriginalCompanion::load(record, deadline))
+            .map(|record| service::vendor::OriginalCompanion::load(vendor_id, record, deadline))
             .transpose()?;
         let record = LeaseRecord::new(
             group,
@@ -691,7 +692,7 @@ impl Session {
             companion: pending
                 .vendor
                 .as_ref()
-                .map(|_| CompanionProfile::rm2_3_28_0_172()),
+                .map(|_| CompanionProfile::for_vendor(profile.vendor())),
             profile: Artifact {
                 path: profile.layout().native_profile.into(),
                 sha256: profile.native_profile_sha256,
