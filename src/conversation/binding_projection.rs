@@ -82,6 +82,44 @@ impl SelectedAdmission {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn current_stock_conversation(
+        &self,
+        snapshot: &SelectedSnapshot,
+        document: Uuid,
+        page: Uuid,
+    ) -> Result<bool> {
+        ensure!(
+            snapshot.token.scope() == self.scope()
+                && crate::memory::catalog::document_key(document)? == self.scope().key_sha256,
+            "foreign selected stock document"
+        );
+        let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
+        let Some((_, record)) =
+            projection.head(Namespace::Conversation, Ledger::binding_id(document, page))
+        else {
+            return Ok(false);
+        };
+        let Some(Record::Binding(binding)) = record else {
+            anyhow::bail!("selected stock page has an unresolved binding");
+        };
+        ensure!(
+            binding.receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+                && matches!(
+                    inspect_projection(
+                        snapshot,
+                        &projection,
+                        binding.conversation,
+                        document,
+                        page
+                    )?,
+                    SelectedBindingInspection::HistoricalCandidate(_)
+                ),
+            "current page is not a compatible shared stock conversation"
+        );
+        Ok(true)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn stock_successor_locked(
         &self,
         store: &crate::storage::Store,

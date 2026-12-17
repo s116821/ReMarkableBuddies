@@ -60,7 +60,7 @@ pub(crate) fn run_selected_stock_reader(
     log::info!("RM2 selected stock notebook service ready");
     loop {
         let _run = crate::measurement::Run::new();
-        let released = workflow.wait_for_stock_reader(false, || {})?;
+        let released = workflow.wait_for_stock_reader(|| {})?;
         let result = (|| {
             let (policy, token) = ReaderPreferences::open(
                 store.clone(),
@@ -72,6 +72,16 @@ pub(crate) fn run_selected_stock_reader(
                 policy.mode_token() == &mode,
                 "selected stock Reader mode changed"
             );
+            if released.gesture == ResidentGesture::BlankStart {
+                return blank_start(
+                    &mut workflow,
+                    &notebook,
+                    &policy,
+                    &reader,
+                    &token,
+                    released.input,
+                );
+            }
             let effective = config::resolve(
                 policy.config(),
                 Overrides::default(),
@@ -112,6 +122,50 @@ struct Opened {
     history: Option<String>,
 }
 
+impl Opened {
+    // An interrupted blank start can leave a binding with its original,
+    // verified empty scene. A new question can supply the missing title.
+    fn original_empty_scene(&self, target: &StockOutputTarget<'_>) -> bool {
+        self.history.is_none()
+            && unchanged_blank(&self.binding.receipt().persisted_revision, target.baseline)
+    }
+
+    fn prewrite(
+        &self,
+        target: &StockOutputTarget<'_>,
+        previous: Option<&native_text::NativeText>,
+    ) -> Result<crate::workflow::resident_source::SelectedFirstOutputTarget> {
+        use crate::workflow::resident_source::SelectedFirstOutputTarget;
+        if target.inserted {
+            ensure!(
+                previous.is_none()
+                    && revision(target.baseline) == self.binding.receipt().persisted_revision,
+                "selected stock first scene changed"
+            );
+        } else {
+            ensure!(
+                previous.is_some() || self.original_empty_scene(target),
+                "selected reused stock page lacks a saved heading"
+            );
+            if let Some(revision) = target.revision() {
+                return SelectedFirstOutputTarget::for_reused_stock(
+                    &self.binding,
+                    target.opened,
+                    &revision,
+                );
+            }
+        }
+        // Without a saved scene there is no digest for a reuse proof. Require
+        // the original session and complete page order, just as on first open.
+        SelectedFirstOutputTarget::for_stock(&self.binding, target.opened)
+    }
+}
+
+fn unchanged_blank(initial: &str, scene: Option<&[u8]>) -> bool {
+    revision(scene) == initial
+        && scene.is_none_or(|bytes| native_text::recognizes_empty_scene(bytes).unwrap_or(false))
+}
+
 fn stock_memory(
     reader: &SelectedAdmission,
     policy: &ReaderPreferences,
@@ -129,16 +183,72 @@ fn stock_memory(
     Ok(Some(memory))
 }
 
+fn blank_start(
+    workflow: &mut Workflow,
+    notebook: &Notebook,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+    mut input: RequestInput,
+) -> Result<()> {
+    let (source, scene) = notebook.observe_blank_start(&mut input)?;
+    if blank_on_current(policy, reader, token, &source)? {
+        return require_target(workflow, notebook, &source, &mut input);
+    }
+    open_bound(
+        workflow,
+        notebook,
+        policy,
+        reader,
+        token,
+        Opening::Blank(&source, scene.as_deref()),
+        input,
+    )?;
+    Ok(())
+}
+
+fn blank_on_current(
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+    source: &Selection,
+) -> Result<bool> {
+    let [catalog, preference] = policy.gates();
+    let current = SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
+        reader.current_stock_conversation(&snapshot, source.document(), source.page())
+    })?;
+    // The store index also contains selected bindings. Only an ordinary
+    // source needs to be clear of historical or unselected owners.
+    if !current {
+        require_unbound_stock_source(reader.writer_store(), source)?;
+    }
+    Ok(current)
+}
+
+enum Opening<'a> {
+    Question(&'a crate::device::stock_reader::CapturedSource),
+    Blank(&'a Selection, Option<&'a [u8]>),
+}
+
 fn open_bound(
     workflow: &mut Workflow,
     notebook: &Notebook,
     policy: &ReaderPreferences,
     reader: &SelectedAdmission,
     token: &SelectionToken,
-    captured: &crate::device::stock_reader::CapturedSource,
-    input: RequestInput,
+    opening: Opening<'_>,
+    mut input: RequestInput,
 ) -> Result<(RequestInput, Opened, SourceObservation)> {
-    let source = &captured.selection;
+    let (source, scene, captured) = match opening {
+        Opening::Question(capture) => (
+            &capture.selection,
+            Some(capture.scene.as_slice()),
+            Some(capture),
+        ),
+        Opening::Blank(source, scene) => (source, scene, None),
+    };
     ensure!(
         policy.admitted_document()? == source.document(),
         "stock source differs from selected Reader document"
@@ -191,10 +301,26 @@ fn open_bound(
     } else {
         None
     };
+    let blank_output = if let Some(capture) = captured {
+        notebook.check_captured_pdf(capture)?;
+        None
+    } else if adjacent.is_none() {
+        ensure!(
+            source.order().last() == Some(&source.page()),
+            "Shared stock blank start requires an existing conversation or the last page"
+        );
+        Some(StockWrite::prepare_at(
+            notebook.scene_path(source)?,
+            &mut input,
+            true,
+            ResidentOutputText::Plain(""),
+        )?)
+    } else {
+        None
+    };
     let mut pin = None;
-    notebook.check_captured_pdf(captured)?;
     let (mut input, selection, operation) = notebook.open_admitted(
-        captured,
+        (source, scene),
         input,
         &store_owner.paths.data,
         (adjacent, after_deleted),
@@ -229,13 +355,18 @@ fn open_bound(
             Ok(())
         },
     )?;
-    notebook.check_captured_pdf(captured)?;
+    if let Some(capture) = captured {
+        notebook.check_captured_pdf(capture)?;
+    }
     let observation = SourceObservation {
         document: source.document(),
         page: source.page(),
         session: source.session.clone(),
         visit: source.visit.clone(),
-        content_revision: Some(captured.revision()?),
+        content_revision: match captured {
+            Some(capture) => Some(capture.revision()?),
+            None => scene.map(digest),
+        },
         order_revision: Some(digest(&serde_json::to_vec(&source.order())?)),
         capability_revision: PROCEDURE.into(),
         evidence_procedure: PROCEDURE.into(),
@@ -292,7 +423,30 @@ fn open_bound(
         }
     })?;
     drop(pin);
-    let history = if prior.is_empty() {
+    if let Some((mut output, text)) = blank_output {
+        use crate::workflow::resident_source::SelectedFirstOutputTarget;
+        SelectedFirstOutputTarget::for_stock(&binding, &selection)?;
+        let initial = notebook.scene(&selection)?;
+        ensure!(
+            fresh && revision(initial.as_deref()) == binding.receipt().persisted_revision,
+            "Shared blank page changed before its heading was written"
+        );
+        let target = StockOutputTarget {
+            notebook,
+            opened: &selection,
+            baseline: initial.as_deref(),
+            inserted: true,
+        };
+        let pin = pin_stock_feedback(policy, reader, binding.selection())?;
+        output.write_blank(workflow, &target, &mut input, &text)?;
+        drop(pin);
+        let end = policy.result_deadline().min(Instant::now() + SAVE_BUDGET);
+        output.wait_for_submitted_text(&target, None, &text, end, &mut || {
+            workflow.check_request_progress()?;
+            notebook.check_session(&selection.session)
+        })?;
+    }
+    let history = if captured.is_none() || prior.is_empty() {
         None
     } else {
         let transcript =
@@ -395,7 +549,13 @@ fn receive<M: LLMEngine>(
     let captured = notebook.capture(&mut input)?;
     super::require_unbound_stock_source(ledger.store(), &captured.selection)?;
     let (mut input, opened, mut observation) = open_bound(
-        workflow, notebook, &policy, &reader, &token, &captured, input,
+        workflow,
+        notebook,
+        &policy,
+        &reader,
+        &token,
+        Opening::Question(&captured),
+        input,
     )?;
     let rendered = stock_source_images(&captured, policy.acquisition_deadline(), &mut || {
         workflow.check_request_progress()
@@ -649,7 +809,7 @@ fn answer<M: LLMEngine>(
                 target,
                 (input, heading),
                 &attempt,
-                &opened.binding,
+                opened,
                 Feedback::Failed(&failure),
             );
         }
@@ -659,14 +819,17 @@ fn answer<M: LLMEngine>(
                 target,
                 (input, heading),
                 &attempt,
-                &opened.binding,
+                opened,
                 Feedback::Failed(&failure),
             );
         }
     };
     // Only a known refusal before question input can use the original scene.
     let notice = target.and_then(|target| {
-        stock_question_notice(target.inserted && heading.is_none(), &reading.question)
+        stock_question_notice(
+            heading.is_none() && (target.inserted || opened.original_empty_scene(target)),
+            &reading.question,
+        )
     });
     let staged = target.and_then(|target| {
         if notice.is_some() {
@@ -684,7 +847,7 @@ fn answer<M: LLMEngine>(
                 target,
                 (input, heading.take()),
                 &mut attempt,
-                &opened.binding,
+                opened,
                 &reading,
             )
             .map(Some)
@@ -734,7 +897,7 @@ fn answer<M: LLMEngine>(
             Some(target),
             (input, heading),
             &attempt,
-            &opened.binding,
+            opened,
             feedback,
         );
     }
@@ -822,7 +985,7 @@ fn answer<M: LLMEngine>(
                 Some(target),
                 (input, Some(heading)),
                 &attempt,
-                &opened.binding,
+                opened,
                 Feedback::Failed(&failed),
             ),
         };
@@ -950,42 +1113,30 @@ fn present_feedback(
     target: Option<&StockOutputTarget<'_>>,
     (input, heading): (&mut RequestInput, EarlyStockHeading),
     attempt: &Attempt,
-    binding: &SelectedBindingCandidate,
+    opened: &Opened,
     feedback: Feedback<'_>,
 ) -> Result<()> {
     let Some(target) = target else {
         return Ok(());
     };
     let display = (|| -> Result<()> {
-        use crate::workflow::resident_source::SelectedFirstOutputTarget;
         confirm_stock(target.notebook, target.opened, input)?;
         let previous = target.previous()?;
         let selected = attempt.selected_first_answer()?;
-        if target.inserted {
-            ensure!(
-                previous.is_none()
-                    && revision(target.baseline) == binding.receipt().persisted_revision,
-                "selected stock feedback destination changed"
-            );
-            SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
-        } else {
+        if !target.inserted {
             let local = match &feedback {
                 Feedback::Failed(failed) => failed.locally_owned_binding,
                 Feedback::Saved(_) => {
-                    binding.binding_actor()
+                    opened.binding.binding_actor()
                         == selected.first_output_admission()?.1.writer_store().actor_id
                 }
             };
             ensure!(
-                local && previous.is_some(),
-                "selected stock feedback lacks its original owned destination or heading"
+                local,
+                "selected stock feedback lacks its original owned destination"
             );
-            SelectedFirstOutputTarget::for_reused_stock(
-                binding,
-                target.opened,
-                &target.revision().context("selected reused scene absent")?,
-            )?;
         }
+        opened.prewrite(target, previous.as_ref())?;
         let text = match &feedback {
             Feedback::Saved(text) => text.clone(),
             Feedback::Failed(failed) => {
@@ -996,7 +1147,8 @@ fn present_feedback(
                     .as_deref()
                     .map(|question| format_exchange(question, message))
                     .filter(|exchange| {
-                        let page = stock_page_text(target.inserted && heading.is_none(), exchange);
+                        let page =
+                            stock_page_text(previous.is_none() && heading.is_none(), exchange);
                         page.chars().count() <= KEYBOARD_MAX_CHARACTERS
                             && Keyboard::rm2_maps_text(&page)
                     })
@@ -1178,23 +1330,13 @@ fn stage_question(
     target: &StockOutputTarget<'_>,
     (input, heading): (&mut RequestInput, EarlyStockHeading),
     attempt: &mut Attempt,
-    binding: &SelectedBindingCandidate,
+    opened: &Opened,
     reading: &AnalysisResult,
 ) -> Result<(StockWrite, String)> {
-    use crate::workflow::resident_source::SelectedFirstOutputTarget;
+    let binding = &opened.binding;
     confirm_stock(target.notebook, target.opened, input)?;
     let previous = target.previous()?;
-    if target.inserted {
-        ensure!(
-            previous.is_none() && revision(target.baseline) == binding.receipt().persisted_revision,
-            "selected stock first scene changed"
-        );
-    } else {
-        ensure!(
-            previous.is_some(),
-            "selected reused stock page lacks a saved heading"
-        );
-    }
+    let proof = opened.prewrite(target, previous.as_ref())?;
     let deadline = attempt.selected_first_answer()?.output_deadline()?;
     let (mut output, prefix, before) = StockWrite::prepare_result(
         target,
@@ -1208,15 +1350,6 @@ fn stage_question(
         },
         deadline,
     )?;
-    let proof = if previous.is_some() {
-        SelectedFirstOutputTarget::for_reused_stock(
-            binding,
-            target.opened,
-            &target.revision().context("selected reused scene absent")?,
-        )?
-    } else {
-        SelectedFirstOutputTarget::for_stock(binding, target.opened)?
-    };
     let (written, token) = {
         let (pin, token) = attempt
             .selected_first_answer()?
@@ -1399,10 +1532,12 @@ pub(crate) fn run_selected_stock_fixture(
             SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
                 let token = binding.selection();
                 policy.verify_locked(store, &reader, token, &mut reads)?;
-                let (reused, _, _) = reader
+                let (reused, history, _) = reader
                     .stock_successor_locked(store, token, &order, &mut reads)?
                     .context("same adjacent stock page ignored after unrelated order change")?;
                 assert_eq!(reused.binding_revision(), binding.binding_revision());
+                assert!(history.is_empty());
+                assert_eq!(reused.selection(), token);
                 Ok(())
             })
             .context("reopen newly bound stock fixture page")?;
@@ -1421,9 +1556,23 @@ pub(crate) fn run_selected_stock_fixture(
             template: "Blank".into(),
             pdf: None,
         };
+        if fresh {
+            let token = binding.selection();
+            assert!(blank_on_current(&policy, &reader, token, &reused)?);
+            let original = Selection {
+                facts: order,
+                ..reused.clone()
+            };
+            assert!(!blank_on_current(&policy, &reader, token, &original)?);
+        }
         (binding, reused)
     };
     let scene = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    let blank = native_text::EMPTY_FIRST_SCENE;
+    assert!(unchanged_blank(&digest(blank), Some(blank)));
+    assert!(unchanged_blank(&revision(None), None));
+    assert!(!unchanged_blank(&digest(blank), None));
+    assert!(!unchanged_blank(&digest(scene), Some(scene)));
     ensure!(
         source.content_revision.as_deref() == Some(digest(scene).as_str()),
         "fixture stock scene revision differs"

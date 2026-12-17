@@ -87,7 +87,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             let _run = crate::measurement::Run::new();
             // Listen for the next hold as soon as the last key is released. The
             // previous answer can still be confirmed while another page is open.
-            let released = self.workflow.wait_for_stock_reader(true, || {
+            let released = self.workflow.wait_for_stock_reader(|| {
                 if let Some(baseline) =
                     self.stock_reply_saves
                         .progress(&notebook, &self.ledger, |session| {
@@ -191,20 +191,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             baseline: initial_scene.as_deref(),
             inserted: true,
         };
-        ensure!(
-            target.previous()?.is_none(),
-            "New stock conversation page is occupied"
-        );
-        let path = notebook.scene_path(&selection)?;
-        output.scene.watch.select_created_sibling(&path)?;
-        output.scene.path = path;
-        output.write(
-            &mut self.workflow,
-            &target,
-            &mut input,
-            &text,
-            target.revision().as_deref(),
-        )?;
+        output.write_blank(&mut self.workflow, &target, &mut input, &text)?;
         self.stock_reply_saves.track(output.submitted(
             &target,
             None,
@@ -1805,6 +1792,23 @@ impl StockWrite {
             .context("Stock Reader keyboard unavailable")?;
         input.bind_owned_keyboard(&keyboard_path)?;
         Ok((output, text))
+    }
+
+    fn write_blank(
+        &mut self,
+        workflow: &mut Workflow,
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+        text: &str,
+    ) -> Result<()> {
+        ensure!(
+            target.inserted && target.previous()?.is_none(),
+            "New stock conversation page is occupied"
+        );
+        let path = target.notebook.scene_path(target.opened)?;
+        self.scene.watch.select_created_sibling(&path)?;
+        self.scene.path = path;
+        self.write(workflow, target, input, text, target.revision().as_deref())
     }
 
     fn check_text(&self, text: &str) -> Result<()> {

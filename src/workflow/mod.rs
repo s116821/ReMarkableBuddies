@@ -1023,20 +1023,19 @@ impl Workflow {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(super) fn wait_for_stock_reader(
         &mut self,
-        blank_start: bool,
         mut on_idle: impl FnMut(),
     ) -> Result<crate::device::request_input::ReleasedReaderInput> {
         self.check_request_progress()?;
         let health = &mut self.service_health;
-        let released =
-            self.device
-                .wait_for_resident_reader(false, Some(blank_start), &mut || {
-                    if let Some(health) = health {
-                        health.progress()?;
-                    }
-                    on_idle();
-                    Ok(())
-                })?;
+        let released = self
+            .device
+            .wait_for_resident_reader(false, Some(true), &mut || {
+                if let Some(health) = health {
+                    health.progress()?;
+                }
+                on_idle();
+                Ok(())
+            })?;
         log::info!("Stock Reader hold released");
         Ok(released)
     }
