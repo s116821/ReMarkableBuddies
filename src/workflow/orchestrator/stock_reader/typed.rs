@@ -11,7 +11,7 @@ use crate::{
             Content, Edit, EditAction, Effect, PageBackend, PageOwner, PageState,
             PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
         },
-        resident_output::{format_question, NativeComposerPage, ReaderAbout, ReaderReplySave},
+        resident_output::{format_question, ReaderAbout},
     },
 };
 
@@ -104,8 +104,8 @@ impl StockTypedBaseline {
         expected: &SourceObservation,
         read: impl FnMut() -> Result<(SourceObservation, Vec<u8>)>,
         clear_if_current: impl FnOnce(&SourceObservation, &str) -> Result<()>,
-    ) -> Result<(SubmittedUser, SourceObservation)> {
-        let (submitted, cleared, _) = Self::submit_bound(
+    ) -> Result<(SubmittedUser, SourceObservation, Vec<u8>)> {
+        Self::submit_bound(
             &mut None,
             ledger,
             operation,
@@ -113,8 +113,7 @@ impl StockTypedBaseline {
             "installed-native-guarded-v1",
             read,
             clear_if_current,
-        )?;
-        Ok((submitted, cleared))
+        )
     }
 
     fn submit_bound(
@@ -210,53 +209,89 @@ impl<M: LLMEngine> Orchestrator<M> {
         dispatch: &mut Dispatch<'_>,
         operation: Uuid,
         expected: &SourceObservation,
-        page: &mut impl NativeComposerPage,
+        clear_if_current: impl FnOnce(&SourceObservation, &str) -> Result<()>,
     ) -> Result<TypedReplyDelivery> {
         dispatch.require_ledger(&self.ledger)?;
         ensure!(
             dispatch.admits(Mode::Reader, false) || dispatch.admits(Mode::Writer, false),
             "No enabled Buddy for native Submit"
         );
-        let owner = self
-            .workflow
-            .resident_source
-            .as_ref()
-            .context("Native editor absent")?;
-        let (submitted, cleared) = StockTypedBaseline::submit_native(
-            &self.ledger,
-            operation,
+        // Check the installed writer and its target before accepting a turn.
+        // A valid Reader binding alone does not guarantee keyboard support.
+        let notebook = Notebook::installed()?.for_typed_reply();
+        let (conversation, delivery, readback, reply_id) = self.workflow.with_native_reply_input(
             expected,
-            || {
-                owner
-                    .native_draft_scene()?
-                    .context("Native draft visit ended")
-            },
-            |current, draft| page.clear_if_current(current, draft),
-        )?;
-        let conversation = submitted.turn().conversation;
-        let delivery = dispatch.answer_typed_followup(
-            &self.ledger,
-            &mut self.llm,
-            submitted,
-            cleared,
-            page,
-        )?;
-        // A failed cache update cannot turn a delivered reply into a retry.
-        if delivery == TypedReplyDelivery::Confirmed
-            && !page.take_saved_reply(operation).is_some_and(|save| {
-                StockTypedBaseline::remember_typed_reply(
+            |workflow, input, editor, keyboard| {
+                let selected = notebook.select_in(&editor)?;
+                ensure!(
+                    selected.document() == expected.document
+                        && selected.page() == expected.page
+                        && selected.visit == expected.visit,
+                    "Submitted native page changed"
+                );
+                input.require_quiet()?;
+                let owner = workflow
+                    .resident_source
+                    .as_ref()
+                    .context("Native editor absent")?;
+                let (submitted, cleared, scene) = StockTypedBaseline::submit_native(
                     &self.ledger,
-                    conversation,
                     operation,
                     expected,
-                    save,
-                )
-                .unwrap_or(false)
-            })
+                    || {
+                        owner
+                            .native_draft_scene()?
+                            .context("Native draft visit ended")
+                    },
+                    clear_if_current,
+                )?;
+                let conversation = submitted.turn().conversation;
+                let mut page = StockTypedPage::new(
+                    notebook,
+                    workflow,
+                    input,
+                    &cleared,
+                    &scene,
+                    operation,
+                    TypedVisit::Native {
+                        editor,
+                        keyboard,
+                        source: &cleared,
+                    },
+                )?;
+                let delivery = dispatch.answer_typed_followup(
+                    &self.ledger,
+                    &mut self.llm,
+                    submitted,
+                    cleared.clone(),
+                    &mut page,
+                );
+                let reply_id = page
+                    .state
+                    .content
+                    .exchanges
+                    .first()
+                    .and_then(|exchange| exchange.turns.get(1))
+                    .map(|turn| turn.id);
+                let readback = page.settled_readback(&delivery);
+                Ok((conversation, delivery, readback, reply_id))
+            },
+        )?;
+        // A failed cache update cannot turn a delivered reply into a retry.
+        if !matches!(readback, TypedReadback::None)
+            && !StockTypedBaseline::remember_typed_reply(
+                &self.ledger,
+                conversation,
+                operation,
+                expected,
+                readback,
+                reply_id,
+            )
+            .unwrap_or(false)
         {
-            log::warn!("Could not cache the confirmed native reply for the next edit");
+            log::warn!("Could not cache the visible native reply for the next edit");
         }
-        Ok(delivery)
+        delivery
     }
 
     /// Read an edit above the last verified content on the same bound page.
@@ -357,7 +392,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         // Passing the full reply into prepare_reader would reject it before that choice.
         let (mut output, _) =
             StockWrite::prepare_reader(&target, input, false, ResidentOutputText::Plain(""))?;
-        let (tail, notice) = stock_answer_tail(body, |text| output.keyboard.supports_text(text));
+        let (tail, notice) = stock_answer_tail(body, |text| output.supports_text(text));
         output.cursor = StockCursor::AfterHeading(cursor);
         output.scene.before_paragraphs = before_paragraphs;
         let completion = self.ledger.write_reader_return(reply, notice, |start| {
@@ -395,7 +430,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         submitted: SubmittedUser,
         cleared: SourceObservation,
         cleared_scene: &[u8],
-        input: RequestInput,
+        mut input: RequestInput,
     ) -> Result<TypedReplyDelivery> {
         ensure!(
             submitted.composer_visit()
@@ -413,62 +448,36 @@ impl<M: LLMEngine> Orchestrator<M> {
             "Submitted stock conversation binding differs"
         );
 
-        let previous = native_text::read(cleared_scene)?;
-        history_heading_steps(&previous)?;
-        let text = previous.text();
-        let (header, history) = text
-            .split_once("\n\n")
-            .context("Cleared stock heading absent")?;
-        let state = PageState {
-            owner: PageOwner {
-                document: cleared.document,
-                page: cleared.page,
-                session: cleared.session.clone(),
-                visit: cleared.visit.clone(),
-            },
-            content: Content {
-                header: header.to_owned(),
-                composer: String::new(),
-                status: String::new(),
-                // Earlier text stays opaque. Its formatting, ink and layout
-                // are verified against the original scene on both saves.
-                unrelated: history.to_owned(),
-                exchanges: Vec::new(),
-            },
-            seal: digest(cleared_scene),
-        };
         self.stock_typed_baseline = None;
-        let mut page = StockTypedPage {
-            notebook: Notebook::installed()?.for_typed_reply(),
-            workflow: &mut self.workflow,
-            input,
-            baseline: cleared_scene,
-            previous,
-            state,
-            exchange: submitted.turn().exchange,
-            output: None,
-            prefix: String::new(),
-            readback: TypedReadback::None,
-        };
+        let mut page = StockTypedPage::new(
+            Notebook::installed()?.for_typed_reply(),
+            &mut self.workflow,
+            &mut input,
+            &cleared,
+            cleared_scene,
+            submitted.turn().exchange,
+            TypedVisit::Stock,
+        )?;
         let delivery = dispatch.answer_typed_followup(
             &self.ledger,
             &mut self.llm,
             submitted,
             cleared,
             &mut page,
-        )?;
+        );
         self.stock_typed_baseline = page
-            .readback
-            .into_baseline(delivery, bound.binding_revision())
+            .settled_readback(&delivery)
+            .into_baseline(bound.binding_revision())
             .and_then(|baseline| baseline.remember(&self.ledger));
-        Ok(delivery)
+        delivery
     }
 }
 
 struct StockTypedPage<'a> {
     notebook: Notebook,
     workflow: &'a mut Workflow,
-    input: RequestInput,
+    input: &'a mut RequestInput,
+    visit: TypedVisit<'a>,
     baseline: &'a [u8],
     previous: native_text::NativeText,
     state: PageState,
@@ -486,6 +495,7 @@ enum TypedReadback {
 
 impl TypedReadback {
     fn after_save(
+        visit: &TypedVisit<'_>,
         action: EditAction,
         selected: &Selection,
         seal: &str,
@@ -494,12 +504,12 @@ impl TypedReadback {
         Ok(match action {
             EditAction::PresentAnswer => Self::Answer(
                 Box::new(selected.clone()),
-                submitted_observation(selected, seal.to_owned())?,
+                visit.observation(selected, seal.to_owned(), true)?,
                 page,
             ),
             EditAction::PresentFeedback => Self::Feedback(
                 Box::new(selected.clone()),
-                stock_observation(selected, seal.to_owned())?,
+                visit.observation(selected, seal.to_owned(), false)?,
                 page,
             ),
             _ => Self::None,
@@ -545,18 +555,12 @@ impl TypedReadback {
         Ok(original)
     }
 
-    fn into_baseline(
-        self,
-        delivery: TypedReplyDelivery,
-        binding_revision: Uuid,
-    ) -> Option<StockTypedBaseline> {
+    fn into_baseline(self, binding_revision: Uuid) -> Option<StockTypedBaseline> {
         let (observation, page) = match self {
-            Self::Answer(_, observation, page) if delivery == TypedReplyDelivery::Confirmed => {
+            Self::Answer(_, observation, page) | Self::Feedback(_, observation, page) => {
                 (observation, page)
             }
-            // A saved notice is editable even when the full answer is still pending.
-            Self::Feedback(_, observation, page) => (observation, page),
-            _ => return None,
+            Self::None => return None,
         };
         Some(StockTypedBaseline {
             observation,
@@ -580,9 +584,127 @@ pub(super) fn stock_observation(selected: &Selection, seal: String) -> Result<So
     })
 }
 
-impl StockTypedPage<'_> {
+// The physical keyboard addresses pid:start_ticks. Preserve the native
+// boot-qualified session and profile when recording the resulting save.
+enum TypedVisit<'a> {
+    Stock,
+    Native {
+        editor: String,
+        keyboard: ReplyKeyboard,
+        source: &'a SourceObservation,
+    },
+}
+
+impl TypedVisit<'_> {
+    fn editor<'a>(&'a self, owner: &'a PageOwner) -> &'a str {
+        match self {
+            Self::Stock => &owner.session,
+            Self::Native { editor, .. } => editor,
+        }
+    }
+
+    fn observation(
+        &self,
+        selected: &Selection,
+        seal: String,
+        answer: bool,
+    ) -> Result<SourceObservation> {
+        match self {
+            Self::Stock if answer => submitted_observation(selected, seal),
+            Self::Stock => stock_observation(selected, seal),
+            Self::Native { editor, source, .. } => {
+                ensure!(
+                    selected.document() == source.document
+                        && selected.page() == source.page
+                        && selected.session == *editor
+                        && selected.visit == source.visit,
+                    "Native typed save belongs to another visit"
+                );
+                let mut current = (*source).clone();
+                current.content_revision = Some(seal);
+                if answer {
+                    current.evidence_procedure =
+                        crate::conversation::INSTALLED_SUBMITTED_READBACK.into();
+                }
+                Ok(current)
+            }
+        }
+    }
+}
+
+impl<'a> StockTypedPage<'a> {
+    fn new(
+        notebook: Notebook,
+        workflow: &'a mut Workflow,
+        input: &'a mut RequestInput,
+        cleared: &SourceObservation,
+        cleared_scene: &'a [u8],
+        exchange: Uuid,
+        visit: TypedVisit<'a>,
+    ) -> Result<Self> {
+        let previous = native_text::read(cleared_scene)?;
+        history_heading_steps(&previous)?;
+        let text = previous.text();
+        let (header, history) = text
+            .split_once("\n\n")
+            .context("Cleared stock heading absent")?;
+        let state = PageState {
+            owner: PageOwner {
+                document: cleared.document,
+                page: cleared.page,
+                session: cleared.session.clone(),
+                visit: cleared.visit.clone(),
+            },
+            content: Content {
+                header: header.to_owned(),
+                composer: String::new(),
+                status: String::new(),
+                // Earlier text stays opaque. Its formatting, ink and layout
+                // are verified against the original scene on both saves.
+                unrelated: history.to_owned(),
+                exchanges: Vec::new(),
+            },
+            seal: digest(cleared_scene),
+        };
+        Ok(Self {
+            notebook,
+            workflow,
+            input,
+            visit,
+            baseline: cleared_scene,
+            previous,
+            state,
+            exchange,
+            output: None,
+            prefix: String::new(),
+            readback: TypedReadback::None,
+        })
+    }
+
+    // An edit or departure prevents further keystrokes, but we can still
+    // confirm a reply already saved on the submitted page. Keep observing
+    // input so loss of the device and new activity are never forgotten.
+    fn read_progress(workflow: &mut Workflow, input: &mut RequestInput) -> Result<()> {
+        workflow.check_request_progress()?;
+        input.poll()?;
+        Ok(())
+    }
+
+    fn settled_readback(mut self, delivery: &Result<TypedReplyDelivery>) -> TypedReadback {
+        // Dispatch can report a provider failure even after it successfully
+        // showed a notice. Recheck that save without masking the original error.
+        if matches!(self.readback, TypedReadback::Feedback(..)) {
+            if delivery.is_ok() || self.recheck_display().is_ok() {
+                return self.readback;
+            }
+        } else if matches!(delivery, Ok(TypedReplyDelivery::Confirmed)) {
+            return self.readback;
+        }
+        TypedReadback::None
+    }
+
     fn recheck_display(&mut self) -> Result<SourceObservation> {
-        self.workflow.check_request_progress()?;
+        Self::read_progress(self.workflow, self.input)?;
         let original = self.readback.recheck(
             &self.notebook,
             self.baseline,
@@ -679,7 +801,9 @@ impl StockTypedPage<'_> {
         started: &mut bool,
     ) -> Result<(Selection, StockWrite, String)> {
         let delta = Self::delta(&self.state, self.exchange, edit)?;
-        let selected = self.notebook.select_in(&self.state.owner.session)?;
+        let selected = self
+            .notebook
+            .select_in(self.visit.editor(&self.state.owner))?;
         ensure!(
             selected.document() == self.state.owner.document
                 && selected.page() == self.state.owner.page
@@ -699,12 +823,21 @@ impl StockTypedPage<'_> {
                     edit.action == EditAction::PresentUser,
                     "Typed stock prefix absent"
                 );
-                let (mut output, _) = StockWrite::prepare_reader(
-                    &target,
-                    &mut self.input,
-                    false,
-                    ResidentOutputText::Plain(&delta),
-                )?;
+                let mut output = match &self.visit {
+                    TypedVisit::Native { keyboard, .. } => StockWrite::watch_keyboard(
+                        self.notebook.scene_path(&selected)?,
+                        keyboard.clone(),
+                    )?,
+                    TypedVisit::Stock => {
+                        StockWrite::prepare_reader(
+                            &target,
+                            self.input,
+                            false,
+                            ResidentOutputText::Plain(&delta),
+                        )?
+                        .0
+                    }
+                };
                 output.cursor = StockCursor::AfterHeading(history_heading_steps(&self.previous)?);
                 output
             }
@@ -716,7 +849,7 @@ impl StockTypedPage<'_> {
         output.write_with_start(
             self.workflow,
             &target,
-            &mut self.input,
+            self.input,
             first,
             Some(&self.state.seal),
             |_| {
@@ -745,7 +878,7 @@ impl StockTypedPage<'_> {
         // observed update against just the character this keyboard emitted.
         let until = Instant::now() + SAVE_BUDGET;
         loop {
-            require_target(self.workflow, &self.notebook, &selected, &mut self.input)?;
+            require_target(self.workflow, &self.notebook, &selected, self.input)?;
             output.scene.watch.ready()?;
             let scene = self
                 .notebook
@@ -765,14 +898,17 @@ impl StockTypedPage<'_> {
         }
         let mut metadata = StockMetadataCache::default();
         let mut guard = || {
-            require_target_with(self.workflow, &selected, &mut self.input, || {
+            require_target_with(self.workflow, &selected, self.input, || {
                 self.notebook
                     .select_in_for_write(&selected.session, &mut metadata)
             })
         };
-        let rest = write_stock_characters(&mut output.keyboard, &delta[1..], &mut guard);
-        let released = output.keyboard.release_all();
-        rest.and(released)?;
+        {
+            let mut keyboard = output.keyboard.try_borrow_mut()?;
+            let rest = write_stock_characters(&mut keyboard, &delta[1..], &mut guard);
+            let released = keyboard.release_all();
+            rest.and(released)?;
+        }
         let end = Instant::now() + SAVE_BUDGET;
         let (seal, saved_page) = if matches!(
             edit.action,
@@ -784,20 +920,20 @@ impl StockTypedPage<'_> {
                 &expected,
                 end,
                 &mut || {
-                    self.workflow.check_request_progress()?;
+                    Self::read_progress(self.workflow, self.input)?;
                     self.notebook.check_session(&selected.session)
                 },
             )?
         } else {
-            let mut guard =
-                || require_target(self.workflow, &self.notebook, &selected, &mut self.input);
+            let mut guard = || require_target(self.workflow, &self.notebook, &selected, self.input);
             let saved = output.wait_for_observation(end, &mut guard, |output| {
                 output.observe_text(&target, Some(&self.previous), SavedText::Exact(&expected))
             })?;
             guard()?;
             saved
         };
-        self.readback = TypedReadback::after_save(edit.action, &selected, &seal, saved_page)?;
+        self.readback =
+            TypedReadback::after_save(&self.visit, edit.action, &selected, &seal, saved_page)?;
         self.state.content = edit.expected.clone();
         self.state.seal = seal;
         self.prefix = expected;
@@ -811,7 +947,13 @@ impl StockTypedPage<'_> {
                     native_operation: edit.operation,
                     exact_text: answer.text.clone(),
                     observation: observation.clone(),
-                    procedure: SAVE_PROCEDURE.into(),
+                    procedure: match self.visit {
+                        TypedVisit::Stock => SAVE_PROCEDURE,
+                        TypedVisit::Native { .. } => {
+                            crate::conversation::INSTALLED_SUBMITTED_READBACK
+                        }
+                    }
+                    .into(),
                 }),
             })
         } else {
@@ -911,14 +1053,24 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
     }
 
     fn observe_source(&mut self) -> Result<SourceObservation> {
+        Self::read_progress(self.workflow, self.input)?;
         let owner = &self.state.owner;
-        let (selected, scene) = self
-            .notebook
-            .submitted_scene(owner.document, owner.page, &owner.session, &owner.visit)?
-            .with_context(|| {
-                crate::workflow::conversation_dispatch::LeftSubmittedPage(owner.clone())
-            })?;
-        stock_observation(&selected, digest(&scene))
+        let editor = self.visit.editor(owner);
+        let active =
+            self.notebook
+                .submitted_scene(owner.document, owner.page, editor, &owner.visit);
+        let left = || crate::workflow::conversation_dispatch::LeftSubmittedPage(owner.clone());
+        let (selected, scene) = match active {
+            Err(error)
+                if error
+                    .downcast_ref::<crate::device::native_page::NoOpenDocument>()
+                    .is_some_and(|closed| closed.session == editor) =>
+            {
+                return Err(anyhow::Error::msg(left()))
+            }
+            result => result?.with_context(left)?,
+        };
+        self.visit.observation(&selected, digest(&scene), false)
     }
 
     fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {

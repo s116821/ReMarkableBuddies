@@ -5988,7 +5988,7 @@ fn check_ordinary_submissions(
 
                 let original = staged_question_scene(&written.borrow().concat());
                 let cleared = Cell::new(false);
-                let (submitted, after) = StockTypedBaseline::submit_native(
+                let (submitted, after, cleared_scene) = StockTypedBaseline::submit_native(
                     &reopened,
                     operation,
                     &visit,
@@ -6011,6 +6011,7 @@ fn check_ordinary_submissions(
                         Ok(())
                     },
                 )?;
+                assert_eq!(cleared_scene, original);
                 assert!(StockTypedBaseline::submit_native(
                     &reopened,
                     ConversationId::new_v4(),

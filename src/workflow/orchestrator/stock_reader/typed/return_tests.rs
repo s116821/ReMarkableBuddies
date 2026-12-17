@@ -5,8 +5,7 @@ use super::super::{
 };
 use super::{
     digest, format_answer_after_question, format_question, native_text, read_revision_at,
-    return_question_position, stock_observation, EditAction, Result, TypedReadback,
-    TypedReplyDelivery, Uuid,
+    return_question_position, stock_observation, EditAction, Result, TypedReadback, Uuid,
 };
 use crate::storage::{Store, StorePaths};
 use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
@@ -89,7 +88,7 @@ fn with_saved_page(
                 .open(&path)?
                 .write_all(scene)?;
             Ok(StockWrite {
-                keyboard: Keyboard::try_new(true, true)?,
+                keyboard: super::ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
                 scene: StockScene {
                     watch: SceneEvents::new(path.clone())?,
                     path: path.clone(),
@@ -191,6 +190,32 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
         let initial = staged_question_scene(&first);
         let edited = staged_question_scene(&format!("{title}\n\nrevise\n{draft}"));
         let writer = present(binding, &first, &edited)?;
+        // The installed path uses the same writer and saved bytes, but its
+        // completion belongs to the boot-qualified editor and runtime profile.
+        let source = super::SourceObservation {
+            session: format!("{}:{}", Uuid::new_v4(), target.opened.session),
+            order_revision: None,
+            capability_revision: digest(b"runtime profile"),
+            evidence_procedure: "installed-saved-draft-v1".into(),
+            ..writer.observation.clone()
+        };
+        let visit = super::TypedVisit::Native {
+            editor: target.opened.session.clone(),
+            keyboard: super::ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
+            source: &source,
+        };
+        let saved = visit.observation(target.opened, digest(&edited), true)?;
+        assert_eq!(
+            saved,
+            super::SourceObservation {
+                content_revision: Some(digest(&edited)),
+                evidence_procedure: crate::conversation::INSTALLED_SUBMITTED_READBACK.into(),
+                ..source.clone()
+            }
+        );
+        let mut reopened = target.opened.clone();
+        reopened.session.push_str("-restarted");
+        assert!(visit.observation(&reopened, digest(&edited), true).is_err());
         assert_eq!(
             writer
                 .draft(binding, &writer.observation, &edited)?
@@ -203,22 +228,13 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             baseline: Some(&initial),
             inserted: false,
         };
-        for (request, notice, delivery) in [
+        for (request, notice) in [
             (
                 "save that note",
                 "Saved to your configured note destination.",
-                TypedReplyDelivery::Confirmed,
             ),
-            (
-                "revise",
-                conversation_feedback::SAVED_DRAFT_NOTICE,
-                TypedReplyDelivery::AwaitingPage,
-            ),
-            (
-                "why?",
-                conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
-                TypedReplyDelivery::AwaitingPage,
-            ),
+            ("revise", conversation_feedback::SAVED_DRAFT_NOTICE),
+            ("why?", conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE),
         ] {
             let typed = staged_question_scene(&format!("{title}\n\n{request}\n{draft}"));
             let current = stock_observation(target.opened, digest(&typed))?;
@@ -233,12 +249,13 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
                 .observe_text(&reused, Some(&writer.page), SavedText::Exact(&question))?
                 .expect("saved question above the Writer draft");
             assert!(TypedReadback::after_save(
+                &super::TypedVisit::Stock,
                 EditAction::PresentUser,
                 target.opened,
                 &seal,
                 page
             )?
-            .into_baseline(delivery, binding)
+            .into_baseline(binding)
             .is_none());
 
             let prefix = format!("{question}{}", format_answer_after_question(notice));
@@ -252,8 +269,13 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
                 &mut || Ok(()),
             )?;
             assert_eq!(seal, digest(&saved));
-            let feedback =
-                TypedReadback::after_save(EditAction::PresentFeedback, target.opened, &seal, page)?;
+            let feedback = TypedReadback::after_save(
+                &super::TypedVisit::Stock,
+                EditAction::PresentFeedback,
+                target.opened,
+                &seal,
+                page,
+            )?;
             assert!(matches!(feedback, TypedReadback::Feedback(..)));
             // The fixture has no foreground selection. Only the originally
             // saved page can verify the notice, even if the user navigates.
@@ -274,7 +296,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             let changed = staged_question_scene(&format!("{title}\n\n{prefix}{draft}"));
             assert!(recheck(&mut save(&changed)?).is_err());
             let baseline = feedback
-                .into_baseline(delivery, binding)
+                .into_baseline(binding)
                 .expect("verified feedback remains editable");
             assert_eq!(baseline.observation.evidence_procedure, super::PROCEDURE);
             assert_eq!(

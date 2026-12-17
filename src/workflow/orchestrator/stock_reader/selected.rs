@@ -877,7 +877,7 @@ fn answer<M: LLMEngine>(
                     .as_ref()
                     .map(|(output, _)| output)
                     .or_else(|| heading.as_ref().and_then(|heading| heading.as_ref().ok()))
-                    .is_some_and(|output| output.keyboard.supports_text(text))
+                    .is_some_and(|output| output.supports_text(text))
         },
         &mut || {
             workflow.check_request_progress()?;
