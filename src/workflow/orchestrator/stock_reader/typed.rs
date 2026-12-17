@@ -11,7 +11,7 @@ use crate::{
             Content, Edit, EditAction, Effect, PageBackend, PageOwner, PageState,
             PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
         },
-        resident_output::{format_question, ReaderAbout},
+        resident_output::{format_question, NativeComposerPage, ReaderAbout, ReaderReplySave},
     },
 };
 
@@ -84,23 +84,64 @@ impl StockTypedBaseline {
         mut read: impl FnMut() -> Result<(Selection, Vec<u8>)>,
         clear_if_current: impl FnOnce(&SourceObservation) -> Result<()>,
     ) -> Result<(SubmittedUser, SourceObservation, Vec<u8>)> {
-        let (selected, scene) = read()?;
-        let current = stock_observation(&selected, digest(&scene))?;
+        Self::submit_bound(
+            active,
+            ledger,
+            operation,
+            expected,
+            PROCEDURE,
+            || {
+                let (selected, scene) = read()?;
+                Ok((stock_observation(&selected, digest(&scene))?, scene))
+            },
+            |current, _| clear_if_current(current),
+        )
+    }
+
+    pub(in crate::workflow) fn submit_native(
+        ledger: &Ledger,
+        operation: Uuid,
+        expected: &SourceObservation,
+        read: impl FnMut() -> Result<(SourceObservation, Vec<u8>)>,
+        clear_if_current: impl FnOnce(&SourceObservation, &str) -> Result<()>,
+    ) -> Result<(SubmittedUser, SourceObservation)> {
+        let (submitted, cleared, _) = Self::submit_bound(
+            &mut None,
+            ledger,
+            operation,
+            expected,
+            "installed-native-guarded-v1",
+            read,
+            clear_if_current,
+        )?;
+        Ok((submitted, cleared))
+    }
+
+    fn submit_bound(
+        active: &mut Option<Self>,
+        ledger: &Ledger,
+        operation: Uuid,
+        expected: &SourceObservation,
+        origin: &str,
+        mut read: impl FnMut() -> Result<(SourceObservation, Vec<u8>)>,
+        clear_if_current: impl FnOnce(&SourceObservation, &str) -> Result<()>,
+    ) -> Result<(SubmittedUser, SourceObservation, Vec<u8>)> {
+        let (current, scene) = read()?;
         ensure!(
             !operation.is_nil() && &current == expected,
-            "Stock Submit no longer matches this edit"
+            "Submit no longer matches this edit"
         );
         let binding = stock_binding(ledger, current.document, current.page)?
-            .context("Submitted stock page has no local binding")?;
+            .context("Submitted page has no local binding")?;
         ensure!(
-            binding.receipt().evidence_origin == PROCEDURE,
-            "Stock draft binding changed"
+            binding.receipt().evidence_origin == origin,
+            "Draft binding changed"
         );
         let baseline = Self::for_visit(active.as_ref(), ledger, &binding, &current, &scene)?
-            .context("Stock draft baseline absent")?;
+            .context("Draft baseline absent")?;
         let draft = baseline
             .draft(binding.binding_revision(), &current, &scene)?
-            .context("No current stock draft to submit")?;
+            .context("No current draft to submit")?;
         let mut user = turn(
             binding.receipt().conversation,
             operation,
@@ -128,16 +169,17 @@ impl StockTypedBaseline {
         };
         let confirm_clear = || -> Result<_> {
             submitted.check_current(ledger)?;
-            clear_if_current(&current)?;
-            let (selected, cleared_scene) = read()?;
-            let cleared = stock_observation(&selected, digest(&cleared_scene))?;
+            clear_if_current(&current, &draft)?;
+            let (cleared, cleared_scene) = read()?;
             ensure!(
                 cleared.document == current.document
                     && cleared.page == current.page
                     && cleared.session == current.session
                     && cleared.visit == current.visit
+                    && cleared.capability_revision == current.capability_revision
+                    && cleared.evidence_procedure == current.evidence_procedure
                     && native_text::read(&cleared_scene)? == original.page,
-                "Stock editor did not restore the original conversation"
+                "Editor did not restore the original conversation"
             );
             Ok((submitted, cleared, cleared_scene))
         };
@@ -152,7 +194,69 @@ impl<M: LLMEngine> Orchestrator<M> {
         let Some(owner) = self.workflow.resident_source.as_ref() else {
             return Ok(None);
         };
-        owner.native_typed_draft(&self.ledger)
+        let Some((current, scene)) = owner.native_draft_scene()? else {
+            return Ok(None);
+        };
+        Ok(
+            StockTypedBaseline::native_draft(&self.ledger, &current, &scene)?
+                .map(|text| (current, text)),
+        )
+    }
+
+    /// Receive one deliberate editor Submit. The editor must compare the
+    /// supplied revision and text at the point of clearing the draft.
+    pub fn submit_native_typed_followup(
+        &mut self,
+        dispatch: &mut Dispatch<'_>,
+        operation: Uuid,
+        expected: &SourceObservation,
+        page: &mut impl NativeComposerPage,
+    ) -> Result<TypedReplyDelivery> {
+        dispatch.require_ledger(&self.ledger)?;
+        ensure!(
+            dispatch.admits(Mode::Reader, false) || dispatch.admits(Mode::Writer, false),
+            "No enabled Buddy for native Submit"
+        );
+        let owner = self
+            .workflow
+            .resident_source
+            .as_ref()
+            .context("Native editor absent")?;
+        let (submitted, cleared) = StockTypedBaseline::submit_native(
+            &self.ledger,
+            operation,
+            expected,
+            || {
+                owner
+                    .native_draft_scene()?
+                    .context("Native draft visit ended")
+            },
+            |current, draft| page.clear_if_current(current, draft),
+        )?;
+        let conversation = submitted.turn().conversation;
+        let delivery = dispatch.answer_typed_followup(
+            &self.ledger,
+            &mut self.llm,
+            submitted,
+            cleared,
+            page,
+        )?;
+        // A failed cache update cannot turn a delivered reply into a retry.
+        if delivery == TypedReplyDelivery::Confirmed
+            && !page.take_saved_reply(operation).is_some_and(|save| {
+                StockTypedBaseline::remember_typed_reply(
+                    &self.ledger,
+                    conversation,
+                    operation,
+                    expected,
+                    save,
+                )
+                .unwrap_or(false)
+            })
+        {
+            log::warn!("Could not cache the confirmed native reply for the next edit");
+        }
+        Ok(delivery)
     }
 
     /// Read an edit above the last verified content on the same bound page.

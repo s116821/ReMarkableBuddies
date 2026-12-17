@@ -696,21 +696,21 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(in crate::workflow) fn native_typed_draft(
+    pub(in crate::workflow) fn native_draft_scene(
         &self,
-        ledger: &crate::conversation::Ledger,
-    ) -> Result<Option<(crate::conversation::SourceObservation, String)>> {
+    ) -> Result<Option<(crate::conversation::SourceObservation, Vec<u8>)>> {
         let (Some(session), Some(target)) = (&self.session, &self.captured_source) else {
             return Ok(None);
         };
-        if !self.installed_output_selected() || self.opened_output.is_some() {
+        if !self.installed_output_selected()
+            || self.opened_output.is_some()
+            || self.fatal
+            || self.canceled()
+        {
             return Ok(None);
         }
-        super::resident_output::development::saved_reader::draft(
-            ledger,
-            &session.identity(),
-            target,
-        )
+        super::resident_output::development::saved_reader::draft_scene(&session.identity(), target)
+            .map(Some)
     }
 
     /// An unbound final page has no successor to reuse. The original
@@ -1445,12 +1445,17 @@ impl ResidentSourceOwner {
                 .as_ref()
                 .is_some_and(|output| output.answer_retained);
         #[cfg(feature = "installed-resident-output")]
+        let edited_after_reply = !self.canceled
+            && result
+                .as_ref()
+                .is_err_and(|e| e.is::<ForegroundInterrupted>())
+            && matches!(
+                self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
+                Some(ReaderSavePending::Ordinary(_))
+            );
+        #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
-            let reply_submitted = matches!(save.pending, Some(ReaderSavePending::Ordinary(_)))
-                && result
-                    .as_ref()
-                    .is_err_and(|e| e.is::<ForegroundInterrupted>());
-            if (result.is_ok() || reply_submitted) && save.pending.is_some() {
+            if (result.is_ok() || edited_after_reply) && save.pending.is_some() {
                 // A save may already be ready. Verify it while the request still
                 // owns the input witness. Later saves are checked at idle.
                 save.input = self.input.take();
@@ -1483,7 +1488,7 @@ impl ResidentSourceOwner {
         // Only a distinct release can begin another request.
         if canceled {
             #[cfg(feature = "installed-resident-output")]
-            if retained {
+            if retained || edited_after_reply {
                 return Ok(());
             }
             Err(FinalizedCancellation.into())

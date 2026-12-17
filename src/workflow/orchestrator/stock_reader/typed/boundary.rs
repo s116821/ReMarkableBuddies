@@ -117,6 +117,58 @@ impl StockTypedBaseline {
             && save_boundary(ledger, &binding, &observation, &page).is_ok()
     }
 
+    pub(super) fn remember_typed_reply(
+        ledger: &Ledger,
+        conversation: Uuid,
+        operation: Uuid,
+        expected: &SourceObservation,
+        saved: ReaderReplySave,
+    ) -> Result<bool> {
+        let Some(page) = saved.baseline else {
+            return Ok(false);
+        };
+        let current = saved.observation;
+        if current.document != expected.document
+            || current.page != expected.page
+            || current.session != expected.session
+            || current.visit != expected.visit
+        {
+            return Ok(false);
+        }
+        let Some(binding) = stock_binding(ledger, current.document, current.page)?
+            .filter(|binding| binding.receipt().conversation == conversation)
+        else {
+            return Ok(false);
+        };
+
+        // Do not attach a late save to a newer exchange on the same page.
+        let latest = ledger
+            .inspect(conversation, false)?
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) => Some(turn),
+                _ => None,
+            })
+            .max_by_key(|turn| turn.sequence);
+        if !latest.is_some_and(|turn| {
+            turn.exchange == operation
+                && turn.role == Role::Assistant
+                && turn.outcome == Outcome::Completed
+                && turn
+                    .completion
+                    .is_some_and(|e| e.native_operation == operation && e.observation == current)
+        }) {
+            return Ok(false);
+        }
+        Ok(Self::remember_native_reply(
+            ledger,
+            current,
+            binding.binding_revision(),
+            binding.root_revision(),
+            page,
+        ))
+    }
+
     pub(in crate::workflow) fn native_draft(
         ledger: &Ledger,
         current: &SourceObservation,

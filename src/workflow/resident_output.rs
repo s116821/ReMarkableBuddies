@@ -55,6 +55,21 @@ pub struct ReaderReplySave {
     pub baseline: Option<crate::device::native_text::NativeText>,
 }
 
+/// An editor that can clear precisely the unsent text and return the verified
+/// conversation for the next edit. An ordinary file save is never Submit.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub trait NativeComposerPage: super::exchange_history::SubmittedReaderPage {
+    fn clear_if_current(
+        &mut self,
+        expected: &crate::conversation::SourceObservation,
+        draft: &str,
+    ) -> Result<()>;
+
+    /// Consume only this operation's confirmed readback. The baseline excludes
+    /// any next draft already present in the same save.
+    fn take_saved_reply(&mut self, operation: Uuid) -> Option<ReaderReplySave>;
+}
+
 /// A nonblocking saved-scene observation armed before typing.
 #[cfg(feature = "installed-resident-output")]
 pub trait ReaderSaveObservation {
