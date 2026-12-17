@@ -2253,7 +2253,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 images,
                 usable,
                 preference,
-                (prior_history, None),
+                (prior_history, crate::memory::context::AnswerTarget::Ascii),
                 &mut || {
                     attempt
                         .model_progress()
