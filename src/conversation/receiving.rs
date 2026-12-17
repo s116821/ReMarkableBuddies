@@ -1004,6 +1004,26 @@ impl Ledger {
         records: Vec<Record>,
         media: &[crate::storage::ObjectRef],
     ) -> Result<FrozenRequestContext> {
+        Self::selected_stock_context(
+            request,
+            RequestSource::CapturedPage {
+                origin_turn: request.id,
+                source_record: capture,
+            },
+            binding,
+            records,
+            media,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn selected_stock_context(
+        request: &Turn,
+        source: RequestSource,
+        binding: &BindingReceipt,
+        records: Vec<Record>,
+        media: &[crate::storage::ObjectRef],
+    ) -> Result<FrozenRequestContext> {
         let context = ContextBudget {
             max_text_bytes: 24 * 1024,
             max_turns: 7,
@@ -1014,10 +1034,7 @@ impl Ledger {
             request.conversation,
             request.id,
             Some(range),
-            RequestSource::CapturedPage {
-                origin_turn: request.id,
-                source_record: capture,
-            },
+            source,
             ReceivingBudget {
                 context,
                 max_encoded_bytes: 96 * 1024,

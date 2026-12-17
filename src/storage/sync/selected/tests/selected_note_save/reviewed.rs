@@ -85,6 +85,15 @@ pub(super) fn exercise(case: ReviewedCase<'_>, step_worker: impl Fn() + Sync) ->
             updated_ms: now,
             completion: None,
         };
+        assert!(crate::conversation::selected_reviewed_save::submit_reader(
+            &fixture.writer,
+            &policy,
+            &binding,
+            &observation,
+            user.clone(),
+            SAVE
+        )
+        .is_err());
         let submitted = submit_user(user.clone())?;
         prior_user = Some(user.clone());
         let journal =

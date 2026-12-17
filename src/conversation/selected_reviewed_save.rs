@@ -1,8 +1,8 @@
-//! A fresh typed Save and the Writer draft it referred to in the selected document.
+//! Commit typed Reader questions and reviewed Writer commands to the selected document.
 use super::*;
 use crate::storage::{
     selection::{SelectedReadBudget, SelectedSnapshot, SelectionToken},
-    sync::selected::{NotebookPhase, ReaderPreferences},
+    sync::selected::{NotebookPhase, ReaderPhase, ReaderPreferences},
 };
 
 pub(crate) struct ReviewedDraft {
@@ -13,9 +13,11 @@ pub(crate) struct ReviewedDraft {
     pub(crate) about: Option<String>,
 }
 
-/// Only the original selected append produces this value. Stored receipts and
-/// ordinary local submissions cannot issue a fresh selected Save.
-pub(crate) struct SelectedReviewedSave {
+/// Only a fresh append can issue either proof. A Reader turn cannot authorize export.
+pub(crate) type SelectedReviewedSave = SelectedSubmission<true>;
+pub(crate) type SelectedSubmittedReader = SelectedSubmission<false>;
+
+pub(crate) struct SelectedSubmission<const SAVE: bool> {
     token: SelectionToken,
     prior_root: IntentRecordRef,
     root: IntentRecordRef,
@@ -26,7 +28,7 @@ pub(crate) struct SelectedReviewedSave {
     draft: Option<ReviewedDraft>,
 }
 
-impl SelectedReviewedSave {
+impl<const SAVE: bool> SelectedSubmission<SAVE> {
     pub(crate) fn token(&self) -> &SelectionToken {
         &self.token
     }
@@ -48,8 +50,60 @@ impl SelectedReviewedSave {
     pub(crate) fn visit(&self) -> &SourceObservation {
         &self.visit
     }
+}
+
+impl SelectedSubmission<true> {
     pub(crate) fn draft(&self) -> Option<&ReviewedDraft> {
         self.draft.as_ref()
+    }
+}
+
+impl SelectedSubmission<false> {
+    /// A data view only. The model and output paths still own their effect checks.
+    pub(crate) fn context(
+        &self,
+        reader: &SelectedAdmission,
+        policy: &ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+    ) -> Result<receiving::FrozenRequestContext> {
+        let [catalog, preference] = policy.gates();
+        let mut reads = policy.reads(ReaderPhase::Submission)?;
+        let (records, media) = SelectedAdmission::with_gates(
+            &[reader, catalog, preference],
+            |store| {
+                let snapshot =
+                    policy.verify_snapshot_locked(store, reader, &self.token, &mut reads)?;
+                let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                let receipt = binding.receipt();
+                let page = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+                ensure!(
+                    receipt.conversation == self.user.conversation
+                        && binding.root_revision() == self.prior_root.revision_id
+                        && binding.binding_revision() == self.binding.revision_id
+                        && projection.current_reference(Namespace::Conversation, page)?
+                            == self.binding
+                        && projection
+                            .current_reference(Namespace::Conversation, self.user.conversation)?
+                            == self.root
+                        && projection.current_reference(Namespace::Conversation, self.user.id)?
+                            == self.user_ref
+                        && matches!(projection.exact_reference(&self.user_ref)?, Record::Turn(turn) if *turn == self.user),
+                    "Selected Reader submission or conversation changed"
+                );
+                Ok((
+                    projection.inspect(receipt.conversation)?,
+                    snapshot.transaction.selected.media,
+                ))
+            },
+        )?;
+        drop(reads);
+        Ledger::selected_stock_context(
+            &self.user,
+            receiving::RequestSource::NoDocument,
+            binding.receipt(),
+            records,
+            &media,
+        )
     }
 }
 
@@ -60,9 +114,40 @@ pub(crate) fn submit(
     policy: &ReaderPreferences,
     binding: &SelectedBindingCandidate,
     observation: &SourceObservation,
-    mut user: Turn,
+    user: Turn,
     text: &str,
 ) -> Result<SelectedReviewedSave> {
+    ensure!(
+        crate::writer::is_reviewed_save_command(text),
+        "selected composer did not submit a complete Save command"
+    );
+    commit(reader, policy, binding, observation, user, text)
+}
+
+/// Retain a deliberate Reader submission before the editor clears its input.
+pub(crate) fn submit_reader(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    user: Turn,
+    text: &str,
+) -> Result<SelectedSubmittedReader> {
+    ensure!(
+        policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
+        "selected Reader submission requires an enabled Reader and non-Save text"
+    );
+    commit(reader, policy, binding, observation, user, text)
+}
+
+fn commit<const SAVE: bool>(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    mut user: Turn,
+    text: &str,
+) -> Result<SelectedSubmission<SAVE>> {
     let token = binding.selection();
     let receipt = binding.receipt();
     let operation = user.exchange;
@@ -72,9 +157,8 @@ pub(crate) fn submit(
     Ledger::validate_observation(observation)?;
     ensure!(
         user.id == crate::writer::stage(operation, "composer-user")
-            && user.text.as_deref() == Some(text)
-            && crate::writer::is_reviewed_save_command(text),
-        "selected composer did not submit a complete Save command"
+            && user.text.as_deref() == Some(text),
+        "selected composer submission identity or text differs"
     );
     ensure!(
         receipt.conversation == conversation
@@ -96,11 +180,7 @@ pub(crate) fn submit(
         .reader_mode_lease()?
         .context("shared composer mode absent")?;
     let ledger = Ledger::new(reader.writer_store().clone());
-    let publish = |store: &Store, reads: &mut SelectedReadBudget| {
-        let current = store
-            .selected_snapshot_with_budget(reader.scope(), MAX_ITEMS, reads)?
-            .context("selected composer document missing")?
-            .snapshot;
+    let publish = |store: &Store, current: SelectedSnapshot, reads: &mut SelectedReadBudget| {
         ensure!(
             current.token == *token,
             "selected composer document changed"
@@ -128,13 +208,21 @@ pub(crate) fn submit(
                     .is_none(),
             "selected Submit was already retained"
         );
-        let records = p.inspect(conversation)?;
-        let draft = crate::writer::latest_draft(&records, Some(root.next_sequence))
-            .map(|turn| reviewed_draft(&p, turn, observation.document))
-            .transpose()?
-            .flatten();
+        let draft = if SAVE {
+            let records = p.inspect(conversation)?;
+            crate::writer::latest_draft(&records, Some(root.next_sequence))
+                .map(|turn| reviewed_draft(&p, turn, observation.document))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
         let fingerprint = Ledger::fingerprint(&(
-            "selected-typed-save-v1",
+            if SAVE {
+                "selected-typed-save-v1"
+            } else {
+                "selected-typed-reader-v1"
+            },
             IntentSelectionEvidence::from_token(token),
             &prior_root,
             &bound,
@@ -185,9 +273,9 @@ pub(crate) fn submit(
         )?;
         ensure!(
             !publication.replayed,
-            "historical selected Submit cannot export"
+            "historical selected Submit cannot issue a new submission"
         );
-        Ok(SelectedReviewedSave {
+        Ok(SelectedSubmission {
             token: publication.token,
             prior_root,
             root,
@@ -198,14 +286,31 @@ pub(crate) fn submit(
             draft,
         })
     };
-    policy.writer_preferences().with_document_phase(
-        reader,
-        Some(token),
-        NotebookPhase::Admission,
-        None,
-        None,
-        publish,
-    )
+    if SAVE {
+        policy.writer_preferences().with_document_phase(
+            reader,
+            Some(token),
+            NotebookPhase::Admission,
+            None,
+            None,
+            |store, reads| {
+                let current = store
+                    .selected_snapshot_with_budget(reader.scope(), MAX_ITEMS, reads)?
+                    .context("selected composer document missing")?
+                    .snapshot;
+                publish(store, current, reads)
+            },
+        )
+    } else {
+        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        let [catalog, preference] = policy.gates();
+        SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+            let current = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
+            // An answer still awaiting its page receipt is usable only in its own conversation.
+            reader_uncertainty::bound_reader_context(store, &current, receipt, &mut reads)?;
+            publish(store, current, &mut reads)
+        })
+    }
 }
 
 fn reviewed_draft(
