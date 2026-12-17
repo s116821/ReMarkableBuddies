@@ -49,9 +49,12 @@ performance gate must audit later features for preservation of these properties.
 For each device/workflow change or native finding, check its simulator impact.
 Update the shared model, fixtures, faults or assertions as applicable in the same
 implementation PR, including OpenSpec simulator deltas when behavior changes.
-Preserve discovered failure cases as regressions. Distinguish modeled behavior
-from hardware or vision proof; document specific limitations when a finding
-cannot be faithfully simulated. Unrelated changes need no artificial simulation.
+Use the current requirements to decide what should happen and device evidence
+to reproduce failures. Correct obsolete expectations when fixing a bug. Cover
+the regression in an existing workflow scenario or table where possible.
+Add a separate test only for a distinct failure that existing coverage misses.
+Distinguish modeled results from hardware observations and document any limits
+of the simulation. Unrelated changes need no artificial simulation.
 
 Keep simulator and SDK fixture improvements moving in parallel with bounded,
 authorized native experiments. Incomplete modeled coverage is not a prerequisite
@@ -87,6 +90,11 @@ require representative authorized live evidence before merge. Contributors witho
 access identify the outstanding check for a maintainer.
 
 ## Predictable device interaction
+
+Reuse the page to the right when it belongs to the conversation. Otherwise use
+native insertion directly after the source, preserving any ordinary neighbor.
+The only fallback is a swipe to append at the end of a notebook. Do not
+investigate, implement or test insertion through toolbar or other UI controls.
 
 Normal Reader, Writer and future features must not autonomously navigate device
 menus, including opening menus merely to inspect settings. Prefer supported direct
