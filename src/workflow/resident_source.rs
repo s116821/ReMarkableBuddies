@@ -695,6 +695,24 @@ impl ResidentSourceOwner {
         self.selection.has_installed_output()
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn native_typed_draft(
+        &self,
+        ledger: &crate::conversation::Ledger,
+    ) -> Result<Option<(crate::conversation::SourceObservation, String)>> {
+        let (Some(session), Some(target)) = (&self.session, &self.captured_source) else {
+            return Ok(None);
+        };
+        if !self.installed_output_selected() || self.opened_output.is_some() {
+            return Ok(None);
+        }
+        super::resident_output::development::saved_reader::draft(
+            ledger,
+            &session.identity(),
+            target,
+        )
+    }
+
     /// An unbound final page has no successor to reuse. The original
     /// operation can block insertion even when it belongs to another notebook.
     #[cfg(feature = "installed-resident-output")]
@@ -820,6 +838,14 @@ impl ResidentSourceOwner {
         );
         #[cfg(feature = "installed-resident-output")]
         {
+            // The next release can arrive before the idle loop sees the save.
+            // Drain a ready reply once, without waiting or writing more keys.
+            if matches!(
+                self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
+                Some(ReaderSavePending::Ordinary(_))
+            ) {
+                self.check_reader_save();
+            }
             self.reader_save = None;
         }
         self.deadline = Some(released.released_at + acquisition);
@@ -966,31 +992,62 @@ impl ResidentSourceOwner {
             .input
             .as_mut()
             .context("Reader save input witness absent")?;
-        input.require_quiet()?;
-        let Some(observation) = save.watch.observe(&save.expected)? else {
-            return Ok(false);
+        let pending = save
+            .pending
+            .as_ref()
+            .context("Reader save pending acknowledgment absent")?;
+        let (observation, baseline) = match pending {
+            ReaderSavePending::Ordinary(_) => {
+                // After the final key, a new edit can share the reply's save.
+                // Continue to reject input loss even when the scene proves the reply.
+                input.poll()?;
+                let Some(reply) = save.watch.observe_submitted_reply(&save.expected)? else {
+                    return Ok(false);
+                };
+                if reply.baseline.is_some() {
+                    input.poll()?;
+                } else {
+                    input.require_quiet()?;
+                }
+                (reply.observation, reply.baseline)
+            }
+            ReaderSavePending::Selected(_) => {
+                input.require_quiet()?;
+                let Some(observation) = save.watch.observe(&save.expected)? else {
+                    return Ok(false);
+                };
+                input.require_quiet()?;
+                (observation, None)
+            }
         };
-        input.require_quiet()?;
         ensure!(
             observation.session == save.render_session
                 && observation.capability_revision == save.render_profile,
             "Reader save differs from its render session"
         );
-        match save
-            .pending
-            .as_ref()
-            .context("Reader save pending acknowledgment absent")?
-        {
+        match pending {
             ReaderSavePending::Ordinary(ordinary) => {
                 let (pending, stored_answer) = ordinary.as_ref();
-                crate::conversation::Ledger::new(self.store.clone()).complete_saved_reader_output(
+                let ledger = crate::conversation::Ledger::new(self.store.clone());
+                let root = ledger.complete_saved_reader_output(
                     pending,
                     save.binding_revision,
                     &save.render_session,
                     &save.render_profile,
-                    observation,
+                    observation.clone(),
                     stored_answer,
                 )?;
+                if let Some(page) = baseline {
+                    if !super::orchestrator::stock_reader::StockTypedBaseline::remember_native_reply(
+                        &ledger,
+                        observation,
+                        save.binding_revision,
+                        root,
+                        page,
+                    ) {
+                        log::warn!("Could not cache the conversation for draft recovery");
+                    }
+                }
             }
             ReaderSavePending::Selected(selected) => selected.complete(observation)?,
         }
@@ -1389,7 +1446,11 @@ impl ResidentSourceOwner {
                 .is_some_and(|output| output.answer_retained);
         #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
-            if result.is_ok() && save.pending.is_some() {
+            let reply_submitted = matches!(save.pending, Some(ReaderSavePending::Ordinary(_)))
+                && result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<ForegroundInterrupted>());
+            if (result.is_ok() || reply_submitted) && save.pending.is_some() {
                 // A save may already be ready. Verify it while the request still
                 // owns the input witness. Later saves are checked at idle.
                 save.input = self.input.take();
@@ -3161,6 +3222,7 @@ impl ResidentSourceOwner {
             before_input: Some(&mut before_input),
             observe_after_first_claim: true,
             selected_target: true,
+            reply_save: ReplySavePhase::Inactive,
         };
         let expected = if let Some(tail) = tail {
             output.renderer.render_reader_tail(tail, &mut lease)?
@@ -3525,6 +3587,10 @@ impl ResidentSourceOwner {
         let mut verify_reopened_scene = reopened && !append;
         #[cfg(feature = "installed-resident-output")]
         let check_before_input = bound_input || scene_claim.is_some();
+        #[cfg(feature = "installed-resident-output")]
+        let watched_reply = bound_answer && (append || watch.is_some());
+        #[cfg(not(feature = "installed-resident-output"))]
+        let watched_reply = false;
         #[cfg(not(feature = "installed-resident-output"))]
         let check_before_input = bound_input;
         let mut check_input = || {
@@ -3554,6 +3620,11 @@ impl ResidentSourceOwner {
             before_input: check_before_input.then_some(&mut check_input),
             observe_after_first_claim: false,
             selected_target: false,
+            reply_save: if watched_reply {
+                ReplySavePhase::Typing
+            } else {
+                ReplySavePhase::Inactive
+            },
         };
         let render_started = Instant::now();
         let _typed = renderer.render_output(output, &mut lease)?;
@@ -3564,7 +3635,10 @@ impl ResidentSourceOwner {
             render_started.duration_since(target_ready).as_millis(),
             render_finished.duration_since(render_started).as_millis(),
         );
-        lease.current()?;
+        let released = matches!(lease.reply_save, ReplySavePhase::Released);
+        if !released {
+            lease.current()?;
+        }
         let rendered_target = lease.target.clone();
         let rendered_runtime = lease.runtime.clone();
         drop(lease);
@@ -3599,8 +3673,12 @@ impl ResidentSourceOwner {
             opened.render_started = false;
             return Ok(Outcome::SubmittedUnverified);
         }
-        let rendered = self.output_capture(health, &rendered_target, end)?;
-        backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
+        // The installed reply already has an armed scene observer. A diagnostic
+        // screenshot cannot confirm persistence and would race the user's edit.
+        if !released {
+            let rendered = self.output_capture(health, &rendered_target, end)?;
+            backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
+        }
         #[cfg(feature = "installed-resident-output")]
         if let (ResidentOutputText::Reader { .. }, Some(binding), Some(mut expected)) =
             (text, association, _typed)
@@ -3631,6 +3709,19 @@ impl ResidentSourceOwner {
     }
 }
 
+enum ReplySavePhase {
+    Inactive,
+    Typing,
+    #[cfg_attr(
+        not(all(
+            feature = "development-resident-bootstrap",
+            feature = "development-input-diagnostics"
+        )),
+        allow(dead_code)
+    )]
+    Released,
+}
+
 /// Explicit development authority, NOT SDK PageObservation or durable permission.
 /// No public constructor, Clone, serialization or saved-fact conversion exists.
 /// The owner can mint it only after its real full boundary and fresh target Observe.
@@ -3644,9 +3735,31 @@ pub struct DevelopmentTargetLease<'a> {
     before_input: Option<&'a mut dyn FnMut() -> Result<()>>,
     observe_after_first_claim: bool,
     selected_target: bool,
+    reply_save: ReplySavePhase,
 }
 impl DevelopmentTargetLease<'_> {
+    // Only the keyboard renderer calls this, after every key and the final
+    // release succeeded. A later edit ends write access, not observation.
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    pub(in crate::workflow) fn after_text_release(&mut self, closing: Result<()>) -> Result<()> {
+        if !matches!(self.reply_save, ReplySavePhase::Typing) {
+            return closing;
+        }
+        self.reply_save = ReplySavePhase::Released;
+        match closing {
+            Err(error) if error.is::<ForegroundInterrupted>() && !self.owner.fatal => Ok(()),
+            result => result,
+        }
+    }
+
     pub fn current(&mut self) -> Result<()> {
+        ensure!(
+            !matches!(self.reply_save, ReplySavePhase::Released),
+            "Reader reply already submitted"
+        );
         ensure!(
             self.owner
                 .session
@@ -6572,6 +6685,8 @@ pub(crate) mod tests {
                         conversation: _conversation,
                         fail_after_answer_input: self.fail_after_answer_input,
                         fail_title_input: self.fail_title_input,
+                        edit_at_release: self.saved_reader_procedure
+                            == Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
                     }));
                 }
                 return Ok(Box::new(output));

@@ -441,6 +441,7 @@ pub(crate) fn eligible(
                     && matches!(
                         proof.procedure.as_str(),
                         settlement::INSTALLED_FIRST_READER_READBACK
+                            | settlement::INSTALLED_SUBMITTED_READBACK
                             | "installed-quiet-reused-scene-exact-readback-v1"
                     )
                     && proof

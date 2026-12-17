@@ -38,7 +38,7 @@ use std::{
 const SAVE_BUDGET: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
-pub(super) struct StockTypedBaseline {
+pub(in crate::workflow) struct StockTypedBaseline {
     observation: SourceObservation,
     binding_revision: Uuid,
     root_revision: Option<Uuid>,
@@ -2382,6 +2382,9 @@ fn write_stock_characters(
 }
 
 #[cfg(test)]
+pub(in crate::workflow) use tests::staged_question_scene;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3694,7 +3697,7 @@ ANSWER: Deferred"#;
     }
 
     // One RMv6 text root sourced from the ordinary staged-question formatter.
-    pub(super) fn staged_question_scene(text: &str) -> Vec<u8> {
+    pub(in crate::workflow) fn staged_question_scene(text: &str) -> Vec<u8> {
         fn field(tag: u8, payload: &[u8]) -> Vec<u8> {
             let mut bytes = vec![tag];
             bytes.extend_from_slice(&(payload.len() as u32).to_le_bytes());
