@@ -481,6 +481,41 @@ pub(super) struct ResidentSourceOwner {
     ))]
     development_diagnostics: Option<std::path::PathBuf>,
 }
+
+#[cfg(feature = "installed-resident-output")]
+impl super::Workflow {
+    // Let the on-page writer use the original guard, including its cancellation
+    // history. A second observer would see the writer's own keyboard as input.
+    pub(super) fn with_native_reply_input<T>(
+        &mut self,
+        expected: &crate::conversation::SourceObservation,
+        write: impl FnOnce(&mut Self, &mut RequestInput, String) -> Result<T>,
+    ) -> Result<T> {
+        self.check_request_progress()?;
+        let owner = self
+            .resident_source
+            .as_mut()
+            .context("Native editor absent")?;
+        let identity = owner
+            .session
+            .as_ref()
+            .context("Native session ended")?
+            .identity();
+        ensure!(
+            runtime_session(&identity) == expected.session,
+            "Native editor changed"
+        );
+        let editor = format!("{}:{}", identity.pid, identity.start_ticks);
+        let mut input = owner.input.take().context("Native Submit input absent")?;
+        let result = write(self, &mut input, editor);
+        self.resident_source
+            .as_mut()
+            .context("Native editor ended")?
+            .input = Some(input);
+        result
+    }
+}
+
 #[cfg(feature = "installed-resident-output")]
 struct StockNotebookRequest<'a> {
     owner: &'a mut ResidentSourceOwner,

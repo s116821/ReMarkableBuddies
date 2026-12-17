@@ -191,6 +191,31 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
         let initial = staged_question_scene(&first);
         let edited = staged_question_scene(&format!("{title}\n\nrevise\n{draft}"));
         let writer = present(binding, &first, &edited)?;
+        // The installed path uses the same writer and saved bytes, but its
+        // completion belongs to the boot-qualified editor and runtime profile.
+        let source = super::SourceObservation {
+            session: format!("{}:{}", Uuid::new_v4(), target.opened.session),
+            order_revision: None,
+            capability_revision: digest(b"runtime profile"),
+            evidence_procedure: "installed-saved-draft-v1".into(),
+            ..writer.observation.clone()
+        };
+        let visit = super::TypedVisit::Native {
+            editor: target.opened.session.clone(),
+            source: &source,
+        };
+        let saved = visit.observation(target.opened, digest(&edited), true)?;
+        assert_eq!(
+            saved,
+            super::SourceObservation {
+                content_revision: Some(digest(&edited)),
+                evidence_procedure: crate::conversation::INSTALLED_SUBMITTED_READBACK.into(),
+                ..source.clone()
+            }
+        );
+        let mut reopened = target.opened.clone();
+        reopened.session.push_str("-restarted");
+        assert!(visit.observation(&reopened, digest(&edited), true).is_err());
         assert_eq!(
             writer
                 .draft(binding, &writer.observation, &edited)?
@@ -233,6 +258,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
                 .observe_text(&reused, Some(&writer.page), SavedText::Exact(&question))?
                 .expect("saved question above the Writer draft");
             assert!(TypedReadback::after_save(
+                &super::TypedVisit::Stock,
                 EditAction::PresentUser,
                 target.opened,
                 &seal,
@@ -252,8 +278,13 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
                 &mut || Ok(()),
             )?;
             assert_eq!(seal, digest(&saved));
-            let feedback =
-                TypedReadback::after_save(EditAction::PresentFeedback, target.opened, &seal, page)?;
+            let feedback = TypedReadback::after_save(
+                &super::TypedVisit::Stock,
+                EditAction::PresentFeedback,
+                target.opened,
+                &seal,
+                page,
+            )?;
             assert!(matches!(feedback, TypedReadback::Feedback(..)));
             // The fixture has no foreground selection. Only the originally
             // saved page can verify the notice, even if the user navigates.

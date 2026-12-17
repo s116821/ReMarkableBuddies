@@ -122,12 +122,19 @@ impl StockTypedBaseline {
         conversation: Uuid,
         operation: Uuid,
         expected: &SourceObservation,
-        saved: ReaderReplySave,
+        delivery: TypedReplyDelivery,
+        saved: TypedReadback,
+        reply_id: Option<Uuid>,
     ) -> Result<bool> {
-        let Some(page) = saved.baseline else {
-            return Ok(false);
+        let (current, page, feedback) = match saved {
+            TypedReadback::Answer(_, observation, page)
+                if delivery == TypedReplyDelivery::Confirmed =>
+            {
+                (observation, page, false)
+            }
+            TypedReadback::Feedback(_, observation, page) => (observation, page, true),
+            _ => return Ok(false),
         };
-        let current = saved.observation;
         if current.document != expected.document
             || current.page != expected.page
             || current.session != expected.session
@@ -151,12 +158,19 @@ impl StockTypedBaseline {
             })
             .max_by_key(|turn| turn.sequence);
         if !latest.is_some_and(|turn| {
-            turn.exchange == operation
-                && turn.role == Role::Assistant
-                && turn.outcome == Outcome::Completed
-                && turn
-                    .completion
-                    .is_some_and(|e| e.native_operation == operation && e.observation == current)
+            if turn.exchange != operation {
+                return false;
+            }
+            // A verified notice is itself editable. A shown Writer draft
+            // remains Generated until the user chooses to save it.
+            feedback
+                || (turn.role == Role::Assistant
+                    && Some(turn.id) == reply_id
+                    && ((turn.mode == Mode::Writer && turn.outcome == Outcome::Generated)
+                        || (turn.outcome == Outcome::Completed
+                            && turn.completion.is_some_and(|e| {
+                                e.native_operation == operation && e.observation == current
+                            }))))
         }) {
             return Ok(false);
         }
