@@ -57,7 +57,7 @@ pub fn answer_with_preference(
         images,
         memory,
         preference,
-        (None, None),
+        (None, AnswerTarget::Ascii),
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -82,7 +82,7 @@ pub(crate) fn answer_with_selected_view(
         images,
         Some(memory),
         preference,
-        (None, None),
+        (None, AnswerTarget::Ascii),
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -90,6 +90,13 @@ pub(crate) fn answer_with_selected_view(
 
 type AnswerExecution<'a> =
     dyn FnMut(&mut dyn LLMEngine, &mut dyn FnMut() -> Result<()>) -> Result<String> + 'a;
+
+#[derive(PartialEq, Eq)]
+pub(crate) enum AnswerTarget {
+    Ascii,
+    /// Saves the complete reply before reporting any keyboard limitation.
+    StockNotebook,
+}
 
 /// The selected resident receiver owns the joined submission for this payload.
 /// An already interpreted question can be answered from its source alone.
@@ -101,7 +108,7 @@ pub(crate) fn answer_with_resident_handoff(
     images: &[String],
     memory: Option<&QueryResult>,
     preference: &crate::config::PersonalizationSnapshot,
-    history_and_style: (Option<&str>, Option<&str>),
+    history_and_target: (Option<&str>, AnswerTarget),
     progress: &mut dyn FnMut() -> Result<()>,
     execute: &mut AnswerExecution<'_>,
 ) -> Result<String> {
@@ -115,7 +122,7 @@ pub(crate) fn answer_with_resident_handoff(
         images,
         memory,
         Some(preference),
-        history_and_style,
+        history_and_target,
         progress,
         execute,
     )
@@ -141,10 +148,7 @@ pub(crate) fn answer_from_saved_notebook(
         images,
         memory,
         Some(preference),
-        (
-            prior_history,
-            Some(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE),
-        ),
+        (prior_history, AnswerTarget::StockNotebook),
         progress,
         &mut |model, progress| model.execute_with_progress(progress),
     )
@@ -168,7 +172,7 @@ fn answer_payload(
     images: &[String],
     memory: Option<&QueryResult>,
     preference: Option<&crate::config::PersonalizationSnapshot>,
-    (prior_history, style): (Option<&str>, Option<&str>),
+    (prior_history, target): (Option<&str>, AnswerTarget),
     progress: &mut dyn FnMut() -> Result<()>,
     execute: &mut AnswerExecution<'_>,
 ) -> Result<String> {
@@ -206,8 +210,9 @@ fn answer_payload(
     progress()?;
     model.clear_content();
     model.add_text_content(ANSWER_POLICY);
-    if let Some(style) = style {
-        model.add_text_content(style);
+    let stock = target == AnswerTarget::StockNotebook;
+    if stock {
+        model.add_text_content(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE);
     }
     model.add_text_content(&format!(
         "CURRENT_REQUEST: {}",
@@ -245,7 +250,7 @@ fn answer_payload(
     ensure!(
         !answer.is_empty()
             && answer.len() <= 16_384
-            && answer.is_ascii()
+            && (stock || answer.is_ascii())
             && !answer.eq_ignore_ascii_case("NONE")
             && !answer
                 .chars()

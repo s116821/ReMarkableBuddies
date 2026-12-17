@@ -1073,10 +1073,7 @@ fn compose_answer<M: LLMEngine>(
             images,
             usable,
             preference,
-            (
-                history,
-                Some(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE),
-            ),
+            (history, crate::memory::context::AnswerTarget::StockNotebook),
             &mut || {
                 attempt.model_progress()?;
                 progress()

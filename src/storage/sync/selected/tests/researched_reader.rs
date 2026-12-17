@@ -582,7 +582,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             && !foreign
             && matches!(
                 (recognition, answer),
-                (Answer::Valid, Answer::Valid | Answer::Long)
+                (Answer::Valid, Answer::Valid | Answer::Long | Answer::Math)
             );
         let settle_reused = stage_reused && matches!(answer, Answer::Valid);
         let document = setup.f.document;
@@ -654,12 +654,12 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             recognized.then_some("What is the alpha acceleration convention?")
         );
         let failure = match if recognized { answer } else { recognition } {
-            Answer::Valid | Answer::Long => None,
+            Answer::Valid | Answer::Long | Answer::Math => None,
             Answer::Refused => Some((
                 AttemptReason::ProviderFailure,
                 "The response service could not complete this request.",
             )),
-            Answer::Invalid(_) | Answer::Math => Some((
+            Answer::Invalid(_) => Some((
                 AttemptReason::RequestFailed,
                 "This request could not be completed.",
             )),
@@ -718,6 +718,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             }
             let expected = match answer {
                 Answer::Long => "a".repeat(513),
+                Answer::Math => "2 × 3 = 6.".into(),
                 _ => "Use the alpha convention.".into(),
             };
             assert!(reply
@@ -769,7 +770,7 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
             if let Some(error) = self.plain_failure.take() {
                 return Err(error);
             }
-            Ok("ANSWER: From the saved notebook.".into())
+            Ok("ANSWER: 24 ÷ 6 = 4".into())
         }
         fn execute_with_deadline(
             &mut self,
@@ -986,7 +987,7 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
             None,
             &mut || Ok(()),
         )?;
-        assert_eq!(answer, "From the saved notebook.");
+        assert_eq!(answer, "24 ÷ 6 = 4");
         assert_eq!(model.submissions, 1);
     }
     const PRIVATE_DETAIL: &str = "private fixture transport detail";
