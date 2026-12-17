@@ -5934,6 +5934,11 @@ fn check_ordinary_submissions(
             if readback == SavedReadback::WithUnsentDraft {
                 use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
+                // No new touch gesture or retained source capture is needed for a reply.
+                let idle = workflow.resident_source.as_ref().unwrap();
+                assert!(idle.input.is_none() && idle.captured_source.is_none());
+                assert!(idle.native_reply_identity().is_some());
+
                 // End the original service lifetime before simulating restart.
                 drop((live, workflow, dispatch, ledger, store));
                 let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
@@ -5966,16 +5971,34 @@ fn check_ordinary_submissions(
                 let mut visit = current.clone();
                 visit.visit = "reopened-editor".into();
                 visit.evidence_procedure = "installed-saved-draft-v1".into();
+                assert!(StockTypedBaseline::native_draft(
+                    &reopened,
+                    visit.document,
+                    ConversationId::new_v4(),
+                    || panic!("an unbound page must not be read"),
+                )?
+                .is_none());
                 assert_eq!(
-                    StockTypedBaseline::native_draft(&reopened, &visit, &bytes)?.as_deref(),
-                    Some(UNSENT_READER_DRAFT),
+                    StockTypedBaseline::native_draft(
+                        &reopened,
+                        visit.document,
+                        visit.page,
+                        || Ok((visit.clone(), bytes.clone())),
+                    )?,
+                    Some((visit.clone(), UNSENT_READER_DRAFT.to_owned())),
                 );
                 let changed = staged_question_scene(
                     &scene.borrow().last().unwrap().replace("Four.", "Five."),
                 );
                 let mut stale = visit.clone();
                 stale.content_revision = Some(crate::storage::digest(&changed));
-                assert!(StockTypedBaseline::native_draft(&reopened, &stale, &changed)?.is_none());
+                assert!(StockTypedBaseline::native_draft(
+                    &reopened,
+                    stale.document,
+                    stale.page,
+                    || Ok((stale.clone(), changed.clone())),
+                )?
+                .is_none());
                 let operation = ConversationId::new_v4();
                 assert!(StockTypedBaseline::submit_native(
                     &reopened,

@@ -174,7 +174,10 @@ impl RequestInput {
     #[cfg(feature = "development-resident-bootstrap")]
     pub(crate) fn bind_owned_keyboard(&mut self, path: &Path) -> Result<()> {
         self.require_quiet()?;
-        let mut next = InputObserver::new(self.corner.clone(), Some(path))?;
+        let mut next = InputObserver::new(self.corner.clone(), Some(path)).inspect_err(|_| {
+            self.record_interruption(Interruption::InputLost);
+            self.lost = true;
+        })?;
         self.require_quiet()?;
         let events = match next.poll_request() {
             Ok(events) => events,
@@ -250,7 +253,7 @@ impl RequestInput {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn integrity_lost(&self) -> bool {
+    pub(crate) fn integrity_lost(&self) -> bool {
         self.lost
     }
 
