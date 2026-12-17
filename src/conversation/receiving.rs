@@ -1024,6 +1024,8 @@ impl Ledger {
         records: Vec<Record>,
         media: &[crate::storage::ObjectRef],
     ) -> Result<FrozenRequestContext> {
+        // A typed turn reuses the selected history's original attachments.
+        let keep_media = matches!(source, RequestSource::NoDocument);
         let context = ContextBudget {
             max_text_bytes: 24 * 1024,
             max_turns: 7,
@@ -1046,7 +1048,7 @@ impl Ledger {
             |text| Ok(text.len()),
             records,
             "selected-historical",
-            false,
+            keep_media,
             false,
             Some(binding),
             |reference| {

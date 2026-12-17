@@ -189,7 +189,38 @@ pub(crate) fn follow_up(
     )>,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<FollowupAnswer> {
-    let source_view = bound_page.unwrap_or(context);
+    let (payload, images) =
+        followup_payload(ledger, context, bound_page.unwrap_or(context), request)?;
+    progress()?;
+    let snapshot = memory
+        .map(|(provider, document, now)| {
+            crate::memory::receiving::OrdinarySnapshot::query(
+                provider,
+                ledger.store(),
+                request,
+                document,
+                now,
+            )
+        })
+        .transpose()?;
+    let memory_part = snapshot.as_ref().and_then(|snapshot| snapshot.part());
+    send_followup(
+        engine,
+        (payload, images),
+        preference,
+        (route_composer, reader_enabled),
+        memory_part,
+        progress,
+        |engine, progress| engine.execute_with_progress(progress),
+    )
+}
+
+pub(crate) fn followup_payload(
+    ledger: &crate::conversation::Ledger,
+    context: &crate::conversation::ContextView,
+    source_view: &crate::conversation::ContextView,
+    request: &str,
+) -> Result<(String, super::images::Images)> {
     let images = super::images::resolve(ledger, source_view)?;
     let mut payload = serde_json::json!({
         "request":request,
@@ -206,19 +237,20 @@ pub(crate) fn follow_up(
         payload["targets"] = serde_json::to_value(&source_view.targets)?;
     }
     let payload = super::encoded(&payload, 96 * 1024)?;
-    progress()?;
-    let snapshot = memory
-        .map(|(provider, document, now)| {
-            crate::memory::receiving::OrdinarySnapshot::query(
-                provider,
-                ledger.store(),
-                request,
-                document,
-                now,
-            )
-        })
-        .transpose()?;
-    let memory_part = snapshot.as_ref().and_then(|snapshot| snapshot.part());
+    Ok((payload, images))
+}
+
+/// Keep typed instructions and response validation identical across stores.
+/// The caller owns the actual provider handoff and its selection checks.
+pub(crate) fn send_followup(
+    engine: &mut dyn LLMEngine,
+    (payload, images): (String, super::images::Images),
+    preference: &crate::config::PersonalizationSnapshot,
+    (route_composer, reader_enabled): (bool, bool),
+    memory_part: Option<&str>,
+    progress: &mut dyn FnMut() -> Result<()>,
+    send: impl FnOnce(&mut dyn LLMEngine, &mut dyn FnMut() -> Result<()>) -> Result<String>,
+) -> Result<FollowupAnswer> {
     if let Some(part) = memory_part {
         super::encoded(&(payload.as_str(), part), 96 * 1024)?;
     }
@@ -257,7 +289,7 @@ pub(crate) fn follow_up(
         owned.0.add_image_content(&image);
     }
     let mut progress_failed = false;
-    let response = owned.0.execute_with_progress(&mut || {
+    let response = send(owned.0, &mut || {
         let checked = progress();
         progress_failed |= checked.is_err();
         checked
@@ -283,6 +315,7 @@ pub(crate) fn follow_up(
     );
     Ok(answer)
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Output {

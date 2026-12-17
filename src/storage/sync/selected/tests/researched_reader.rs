@@ -483,6 +483,22 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             progress()?;
             handoff(&mut || {
                 self.submissions += 1;
+                if self.submissions == 3 && matches!(self.answer, Answer::Division) {
+                    let payload = self
+                        .parts
+                        .iter()
+                        .filter_map(|part| serde_json::from_str::<Value>(part).ok())
+                        .find(|value| value.get("request").is_some())
+                        .context("missing follow-up payload")?;
+                    assert_eq!(payload["request"], "double that");
+                    let history = payload["history"].as_array().context("missing history")?;
+                    assert_eq!(history.len(), 2);
+                    assert_eq!(history[0]["text"], "24 / 6");
+                    assert_eq!(history[1]["text"], "4");
+                    assert!(self.images > 0);
+                    assert!(!payload["historical_images"].as_array().unwrap().is_empty());
+                    return Ok(());
+                }
                 assert_eq!(self.images, 4);
                 assert_eq!(
                     self.parts
@@ -509,6 +525,9 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 }
                 Ok(())
             })?;
+            if self.submissions == 3 && matches!(self.answer, Answer::Division) {
+                return Ok("8".into());
+            }
             match self.submissions {
                 1 => match self.recognition {
                     Answer::Valid => Ok("QUESTION: What is the alpha acceleration convention?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
@@ -761,7 +780,28 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     &receipt,
                     user,
                     reply,
+                    &mut model,
                 )?;
+                assert_eq!(model.submissions, 3);
+                let current = SelectedDomainProjection::from_snapshot(&setup.snapshot())?
+                    .inspect(conversation)?;
+                let new_turns: Vec<_> = current
+                    .iter()
+                    .filter_map(|record| match record {
+                        Record::Turn(turn) if turn.sequence > reply.sequence => Some(turn),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(new_turns.len(), 2);
+                assert!(new_turns.iter().any(|turn| turn.role == Role::Assistant
+                    && turn.outcome == Outcome::Completed
+                    && turn.text.as_deref() == Some("8")
+                    && turn
+                        .completion
+                        .as_ref()
+                        .is_some_and(
+                            |completion| completion.observation.page == receipt.observed_page
+                        )));
             }
             if stage_reused && !settle_reused {
                 assert!(reply.completion.is_none());
