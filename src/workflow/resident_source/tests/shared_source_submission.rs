@@ -2697,9 +2697,9 @@ enum SubmissionFailure {
     StockAdjacentPage {
         reject_after_visit: bool,
     },
-    NativeInsertWithOrdinaryNeighbor {
-        typed: bool,
-    },
+    InsertBeforeInk,
+    InsertBeforeText,
+    BlankStartBeforeText,
     InterruptBeforeBinding {
         edited: bool,
     },
@@ -3162,23 +3162,25 @@ fn installed_reader_reopens_a_verified_conversation_after_an_adapter_update() ->
 #[test]
 fn installed_reader_stock_adjacent_navigation_requires_a_binding_and_waits_for_selection(
 ) -> Result<()> {
+    use SubmissionFailure::{BlankStartBeforeText, InsertBeforeInk, InsertBeforeText};
     let swipe_only =
         |reject_after_visit| SubmissionFailure::StockAdjacentPage { reject_after_visit };
     check_ordinary_submissions(
         [
-            (true, swipe_only(false)),
-            (false, swipe_only(false)),
-            (true, swipe_only(true)),
+            (None, Submission::Reader, true, swipe_only(false)),
+            (None, Submission::Reader, false, swipe_only(false)),
+            (None, Submission::Reader, true, swipe_only(true)),
+            (None, Submission::Reader, false, InsertBeforeInk),
+            (None, Submission::Reader, false, InsertBeforeText),
+            (None, Submission::Reader, false, BlankStartBeforeText),
             (
+                Some(Mode::Writer),
+                Submission::CurrentPage,
                 false,
-                SubmissionFailure::NativeInsertWithOrdinaryNeighbor { typed: false },
-            ),
-            (
-                false,
-                SubmissionFailure::NativeInsertWithOrdinaryNeighbor { typed: true },
+                InsertBeforeText,
             ),
         ]
-        .map(|(reuse, case)| (None, Submission::Reader, reuse, false, Some(case), None)),
+        .map(|(mode, input, reuse, case)| (mode, input, reuse, false, Some(case), None)),
         false,
         None,
     )
@@ -3620,7 +3622,9 @@ fn check_ordinary_submissions(
     edit_preference: bool,
     saved_readback: Option<SavedReadback>,
 ) -> Result<()> {
-    use SubmissionFailure::{Provider, SourceReadback};
+    use SubmissionFailure::{
+        BlankStartBeforeText, InsertBeforeInk, InsertBeforeText, Provider, SourceReadback,
+    };
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
         let reopens_replacement = matches!(
             failure,
@@ -3680,27 +3684,29 @@ fn check_ordinary_submissions(
         let reader_enabled = only_mode != Some(Mode::Writer);
         let writer_enabled = only_mode != Some(Mode::Reader);
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
-        let notebook_heading = match failure {
-            Some(SubmissionFailure::NotebookHeading(heading)) => Some(heading),
-            Some(
-                SubmissionFailure::StockAssignedPage { .. }
-                | SubmissionFailure::NativeInsertWithOrdinaryNeighbor { .. },
-            ) => Some(NotebookHeading::SavedInk),
-            _ => None,
+        let blank_start = matches!(failure, Some(BlankStartBeforeText));
+        let original_ink: &[u8] = if blank_start {
+            EMPTY_FIRST_SCENE
+        } else {
+            include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm")
         };
-        let original_ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
         let neighbor_scene = match failure {
-            Some(SubmissionFailure::NativeInsertWithOrdinaryNeighbor { typed }) => Some(if typed {
-                // An ordinary page can contain even the exact old heading.
+            // An ordinary page can contain even the exact old heading.
+            Some(InsertBeforeText | BlankStartBeforeText) => Some(
                 include_bytes!("../../../../tests/fixtures/native-history/tagged-deleted.rm")
-                    .as_slice()
-            } else {
-                // Identical ink on two different page IDs.
-                original_ink.as_slice()
-            }),
+                    .as_slice(),
+            ),
+            // Identical ink on two different page IDs.
+            Some(InsertBeforeInk) => Some(original_ink),
             _ => None,
         };
         let insert_before_neighbor = neighbor_scene.is_some();
+        let notebook_heading = match failure {
+            Some(SubmissionFailure::NotebookHeading(heading)) => Some(heading),
+            Some(SubmissionFailure::StockAssignedPage { .. }) => Some(NotebookHeading::SavedInk),
+            _ if insert_before_neighbor => Some(NotebookHeading::SavedInk),
+            _ => None,
+        };
         let stock_adjacent = upgraded_binding.is_some()
             || insert_before_neighbor
             || matches!(failure, Some(SubmissionFailure::StockAdjacentPage { .. }));
@@ -3806,16 +3812,22 @@ fn check_ordinary_submissions(
                 let root = base.join("stock-source");
                 test_unwritten_notebook_revision(&root, &source_facts)?;
                 let ink = original_ink;
-                let mut capture = render_saved_blank_page_rows(ink, 1872)?;
-                if matches!(heading, NotebookHeading::SavedInk) {
+                let mut capture = if blank_start {
+                    image::RgbaImage::from_pixel(1404, 1872, image::Rgba([255; 4]))
+                } else {
+                    render_saved_blank_page_rows(ink, 1872)?
+                };
+                if !blank_start && matches!(heading, NotebookHeading::SavedInk) {
                     let clipped = render_saved_blank_page_rows(ink, 331)?;
                     assert!(
                         capture.rows().take(331).flatten().eq(clipped.pixels()),
                         "the clipped raster must preserve the full-page pixels and comparison margin"
                     );
                 }
-                assert!((110..330)
-                    .any(|y| { (200..1240).any(|x| capture.get_pixel(x, y).0[..3] != [255; 3]) }));
+                assert_eq!(
+                    (110..330).any(|y| (200..1240).any(|x| capture.get_pixel(x, y).0[..3] != [255; 3])),
+                    !blank_start
+                );
                 if matches!(heading, NotebookHeading::UnsavedOverlay) {
                     for y in 145..185 {
                         for x in 850..1000 {
@@ -3828,7 +3840,7 @@ fn check_ordinary_submissions(
                         include_bytes!("../../../../tests/fixtures/native-history/applied.rm")
                             .as_slice()
                     }
-                    _ => ink.as_slice(),
+                    _ => ink,
                 };
                 std::fs::write(
                     root.join(document.to_string()).join(format!("{page}.rm")),
@@ -4293,7 +4305,13 @@ fn check_ordinary_submissions(
                 (0..1
                     + usize::from(after_oversized.is_some() || scene.is_some())
                     + usize::from(resume_unwritten))
-                    .map(|_| released(Instant::now()))
+                    .map(|_| {
+                        let mut input = released(Instant::now());
+                        if blank_start {
+                            input.gesture = ResidentGesture::BlankStart;
+                        }
+                        input
+                    })
                     .collect(),
             )
             .with_test_output(Box::new(backend)),
@@ -5092,15 +5110,8 @@ fn check_ordinary_submissions(
             .context("source classification absent")?;
         if let Some(neighbor) = neighbor_scene {
             assert_ne!(opened, buddy);
-            let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
-                ledger.inspect_page_association(conversation, document, opened)?
-            else {
-                anyhow::bail!("newly inserted page has no binding");
-            };
-            assert_eq!(binding.receipt().expected_order, [page, buddy]);
-            assert_eq!(binding.receipt().observed_order, [page, opened, buddy]);
             let originals = base.join("stock-source").join(document.to_string());
-            for (original, expected) in [(page, original_ink.as_slice()), (buddy, neighbor)] {
+            for (original, expected) in [(page, original_ink), (buddy, neighbor)] {
                 let saved = std::fs::read(originals.join(format!("{original}.rm")))?;
                 assert_eq!(saved.as_slice(), expected);
             }
@@ -5109,6 +5120,25 @@ fn check_ordinary_submissions(
                 page: Uuid::parse(&opened.to_string()).unwrap(),
             };
             assert_eq!(rendered_pages.borrow().as_slice(), &[target]);
+            if blank_start {
+                let attempts = super::super::super::resident_client::attempts(&store)?;
+                assert!(matches!(&attempts[0].reply,
+                    Some(Reply::InsertionObserved { target: observed, after_order })
+                    if *observed == target && after_order.as_slice() == [source_key, target.page, buddy_key]
+                ));
+                assert_eq!(steps.get(), 0);
+                assert_eq!(written.borrow().as_slice(), &[""]);
+                drop((service, ledger, store));
+                std::fs::remove_dir_all(base)?;
+                continue;
+            }
+            let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                ledger.inspect_page_association(conversation, document, opened)?
+            else {
+                anyhow::bail!("newly inserted page has no binding");
+            };
+            assert_eq!(binding.receipt().expected_order, [page, buddy]);
+            assert_eq!(binding.receipt().observed_order, [page, opened, buddy]);
         }
         let records = ledger.inspect(conversation, false)?;
         let stored_answer = if restored_actor.is_some() {
