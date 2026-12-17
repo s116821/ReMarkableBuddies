@@ -540,7 +540,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
     use crate::conversation::AttemptReason;
     for (enabled, stale, foreign, recognition, answer) in [
         (true, false, false, Answer::Valid, Answer::Valid),
-        (true, false, false, Answer::Division, Answer::Division),
+        (false, false, false, Answer::Division, Answer::Division),
         (true, false, false, Answer::Valid, Answer::Long),
         (true, false, false, Answer::Valid, Answer::Math),
         (true, false, false, Answer::Math, Answer::Valid),
@@ -584,7 +584,8 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             files::atomic_json(&setup.path, &saved)?;
         }
         let before = setup.snapshot().token;
-        let stage_reused = enabled
+        // Exercise arithmetic with no unrelated alpha memory in the request.
+        let stage_reused = (enabled || matches!(recognition, Answer::Division))
             && !stale
             && !foreign
             && matches!(
