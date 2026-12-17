@@ -644,27 +644,34 @@ fn answer<M: LLMEngine>(
             let failure = attempt
                 .selected_first_answer()?
                 .retain_first_request_failure(&opened.binding, AttemptReason::UnclearRequest)?;
-            return present_failure(
+            return present_feedback(
                 workflow,
                 target,
                 (input, heading),
                 &attempt,
                 &opened.binding,
-                &failure,
+                Feedback::Failed(&failure),
             );
         }
         StockRecognition::Failed(failure) => {
-            return present_failure(
+            return present_feedback(
                 workflow,
                 target,
                 (input, heading),
                 &attempt,
                 &opened.binding,
-                &failure,
+                Feedback::Failed(&failure),
             );
         }
     };
+    // Only a known refusal before question input can use the original scene.
+    let notice = target.and_then(|target| {
+        stock_question_notice(target.inserted && heading.is_none(), &reading.question)
+    });
     let staged = target.and_then(|target| {
+        if notice.is_some() {
+            return None;
+        }
         (|| {
             if let Some(Ok(output)) = heading.as_mut() {
                 confirm_stock(target.notebook, target.opened, input)?;
@@ -702,11 +709,12 @@ fn answer<M: LLMEngine>(
         ),
         provider,
         |text| {
-            staged
-                .as_ref()
-                .map(|(output, _)| output)
-                .or_else(|| heading.as_ref().and_then(|heading| heading.as_ref().ok()))
-                .is_some_and(|output| output.keyboard.supports_text(text))
+            notice.is_none()
+                && staged
+                    .as_ref()
+                    .map(|(output, _)| output)
+                    .or_else(|| heading.as_ref().and_then(|heading| heading.as_ref().ok()))
+                    .is_some_and(|output| output.keyboard.supports_text(text))
         },
         &mut || {
             workflow.check_request_progress()?;
@@ -716,6 +724,20 @@ fn answer<M: LLMEngine>(
     let Some(target) = target else {
         return Ok(());
     };
+    if let Some(text) = notice {
+        let feedback = match &answer {
+            StockAnswer::Generated { .. } => Feedback::Saved(text),
+            StockAnswer::Failed(failure) => Feedback::Failed(failure),
+        };
+        return present_feedback(
+            workflow,
+            Some(target),
+            (input, heading),
+            &attempt,
+            &opened.binding,
+            feedback,
+        );
+    }
     if let Some((mut output, prefix)) = staged {
         let display = match answer {
             StockAnswer::Generated { tail, notice } => finish_page(
@@ -795,13 +817,13 @@ fn answer<M: LLMEngine>(
                     (&tail, notice),
                 )
             })(),
-            StockAnswer::Failed(failed) => present_failure(
+            StockAnswer::Failed(failed) => present_feedback(
                 workflow,
                 Some(target),
                 (input, Some(heading)),
                 &attempt,
                 &opened.binding,
-                &failed,
+                Feedback::Failed(&failed),
             ),
         };
         if let Err(error) = display {
@@ -918,43 +940,70 @@ fn recognize_for_display<M: LLMEngine>(
     }
 }
 
-fn present_failure(
+enum Feedback<'a> {
+    Failed(&'a FailureReply),
+    Saved(String),
+}
+
+fn present_feedback(
     workflow: &mut Workflow,
     target: Option<&StockOutputTarget<'_>>,
     (input, heading): (&mut RequestInput, EarlyStockHeading),
     attempt: &Attempt,
     binding: &SelectedBindingCandidate,
-    failed: &FailureReply,
+    feedback: Feedback<'_>,
 ) -> Result<()> {
     let Some(target) = target else {
         return Ok(());
     };
-    let message = crate::conversation_feedback::describe_reason(&failed.reason, false).2;
-    let text = failed.question.as_deref().map_or_else(
-        || format!("A: {message}\n"),
-        |question| format_exchange(question, message),
-    );
     let display = (|| -> Result<()> {
+        use crate::workflow::resident_source::SelectedFirstOutputTarget;
         confirm_stock(target.notebook, target.opened, input)?;
         let previous = target.previous()?;
+        let selected = attempt.selected_first_answer()?;
         if target.inserted {
             ensure!(
                 previous.is_none()
                     && revision(target.baseline) == binding.receipt().persisted_revision,
-                "selected stock failure destination changed"
+                "selected stock feedback destination changed"
             );
+            SelectedFirstOutputTarget::for_stock(binding, target.opened)?;
         } else {
+            let local = match &feedback {
+                Feedback::Failed(failed) => failed.locally_owned_binding,
+                Feedback::Saved(_) => {
+                    binding.binding_actor()
+                        == selected.first_output_admission()?.1.writer_store().actor_id
+                }
+            };
             ensure!(
-                failed.locally_owned_binding && previous.is_some(),
-                "selected stock failure lacks its original owned destination or heading"
+                local && previous.is_some(),
+                "selected stock feedback lacks its original owned destination or heading"
             );
-            crate::workflow::resident_source::SelectedFirstOutputTarget::for_reused_stock(
+            SelectedFirstOutputTarget::for_reused_stock(
                 binding,
                 target.opened,
                 &target.revision().context("selected reused scene absent")?,
             )?;
         }
-        let deadline = attempt.selected_first_answer()?.output_deadline()?;
+        let text = match &feedback {
+            Feedback::Saved(text) => text.clone(),
+            Feedback::Failed(failed) => {
+                let message =
+                    crate::conversation_feedback::describe_reason(&failed.reason, false).2;
+                failed
+                    .question
+                    .as_deref()
+                    .map(|question| format_exchange(question, message))
+                    .filter(|exchange| {
+                        let page = stock_page_text(target.inserted && heading.is_none(), exchange);
+                        page.chars().count() <= KEYBOARD_MAX_CHARACTERS
+                            && Keyboard::rm2_maps_text(&page)
+                    })
+                    .unwrap_or_else(|| format!("A: {message}\n"))
+            }
+        };
+        let deadline = selected.output_deadline()?;
         let (mut output, text, before) = StockWrite::prepare_result(
             target,
             workflow,
@@ -964,7 +1013,10 @@ fn present_failure(
             ResidentOutputText::Plain(&text),
             deadline,
         )?;
-        let pin = pin_stock_failure(attempt, failed)?;
+        let pin = match feedback {
+            Feedback::Failed(failed) => pin_stock_failure(attempt, failed)?,
+            Feedback::Saved(_) => selected.pin_stock_answer_notice()?,
+        };
         confirm_stock(target.notebook, target.opened, input)?;
         output.write(workflow, target, input, &text, before.as_deref())?;
         drop(pin);
@@ -976,7 +1028,7 @@ fn present_failure(
         Ok(())
     })();
     if let Err(error) = display {
-        log::info!("Selected stock failure retained without confirmed page output: {error:#}");
+        log::info!("Selected stock feedback retained without confirmed page output: {error:#}");
     }
     Ok(())
 }
@@ -1418,7 +1470,8 @@ pub(crate) fn run_selected_stock_fixture(
             return Ok(());
         }
     };
-    if stage_reused {
+    let notice = stock_question_notice(false, &reading.question);
+    if stage_reused && notice.is_none() {
         use crate::workflow::resident_source::SelectedFirstOutputTarget;
         let display = SelectedFirstOutputTarget::for_reused_stock(
             &binding,
@@ -1443,11 +1496,24 @@ pub(crate) fn run_selected_stock_fixture(
         &images,
         (source.document, &preference, None),
         provider.as_deref(),
-        |tail| stage_reused && tail.is_ascii(),
+        |tail| stage_reused && notice.is_none() && tail.is_ascii(),
         &mut || Ok(()),
     )
     .context("generate stock fixture answer")?;
     if stage_reused {
+        if let Some(text) = notice {
+            assert!(matches!(
+                answer,
+                StockAnswer::Generated { notice: true, .. }
+            ));
+            assert_eq!(
+                text,
+                format!(
+                    "A: {}\n",
+                    crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+                )
+            );
+        }
         if let StockAnswer::Generated { tail, notice: true } = &answer {
             assert_eq!(
                 *tail,
