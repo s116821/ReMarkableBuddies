@@ -61,7 +61,7 @@ impl SelectedSubmission<true> {
 impl SelectedSubmission<false> {
     /// A data view only. The model and output paths still own their effect checks.
     pub(crate) fn context(
-        self,
+        &self,
         reader: &SelectedAdmission,
         policy: &ReaderPreferences,
         binding: &SelectedBindingCandidate,

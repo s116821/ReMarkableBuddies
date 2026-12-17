@@ -68,15 +68,6 @@ impl SharedStockReader {
             previous,
         })
     }
-
-    fn check_clear(&self, cleared: &SourceObservation, scene: &[u8]) -> Result<()> {
-        let page = checked_scene(self.submitted.visit(), cleared, scene)?;
-        ensure!(
-            page == self.previous,
-            "Shared Reader clear changed the conversation"
-        );
-        Ok(())
-    }
 }
 
 fn bound_page(
@@ -178,13 +169,17 @@ impl Workflow {
     }
 
     /// Consume the original submission once the editor has restored the page.
+    /// A stale read leaves the original pending for the matching clear event.
     /// This prepares context only and does not send a request to the provider.
     pub fn prepare_shared_stock_reader(
         &self,
-        submission: SharedStockReader,
+        pending: &mut Option<SharedStockReader>,
         cleared: &SourceObservation,
         cleared_scene: &[u8],
     ) -> Result<FrozenRequestContext> {
+        let submission = pending
+            .as_ref()
+            .context("No pending shared Reader submission")?;
         let current = self
             .selected
             .as_ref()
@@ -194,10 +189,17 @@ impl Workflow {
             Arc::ptr_eq(&submission.reader, &current),
             "Shared service changed after submission"
         );
-        submission.check_clear(cleared, cleared_scene)?;
-        submission
-            .submitted
-            .context(&current, &submission.policy, &submission.binding)
+        let page = checked_scene(submission.submitted.visit(), cleared, cleared_scene)?;
+        ensure!(
+            page == submission.previous,
+            "Shared Reader clear changed the conversation"
+        );
+        let context =
+            submission
+                .submitted
+                .context(&current, &submission.policy, &submission.binding)?;
+        *pending = None;
+        Ok(context)
     }
 
     /// Retain a deliberate editor Save before the editor clears its input.
@@ -357,12 +359,21 @@ impl SharedStockReader {
         let submitted = submission.user().clone();
         assert_eq!(submitted.text.as_deref(), Some("double that"));
         assert!(submitted.sources.is_empty());
-        assert!(submission.check_clear(&observation, &edited).is_err());
+        let mut pending = Some(submission);
+        assert!(workflow
+            .prepare_shared_stock_reader(&mut pending, &observation, &edited)
+            .is_err());
         observation.content_revision = Some(digest(&baseline));
         let mut other = observation.clone();
         other.page = Uuid::new_v4();
-        assert!(submission.check_clear(&other, &baseline).is_err());
-        let request = workflow.prepare_shared_stock_reader(submission, &observation, &baseline)?;
+        assert!(workflow
+            .prepare_shared_stock_reader(&mut pending, &other, &baseline)
+            .is_err());
+        let request =
+            workflow.prepare_shared_stock_reader(&mut pending, &observation, &baseline)?;
+        assert!(workflow
+            .prepare_shared_stock_reader(&mut pending, &observation, &baseline)
+            .is_err());
         assert_eq!(request.request(), &submitted);
         let [question, answer] = request.history() else {
             anyhow::bail!("Expected exactly the first exchange in prior history")
