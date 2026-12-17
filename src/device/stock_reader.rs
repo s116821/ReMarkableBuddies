@@ -598,7 +598,7 @@ impl Notebook {
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
-        self.open_observed(
+        self.open_admitted(
             source,
             input,
             data,
@@ -638,28 +638,6 @@ impl Notebook {
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_admitted(
-        &self,
-        captured: &CapturedSource,
-        input: RequestInput,
-        data: &Path,
-        (target, after_deleted): (Option<SdkUuid>, Option<Uuid>),
-        deadline: Instant,
-        progress: &mut dyn FnMut() -> Result<()>,
-        before_handoff: &mut dyn FnMut(Uuid) -> Result<()>,
-    ) -> Result<(RequestInput, Selection, Option<Uuid>)> {
-        self.open_observed(
-            (&captured.selection, Some(&captured.scene)),
-            input,
-            data,
-            (target, after_deleted),
-            deadline,
-            progress,
-            before_handoff,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_observed(
         &self,
         (source, scene): (&Selection, Option<&[u8]>),
         mut input: RequestInput,
