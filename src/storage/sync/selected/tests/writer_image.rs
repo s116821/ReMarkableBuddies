@@ -1275,7 +1275,7 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
             token,
             document,
             &[source],
-            crate::workflow::StockFirstFixture {
+            crate::workflow::StockFirstFixture::Append {
                 target,
                 confirms_append: true,
                 deleted_page: None,
@@ -1458,7 +1458,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
         token,
         document,
         &[source],
-        crate::workflow::StockFirstFixture {
+        crate::workflow::StockFirstFixture::Append {
             target,
             confirms_append: true,
             deleted_page: None,
@@ -1626,8 +1626,9 @@ fn installed_selected_reader_first_stock_append() -> Result<()> {
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
-fn installed_selected_reader_replaces_only_a_confirmed_deleted_stock_page() -> Result<()> {
-    check_installed_selected_first_page(None, true, true)
+fn installed_selected_reader_replaces_only_a_confirmed_deleted_page() -> Result<()> {
+    check_installed_selected_first_page(None, true, true)?;
+    check_installed_selected_first_page(None, false, true)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1710,7 +1711,7 @@ fn installed_selected_first_reader_retains_the_reply_after_leaving_the_editor() 
 fn check_installed_selected_first_page(
     timing: Option<FirstRecognitionTiming>,
     stock_append: bool,
-    replace_stock: bool,
+    replace_deleted: bool,
 ) -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
 
@@ -1925,10 +1926,10 @@ fn check_installed_selected_first_page(
         }
     }
 
-    if stock_append {
+    if stock_append || replace_deleted {
         for confirms_append in [true, false]
             .into_iter()
-            .filter(|confirms| !replace_stock || *confirms)
+            .filter(|confirms| !replace_deleted || *confirms)
         {
             let SharedReaderFixture {
                 mut store,
@@ -1939,17 +1940,30 @@ fn check_installed_selected_first_page(
                 path,
             } = shared_reader_fixture()?;
             let source = Uuid::new_v4();
-            let target = Uuid::new_v4();
+            let placement = |assigned, deleted_page| match assigned {
+                Some(target) => crate::workflow::StockFirstFixture::Append {
+                    target,
+                    confirms_append,
+                    deleted_page,
+                },
+                None => crate::workflow::StockFirstFixture::Native { deleted_page },
+            };
+            let assigned = stock_append.then(Uuid::new_v4);
             let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-            let selected = std::rc::Rc::new(std::cell::Cell::new(Some(target)));
+            let selected = std::rc::Rc::new(std::cell::Cell::new(assigned));
             let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let accepted = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token;
-            let original_order = [source];
-            let after_order = [source, target];
+            let mut original_order = vec![source];
+            if !stock_append {
+                // Insert before an ordinary page, then repeat with that neighbor intact.
+                original_order.push(Uuid::new_v4());
+            }
+            let after_order;
             let fixtures: &[&[Uuid]] = if confirms_append {
                 &[&original_order]
             } else {
+                after_order = [source, assigned.expect("unconfirmed stock append")];
                 &[&original_order, &after_order]
             };
             for (round, pages) in fixtures.iter().enumerate() {
@@ -1968,11 +1982,7 @@ fn check_installed_selected_first_page(
                     token,
                     document,
                     pages,
-                    crate::workflow::StockFirstFixture {
-                        target,
-                        confirms_append,
-                        deleted_page: None,
-                    },
+                    placement(assigned, None),
                     Some(crate::workflow::FirstAnswerFixture {
                         writes: writes.clone(),
                         saved: Some(saved.clone()),
@@ -1991,7 +2001,7 @@ fn check_installed_selected_first_page(
                     },
                 );
                 if confirms_append {
-                    result.context("selected stock append must open its assigned page")?;
+                    result.context("open the first shared conversation page")?;
                 } else {
                     let error = result.expect_err("unconfirmed stock append was accepted");
                     let expected = if round == 0 {
@@ -2004,11 +2014,15 @@ fn check_installed_selected_first_page(
                 let paths = store.paths.clone();
                 drop(store);
                 store = Arc::new(Store::open(paths)?);
-                assert!(crate::workflow::resident_client::attempts(&store)?.is_empty());
-                assert_eq!(
-                    std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
-                    1
-                );
+                if stock_append {
+                    assert!(crate::workflow::resident_client::attempts(&store)?.is_empty());
+                    assert_eq!(
+                        std::fs::read_dir(store.paths.data.join("stock-notebook-append"))?.count(),
+                        1
+                    );
+                } else {
+                    assert_eq!(crate::workflow::resident_client::attempts(&store)?.len(), 1);
+                }
                 let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
                 if confirms_append {
                     assert_eq!(calls.get(), 2);
@@ -2032,35 +2046,70 @@ fn check_installed_selected_first_page(
                             }
                             _ => None,
                         })
-                        .context("reopened shared stock binding absent")?;
+                        .context("reopened shared binding absent")?;
+                    let target = selected
+                        .get()
+                        .context("model did not observe an open page")?;
+                    let mut expected_order = original_order.clone();
+                    expected_order.insert(1, target);
                     assert_eq!(binding.receipt.expected_order, original_order);
-                    assert_eq!(binding.receipt.observed_order, after_order);
+                    assert_eq!(binding.receipt.observed_order, expected_order);
                     assert_eq!(binding.receipt.observed_page, target);
-                    let key = remarkable_open_sdk::PageKey {
-                        document: remarkable_open_sdk::Uuid::parse(&document.to_string()).unwrap(),
-                        page: remarkable_open_sdk::Uuid::parse(&source.to_string()).unwrap(),
-                    };
-                    let facts =
-                        remarkable_open_sdk::native_adapter::ReaderFacts::new(key, vec![key.page])
+                    let check_journal = |store: &Store,
+                                         deleted,
+                                         operation: Option<Uuid>|
+                     -> Result<()> {
+                        if stock_append {
+                            let key = remarkable_open_sdk::PageKey {
+                                document: remarkable_open_sdk::Uuid::parse(&document.to_string())
+                                    .unwrap(),
+                                page: remarkable_open_sdk::Uuid::parse(&source.to_string())
+                                    .unwrap(),
+                            };
+                            let facts = remarkable_open_sdk::native_adapter::ReaderFacts::new(
+                                key,
+                                vec![key.page],
+                            )
                             .map_err(|error| anyhow::anyhow!("stock fixture facts: {error:?}"))?;
-                    assert_eq!(
-                        crate::device::stock_notebook::retained_operation(
-                            &store.paths.data,
-                            &facts,
-                            None
-                        )?,
-                        Some(Some(binding.receipt.operation))
-                    );
+                            assert_eq!(
+                                crate::device::stock_notebook::retained_operation(
+                                    &store.paths.data,
+                                    &facts,
+                                    deleted
+                                )?,
+                                operation.map(Some)
+                            );
+                        } else {
+                            let attempts = crate::workflow::resident_client::attempts(store)?;
+                            let mut expected = vec![binding.receipt.operation];
+                            if let (Some(_), Some(new)) = (deleted, operation) {
+                                expected.push(new);
+                            }
+                            assert_eq!(attempts.len(), expected.len());
+                            for id in expected {
+                                assert!(attempts.iter().any(|attempt| attempt
+                                    .request
+                                    .frame()
+                                    .operation
+                                    .0
+                                    .as_bytes()
+                                    == id.as_bytes()));
+                            }
+                        }
+                        Ok(())
+                    };
+                    check_journal(&store, None, Some(binding.receipt.operation))?;
                     let records = SelectedDomainProjection::from_snapshot(&snapshot)?
                         .inspect(binding.conversation)?;
                     assert!(records.iter().any(|record| matches!(record, Record::Turn(turn)
                         if turn.role == Role::Assistant
                             && turn.outcome == Outcome::Completed
                             && turn.completion.as_ref().is_some_and(|saved| saved.observation.page == target))));
-                    if replace_stock {
+                    if replace_deleted {
                         let old_conversation = binding.conversation;
                         let original_records = serde_json::to_value(&records)?;
-                        let replacement = Uuid::new_v4();
+                        let next = stock_append.then(Uuid::new_v4);
+                        let new_page = std::rc::Rc::new(std::cell::Cell::new(next));
                         for deleted_page in [None, Some(target)] {
                             let reader =
                                 Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
@@ -2081,11 +2130,7 @@ fn check_installed_selected_first_page(
                                 token,
                                 document,
                                 &original_order,
-                                crate::workflow::StockFirstFixture {
-                                    target: replacement,
-                                    confirms_append: true,
-                                    deleted_page,
-                                },
+                                placement(next, deleted_page),
                                 Some(crate::workflow::FirstAnswerFixture {
                                     writes: writes.clone(),
                                     saved: Some(saved.clone()),
@@ -2094,9 +2139,7 @@ fn check_installed_selected_first_page(
                                 |observation| ReaderModel {
                                     observation,
                                     calls: calls.clone(),
-                                    selected: std::rc::Rc::new(std::cell::Cell::new(Some(
-                                        replacement,
-                                    ))),
+                                    selected: new_page.clone(),
                                     follow_up: false,
                                     replacement: true,
                                     recognition_timing: None,
@@ -2128,16 +2171,11 @@ fn check_installed_selected_first_page(
                                     store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
                                     snapshot.token
                                 );
-                                assert_eq!(
-                                    crate::device::stock_notebook::retained_operation(
-                                        &store.paths.data,
-                                        &facts,
-                                        Some(target)
-                                    )?,
-                                    None
-                                );
+                                check_journal(&store, Some(target), None)?;
                             }
                         }
+                        let replacement = new_page.get().context("replacement was not opened")?;
+                        assert_ne!(replacement, target);
                         let paths = store.paths.clone();
                         drop(store);
                         let store = Store::open(paths)?;
@@ -2150,14 +2188,10 @@ fn check_installed_selected_first_page(
                             panic!("replacement binding absent after reopening");
                         };
                         assert_ne!(new_binding.conversation, old_conversation);
-                        assert_eq!(
-                            crate::device::stock_notebook::retained_operation(
-                                &store.paths.data,
-                                &facts,
-                                Some(target)
-                            )?,
-                            Some(Some(new_binding.receipt.operation))
-                        );
+                        expected_order[1] = replacement;
+                        assert_eq!(new_binding.receipt.expected_order, original_order);
+                        assert_eq!(new_binding.receipt.observed_order, expected_order);
+                        check_journal(&store, Some(target), Some(new_binding.receipt.operation))?;
                         assert_eq!(
                             serde_json::to_value(projection.inspect(old_conversation)?)?,
                             original_records

@@ -4881,10 +4881,15 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(crate) struct StockFirstFixture {
-        pub target: ConversationId,
-        pub confirms_append: bool,
-        pub deleted_page: Option<ConversationId>,
+    pub(crate) enum StockFirstFixture {
+        Append {
+            target: ConversationId,
+            confirms_append: bool,
+            deleted_page: Option<ConversationId>,
+        },
+        Native {
+            deleted_page: Option<ConversationId>,
+        },
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -4944,7 +4949,16 @@ pub(crate) mod tests {
         native.declare_source_order(pages);
         let position = native.successor_position();
         let (observation, _) = native.opened_page_probe();
-        let mode = if stock.is_some() {
+        let (append, deleted_page) = match &stock {
+            Some(StockFirstFixture::Append {
+                target,
+                confirms_append,
+                deleted_page,
+            }) => (Some((*target, *confirms_append)), *deleted_page),
+            Some(StockFirstFixture::Native { deleted_page }) => (None, *deleted_page),
+            None => (None, None),
+        };
+        let mode = if append.is_some() {
             "reconnect-source-handoff-open-first-stock-notebook"
         } else {
             match (pages.len(), confirm_target, has_prior) {
@@ -5004,12 +5018,12 @@ pub(crate) mod tests {
             let scene = stock_root
                 .join(source.page().document.to_string())
                 .join(format!("{}.rm", source.page().page));
-            if let Some(stock) = &stock {
+            if stock.is_some() {
                 super::super::resident_output::development::test_unwritten_notebook_revision(
                     &stock_root,
                     source,
                 )?;
-                if let Some(deleted_page) = stock.deleted_page {
+                if let Some(deleted_page) = deleted_page {
                     let table = stock_root.join(format!("{}.content", source.page().document));
                     let mut saved: serde_json::Value =
                         serde_json::from_slice(&std::fs::read(&table)?)?;
@@ -5027,9 +5041,9 @@ pub(crate) mod tests {
                 std::fs::write(&scene, ink)?;
             }
             let probe = || RecognitionProbe {
-                stock_notebook_page: stock.as_ref().map(|stock| {
-                    let target = Uuid::parse(&stock.target.to_string()).unwrap();
-                    let observed_order = stock.confirms_append.then(|| {
+                stock_notebook_page: append.map(|(target, confirmed)| {
+                    let target = Uuid::parse(&target.to_string()).unwrap();
+                    let observed_order = confirmed.then(|| {
                         let mut order = source.order().to_vec();
                         order.push(target);
                         order
@@ -5065,8 +5079,10 @@ pub(crate) mod tests {
                     )
                     .context("open the selected first conversation")?,
                 };
-            if let Some(stock) = &stock {
+            if stock.is_some() {
                 assert_eq!(std::fs::read(&scene)?.as_slice(), ink);
+            }
+            if let Some((target, _)) = append {
                 let projection = crate::conversation::SelectedDomainProjection::from_snapshot(
                     &store
                         .selected_snapshot(reader.scope(), crate::storage::MAX_ITEMS)?
@@ -5075,7 +5091,7 @@ pub(crate) mod tests {
                 let Some((_, Some(crate::conversation::Record::Binding(binding)))) = projection
                     .head(
                         Namespace::Conversation,
-                        Ledger::binding_id(document, stock.target),
+                        Ledger::binding_id(document, target),
                     )
                 else {
                     anyhow::bail!("stock binding must commit before model work");
