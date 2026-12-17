@@ -31,6 +31,10 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     let firmware = installed["firmware"].as_str().context("package firmware")?;
     let approved = InstalledOutput::expected_firmware(&definition)?;
     assert_eq!(approved, firmware);
+    assert_eq!(
+        definition.vendor().mount(),
+        Path::new("/sys/fs/cgroup/unified")
+    );
     let release = format!("IMG_VERSION=\"{firmware}\"\n");
     let (series, build) = firmware
         .rsplit_once('.')
@@ -70,6 +74,7 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
         RM2_QT_PLATFORM.0
     );
     assert_eq!(definition.layout().adapter, QT_PACKAGE.adapter);
+    assert_eq!(definition.vendor().mount(), Path::new("/sys/fs/cgroup"));
     definition.companion = Some(service::vendor::PROFILE_ID.into());
     assert!(definition.validate_definition().is_err());
     definition.companion = Some(service::vendor::QT_EDITOR_PROFILE_ID.into());
@@ -297,7 +302,7 @@ fn loaded_trigger_mode_mismatch_refuses_the_final_handoff_before_stock_stop() {
     let record = f.record();
     let mut group = record.group().clone();
     group.unit = BUDDY.into();
-    group.mount_path = MOUNT.into();
+    group.mount_path = CompanionIdentity::Rm2_3_28_0_172.mount().to_owned();
     let profile = super::super::tests::profile(&record);
     let buddy = snapshot(
         BUDDY,
@@ -348,7 +353,7 @@ fn installed_admission_requires_current_buddy_and_idle_helper() {
     // Pure service predicate fixture; this does not model kernel membership.
     let mut group = record.group().clone();
     group.unit = BUDDY.into();
-    group.mount_path = MOUNT.into();
+    group.mount_path = CompanionIdentity::Rm2_3_28_0_172.mount().to_owned();
     let profile = super::super::tests::profile(&record);
     let buddy = snapshot(
         BUDDY,

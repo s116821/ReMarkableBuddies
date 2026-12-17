@@ -104,7 +104,6 @@ const STOCK_EXE: &str = "/usr/bin/xochitl";
 const STOCK_UNIT: &str = "/usr/lib/systemd/system/xochitl.service";
 const STOCK_DROPIN: &str =
     "/usr/lib/systemd/system/xochitl.service.d/xochitl-service-override.conf";
-const MOUNT: &str = "/sys/fs/cgroup/unified";
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
 const RECOVERY_SECONDS: u64 = 120;
 
@@ -218,15 +217,19 @@ pub(super) fn require_unoccupied(path: &Path) -> Result<()> {
 /// The installer creates it once per boot; service stop must never remove it.
 /// A failed publication leaves the directory occupied and cannot authorize stop.
 pub fn publish_installed(record: LeaseRecord) -> Result<Lease> {
-    publish_installed_at(record, Path::new(LEASE_DIRECTORY))
+    publish_installed_at(
+        record,
+        Path::new(LEASE_DIRECTORY),
+        CompanionIdentity::Rm2_3_28_0_172.mount(),
+    )
 }
-fn publish_installed_at(record: LeaseRecord, directory: &Path) -> Result<Lease> {
+fn publish_installed_at(record: LeaseRecord, directory: &Path, mount: &Path) -> Result<Lease> {
     ensure!(
         unsafe { libc::geteuid() } == 0,
         "installed activation requires root"
     );
     ensure!(
-        record.group.unit == BUDDY && record.group.mount_path == Path::new(MOUNT),
+        record.group.unit == BUDDY && record.group.mount_path == mount,
         "installed activation context mismatch"
     );
     // Profile admission/stock/service bracketing must precede this call. Publishing
@@ -491,11 +494,12 @@ struct Installed {
 impl Installed {
     fn load(lease: &Lease, deadline: Instant) -> Result<Self> {
         let record = lease.record();
+        let installation = Installation::load(deadline)?;
+        let mount = installation.profile.vendor().mount();
         ensure!(
-            record.group.unit == BUDDY && record.group.mount_path == Path::new(MOUNT),
+            record.group.unit == BUDDY && record.group.mount_path == mount,
             "lease is not installed Buddy activation"
         );
-        let installation = Installation::load(deadline)?;
         ensure!(
             installation.digest == record.recovery_profile_sha256,
             "original recovery profile mismatch"
@@ -505,7 +509,8 @@ impl Installed {
             profile, artifacts, ..
         } = installation;
         let before = service::observe(HELPER, deadline)?;
-        let helper_group = GroupBaseline::capture(Path::new(MOUNT), HELPER)?;
+        let helper_group = GroupBaseline::capture(mount, HELPER)
+            .context("capture stock recovery helper service group")?;
         let after = service::observe(HELPER, deadline)?;
         ensure!(before == after, "helper changed during admission");
         helper_state(&before, helper_group.parent(), &profile.helper_policy)?;
@@ -1254,10 +1259,11 @@ struct Native {
 impl Native {
     fn stock_group(&self, deadline: Instant) -> Result<Option<super::Identity>> {
         let original = &self.lease.record().group.context;
-        let before = super::GroupContext::read(Path::new(MOUNT))?;
+        let mount = self.installed.profile.vendor().mount();
+        let before = super::GroupContext::read(mount)?;
         ensure!(&before.identity == original, "stock group context changed");
         let identity = empty_group(&before.slice)?;
-        let after = super::GroupContext::read(Path::new(MOUNT))?;
+        let after = super::GroupContext::read(mount)?;
         ensure!(
             &after.identity == original && empty_group(&after.slice)? == identity,
             "stock group changed during emptiness check"
@@ -1328,7 +1334,11 @@ impl Backend for Native {
         snapshot: &service::Snapshot,
         deadline: Instant,
     ) -> Result<ProcessIdentity> {
-        let group = GroupBaseline::capture_process(Path::new(MOUNT), STOCK, snapshot.main_pid())?;
+        let group = GroupBaseline::capture_process(
+            self.installed.profile.vendor().mount(),
+            STOCK,
+            snapshot.main_pid(),
+        )?;
         verify_process(
             group.parent(),
             STOCK_EXE,

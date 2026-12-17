@@ -8,7 +8,6 @@ use std::path::Path;
 
 const UNIT: &str = "rm-sync.service";
 const EXE: &str = "/usr/bin/rm-sync";
-const MOUNT: &str = "/sys/fs/cgroup/unified";
 pub const PROFILE_ID: &str = "rm2-3.28.0.172-v1";
 pub const QT_EDITOR_PROFILE_ID: &str = "rm2-3.29.2.1-qt-editor-v1";
 const UNIT_PATH: &str = "/usr/lib/systemd/system/rm-sync.service";
@@ -26,6 +25,13 @@ impl CompanionIdentity {
         match self {
             Self::Rm2_3_28_0_172 => PROFILE_ID,
             Self::QtEditorPreview => QT_EDITOR_PROFILE_ID,
+        }
+    }
+
+    pub(in crate::workflow) fn mount(self) -> &'static Path {
+        match self {
+            Self::Rm2_3_28_0_172 => Path::new("/sys/fs/cgroup/unified"),
+            Self::QtEditorPreview => Path::new("/sys/fs/cgroup"),
         }
     }
 
@@ -64,7 +70,7 @@ impl OriginalCompanion {
         let original = ServiceBaseline::decode(record.as_bytes())?;
         ensure!(
             original.group().unit() == UNIT
-                && original.group().mount_path == Path::new(MOUNT)
+                && original.group().mount_path == identity.mount()
                 && original.original().property("WatchdogUSec") == Some("0"),
             "unexpected original companion baseline"
         );
@@ -95,7 +101,7 @@ impl OriginalCompanion {
     /// Developer inspection only; the protected candidate must select these
     /// bytes separately. No live sample becomes a release-approved profile.
     pub fn inspect(identity: CompanionIdentity, deadline: Instant) -> Result<String> {
-        let original = ServiceBaseline::capture(Path::new(MOUNT), UNIT, deadline)?;
+        let original = ServiceBaseline::capture(identity.mount(), UNIT, deadline)?;
         let record = String::from_utf8(original.encode()?)?;
         let admitted = Self::load(identity, &record, deadline)?;
         admitted.current(deadline)?;
@@ -242,7 +248,7 @@ impl OriginalCompanion {
                     && sample.property("Job") == Some("")
                     && sample.property("ControlPID") == Some("0")
                 {
-                    let running = ServiceBaseline::capture(Path::new(MOUNT), UNIT, deadline)?;
+                    let running = ServiceBaseline::capture(self.identity.mount(), UNIT, deadline)?;
                     ensure!(
                         running.original().same_observation(&sample),
                         "companion changed at recovery"

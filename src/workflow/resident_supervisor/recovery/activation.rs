@@ -570,7 +570,9 @@ impl Session {
             deadline,
         )?);
         let buddy = service::observe(BUDDY, deadline)?;
-        let group = GroupBaseline::capture(Path::new(MOUNT), BUDDY)?;
+        let mount = installation.profile.vendor().mount();
+        let group = GroupBaseline::capture(mount, BUDDY)
+            .with_context(|| format!("capture Buddy service group under {}", mount.display()))?;
         buddy_state(&buddy, &group, &installation.profile)?;
         verify_process(
             group.parent(),
@@ -591,8 +593,8 @@ impl Session {
             stock_state(&stock)? == StockState::Ready,
             "stock must already be running"
         );
-        let stock_group =
-            GroupBaseline::capture_process(Path::new(MOUNT), STOCK, stock.main_pid())?;
+        let stock_group = GroupBaseline::capture_process(mount, STOCK, stock.main_pid())
+            .context("capture stock editor service group")?;
         verify_process(
             stock_group.parent(),
             STOCK_EXE,
@@ -648,7 +650,7 @@ impl Session {
         let mut protected_progress = || progress(ActivationPhase::Protected);
         let progress: &mut dyn FnMut() -> Result<()> = &mut protected_progress;
         let exit = health.exit_on_drop()?;
-        let lease = publish_installed_at(record, &runtime_directory)?;
+        let lease = publish_installed_at(record, &runtime_directory, mount)?;
         let pending = Pending {
             exit,
             installation,
@@ -984,7 +986,11 @@ impl crate::workflow::resident_runtime::ReadOnlyAdmission for SourceAdmission<'_
 impl Pending {
     fn pulse(&self, identity: &RuntimeIdentity, health: &mut ServiceHealth) -> Result<()> {
         self.activation_pulse(health)?;
-        let child = GroupBaseline::capture_process(Path::new(MOUNT), BUDDY, identity.pid)?;
+        let child = GroupBaseline::capture_process(
+            self.installation.profile.vendor().mount(),
+            BUDDY,
+            identity.pid,
+        )?;
         let parent = self.lease.record().group();
         ensure!(
             child.context == parent.context
@@ -1098,7 +1104,11 @@ impl Pending {
             self.stock_stopped(deadline)?,
             "stock is competing with resident runtime"
         );
-        let child = GroupBaseline::capture_process(Path::new(MOUNT), BUDDY, identity.pid)?;
+        let child = GroupBaseline::capture_process(
+            self.installation.profile.vendor().mount(),
+            BUDDY,
+            identity.pid,
+        )?;
         let parent = self.lease.record().group();
         ensure!(
             child.context == parent.context
@@ -1188,7 +1198,7 @@ impl Pending {
 
 fn buddy_state(s: &service::Snapshot, group: &GroupBaseline, profile: &Profile) -> Result<()> {
     ensure!(
-        group.unit == BUDDY && group.mount_path == Path::new(MOUNT),
+        group.unit == BUDDY && group.mount_path == profile.vendor().mount(),
         "Buddy group context mismatch"
     );
     match_policy(&s.policy(), &profile.buddy_policy)?;
