@@ -226,11 +226,13 @@ adds local refusal codes to the supervised editor log. When an initial
 observation fails, check the `Buddy editor refused` line in `stderr.log`
 before investigating insertion or model delivery.
 
-When updating the Qt archive, compare the entries for `profile.json` and
-`generic/libbuddyeditor.so` in its `SHA256SUMS` with `QT_EDITOR_OUTPUT` in
-[`recovery.rs`](../src/workflow/resident_supervisor/recovery.rs). Update these
-pins with the archive digest in the same change. A valid package signature
-alone cannot make the supervisor accept a different plugin.
+When updating the archive digest, copy the reviewed `profile.json` and
+`generic/libbuddyeditor.so` hashes from the SDK’s `SHA256SUMS` into
+[qt-editor-profile.sha256](../cicd/deploy/rm2-resident/qt-editor-profile.sha256)
+and [qt-editor-plugin.sha256](../cicd/deploy/rm2-resident/qt-editor-plugin.sha256).
+The supervisor compiles these two values into Buddy. Staging checks the same
+values against the archive before it creates a payload. A mismatch identifies
+the file to check before signing or installation.
 
 Staging checks the exact SDK file inventory, bundled checksums and Qt 6.10.3 editor
 profile. It includes the installed Reader supervisor, its independent recovery

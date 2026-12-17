@@ -57,8 +57,12 @@ const PACKAGED_OUTPUT: ApprovedOutput = ApprovedOutput {
 #[cfg(feature = "installed-resident-output")]
 const QT_EDITOR_OUTPUT: ApprovedOutput = ApprovedOutput {
     firmware: RM2_QT_PLATFORM.0,
-    native_profile_sha256: "fef5d199ab50bc1f03e088357f4f4b27dad7ddd7fb2fa39719dffc9699187d50",
-    adapter_sha256: "e5af38e1dc0dbfa5ced90bd4a3ee289a456814a1f434f1ecb25e7954b3561046",
+    native_profile_sha256: include_str!(
+        "../../../cicd/deploy/rm2-resident/qt-editor-profile.sha256"
+    )
+    .trim_ascii(),
+    adapter_sha256: include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256")
+        .trim_ascii(),
     supports_insert_after: true,
 };
 #[cfg(feature = "installed-resident-output")]

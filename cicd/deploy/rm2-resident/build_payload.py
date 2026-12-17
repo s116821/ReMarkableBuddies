@@ -66,6 +66,11 @@ def sdk_bundle(path, bundle_sha256, stock_ui_sha256, *, qt_editor_preview=False)
         expected_checksums = "".join(f"{sha256(contents[name])}  {name}\n" for name in names)
         if contents["SHA256SUMS"] != expected_checksums.encode("ascii"):
             raise ValueError("Unexpected Qt editor bundle checksums")
+        # The supervisor compiles these same two pins into the ARM binary.
+        for member, pin in (("profile.json", "qt-editor-profile.sha256"),
+                            (QT_EDITOR_PLUGIN, "qt-editor-plugin.sha256")):
+            if sha256(contents[member]) != (HERE / pin).read_text(encoding="ascii").strip():
+                raise ValueError(f"{member} does not match the Buddy recovery pin in {pin}")
     return contents
 
 
