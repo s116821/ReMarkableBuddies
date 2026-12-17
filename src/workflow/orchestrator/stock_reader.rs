@@ -690,6 +690,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let mut expected_turn = ExpectedHeads([stored.revision_id].into());
         let mut root = ExpectedHeads([prepared.historical.applied_root_revision].into());
         let mut staged_question = None;
+        let mut question_notice = None;
         let mut research_evidence = None;
         let result = (|| -> Result<AnalysisResult> {
             let response = match shared_reading {
@@ -721,32 +722,42 @@ impl<M: LLMEngine> Orchestrator<M> {
             root = ExpectedHeads([interpreted.historical.applied_root_revision].into());
             expected_turn = self.ledger.expected(Namespace::Conversation, question.id)?;
             let mut reading = admit_stock_reader(interpretation, config.reader_enabled())?;
-            if target.inserted || target.baseline.is_some() {
-                let staged = (|| {
-                    let previous = target.previous()?;
-                    // A pending heading save must not hold up the answer request.
-                    if let Some(Ok(output)) = heading.as_mut() {
-                        require_target(&mut self.workflow, notebook, &opened, &mut input)?;
-                        if !output.observe_heading(&target)? {
-                            return Ok(None);
-                        }
-                    }
-                    StockWrite::stage_question(
-                        &target,
-                        &mut self.workflow,
-                        &mut input,
-                        previous.as_ref(),
-                        heading.take(),
-                        &reading,
-                        deadline,
-                    )
-                    .map(Some)
-                })();
-                if let Err(error) = &staged {
-                    log::warn!("Stock Reader question could not be displayed: {error:#}");
+            let staged = (|| {
+                let previous = target.previous()?;
+                // Decide before consuming the heading or sending any question keys.
+                // The optional About line can be omitted by the normal formatter.
+                question_notice = stock_question_notice(
+                    previous.is_none() && heading.is_none(),
+                    &reading.question,
+                );
+                if question_notice.is_some() {
+                    return Ok(None);
                 }
-                staged_question = staged.transpose();
+                if !target.inserted && target.baseline.is_none() {
+                    return Ok(None);
+                }
+                // A pending heading save must not hold up the answer request.
+                if let Some(Ok(output)) = heading.as_mut() {
+                    require_target(&mut self.workflow, notebook, &opened, &mut input)?;
+                    if !output.observe_heading(&target)? {
+                        return Ok(None);
+                    }
+                }
+                StockWrite::stage_question(
+                    &target,
+                    &mut self.workflow,
+                    &mut input,
+                    previous.as_ref(),
+                    heading.take(),
+                    &reading,
+                    deadline,
+                )
+                .map(Some)
+            })();
+            if let Err(error) = &staged {
+                log::warn!("Stock Reader question could not be displayed: {error:#}");
             }
+            staged_question = staged.transpose();
             if let Some((answer, evidence)) =
                 research::if_required(local, research_policy, intent, |dispatch| {
                     dispatch.require_ledger(&self.ledger)?;
@@ -874,12 +885,15 @@ impl<M: LLMEngine> Orchestrator<M> {
             Outcome::Generated,
             Some(stored_answer.clone()),
         )?;
-        if let Some(mut evidence) = research_evidence {
+        let generated_root = if let Some(mut evidence) = research_evidence {
             evidence.generated(&self.ledger, Uuid::new_v4(), result.clone())?;
+            evidence.root()
         } else {
-            self.ledger
+            let commit = self
+                .ledger
                 .append(Uuid::new_v4(), root, result.clone(), vec![])?;
-        }
+            ExpectedHeads([commit.historical.applied_root_revision].into())
+        };
         let current = self
             .ledger
             .store()
@@ -899,6 +913,18 @@ impl<M: LLMEngine> Orchestrator<M> {
             let previous = target.previous()?;
             // Research may legitimately finish after the acquisition deadline.
             let publication_deadline = Instant::now() + SAVE_BUDGET;
+            if let Some(message) = &question_notice {
+                let (output, text, revision) = StockWrite::prepare_result(
+                    &target,
+                    &mut self.workflow,
+                    &mut input,
+                    previous.as_ref(),
+                    heading,
+                    ResidentOutputText::Plain(message),
+                    publication_deadline,
+                )?;
+                return Ok((previous, (output, text.clone(), text, revision, true)));
+            }
             let staged = match (staged_question.take(), heading) {
                 (None, Some(heading)) => Some(StockWrite::stage_question(
                     &target,
@@ -989,7 +1015,24 @@ impl<M: LLMEngine> Orchestrator<M> {
                 })
             },
         )?;
-        let completion = if notice {
+        let completion = if question_notice.is_some() {
+            self.ledger.write_unstaged_reader_notice(
+                saved,
+                &question,
+                &binding,
+                &generated_root,
+                |check| {
+                    output.write_checked(
+                        &mut self.workflow,
+                        &target,
+                        &mut input,
+                        (&text, before.as_deref()),
+                        check,
+                        |recheck| recheck(),
+                    )
+                },
+            )?
+        } else if notice {
             let seal = before.as_deref().context("Saved question scene missing")?;
             let reply = self
                 .ledger
@@ -1458,6 +1501,21 @@ fn keep_unwritten_stock_answer<T>(
     }
 }
 
+fn stock_question_notice(new: bool, question: &str) -> Option<String> {
+    let prefix = stock_page_text(
+        new,
+        &crate::workflow::resident_output::format_question(question),
+    );
+    (prefix.chars().count() > KEYBOARD_MAX_CHARACTERS || !Keyboard::rm2_maps_text(&prefix)).then(
+        || {
+            format!(
+                "A: {}\n",
+                crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+            )
+        },
+    )
+}
+
 fn stock_answer_tail(answer: &str, supports: impl FnOnce(&str) -> bool) -> (String, bool) {
     let tail = format_answer_after_question(answer);
     if tail.chars().count() <= KEYBOARD_MAX_CHARACTERS && supports(&tail) {
@@ -1777,6 +1835,18 @@ impl StockWrite {
         before: Option<&str>,
         starting: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<()> {
+        self.write_checked(workflow, target, input, (text, before), || Ok(()), starting)
+    }
+
+    fn write_checked(
+        &mut self,
+        workflow: &mut Workflow,
+        target: &StockOutputTarget<'_>,
+        input: &mut RequestInput,
+        (text, before): (&str, Option<&str>),
+        mut check: impl FnMut() -> Result<()>,
+        starting: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<()> {
         self.check_text(text)?;
         let mut metadata = StockMetadataCache::default();
         let mut guard = || {
@@ -1784,7 +1854,8 @@ impl StockWrite {
                 target
                     .notebook
                     .select_in_for_write(&target.opened.session, &mut metadata)
-            })
+            })?;
+            check()
         };
         guard()?;
         let mut require_revision = || -> Result<()> {
@@ -3454,6 +3525,20 @@ LastOpen=@ByteArray({document})
 
     #[test]
     fn stock_answer_tail_uses_the_saved_answer_notice_only_for_keyboard_refusal() {
+        assert_eq!(stock_question_notice(true, "What is 24 / 6?"), None);
+        let longest = "a".repeat(KEYBOARD_MAX_CHARACTERS - "Q: \n".len());
+        assert_eq!(stock_question_notice(false, &longest), None);
+        for rejected in [longest.as_str(), "24 ÷ 6?", "2 × 3?"] {
+            let feedback = stock_question_notice(true, rejected).unwrap();
+            assert_eq!(
+                feedback,
+                format!(
+                    "A: {}\n",
+                    crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+                )
+            );
+            assert!(Keyboard::rm2_maps_text(&stock_page_text(true, &feedback)));
+        }
         let notice =
             format_answer_after_question(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE);
         let fits = "a".repeat(507);
