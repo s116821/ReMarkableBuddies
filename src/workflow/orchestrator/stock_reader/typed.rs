@@ -11,6 +11,7 @@ use crate::{
             Content, Edit, EditAction, Effect, PageBackend, PageOwner, PageState,
             PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
         },
+        resident_output::development::saved_reader::draft_scene,
         resident_output::{format_question, ReaderAbout},
     },
 };
@@ -187,19 +188,27 @@ impl StockTypedBaseline {
 }
 
 impl<M: LLMEngine> Orchestrator<M> {
-    /// Inspect a draft during a native page capture. Only a separate Submit
-    /// action may retain a turn or clear text in the editor.
+    /// Inspect only the open, bound conversation after the previous request
+    /// finishes. A save by itself never submits or clears the draft.
     pub fn native_typed_draft(&self) -> Result<Option<(SourceObservation, String)>> {
         let Some(owner) = self.workflow.resident_source.as_ref() else {
             return Ok(None);
         };
-        let Some((current, scene)) = owner.native_draft_scene()? else {
+        let Some(identity) = owner.native_reply_identity() else {
             return Ok(None);
         };
-        Ok(
-            StockTypedBaseline::native_draft(&self.ledger, &current, &scene)?
-                .map(|text| (current, text)),
-        )
+        let editor = format!("{}:{}", identity.pid, identity.start_ticks);
+        let selected = Notebook::installed()?
+            .for_typed_reply()
+            .select_in(&editor)?;
+        StockTypedBaseline::native_draft(&self.ledger, selected.document(), selected.page(), || {
+            let (current, scene) = draft_scene(&identity, &selected.facts)?;
+            ensure!(
+                current.visit == selected.visit,
+                "Native draft visit changed"
+            );
+            Ok((current, scene))
+        })
     }
 
     /// Receive one deliberate editor Submit. The editor must compare the
@@ -209,6 +218,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         dispatch: &mut Dispatch<'_>,
         operation: Uuid,
         expected: &SourceObservation,
+        input: RequestInput,
         clear_if_current: impl FnOnce(&SourceObservation, &str) -> Result<()>,
     ) -> Result<TypedReplyDelivery> {
         dispatch.require_ledger(&self.ledger)?;
@@ -221,7 +231,9 @@ impl<M: LLMEngine> Orchestrator<M> {
         let notebook = Notebook::installed()?.for_typed_reply();
         let (conversation, delivery, readback, reply_id) = self.workflow.with_native_reply_input(
             expected,
-            |workflow, input, editor, keyboard| {
+            input,
+            |workflow, input, identity, keyboard| {
+                let editor = format!("{}:{}", identity.pid, identity.start_ticks);
                 let selected = notebook.select_in(&editor)?;
                 ensure!(
                     selected.document() == expected.document
@@ -230,20 +242,15 @@ impl<M: LLMEngine> Orchestrator<M> {
                     "Submitted native page changed"
                 );
                 input.require_quiet()?;
-                let owner = workflow
-                    .resident_source
-                    .as_ref()
-                    .context("Native editor absent")?;
                 let (submitted, cleared, scene) = StockTypedBaseline::submit_native(
                     &self.ledger,
                     operation,
                     expected,
-                    || {
-                        owner
-                            .native_draft_scene()?
-                            .context("Native draft visit ended")
+                    || draft_scene(identity, &selected.facts),
+                    |current, draft| {
+                        input.require_quiet()?;
+                        clear_if_current(current, draft)
                     },
-                    clear_if_current,
                 )?;
                 let conversation = submitted.turn().conversation;
                 let mut page = StockTypedPage::new(

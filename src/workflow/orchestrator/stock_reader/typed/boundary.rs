@@ -180,18 +180,26 @@ impl StockTypedBaseline {
 
     pub(in crate::workflow) fn native_draft(
         ledger: &Ledger,
-        current: &SourceObservation,
-        scene: &[u8],
-    ) -> Result<Option<String>> {
-        let Some(binding) = stock_binding(ledger, current.document, current.page)?
+        document: Uuid,
+        page: Uuid,
+        read: impl FnOnce() -> Result<(SourceObservation, Vec<u8>)>,
+    ) -> Result<Option<(SourceObservation, String)>> {
+        let Some(binding) = stock_binding(ledger, document, page)?
             .filter(|binding| binding.receipt().evidence_origin == "installed-native-guarded-v1")
         else {
             return Ok(None);
         };
-        let Some(baseline) = Self::for_visit(None, ledger, &binding, current, scene)? else {
+        let (current, scene) = read()?;
+        ensure!(
+            current.document == document && current.page == page,
+            "Native draft page changed"
+        );
+        let Some(baseline) = Self::for_visit(None, ledger, &binding, &current, &scene)? else {
             return Ok(None);
         };
-        baseline.draft(binding.binding_revision(), current, scene)
+        Ok(baseline
+            .draft(binding.binding_revision(), &current, &scene)?
+            .map(|text| (current, text)))
     }
 
     pub(in crate::workflow::orchestrator::stock_reader) fn for_visit<'a>(

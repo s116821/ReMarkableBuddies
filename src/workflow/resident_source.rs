@@ -484,33 +484,29 @@ pub(super) struct ResidentSourceOwner {
 
 #[cfg(feature = "installed-resident-output")]
 impl super::Workflow {
-    // Let the on-page writer use the original guard, including its cancellation
-    // history. A second observer would see the writer's own keyboard as input.
+    // The first gesture's guard ends with that request. Carry the guard from
+    // this Submit through the clear and reply, then retire it with this turn.
     pub(super) fn with_native_reply_input<T>(
         &mut self,
         expected: &crate::conversation::SourceObservation,
+        mut input: RequestInput,
         write: impl FnOnce(
             &mut Self,
             &mut RequestInput,
-            String,
+            &RuntimeIdentity,
             super::resident_output::ReplyKeyboard,
         ) -> Result<T>,
     ) -> Result<T> {
         self.check_request_progress()?;
-        let owner = self
+        let identity = self
             .resident_source
-            .as_mut()
-            .context("Native editor absent")?;
-        let identity = owner
-            .session
             .as_ref()
-            .context("Native session ended")?
-            .identity();
+            .and_then(ResidentSourceOwner::native_reply_identity)
+            .context("Native editor unavailable for Submit")?;
         ensure!(
             runtime_session(&identity) == expected.session,
             "Native editor changed"
         );
-        let editor = format!("{}:{}", identity.pid, identity.start_ticks);
         let keyboard = self
             .device
             .resident_output_backend()
@@ -520,17 +516,20 @@ impl super::Workflow {
             .try_borrow_mut()?
             .owned_sysfs()?
             .context("Native keyboard absent")?;
-        owner
-            .input
-            .as_mut()
-            .context("Native Submit input absent")?
-            .bind_owned_keyboard(&path)?;
-        let mut input = owner.input.take().context("Native Submit input absent")?;
-        let result = write(self, &mut input, editor, keyboard);
-        self.resident_source
-            .as_mut()
-            .context("Native editor ended")?
-            .input = Some(input);
+        let result = input
+            .bind_owned_keyboard(&path)
+            .and_then(|()| write(self, &mut input, &identity, keyboard));
+        if input.integrity_lost() {
+            self.resident_source
+                .as_mut()
+                .context("Native editor ended")?
+                .fail_idle(
+                    self.service_health
+                        .as_ref()
+                        .context("Service health absent")?,
+                );
+            anyhow::bail!("Native Submit input lost");
+        }
         result
     }
 }
@@ -750,21 +749,20 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(in crate::workflow) fn native_draft_scene(
-        &self,
-    ) -> Result<Option<(crate::conversation::SourceObservation, Vec<u8>)>> {
-        let (Some(session), Some(target)) = (&self.session, &self.captured_source) else {
-            return Ok(None);
-        };
+    pub(super) fn native_reply_identity(&self) -> Option<RuntimeIdentity> {
+        // After finish(), the captured page and touch observer are gone. The
+        // retained session lets the editor report a fresh conversation visit.
         if !self.installed_output_selected()
+            || self.input.is_some()
+            || self.captured_source.is_some()
             || self.opened_output.is_some()
+            || self.deadline.is_some()
             || self.fatal
             || self.canceled()
         {
-            return Ok(None);
+            return None;
         }
-        super::resident_output::development::saved_reader::draft_scene(&session.identity(), target)
-            .map(Some)
+        Some(self.session.as_ref()?.identity())
     }
 
     /// An unbound final page has no successor to reuse. The original
