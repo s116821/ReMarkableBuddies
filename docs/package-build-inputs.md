@@ -228,6 +228,13 @@ service, the version-6 recovery profile and the plugin under
 recovery profile binds the application, plugin and native profile to the
 3.29.2.1 editor and kernel.
 
+The RM2 3.29.2.1 service group hierarchy uses the cgroup2 mount at
+`/sys/fs/cgroup`. Firmware 3.28.0.172 used `/sys/fs/cgroup/unified`.
+When qualifying another firmware, check the cgroup2 mount in
+`/proc/self/mountinfo` and the editor and sync service memberships in
+`/proc/<pid>/cgroup`. Startup and recovery must use the same mount selected
+by the firmware profile.
+
 Use the existing enrolled preview signer and the same firmware and model
 dependency shown above. Set the description to `Buddy Qt editor development
 preview` and select a fresh preview version. Verify the signed package and
