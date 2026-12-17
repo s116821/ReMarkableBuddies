@@ -1998,8 +1998,8 @@ fn submitted_observation(opened: &Selection, revision: String) -> Result<SourceO
 }
 
 /// Keep the current write and one overlapping save. A gesture alone never
-/// retires a watch. Only the newest submission can establish a draft baseline.
-/// Earlier unconfirmed writes stay in the ledger for reconciliation.
+/// retires a watch. Cache each confirmed page's draft boundary, but only
+/// return the newest submission's baseline to the active editor.
 #[derive(Default)]
 pub(super) struct StockReplySaves {
     current: Option<Box<StockReplySave>>,
@@ -2033,10 +2033,10 @@ impl StockReplySaves {
                 }
             };
             *slot = None;
-            baseline
+            baseline.and_then(|baseline| baseline.remember(ledger))
         };
         let _ = poll(&mut self.previous);
-        poll(&mut self.current).and_then(|baseline| baseline.remember(ledger))
+        poll(&mut self.current)
     }
 }
 
@@ -3780,14 +3780,17 @@ ANSWER: Deferred"#;
                 baseline: None,
                 inserted: true,
             };
+            let watch = |path: PathBuf, before_paragraphs| -> Result<StockScene> {
+                Ok(StockScene {
+                    watch: SceneEvents::new(path.clone())?,
+                    path,
+                    scene_owner: (metadata.uid(), metadata.gid()),
+                    before_paragraphs,
+                })
+            };
             let mut output = StockWrite {
                 keyboard: Keyboard::try_new(true, true)?,
-                scene: StockScene {
-                    watch: SceneEvents::new(scene_path.clone())?,
-                    path: scene_path.clone(),
-                    scene_owner: (metadata.uid(), metadata.gid()),
-                    before_paragraphs: 2,
-                },
+                scene: watch(scene_path.clone(), 2)?,
                 cursor: StockCursor::Body,
                 heading: None,
             };
@@ -3916,7 +3919,7 @@ ANSWER: Deferred"#;
                 saves.track(output.submitted(
                     &returning,
                     Some(previous),
-                    tail,
+                    tail.clone(),
                     bound.binding_revision(),
                     completion,
                 ));
@@ -3940,16 +3943,44 @@ ANSWER: Deferred"#;
                     prefix.replacen("\n\n", "\n\ndouble that", 1)
                 };
                 let full = staged_question_scene(&format!("{edited}\nA: {shown}\n"));
-                fs::write(&other_path, &full)?;
-                assert!(saves
-                    .progress(&notebook, &reopened, |_| panic!("B woke A"))
-                    .is_none());
+                if notice {
+                    fs::write(&other_path, &full)?;
+                    assert!(saves
+                        .progress(&notebook, &reopened, |_| panic!("B woke A"))
+                        .is_none());
+                } else {
+                    // B receives its own write before A's editor finishes saving.
+                    let mut second = bound.receipt().clone();
+                    second.operation = Uuid::new_v4();
+                    second.conversation = Uuid::new_v4();
+                    second.observed_document = other_document;
+                    second.source.document = other_document;
+                    reopened.create_bound_conversation(second)?;
+                    let b = stock_binding(&reopened, other_document, page)?.context("B missing")?;
+                    saves.track(StockReplySave {
+                        scene: watch(other_path.clone(), position.1)?,
+                        opened: other.clone(),
+                        baseline: Some(digest(&scene)),
+                        previous: Some(native_text::read(&scene)?),
+                        expected: tail,
+                        binding_revision: b.binding_revision(),
+                        completion: ReaderReadback::Baseline(b.root_revision()),
+                    });
+                    fs::write(&other_path, &full)?;
+                    let active = saves
+                        .progress(&notebook, &reopened, session)
+                        .context("B's save was not confirmed")?;
+                    assert_eq!(active.observation.document, other_document);
+                    assert_eq!(active.observation.content_revision, Some(digest(&full)));
+                    assert_eq!(active.page, native_text::read(&answer_only)?);
+                }
                 fs::write(
                     &scene_path,
                     staged_question_scene(&format!("{edited}\nA: ")),
                 )?;
                 assert!(saves.progress(&notebook, &reopened, session).is_none());
-                assert!(saves.current.is_some());
+                assert_eq!(saves.previous.is_some(), !notice);
+                assert_eq!(saves.current.is_some(), notice);
                 if notice {
                     // This turn wins before the editor saves the earlier notice.
                     reopened.append(
@@ -3970,6 +4001,8 @@ ANSWER: Deferred"#;
                 fs::rename(replacement, &scene_path)?;
                 let baseline = saves.progress(&notebook, &reopened, session);
                 assert!(saves.current.is_none());
+                assert!(saves.previous.is_none());
+                assert!(baseline.is_none());
                 fs::write(&scene_path, &full)?;
                 assert!(saves
                     .progress(&notebook, &reopened, |_| panic!("duplicate confirmation"))
@@ -3997,13 +4030,7 @@ ANSWER: Deferred"#;
                     if turn.outcome == expected && turn.text.as_ref() == Some(&stored)));
                 if notice {
                     assert_ne!(bound.root_revision(), latest.root_revision());
-                    assert!(baseline.is_none());
                 } else {
-                    let baseline = baseline.context("late save missing")?;
-                    assert_eq!(baseline.observation.document, document);
-                    assert_eq!(baseline.observation.content_revision, Some(digest(&full)));
-                    assert_eq!(baseline.page, native_text::read(&answer_only)?);
-                    drop(baseline);
                     drop(reopened);
                     let restarted = open()?;
                     foreground(document)?;
