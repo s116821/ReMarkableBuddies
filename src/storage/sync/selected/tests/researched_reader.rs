@@ -483,20 +483,31 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             progress()?;
             handoff(&mut || {
                 self.submissions += 1;
-                if self.submissions == 3 && matches!(self.answer, Answer::Division) {
+                if self.submissions >= 3 && matches!(self.answer, Answer::Division) {
                     let payload = self
                         .parts
                         .iter()
                         .filter_map(|part| serde_json::from_str::<Value>(part).ok())
                         .find(|value| value.get("request").is_some())
                         .context("missing follow-up payload")?;
-                    assert_eq!(payload["request"], "double that");
                     let history = payload["history"].as_array().context("missing history")?;
-                    assert_eq!(history.len(), 2);
-                    assert_eq!(history[0]["text"], "24 / 6");
-                    assert_eq!(history[1]["text"], "4");
-                    assert!(self.images > 0);
-                    assert!(!payload["historical_images"].as_array().unwrap().is_empty());
+                    let index = self.submissions - 3;
+                    assert_eq!(
+                        payload["request"],
+                        if index == 0 { "double that" } else { "*2" }
+                    );
+                    assert_eq!(history.len(), (2 + 2 * index).min(6));
+                    let previous = history.last().unwrap()["text"]
+                        .as_str()
+                        .context("missing answer")?;
+                    assert_eq!(previous.lines().last(), Some(["4", "8", "16", "32"][index]));
+                    if index == 3 {
+                        assert!(history.iter().all(|turn| turn["text"] != "24 / 6"));
+                    } else {
+                        assert_eq!(history[0]["text"], "24 / 6");
+                    }
+                    assert_eq!(self.images, 1);
+                    assert_eq!(payload["historical_images"].as_array().unwrap().len(), 1);
                     return Ok(());
                 }
                 assert_eq!(self.images, 4);
@@ -525,8 +536,8 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 }
                 Ok(())
             })?;
-            if self.submissions == 3 && matches!(self.answer, Answer::Division) {
-                return Ok("8".into());
+            if self.submissions >= 3 && matches!(self.answer, Answer::Division) {
+                return Ok(["8", "16", "32", "64"][self.submissions - 3].into());
             }
             match self.submissions {
                 1 => match self.recognition {
@@ -766,42 +777,57 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 .as_deref()
                 .is_some_and(|text| text.ends_with(&expected)));
             if matches!(answer, Answer::Division) {
-                let preferences = ReaderPreferences::from_binding(
-                    setup.f.a.clone(),
-                    setup.path.clone(),
-                    &setup.reader,
-                    Instant::now(),
-                    setup.f.binding.clone(),
-                    |_| panic!("typed follow-up opened a new transport"),
-                )?;
-                crate::workflow::SharedStockReader::check_arithmetic_followup(
-                    setup.reader.clone(),
-                    preferences,
-                    &receipt,
-                    user,
-                    reply,
-                    &mut model,
-                )?;
-                assert_eq!(model.submissions, 3);
-                let current = SelectedDomainProjection::from_snapshot(&setup.snapshot())?
-                    .inspect(conversation)?;
-                let new_turns: Vec<_> = current
-                    .iter()
-                    .filter_map(|record| match record {
-                        Record::Turn(turn) if turn.sequence > reply.sequence => Some(turn),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(new_turns.len(), 2);
-                assert!(new_turns.iter().any(|turn| turn.role == Role::Assistant
-                    && turn.outcome == Outcome::Completed
-                    && turn.text.as_deref() == Some("8")
-                    && turn
-                        .completion
-                        .as_ref()
-                        .is_some_and(
-                            |completion| completion.observation.page == receipt.observed_page
-                        )));
+                // The fourth follow-up must retain the original page even though
+                // its handwritten exchange has left the six-turn text history.
+                let mut scene =
+                    "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n".to_owned();
+                for (index, exchange) in [
+                    ("double that", "8"),
+                    ("*2", "16"),
+                    ("*2", "32"),
+                    ("*2", "64"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let preferences = ReaderPreferences::from_binding(
+                        setup.f.a.clone(),
+                        setup.path.clone(),
+                        &setup.reader,
+                        Instant::now(),
+                        setup.f.binding.clone(),
+                        |_| panic!("typed follow-up opened a new transport"),
+                    )?;
+                    scene = crate::workflow::SharedStockReader::check_arithmetic_followup(
+                        setup.reader.clone(),
+                        preferences,
+                        &receipt,
+                        (user, reply),
+                        &mut model,
+                        &scene,
+                        exchange,
+                    )?;
+                    assert_eq!(model.submissions, index + 3);
+                    let current = SelectedDomainProjection::from_snapshot(&setup.snapshot())?
+                        .inspect(conversation)?;
+                    let new_turns: Vec<_> = current
+                        .iter()
+                        .filter_map(|record| match record {
+                            Record::Turn(turn) if turn.sequence > reply.sequence => Some(turn),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(new_turns.len(), (index + 1) * 2);
+                    assert!(new_turns.iter().any(|turn| turn.role == Role::Assistant
+                        && turn.outcome == Outcome::Completed
+                        && turn.text.as_deref() == Some(exchange.1)
+                        && turn
+                            .completion
+                            .as_ref()
+                            .is_some_and(
+                                |completion| completion.observation.page == receipt.observed_page
+                            )));
+                }
             }
             if stage_reused && !settle_reused {
                 assert!(reply.completion.is_none());

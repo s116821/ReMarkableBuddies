@@ -58,35 +58,62 @@ impl SelectedSubmission<true> {
     }
 }
 
+pub(crate) struct SelectedReaderRequest {
+    pub(crate) context: receiving::FrozenRequestContext,
+    pub(crate) source: ContextView,
+    pub(crate) images: receiving::images::Images,
+}
+
 impl SelectedSubmission<false> {
-    /// A data view only. The model and output paths still own their effect checks.
+    /// The source comes from the same pinned selection as the request, even
+    /// when newer typed exchanges have filled the recent text window.
     pub(crate) fn context(
         &self,
         reader: &SelectedAdmission,
         policy: &ReaderPreferences,
         binding: &SelectedBindingCandidate,
-    ) -> Result<receiving::FrozenRequestContext> {
+    ) -> Result<SelectedReaderRequest> {
         let [catalog, preference] = policy.gates();
         let mut reads = policy.reads(ReaderPhase::Submission)?;
-        let (records, media) =
+        let (records, mut snapshot, source) =
             SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
                 let snapshot =
                     policy.verify_snapshot_locked(store, reader, &self.token, &mut reads)?;
                 let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
                 self.require_current(&projection, binding)?;
-                Ok((
-                    projection.inspect(self.user.conversation)?,
-                    snapshot.transaction.selected.media,
-                ))
+                let records = projection.inspect(self.user.conversation)?;
+                let mut source = Ledger::stock_followup_page(
+                    &records,
+                    &self.user,
+                    binding.receipt(),
+                    ContextView::default(),
+                )?;
+                if let Some((_, Some(Record::TargetUse(used)))) =
+                    source.sources.first().and_then(|image| {
+                        projection.head(Namespace::Conversation, target::TargetUse::id(image.turn))
+                    })
+                {
+                    source.targets =
+                        projection.target_views(std::slice::from_ref(used.as_ref()))?;
+                    source.target_uses.push((**used).clone());
+                }
+                Ok((records, snapshot, source))
             })?;
-        drop(reads);
-        Ledger::selected_stock_context(
+        let context = Ledger::selected_stock_context(
             &self.user,
             receiving::RequestSource::NoDocument,
             binding.receipt(),
             records,
-            &media,
-        )
+            &snapshot.transaction.selected.media,
+        )?;
+        let images = receiving::images::resolve_with(&source, |reference| {
+            notebook::selected::read_selected_media(&mut snapshot, reference, &mut reads)
+        })?;
+        Ok(SelectedReaderRequest {
+            context,
+            source,
+            images,
+        })
     }
 
     fn require_current<'a>(

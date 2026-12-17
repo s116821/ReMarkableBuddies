@@ -18,7 +18,7 @@ impl Workflow {
         scene: &[u8],
         mut input: RequestInput,
     ) -> Result<TypedReplyDelivery> {
-        let (scope, context) = self.take_shared_reader(pending, cleared, scene)?;
+        let (scope, request) = self.take_shared_reader(pending, cleared, scene)?;
         let effective = config::resolve(
             scope.policy.config(),
             Overrides::default(),
@@ -39,7 +39,7 @@ impl Workflow {
             inserted: false,
         };
         let (question, token) = page::Question::show(&scope, self, &target, &mut input)?;
-        let (accepted, generated) = scope.respond(&token, &context, &mut engine, &mut || {
+        let (accepted, generated) = scope.respond(&token, request, &mut engine, &mut || {
             self.check_request_progress()
         })?;
         Ok(
@@ -60,10 +60,15 @@ impl SharedStockReader {
     pub(super) fn respond(
         &self,
         token: &SelectionToken,
-        context: &FrozenRequestContext,
+        request: SelectedReaderRequest,
         engine: &mut dyn LLMEngine,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(SelectionToken, SelectedReaderAcknowledgment)> {
+        let SelectedReaderRequest {
+            context,
+            source,
+            images,
+        } = request;
         ensure!(
             context.request() == self.user(),
             "Shared Reader request changed"
@@ -73,9 +78,7 @@ impl SharedStockReader {
             .text
             .as_deref()
             .context("Missing typed question")?;
-        let ledger = Ledger::new(self.reader.writer_store().clone());
-        let history = context.media_view()?;
-        let payload = followup_payload(&ledger, history, history, text)?;
+        let payload = followup_payload(context.history(), &source, text, &images)?;
         let preference = self.policy.config().personalization_snapshot()?;
         let provider = stock_memory(&self.reader, &self.policy)?;
         let memory = provider
@@ -113,7 +116,7 @@ impl SharedStockReader {
             .transpose()?;
         let answer = send_followup(
             engine,
-            payload,
+            (payload, images),
             &preference,
             (false, true),
             part.as_deref(),

@@ -189,8 +189,9 @@ pub(crate) fn follow_up(
     )>,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<FollowupAnswer> {
-    let (payload, images) =
-        followup_payload(ledger, context, bound_page.unwrap_or(context), request)?;
+    let source_view = bound_page.unwrap_or(context);
+    let images = super::images::resolve(ledger, source_view)?;
+    let payload = followup_payload(&context.turns, source_view, request, &images)?;
     progress()?;
     let snapshot = memory
         .map(|(provider, document, now)| {
@@ -216,15 +217,14 @@ pub(crate) fn follow_up(
 }
 
 pub(crate) fn followup_payload(
-    ledger: &crate::conversation::Ledger,
-    context: &crate::conversation::ContextView,
+    history: &[crate::conversation::Turn],
     source_view: &crate::conversation::ContextView,
     request: &str,
-) -> Result<(String, super::images::Images)> {
-    let images = super::images::resolve(ledger, source_view)?;
+    images: &super::images::Images,
+) -> Result<String> {
     let mut payload = serde_json::json!({
         "request":request,
-        "history":super::model_history(&context.turns),
+        "history":super::model_history(history),
         "normalized_text":source_view.normalized_text,
         "archived_sources":source_view.archived_sources,
         "historical_images":images.associations,
@@ -236,8 +236,7 @@ pub(crate) fn followup_payload(
         payload["target_uses"] = serde_json::to_value(&source_view.target_uses)?;
         payload["targets"] = serde_json::to_value(&source_view.targets)?;
     }
-    let payload = super::encoded(&payload, 96 * 1024)?;
-    Ok((payload, images))
+    super::encoded(&payload, 96 * 1024)
 }
 
 /// Keep typed instructions and response validation identical across stores.

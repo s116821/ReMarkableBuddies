@@ -4,7 +4,8 @@ use crate::{
     conversation::{
         receiving::FrozenRequestContext,
         selected_reviewed_save::{
-            submit, submit_reader, SelectedReviewedSave, SelectedSubmittedReader,
+            submit, submit_reader, SelectedReaderRequest, SelectedReviewedSave,
+            SelectedSubmittedReader,
         },
         SelectedBindingInspection, Turn,
     },
@@ -181,7 +182,7 @@ impl Workflow {
         cleared_scene: &[u8],
     ) -> Result<FrozenRequestContext> {
         self.take_shared_reader(pending, cleared, cleared_scene)
-            .map(|(_, context)| context)
+            .map(|(_, request)| request.context)
     }
 
     fn take_shared_reader(
@@ -189,7 +190,7 @@ impl Workflow {
         pending: &mut Option<SharedStockReader>,
         cleared: &SourceObservation,
         cleared_scene: &[u8],
-    ) -> Result<(SharedStockReader, FrozenRequestContext)> {
+    ) -> Result<(SharedStockReader, SelectedReaderRequest)> {
         let submission = pending
             .as_ref()
             .context("No pending shared Reader submission")?;
@@ -349,15 +350,16 @@ impl SharedStockReader {
         reader: Arc<SelectedAdmission>,
         preferences: (ReaderPreferences, SelectionToken),
         receipt: &BindingReceipt,
-        original_question: &Turn,
-        original_answer: &Turn,
+        original: (&Turn, &Turn),
         model: &mut dyn LLMEngine,
-    ) -> Result<()> {
+        saved: &str,
+        (prompt, expected): (&str, &str),
+    ) -> Result<String> {
         use super::super::tests::staged_question_scene;
         let workflow = Workflow::selected_owned_reader_fixture(reader.clone());
-        let saved = "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n";
         let baseline = staged_question_scene(saved);
-        let edited = staged_question_scene(&saved.replacen("\n\n", "\n\ndouble that", 1));
+        let insert = |exchange: &str| saved.replacen("\n\n", &format!("\n\n{exchange}"), 1);
+        let edited = staged_question_scene(&insert(prompt));
         let mut observation = SourceObservation {
             document: receipt.observed_document,
             page: receipt.observed_page,
@@ -377,7 +379,7 @@ impl SharedStockReader {
             &edited,
         )?;
         let submitted = submission.user().clone();
-        assert_eq!(submitted.text.as_deref(), Some("double that"));
+        assert_eq!(submitted.text.as_deref(), Some(prompt));
         assert!(submitted.sources.is_empty());
         let mut pending = Some(submission);
         assert!(workflow
@@ -394,12 +396,15 @@ impl SharedStockReader {
         assert!(workflow
             .prepare_shared_stock_reader(&mut pending, &observation, &baseline)
             .is_err());
-        assert_eq!(request.request(), &submitted);
-        let [question, answer] = request.history() else {
-            anyhow::bail!("Expected exactly the first exchange in prior history")
-        };
-        assert_eq!(question, original_question);
-        assert_eq!(answer, original_answer);
+        assert_eq!(request.context.request(), &submitted);
+        if prompt == "double that" {
+            let [question, answer] = request.context.history() else {
+                anyhow::bail!("Expected exactly the first exchange in prior history")
+            };
+            assert_eq!((question, answer), original);
+        }
+        assert_eq!(request.source.sources.len(), 1);
+        assert_eq!(request.source.sources[0].turn, original.0.id);
 
         // Use the same guarded scene claims as the installed keyboard path.
         // The editor and its save notifications are modeled here.
@@ -429,27 +434,26 @@ impl SharedStockReader {
         )?;
         let (pin, token) = page::claim_question(&scope, &proof)?;
         drop(pin);
-        let (accepted, generated) = scope.respond(&token, &request, model, &mut || Ok(()))?;
+        let (accepted, generated) = scope.respond(&token, request, model, &mut || Ok(()))?;
         assert_eq!(generated.user, submitted);
-        assert_eq!(generated.written.text.as_deref(), Some("8"));
+        assert_eq!(generated.written.text.as_deref(), Some(expected));
         assert_eq!(generated.written.exchange, submitted.exchange);
         assert_eq!(generated.written.outcome, Outcome::Generated);
-        let insert = |exchange: &str| {
-            staged_question_scene(&saved.replacen("\n\n", &format!("\n\n{exchange}"), 1))
-        };
+        let prefix = crate::workflow::resident_output::format_question(prompt);
         let proof = SelectedFirstOutputTarget::for_reused_stock(
             &scope.binding,
             &opened,
-            &digest(&insert("Q: double that\n")),
+            &digest(&staged_question_scene(&insert(&prefix))),
         )?;
         let (pin, pending) = page::claim_answer(&scope, &proof, &accepted, &generated)?;
         drop(pin);
+        let updated = insert(&format_exchange(prompt, expected));
         let saved = SourceObservation {
-            content_revision: Some(digest(&insert("Q: double that\n\nA: 8\n"))),
+            content_revision: Some(digest(&staged_question_scene(&updated))),
             evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
             ..proof.source().clone()
         };
         pending.complete(saved)?;
-        Ok(())
+        Ok(updated)
     }
 }
