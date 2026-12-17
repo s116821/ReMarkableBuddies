@@ -56,6 +56,26 @@ fn installed_output_admission_uses_the_packaged_platform() -> Result<()> {
     definition.firmware = other_firmware;
     // Evaluate the output policy itself, even if recovery later accepts this OS.
     assert!(InstalledOutput::expected_firmware(&definition).is_err());
+    // Only the complete V6 Qt package may select the 3.29 editor and companion.
+    definition.firmware = RM2_QT_PLATFORM.0.into();
+    definition.kernel = RM2_QT_PLATFORM.1.into();
+    definition.companion = Some(service::vendor::QT_EDITOR_PROFILE_ID.into());
+    definition.stock_executable_sha256 = hex_digest(QT_EDITOR_EXECUTABLE);
+    definition.native_profile_sha256 = hex_digest(QT_EDITOR_OUTPUT.native_profile_sha256);
+    assert!(definition.validate_definition().is_err());
+    definition.adapter_sha256 = hex_digest(QT_EDITOR_OUTPUT.adapter_sha256);
+    definition.validate_definition()?;
+    assert_eq!(
+        InstalledOutput::expected_firmware(&definition)?,
+        RM2_QT_PLATFORM.0
+    );
+    assert_eq!(definition.layout().adapter, QT_PACKAGE.adapter);
+    definition.companion = Some(service::vendor::PROFILE_ID.into());
+    assert!(definition.validate_definition().is_err());
+    definition.companion = Some(service::vendor::QT_EDITOR_PROFILE_ID.into());
+    definition.stock_executable_sha256 = fixture_digest;
+    assert!(definition.validate_definition().is_err());
+
     let fixture = crate::workflow::resident_supervisor::tests::Fixture::new();
     let recovery_only = super::super::tests::profile(&fixture.record());
     recovery_only.validate_definition()?;

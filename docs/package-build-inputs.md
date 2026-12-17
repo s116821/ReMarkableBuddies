@@ -206,3 +206,30 @@ apk --keys-dir "$trusted_keys" verify "$package" buddy-index.adb
 
 The signed preview and index are local delivery artifacts. The existing release
 workflow owns Git tags and published releases.
+
+### RM2 Qt editor development preview on firmware 3.29.2.1
+
+Use the retained ARMv7 candidate from the reviewed Buddy revision that supports
+the Qt editor companion. Stage it with the approved OpenSDK Qt editor archive
+on the same preview signing host:
+
+```sh
+sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
+    --qt-editor-bundle "$sdk_bundle"
+```
+
+Staging checks the candidate against the current Buddy revision and the archive
+against the pinned SHA256
+`8c6d100355722f433c9e81d1c9cc577808ab6d7a275ee04264deba39639690ee`.
+It checks the exact SDK file inventory, bundled checksums and Qt 6.10.3 editor
+profile. It includes the installed Reader supervisor, its independent recovery
+service, the version-6 recovery profile and the plugin under
+`qt-plugins/generic/libbuddyeditor.so` in Buddy's library directory. The
+recovery profile binds the application, plugin and native profile to the
+3.29.2.1 editor and kernel.
+
+Use the existing enrolled preview signer and the same firmware and model
+dependency shown above. Set the description to `Buddy Qt editor development
+preview` and select a fresh preview version. Verify the signed package and
+index with the enrolled public keys. The explicit flag selects this companion
+only for the local development preview.

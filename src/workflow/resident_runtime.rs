@@ -643,6 +643,18 @@ impl Prepared {
             directory.metadata.uid() == uid && directory.metadata.mode() & 0o7777 == 0o700,
             "resident directory permissions changed"
         );
+        // Qt discovers generic plugins below a search root. Give only this
+        // editor the new private session directory, never a global plugin path.
+        let qt_editor = input.companion.as_ref().is_some_and(|profile| {
+            profile.identity == crate::workflow::resident_supervisor::service::vendor::CompanionIdentity::QtEditorPreview
+        });
+        let adapter_path = if qt_editor {
+            let generic = input.directory.join("generic");
+            DirBuilder::new().mode(0o700).create(&generic)?;
+            generic.join("libbuddyeditor.so")
+        } else {
+            input.directory.join("adapter.so")
+        };
         let artifacts = vec![
             copy_artifact(
                 &input.profile,
@@ -662,7 +674,7 @@ impl Prepared {
             )?,
             copy_artifact(
                 &input.adapter,
-                &input.directory.join("adapter.so"),
+                &adapter_path,
                 32 * 1024 * 1024,
                 0o400,
                 uid,
@@ -712,12 +724,24 @@ impl Prepared {
             .current_dir("/")
             .env_clear()
             .envs(environment)
-            .env("LD_PRELOAD", &artifacts[2].path)
-            .env("LD_BIND_NOW", "1")
-            .env("RSDK_ACTIVATION_DIRECTORY", &input.directory)
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr);
+        if qt_editor {
+            let path = input
+                .directory
+                .to_str()
+                .context("invalid Qt session directory")?;
+            command
+                .env("QT_PLUGIN_PATH", &input.directory)
+                .arg("-plugin")
+                .arg(format!("buddyeditor:{path}"));
+        } else {
+            command
+                .env("LD_PRELOAD", &artifacts[2].path)
+                .env("LD_BIND_NOW", "1")
+                .env("RSDK_ACTIVATION_DIRECTORY", &input.directory);
+        }
         let identity = RuntimeIdentity {
             profile_sha256: input.profile.sha256,
             executable_sha256: input.executable.sha256,

@@ -488,7 +488,13 @@ impl Context {
         let vendor = candidate
             .companion
             .as_deref()
-            .map(|record| vendor::OriginalCompanion::load(record, deadline))
+            .map(|record| {
+                vendor::OriginalCompanion::load(
+                    vendor::CompanionIdentity::Rm2_3_28_0_172,
+                    record,
+                    deadline,
+                )
+            })
             .transpose()?;
         let mut result = Self {
             nonce: nonce.into(),
@@ -1674,6 +1680,7 @@ pub fn entry(arguments: Vec<String>) -> Result<()> {
         println!(
             "{}",
             serde_json::to_string(&vendor::OriginalCompanion::inspect(
+                vendor::CompanionIdentity::Rm2_3_28_0_172,
                 Instant::now() + Duration::from_secs(30)
             )?)?
         );
