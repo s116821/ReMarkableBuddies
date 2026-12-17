@@ -25,7 +25,7 @@ pub(super) fn open(
     if !backend.supports_selected_notebook_source(source)? {
         owner.require_no_stock_first_page_attempt(source)?;
         ensure!(
-            owner.first_page_attempt(source)?.is_none(),
+            owner.first_page_attempt(source, &[])?.is_none(),
             "selected source has historical insertion work"
         );
         return Ok(None);
@@ -54,7 +54,7 @@ pub(in crate::workflow) fn open_using(
     let [catalog, preference] = policy.gates();
     let gates = [reader, catalog, preference];
     let store_owner = reader.writer_store();
-    let history = if backend.requires_stock_append()? {
+    let history = {
         let mut reads = policy.reads(ReaderPhase::Acquisition)?;
         SelectedAdmission::with_gates(&gates, |store| {
             let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
@@ -68,8 +68,6 @@ pub(in crate::workflow) fn open_using(
             )?;
             Ok(history)
         })?
-    } else {
-        Vec::new()
     };
     let mut pin: Option<crate::storage::selection::SelectedEffectPin<'_>> = None;
     let identify = |conversation| {

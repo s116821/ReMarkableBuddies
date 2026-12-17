@@ -57,20 +57,47 @@ impl ResidentSourceOwner {
     pub(in crate::workflow) fn first_page_attempt(
         &self,
         source: &ReaderFacts,
+        history: &[BindingReceipt],
     ) -> Result<Option<resident_client::HistoricalAttempt>> {
         let page = source.page();
-        let mut attempts = resident_client::attempts(&self.store)?
-            .into_iter()
-            .filter(|attempt| {
-                attempt.possible_insertion().is_some_and(|insertion| {
-                    insertion.source.page().document == page.document
-                        && (insertion.source.page() == page || insertion.target == page.page)
-                })
-            });
-        let prior = attempts.next();
+        let mut unmatched = history.iter().collect::<Vec<_>>();
+        let mut prior = None;
+        for attempt in resident_client::attempts(&self.store)? {
+            let Some(insertion) = attempt.possible_insertion() else {
+                continue;
+            };
+            if insertion.source.page().document != page.document
+                || (insertion.source.page() != page && insertion.target != page.page)
+            {
+                continue;
+            }
+            // A selected binding describes a completed opening. Only a separate,
+            // unpublished attempt may be recovered as the current opening.
+            let operation = StoredUuid::from_bytes(*attempt.request.frame().operation.0.as_bytes());
+            if let Some(index) = unmatched
+                .iter()
+                .position(|receipt| receipt.operation == operation)
+            {
+                let receipt = unmatched.swap_remove(index);
+                ensure!(
+                    receipt.evidence_origin == "installed-native-guarded-v1"
+                        && receipt.acquisition.is_inserted()
+                        && receipt.request_fingerprint
+                            == crate::storage::digest(attempt.request.encoded())
+                        && matches_native_binding(receipt, &attempt),
+                    "prior shared page does not match its native insertion"
+                );
+                continue;
+            }
+            ensure!(
+                prior.is_none(),
+                "source has competing historical insertions"
+            );
+            prior = Some(attempt);
+        }
         ensure!(
-            attempts.next().is_none(),
-            "source has competing historical insertions"
+            unmatched.is_empty(),
+            "shared Reader source has bindings without a matching native insertion"
         );
         Ok(prior)
     }
@@ -111,7 +138,8 @@ impl ResidentSourceOwner {
         if !stock {
             self.require_no_stock_first_page_attempt(source)?;
         }
-        let prior = self.first_page_attempt(source)?;
+        let native_history = if stock { &[][..] } else { history };
+        let prior = self.first_page_attempt(source, native_history)?;
         self.selection.current(end)?;
         let end = end.min(self.check_source_delivery(health)?);
         self.reconnect_for_observation(health, end)?;
@@ -196,6 +224,18 @@ impl ResidentSourceOwner {
             exact(&self.output_observe(health, end)?, &target)?;
             return Ok((target, receipt));
         }
+        let confirm_deleted = |backend: &dyn ResidentOutputBackend| -> Result<()> {
+            for receipt in history {
+                let page = receipt.observed_page;
+                ensure!(
+                    !source.order().iter().any(|id| stored(*id) == page)
+                        && backend.confirms_notebook_page_deleted(source, page)?,
+                    "deletion of the prior Buddy page could not be verified"
+                );
+            }
+            Ok(())
+        };
+        confirm_deleted(backend)?;
         let (target, attempt, recovered) = if let Some(attempt) = prior {
             let original = attempt.request.frame();
             let insertion = attempt
@@ -272,6 +312,7 @@ impl ResidentSourceOwner {
                         ordinary?,
                         "selected neighbor is not a verified ordinary page"
                     );
+                    confirm_deleted(backend)?;
                 }
             }
             let insertion = InsertAfter {
@@ -282,7 +323,7 @@ impl ResidentSourceOwner {
                 .insert_and_open(health, backend, conversation, effect, insertion, end, check)?
                 .context("selected page insertion refused")?;
             let attempt = self
-                .first_page_attempt(source)?
+                .first_page_attempt(source, history)?
                 .context("selected insertion did not retain its operation")?;
             ensure!(
                 attempt.conversation == conversation && attempt.request.frame().operation == effect,
