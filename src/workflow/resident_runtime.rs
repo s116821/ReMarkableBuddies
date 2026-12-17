@@ -385,6 +385,24 @@ impl ResidentRuntime {
             .as_mut()
             .context("resident connection absent")
     }
+    // Readiness is advisory. Only the fully admitted read can return a draft.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn draft_ready(&mut self) -> Result<bool> {
+        self.connection
+            .as_mut()
+            .context("Editor wait closed")?
+            .draft_ready()
+    }
+
+    // The editor wait uses a fresh connection exclusively for a draft and its
+    // receipt. Its durable journal reservation is independent of navigation.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn retire_draft(&mut self) {
+        if let Some(mut connection) = self.connection.take() {
+            let _ = connection.close();
+        }
+    }
+
     pub fn identity(&self) -> &RuntimeIdentity {
         &self.prepared.identity
     }

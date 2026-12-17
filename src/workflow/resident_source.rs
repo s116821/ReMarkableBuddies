@@ -1,5 +1,7 @@
 //! Real selected Workflow source route. Historical pixels confer no output lease.
 // The researched route is deliberately disabled pending intent admission.
+#[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) mod editor;
 #[allow(dead_code)]
 pub(super) mod original_pdf;
 #[cfg(feature = "installed-resident-output")]
@@ -95,6 +97,10 @@ trait SourceSession {
         deadline: Instant,
     ) -> std::result::Result<(), RequestFailure>;
     fn runtime(&self) -> &ResidentRuntime;
+    #[cfg(feature = "installed-resident-output")]
+    fn editor(&mut self) -> Option<&mut Session> {
+        None
+    }
     fn identity(&self) -> RuntimeIdentity {
         self.runtime().identity().clone()
     }
@@ -195,6 +201,10 @@ impl SourceSession for Session {
     }
     fn runtime(&self) -> &ResidentRuntime {
         self.source_runtime()
+    }
+    #[cfg(feature = "installed-resident-output")]
+    fn editor(&mut self) -> Option<&mut Session> {
+        Some(self)
     }
     #[cfg(all(
         feature = "development-resident-bootstrap",
@@ -471,6 +481,8 @@ pub(super) struct ResidentSourceOwner {
     opened_output: Option<OpenedOutput>,
     #[cfg(feature = "installed-resident-output")]
     reader_save: Option<ReaderSave>,
+    #[cfg(feature = "installed-resident-output")]
+    editor: editor::DraftInput,
     #[cfg(all(test, feature = "installed-resident-output"))]
     ordinary_pdf_fixture: Option<(std::path::PathBuf, std::path::PathBuf)>,
     #[cfg(all(feature = "installed-resident-output", test))]
@@ -577,6 +589,8 @@ impl ResidentSourceOwner {
             opened_output: None,
             #[cfg(feature = "installed-resident-output")]
             reader_save: None,
+            #[cfg(feature = "installed-resident-output")]
+            editor: editor::DraftInput::default(),
             #[cfg(all(test, feature = "installed-resident-output"))]
             ordinary_pdf_fixture: None,
             #[cfg(all(feature = "installed-resident-output", test))]
@@ -634,6 +648,9 @@ impl ResidentSourceOwner {
             || RequestInput::new(corner.clone(), None),
         )?;
         session.finish_source_request();
+        #[cfg(feature = "installed-resident-output")]
+        self.editor
+            .configure(corner, session.source_runtime().identity());
         self.session = Some(Box::new(session));
         self.reconnect = true;
         log::info!("Resident Reader activated before the first request");
@@ -899,6 +916,7 @@ impl ResidentSourceOwner {
                 self.check_reader_save();
             }
             self.reader_save = None;
+            self.cancel_editor();
         }
         self.deadline = Some(released.released_at + acquisition);
         self.input = Some(released.input);
@@ -1039,7 +1057,7 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn observe_reader_save(&self, save: &mut ReaderSave) -> Result<bool> {
+    fn observe_reader_save(&mut self, save: &mut ReaderSave) -> Result<bool> {
         let input = save
             .input
             .as_mut()
@@ -1090,7 +1108,20 @@ impl ResidentSourceOwner {
                     stored_answer,
                 )?;
                 if let Some(page) = baseline {
-                    if !super::orchestrator::stock_reader::StockTypedBaseline::remember_native_reply(
+                    use super::orchestrator::stock_reader::StockTypedBaseline;
+                    if self.editor.enabled() {
+                        self.editor.stage(
+                            StockTypedBaseline::native_arm(
+                                &ledger,
+                                observation.clone(),
+                                save.binding_revision,
+                                root,
+                                page.clone(),
+                            )
+                            .ok(),
+                        );
+                    }
+                    if !StockTypedBaseline::remember_native_reply(
                         &ledger,
                         observation,
                         save.binding_revision,

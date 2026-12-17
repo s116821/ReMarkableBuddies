@@ -75,6 +75,40 @@ fn save_boundary(
 }
 
 impl StockTypedBaseline {
+    pub(in crate::workflow) fn native_arm(
+        ledger: &Ledger,
+        observation: SourceObservation,
+        binding_revision: Uuid,
+        root_revision: Uuid,
+        page: native_text::NativeText,
+    ) -> Result<Self> {
+        let armed = Self {
+            observation,
+            binding_revision,
+            root_revision: Some(root_revision),
+            page,
+        };
+        armed.current_native_binding(ledger)?;
+        history_heading_steps(&armed.page)?;
+        Ok(armed)
+    }
+
+    pub(super) fn current_native_binding(
+        &self,
+        ledger: &Ledger,
+    ) -> Result<HistoricalPageAssociation> {
+        let saved = self.observation();
+        let binding = stock_binding(ledger, saved.document, saved.page)?
+            .context("Native draft binding absent")?;
+        ensure!(
+            binding.binding_revision() == self.binding_revision
+                && Some(binding.root_revision()) == self.root_revision
+                && binding.receipt().evidence_origin == "installed-native-guarded-v1",
+            "Native draft binding or conversation root changed"
+        );
+        Ok(binding)
+    }
+
     pub(in crate::workflow::orchestrator::stock_reader) fn remember(
         mut self,
         ledger: &Ledger,
@@ -124,23 +158,23 @@ impl StockTypedBaseline {
         expected: &SourceObservation,
         saved: TypedReadback,
         reply_id: Option<Uuid>,
-    ) -> Result<bool> {
+    ) -> Result<Option<Self>> {
         let (current, page, feedback) = match saved {
             TypedReadback::Answer(_, observation, page) => (observation, page, false),
             TypedReadback::Feedback(_, observation, page) => (observation, page, true),
-            TypedReadback::None => return Ok(false),
+            TypedReadback::None => return Ok(None),
         };
         if current.document != expected.document
             || current.page != expected.page
             || current.session != expected.session
             || current.visit != expected.visit
         {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(binding) = stock_binding(ledger, current.document, current.page)?
             .filter(|binding| binding.receipt().conversation == conversation)
         else {
-            return Ok(false);
+            return Ok(None);
         };
 
         // Do not attach a late save to a newer exchange on the same page.
@@ -167,15 +201,19 @@ impl StockTypedBaseline {
                                 e.native_operation == operation && e.observation == current
                             }))))
         }) {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(Self::remember_native_reply(
+        let armed = Self::native_arm(
             ledger,
             current,
             binding.binding_revision(),
             binding.root_revision(),
             page,
-        ))
+        )?;
+        if save_boundary(ledger, &binding, armed.observation(), &armed.page).is_err() {
+            log::warn!("Could not cache the visible native reply for draft recovery");
+        }
+        Ok(Some(armed))
     }
 
     pub(in crate::workflow) fn native_draft(

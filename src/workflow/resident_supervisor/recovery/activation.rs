@@ -849,6 +849,41 @@ impl Session {
     pub(in crate::workflow) fn source_runtime(&self) -> &ResidentRuntime {
         &self.runtime
     }
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn draft_ready(&mut self) -> Result<bool> {
+        self.runtime.draft_ready()
+    }
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn retire_draft(&mut self) {
+        self.runtime.retire_draft();
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn with_editor<T>(
+        &mut self,
+        health: &mut ServiceHealth,
+        start: bool,
+        action: impl FnOnce(
+            &mut crate::workflow::resident_client::ResidentConnection,
+            Instant,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<T>,
+    ) -> Result<T> {
+        let Self { pending, runtime } = self;
+        let identity = runtime.identity().clone();
+        // Use the same bounded exchange as other resident reads. No lease or
+        // operation deadline spans the time the user spends typing.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut check = || pending.session_current(&identity, health, &mut || Ok(()), deadline);
+        check()?;
+        if start {
+            runtime.reconnect(deadline, &mut check)?;
+        }
+        runtime.with_connection(deadline, &mut check, |connection, progress| {
+            action(connection, deadline, progress)
+        })
+    }
+
     pub(crate) fn finish_source_request(&mut self) {
         self.runtime.retire_connection();
     }

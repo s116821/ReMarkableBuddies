@@ -2404,10 +2404,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         self.run_loop_with_settings(None, None)
     }
 
-    pub fn run_local_loop(&mut self, dispatch: Dispatch<'_>) -> Result<()> {
+    pub fn run_local_loop(&mut self, mut dispatch: Dispatch<'_>) -> Result<()> {
         dispatch.require_ledger(&self.ledger)?;
         self.set_local_handwriting(&dispatch)?;
-        self.run_loop_with_settings(Some(&dispatch), Some(dispatch.config))
+        let config = dispatch.config;
+        self.run_loop_with_settings(Some(&mut dispatch), Some(config))
     }
 
     pub fn run_reader_loop(&mut self, config: &Config) -> Result<()> {
@@ -2420,7 +2421,7 @@ impl<M: LLMEngine> Orchestrator<M> {
 
     fn run_loop_with_settings(
         &mut self,
-        dispatch: Option<&Dispatch<'_>>,
+        #[allow(unused_mut)] mut dispatch: Option<&mut Dispatch<'_>>,
         config: Option<&Config>,
     ) -> Result<()> {
         info!("Starting Reader Buddy main loop");
@@ -2431,7 +2432,36 @@ impl<M: LLMEngine> Orchestrator<M> {
             if self.trigger_enabled && !self.workflow.wait_for_idle_batch(None, config)? {
                 continue;
             }
-            match self.run_iteration_with_trigger(false, dispatch, config) {
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            if let Some(offer) = self.workflow.take_editor_offer() {
+                let Some(local) = dispatch.as_deref_mut() else {
+                    self.workflow.finish_editor_offer(None);
+                    continue;
+                };
+                let draft = offer.draft;
+                let delivery = self.submit_live_typed_followup(
+                    local,
+                    crate::storage::Uuid::from_bytes(*draft.0.as_bytes()),
+                    offer.armed,
+                    offer.text,
+                    offer.input,
+                    |workflow, input, conversation, _, _| {
+                        workflow.clear_editor_draft(input, conversation, draft)
+                    },
+                );
+                match delivery {
+                    Ok((_, next)) => self.workflow.finish_editor_offer(next),
+                    Err(error) => {
+                        self.workflow.finish_editor_offer(None);
+                        if self.workflow.runtime_failed() {
+                            return Err(error);
+                        }
+                        error!("Typed reply interrupted: {error:#}");
+                    }
+                }
+                continue;
+            }
+            match self.run_iteration_with_trigger(false, dispatch.as_deref(), config) {
                 Ok(_) => info!("Iteration completed successfully"),
                 Err(e) => {
                     error!("Error in iteration: {}", e);

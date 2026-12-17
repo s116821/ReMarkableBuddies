@@ -220,11 +220,21 @@ sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
 
 Staging checks the candidate against the current Buddy revision and the archive
 against the pinned SHA256
-`036ba3494eed2093a70d9d6c013df1bf7e13b63b129544295851f94281d7f34d`.
-This [SDK build](https://github.com/s116821/ReMarkableOpenSDK/commit/1a3ae41a7595ddeb9981b3c53e330875b34178ae)
-adds local refusal codes to the supervised editor log. When an initial
+`c6e2d0dbe611aaf09b9091126e3d3f58986f7e84f948fadb674c8737fa73f80d`.
+This [SDK build](https://github.com/s116821/ReMarkableOpenSDK/commit/cb417c8c087668ee42423ebafa842b8e9e0b0232)
+adds the focused draft protocol. When an initial
 observation fails, check the `Buddy editor refused` line in `stderr.log`
 before investigating insertion or model delivery.
+
+The preview accepts an optional Return mapping for the ordinary local service.
+Set `REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in that service's environment
+only for an explicit keyboard trial. Leaving it unset preserves ordinary Return
+behavior. The application arms the selected conversation after a verified answer
+save. A Return key or newline input-method commit at the end of a new draft can
+then submit that draft. A save or page turn alone never sends a question.
+The physical keyboard events and the stock editor field still need confirmation
+on the device. The stable package qualification workflow continues to require
+its separately approved SDK release.
 
 When updating the archive digest, copy the reviewed `profile.json` and
 `generic/libbuddyeditor.so` hashes from the SDK’s `SHA256SUMS` into
