@@ -2234,15 +2234,13 @@ impl ResidentRenderer for Renderer {
                 for (ch, start) in text_characters_with_start(&text, installed) {
                     pulse()?;
                     self.pin.current()?;
-                    {
-                        // End the borrow before the guard can re-enter the backend.
-                        let mut keyboard = self.keyboard.borrow_mut();
-                        if start {
-                            keyboard.start_keypresses()?;
-                        }
-                        keyboard.character_to_keypresses(ch, installed)?;
+                    // The next iteration checks input before another character.
+                    // For the last one, step checks input after key cleanup.
+                    let mut keyboard = self.keyboard.borrow_mut();
+                    if start {
+                        keyboard.start_keypresses()?;
                     }
-                    pulse()?;
+                    keyboard.character_to_keypresses(ch, installed)?;
                 }
                 Ok(())
             })();
@@ -2422,13 +2420,10 @@ pub(in crate::workflow) mod saved_reader {
         )
     }
 
-    pub(in crate::workflow) fn draft(
-        ledger: &Ledger,
+    pub(in crate::workflow) fn draft_scene(
         runtime: &RuntimeIdentity,
         target: &ReaderFacts,
-    ) -> Result<Option<(SourceObservation, String)>> {
-        use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
-
+    ) -> Result<(SourceObservation, Vec<u8>)> {
         let owner = current_owner(runtime)?;
         ensure!(
             owner.document == target.page().document.to_string()
@@ -2446,12 +2441,11 @@ pub(in crate::workflow) mod saved_reader {
             capability_revision: hex(&runtime.profile_sha256),
             evidence_procedure: "installed-saved-draft-v1".into(),
         };
-        let draft = StockTypedBaseline::native_draft(ledger, &current, &scene)?;
         ensure!(
             current_owner(runtime)? == owner,
             "Reader draft visit changed"
         );
-        Ok(draft.map(|text| (current, text)))
+        Ok((current, scene))
     }
 
     impl Watch {

@@ -614,10 +614,50 @@ pub(super) fn check_typed_reader_on_bound_page(
     visit.session = "typed-follow-up-session".into();
     visit.visit = "typed-follow-up-visit".into();
     visit.content_revision = Some("current-typed-fixture".into());
+    let operation = ConversationId::new_v4();
+    let typed = "Clarify that in one line.";
+    let user = crate::writer::stage(operation, "composer-user");
+    let submission = ledger.append_reader_submission(
+        ledger.expected(Namespace::Conversation, conversation)?,
+        Turn {
+            id: user,
+            conversation,
+            exchange: operation,
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Interpreted,
+            text: Some(typed.into()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: 1,
+            updated_ms: 1,
+            completion: None,
+        },
+    )?;
+    check_submitted_reader(ledger, config, submission, visit, prior, original_images)
+}
+
+pub(super) fn check_submitted_reader(
+    ledger: &Ledger,
+    config: &crate::config::Config,
+    submission: crate::conversation::SubmittedUser,
+    visit: crate::conversation::SourceObservation,
+    prior: (&str, Option<(&str, &str)>),
+    original_images: Option<&[String]>,
+) -> Result<()> {
+    use crate::conversation::Role;
+    let conversation = submission.turn().conversation;
+    let user = submission.turn().id;
+    let typed = submission
+        .turn()
+        .text
+        .clone()
+        .context("missing submitted question")?;
     let scope = crate::workflow::conversation_dispatch::RequestScope {
         conversation,
-        operation: ConversationId::new_v4(),
-        root: ledger.expected(Namespace::Conversation, conversation)?,
+        operation: submission.turn().exchange,
+        root: submission.prior_root().clone(),
         source: visit.clone(),
     };
     let calls = Rc::new(RefCell::new(vec![]));
@@ -631,26 +671,6 @@ pub(super) fn check_typed_reader_on_bound_page(
         intent: json!({"version":1,"intent":"no-restriction"}),
         case: Case::Disabled,
     };
-    let typed = "Clarify that in one line.";
-    let user = crate::writer::stage(scope.operation, "composer-user");
-    let submission = ledger.append_reader_submission(
-        scope.root.clone(),
-        Turn {
-            id: user,
-            conversation,
-            exchange: scope.operation,
-            sequence: 0,
-            role: Role::User,
-            mode: Mode::Reader,
-            outcome: Outcome::Interpreted,
-            text: Some(typed.into()),
-            sources: vec![],
-            correction_of: None,
-            created_ms: 1,
-            updated_ms: 1,
-            completion: None,
-        },
-    )?;
     let revision = ledger.expected(Namespace::Conversation, user)?;
     typed_dispatch.reader_submitted(
         ledger,
@@ -673,7 +693,7 @@ pub(super) fn check_typed_reader_on_bound_page(
         anyhow::bail!("expected the same submitted User and one answer draft");
     };
     assert_eq!(question.id, user);
-    assert_eq!(question.text.as_deref(), Some(typed));
+    assert_eq!(question.text.as_deref(), Some(typed.as_str()));
     assert_eq!(draft.role, Role::Assistant);
     assert_eq!(draft.text.as_deref(), Some("Typed continuation answer."));
     {

@@ -2882,7 +2882,7 @@ pub(super) struct SavedScene {
     pub(super) evidence_procedure: &'static str,
 }
 
-const UNSENT_READER_DRAFT: &str = "Unsent follow-up\n\n";
+const UNSENT_READER_DRAFT: &str = "double that\n\n";
 
 impl SavedScene {
     fn observation(&self, saved: &str, procedure: &str) -> SourceObservation {
@@ -3039,9 +3039,10 @@ impl ResidentRenderer for SavedSceneOutput {
             "fixture lost the answer input acknowledgment"
         );
         if self.edit_at_release && typed.ends_with("Four.\n") {
-            lease.after_text_release(Err(
-                crate::workflow::resident_source::ForegroundInterrupted.into(),
-            ))?;
+            lease.owner.foreground_interrupted = true;
+            let closing = lease.current();
+            assert!(closing.is_err());
+            lease.after_text_release(closing)?;
             assert!(
                 lease.current().is_err(),
                 "a submitted reply cannot emit more keys"
@@ -5962,6 +5963,7 @@ fn check_ordinary_submissions(
                     if turn.text.as_deref().is_some_and(|text| text.contains(UNSENT_READER_DRAFT.trim())))));
                 let mut visit = current.clone();
                 visit.visit = "reopened-editor".into();
+                visit.evidence_procedure = "installed-saved-draft-v1".into();
                 assert_eq!(
                     StockTypedBaseline::native_draft(&reopened, &visit, &bytes)?.as_deref(),
                     Some(UNSENT_READER_DRAFT),
@@ -5969,10 +5971,61 @@ fn check_ordinary_submissions(
                 let changed = staged_question_scene(
                     &scene.borrow().last().unwrap().replace("Four.", "Five."),
                 );
-                visit.content_revision = Some(crate::storage::digest(&changed));
-                assert!(StockTypedBaseline::native_draft(&reopened, &visit, &changed)?.is_none());
-            }
-            if !cleanup_settled && !confirms_deletion_writes {
+                let mut stale = visit.clone();
+                stale.content_revision = Some(crate::storage::digest(&changed));
+                assert!(StockTypedBaseline::native_draft(&reopened, &stale, &changed)?.is_none());
+                let operation = ConversationId::new_v4();
+                assert!(StockTypedBaseline::submit_native(
+                    &reopened,
+                    operation,
+                    &visit,
+                    || Ok((stale.clone(), changed.clone())),
+                    |_, _| panic!("a changed edit must not be cleared"),
+                )
+                .is_err());
+
+                let original = staged_question_scene(&written.borrow().concat());
+                let cleared = Cell::new(false);
+                let (submitted, after) = StockTypedBaseline::submit_native(
+                    &reopened,
+                    operation,
+                    &visit,
+                    || {
+                        if !cleared.get() {
+                            return Ok((visit.clone(), bytes.clone()));
+                        }
+                        let mut after = visit.clone();
+                        after.content_revision = Some(crate::storage::digest(&original));
+                        Ok((after, original.clone()))
+                    },
+                    |expected, draft| {
+                        assert_eq!(expected, &visit);
+                        assert_eq!(draft, UNSENT_READER_DRAFT);
+                        let user = crate::writer::stage(operation, "composer-user");
+                        assert!(reopened.inspect(conversation, false)?.iter().any(
+                            |r| matches!(r, Record::Turn(t) if t.id == user && t.text.as_deref() == Some(draft))
+                        ));
+                        assert!(!cleared.replace(true));
+                        Ok(())
+                    },
+                )?;
+                assert!(StockTypedBaseline::submit_native(
+                    &reopened,
+                    ConversationId::new_v4(),
+                    &visit,
+                    || Ok((visit.clone(), bytes.clone())),
+                    |_, _| panic!("a replay must not clear anything"),
+                )
+                .is_err());
+                super::installed_reader_memory::check_submitted_reader(
+                    &reopened,
+                    &config,
+                    submitted,
+                    after,
+                    (QUESTION, Some(("Four.", "completed"))),
+                    None,
+                )?;
+            } else if !cleanup_settled && !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,
                     &config,
