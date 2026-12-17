@@ -5934,6 +5934,8 @@ fn check_ordinary_submissions(
             if readback == SavedReadback::WithUnsentDraft {
                 use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
+                // End the original service lifetime before simulating restart.
+                drop((live, workflow, dispatch, ledger, store));
                 let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
                 let bytes = staged_question_scene(scene.borrow().last().unwrap());
                 let raw_digest = crate::storage::digest(&bytes);
@@ -6025,7 +6027,11 @@ fn check_ordinary_submissions(
                     (QUESTION, Some(("Four.", "completed"))),
                     None,
                 )?;
-            } else if !cleanup_settled && !confirms_deletion_writes {
+                drop(reopened);
+                std::fs::remove_dir_all(base)?;
+                continue;
+            }
+            if !cleanup_settled && !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,
                     &config,
