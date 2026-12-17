@@ -1605,6 +1605,15 @@ impl ResidentOutputBackend for NativeOutputBackend {
         self.reuse_binding = reuse_binding;
         Ok(())
     }
+    #[cfg(feature = "installed-resident-output")]
+    fn typed_reply_keyboard(&self, runtime: &RuntimeIdentity) -> Result<Rc<RefCell<Keyboard>>> {
+        self.pin.current()?;
+        ensure!(
+            matches!(self.pin.as_ref(), OutputPin::Installed(pin) if pin.admits(runtime)),
+            "Native reply keyboard runtime changed"
+        );
+        Ok(self.keyboard.clone())
+    }
     fn owned_keyboard(&mut self) -> Result<Option<PathBuf>> {
         self.keyboard.borrow_mut().owned_sysfs()
     }

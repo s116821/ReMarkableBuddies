@@ -5,8 +5,7 @@ use super::super::{
 };
 use super::{
     digest, format_answer_after_question, format_question, native_text, read_revision_at,
-    return_question_position, stock_observation, EditAction, Result, TypedReadback,
-    TypedReplyDelivery, Uuid,
+    return_question_position, stock_observation, EditAction, Result, TypedReadback, Uuid,
 };
 use crate::storage::{Store, StorePaths};
 use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
@@ -89,7 +88,7 @@ fn with_saved_page(
                 .open(&path)?
                 .write_all(scene)?;
             Ok(StockWrite {
-                keyboard: Keyboard::try_new(true, true)?,
+                keyboard: super::ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
                 scene: StockScene {
                     watch: SceneEvents::new(path.clone())?,
                     path: path.clone(),
@@ -202,6 +201,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
         };
         let visit = super::TypedVisit::Native {
             editor: target.opened.session.clone(),
+            keyboard: super::ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
             source: &source,
         };
         let saved = visit.observation(target.opened, digest(&edited), true)?;
@@ -228,22 +228,13 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             baseline: Some(&initial),
             inserted: false,
         };
-        for (request, notice, delivery) in [
+        for (request, notice) in [
             (
                 "save that note",
                 "Saved to your configured note destination.",
-                TypedReplyDelivery::Confirmed,
             ),
-            (
-                "revise",
-                conversation_feedback::SAVED_DRAFT_NOTICE,
-                TypedReplyDelivery::AwaitingPage,
-            ),
-            (
-                "why?",
-                conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
-                TypedReplyDelivery::AwaitingPage,
-            ),
+            ("revise", conversation_feedback::SAVED_DRAFT_NOTICE),
+            ("why?", conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE),
         ] {
             let typed = staged_question_scene(&format!("{title}\n\n{request}\n{draft}"));
             let current = stock_observation(target.opened, digest(&typed))?;
@@ -264,7 +255,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
                 &seal,
                 page
             )?
-            .into_baseline(delivery, binding)
+            .into_baseline(binding)
             .is_none());
 
             let prefix = format!("{question}{}", format_answer_after_question(notice));
@@ -305,7 +296,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             let changed = staged_question_scene(&format!("{title}\n\n{prefix}{draft}"));
             assert!(recheck(&mut save(&changed)?).is_err());
             let baseline = feedback
-                .into_baseline(delivery, binding)
+                .into_baseline(binding)
                 .expect("verified feedback remains editable");
             assert_eq!(baseline.observation.evidence_procedure, super::PROCEDURE);
             assert_eq!(

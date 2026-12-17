@@ -122,18 +122,13 @@ impl StockTypedBaseline {
         conversation: Uuid,
         operation: Uuid,
         expected: &SourceObservation,
-        delivery: TypedReplyDelivery,
         saved: TypedReadback,
         reply_id: Option<Uuid>,
     ) -> Result<bool> {
         let (current, page, feedback) = match saved {
-            TypedReadback::Answer(_, observation, page)
-                if delivery == TypedReplyDelivery::Confirmed =>
-            {
-                (observation, page, false)
-            }
+            TypedReadback::Answer(_, observation, page) => (observation, page, false),
             TypedReadback::Feedback(_, observation, page) => (observation, page, true),
-            _ => return Ok(false),
+            TypedReadback::None => return Ok(false),
         };
         if current.document != expected.document
             || current.page != expected.page

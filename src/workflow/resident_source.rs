@@ -489,7 +489,12 @@ impl super::Workflow {
     pub(super) fn with_native_reply_input<T>(
         &mut self,
         expected: &crate::conversation::SourceObservation,
-        write: impl FnOnce(&mut Self, &mut RequestInput, String) -> Result<T>,
+        write: impl FnOnce(
+            &mut Self,
+            &mut RequestInput,
+            String,
+            super::resident_output::ReplyKeyboard,
+        ) -> Result<T>,
     ) -> Result<T> {
         self.check_request_progress()?;
         let owner = self
@@ -506,8 +511,22 @@ impl super::Workflow {
             "Native editor changed"
         );
         let editor = format!("{}:{}", identity.pid, identity.start_ticks);
+        let keyboard = self
+            .device
+            .resident_output_backend()
+            .context("Native output backend absent")?
+            .typed_reply_keyboard(&identity)?;
+        let path = keyboard
+            .try_borrow_mut()?
+            .owned_sysfs()?
+            .context("Native keyboard absent")?;
+        owner
+            .input
+            .as_mut()
+            .context("Native Submit input absent")?
+            .bind_owned_keyboard(&path)?;
         let mut input = owner.input.take().context("Native Submit input absent")?;
-        let result = write(self, &mut input, editor);
+        let result = write(self, &mut input, editor, keyboard);
         self.resident_source
             .as_mut()
             .context("Native editor ended")?

@@ -24,7 +24,7 @@ use crate::{
                 saved_reader::{read_revision_at, InexactSave, SavedText, SceneEvents},
                 unified_stock_reader_text, KEYBOARD_MAX_CHARACTERS,
             },
-            format_answer_after_question, format_exchange, ResidentOutputText,
+            format_answer_after_question, format_exchange, ReplyKeyboard, ResidentOutputText,
         },
     },
 };
@@ -927,9 +927,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             let prepared = match staged {
                 Some(staged) => {
                     let (mut output, prefix) = staged?;
-                    let (tail, notice) = stock_answer_tail(&reading.answer, |text| {
-                        output.keyboard.supports_text(text)
-                    });
+                    let (tail, notice) =
+                        stock_answer_tail(&reading.answer, |text| output.supports_text(text));
                     let expected = prefix.clone() + &tail;
                     let revision = output.wait_for_text(
                         &target,
@@ -1553,7 +1552,7 @@ struct StockRecognitionDisplay<'request, 'page> {
 }
 
 struct StockWrite {
-    keyboard: Keyboard,
+    keyboard: ReplyKeyboard,
     scene: StockScene,
     cursor: StockCursor,
     heading: Option<(String, native_text::NativeText)>,
@@ -1773,8 +1772,20 @@ impl StockWrite {
         let text = unified_stock_reader_text(new, reader, |text| {
             text.chars().count() <= KEYBOARD_MAX_CHARACTERS && keyboard.supports_text(text)
         });
+        let output = Self::watch_keyboard(path, ReplyKeyboard::new(keyboard.into()))?;
+        output.check_text(&text)?;
+        let keyboard_path = output
+            .keyboard
+            .try_borrow_mut()?
+            .owned_sysfs()?
+            .context("Stock Reader keyboard unavailable")?;
+        input.bind_owned_keyboard(&keyboard_path)?;
+        Ok((output, text))
+    }
+
+    fn watch_keyboard(path: PathBuf, keyboard: ReplyKeyboard) -> Result<Self> {
         let watch = SceneEvents::new(path.clone())?;
-        let mut output = Self {
+        Ok(Self {
             keyboard,
             scene: StockScene {
                 path,
@@ -1784,14 +1795,7 @@ impl StockWrite {
             },
             cursor: StockCursor::Body,
             heading: None,
-        };
-        output.check_text(&text)?;
-        let keyboard_path = output
-            .keyboard
-            .owned_sysfs()?
-            .context("Stock Reader keyboard unavailable")?;
-        input.bind_owned_keyboard(&keyboard_path)?;
-        Ok((output, text))
+        })
     }
 
     fn write_blank(
@@ -1811,9 +1815,15 @@ impl StockWrite {
         self.write(workflow, target, input, text, target.revision().as_deref())
     }
 
+    fn supports_text(&self, text: &str) -> bool {
+        self.keyboard
+            .try_borrow()
+            .is_ok_and(|keyboard| keyboard.supports_text(text))
+    }
+
     fn check_text(&self, text: &str) -> Result<()> {
         ensure!(
-            text.chars().count() <= KEYBOARD_MAX_CHARACTERS && self.keyboard.supports_text(text),
+            text.chars().count() <= KEYBOARD_MAX_CHARACTERS && self.supports_text(text),
             "Stock Reader output exceeds the keyboard's bounds"
         );
         Ok(())
@@ -1878,12 +1888,15 @@ impl StockWrite {
         };
         require_revision()?;
         if let StockCursor::AfterHeading(steps) = self.cursor {
-            self.keyboard.move_after_stock_heading(steps, &mut guard)?;
+            self.keyboard
+                .try_borrow_mut()?
+                .move_after_stock_heading(steps, &mut guard)?;
             guard()?;
             require_revision()?;
         }
+        let mut keyboard = self.keyboard.try_borrow_mut()?;
         write_stock(
-            &mut self.keyboard,
+            &mut keyboard,
             text,
             matches!(self.cursor, StockCursor::Body),
             &mut guard,
@@ -2704,7 +2717,7 @@ LastOpen=@ByteArray({document})
             let path = notebook.scene_path(&opened)?;
             let metadata = fs::metadata(path.parent().context("fixture notebook absent")?)?;
             let mut output = StockWrite {
-                keyboard: Keyboard::try_new(true, true)?,
+                keyboard: ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
                 scene: StockScene {
                     watch: SceneEvents::new(path.clone())?,
                     path: path.clone(),
@@ -3881,7 +3894,7 @@ ANSWER: Deferred"#;
                 })
             };
             let mut output = StockWrite {
-                keyboard: Keyboard::try_new(true, true)?,
+                keyboard: ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
                 scene: watch(scene_path.clone(), 2)?,
                 cursor: StockCursor::Body,
                 heading: None,

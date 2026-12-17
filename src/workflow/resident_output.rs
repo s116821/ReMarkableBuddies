@@ -197,10 +197,20 @@ pub struct SelectedFirstRenderer {
     pub watch: Box<dyn ReaderSaveObservation>,
 }
 
+#[cfg(feature = "installed-resident-output")]
+pub type ReplyKeyboard = std::rc::Rc<std::cell::RefCell<crate::device::keyboard::Keyboard>>;
+
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must resolve page ownership through existing Ledger bindings.
 pub trait ResidentOutputBackend {
+    /// A native reply runs under the observer that was opened with this
+    /// keyboard present. Creating another input device invalidates that guard.
+    #[cfg(feature = "installed-resident-output")]
+    fn typed_reply_keyboard(&self, _runtime: &RuntimeIdentity) -> Result<ReplyKeyboard> {
+        anyhow::bail!("No installed reply keyboard")
+    }
+
     #[cfg(feature = "installed-resident-output")]
     fn prepare_selected_first_answer(
         &mut self,

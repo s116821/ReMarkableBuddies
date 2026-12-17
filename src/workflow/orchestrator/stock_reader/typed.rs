@@ -219,61 +219,64 @@ impl<M: LLMEngine> Orchestrator<M> {
         // Check the installed writer and its target before accepting a turn.
         // A valid Reader binding alone does not guarantee keyboard support.
         let notebook = Notebook::installed()?.for_typed_reply();
-        let (conversation, delivery, readback, reply_id) =
-            self.workflow
-                .with_native_reply_input(expected, |workflow, input, editor| {
-                    let selected = notebook.select_in(&editor)?;
-                    ensure!(
-                        selected.document() == expected.document
-                            && selected.page() == expected.page
-                            && selected.visit == expected.visit,
-                        "Submitted native page changed"
-                    );
-                    input.require_quiet()?;
-                    let owner = workflow
-                        .resident_source
-                        .as_ref()
-                        .context("Native editor absent")?;
-                    let (submitted, cleared, scene) = StockTypedBaseline::submit_native(
-                        &self.ledger,
-                        operation,
-                        expected,
-                        || {
-                            owner
-                                .native_draft_scene()?
-                                .context("Native draft visit ended")
-                        },
-                        clear_if_current,
-                    )?;
-                    let conversation = submitted.turn().conversation;
-                    let mut page = StockTypedPage::new(
-                        notebook,
-                        workflow,
-                        input,
-                        &cleared,
-                        &scene,
-                        operation,
-                        TypedVisit::Native {
-                            editor,
-                            source: &cleared,
-                        },
-                    )?;
-                    let delivery = dispatch.answer_typed_followup(
-                        &self.ledger,
-                        &mut self.llm,
-                        submitted,
-                        cleared.clone(),
-                        &mut page,
-                    )?;
-                    let reply_id = page
-                        .state
-                        .content
-                        .exchanges
-                        .first()
-                        .and_then(|exchange| exchange.turns.get(1))
-                        .map(|turn| turn.id);
-                    Ok((conversation, delivery, page.readback, reply_id))
-                })?;
+        let (conversation, delivery, readback, reply_id) = self.workflow.with_native_reply_input(
+            expected,
+            |workflow, input, editor, keyboard| {
+                let selected = notebook.select_in(&editor)?;
+                ensure!(
+                    selected.document() == expected.document
+                        && selected.page() == expected.page
+                        && selected.visit == expected.visit,
+                    "Submitted native page changed"
+                );
+                input.require_quiet()?;
+                let owner = workflow
+                    .resident_source
+                    .as_ref()
+                    .context("Native editor absent")?;
+                let (submitted, cleared, scene) = StockTypedBaseline::submit_native(
+                    &self.ledger,
+                    operation,
+                    expected,
+                    || {
+                        owner
+                            .native_draft_scene()?
+                            .context("Native draft visit ended")
+                    },
+                    clear_if_current,
+                )?;
+                let conversation = submitted.turn().conversation;
+                let mut page = StockTypedPage::new(
+                    notebook,
+                    workflow,
+                    input,
+                    &cleared,
+                    &scene,
+                    operation,
+                    TypedVisit::Native {
+                        editor,
+                        keyboard,
+                        source: &cleared,
+                    },
+                )?;
+                let delivery = dispatch.answer_typed_followup(
+                    &self.ledger,
+                    &mut self.llm,
+                    submitted,
+                    cleared.clone(),
+                    &mut page,
+                );
+                let reply_id = page
+                    .state
+                    .content
+                    .exchanges
+                    .first()
+                    .and_then(|exchange| exchange.turns.get(1))
+                    .map(|turn| turn.id);
+                let readback = page.settled_readback(&delivery);
+                Ok((conversation, delivery, readback, reply_id))
+            },
+        )?;
         // A failed cache update cannot turn a delivered reply into a retry.
         if !matches!(readback, TypedReadback::None)
             && !StockTypedBaseline::remember_typed_reply(
@@ -281,7 +284,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                 conversation,
                 operation,
                 expected,
-                delivery,
                 readback,
                 reply_id,
             )
@@ -289,7 +291,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         {
             log::warn!("Could not cache the visible native reply for the next edit");
         }
-        Ok(delivery)
+        delivery
     }
 
     /// Read an edit above the last verified content on the same bound page.
@@ -390,7 +392,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         // Passing the full reply into prepare_reader would reject it before that choice.
         let (mut output, _) =
             StockWrite::prepare_reader(&target, input, false, ResidentOutputText::Plain(""))?;
-        let (tail, notice) = stock_answer_tail(body, |text| output.keyboard.supports_text(text));
+        let (tail, notice) = stock_answer_tail(body, |text| output.supports_text(text));
         output.cursor = StockCursor::AfterHeading(cursor);
         output.scene.before_paragraphs = before_paragraphs;
         let completion = self.ledger.write_reader_return(reply, notice, |start| {
@@ -462,12 +464,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             submitted,
             cleared,
             &mut page,
-        )?;
+        );
         self.stock_typed_baseline = page
-            .readback
-            .into_baseline(delivery, bound.binding_revision())
+            .settled_readback(&delivery)
+            .into_baseline(bound.binding_revision())
             .and_then(|baseline| baseline.remember(&self.ledger));
-        Ok(delivery)
+        delivery
     }
 }
 
@@ -553,18 +555,12 @@ impl TypedReadback {
         Ok(original)
     }
 
-    fn into_baseline(
-        self,
-        delivery: TypedReplyDelivery,
-        binding_revision: Uuid,
-    ) -> Option<StockTypedBaseline> {
+    fn into_baseline(self, binding_revision: Uuid) -> Option<StockTypedBaseline> {
         let (observation, page) = match self {
-            Self::Answer(_, observation, page) if delivery == TypedReplyDelivery::Confirmed => {
+            Self::Answer(_, observation, page) | Self::Feedback(_, observation, page) => {
                 (observation, page)
             }
-            // A saved notice is editable even when the full answer is still pending.
-            Self::Feedback(_, observation, page) => (observation, page),
-            _ => return None,
+            Self::None => return None,
         };
         Some(StockTypedBaseline {
             observation,
@@ -594,6 +590,7 @@ enum TypedVisit<'a> {
     Stock,
     Native {
         editor: String,
+        keyboard: ReplyKeyboard,
         source: &'a SourceObservation,
     },
 }
@@ -615,7 +612,7 @@ impl TypedVisit<'_> {
         match self {
             Self::Stock if answer => submitted_observation(selected, seal),
             Self::Stock => stock_observation(selected, seal),
-            Self::Native { editor, source } => {
+            Self::Native { editor, source, .. } => {
                 ensure!(
                     selected.document() == source.document
                         && selected.page() == source.page
@@ -691,6 +688,19 @@ impl<'a> StockTypedPage<'a> {
         workflow.check_request_progress()?;
         input.poll()?;
         Ok(())
+    }
+
+    fn settled_readback(mut self, delivery: &Result<TypedReplyDelivery>) -> TypedReadback {
+        // Dispatch can report a provider failure even after it successfully
+        // showed a notice. Recheck that save without masking the original error.
+        if matches!(self.readback, TypedReadback::Feedback(..)) {
+            if delivery.is_ok() || self.recheck_display().is_ok() {
+                return self.readback;
+            }
+        } else if matches!(delivery, Ok(TypedReplyDelivery::Confirmed)) {
+            return self.readback;
+        }
+        TypedReadback::None
     }
 
     fn recheck_display(&mut self) -> Result<SourceObservation> {
@@ -813,12 +823,21 @@ impl<'a> StockTypedPage<'a> {
                     edit.action == EditAction::PresentUser,
                     "Typed stock prefix absent"
                 );
-                let (mut output, _) = StockWrite::prepare_reader(
-                    &target,
-                    self.input,
-                    false,
-                    ResidentOutputText::Plain(&delta),
-                )?;
+                let mut output = match &self.visit {
+                    TypedVisit::Native { keyboard, .. } => StockWrite::watch_keyboard(
+                        self.notebook.scene_path(&selected)?,
+                        keyboard.clone(),
+                    )?,
+                    TypedVisit::Stock => {
+                        StockWrite::prepare_reader(
+                            &target,
+                            self.input,
+                            false,
+                            ResidentOutputText::Plain(&delta),
+                        )?
+                        .0
+                    }
+                };
                 output.cursor = StockCursor::AfterHeading(history_heading_steps(&self.previous)?);
                 output
             }
@@ -884,9 +903,12 @@ impl<'a> StockTypedPage<'a> {
                     .select_in_for_write(&selected.session, &mut metadata)
             })
         };
-        let rest = write_stock_characters(&mut output.keyboard, &delta[1..], &mut guard);
-        let released = output.keyboard.release_all();
-        rest.and(released)?;
+        {
+            let mut keyboard = output.keyboard.try_borrow_mut()?;
+            let rest = write_stock_characters(&mut keyboard, &delta[1..], &mut guard);
+            let released = keyboard.release_all();
+            rest.and(released)?;
+        }
         let end = Instant::now() + SAVE_BUDGET;
         let (seal, saved_page) = if matches!(
             edit.action,
