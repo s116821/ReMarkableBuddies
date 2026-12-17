@@ -264,6 +264,13 @@ impl Keyboard {
         key_map
     }
 
+    /// Check the RM2 mapping before a question is sent, without opening an input device.
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn rm2_maps_text(text: &str) -> bool {
+        let keys = Self::create_key_map(true);
+        text.chars().all(|ch| keys.contains_key(&ch))
+    }
+
     #[cfg(feature = "development-resident-bootstrap")]
     pub(crate) fn supports_text(&self, text: &str) -> bool {
         self.device.is_some() && text.chars().all(|ch| self.key_map.contains_key(&ch))

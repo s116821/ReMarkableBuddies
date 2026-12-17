@@ -207,6 +207,31 @@ impl Ledger {
         ))
     }
 
+    /// No question keys were sent. Preserve the original exchange without
+    /// replay evidence, even if a newer turn has displaced it on the page.
+    pub(crate) fn write_unstaged_reader_notice(
+        &self,
+        draft: Turn,
+        question: &Turn,
+        binding: &HistoricalPageAssociation,
+        generated_root: &ExpectedHeads,
+        write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
+    ) -> Result<ReaderReadback> {
+        let saved = self.defer_resident_reader_answer(draft, question, binding, None)?;
+        let captured = self.capture_reader_exchange(question, binding, saved.id)?;
+        let root = reader_head(&captured, saved.conversation)?;
+        ensure!(
+            root.parents == generated_root.0
+                && matches!(Self::decode(reader_head(&captured, saved.id)?)?,
+                    Record::Turn(turn) if turn == saved),
+            "Reader notice was superseded"
+        );
+        let mut check = || captured.with_current(&self.store, || Ok(()));
+        check()?;
+        write(&mut check)?;
+        Ok(ReaderReadback::Baseline(root.revision_id))
+    }
+
     pub(crate) fn deferred_reader_notice(
         &self,
         draft: Turn,
@@ -423,6 +448,29 @@ impl Ledger {
         Ok(original)
     }
 
+    fn capture_reader_exchange(
+        &self,
+        user: &Turn,
+        opened: &HistoricalPageAssociation,
+        draft: Uuid,
+    ) -> Result<Captured> {
+        let receipt = opened.receipt();
+        let binding = Self::binding_id(receipt.observed_document, receipt.observed_page);
+        let captured = self.store.capture_values(
+            [user.conversation, user.id, binding, draft]
+                .map(|id| (Namespace::Conversation, id))
+                .into(),
+        )?;
+        if reader_head(&captured, binding)?.revision_id != opened.binding_revision()
+            || !matches!(Self::decode(reader_head(&captured, user.conversation)?)?,
+                Record::Root(root) if root.binding == Some(binding))
+            || !matches!(Self::decode(reader_head(&captured, user.id)?)?, Record::Turn(turn) if turn == *user)
+        {
+            return Err(Refused.into());
+        }
+        Ok(captured)
+    }
+
     fn capture_reader_prewrite(
         &self,
         user: &Turn,
@@ -430,29 +478,10 @@ impl Ledger {
         original: &Captured,
         scene_sha256: &str,
     ) -> Result<(ReaderPrewrite, Captured)> {
-        let receipt = opened.receipt();
-        let binding = Self::binding_id(receipt.observed_document, receipt.observed_page);
         let draft = &original.records[0].1;
-        let captured = self.store.capture_values(
-            [user.conversation, user.id, binding, draft.record]
-                .map(|id| (Namespace::Conversation, id))
-                .into(),
-        )?;
-        let current = |id| {
-            captured
-                .records
-                .iter()
-                .find(|(_, reference)| reference.record == id)
-                .map(|(envelope, _)| envelope)
-                .context("Reader prewrite record unavailable")
-        };
-        let question = current(user.id)?;
+        let captured = self.capture_reader_exchange(user, opened, draft.record)?;
         if captured.generation != original.generation
-            || current(draft.record)?.revision_id != draft.revision
-            || current(binding)?.revision_id != opened.binding_revision()
-            || !matches!(Self::decode(current(user.conversation)?)?,
-                Record::Root(root) if root.binding == Some(binding))
-            || !matches!(Self::decode(question)?, Record::Turn(turn) if turn == *user)
+            || reader_head(&captured, draft.record)?.revision_id != draft.revision
         {
             return Err(Refused.into());
         }
@@ -466,7 +495,7 @@ impl Ledger {
         let proof = ReaderPrewrite {
             binding_revision: opened.binding_revision(),
             question: user.id,
-            question_revision: question.revision_id,
+            question_revision: reader_head(&captured, user.id)?.revision_id,
             scene_sha256: scene_sha256.to_owned(),
         };
         Ok((proof, captured))
@@ -564,12 +593,31 @@ impl Ledger {
     }
 }
 
+fn reader_head(captured: &Captured, id: Uuid) -> Result<&Envelope> {
+    captured
+        .records
+        .iter()
+        .map(|(head, _)| head)
+        .find(|head| head.record_id == id)
+        .context("Reader exchange record unavailable")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::{Fault, StorePaths};
 
-    fn exercise_deferral(stale_question: bool, fault: Fault, revisit: bool) -> Result<()> {
+    enum Case {
+        Staged,
+        Canceled,
+        Revisit,
+        Notice,
+        NoticeInterrupted,
+    }
+
+    fn exercise_deferral(case: Case, fault: Fault) -> Result<()> {
+        let revisit = matches!(case, Case::Revisit);
+        let stale_question = matches!(case, Case::Canceled);
         let path = std::env::temp_dir().join(format!("reader-deferral-{}", Uuid::new_v4()));
         let result = (|| {
             let store = Arc::new(Store::open(StorePaths {
@@ -642,12 +690,14 @@ mod tests {
                 };
                 Ok(turn)
             };
-            let user = append(Role::User, Outcome::Interpreted, "24 / 6")?;
+            let unstaged = matches!(case, Case::Notice | Case::NoticeInterrupted);
+            let user = append(
+                Role::User,
+                Outcome::Interpreted,
+                if unstaged { "24 ÷ 6" } else { "24 / 6" },
+            )?;
             let draft = append(Role::Assistant, Outcome::Generated, "4")?;
-            let original = ledger.reader_deferral_draft(&draft)?;
-            let proof =
-                ledger.capture_reader_prewrite(&user, &opened, &original, &digest(b"scene"))?;
-            if stale_question {
+            let cancel = || -> Result<()> {
                 let mut canceled = user.clone();
                 canceled.outcome = Outcome::Canceled;
                 canceled.updated_ms += 1;
@@ -658,6 +708,47 @@ mod tests {
                     canceled,
                     AttemptReason::Canceled,
                 )?;
+                Ok(())
+            };
+            if unstaged {
+                let interrupted = matches!(case, Case::NoticeInterrupted);
+                let mut typed = false;
+                let mut reached_guard = false;
+                let notice = ledger.write_unstaged_reader_notice(
+                    draft.clone(),
+                    &user,
+                    &opened,
+                    &root()?,
+                    |start| {
+                        if interrupted {
+                            cancel()?;
+                        }
+                        reached_guard = true;
+                        start()?;
+                        typed = true;
+                        Ok(())
+                    },
+                );
+                assert!(reached_guard);
+                assert_eq!(typed, !interrupted);
+                if interrupted {
+                    assert!(notice.is_err());
+                } else {
+                    assert!(
+                        matches!(notice?, ReaderReadback::Baseline(id) if root()? == ExpectedHeads([id].into()))
+                    );
+                }
+                let saved = store.value(Namespace::Conversation, draft.id)?.unwrap();
+                assert!(matches!(Ledger::decode(&saved)?, Record::Turn(turn)
+                    if turn.text == draft.text && turn.exchange == user.exchange
+                        && matches!(turn.outcome, Outcome::AwaitingPage { prewrite: None, .. })));
+                return Ok(());
+            }
+            let original = ledger.reader_deferral_draft(&draft)?;
+            let proof =
+                ledger.capture_reader_prewrite(&user, &opened, &original, &digest(b"scene"))?;
+            if stale_question {
+                cancel()?;
             }
             let before = store.manifests()?.len();
             store.set_fault(fault)?;
@@ -757,19 +848,21 @@ mod tests {
 
     #[test]
     fn stale_scene_heads_keep_the_original_reply_without_the_scene() -> Result<()> {
-        exercise_deferral(true, Fault::None, false)?;
-        exercise_deferral(true, Fault::AfterCommit, false)
+        exercise_deferral(Case::Canceled, Fault::None)?;
+        exercise_deferral(Case::Canceled, Fault::AfterCommit)?;
+        exercise_deferral(Case::Notice, Fault::None)?;
+        exercise_deferral(Case::NoticeInterrupted, Fault::None)
     }
 
     #[test]
     fn deferral_ack_loss_reconciles_the_exact_write_but_storage_failure_does_not_retry(
     ) -> Result<()> {
-        exercise_deferral(false, Fault::AfterCommit, false)?;
-        exercise_deferral(false, Fault::BeforeCommit, false)
+        exercise_deferral(Case::Staged, Fault::AfterCommit)?;
+        exercise_deferral(Case::Staged, Fault::BeforeCommit)
     }
 
     #[test]
     fn returned_typed_answer_claims_the_original_exchange_once_after_restart() -> Result<()> {
-        exercise_deferral(false, Fault::None, true)
+        exercise_deferral(Case::Revisit, Fault::None)
     }
 }

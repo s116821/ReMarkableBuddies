@@ -102,10 +102,22 @@ fn with_saved_page(
         };
         test(&target, &save, &|binding, expected, scene| {
             let revision = Uuid::new_v4();
-            let mut pending = save(&[])?.submitted(
+            let title = super::super::stock_page_text(true, "");
+            let (output, addition) = if let Some(notice) = expected
+                .strip_prefix(&title)
+                .filter(|body| body.starts_with("A: "))
+            {
+                let heading = staged_question_scene(&title);
+                let mut output = save(&heading)?;
+                output.remember_heading(&target, digest(&heading))?;
+                (output, notice)
+            } else {
+                (save(&[])?, expected)
+            };
+            let mut pending = output.submitted(
                 &target,
                 None,
-                expected.into(),
+                addition.into(),
                 binding,
                 ReaderReadback::Baseline(revision),
             );
@@ -139,7 +151,8 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
             format_question("24 / 6?"),
             format_answer_after_question(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE)
         );
-        for history in ["", notice.as_str()] {
+        let notice_only = super::super::stock_question_notice(false, "24 ÷ 6?").unwrap();
+        for history in ["", notice.as_str(), notice_only.as_str()] {
             let text = format!("{title}\n\n{history}");
             let scene = staged_question_scene(&text);
             let baseline = present(binding, &text, &scene)?;
