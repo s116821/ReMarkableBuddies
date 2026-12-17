@@ -620,6 +620,37 @@ impl Pins {
         })
     }
 }
+/// Commit a typed response under the same memory snapshot used at handoff.
+/// Include the document and preference gates in one ordered acquisition.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn with_reader_result<T>(
+    result: Option<&QueryResult>,
+    gates: &[&SelectedAdmission],
+    commit: impl FnOnce(&Store) -> Result<T>,
+) -> Result<T> {
+    let Some(result) = result else {
+        return SelectedAdmission::with_gates(gates, commit);
+    };
+    let mut pins = result
+        .pins
+        .as_ref()
+        .context("Reader memory pins absent")?
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Reader memory pins unavailable"))?;
+    ensure!(
+        pins.result_sha256.as_deref() == Some(result_identity(result)?.as_str()),
+        "Reader memory result changed"
+    );
+    let admissions = pins.admissions.clone();
+    let mut joined: Vec<_> = admissions.iter().collect();
+    joined.extend_from_slice(gates);
+    SelectedAdmission::with_gates(&joined, |store| {
+        pins.validate_current(store)?;
+        pins.consumed = true;
+        commit(store)
+    })
+}
+
 impl SelectedMemory {
     fn query_with_budget(&self, query: &Query, budget: SelectedReadBudget) -> Result<QueryResult> {
         query.validate()?;

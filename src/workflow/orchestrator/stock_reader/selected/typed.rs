@@ -4,13 +4,17 @@ use crate::{
     conversation::{
         receiving::FrozenRequestContext,
         selected_reviewed_save::{
-            submit, submit_reader, SelectedReviewedSave, SelectedSubmittedReader,
+            submit, submit_reader, SelectedReaderRequest, SelectedReviewedSave,
+            SelectedSubmittedReader,
         },
         SelectedBindingInspection, Turn,
     },
     conversation_layout::{stock_draft_matches, writer_draft_text},
     workflow::conversation_dispatch::{TypedReplyDelivery, CHOOSE_DRAFT},
 };
+
+mod page;
+mod reply;
 
 /// A typed question retained in shared storage before the editor clears the draft.
 pub struct SharedStockReader {
@@ -177,6 +181,16 @@ impl Workflow {
         cleared: &SourceObservation,
         cleared_scene: &[u8],
     ) -> Result<FrozenRequestContext> {
+        self.take_shared_reader(pending, cleared, cleared_scene)
+            .map(|(_, request)| request.context)
+    }
+
+    fn take_shared_reader(
+        &self,
+        pending: &mut Option<SharedStockReader>,
+        cleared: &SourceObservation,
+        cleared_scene: &[u8],
+    ) -> Result<(SharedStockReader, SelectedReaderRequest)> {
         let submission = pending
             .as_ref()
             .context("No pending shared Reader submission")?;
@@ -198,8 +212,12 @@ impl Workflow {
             submission
                 .submitted
                 .context(&current, &submission.policy, &submission.binding)?;
-        *pending = None;
-        Ok(context)
+        Ok((
+            pending
+                .take()
+                .context("No pending shared Reader submission")?,
+            context,
+        ))
     }
 
     /// Retain a deliberate editor Save before the editor clears its input.
@@ -332,14 +350,16 @@ impl SharedStockReader {
         reader: Arc<SelectedAdmission>,
         preferences: (ReaderPreferences, SelectionToken),
         receipt: &BindingReceipt,
-        original_question: &Turn,
-        original_answer: &Turn,
-    ) -> Result<()> {
+        original: (&Turn, &Turn),
+        model: &mut dyn LLMEngine,
+        saved: &str,
+        (prompt, expected): (&str, &str),
+    ) -> Result<String> {
         use super::super::tests::staged_question_scene;
         let workflow = Workflow::selected_owned_reader_fixture(reader.clone());
-        let saved = "ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n\nA: 4\n";
         let baseline = staged_question_scene(saved);
-        let edited = staged_question_scene(&saved.replacen("\n\n", "\n\ndouble that", 1));
+        let insert = |exchange: &str| saved.replacen("\n\n", &format!("\n\n{exchange}"), 1);
+        let edited = staged_question_scene(&insert(prompt));
         let mut observation = SourceObservation {
             document: receipt.observed_document,
             page: receipt.observed_page,
@@ -359,7 +379,7 @@ impl SharedStockReader {
             &edited,
         )?;
         let submitted = submission.user().clone();
-        assert_eq!(submitted.text.as_deref(), Some("double that"));
+        assert_eq!(submitted.text.as_deref(), Some(prompt));
         assert!(submitted.sources.is_empty());
         let mut pending = Some(submission);
         assert!(workflow
@@ -371,17 +391,69 @@ impl SharedStockReader {
         assert!(workflow
             .prepare_shared_stock_reader(&mut pending, &other, &baseline)
             .is_err());
-        let request =
-            workflow.prepare_shared_stock_reader(&mut pending, &observation, &baseline)?;
+        let (scope, request) =
+            workflow.take_shared_reader(&mut pending, &observation, &baseline)?;
         assert!(workflow
             .prepare_shared_stock_reader(&mut pending, &observation, &baseline)
             .is_err());
-        assert_eq!(request.request(), &submitted);
-        let [question, answer] = request.history() else {
-            anyhow::bail!("Expected exactly the first exchange in prior history")
+        assert_eq!(request.context.request(), &submitted);
+        if prompt == "double that" {
+            let [question, answer] = request.context.history() else {
+                anyhow::bail!("Expected exactly the first exchange in prior history")
+            };
+            assert_eq!((question, answer), original);
+        }
+        assert_eq!(request.source.sources.len(), 1);
+        assert_eq!(request.source.sources[0].turn, original.0.id);
+
+        // Use the same guarded scene claims as the installed keyboard path.
+        // The editor and its save notifications are modeled here.
+        use crate::workflow::resident_source::SelectedFirstOutputTarget;
+        use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+        let id = |value: Uuid| PageUuid::parse(&value.to_string()).context("invalid page ID");
+        let document = id(observation.document)?;
+        let target = id(observation.page)?;
+        let opened = Selection {
+            facts: ReaderFacts::new(
+                PageKey {
+                    document,
+                    page: target,
+                },
+                vec![id(receipt.source.page)?, target],
+            )
+            .map_err(|error| anyhow::anyhow!("typed page: {error:?}"))?,
+            session: observation.session.clone(),
+            visit: observation.visit.clone(),
+            template: "Blank".into(),
+            pdf: None,
         };
-        assert_eq!(question, original_question);
-        assert_eq!(answer, original_answer);
-        Ok(())
+        let proof = SelectedFirstOutputTarget::for_reused_stock(
+            &scope.binding,
+            &opened,
+            &digest(&baseline),
+        )?;
+        let (pin, token) = page::claim_question(&scope, &proof)?;
+        drop(pin);
+        let (accepted, generated) = scope.respond(&token, request, model, &mut || Ok(()))?;
+        assert_eq!(generated.user, submitted);
+        assert_eq!(generated.written.text.as_deref(), Some(expected));
+        assert_eq!(generated.written.exchange, submitted.exchange);
+        assert_eq!(generated.written.outcome, Outcome::Generated);
+        let prefix = crate::workflow::resident_output::format_question(prompt);
+        let proof = SelectedFirstOutputTarget::for_reused_stock(
+            &scope.binding,
+            &opened,
+            &digest(&staged_question_scene(&insert(&prefix))),
+        )?;
+        let (pin, pending) = page::claim_answer(&scope, &proof, &accepted, &generated)?;
+        drop(pin);
+        let updated = insert(&format_exchange(prompt, expected));
+        let saved = SourceObservation {
+            content_revision: Some(digest(&staged_question_scene(&updated))),
+            evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),
+            ..proof.source().clone()
+        };
+        pending.complete(saved)?;
+        Ok(updated)
     }
 }

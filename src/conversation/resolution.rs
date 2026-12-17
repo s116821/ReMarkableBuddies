@@ -155,44 +155,7 @@ impl Ledger {
             .map(|view| view.target.source.record.record);
         if binding.evidence_origin == super::settlement::STOCK_READER_ORIGIN {
             let records = self.inspect(request.conversation, false)?;
-            let images: std::collections::BTreeMap<_, _> = records
-                .iter()
-                .filter_map(|record| match record {
-                    Record::Source(image) => Some((image.id, image)),
-                    _ => None,
-                })
-                .collect();
-            let eligible = records.iter().filter_map(|record| match record {
-                Record::Turn(turn)
-                    if turn.outcome == Outcome::Interpreted && turn.sequence < request.sequence =>
-                {
-                    turn.sources.iter().find_map(|id| {
-                        let image = *images.get(id)?;
-                        stock_captured_page_matches(image, turn, binding)
-                            .then_some((turn.sequence, image))
-                    })
-                }
-                _ => None,
-            });
-            let Some((_, image)) = eligible
-                .max_by_key(|(sequence, image)| (Some(image.id) == preferred, *sequence, image.id))
-            else {
-                return Ok(super::ContextView::default());
-            };
-            match page.targets.first().map(|view| &view.source) {
-                Some(Record::Source(pinned)) if pinned.id == image.id => {
-                    ensure!(pinned == image, "Inherited Reader target source differs");
-                }
-                _ => {
-                    page.targets.clear();
-                    page.target_uses.clear();
-                }
-            }
-            let mut input = request.clone();
-            input.sources = vec![image.id];
-            page.sources.push(image.clone());
-            page.turns.push(input);
-            return Ok(page);
+            return Self::stock_followup_page(&records, request, binding, page);
         }
         let Some(capture) = self.bound_resident_reader_capture(request, binding, preferred)? else {
             return Ok(super::ContextView::default());
@@ -217,6 +180,59 @@ impl Ledger {
         let mut input = request.clone();
         input.sources = vec![original.id];
         page.resident_captures.push(original);
+        page.turns.push(input);
+        Ok(page)
+    }
+
+    /// Select the bound source separately from the recent text window. Typed
+    /// exchanges have no new capture, even when the initial question ages out.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn stock_followup_page(
+        records: &[Record],
+        request: &Turn,
+        binding: &super::BindingReceipt,
+        mut page: super::ContextView,
+    ) -> Result<super::ContextView> {
+        let preferred = page
+            .targets
+            .first()
+            .map(|view| view.target.source.record.record);
+        let images: std::collections::BTreeMap<_, _> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Source(image) => Some((image.id, image)),
+                _ => None,
+            })
+            .collect();
+        let eligible = records.iter().filter_map(|record| match record {
+            Record::Turn(turn)
+                if turn.outcome == Outcome::Interpreted && turn.sequence < request.sequence =>
+            {
+                turn.sources.iter().find_map(|id| {
+                    let image = *images.get(id)?;
+                    stock_captured_page_matches(image, turn, binding)
+                        .then_some((turn.sequence, image))
+                })
+            }
+            _ => None,
+        });
+        let Some((_, image)) = eligible
+            .max_by_key(|(sequence, image)| (Some(image.id) == preferred, *sequence, image.id))
+        else {
+            return Ok(super::ContextView::default());
+        };
+        match page.targets.first().map(|view| &view.source) {
+            Some(Record::Source(pinned)) if pinned.id == image.id => {
+                ensure!(pinned == image, "Inherited Reader target source differs");
+            }
+            _ => {
+                page.targets.clear();
+                page.target_uses.clear();
+            }
+        }
+        let mut input = request.clone();
+        input.sources = vec![image.id];
+        page.sources.push(image.clone());
         page.turns.push(input);
         Ok(page)
     }

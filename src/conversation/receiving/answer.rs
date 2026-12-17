@@ -191,21 +191,7 @@ pub(crate) fn follow_up(
 ) -> Result<FollowupAnswer> {
     let source_view = bound_page.unwrap_or(context);
     let images = super::images::resolve(ledger, source_view)?;
-    let mut payload = serde_json::json!({
-        "request":request,
-        "history":super::model_history(&context.turns),
-        "normalized_text":source_view.normalized_text,
-        "archived_sources":source_view.archived_sources,
-        "historical_images":images.associations,
-    });
-    if !source_view.region_sources.is_empty() {
-        payload["regional_sources"] = serde_json::to_value(&source_view.region_sources)?;
-    }
-    if !source_view.target_uses.is_empty() {
-        payload["target_uses"] = serde_json::to_value(&source_view.target_uses)?;
-        payload["targets"] = serde_json::to_value(&source_view.targets)?;
-    }
-    let payload = super::encoded(&payload, 96 * 1024)?;
+    let payload = followup_payload(&context.turns, source_view, request, &images)?;
     progress()?;
     let snapshot = memory
         .map(|(provider, document, now)| {
@@ -219,6 +205,51 @@ pub(crate) fn follow_up(
         })
         .transpose()?;
     let memory_part = snapshot.as_ref().and_then(|snapshot| snapshot.part());
+    send_followup(
+        engine,
+        (payload, images),
+        preference,
+        (route_composer, reader_enabled),
+        memory_part,
+        progress,
+        |engine, progress| engine.execute_with_progress(progress),
+    )
+}
+
+pub(crate) fn followup_payload(
+    history: &[crate::conversation::Turn],
+    source_view: &crate::conversation::ContextView,
+    request: &str,
+    images: &super::images::Images,
+) -> Result<String> {
+    let mut payload = serde_json::json!({
+        "request":request,
+        "history":super::model_history(history),
+        "normalized_text":source_view.normalized_text,
+        "archived_sources":source_view.archived_sources,
+        "historical_images":images.associations,
+    });
+    if !source_view.region_sources.is_empty() {
+        payload["regional_sources"] = serde_json::to_value(&source_view.region_sources)?;
+    }
+    if !source_view.target_uses.is_empty() {
+        payload["target_uses"] = serde_json::to_value(&source_view.target_uses)?;
+        payload["targets"] = serde_json::to_value(&source_view.targets)?;
+    }
+    super::encoded(&payload, 96 * 1024)
+}
+
+/// Keep typed instructions and response validation identical across stores.
+/// The caller owns the actual provider handoff and its selection checks.
+pub(crate) fn send_followup(
+    engine: &mut dyn LLMEngine,
+    (payload, images): (String, super::images::Images),
+    preference: &crate::config::PersonalizationSnapshot,
+    (route_composer, reader_enabled): (bool, bool),
+    memory_part: Option<&str>,
+    progress: &mut dyn FnMut() -> Result<()>,
+    send: impl FnOnce(&mut dyn LLMEngine, &mut dyn FnMut() -> Result<()>) -> Result<String>,
+) -> Result<FollowupAnswer> {
     if let Some(part) = memory_part {
         super::encoded(&(payload.as_str(), part), 96 * 1024)?;
     }
@@ -257,7 +288,7 @@ pub(crate) fn follow_up(
         owned.0.add_image_content(&image);
     }
     let mut progress_failed = false;
-    let response = owned.0.execute_with_progress(&mut || {
+    let response = send(owned.0, &mut || {
         let checked = progress();
         progress_failed |= checked.is_err();
         checked
@@ -283,6 +314,7 @@ pub(crate) fn follow_up(
     );
     Ok(answer)
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Output {

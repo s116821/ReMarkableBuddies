@@ -1,4 +1,4 @@
-//! Commit typed Reader questions and reviewed Writer commands to the selected document.
+//! Commit typed Reader exchanges and reviewed Writer commands to the selected document.
 use super::*;
 use crate::storage::{
     selection::{SelectedReadBudget, SelectedSnapshot, SelectionToken},
@@ -58,51 +58,258 @@ impl SelectedSubmission<true> {
     }
 }
 
+pub(crate) struct SelectedReaderRequest {
+    pub(crate) context: receiving::FrozenRequestContext,
+    pub(crate) source: ContextView,
+    pub(crate) images: receiving::images::Images,
+}
+
 impl SelectedSubmission<false> {
-    /// A data view only. The model and output paths still own their effect checks.
+    /// The source comes from the same pinned selection as the request, even
+    /// when newer typed exchanges have filled the recent text window.
     pub(crate) fn context(
         &self,
         reader: &SelectedAdmission,
         policy: &ReaderPreferences,
         binding: &SelectedBindingCandidate,
-    ) -> Result<receiving::FrozenRequestContext> {
+    ) -> Result<SelectedReaderRequest> {
         let [catalog, preference] = policy.gates();
         let mut reads = policy.reads(ReaderPhase::Submission)?;
-        let (records, media) = SelectedAdmission::with_gates(
-            &[reader, catalog, preference],
-            |store| {
+        let (records, mut snapshot, source) =
+            SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
                 let snapshot =
                     policy.verify_snapshot_locked(store, reader, &self.token, &mut reads)?;
                 let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
-                let receipt = binding.receipt();
-                let page = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
-                ensure!(
-                    receipt.conversation == self.user.conversation
-                        && binding.root_revision() == self.prior_root.revision_id
-                        && binding.binding_revision() == self.binding.revision_id
-                        && projection.current_reference(Namespace::Conversation, page)?
-                            == self.binding
-                        && projection
-                            .current_reference(Namespace::Conversation, self.user.conversation)?
-                            == self.root
-                        && projection.current_reference(Namespace::Conversation, self.user.id)?
-                            == self.user_ref
-                        && matches!(projection.exact_reference(&self.user_ref)?, Record::Turn(turn) if *turn == self.user),
-                    "Selected Reader submission or conversation changed"
-                );
-                Ok((
-                    projection.inspect(receipt.conversation)?,
-                    snapshot.transaction.selected.media,
-                ))
-            },
-        )?;
-        drop(reads);
-        Ledger::selected_stock_context(
+                self.require_current(&projection, binding)?;
+                let records = projection.inspect(self.user.conversation)?;
+                let mut source = Ledger::stock_followup_page(
+                    &records,
+                    &self.user,
+                    binding.receipt(),
+                    ContextView::default(),
+                )?;
+                if let Some((_, Some(Record::TargetUse(used)))) =
+                    source.sources.first().and_then(|image| {
+                        projection.head(Namespace::Conversation, target::TargetUse::id(image.turn))
+                    })
+                {
+                    source.targets =
+                        projection.target_views(std::slice::from_ref(used.as_ref()))?;
+                    source.target_uses.push((**used).clone());
+                }
+                Ok((records, snapshot, source))
+            })?;
+        let context = Ledger::selected_stock_context(
             &self.user,
             receiving::RequestSource::NoDocument,
             binding.receipt(),
             records,
-            &media,
+            &snapshot.transaction.selected.media,
+        )?;
+        let images = receiving::images::resolve_with(&source, |reference| {
+            notebook::selected::read_selected_media(&mut snapshot, reference, &mut reads)
+        })?;
+        Ok(SelectedReaderRequest {
+            context,
+            source,
+            images,
+        })
+    }
+
+    fn require_current<'a>(
+        &self,
+        projection: &'a SelectedDomainProjection,
+        binding: &SelectedBindingCandidate,
+    ) -> Result<&'a Root> {
+        let receipt = binding.receipt();
+        let page = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+        ensure!(
+            receipt.conversation == self.user.conversation
+                && binding.selection().scope() == self.token.scope()
+                && receipt.observed_document == self.visit.document
+                && receipt.observed_page == self.visit.page
+                && binding.root_revision() == self.prior_root.revision_id
+                && binding.binding_revision() == self.binding.revision_id
+                && projection.current_reference(Namespace::Conversation, page)? == self.binding
+                && matches!(projection.exact_reference(&self.binding)?, Record::Binding(stored) if stored.receipt == *receipt)
+                && projection.current_reference(Namespace::Conversation, self.user.conversation)?
+                    == self.root
+                && projection.current_reference(Namespace::Conversation, self.user.id)?
+                    == self.user_ref
+                && matches!(projection.exact_reference(&self.user_ref)?, Record::Turn(turn) if *turn == self.user),
+            "Selected Reader submission or conversation changed"
+        );
+        match projection.exact_reference(&self.root)? {
+            Record::Root(root) if root.binding == Some(page) => Ok(root),
+            _ => bail!("Selected Reader conversation binding changed"),
+        }
+    }
+
+    /// Publish a text-only draft from the original submission. The page owner
+    /// must independently qualify and confirm any native output.
+    pub(crate) fn retain_answer(
+        &self,
+        reader: &SelectedAdmission,
+        policy: &ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        accepted: &SelectionToken,
+        text: &str,
+        memory: Option<&crate::memory::QueryResult>,
+    ) -> Result<(SelectionToken, SelectedReaderAcknowledgment)> {
+        ensure!(
+            policy.config().reader_enabled()
+                && accepted.scope() == self.token.scope()
+                && !text.trim().is_empty()
+                && text.len() <= crate::storage::MAX_RECORD,
+            "Invalid selected typed Reader answer"
+        );
+        let _mode = reader
+            .reader_mode_lease()?
+            .context("shared composer mode absent")?;
+        let [catalog, preference] = policy.gates();
+        let mut reads = policy.reads(ReaderPhase::Result)?;
+        let ledger = Ledger::new(reader.writer_store().clone());
+        crate::memory::selected::with_reader_result(
+            memory,
+            &[reader, catalog, preference],
+            |store| {
+                let snapshot =
+                    policy.verify_snapshot_locked(store, reader, accepted, &mut reads)?;
+                let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                let root = self.require_current(&projection, binding)?;
+                if accepted != &self.token {
+                    let operation = crate::writer::stage(self.user.id, "stock-reused-reader-scene");
+                    let transaction = &snapshot.transaction;
+                    ensure!(
+                        transaction.mutation
+                            == crate::storage::selection::SelectionMutation::Commit
+                            && transaction.operation == operation
+                            && transaction.previous_sha256.as_deref()
+                                == Some(self.token.selection_sha256())
+                            && matches!(
+                                projection.head(Namespace::Conversation, Ledger::receipt_id(operation)),
+                                Some((head, Some(Record::Receipt(claim))))
+                                    if head.actor_id == store.actor_id
+                                        && claim.acknowledgment.operation == operation
+                                        && claim.acknowledgment.conversation == self.user.conversation
+                                        && claim.acknowledgment.applied_root_revision == self.root.revision_id
+                                        && claim.acknowledgment.binding == root.binding
+                                        && claim.acknowledgment.records.is_empty()
+                                        && claim.admitted_intent.is_none()
+                                        && claim.marked_question.is_none()
+                            ),
+                        "Selected Reader scene claim differs from the submitted question"
+                    );
+                }
+                reader_uncertainty::bound_reader_context(
+                    store,
+                    &snapshot,
+                    binding.receipt(),
+                    &mut reads,
+                )?;
+                let id = crate::writer::stage(self.user.exchange, "reader-draft");
+                let operation =
+                    crate::writer::stage(self.user_ref.revision_id, "selected-typed-reader-answer");
+                let receipt_id = Ledger::receipt_id(operation);
+                ensure!(
+                    projection.head(Namespace::Conversation, id).is_none()
+                        && projection
+                            .head(Namespace::Conversation, receipt_id)
+                            .is_none()
+                        && store
+                            .selected_receipt_with_budget(reader.scope(), operation, &mut reads)?
+                            .is_none(),
+                    "Selected typed Reader answer already retained"
+                );
+                let now_ms: u64 = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis()
+                    .try_into()?;
+                let updated_ms = now_ms.max(root.updated_ms).max(self.user.updated_ms);
+                let mut written = Turn {
+                    id,
+                    conversation: self.user.conversation,
+                    exchange: self.user.exchange,
+                    sequence: 0,
+                    role: Role::Assistant,
+                    mode: Mode::Reader,
+                    outcome: Outcome::Generated,
+                    text: Some(text.to_owned()),
+                    sources: vec![],
+                    correction_of: None,
+                    created_ms: updated_ms,
+                    updated_ms,
+                    completion: None,
+                };
+                Ledger::validate_append_input(&written, &[])?;
+                let batch = ledger.prepare_append(
+                    ExpectedHeads([self.root.revision_id].into()),
+                    written.clone(),
+                    vec![],
+                    root.clone(),
+                )?;
+                written.sequence = batch.sequence;
+                let root = pending::pin(&batch.root)?;
+                let [answer] = batch.records.as_slice() else {
+                    bail!("Unexpected selected typed Reader records")
+                };
+                let turn = pending::pin(answer)?;
+                let receipt = Receipt {
+                    fingerprint: Ledger::fingerprint(&(
+                        "selected-typed-reader-answer-v1",
+                        IntentSelectionEvidence::from_token(accepted),
+                        &self.root,
+                        &self.user_ref,
+                        &self.binding,
+                        &written,
+                    ))?,
+                    acknowledgment: Acknowledgment {
+                        operation,
+                        conversation: self.user.conversation,
+                        records: vec![id, root.record_id],
+                        applied_root_revision: root.revision_id,
+                        binding: batch.binding,
+                    },
+                    admitted_intent: None,
+                    marked_question: None,
+                };
+                let saved = ledger.envelope(
+                    Namespace::Conversation,
+                    receipt_id,
+                    ExpectedHeads::default(),
+                    Record::Receipt(receipt.clone()),
+                    vec![],
+                )?;
+                let publication = store.commit_selected_guarded(
+                    accepted,
+                    operation,
+                    vec![batch.root, answer.clone(), saved],
+                    BTreeMap::new(),
+                    &mut reads,
+                    &[],
+                    &mut || {
+                        ensure!(
+                            std::time::Instant::now() < policy.deadline(),
+                            "Reader request expired"
+                        );
+                        policy.require_result_time()
+                    },
+                )?;
+                ensure!(
+                    !publication.replayed,
+                    "Historical answer cannot authorize output"
+                );
+                Ok((
+                    publication.token,
+                    SelectedReaderAcknowledgment {
+                        receipt,
+                        root,
+                        turn,
+                        user: self.user.clone(),
+                        written,
+                    },
+                ))
+            },
         )
     }
 }
