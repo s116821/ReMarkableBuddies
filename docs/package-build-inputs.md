@@ -220,8 +220,13 @@ sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
 
 Staging checks the candidate against the current Buddy revision and the archive
 against the pinned SHA256
-`8c6d100355722f433c9e81d1c9cc577808ab6d7a275ee04264deba39639690ee`.
-It checks the exact SDK file inventory, bundled checksums and Qt 6.10.3 editor
+`036ba3494eed2093a70d9d6c013df1bf7e13b63b129544295851f94281d7f34d`.
+This [SDK build](https://github.com/s116821/ReMarkableOpenSDK/commit/1a3ae41a7595ddeb9981b3c53e330875b34178ae)
+adds local refusal codes to the supervised editor log. When an initial
+observation fails, check the `Buddy editor refused` line in `stderr.log`
+before investigating insertion or model delivery.
+
+Staging checks the exact SDK file inventory, bundled checksums and Qt 6.10.3 editor
 profile. It includes the installed Reader supervisor, its independent recovery
 service, the version-6 recovery profile and the plugin under
 `qt-plugins/generic/libbuddyeditor.so` in Buddy's library directory. The
