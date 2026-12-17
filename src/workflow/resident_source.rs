@@ -2843,7 +2843,9 @@ impl ResidentSourceOwner {
                 .map_err(|error| anyhow::anyhow!("target facts: {error:?}"))?;
             #[cfg(feature = "installed-resident-output")]
             let neighbor = match neighbor {
-                Some(next) if recover_confirmed => {
+                // Fresh placement can identify an ordinary neighbor even when
+                // this request cannot recover a prior Reader insertion.
+                Some(next) if recover_confirmed || association.is_none() => {
                     use crate::conversation::{
                         HistoricalPageAssociationInspection::{HistoricalCandidate, Unresolved},
                         HistoricalPageAssociationUnresolved::BindingMissing,
@@ -6335,7 +6337,7 @@ pub(crate) mod tests {
             _: &RuntimeIdentity,
             _facts: &ReaderFacts,
             _pixels: &[u8],
-            _: bool,
+            _blank_start_source: bool,
             _: Instant,
             _: &mut dyn FnMut() -> Result<()>,
         ) -> Result<PageUse> {
@@ -6345,7 +6347,14 @@ pub(crate) mod tests {
                 let ordinary = || {
                     use super::super::resident_output::development::test_recognizes_ordinary_page;
                     if let Some(root) = &self.ordinary_source_fixture {
-                        if !test_recognizes_ordinary_page(root, _facts, _pixels).unwrap_or(false) {
+                        if !test_recognizes_ordinary_page(
+                            root,
+                            _facts,
+                            _pixels,
+                            _blank_start_source,
+                        )
+                        .unwrap_or(false)
+                        {
                             return PageUse::Unresolved;
                         }
                     }

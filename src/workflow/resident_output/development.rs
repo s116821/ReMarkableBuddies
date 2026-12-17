@@ -147,6 +147,7 @@ pub(in crate::workflow) fn test_recognizes_ordinary_page(
     root: &Path,
     facts: &ReaderFacts,
     pixels: &[u8],
+    blank_start_source: bool,
 ) -> Result<bool> {
     let metadata = std::fs::metadata(root)?;
     NativeOutputBackend::recognizes_ordinary_page(
@@ -155,7 +156,7 @@ pub(in crate::workflow) fn test_recognizes_ordinary_page(
         None,
         facts,
         image::load_from_memory(pixels)?,
-        false,
+        blank_start_source,
     )
 }
 #[derive(Deserialize)]
