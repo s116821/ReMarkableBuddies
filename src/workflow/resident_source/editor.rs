@@ -22,6 +22,11 @@ use remarkable_open_sdk::{
     OperationId, PageKey, Uuid as NativeId,
 };
 
+enum DraftWait {
+    Idle,
+    Answering,
+}
+
 #[derive(Default)]
 pub(super) struct DraftInput {
     corner: Option<TriggerCorner>,
@@ -295,7 +300,7 @@ impl ResidentSourceOwner {
         }
     }
 
-    fn poll_editor(&mut self, health: &mut ServiceHealth) -> Result<bool> {
+    fn poll_editor(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
         let Some(armed) = self.editor.baseline.as_ref() else {
             return Ok(false);
         };
@@ -303,8 +308,16 @@ impl ResidentSourceOwner {
             let binding = armed.subscription()?;
             self.editor.waiting = true;
             self.editor_session()?
-                .with_editor(health, true, |client, deadline, progress| {
-                    client.start_wait_for_draft(operation(), binding, deadline, progress)
+                .with_editor(health, true, |client, deadline, progress| match wait {
+                    DraftWait::Idle => {
+                        client.start_wait_for_draft(operation(), binding, deadline, progress)
+                    }
+                    DraftWait::Answering => client.start_wait_for_draft_with_progress(
+                        operation(),
+                        binding,
+                        deadline,
+                        progress,
+                    ),
                 })?;
             return Ok(false);
         }
@@ -369,8 +382,8 @@ impl ResidentSourceOwner {
         Ok(())
     }
 
-    fn editor_submitted(&mut self, health: &mut ServiceHealth) -> Result<bool> {
-        self.poll_editor(health).or_else(|error| {
+    fn editor_submitted(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
+        self.poll_editor(health, wait).or_else(|error| {
             self.cancel_editor();
             self.progress(health)?;
             log::warn!("Editor subscription ended: {error:#}");
@@ -384,7 +397,7 @@ impl ResidentSourceOwner {
         reader: bool,
     ) -> Result<()> {
         self.check_visit(health, reader);
-        if self.editor_submitted(health)? {
+        if self.editor_submitted(health, DraftWait::Idle)? {
             return Err(Submitted.into());
         }
         Ok(())
@@ -417,7 +430,9 @@ impl Workflow {
             .service_health
             .as_mut()
             .context("Missing editor health")?;
-        if owner.editor_submitted(health)? {
+        // The question is already on the page. Share the successor listener
+        // so displaying progress never competes with the next Submit.
+        if owner.editor_submitted(health, DraftWait::Answering)? {
             match owner.accept_next(ledger, notebook) {
                 Ok(()) => return Err(Submitted.into()),
                 Err(error) => {

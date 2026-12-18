@@ -257,7 +257,9 @@ The physical keyboard events and the stock editor field still need confirmation
 on the device. The stable package qualification workflow continues to require
 its separately approved SDK release.
 
-When updating the archive digest, copy the reviewed `profile.json` and
+Update the Qt preview archive digest in [the payload builder](../cicd/deploy/rm2-resident/build_payload.py)
+(`QT_EDITOR_POLICY["sdk_bundle_sha256"]`) from the exact compressed archive.
+In the same change, copy the reviewed `profile.json` and
 `generic/libbuddyeditor.so` hashes from the SDK’s `SHA256SUMS` into
 [qt-editor-profile.sha256](../cicd/deploy/rm2-resident/qt-editor-profile.sha256)
 and [qt-editor-plugin.sha256](../cicd/deploy/rm2-resident/qt-editor-plugin.sha256).

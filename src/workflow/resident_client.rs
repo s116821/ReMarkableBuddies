@@ -850,6 +850,22 @@ mod linux {
                 .map_err(|error| self.transport_failure(error).into())
         }
 
+        /// During an answer the same listener also owns the transient heading label.
+        #[cfg(feature = "installed-resident-output")]
+        pub(in crate::workflow) fn start_wait_for_draft_with_progress(
+            &mut self,
+            operation: OperationId,
+            binding: DraftBinding,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            self.client
+                .start_wait_for_draft_with_progress(operation, binding, deadline, &mut || {
+                    progress().map_err(progress_error)
+                })
+                .map_err(|error| self.transport_failure(error).into())
+        }
+
         pub fn draft_ready(&mut self) -> Result<bool> {
             self.client
                 .draft_ready()
