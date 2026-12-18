@@ -1027,17 +1027,14 @@ impl Workflow {
     ) -> Result<crate::device::request_input::ReleasedReaderInput> {
         self.check_request_progress()?;
         let health = &mut self.service_health;
-        let released =
-            self.device
-                .wait_for_resident_reader(false, Some(true), false, &mut || {
-                    if let Some(health) = health {
-                        health.progress()?;
-                    }
-                    on_idle();
-                    Ok(())
-                })?;
-        log::info!("Stock Reader hold released");
-        Ok(released)
+        self.device
+            .wait_for_resident_reader(false, Some(true), false, &mut || {
+                if let Some(health) = health {
+                    health.progress()?;
+                }
+                on_idle();
+                Ok(())
+            })
     }
 
     /// Stay idle without clearing the last Q&A. Cross-device event order is
