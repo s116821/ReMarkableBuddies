@@ -3134,7 +3134,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "remarkable-open-sdk"
 version = "0.0.0"
-source = "git+https://github.com/s116821/ReMarkableOpenSDK?rev=a868a2391beea1dd63793dddd39f2a149dec580f#a868a2391beea1dd63793dddd39f2a149dec580f"
+source = "git+https://github.com/s116821/ReMarkableOpenSDK?rev=75a123e9f628b0e33c64630aa33e2ff68b1eed8f#75a123e9f628b0e33c64630aa33e2ff68b1eed8f"
 dependencies = [
  "image",
  "nix 0.31.3",
