@@ -3,10 +3,10 @@
 //! or starting another gesture drops the subscription without touching text.
 use super::{operation, runtime_fingerprint, ResidentSourceOwner, ServiceHealth, Session};
 use crate::{
-    conversation::Ledger,
+    conversation::{Ledger, SourceObservation, SubmittedUser},
     device::{
         request_input::RequestInput,
-        stock_reader::{Notebook, VisitEvents},
+        stock_reader::{Notebook, Selection, VisitEvents},
         touch::TriggerCorner,
     },
     storage::Uuid,
@@ -33,6 +33,8 @@ pub(in crate::workflow) struct Offer {
     pub draft: OperationId,
     pub text: String,
     pub input: RequestInput,
+    // Present only when a second Submit displaced an active Reader answer.
+    pub retained: Option<SubmittedUser>,
 }
 
 // Unwind only the gesture wait. This wakeup does not admit a touch request.
@@ -72,6 +74,23 @@ impl DraftInput {
 }
 
 impl StockTypedBaseline {
+    pub(in crate::workflow) fn submitted_page(
+        notebook: &Notebook,
+        identity: &RuntimeIdentity,
+        expected: &SourceObservation,
+    ) -> Result<Selection> {
+        let editor = format!("{}:{}", identity.pid, identity.start_ticks);
+        let selected = notebook.select_in(&editor)?;
+        ensure!(
+            super::runtime_session(identity) == expected.session
+                && selected.document() == expected.document
+                && selected.page() == expected.page
+                && selected.visit == expected.visit,
+            "Submitted native page changed"
+        );
+        Ok(selected)
+    }
+
     pub(super) fn subscription(&self) -> Result<DraftBinding> {
         let (before, after) = self.draft_boundary()?;
         let source = self.observation();
@@ -140,7 +159,6 @@ impl ResidentSourceOwner {
     }
 
     fn poll_editor(&mut self, health: &mut ServiceHealth) -> Result<bool> {
-        self.check_visit();
         let Some(armed) = self.editor.baseline.as_ref() else {
             return Ok(false);
         };
@@ -175,6 +193,7 @@ impl ResidentSourceOwner {
                     draft,
                     text,
                     input,
+                    retained: None,
                 });
                 Ok(true)
             }
@@ -187,23 +206,82 @@ impl ResidentSourceOwner {
         }
     }
 
+    fn accept_next(&mut self, ledger: &Ledger, notebook: &Notebook) -> Result<()> {
+        let identity = self.native_reply_identity().context("Editor visit ended")?;
+        let offer = self
+            .editor
+            .offer
+            .as_mut()
+            .context("Missing submitted draft")?;
+        StockTypedBaseline::submitted_page(notebook, &identity, offer.armed.observation())?;
+        offer.input.require_quiet()?;
+        let operation = Uuid::from_bytes(*offer.draft.0.as_bytes());
+        offer.retained = Some(offer.armed.retain_live(ledger, operation, &offer.text)?);
+        Ok(())
+    }
+
+    fn editor_submitted(&mut self, health: &mut ServiceHealth) -> Result<bool> {
+        self.poll_editor(health).or_else(|error| {
+            self.cancel_editor();
+            self.progress(health)?;
+            log::warn!("Editor subscription ended: {error:#}");
+            Ok(false)
+        })
+    }
+
     pub(in crate::workflow) fn check_editor(&mut self, health: &mut ServiceHealth) -> Result<()> {
-        match self.poll_editor(health) {
-            Ok(true) => Err(Submitted.into()),
-            Ok(false) => Ok(()),
-            Err(error) => {
-                self.cancel_editor();
-                self.progress(health)?;
-                log::warn!("Editor subscription ended: {error:#}");
-                Ok(())
-            }
+        self.check_visit();
+        if self.editor_submitted(health)? {
+            return Err(Submitted.into());
         }
+        Ok(())
     }
 }
 
 impl Workflow {
     pub(in crate::workflow) fn take_editor_offer(&mut self) -> Option<Offer> {
         self.resident_source.as_mut()?.editor.offer.take()
+    }
+
+    /// Use only the question just presented by the running request. A visit
+    /// notification for a different page must never replace its listener.
+    pub(in crate::workflow) fn next_editor_message(
+        &mut self,
+        ledger: &Ledger,
+        notebook: &Notebook,
+        question: Option<StockTypedBaseline>,
+    ) -> Result<()> {
+        let Some(owner) = self.resident_source.as_mut().filter(|o| o.editor.enabled()) else {
+            return Ok(());
+        };
+        if owner.editor.offer.is_some() {
+            return Err(Submitted.into());
+        }
+        if let Some(armed) = question {
+            owner.editor.stage(Some(armed));
+        }
+        let health = self
+            .service_health
+            .as_mut()
+            .context("Missing editor health")?;
+        if owner.editor_submitted(health)? {
+            match owner.accept_next(ledger, notebook) {
+                Ok(()) => return Err(Submitted.into()),
+                Err(error) => {
+                    owner.cancel_editor();
+                    log::warn!("Next draft was not accepted: {error:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::workflow) fn end_next_message_wait(&mut self) {
+        if let Some(owner) = self.resident_source.as_mut() {
+            if owner.editor.offer.is_none() {
+                owner.cancel_editor();
+            }
+        }
     }
 
     pub(in crate::workflow) fn clear_editor_draft(
@@ -240,6 +318,9 @@ impl Workflow {
             matches!(receipt, Reply::DraftCleared),
             "Editor did not confirm the clear"
         );
+        // The acknowledged draft no longer needs its connection. A later
+        // question can now subscribe with its own operation and boundary.
+        owner.cancel_editor();
         Ok(())
     }
 
