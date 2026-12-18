@@ -14,6 +14,10 @@ use std::borrow::Cow;
 struct Boundary {
     characters: usize,
     fingerprint: String,
+    // When staging a replacement, this keeps the previous edit consumed
+    // even if Buddy exits before it can commit the next question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retained: Option<(Uuid, Uuid)>,
 }
 
 fn path(ledger: &Ledger, observation: &SourceObservation) -> PathBuf {
@@ -29,6 +33,16 @@ fn fingerprint(
     ledger: &Ledger,
     binding: &HistoricalPageAssociation,
     page: &native_text::NativeText,
+) -> Result<String> {
+    fingerprint_at(ledger, binding, page, binding.root_revision(), None)
+}
+
+fn fingerprint_at(
+    ledger: &Ledger,
+    binding: &HistoricalPageAssociation,
+    page: &native_text::NativeText,
+    revision: Uuid,
+    retained: Option<(Uuid, Uuid)>,
 ) -> Result<String> {
     let receipt = binding.receipt();
     let store = ledger.store();
@@ -46,7 +60,7 @@ fn fingerprint(
             store.actor_id,
             generation,
             receipt.conversation,
-            binding.root_revision(),
+            revision,
             binding.binding_revision(),
             receipt.observed_document,
             receipt.observed_page,
@@ -58,7 +72,101 @@ fn fingerprint(
         hash.update((bytes.len() as u64).to_le_bytes());
         hash.update(bytes);
     }
+    if let Some((previous, next)) = retained {
+        hash.update(previous.as_bytes());
+        hash.update(next.as_bytes());
+    }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+// A committed Submit advances exactly one root before the editor can
+// acknowledge clearing. Recover only the original transcript and the prior
+// question's identity. Never reconstruct a SubmittedUser or resend it.
+fn interrupted_submit(
+    ledger: &Ledger,
+    binding: &HistoricalPageAssociation,
+    page: &native_text::NativeText,
+    boundary: &Boundary,
+) -> Result<Option<(Uuid, String)>> {
+    let receipt = binding.receipt();
+    if receipt.evidence_origin != "installed-native-guarded-v1" {
+        return Ok(None);
+    }
+    let (_, heads) = ledger
+        .store()
+        .conditional_snapshot(Namespace::Conversation, receipt.conversation)?;
+    let [root] = heads.as_slice() else {
+        return Ok(None);
+    };
+    if root.revision_id != binding.root_revision()
+        || root.parents.len() != 1
+        || root.actor_id != ledger.store().actor_id
+    {
+        return Ok(None);
+    }
+    let parent = *root.parents.iter().next().context("Missing draft parent")?;
+    let matches = |revision| -> Result<bool> {
+        Ok(
+            fingerprint_at(ledger, binding, page, revision, boundary.retained)?
+                == boundary.fingerprint,
+        )
+    };
+    let staged = boundary.retained.is_some() && matches(root.revision_id)?;
+    if !staged && !matches(parent)? {
+        return Ok(None);
+    }
+    let records = ledger.inspect(receipt.conversation, false)?;
+    let Some(turn) = records.iter().rev().find_map(|record| match record {
+        Record::Turn(turn) => Some(turn),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    if turn.role != Role::User
+        || turn.outcome != Outcome::Interpreted
+        || turn.id != crate::writer::stage(turn.exchange, "composer-user")
+        || !records.iter().any(|record| {
+            matches!(record, Record::Receipt(saved)
+            if saved.acknowledgment.operation == turn.exchange
+                && saved.acknowledgment.conversation == receipt.conversation
+                && saved.acknowledgment.applied_root_revision == root.revision_id
+                && saved.acknowledgment.records.contains(&turn.id))
+        })
+    {
+        return Ok(None);
+    }
+    if let Some((previous, next)) = boundary.retained {
+        if staged {
+            ensure!(previous == turn.exchange, "Retained draft changed");
+        } else {
+            if next != turn.exchange {
+                return Ok(None);
+            }
+            // Finish an interrupted journal update only with the durable
+            // replacement receipt above and the exact preceding typed turn.
+            let prior = records
+                .iter()
+                .find_map(|r| match r {
+                    Record::Turn(t) if t.sequence.checked_add(1) == Some(turn.sequence) => Some(t),
+                    _ => None,
+                })
+                .context("Missing prior submitted draft")?;
+            ensure!(
+                prior.role == Role::User
+                    && prior.exchange == previous
+                    && prior.id == crate::writer::stage(previous, "composer-user")
+                    && prior.text != turn.text,
+                "Previous draft differs"
+            );
+            crate::workflow::resident_client::supersede_draft_clear(
+                ledger.store(),
+                receipt.conversation,
+                previous,
+                turn.exchange,
+            )?;
+        }
+    }
+    Ok(turn.text.clone().map(|text| (turn.exchange, text)))
 }
 
 fn save_boundary(
@@ -70,6 +178,7 @@ fn save_boundary(
     let boundary = Boundary {
         characters: scene_characters(page),
         fingerprint: fingerprint(ledger, binding, page)?,
+        retained: None,
     };
     files::atomic_json(&path(ledger, observation), &boundary)
 }
@@ -93,6 +202,27 @@ pub(super) fn project_history<'a>(
 }
 
 impl StockTypedBaseline {
+    pub(super) fn stage_replacement(
+        &self,
+        ledger: &Ledger,
+        binding: &HistoricalPageAssociation,
+        previous: Uuid,
+        next: Uuid,
+    ) -> Result<()> {
+        let boundary = Boundary {
+            characters: scene_characters(&self.page),
+            fingerprint: fingerprint_at(
+                ledger,
+                binding,
+                &self.page,
+                binding.root_revision(),
+                Some((previous, next)),
+            )?,
+            retained: Some((previous, next)),
+        };
+        files::atomic_json(&path(ledger, &self.observation), &boundary)
+    }
+
     /// Fingerprint the common page with the newest span absent. Include
     /// the local actor, selection, binding, paragraph metadata and every
     /// opaque record, using the same projection as a live history edit.
@@ -173,6 +303,7 @@ impl StockTypedBaseline {
             observation,
             binding_revision,
             root_revision: Some(root_revision),
+            retained_draft: None,
             page,
         };
         armed.current_native_binding(ledger)?;
@@ -370,15 +501,23 @@ impl StockTypedBaseline {
             return Ok(None);
         };
         let mut page = native_text::read(scene)?;
-        if project_reply_baseline(&mut page, boundary.characters).is_err()
-            || fingerprint(ledger, binding, &page)? != boundary.fingerprint
-        {
+        if project_reply_baseline(&mut page, boundary.characters).is_err() {
             return Ok(None);
         }
+        let retained_draft = if boundary.retained.is_none()
+            && fingerprint(ledger, binding, &page)? == boundary.fingerprint
+        {
+            None
+        } else if let Some(prior) = interrupted_submit(ledger, binding, &page, &boundary)? {
+            Some(prior)
+        } else {
+            return Ok(None);
+        };
         Ok(Some(Cow::Owned(Self {
             observation: current.clone(),
             binding_revision: binding.binding_revision(),
             root_revision: Some(binding.root_revision()),
+            retained_draft,
             page,
         })))
     }

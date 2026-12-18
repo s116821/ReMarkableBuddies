@@ -90,6 +90,12 @@ impl StockTypedBaseline {
             && saved.visit == current.visit
     }
 
+    pub(in crate::workflow) fn already_retained(&self, text: &str) -> bool {
+        self.retained_draft
+            .as_ref()
+            .is_some_and(|(_, saved)| saved == text)
+    }
+
     pub(in crate::workflow) fn retain_live(
         &self,
         ledger: &Ledger,
@@ -98,11 +104,30 @@ impl StockTypedBaseline {
     ) -> Result<SubmittedUser> {
         ensure!(!operation.is_nil(), "Live Submit operation is absent");
         let binding = self.current_native_binding(ledger)?;
-        crate::workflow::resident_client::require_draft_available(
+        let conversation = binding.receipt().conversation;
+        crate::workflow::resident_client::check_draft_available(
             ledger.store(),
-            binding.receipt().conversation,
+            conversation,
+            self.retained_draft.as_ref().map(|(id, _)| *id),
         )?;
-        Self::retain_draft(ledger, &binding, operation, self.observation(), text)
+        if let Some((previous, retained)) = &self.retained_draft {
+            ensure!(
+                *previous != operation && text != retained && !text.trim().is_empty(),
+                "Draft already retained"
+            );
+            self.stage_replacement(ledger, &binding, *previous, operation)?;
+        }
+        let submitted = Self::retain_draft(ledger, &binding, operation, self.observation(), text)?;
+        if let Some((previous, _)) = &self.retained_draft {
+            submitted.check_current(ledger)?;
+            crate::workflow::resident_client::supersede_draft_clear(
+                ledger.store(),
+                conversation,
+                *previous,
+                operation,
+            )?;
+        }
+        Ok(submitted)
     }
 
     fn retain_draft(
@@ -146,6 +171,9 @@ impl StockTypedBaseline {
                 &self.page,
                 &native_text::read(scene)?,
             )?;
+        if self.already_retained(&text) {
+            return Ok(None);
+        }
         Ok((!text.trim().is_empty()).then_some(text))
     }
 
@@ -724,6 +752,7 @@ impl TypedReadback {
             observation,
             binding_revision,
             root_revision: None,
+            retained_draft: None,
             page,
         })
     }
@@ -1214,6 +1243,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     observation: current.clone(),
                     binding_revision: binding.binding_revision(),
                     root_revision: Some(binding.root_revision()),
+                    retained_draft: None,
                     page,
                 });
             self.workflow
