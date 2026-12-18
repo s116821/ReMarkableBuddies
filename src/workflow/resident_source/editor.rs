@@ -159,7 +159,9 @@ impl ResidentSourceOwner {
                 health,
                 &mut released.input,
             );
-            session.finish_source_request();
+            // The dedicated editor connection has its own durable reservation.
+            // Do not turn a missing history reply into a permanent navigation loss.
+            session.retire_draft();
             result
         });
         match result {

@@ -233,6 +233,7 @@ fn format_upgrade_preserves_records_and_rejects_invalid_chronology() {
             frame: encode(&insertion).unwrap(),
             sha256: digest(&insertion).unwrap(),
             outcome: Outcome::NotDispatched {},
+            history: None,
         }],
     };
     persist(&path, &state).unwrap();

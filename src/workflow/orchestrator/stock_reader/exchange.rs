@@ -8,14 +8,12 @@ use crate::{
             self, Content, Edit, EditAction, Effect, History, OutcomeStatus, PageBackend,
             PageOwner, PageState, PresentationReceipt,
         },
-        resident_output::development::saved_reader::{
-            draft_scene, project_reply_baseline, scene_characters,
-        },
+        resident_output::development::saved_reader::draft_scene,
         resident_supervisor::{health::ServiceHealth, recovery::activation::Session},
     },
 };
 use remarkable_open_sdk::{
-    native_adapter::{Reply, RuntimeIdentity, TextSpan},
+    native_adapter::{Command, Reply, RuntimeIdentity, TextSpan},
     OperationId, Uuid as NativeId,
 };
 
@@ -76,21 +74,7 @@ impl LiveExchange {
             self.history.arm(ledger, conversation, &mut backend)?;
         }
         match self.history.handle(action, ledger, &mut backend) {
-            OutcomeStatus::Applied => {
-                ensure!(
-                    StockTypedBaseline::remember_native_reply(
-                        ledger,
-                        self.saved.observation.clone(),
-                        self.saved.binding_revision,
-                        self.saved
-                            .root_revision
-                            .context("Missing history revision")?,
-                        self.saved.page.clone(),
-                    ),
-                    "History save could not update the draft boundary"
-                );
-            }
-            OutcomeStatus::NoChange => {}
+            OutcomeStatus::Applied | OutcomeStatus::NoChange => {}
             OutcomeStatus::Refused => anyhow::bail!("History ownership changed"),
             OutcomeStatus::ReconcileRequired => anyhow::bail!("History save unconfirmed"),
         }
@@ -242,11 +226,11 @@ impl Page<'_> {
             "History preimage changed"
         );
         let span = &self.owned.span;
-        let expected = if remove {
-            format!("{}{}", span.before, span.after)
-        } else {
-            format!("{}{}{}", span.before, span.text, span.after)
-        };
+
+        let proof = crate::workflow::resident_client::HistorySave::new(
+            self.owned.state.seal.clone(),
+            self.saved.history_baseline(self.ledger, span, remove)?,
+        );
         let conversation = self.owned.conversation;
         crate::workflow::resident_client::require_draft_available(
             self.ledger.store(),
@@ -264,25 +248,19 @@ impl Page<'_> {
                         progress()?;
                         self.input.require_quiet()
                     };
-                    let reply = if remove {
-                        client.remove_text_with_progress(
-                            conversation,
-                            operation,
-                            span.clone(),
-                            deadline,
-                            &mut start,
-                            &mut check,
-                        )?
+                    let command = if remove {
+                        Command::RemoveText(span.clone())
                     } else {
-                        client.insert_text_with_progress(
-                            conversation,
-                            operation,
-                            span.clone(),
-                            deadline,
-                            &mut start,
-                            &mut check,
-                        )?
+                        Command::InsertText(span.clone())
                     };
+                    let reply = client.edit_history_with_progress(
+                        conversation,
+                        operation,
+                        (command, proof),
+                        deadline,
+                        &mut start,
+                        &mut check,
+                    )?;
                     ensure!(
                         matches!(
                             (remove, reply),
@@ -299,13 +277,20 @@ impl Page<'_> {
                             continue;
                         }
                         let page = native_text::read(&bytes)?;
-                        ensure!(page.text() == expected, "History save changed other text");
-                        verify_surroundings(&self.saved.page, &page, remove)?;
+
                         if watch.stable()? {
                             break Ok((current, page));
                         }
                     }
                 })?;
+        let binding = self.saved.current_native_binding(self.ledger)?;
+        StockTypedBaseline::confirm_history(
+            self.ledger,
+            &binding,
+            &current,
+            Some(operation),
+            || Ok(std::borrow::Cow::Borrowed(&page)),
+        )?;
         self.owned.state.seal = current
             .content_revision
             .clone()
@@ -315,23 +300,4 @@ impl Page<'_> {
         self.saved.page = page;
         Ok(())
     }
-}
-
-pub(super) fn verify_surroundings(
-    before: &native_text::NativeText,
-    after: &native_text::NativeText,
-    remove: bool,
-) -> Result<()> {
-    let (complete, shorter) = if remove {
-        (before, after)
-    } else {
-        (after, before)
-    };
-    let mut projected = complete.clone();
-    project_reply_baseline(&mut projected, scene_characters(shorter))?;
-    ensure!(
-        &projected == shorter,
-        "History save changed layout, ink or older text"
-    );
-    Ok(())
 }
