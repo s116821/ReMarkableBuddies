@@ -335,6 +335,10 @@ impl InputObserver {
         self.reducer.enable_blank_start();
     }
 
+    pub(super) fn enable_corner_hold_logging(&mut self) {
+        self.reducer.enable_corner_hold_logging();
+    }
+
     pub(super) fn reader_release_second(&self) -> Option<u64> {
         self.reader_release_second
     }
@@ -596,6 +600,8 @@ impl InputObserver {
             if let Some(contacts) = self.frames.contacts() {
                 self.reducer
                     .frame(&Self::transform(self.model, contacts), self.clock.elapsed());
+                // The snapshot does not tell us where this contact began.
+                self.reducer.discard_seeded_corner_hold();
             }
             output.push(self.reducer.cancel());
         }
@@ -956,7 +962,7 @@ mod gesture_clock_tests {
             true,
             false,
             &mut || Ok(()),
-            |clock| {
+            |clock, _idle| {
                 opened.push(clock);
                 match opened.len() {
                     1 => {
