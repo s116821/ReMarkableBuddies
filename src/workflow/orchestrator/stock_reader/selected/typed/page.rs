@@ -94,7 +94,7 @@ impl<'a> Question<'a> {
             baseline
                 .as_deref()
                 .context("Cleared scene revision absent")?,
-            native.map(|(observation, _)| observation),
+            native.as_ref().map(|(observation, _)| *observation),
         )?;
         let (pin, token) = claim_question(scope, &proof)?;
         confirm_stock(target.notebook, target.opened, input)?;
@@ -102,7 +102,7 @@ impl<'a> Question<'a> {
         drop(pin);
         written?;
         let mut save_budget = SAVE_BUDGET;
-        let revision = wait_for_question(
+        let (revision, page) = wait_for_question(
             workflow,
             target,
             input,
@@ -111,6 +111,22 @@ impl<'a> Question<'a> {
             &prefix,
             (deadline, &mut save_budget),
         )?;
+        if let Some((cleared, _)) = native {
+            // Listen before dispatch, even when the reply beats the first provider tick.
+            // The save already verified this exact question on the cleared visit.
+            let mut observation = cleared.clone();
+            observation.content_revision = Some(revision.clone());
+            let armed = StockTypedBaseline::saved_selected_reply(
+                observation,
+                scope.binding.binding_revision(),
+                scope.submitted.root().revision_id,
+                page,
+            )?;
+            ensure!(
+                !workflow.poll_next_submit(Some(armed))?,
+                "Unexpected pending Submit"
+            );
+        }
         Ok((
             Self {
                 target,

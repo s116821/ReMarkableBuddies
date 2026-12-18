@@ -583,14 +583,12 @@ impl Workflow {
 
     /// Use only the question just presented by the running request. A visit
     /// notification for a different page must never replace its listener.
-    pub(in crate::workflow) fn next_editor_message(
+    pub(in crate::workflow) fn poll_next_submit(
         &mut self,
-        ledger: &Ledger,
-        notebook: &Notebook,
         question: Option<StockTypedBaseline>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(owner) = self.resident_source.as_mut().filter(|o| o.editor.enabled()) else {
-            return Ok(());
+            return Ok(false);
         };
         if owner.editor.offer.is_some() {
             return Err(Submitted.into());
@@ -604,7 +602,20 @@ impl Workflow {
             .context("Missing editor health")?;
         // The question is already on the page. Share the successor listener
         // so displaying progress never competes with the next Submit.
-        if owner.editor_submitted(health, DraftWait::Answering)? {
+        owner.editor_submitted(health, DraftWait::Answering)
+    }
+
+    pub(in crate::workflow) fn next_editor_message(
+        &mut self,
+        ledger: &Ledger,
+        notebook: &Notebook,
+        question: Option<StockTypedBaseline>,
+    ) -> Result<()> {
+        if self.poll_next_submit(question)? {
+            let owner = self
+                .resident_source
+                .as_mut()
+                .context("Missing editor owner")?;
             match owner.accept_next(ledger, notebook) {
                 Ok(()) => return Err(Submitted.into()),
                 Err(error) => {

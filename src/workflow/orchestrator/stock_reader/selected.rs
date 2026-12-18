@@ -1384,15 +1384,18 @@ fn finish_page(
     let mut save_budget = SAVE_BUDGET;
     let before = match heading_revision {
         Some(revision) => revision.to_owned(),
-        None => wait_for_question(
-            workflow,
-            target,
-            input,
-            &mut output,
-            previous.as_ref(),
-            prefix,
-            (deadline, &mut save_budget),
-        )?,
+        None => {
+            wait_for_question(
+                workflow,
+                target,
+                input,
+                &mut output,
+                previous.as_ref(),
+                prefix,
+                (deadline, &mut save_budget),
+            )?
+            .0
+        }
     };
     let proof = if target.inserted {
         SelectedFirstOutputTarget::for_stock(binding, target.opened)?
@@ -1419,6 +1422,7 @@ fn finish_page(
             prefix,
             (deadline, &mut save_budget),
         )?
+        .0
     } else {
         before
     };
@@ -1451,17 +1455,15 @@ fn wait_for_question(
     previous: Option<&native_text::NativeText>,
     prefix: &str,
     (deadline, save_budget): (Instant, &mut Duration),
-) -> Result<String> {
+) -> Result<(String, native_text::NativeText)> {
     let started = Instant::now();
-    let before = output.wait_for_text(
-        target,
-        previous,
-        prefix,
+    let before = output.wait_for_observation(
         deadline.min(started + *save_budget),
         &mut || {
             workflow.check_request_progress()?;
             confirm_stock(target.notebook, target.opened, input)
         },
+        |output| output.observe_text(target, previous, SavedText::Exact(prefix)),
     )?;
     *save_budget = save_budget.saturating_sub(started.elapsed());
     Ok(before)
