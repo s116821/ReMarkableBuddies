@@ -3,7 +3,7 @@ use super::capture_facts::ExactU64;
 use super::*;
 use remarkable_open_sdk::native_adapter::{
     HistoricalCapture, ReaderFacts, RuntimeIdentity, CAPTURE_PROCEDURE, MAX_CAPTURE_PIXELS,
-    MAX_CAPTURE_PNG,
+    MAX_CAPTURE_PNG, MAX_EDITOR_CAPTURE_PAGES,
 };
 use remarkable_open_sdk::{OperationId, PageKey, Uuid as SdkUuid};
 use serde::{Deserialize, Serialize};
@@ -34,7 +34,9 @@ impl From<&ReaderFacts> for ResidentFacts {
 impl ResidentFacts {
     fn sdk(&self) -> Result<ReaderFacts> {
         ensure!(
-            !self.document.is_nil() && !self.page.is_nil() && self.order.len() <= 17,
+            !self.document.is_nil()
+                && !self.page.is_nil()
+                && self.order.len() <= MAX_EDITOR_CAPTURE_PAGES,
             "invalid resident historical facts"
         );
         let id = |value: Uuid| {
@@ -925,11 +927,22 @@ pub(crate) mod tests {
         document: Uuid,
         pixels: image::RgbaImage,
     ) -> ResidentSourceCapture {
+        capture_with_order(document, pixels, 1)
+    }
+
+    fn capture_with_order(
+        document: Uuid,
+        pixels: image::RgbaImage,
+        pages: usize,
+    ) -> ResidentSourceCapture {
         let page = PageKey {
             document: SdkUuid::parse(&document.to_string()).unwrap(),
             page: id(),
         };
-        let facts = ReaderFacts::new(page, vec![page.page]).unwrap();
+        let order = std::iter::once(page.page)
+            .chain((1..pages).map(|_| id()))
+            .collect();
+        let facts = ReaderFacts::new(page, order).unwrap();
         let dimensions = [pixels.width(), pixels.height()];
         let mut output = Cursor::new(Vec::new());
         pixels
@@ -1086,7 +1099,18 @@ pub(crate) mod tests {
 
     #[test]
     fn resident_history_cas_readback_restart_export_and_distinct_source_schema() {
-        let (base, store, ledger, turn, captured) = fixture();
+        for pages in [1, MAX_EDITOR_CAPTURE_PAGES] {
+            check_history_restart_export(pages);
+        }
+    }
+
+    fn check_history_restart_export(pages: usize) {
+        let (base, store, ledger, turn, _) = fixture();
+        let captured = capture_with_order(
+            Uuid::new_v4(),
+            image::RgbaImage::from_pixel(12, 20, image::Rgba([17, 29, 41, 255])),
+            pages,
+        );
         let operation = Uuid::new_v4();
         let evidence = Uuid::new_v4();
         let expected = ledger
@@ -1134,6 +1158,14 @@ pub(crate) mod tests {
         let mut bad = envelope.clone();
         bad.payload["record"]["schema"] = serde_json::json!(7);
         assert!(Ledger::decode(&bad).is_err());
+        if pages == MAX_EDITOR_CAPTURE_PAGES {
+            let mut overflow = prepared.evidence.clone();
+            let extra = Uuid::new_v4();
+            overflow.before.order.push(extra);
+            overflow.after.order.push(extra);
+            overflow.correspondence.expected.order.push(extra);
+            assert!(overflow.validate().is_err());
+        }
         let archive = base.join("archive");
         assert!(store.export(&archive).unwrap());
         drop(ledger);
@@ -1144,6 +1176,10 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(reopened.images, prepared.images);
         assert_eq!(reopened.original_png, prepared.original_png);
+        assert_eq!(
+            reopened.evidence.before.order,
+            prepared.evidence.before.order
+        );
         let restored_base = base.join("restored");
         let restored = Arc::new(Store::open(paths(&restored_base)).unwrap());
         restored.restore(&archive).unwrap();

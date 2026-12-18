@@ -2688,6 +2688,7 @@ impl crate::LLMEngine for PageFirstModel {
 enum OversizedObservation {
     NativeRefusal,
     FullOrder,
+    EditorFullOrder,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2707,6 +2708,8 @@ enum SubmissionFailure {
         reject_after_visit: bool,
     },
     InsertBeforeInk,
+    InsertBeforeInkLong(usize),
+    ReuseLongBinding,
     InsertBeforeText,
     BlankStartBeforeText,
     InterruptBeforeBinding {
@@ -3234,7 +3237,10 @@ fn installed_reader_reopens_a_verified_conversation_after_an_adapter_update() ->
 #[test]
 fn installed_reader_stock_adjacent_navigation_requires_a_binding_and_waits_for_selection(
 ) -> Result<()> {
-    use SubmissionFailure::{BlankStartBeforeText, InsertBeforeInk, InsertBeforeText};
+    use SubmissionFailure::{
+        BlankStartBeforeText, InsertBeforeInk, InsertBeforeInkLong, InsertBeforeText,
+        ReuseLongBinding,
+    };
     let swipe_only =
         |reject_after_visit| SubmissionFailure::StockAdjacentPage { reject_after_visit };
     check_ordinary_submissions(
@@ -3243,6 +3249,19 @@ fn installed_reader_stock_adjacent_navigation_requires_a_binding_and_waits_for_s
             (None, Submission::Reader, false, swipe_only(false)),
             (None, Submission::Reader, true, swipe_only(true)),
             (None, Submission::Reader, false, InsertBeforeInk),
+            (
+                None,
+                Submission::Reader,
+                false,
+                InsertBeforeInkLong(remarkable_open_sdk::native_adapter::MAX_EDITOR_ORIGINAL_PAGES),
+            ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                InsertBeforeInkLong(remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES),
+            ),
+            (None, Submission::Reader, true, ReuseLongBinding),
             (None, Submission::Reader, false, InsertBeforeText),
             (None, Submission::Reader, false, BlankStartBeforeText),
             (
@@ -3544,6 +3563,14 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 None,
                 Some(OversizedObservation::FullOrder),
             ),
+            (
+                None,
+                Submission::Reader,
+                false,
+                false,
+                None,
+                Some(OversizedObservation::EditorFullOrder),
+            ),
         ],
         false,
         None,
@@ -3703,7 +3730,8 @@ fn check_ordinary_submissions(
     saved_readback: Option<SavedReadback>,
 ) -> Result<()> {
     use SubmissionFailure::{
-        BlankStartBeforeText, InsertBeforeInk, InsertBeforeText, Provider, SourceReadback,
+        BlankStartBeforeText, InsertBeforeInk, InsertBeforeInkLong, InsertBeforeText, Provider,
+        ReuseLongBinding, SourceReadback,
     };
     for (only_mode, submission, reuse, switch_page, failure, after_oversized) in cases {
         let reopens_replacement = matches!(
@@ -3777,7 +3805,7 @@ fn check_ordinary_submissions(
                     .as_slice(),
             ),
             // Identical ink on two different page IDs.
-            Some(InsertBeforeInk) => Some(original_ink),
+            Some(InsertBeforeInk | InsertBeforeInkLong(_)) => Some(original_ink),
             _ => None,
         };
         let insert_before_neighbor = neighbor_scene.is_some();
@@ -3787,8 +3815,10 @@ fn check_ordinary_submissions(
             _ if insert_before_neighbor => Some(NotebookHeading::SavedInk),
             _ => None,
         };
+        let reuse_long = matches!(failure, Some(ReuseLongBinding));
         let stock_adjacent = upgraded_binding.is_some()
             || insert_before_neighbor
+            || reuse_long
             || matches!(failure, Some(SubmissionFailure::StockAdjacentPage { .. }));
         let reject_stock_neighbor = matches!(
             failure,
@@ -3846,11 +3876,33 @@ fn check_ordinary_submissions(
             .map(|_| ConversationId::new_v4())
             .chain(std::iter::once(page))
             .collect();
-        if native_deleted {
+        let long_order = match failure {
+            Some(InsertBeforeInkLong(length)) => Some(length),
+            Some(ReuseLongBinding) => {
+                Some(remarkable_open_sdk::native_adapter::MAX_EDITOR_ORIGINAL_PAGES)
+            }
+            _ => None,
+        };
+        if let Some(length) = long_order {
+            let midpoint = length / 2;
+            original_order = (0..length)
+                .map(|index| match index {
+                    index if index == midpoint => page,
+                    index if index == midpoint + 1 && !reuse_long => buddy,
+                    _ => ConversationId::new_v4(),
+                })
+                .collect();
+        } else if native_deleted {
             original_order.push(ConversationId::new_v4());
         }
         let oversized_source = after_oversized.map(|observation| {
-            let order: Vec<_> = (0..18).map(|_| ConversationId::new_v4()).collect();
+            let count = match observation {
+                OversizedObservation::EditorFullOrder => {
+                    remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES + 1
+                }
+                _ => LEGACY_INSTALLED_CAPTURE_PAGES + 1,
+            };
+            let order: Vec<_> = (0..count).map(|_| ConversationId::new_v4()).collect();
             let reject = matches!(observation, OversizedObservation::NativeRefusal);
             (
                 observation,
@@ -3866,7 +3918,7 @@ fn check_ordinary_submissions(
                 page: source_key,
             },
             // A reused insertion was recorded before its target joined the live order.
-            if legacy_answer_binding || (stock_adjacent && !reuse) {
+            if legacy_answer_binding || (stock_adjacent && !reuse && long_order.is_none()) {
                 vec![source_key, buddy_key]
             } else {
                 original_order
@@ -3876,12 +3928,23 @@ fn check_ordinary_submissions(
             },
         )
         .unwrap();
+        let mut revisited_order = if reuse_long {
+            let mut order = original_order.clone();
+            let source_index = order.iter().position(|id| *id == page).unwrap();
+            order.insert(source_index + 1, buddy);
+            order
+        } else {
+            vec![page, buddy]
+        };
         let existing_facts = ReaderFacts::new(
             remarkable_open_sdk::PageKey {
                 document: document_key,
                 page: buddy_key,
             },
-            vec![source_key, buddy_key],
+            revisited_order
+                .iter()
+                .map(|id| Uuid::parse(&id.to_string()).unwrap())
+                .collect(),
         )
         .unwrap();
         let ordinary_source_fixture = notebook_heading
@@ -4184,6 +4247,11 @@ fn check_ordinary_submissions(
         let ledger = Ledger::new(store.clone());
         let (mut workflow, events, _notify) =
             workflow_with_store(mode, vec![], Duration::ZERO, &store);
+        if long_order.is_some()
+            || matches!(after_oversized, Some(OversizedObservation::EditorFullOrder))
+        {
+            events.borrow_mut().push("long Reader editor");
+        }
         if stock_assigned == Some(StockOpening::Occupied) {
             let root = ordinary_source_fixture
                 .as_ref()
@@ -4235,13 +4303,14 @@ fn check_ordinary_submissions(
             (ConversationId::new_v4(), ConversationId::new_v4())
         };
         let position = native.successor_position();
-        let mut revisited_order = vec![page, buddy];
         if reuse {
             // The binding predates the user's new page at the back of the notebook.
             if saved_readback == Some(SavedReadback::Exact) {
                 revisited_order.push(ConversationId::new_v4());
             }
             native.declare_source_order(&revisited_order);
+        } else if long_order.is_some() {
+            native.declare_source_order(&original_order);
         } else if stock_adjacent {
             native.declare_source_order(&[page, buddy]);
         } else if stock_assigned.is_some() {
@@ -4328,7 +4397,7 @@ fn check_ordinary_submissions(
             }),
             stock_content_after_append,
             stock_navigation: stock_navigation.clone(),
-            native_insert_with_swipes: insert_before_neighbor,
+            native_insert_with_swipes: insert_before_neighbor || reuse_long,
             reject_stock_neighbor,
             ordinary_neighbor: native_deleted || insert_before_neighbor,
             unwritten_scene_root: matches!(saved_readback, Some(SavedReadback::FirstScene(_)))
@@ -4511,13 +4580,24 @@ fn check_ordinary_submissions(
         if let Some((observation, path)) = oversized_source {
             let error = service
                 .run_iteration_with_trigger(false, Some(&dispatch), Some(&config))
-                .expect_err("the SDK cannot capture an 18-page order");
+                .expect_err("the resident profile cannot capture the oversized order");
             let expected = match observation {
                 OversizedObservation::NativeRefusal => "Resident source observation refused",
                 OversizedObservation::FullOrder => "supports at most 17 pages (observed 18)",
+                OversizedObservation::EditorFullOrder => {
+                    "supports at most 257 pages (observed 258)"
+                }
             };
             assert!(error.to_string().contains(expected), "{error:#}");
-            assert_eq!(events.borrow().as_slice(), &["observe"]);
+            assert_eq!(events.borrow().last(), Some(&"observe"));
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|event| **event == "observe")
+                    .count(),
+                1
+            );
             assert_eq!(steps.get(), 0);
             assert!(!observed_open_page.exists());
             assert!(written.borrow().is_empty());
@@ -4530,6 +4610,19 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if long_order == Some(remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES) {
+            let error = result.expect_err("a full notebook cannot accept another conversation");
+            assert!(
+                format!("{error:#}").contains("native insertion order bound"),
+                "{error:#}"
+            );
+            assert_eq!(steps.get(), 0);
+            assert!(written.borrow().is_empty());
+            assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+            drop((service, ledger, store));
+            std::fs::remove_dir_all(base)?;
+            continue;
+        }
         if let Some(
             deletion @ (StockOpening::LegacyDeleted
             | StockOpening::MovedPage
@@ -5201,6 +5294,15 @@ fn check_ordinary_submissions(
         let conversation = was_classified
             .get()
             .context("source classification absent")?;
+        if reuse_long {
+            let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                ledger.inspect_page_association(conversation, document, opened)?
+            else {
+                anyhow::bail!("full notebook lost its existing conversation binding");
+            };
+            assert_eq!(binding.receipt().expected_order, original_order);
+            assert_eq!(binding.receipt().observed_order, revisited_order);
+        }
         if let Some(neighbor) = neighbor_scene {
             assert_ne!(opened, buddy);
             let originals = base.join("stock-source").join(document.to_string());
@@ -5277,8 +5379,16 @@ fn check_ordinary_submissions(
             else {
                 anyhow::bail!("newly inserted page has no binding");
             };
-            assert_eq!(binding.receipt().expected_order, [page, buddy]);
-            assert_eq!(binding.receipt().observed_order, [page, opened, buddy]);
+            let expected: Vec<_> = source_facts
+                .order()
+                .iter()
+                .map(|id| ConversationId::from_bytes(*id.as_bytes()))
+                .collect();
+            let mut after = expected.clone();
+            let source_index = expected.iter().position(|id| *id == page).unwrap();
+            after.insert(source_index + 1, opened);
+            assert_eq!(binding.receipt().expected_order, expected);
+            assert_eq!(binding.receipt().observed_order, after);
         }
         let records = ledger.inspect(conversation, false)?;
         let stored_answer = if restored_actor.is_some() {
