@@ -106,14 +106,24 @@ trait SourceSession {
         &mut self,
         health: &mut ServiceHealth,
         page: remarkable_open_sdk::PageKey,
-    ) -> Option<Result<Reply>> {
+        input: &mut RequestInput,
+        request_deadline: Instant,
+    ) -> Option<Result<()>> {
         if !editor::matches_preview(&self.identity()) {
             return None;
         }
         Some(
             self.editor()?
                 .with_editor(health, false, |client, deadline, progress| {
-                    client.show_pending(operation(), page, deadline, progress)
+                    client.show_pending(
+                        operation(),
+                        page,
+                        deadline.min(request_deadline),
+                        &mut || {
+                            input.require_quiet()?;
+                            progress()
+                        },
+                    )
                 }),
         )
     }
@@ -2756,19 +2766,26 @@ impl ResidentSourceOwner {
         {
             return;
         }
-        let (Some(opened), Some(session)) = (&mut self.opened_output, &mut self.session) else {
+        let (Some(opened), Some(session), Some(input)) =
+            (&mut self.opened_output, &mut self.session, &mut self.input)
+        else {
             return;
         };
-        let Some(result) = session.show_pending(health, opened.placement.target.page()) else {
+        let Some(result) = session.show_pending(
+            health,
+            opened.placement.target.page(),
+            input,
+            opened.request_deadline,
+        ) else {
             return;
         };
         match result {
-            Ok(Reply::PendingShown) => {
+            Ok(()) => {
                 opened.pending_label = true;
-                log::info!("Reader progress attached to the conversation heading");
+                log::debug!("Reader progress offered to the conversation editor");
             }
-            _ => {
-                // A declined or lost label has no document effect to reconcile.
+            Err(_) => {
+                // A lost label has no document effect to reconcile.
                 // Never use that peer for the actual answer.
                 session.finish();
                 self.reconnect = true;
@@ -4256,7 +4273,9 @@ pub(crate) mod tests {
             &mut self,
             _health: &mut ServiceHealth,
             page: remarkable_open_sdk::PageKey,
-        ) -> Option<Result<Reply>> {
+            _input: &mut RequestInput,
+            _request_deadline: Instant,
+        ) -> Option<Result<()>> {
             let mut events = self.events.borrow_mut();
             if !events.contains(&"progress available") {
                 return None;
@@ -4265,12 +4284,12 @@ pub(crate) mod tests {
             let selected = std::fs::read_to_string(selected).unwrap();
             assert_eq!(page.page, Uuid::parse(&selected).unwrap());
             events.push("progress requested");
-            // Even an acknowledged display peer can close during a long answer.
+            // A display peer can close during a long answer.
             self.runtime.retire_connection();
             Some(if events.contains(&"progress refused") {
                 Err(anyhow::anyhow!("progress unavailable"))
             } else {
-                Ok(Reply::PendingShown)
+                Ok(())
             })
         }
 

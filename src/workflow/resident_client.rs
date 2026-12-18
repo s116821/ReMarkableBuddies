@@ -923,15 +923,11 @@ mod linux {
             selected: remarkable_open_sdk::PageKey,
             deadline: Instant,
             progress: &mut dyn FnMut() -> Result<()>,
-        ) -> Result<Reply> {
+        ) -> Result<()> {
             self.client
-                .execute_with_progress(
-                    operation,
-                    Command::ShowPending(selected),
-                    deadline,
-                    |_, _| Ok(()),
-                    &mut || progress().map_err(progress_error),
-                )
+                .try_show_pending(operation, selected, deadline, &mut || {
+                    progress().map_err(progress_error)
+                })
                 .map_err(|error| self.transport_failure(error).into())
         }
         #[cfg(feature = "installed-resident-output")]
