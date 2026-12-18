@@ -1,11 +1,15 @@
 //! Bounded PID1 observations and the recovery module's fixed stock-start command.
 use super::{validate_invocation, validate_unit, GroupObservation, Lease, LeaseRecord};
 use anyhow::{ensure, Context, Result};
-use nix::libc;
+use nix::{
+    errno::Errno,
+    libc,
+    poll::{poll, PollFd, PollFlags, PollTimeout},
+};
 use std::{
     collections::BTreeMap,
     io::Read,
-    os::fd::AsRawFd,
+    os::fd::{AsFd, AsRawFd},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -523,7 +527,24 @@ fn run_with_progress(
                     return Ok(stdout);
                 }
             }
-            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
+            // Wake for output or hangup. A closed pipe stays readable forever,
+            // so omit it while waiting for the other pipe or the child's exit.
+            // The original cadence still bounds cancellation and health checks.
+            let mut pipes = [
+                PollFd::new(out.as_fd(), PollFlags::POLLIN),
+                PollFd::new(err.as_fd(), PollFlags::POLLIN),
+            ];
+            let open = match (out_eof, err_eof) {
+                (false, false) => &mut pipes[..],
+                (false, true) => &mut pipes[..1],
+                (true, false) => &mut pipes[1..],
+                (true, true) => &mut pipes[..0],
+            };
+            let tick = POLL.min(deadline.saturating_duration_since(Instant::now()));
+            match poll(open, PollTimeout::try_from(tick)?) {
+                Ok(_) | Err(Errno::EINTR) => (),
+                Err(error) => return Err(error.into()),
+            }
         }
     })();
     result.map_err(|error| {
