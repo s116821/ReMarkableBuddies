@@ -298,6 +298,18 @@ impl ResidentSourceOwner {
         match reply {
             Some(Reply::DraftSubmitted { draft, text, .. }) => {
                 input.require_quiet()?;
+                if self
+                    .editor
+                    .baseline
+                    .as_ref()
+                    .is_some_and(|armed| armed.already_retained(&text))
+                {
+                    // Retire this offer without acknowledging or clearing it.
+                    // A correction on the same page must still reach Buddy.
+                    self.cancel_editor();
+                    self.editor.visit_pending = true;
+                    return Ok(false);
+                }
                 self.editor.offer = Some(Offer {
                     armed: self
                         .editor

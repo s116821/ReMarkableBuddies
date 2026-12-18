@@ -3058,7 +3058,7 @@ enum SavedReadback {
     DuringRenderThenCleanup,
     FirstScene(FirstSceneSave),
     ConfirmedBeforeLeaving,
-    WithUnsentDraft,
+    WithUnsentDraft { interrupt: bool },
     EditedWhileAnswering,
     DestinationDeleted,
     Exact,
@@ -3414,7 +3414,8 @@ fn deleting_the_conversation_page_keeps_the_answer_off_the_handwritten_source() 
 fn installed_reader_followup_distinguishes_exact_and_unconfirmed_saves() -> Result<()> {
     for readback in [
         SavedReadback::Exact,
-        SavedReadback::WithUnsentDraft,
+        SavedReadback::WithUnsentDraft { interrupt: false },
+        SavedReadback::WithUnsentDraft { interrupt: true },
         SavedReadback::Edited,
         SavedReadback::Missing,
         SavedReadback::ReplyOnly,
@@ -4335,7 +4336,7 @@ fn check_ordinary_submissions(
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
             saved_reader_procedure: match saved_readback {
-                Some(SavedReadback::WithUnsentDraft) => {
+                Some(SavedReadback::WithUnsentDraft { .. }) => {
                     Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
                 }
                 _ => cleanup_settled.then_some("installed-quiet-fresh-scene-exact-readback-v1"),
@@ -5843,7 +5844,7 @@ fn check_ordinary_submissions(
                             .borrow_mut()
                             .push(format!("{previous}{}", written.borrow().concat()));
                     }
-                    SavedReadback::WithUnsentDraft => {
+                    SavedReadback::WithUnsentDraft { .. } => {
                         let complete = written.borrow().concat();
                         let heading =
                             format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
@@ -5929,9 +5930,9 @@ fn check_ordinary_submissions(
                 SavedReadback::DuringRender
                     | SavedReadback::FirstScene(_)
                     | SavedReadback::Exact
-                    | SavedReadback::WithUnsentDraft
+                    | SavedReadback::WithUnsentDraft { .. }
             );
-            if readback == SavedReadback::WithUnsentDraft {
+            if let SavedReadback::WithUnsentDraft { interrupt } = readback {
                 use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
                 // No new touch gesture or retained source capture is needed for a reply.
@@ -6045,13 +6046,6 @@ fn check_ordinary_submissions(
                     },
                 )?;
                 assert_eq!(cleared_scene, original);
-                assert!(StockTypedBaseline::reopen_native(
-                    &reopened,
-                    visit.document,
-                    visit.page,
-                    || Ok((visit.clone(), bytes.clone())),
-                )?
-                .is_none());
                 assert!(StockTypedBaseline::submit_native(
                     &reopened,
                     ConversationId::new_v4(),
@@ -6060,6 +6054,50 @@ fn check_ordinary_submissions(
                     |_, _| panic!("a replay must not clear anything"),
                 )
                 .is_err());
+                let (reopened, submitted, after) = if interrupt {
+                    // Lose the fresh dispatch handle after retention. The last
+                    // saved scene may still show the previously submitted edit.
+                    drop((submitted, reopened));
+                    let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
+                    let mut next_visit = visit.clone();
+                    next_visit.visit = "next-editor".into();
+                    let (listener, saved) = StockTypedBaseline::reopen_native(
+                        &reopened,
+                        visit.document,
+                        visit.page,
+                        || Ok((next_visit.clone(), bytes.clone())),
+                    )?
+                    .context("Could not listen after interrupted Submit")?;
+                    assert!(listener.clone().saved_draft(&saved)?.is_none());
+                    assert!(listener
+                        .retain_live(&reopened, ConversationId::new_v4(), UNSENT_READER_DRAFT)
+                        .is_err());
+                    assert!(StockTypedBaseline::reopen_native(
+                        &reopened,
+                        visit.document,
+                        visit.page,
+                        || Ok((stale.clone(), changed.clone())),
+                    )?
+                    .is_none());
+                    let replacement = listener.retain_live(
+                        &reopened,
+                        ConversationId::new_v4(),
+                        "Actually, triple that.",
+                    )?;
+                    assert_eq!(
+                        reopened
+                            .inspect(conversation, false)?
+                            .iter()
+                            .filter(|r| matches!(r, Record::Turn(t) if t.exchange == operation))
+                            .count(),
+                        1
+                    );
+                    let mut cleared = after.clone();
+                    cleared.visit = next_visit.visit;
+                    (reopened, replacement, cleared)
+                } else {
+                    (reopened, submitted, after)
+                };
                 super::installed_reader_memory::check_submitted_reader(
                     &reopened,
                     &config,

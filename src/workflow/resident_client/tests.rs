@@ -174,7 +174,7 @@ fn observed_and_unknown_replies_never_release_conversation() {
         };
         finish(&store, &original, outcome.clone()).unwrap();
         finish(&store, &original, outcome).unwrap();
-        assert_eq!(attempts(&store).unwrap()[0].reply, Some(reply));
+        assert_eq!(attempts(&store).unwrap()[0].reply, Some(reply.clone()));
         assert!(finish(&store, &original, Outcome::NotDispatched {}).is_err());
         assert!(claim(&store, conversation, &request(51, 14)).is_err());
 
@@ -224,7 +224,32 @@ fn observed_and_unknown_replies_never_release_conversation() {
         )
         .unwrap();
         assert!(claim(&store, conversation, &edit).is_err());
-        claim(&store, conversation, &receipt(53)).unwrap();
+        let lost = receipt(53);
+        claim(&store, conversation, &lost).unwrap();
+        if reply == Reply::Indeterminate {
+            finish(
+                &store,
+                &lost,
+                Outcome::HistoricalReply {
+                    frame: encode(&response(&lost, Reply::Indeterminate)).unwrap(),
+                },
+            )
+            .unwrap();
+        }
+        let previous = Uuid::from_bytes(*lost.operation.0.as_bytes());
+        let next = Uuid::from_bytes(*id(55).as_bytes());
+        supersede_draft_clear(&store, conversation, Uuid::new_v4(), next).unwrap();
+        assert!(claim(&store, conversation, &receipt(55)).is_err());
+        supersede_draft_clear(&store, conversation, previous, next).unwrap();
+        let entries = attempts(&store).unwrap();
+        let prior = entries.last().unwrap();
+        assert_eq!(
+            prior.reply,
+            (reply == Reply::Indeterminate).then_some(Reply::Indeterminate)
+        );
+        assert!(!prior.known_not_dispatched);
+        assert!(claim(&store, conversation, &lost).is_err());
+        claim(&store, conversation, &receipt(55)).unwrap();
         assert!(claim(&store, conversation, &request(51, 14)).is_err());
     }
 }

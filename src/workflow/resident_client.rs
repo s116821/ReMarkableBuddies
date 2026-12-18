@@ -69,6 +69,7 @@ pub struct HistoricalAttempt {
     /// A local client proof, never reconstructed from lack of a native reply.
     pub known_not_dispatched: bool,
     pub reply: Option<Reply>,
+    draft_superseded: bool,
     history: Option<HistorySave>,
 }
 
@@ -101,6 +102,9 @@ enum Outcome {
     Reserved {},
     NotDispatched {},
     HistoricalReply { frame: String },
+    // A later explicit edit replaces this draft, without claiming that its
+    // original clear succeeded. Preserve an indeterminate wire reply verbatim.
+    SupersededDraft { by: Uuid, frame: Option<String> },
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -241,13 +245,26 @@ impl Attempt {
             "native attempt digest mismatch"
         );
         let reply = match &self.outcome {
-            Outcome::HistoricalReply { frame } => Some(validate_reply(&request, &decode(frame)?)?),
+            Outcome::HistoricalReply { frame }
+            | Outcome::SupersededDraft {
+                frame: Some(frame), ..
+            } => Some(validate_reply(&request, &decode(frame)?)?),
             _ => None,
         };
+        if let Outcome::SupersededDraft { by, .. } = &self.outcome {
+            ensure!(
+                is_retained_ack(request.frame())
+                    && !by.is_nil()
+                    && by.as_bytes() != request.frame().operation.0.as_bytes()
+                    && matches!(reply, None | Some(Reply::Indeterminate)),
+                "Invalid superseded draft"
+            );
+        }
         let attempt = HistoricalAttempt {
             conversation: self.conversation,
             request,
             known_not_dispatched: matches!(self.outcome, Outcome::NotDispatched {}),
+            draft_superseded: matches!(self.outcome, Outcome::SupersededDraft { .. }),
             reply,
             history: self.history.clone(),
         };
@@ -302,7 +319,8 @@ impl HistoricalAttempt {
         if let Some(history) = &self.history {
             return self.known_no_effect() || history.saved_sha256.is_some();
         }
-        self.known_no_effect()
+        self.draft_superseded
+            || self.known_no_effect()
             || matches!(
                 self.reply,
                 Some(
@@ -334,7 +352,7 @@ impl HistoricalAttempt {
 impl State {
     fn validate(&self, actor: Uuid) -> Result<Vec<HistoricalAttempt>> {
         ensure!(
-            matches!(self.format, 1 | 2) && self.actor == actor && !actor.is_nil(),
+            matches!(self.format, 1..=3) && self.actor == actor && !actor.is_nil(),
             "native journal owner/schema mismatch"
         );
         ensure!(
@@ -348,7 +366,11 @@ impl State {
         for attempt in &self.attempts {
             let value = attempt.historical()?;
             ensure!(
-                self.format == 2
+                !value.draft_superseded || self.format >= 3,
+                "Superseded draft requires journal format 3"
+            );
+            ensure!(
+                self.format >= 2
                     || matches!(
                         value.request.frame().message,
                         Message::Request(Command::InsertAfter(_))
@@ -405,17 +427,61 @@ fn persist(path: &Path, state: &State) -> Result<()> {
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(super) fn require_draft_available(store: &Store, conversation: Uuid) -> Result<()> {
+    check_draft_available(store, conversation, None)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(super) fn check_draft_available(
+    store: &Store,
+    conversation: Uuid,
+    replacing: Option<Uuid>,
+) -> Result<()> {
     let history = attempts(store)?;
     ensure!(history.len() < MAX_ATTEMPTS, "Native journal is full");
     for prior in history {
         if prior.conversation == conversation && is_editor_effect(prior.request.frame()) {
             ensure!(
-                prior.editor_effect_resolved(),
+                prior.editor_effect_resolved()
+                    || (is_retained_ack(prior.request.frame())
+                        && replacing.is_some_and(
+                            |op| op.as_bytes() == prior.request.frame().operation.0.as_bytes()
+                        )),
                 "An earlier editor effect is unresolved"
             );
         }
     }
     Ok(())
+}
+
+/// Only a new, different Submit in the same verified editor can replace the
+/// prior draft. Leave both navigation and all other editor operations alone.
+#[cfg(any(all(target_os = "linux", feature = "installed-resident-output"), test))]
+pub(super) fn supersede_draft_clear(
+    store: &Store,
+    conversation: Uuid,
+    previous: Uuid,
+    next: Uuid,
+) -> Result<()> {
+    store.with_owned_local_io(|root, actor| {
+        let path = root.join(JOURNAL_FILE);
+        let (mut state, history) = load_validated(&path, actor)?;
+        let Some(index) = history.iter().position(|entry| {
+            entry.conversation == conversation
+                && is_retained_ack(entry.request.frame())
+                && entry.request.frame().operation.0.as_bytes() == previous.as_bytes()
+                && !entry.editor_effect_resolved()
+        }) else {
+            return Ok(());
+        };
+        let frame = match &state.attempts[index].outcome {
+            Outcome::Reserved {} => None,
+            Outcome::HistoricalReply { frame } => Some(frame.clone()),
+            _ => bail!("Draft clear already resolved"),
+        };
+        state.format = 3;
+        state.attempts[index].outcome = Outcome::SupersededDraft { by: next, frame };
+        persist(&path, &state)
+    })
 }
 
 /// Verify a later disk image outside the store lock, then attach evidence
@@ -510,7 +576,7 @@ fn reserve(
                 "native conversation requires original-target reconciliation"
             );
         }
-        state.format = 2;
+        state.format = state.format.max(2);
         state.attempts.push(attempt);
         #[cfg(test)]
         publication_fault(PublicationPoint::Reservation)?;
@@ -533,7 +599,7 @@ fn finish(store: &Store, request: &Frame, outcome: Outcome) -> Result<()> {
             "native outcome already recorded"
         );
         attempt.outcome = outcome;
-        state.format = 2;
+        state.format = state.format.max(2);
         #[cfg(test)]
         publication_fault(PublicationPoint::Outcome)?;
         persist(&path, &state)?;
