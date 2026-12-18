@@ -940,6 +940,32 @@ pub(super) fn check_ordinary_reader_with_archived_notebook(
     Ok(())
 }
 
+pub(super) fn check_marked_region(
+    turns: &[Record],
+    capture: &crate::conversation::ResidentCaptureHistory,
+    document: ConversationId,
+    page: ConversationId,
+    expected: bool,
+) -> Result<()> {
+    let mut marks = turns.iter().filter_map(|record| match record {
+        Record::Receipt(receipt) => receipt.marked_question.as_deref(),
+        _ => None,
+    });
+    let first = marks.next();
+    assert_eq!(first.is_some(), expected);
+    assert!(marks.next().is_none());
+    if let Some(mark) = first {
+        let mark = serde_json::to_value(mark)?;
+        assert_eq!(mark["capture"]["record"], json!(capture.id));
+        assert_eq!(mark["interpreted_turn"]["record"], json!(capture.turn));
+        assert_eq!(mark["source"]["document"], json!(document));
+        assert_eq!(mark["source"]["page"], json!(page));
+        assert_eq!(mark["region"], json!([130, 35, 200, 50]));
+        assert_eq!(mark["overview"]["sha256"], capture.images[0].media.sha256);
+    }
+    Ok(())
+}
+
 fn check_captured_page(case: Case) -> Result<()> {
     use crate::conversation::Role;
     let mode = if case.question_only() {
@@ -1131,23 +1157,7 @@ fn check_captured_page(case: Case) -> Result<()> {
         Record::Turn(t) if t.role == Role::Assistant => t.text.as_deref(),
         _ => None,
     });
-    let marks = turns
-        .iter()
-        .filter_map(|record| match record {
-            Record::Receipt(receipt) => receipt.marked_question.as_deref(),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(marks.len(), usize::from(case.has_mark()));
-    if let Some(mark) = marks.first() {
-        let mark = serde_json::to_value(mark)?;
-        assert_eq!(mark["capture"]["record"], json!(capture.id));
-        assert_eq!(mark["interpreted_turn"]["record"], json!(capture.turn));
-        assert_eq!(mark["source"]["document"], json!(document));
-        assert_eq!(mark["source"]["page"], json!(page));
-        assert_eq!(mark["region"], json!([130, 35, 200, 50]));
-        assert_eq!(mark["overview"]["sha256"], capture.images[0].media.sha256);
-    }
+    check_marked_region(&turns, &capture, document, page, case.has_mark())?;
 
     if case.question_only() {
         assert!(assistant.is_none());

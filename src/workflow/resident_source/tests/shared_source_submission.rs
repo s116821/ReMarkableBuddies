@@ -2241,6 +2241,7 @@ struct PageFirstModel {
     reader_enabled: bool,
     writer_enabled: bool,
     reader_proposal: Option<&'static str>,
+    marked_question: bool,
     fresh_page: bool,
     preference_file: Option<std::path::PathBuf>,
     skip_question_display_while_away: Option<std::path::PathBuf>,
@@ -2651,7 +2652,12 @@ impl crate::LLMEngine for PageFirstModel {
                     } else {
                         "SELECTION_SUBJECT: 24 / 6".to_owned()
                     };
-                    format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\n{subject}\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred")
+                    let mark = if self.marked_question {
+                        "HANDWRITTEN_QUESTION_MARK: present\n"
+                    } else {
+                        ""
+                    };
+                    format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\n{mark}SELECTION_CENTER: 385,230\n{subject}\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred")
                 });
                 assert_eq!(
                     self.inner.images.len(),
@@ -3062,7 +3068,7 @@ enum SavedReadback {
     DuringRenderThenCleanup,
     FirstScene(FirstSceneSave),
     ConfirmedBeforeLeaving,
-    WithUnsentDraft { interrupt: bool },
+    WithUnsentDraft { interrupt: bool, marked: bool },
     EditedWhileAnswering,
     DestinationDeleted,
     Exact,
@@ -3418,8 +3424,14 @@ fn deleting_the_conversation_page_keeps_the_answer_off_the_handwritten_source() 
 fn installed_reader_followup_distinguishes_exact_and_unconfirmed_saves() -> Result<()> {
     for readback in [
         SavedReadback::Exact,
-        SavedReadback::WithUnsentDraft { interrupt: false },
-        SavedReadback::WithUnsentDraft { interrupt: true },
+        SavedReadback::WithUnsentDraft {
+            interrupt: false,
+            marked: true,
+        },
+        SavedReadback::WithUnsentDraft {
+            interrupt: true,
+            marked: false,
+        },
         SavedReadback::Edited,
         SavedReadback::Missing,
         SavedReadback::ReplyOnly,
@@ -4474,6 +4486,10 @@ fn check_ordinary_submissions(
             reader_enabled,
             writer_enabled,
             reader_proposal,
+            marked_question: matches!(
+                saved_readback,
+                Some(SavedReadback::WithUnsentDraft { marked: true, .. })
+            ),
             fresh_page: !reuse,
             preference_file: edit_preference.then(|| config_path.clone()),
             skip_question_display_while_away: resume_unwritten.then(|| switch.clone()),
@@ -5988,7 +6004,7 @@ fn check_ordinary_submissions(
                     | SavedReadback::Exact
                     | SavedReadback::WithUnsentDraft { .. }
             );
-            if let SavedReadback::WithUnsentDraft { interrupt } = readback {
+            if let SavedReadback::WithUnsentDraft { interrupt, marked } = readback {
                 use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
                 // No new touch gesture or retained source capture is needed for a reply.
@@ -6002,6 +6018,16 @@ fn check_ordinary_submissions(
                 let bytes = staged_question_scene(scene.borrow().last().unwrap());
                 let raw_digest = crate::storage::digest(&bytes);
                 let records = reopened.inspect(conversation, false)?;
+                let capture = records
+                    .iter()
+                    .find_map(|record| match record {
+                        Record::ResidentCapture(capture) => Some(capture),
+                        _ => None,
+                    })
+                    .context("reopened source absent")?;
+                super::installed_reader_memory::check_marked_region(
+                    &records, capture, document, page, marked,
+                )?;
                 let current = records
                     .iter()
                     .find_map(|record| match record {
@@ -6386,6 +6412,7 @@ fn check_reopened_replacement(
         reader_enabled: true,
         writer_enabled: true,
         reader_proposal: None,
+        marked_question: false,
         fresh_page: false,
         preference_file: None,
         skip_question_display_while_away: None,

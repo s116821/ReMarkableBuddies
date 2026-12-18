@@ -510,7 +510,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             prepared,
             marked
                 .as_ref()
-                .filter(|_| !single_pass)
+                .filter(|mark| {
+                    !single_pass
+                        || (mark.text == result.question && mark.region != [0, 0, 768, 1024])
+                })
                 .map(|marked| marked.region),
         )?;
         #[cfg(test)]

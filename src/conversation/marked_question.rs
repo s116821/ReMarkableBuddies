@@ -818,11 +818,11 @@ impl Ledger {
         stock_overview: Option<&Media>,
     ) -> Result<(ExpectedHeads, PreparedMark)> {
         self.complete_store()?;
-        let erase_lease = if stock_overview.is_none() {
-            Some(self.ordinary_mark_lease()?)
-        } else {
-            None
-        };
+        // Only the live source caller can receive an erase continuation.
+        // Installed readers retain history under their existing dispatch guard.
+        let erase_lease = expected_source
+            .map(|_| self.ordinary_mark_lease())
+            .transpose()?;
         checked_region(region)?;
         ensure!(
             turn.role == Role::User
