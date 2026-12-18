@@ -238,9 +238,15 @@ fn observed_and_unknown_replies_never_release_conversation() {
         }
         let previous = Uuid::from_bytes(*lost.operation.0.as_bytes());
         let next = Uuid::from_bytes(*id(55).as_bytes());
+        let format = || {
+            let bytes = fs::read(store.paths.data.join(JOURNAL_FILE)).unwrap();
+            serde_json::from_slice::<State>(&bytes).unwrap().format
+        };
         supersede_draft_clear(&store, conversation, Uuid::new_v4(), next).unwrap();
+        assert_eq!(format(), 2);
         assert!(claim(&store, conversation, &receipt(55)).is_err());
         supersede_draft_clear(&store, conversation, previous, next).unwrap();
+        assert_eq!(format(), 3);
         let entries = attempts(&store).unwrap();
         let prior = entries.last().unwrap();
         assert_eq!(
@@ -250,6 +256,7 @@ fn observed_and_unknown_replies_never_release_conversation() {
         assert!(!prior.known_not_dispatched);
         assert!(claim(&store, conversation, &lost).is_err());
         claim(&store, conversation, &receipt(55)).unwrap();
+        assert_eq!(format(), 3);
         assert!(claim(&store, conversation, &request(51, 14)).is_err());
     }
 }
