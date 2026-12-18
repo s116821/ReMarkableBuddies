@@ -53,13 +53,15 @@ impl std::fmt::Display for Submitted {
 }
 impl std::error::Error for Submitted {}
 
+// Protocol v4 also covers older plugins without draft or ink commands.
+pub(super) fn matches_preview(identity: &RuntimeIdentity) -> bool {
+    runtime_fingerprint(&identity.adapter_sha256)
+        == include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256").trim()
+}
+
 impl DraftInput {
     pub(super) fn configure(&mut self, corner: TriggerCorner, identity: &RuntimeIdentity) {
-        // Optional preview mapping only. A v4 handshake alone also succeeds
-        // with older plugins that have no draft commands.
-        if runtime_fingerprint(&identity.adapter_sha256)
-            == include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256").trim()
-        {
+        if matches_preview(identity) {
             if std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return") {
                 self.corner = Some(corner);
             }

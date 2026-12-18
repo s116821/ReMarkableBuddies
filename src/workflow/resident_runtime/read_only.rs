@@ -12,6 +12,12 @@ pub enum ReadOnlyRequest {
     #[cfg(feature = "development-native-close")]
     ObserveClosed,
     CaptureSource(ReaderFacts),
+    #[cfg(feature = "installed-resident-output")]
+    InspectPreviousInk {
+        selected: remarkable_open_sdk::PageKey,
+        previous: remarkable_open_sdk::Uuid,
+        region: remarkable_open_sdk::native_adapter::InkRect,
+    },
     #[cfg(feature = "development-resident-bootstrap")]
     CaptureVisual,
 }
@@ -155,6 +161,14 @@ impl ResidentRuntime {
                     }
                     ReadOnlyRequest::CaptureSource(expected) => connection
                         .capture_source_with_progress(operation, expected, deadline, &mut pulse),
+                    #[cfg(feature = "installed-resident-output")]
+                    ReadOnlyRequest::InspectPreviousInk {
+                        selected,
+                        previous,
+                        region,
+                    } => connection.inspect_previous_ink_with_progress(
+                        operation, selected, previous, region, deadline, &mut pulse,
+                    ),
                     #[cfg(feature = "development-resident-bootstrap")]
                     ReadOnlyRequest::CaptureVisual => {
                         connection.capture_visual_with_progress(operation, deadline, &mut pulse)

@@ -961,6 +961,10 @@ pub(super) fn check_marked_region(
         assert_eq!(mark["source"]["document"], json!(document));
         assert_eq!(mark["source"]["page"], json!(page));
         assert_eq!(mark["region"], json!([130, 35, 200, 50]));
+        let bounds = serde_json::from_value(mark["region"].clone())?;
+        let ink = portrait_question(bounds).context("marked question lacked a query region")?;
+        assert_eq!([ink.x, ink.y, ink.width, ink.height], [237, 63, 367, 93]);
+        assert!(portrait_question([0, 0, 768, 1024]).is_none());
         assert_eq!(mark["overview"]["sha256"], capture.images[0].media.sha256);
     }
     Ok(())

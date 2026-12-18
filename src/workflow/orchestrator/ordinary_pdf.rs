@@ -502,19 +502,19 @@ impl<M: LLMEngine> Orchestrator<M> {
             Intent::Unclear => anyhow::bail!("Reader question web intent is unclear"),
         };
         source.require_current(&mut self.workflow)?;
+        let marked_region = marked
+            .as_ref()
+            .filter(|mark| {
+                !single_pass || (mark.text == result.question && mark.region != [0, 0, 768, 1024])
+            })
+            .map(|mark| mark.region);
         let (head, interpreted) = attempt.interpret_ordinary_pdf(
             &self.ledger,
             &result.question,
             result.target.as_ref(),
             Some(&result.selection),
             prepared,
-            marked
-                .as_ref()
-                .filter(|mark| {
-                    !single_pass
-                        || (mark.text == result.question && mark.region != [0, 0, 768, 1024])
-                })
-                .map(|marked| marked.region),
+            marked_region,
         )?;
         #[cfg(test)]
         super::researched_fixture::after_ordinary_pdf_interpret(&self.ledger, &attempt.user)?;
@@ -570,7 +570,15 @@ impl<M: LLMEngine> Orchestrator<M> {
             &mut result,
             head,
             marked.is_some(),
-        )
+        )?;
+        if let (Some(region), Some(owner), Some(health)) = (
+            marked_region.filter(|_| single_pass),
+            self.workflow.resident_source.as_mut(),
+            self.workflow.service_health.as_mut(),
+        ) {
+            owner.inspect_submitted_question(health, region);
+        }
+        Ok(())
     }
 
     fn preserve_ordinary_marked_question(

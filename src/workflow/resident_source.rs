@@ -342,6 +342,30 @@ struct OpenedOutput {
 }
 
 #[cfg(feature = "installed-resident-output")]
+fn portrait_question(bounds: [i32; 4]) -> Option<remarkable_open_sdk::native_adapter::InkRect> {
+    use remarkable_open_sdk::native_adapter::InkRect;
+
+    // Scale edges, not widths. Both axes use 1404/768 = 1872/1024 = 117/64.
+    let area = crate::conversation::reader_plan::checked_region(bounds).ok()?;
+    if bounds == [0, 0, 768, 1024] {
+        return None;
+    }
+    let edges = |start: i32, length: i32| {
+        let first = start as u32 * 117 / 64;
+        let end = ((start + length) as u32 * 117).div_ceil(64);
+        (first as u16, (end - first) as u16)
+    };
+    let (x, width) = edges(area.x, area.width);
+    let (y, height) = edges(area.y, area.height);
+    Some(InkRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+#[cfg(feature = "installed-resident-output")]
 fn runtime_fingerprint(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -1983,7 +2007,7 @@ impl ResidentSourceOwner {
         end: Instant,
         mut external_input: Option<&mut RequestInput>,
     ) -> Result<ReaderFacts> {
-        match self.output_observation(health, end, external_input.as_deref_mut())? {
+        match self.output_read(health, end, external_input.as_deref_mut(), Request::Observe)? {
             Reply::Observed(facts) => {
                 admitted_progress(end, || self.progress(health))?;
                 if let Some(input) = external_input {
@@ -1995,11 +2019,65 @@ impl ResidentSourceOwner {
         }
     }
 
-    fn output_observation(
+    // Inspect once, after text submission and on the same connection. The
+    // observation neither settles the answer save nor authorizes an erase.
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn inspect_submitted_question(
+        &mut self,
+        health: &mut ServiceHealth,
+        bounds: [i32; 4],
+    ) {
+        let (Some(opened), Some(source), Some(ReaderSavePending::Ordinary(_))) = (
+            self.opened_output.as_ref(),
+            self.captured_source.as_ref(),
+            self.reader_save
+                .as_ref()
+                .and_then(|save| save.pending.as_ref()),
+        ) else {
+            return;
+        };
+        if self.reconnect || !editor::matches_preview(&opened.placement.runtime) {
+            return;
+        }
+        let Some(region) = portrait_question(bounds) else {
+            return;
+        };
+        let selected = opened.placement.target.page();
+        let previous = source.page();
+        if selected.document != previous.document {
+            return;
+        }
+        let request = Request::InspectPreviousInk {
+            selected,
+            previous: previous.page,
+            region,
+        };
+        match self.output_read(health, opened.request_deadline, None, request) {
+            Ok(Reply::PreviousInk(lines)) => {
+                let crossing = lines
+                    .iter()
+                    .filter(|line| {
+                        line.x < region.x
+                            || line.y < region.y
+                            || line.x + line.width > region.x + region.width
+                            || line.y + line.height > region.y + region.height
+                    })
+                    .count();
+                log::info!(
+                    "Reader question ink: intersecting={} crossing={crossing}",
+                    lines.len()
+                );
+            }
+            _ => log::info!("Reader question ink unavailable"),
+        }
+    }
+
+    fn output_read(
         &mut self,
         health: &mut ServiceHealth,
         end: Instant,
         external_input: Option<&mut RequestInput>,
+        request: Request,
     ) -> Result<Reply> {
         admitted_progress(end, || self.progress(health))?;
         let input = match external_input {
@@ -2020,7 +2098,7 @@ impl ResidentSourceOwner {
                 health,
                 input,
                 operation(),
-                Request::Observe,
+                request,
                 end.min(Instant::now() + Duration::from_secs(10)),
             );
         result.or_else(|error| self.read_failure(health, error))
@@ -2329,7 +2407,7 @@ impl ResidentSourceOwner {
         if self.selected_foreground_interrupted() {
             return Ok(());
         }
-        let observation = self.output_observation(health, end, None);
+        let observation = self.output_read(health, end, None, Request::Observe);
         admitted_progress(end, || self.captured_progress(health))?;
         match observation {
             Ok(Reply::Observed(observed))
