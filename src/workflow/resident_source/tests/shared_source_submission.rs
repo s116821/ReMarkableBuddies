@@ -4595,15 +4595,11 @@ fn check_ordinary_submissions(
                 }
             };
             assert!(error.to_string().contains(expected), "{error:#}");
-            assert_eq!(events.borrow().last(), Some(&"observe"));
-            assert_eq!(
-                events
-                    .borrow()
-                    .iter()
-                    .filter(|event| **event == "observe")
-                    .count(),
-                1
-            );
+            let expected_events: &[&str] = match observation {
+                OversizedObservation::EditorFullOrder => &["long Reader editor", "observe"],
+                _ => &["observe"],
+            };
+            assert_eq!(events.borrow().as_slice(), expected_events);
             assert_eq!(steps.get(), 0);
             assert!(!observed_open_page.exists());
             assert!(written.borrow().is_empty());
