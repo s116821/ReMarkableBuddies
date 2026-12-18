@@ -77,7 +77,13 @@ impl Drop for Fixture {
     }
 }
 fn claim(store: &Store, conversation: Uuid, frame: &Frame) -> Result<()> {
-    reserve(store, conversation, frame, frame.fingerprint().unwrap())
+    reserve(
+        store,
+        conversation,
+        frame,
+        frame.fingerprint().unwrap(),
+        None,
+    )
 }
 
 #[test]
@@ -224,12 +230,83 @@ fn observed_and_unknown_replies_never_release_conversation() {
 }
 
 #[test]
+fn interrupted_exchange_requires_readback_even_with_an_editor_receipt() {
+    let fixture = Fixture::new();
+    let conversation = Uuid::new_v4();
+    let span = TextSpan {
+        page: facts().page(),
+        before: "Buddy\n\n".into(),
+        text: "Q: double that\n\nA: 8\n".into(),
+        after: "Q: first\n\nA: 4\n".into(),
+    };
+    let baseline = "a".repeat(64);
+    for (n, command) in [Command::RemoveText(span.clone()), Command::InsertText(span)]
+        .into_iter()
+        .enumerate()
+    {
+        let edit = Frame {
+            message: Message::Request(command),
+            ..request(70 + n as u32, 14)
+        };
+        {
+            let store = fixture.open();
+            reserve(
+                &store,
+                conversation,
+                &edit,
+                edit.fingerprint().unwrap(),
+                Some(HistorySave::new("c".repeat(64), baseline.clone())),
+            )
+            .unwrap();
+            if n == 1 {
+                finish(
+                    &store,
+                    &edit,
+                    Outcome::HistoricalReply {
+                        frame: encode(&response(&edit, Reply::TextInserted)).unwrap(),
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let store = fixture.open();
+        let prior = attempts(&store).unwrap().pop().unwrap();
+        assert!(!prior.editor_effect_resolved());
+        assert!(
+            settle_history(&store, conversation, None, |_, _, _| bail!("changed scene")).is_err()
+        );
+        assert!(!attempts(&store)
+            .unwrap()
+            .last()
+            .unwrap()
+            .editor_effect_resolved());
+        settle_history(&store, conversation, None, |frame, original, shorter| {
+            assert_eq!(original, "c".repeat(64));
+            assert_eq!(frame.operation, edit.operation);
+            assert_eq!(shorter, baseline);
+            Ok("b".repeat(64))
+        })
+        .unwrap();
+        drop(store);
+        let reopened = fixture.open();
+        let settled = attempts(&reopened).unwrap().pop().unwrap();
+        assert!(settled.editor_effect_resolved());
+        assert_eq!(settled.reply, prior.reply);
+        assert!(claim(&reopened, conversation, &edit).is_err());
+        settle_history(&reopened, conversation, None, |_, _, _| {
+            panic!("already settled")
+        })
+        .unwrap();
+    }
+}
+
+#[test]
 fn wrong_reply_and_wrong_journal_digest_preserve_reservation() {
     let f = Fixture::new();
     let store = f.open();
     let original = request(50, 13);
     let conversation = Uuid::new_v4();
-    assert!(reserve(&store, conversation, &original, [0; 32]).is_err());
+    assert!(reserve(&store, conversation, &original, [0; 32], None).is_err());
     assert!(!store.paths.data.join(JOURNAL_FILE).exists());
     claim(&store, conversation, &original).unwrap();
     let bytes = fs::read(store.paths.data.join(JOURNAL_FILE)).unwrap();
@@ -335,6 +412,7 @@ fn retained_attempt_capacity_refuses_without_evicting_history() {
             frame: encode(&request).unwrap(),
             sha256: digest(&request).unwrap(),
             outcome: Outcome::NotDispatched {},
+            history: None,
         });
     }
     persist(&path, &state).unwrap();
@@ -354,6 +432,7 @@ fn legacy_state(store: &Store, conversation: Uuid, outcome: Outcome) -> State {
             frame: STANDARD.encode(V1_REQUEST),
             sha256: crate::storage::digest(V1_REQUEST),
             outcome,
+            history: None,
         }],
     }
 }

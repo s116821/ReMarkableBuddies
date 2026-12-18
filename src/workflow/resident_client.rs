@@ -69,6 +69,30 @@ pub struct HistoricalAttempt {
     /// A local client proof, never reconstructed from lack of a native reply.
     pub known_not_dispatched: bool,
     pub reply: Option<Reply>,
+    history: Option<HistorySave>,
+}
+
+// The SDK receipt and the independent save are different facts. Earlier
+// journals (and non-history effects) do not carry a comparison baseline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct HistorySave {
+    original_sha256: String,
+    shorter_sha256: String,
+    // Equality with original_sha256 records an unchanged disk image after
+    // editor replacement. It makes no claim about dispatch or the live reply.
+    saved_sha256: Option<String>,
+}
+
+#[cfg(any(all(target_os = "linux", feature = "installed-resident-output"), test))]
+impl HistorySave {
+    pub(super) fn new(original_sha256: String, shorter_sha256: String) -> Self {
+        Self {
+            original_sha256,
+            shorter_sha256,
+            saved_sha256: None,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
@@ -85,6 +109,8 @@ struct Attempt {
     frame: String,
     sha256: String,
     outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<HistorySave>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -218,12 +244,29 @@ impl Attempt {
             Outcome::HistoricalReply { frame } => Some(validate_reply(&request, &decode(frame)?)?),
             _ => None,
         };
-        Ok(HistoricalAttempt {
+        let attempt = HistoricalAttempt {
             conversation: self.conversation,
             request,
             known_not_dispatched: matches!(self.outcome, Outcome::NotDispatched {}),
             reply,
-        })
+            history: self.history.clone(),
+        };
+        if let Some(proof) = &attempt.history {
+            let valid = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+            ensure!(
+                matches!(
+                    attempt.request.frame().message,
+                    Message::Request(Command::RemoveText(_) | Command::InsertText(_))
+                ) && valid(&proof.original_sha256)
+                    && valid(&proof.shorter_sha256)
+                    && proof
+                        .saved_sha256
+                        .as_deref()
+                        .is_none_or(|s| !attempt.known_no_effect() && valid(s)),
+                "invalid history save evidence"
+            );
+        }
+        Ok(attempt)
     }
 }
 fn is_retained_ack(frame: &Frame) -> bool {
@@ -256,6 +299,9 @@ impl HistoricalAttempt {
     }
 
     fn editor_effect_resolved(&self) -> bool {
+        if let Some(history) = &self.history {
+            return self.known_no_effect() || history.saved_sha256.is_some();
+        }
         self.known_no_effect()
             || matches!(
                 self.reply,
@@ -372,6 +418,54 @@ pub(super) fn require_draft_available(store: &Store, conversation: Uuid) -> Resu
     Ok(())
 }
 
+/// Verify a later disk image outside the store lock, then attach evidence
+/// only to the original outstanding edit. Never synthesize an SDK reply.
+#[cfg(any(all(target_os = "linux", feature = "installed-resident-output"), test))]
+pub(super) fn settle_history(
+    store: &Store,
+    conversation: Uuid,
+    expected: Option<remarkable_open_sdk::OperationId>,
+    verify: impl FnOnce(&Frame, &str, &str) -> Result<String>,
+) -> Result<()> {
+    let Some(prior) = attempts(store)?.into_iter().find(|entry| {
+        entry.conversation == conversation
+            && entry.history.is_some()
+            && !entry.editor_effect_resolved()
+    }) else {
+        ensure!(expected.is_none(), "History edit reservation missing");
+        return Ok(());
+    };
+    let frame = prior.request.frame();
+    ensure!(
+        expected.is_none_or(|op| op == frame.operation),
+        "History edit operation changed"
+    );
+    let baseline = prior
+        .history
+        .as_ref()
+        .context("Missing history comparison")?;
+    let saved = verify(frame, &baseline.original_sha256, &baseline.shorter_sha256)?;
+    store.with_owned_local_io(|root, actor| {
+        let path = root.join(JOURNAL_FILE);
+        let (mut state, history) = load_validated(&path, actor)?;
+        let index = history
+            .iter()
+            .position(|entry| {
+                entry.conversation == conversation
+                    && entry.request.encoded() == prior.request.encoded()
+                    && !entry.editor_effect_resolved()
+            })
+            .context("History reservation changed during save")?;
+        let proof = state.attempts[index]
+            .history
+            .as_mut()
+            .context("History baseline absent")?;
+        ensure!(proof == baseline, "History baseline changed");
+        proof.saved_sha256 = Some(saved);
+        persist(&path, &state)
+    })
+}
+
 /// Read-only historical inspection. Missing evidence grants no effect authority.
 pub fn attempts(store: &Store) -> Result<Vec<HistoricalAttempt>> {
     store.with_owned_local_io(|root, actor| {
@@ -381,7 +475,13 @@ pub fn attempts(store: &Store) -> Result<Vec<HistoricalAttempt>> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn reserve(store: &Store, conversation: Uuid, request: &Frame, expected: [u8; 32]) -> Result<()> {
+fn reserve(
+    store: &Store,
+    conversation: Uuid,
+    request: &Frame,
+    expected: [u8; 32],
+    history: Option<HistorySave>,
+) -> Result<()> {
     ensure!(
         request.fingerprint().ok() == Some(expected),
         "journal callback digest mismatch"
@@ -391,6 +491,7 @@ fn reserve(store: &Store, conversation: Uuid, request: &Frame, expected: [u8; 32
         frame: encode(request)?,
         sha256: digest(request)?,
         outcome: Outcome::Reserved {},
+        history,
     };
     attempt.historical()?;
     store.with_owned_local_io(|root, actor| {
@@ -471,7 +572,7 @@ pub(super) fn seed_insertion(
     let request_sha256 = request
         .fingerprint()
         .map_err(|_| anyhow::anyhow!("invalid fixture insertion frame"))?;
-    reserve(store, conversation, request, request_sha256)?;
+    reserve(store, conversation, request, request_sha256, None)?;
     let Some(reply) = reply_received else {
         return Ok(());
     };
@@ -498,6 +599,11 @@ mod linux {
         OperationId,
     };
     use std::{fs::File, sync::Arc, time::Instant};
+
+    struct EditorClaim<'a> {
+        start: &'a mut dyn FnMut() -> Result<()>,
+        history: Option<HistorySave>,
+    }
 
     #[derive(Debug)]
     struct ProgressFailure(anyhow::Error);
@@ -982,7 +1088,10 @@ mod linux {
                 operation,
                 Command::InsertText(insertion),
                 deadline,
-                Some(start),
+                Some(EditorClaim {
+                    start,
+                    history: None,
+                }),
                 progress,
             )
             .map_err(Into::into)
@@ -1004,7 +1113,10 @@ mod linux {
                 operation,
                 Command::RemoveText(span),
                 deadline,
-                Some(start),
+                Some(EditorClaim {
+                    start,
+                    history: None,
+                }),
                 progress,
             )
             .map_err(Into::into)
@@ -1044,13 +1156,40 @@ mod linux {
                 progress,
             )
         }
+        /// Retain the shorter page's binding and structural fingerprint in the
+        /// same write that reserves the effect, before any bytes reach the editor.
+        #[cfg(feature = "installed-resident-output")]
+        pub(in crate::workflow) fn edit_history_with_progress(
+            &mut self,
+            conversation: Uuid,
+            operation: OperationId,
+            edit: (Command, HistorySave),
+            deadline: Instant,
+            start: &mut dyn FnMut() -> Result<()>,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Reply> {
+            let (command, history) = edit;
+            self.execute_effect(
+                conversation,
+                operation,
+                command,
+                deadline,
+                Some(EditorClaim {
+                    start,
+                    history: Some(history),
+                }),
+                progress,
+            )
+            .map_err(Into::into)
+        }
+
         fn execute_effect(
             &mut self,
             conversation: Uuid,
             operation: OperationId,
             command: Command,
             deadline: Instant,
-            start: Option<&mut dyn FnMut() -> Result<()>>,
+            claim: Option<EditorClaim<'_>>,
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> std::result::Result<Reply, EffectFailure> {
             #[cfg(feature = "development-native-close")]
@@ -1076,11 +1215,12 @@ mod linux {
                 command,
                 deadline,
                 |frame, hash| {
-                    reserve(&self.store, conversation, frame, hash)
+                    let history = claim.as_ref().and_then(|guard| guard.history.clone());
+                    reserve(&self.store, conversation, frame, hash, history)
                         .map_err(std::io::Error::other)?;
                     original = Some(frame.clone());
-                    if let Some(start) = start {
-                        start().map_err(progress_error)?;
+                    if let Some(guard) = claim {
+                        (guard.start)().map_err(progress_error)?;
                     }
                     Ok(())
                 },

@@ -74,7 +74,94 @@ fn save_boundary(
     files::atomic_json(&path(ledger, observation), &boundary)
 }
 
+pub(super) fn project_history<'a>(
+    page: &'a native_text::NativeText,
+    span: &remarkable_open_sdk::native_adapter::TextSpan,
+    complete: bool,
+) -> Result<Cow<'a, native_text::NativeText>> {
+    let mut page = Cow::Borrowed(page);
+    let shorter = format!("{}{}", span.before, span.after);
+    if complete {
+        ensure!(
+            page.text() == format!("{}{}{}", span.before, span.text, span.after),
+            "History exchange changed"
+        );
+        project_reply_baseline(page.to_mut(), shorter.chars().count())?;
+    }
+    ensure!(page.text() == shorter, "History surroundings changed");
+    Ok(page)
+}
+
 impl StockTypedBaseline {
+    /// Fingerprint the common page with the newest span absent. Include
+    /// the local actor, selection, binding, paragraph metadata and every
+    /// opaque record, using the same projection as a live history edit.
+    pub(in crate::workflow::orchestrator::stock_reader) fn history_baseline(
+        &self,
+        ledger: &Ledger,
+        span: &remarkable_open_sdk::native_adapter::TextSpan,
+        remove: bool,
+    ) -> Result<String> {
+        let binding = self.current_native_binding(ledger)?;
+        let page = project_history(&self.page, span, remove)?;
+        fingerprint(ledger, &binding, &page)
+    }
+
+    pub(in crate::workflow::orchestrator::stock_reader) fn confirm_history<'a>(
+        ledger: &Ledger,
+        binding: &HistoricalPageAssociation,
+        current: &SourceObservation,
+        expected: Option<remarkable_open_sdk::OperationId>,
+        read: impl FnOnce() -> Result<Cow<'a, native_text::NativeText>>,
+    ) -> Result<()> {
+        use remarkable_open_sdk::native_adapter::{Command, Message};
+        crate::workflow::resident_client::settle_history(
+            ledger.store(),
+            binding.receipt().conversation,
+            expected,
+            |frame, original, baseline| {
+                let (span, complete) = match &frame.message {
+                    Message::Request(Command::RemoveText(span)) => (span, false),
+                    Message::Request(Command::InsertText(span)) => (span, true),
+                    _ => anyhow::bail!("History command changed"),
+                };
+                ensure!(
+                    span.page.document.to_string() == current.document.to_string()
+                        && span.page.page.to_string() == current.page.to_string(),
+                    "History save belongs to another page"
+                );
+                let seal = current
+                    .content_revision
+                    .clone()
+                    .context("History save missing")?;
+                let page = read()?;
+
+                // The old process can still save after a disconnect. Only a
+                // different live editor may confirm the exact original file.
+                let unchanged = seal == original;
+                if unchanged {
+                    ensure!(
+                        expected.is_none()
+                            && current.session
+                                != crate::workflow::resident_output::runtime_session(
+                                    &frame.scope.runtime
+                                ),
+                        "History edit may still save"
+                    );
+                }
+                let shorter = project_history(&page, span, complete != unchanged)?;
+                ensure!(
+                    fingerprint(ledger, binding, &shorter)? == baseline,
+                    "History save changed layout, ink, binding or older text"
+                );
+                // Rebuild the draft boundary before releasing the reservation.
+                // A restart here may repeat this cache write, never the edit.
+                save_boundary(ledger, binding, current, &page)?;
+                Ok(seal)
+            },
+        )
+    }
+
     pub(in crate::workflow) fn native_arm(
         ledger: &Ledger,
         observation: SourceObservation,
@@ -251,6 +338,9 @@ impl StockTypedBaseline {
             current.document == document && current.page == page,
             "Native draft page changed"
         );
+        Self::confirm_history(ledger, &binding, &current, None, || {
+            native_text::read(&scene).map(Cow::Owned)
+        })?;
         Ok(Some((binding, current, scene)))
     }
 
