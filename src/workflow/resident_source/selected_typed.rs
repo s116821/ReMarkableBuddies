@@ -8,6 +8,16 @@ use crate::{
 use anyhow::{ensure, Result};
 
 impl SelectedFirstOutputTarget {
+    #[cfg(test)]
+    pub(crate) fn for_reused_native_fixture(
+        binding: &SelectedBindingCandidate,
+        opened: &Selection,
+        revision: &str,
+        native: &SourceObservation,
+    ) -> Result<Self> {
+        Self::for_reused_native(binding, opened, revision, native)
+    }
+
     pub(in crate::workflow) fn for_reused_native(
         binding: &SelectedBindingCandidate,
         opened: &Selection,

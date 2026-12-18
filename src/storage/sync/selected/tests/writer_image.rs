@@ -2469,9 +2469,13 @@ fn check_installed_selected_first_page_using(
             }
             if let Some(visit) = &native_submit {
                 use crate::conversation::{
-                    receiving::SourceAssociation, selected_reviewed_save::submit_native_reader,
+                    receiving::SourceAssociation,
+                    selected_reader_output::reader_scene_operation,
+                    selected_reviewed_save::{submit_native_reader, submit_native_successor},
                     Mode, SelectedBindingInspection, Turn,
                 };
+                use crate::workflow::resident_source::SelectedFirstOutputTarget;
+                use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
                 let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
                 let (policy, token) = ReaderPreferences::from_binding(
                     store.clone(),
@@ -2611,9 +2615,176 @@ fn check_installed_selected_first_page_using(
                 assert!(submit(&candidate, &observation, "double again").is_err());
                 let current = bound(submitted.token())?;
                 assert!(submit(&current, &observation, "double again").is_err());
+
+                let mut cleared = observation.clone();
+                cleared.evidence_procedure = "installed-saved-draft-v1".into();
+                cleared.order_revision = None;
+                let mut displayed = cleared.clone();
+                displayed.content_revision = Some(digest(b"Q: double that\n"));
+                let replacement = question("actually, triple that");
+                let missing_claim = submit_native_successor(
+                    &reader,
+                    &policy,
+                    &current,
+                    &displayed,
+                    replacement.clone(),
+                    "actually, triple that",
+                    (&submitted, submitted.token()),
+                )
+                .err()
+                .context("successor was accepted without a scene claim")?;
+                assert!(missing_claim.to_string().contains("scene claim differs"));
+
+                let id =
+                    |value: Uuid| PageUuid::parse(&value.to_string()).context("invalid page ID");
+                let opened = crate::device::stock_reader::Selection {
+                    facts: ReaderFacts::new(
+                        PageKey {
+                            document: id(document)?,
+                            page: id(target)?,
+                        },
+                        vec![id(source)?, id(target)?],
+                    )
+                    .map_err(|error| anyhow::anyhow!("native Reader page: {error:?}"))?,
+                    session: cleared
+                        .session
+                        .split_once(':')
+                        .context("native editor session absent")?
+                        .1
+                        .into(),
+                    visit: cleared.visit.clone(),
+                    template: "Blank".into(),
+                    pdf: None,
+                };
+                let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+                    &candidate,
+                    &opened,
+                    cleared
+                        .content_revision
+                        .as_deref()
+                        .context("cleared scene absent")?,
+                    &cleared,
+                )?;
+                let operation = reader_scene_operation(&candidate, submitted.user_ref(), &proof);
+                let [catalog, preference] = policy.gates();
+                let claimed =
+                    SelectedAdmission::with_gates(&[&reader, catalog, preference], |store| {
+                        let mut reads = policy.reads(ReaderPhase::Result)?;
+                        policy.verify_locked(store, &reader, submitted.token(), &mut reads)?;
+                        let _pin = store.pin_selected_effect(
+                            submitted.token(),
+                            operation,
+                            &[catalog.scope(), preference.scope()],
+                            &mut reads,
+                        )?;
+                        reader.claim_first_reader_scene(
+                            store,
+                            &candidate,
+                            submitted.token(),
+                            (submitted.root(), submitted.user_ref()),
+                            &proof,
+                            &mut reads,
+                        )
+                    })?;
+                let (fresh_policy, fresh_token) = ReaderPreferences::from_binding(
+                    store.clone(),
+                    path.clone(),
+                    &reader,
+                    Instant::now(),
+                    group_binding.clone(),
+                    |_| panic!("unexpected transport"),
+                )?;
+                assert_eq!(fresh_token, claimed);
+                let claimed_binding = bound(&claimed)?;
+                let supersede =
+                    |observation: &crate::conversation::SourceObservation, user, text, token| {
+                        submit_native_successor(
+                            &reader,
+                            &fresh_policy,
+                            &claimed_binding,
+                            observation,
+                            user,
+                            text,
+                            (&submitted, token),
+                        )
+                    };
+                assert!(supersede(
+                    &displayed,
+                    replacement.clone(),
+                    "actually, triple that",
+                    submitted.token()
+                )
+                .is_err());
+                let mut revisited = displayed.clone();
+                revisited.visit = Uuid::new_v4().to_string();
+                assert!(supersede(
+                    &revisited,
+                    replacement.clone(),
+                    "actually, triple that",
+                    &claimed
+                )
+                .is_err());
+                assert!(supersede(
+                    &displayed,
+                    question("Save this draft"),
+                    "Save this draft",
+                    &claimed
+                )
+                .is_err());
+                let mut duplicate = submitted.user().clone();
+                duplicate.sequence = 0;
+                let replayed = supersede(&displayed, duplicate, "double that", &claimed)
+                    .err()
+                    .context("duplicate native Submit was accepted")?;
+                assert!(replayed.to_string().contains("Submit was already retained"));
+                assert!(submit(&claimed_binding, &displayed, "actually, triple that").is_err());
+
+                let successor =
+                    supersede(&displayed, replacement, "actually, triple that", &claimed)?;
+                assert_eq!(successor.visit(), &displayed);
                 assert_eq!(
-                    store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
-                    *submitted.token()
+                    successor.user().text.as_deref(),
+                    Some("actually, triple that")
+                );
+                assert!(submitted
+                    .retain_answer(&reader, &policy, &candidate, &claimed, "stale 8", None)
+                    .is_err());
+                assert!(submitted
+                    .retain_answer(
+                        &reader,
+                        &policy,
+                        &candidate,
+                        successor.token(),
+                        "stale 8",
+                        None
+                    )
+                    .is_err());
+                let next = successor.context(&reader, &fresh_policy, &claimed_binding)?;
+                assert_eq!(next.context.request(), successor.user());
+                assert_eq!(
+                    next.context.history(),
+                    [(*user).clone(), (*answer).clone(), submitted.user().clone()]
+                );
+                assert_eq!(next.context.source(), prepared.context.source());
+                assert_eq!(
+                    next.source.resident_captures.as_slice(),
+                    std::slice::from_ref(capture)
+                );
+                assert_eq!(next.images.attachments, prepared.images.attachments);
+                let after = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                assert_eq!(after.token, *successor.token());
+                let selected = SelectedDomainProjection::from_snapshot(&after)?
+                    .inspect(binding.conversation)?;
+                let retained = selected
+                    .iter()
+                    .filter_map(|record| match record {
+                        Record::Turn(turn) => Some(turn),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    retained,
+                    [*user, *answer, submitted.user(), successor.user()]
                 );
                 return Ok(());
             }

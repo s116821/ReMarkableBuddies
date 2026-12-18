@@ -163,6 +163,43 @@ impl SelectedSubmission<false> {
         }
     }
 
+    fn require_scene_claim(
+        &self,
+        store: &Store,
+        snapshot: &SelectedSnapshot,
+        projection: &SelectedDomainProjection,
+        root: &Root,
+    ) -> Result<()> {
+        let operation = crate::writer::stage(
+            self.user.id,
+            if self.native {
+                "installed-reused-reader-scene"
+            } else {
+                "stock-reused-reader-scene"
+            },
+        );
+        let transaction = &snapshot.transaction;
+        ensure!(
+            transaction.mutation == crate::storage::selection::SelectionMutation::Commit
+                && transaction.operation == operation
+                && transaction.previous_sha256.as_deref() == Some(self.token.selection_sha256())
+                && matches!(
+                    projection.head(Namespace::Conversation, Ledger::receipt_id(operation)),
+                    Some((head, Some(Record::Receipt(claim))))
+                        if head.actor_id == store.actor_id
+                            && claim.acknowledgment.operation == operation
+                            && claim.acknowledgment.conversation == self.user.conversation
+                            && claim.acknowledgment.applied_root_revision == self.root.revision_id
+                            && claim.acknowledgment.binding == root.binding
+                            && claim.acknowledgment.records.is_empty()
+                            && claim.admitted_intent.is_none()
+                            && claim.marked_question.is_none()
+                ),
+            "Selected Reader scene claim differs from the submitted question"
+        );
+        Ok(())
+    }
+
     /// Publish a text-only draft from the original submission. The page owner
     /// must independently qualify and confirm any native output.
     pub(crate) fn retain_answer(
@@ -196,35 +233,7 @@ impl SelectedSubmission<false> {
                 let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
                 let root = self.require_current(&projection, binding)?;
                 if accepted != &self.token {
-                    let operation = crate::writer::stage(
-                        self.user.id,
-                        if self.native {
-                            "installed-reused-reader-scene"
-                        } else {
-                            "stock-reused-reader-scene"
-                        },
-                    );
-                    let transaction = &snapshot.transaction;
-                    ensure!(
-                        transaction.mutation
-                            == crate::storage::selection::SelectionMutation::Commit
-                            && transaction.operation == operation
-                            && transaction.previous_sha256.as_deref()
-                                == Some(self.token.selection_sha256())
-                            && matches!(
-                                projection.head(Namespace::Conversation, Ledger::receipt_id(operation)),
-                                Some((head, Some(Record::Receipt(claim))))
-                                    if head.actor_id == store.actor_id
-                                        && claim.acknowledgment.operation == operation
-                                        && claim.acknowledgment.conversation == self.user.conversation
-                                        && claim.acknowledgment.applied_root_revision == self.root.revision_id
-                                        && claim.acknowledgment.binding == root.binding
-                                        && claim.acknowledgment.records.is_empty()
-                                        && claim.admitted_intent.is_none()
-                                        && claim.marked_question.is_none()
-                            ),
-                        "Selected Reader scene claim differs from the submitted question"
-                    );
+                    self.require_scene_claim(store, &snapshot, &projection, root)?;
                 }
                 reader_uncertainty::bound_reader_context(
                     store,
@@ -353,7 +362,15 @@ pub(crate) fn submit(
         crate::writer::is_reviewed_save_command(text),
         "selected composer did not submit a complete Save command"
     );
-    commit(reader, policy, binding, observation, user, text, false)
+    commit(
+        reader,
+        policy,
+        binding,
+        observation,
+        user,
+        text,
+        Submission::Stock,
+    )
 }
 
 /// Retain a deliberate Reader submission before the editor clears its input.
@@ -369,7 +386,15 @@ pub(crate) fn submit_reader(
         policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
         "selected Reader submission requires an enabled Reader and non-Save text"
     );
-    commit(reader, policy, binding, observation, user, text, false)
+    commit(
+        reader,
+        policy,
+        binding,
+        observation,
+        user,
+        text,
+        Submission::Stock,
+    )
 }
 
 /// Retain the exact text of a live installed editor Submit on a verified visit.
@@ -385,7 +410,61 @@ pub(crate) fn submit_native_reader(
         policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
         "selected native Reader submission requires an enabled Reader and non-Save text"
     );
-    commit(reader, policy, binding, observation, user, text, true)
+    commit(
+        reader,
+        policy,
+        binding,
+        observation,
+        user,
+        text,
+        Submission::Native,
+    )
+}
+
+/// Retain a new Submit on a live, claimed question in the same installed editor visit.
+/// The editor owner must verify that the saved observation is the displayed question.
+pub(crate) fn submit_native_successor(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    user: Turn,
+    text: &str,
+    active: (&SelectedSubmittedReader, &SelectionToken),
+) -> Result<SelectedSubmittedReader> {
+    let (pending, claimed) = active;
+    let opened = pending.visit();
+    ensure!(
+        policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
+        "selected native Reader succession requires an enabled Reader and non-Save text"
+    );
+    ensure!(
+        pending.native
+            && claimed == binding.selection()
+            && claimed.scope() == pending.token.scope()
+            && observation.evidence_procedure == INSTALLED_SAVED_DRAFT
+            && observation.document == opened.document
+            && observation.page == opened.page
+            && observation.session == opened.session
+            && observation.visit == opened.visit
+            && observation.capability_revision == opened.capability_revision,
+        "selected native Reader successor differs from the active editor visit or selection"
+    );
+    commit(
+        reader,
+        policy,
+        binding,
+        observation,
+        user,
+        text,
+        Submission::NativeSuccessor(pending),
+    )
+}
+
+enum Submission<'a> {
+    Stock,
+    Native,
+    NativeSuccessor(&'a SelectedSubmittedReader),
 }
 
 fn commit<const SAVE: bool>(
@@ -395,8 +474,9 @@ fn commit<const SAVE: bool>(
     observation: &SourceObservation,
     mut user: Turn,
     text: &str,
-    native: bool,
+    submission: Submission<'_>,
 ) -> Result<SelectedSubmission<SAVE>> {
+    let native = !matches!(submission, Submission::Stock);
     let token = binding.selection();
     let receipt = binding.receipt();
     let operation = user.exchange;
@@ -458,10 +538,26 @@ fn commit<const SAVE: bool>(
                 binding.binding_actor() == store.actor_id,
                 "selected native Reader binding belongs to a different actor"
             );
-            ensure!(
-                matches_latest_native_answer(&p, root, observation, store.actor_id)?,
-                "selected native Submit does not match the latest saved Reader answer"
-            );
+            if let Submission::NativeSuccessor(active) = submission {
+                ensure!(
+                    prior_root == active.root
+                        && bound == active.binding
+                        && active.user.conversation == conversation
+                        && active.user.sequence.checked_add(1) == Some(root.next_sequence)
+                        && matches!(p.head(Namespace::Conversation, active.user.id),
+                            Some((head, Some(Record::Turn(turn))))
+                                if head.actor_id == store.actor_id && turn == &active.user)
+                        && p.current_reference(Namespace::Conversation, active.user.id)?
+                            == active.user_ref,
+                    "selected native Reader active question changed"
+                );
+                active.require_scene_claim(store, &current, &p, root)?;
+            } else {
+                ensure!(
+                    matches_latest_native_answer(&p, root, observation, store.actor_id)?,
+                    "selected native Submit does not match the latest saved Reader answer"
+                );
+            }
         }
         let receipt_id = Ledger::receipt_id(operation);
         ensure!(
@@ -484,10 +580,12 @@ fn commit<const SAVE: bool>(
         let fingerprint = Ledger::fingerprint(&(
             if SAVE {
                 "selected-typed-save-v1"
-            } else if native {
-                "selected-native-typed-reader-v1"
             } else {
-                "selected-typed-reader-v1"
+                match submission {
+                    Submission::Stock => "selected-typed-reader-v1",
+                    Submission::Native => "selected-native-typed-reader-v1",
+                    Submission::NativeSuccessor(_) => "selected-native-typed-reader-successor-v1",
+                }
             },
             IntentSelectionEvidence::from_token(token),
             &prior_root,
