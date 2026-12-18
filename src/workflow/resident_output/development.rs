@@ -2843,6 +2843,10 @@ pub(in crate::workflow) mod saved_reader {
                 .map(|save| save.observation))
         }
 
+        fn observe_selected_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+            self.read_saved(SavedText::Exact(expected))
+        }
+
         fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
             self.read_saved(SavedText::SubmittedReply(expected))
         }
@@ -2885,7 +2889,7 @@ pub(in crate::workflow) mod saved_reader {
             };
             Ok(Some(ReaderReplySave {
                 observation,
-                baseline: submitted.then_some(page),
+                baseline: Some(page),
             }))
         }
     }

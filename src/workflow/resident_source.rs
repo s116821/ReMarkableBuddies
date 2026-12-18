@@ -6,6 +6,8 @@ pub(in crate::workflow) mod editor;
 pub(super) mod original_pdf;
 #[cfg(feature = "installed-resident-output")]
 mod selected_first_page;
+#[cfg(feature = "installed-resident-output")]
+mod selected_typed;
 
 #[cfg(feature = "installed-resident-output")]
 use super::resident_output::{runtime_session, StockAppendSource};
@@ -449,7 +451,10 @@ enum ReaderSavePending {
     // A blank conversation has a bound root but no turn to complete.
     BlankStart(crate::storage::Uuid),
     Ordinary(Box<(crate::conversation::PendingResidentReaderOutput, String)>),
-    Selected(Box<crate::conversation::selected_reader_output::Pending>),
+    Selected(
+        Box<crate::conversation::selected_reader_output::Pending>,
+        Option<super::resident_output::ReplyKeyboard>,
+    ),
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -580,11 +585,28 @@ impl super::Workflow {
             runtime_session(&identity) == expected.session,
             "Native editor changed"
         );
-        let keyboard = self
-            .device
-            .resident_output_backend()
-            .context("Native output backend absent")?
-            .typed_reply_keyboard(&identity)?;
+        let keyboard = match self
+            .resident_source
+            .as_ref()
+            .and_then(|owner| owner.editor.selected_keyboard())
+        {
+            Some(keyboard) => {
+                let pin = self
+                    .resident_source
+                    .as_ref()
+                    .context("Missing selected Reader")?
+                    .installed_output()?
+                    .context("Selected editor profile absent")?;
+                pin.current()?;
+                ensure!(pin.admits(&identity), "Selected editor changed");
+                keyboard
+            }
+            None => self
+                .device
+                .resident_output_backend()
+                .context("Native output backend absent")?
+                .typed_reply_keyboard(&identity)?,
+        };
         let path = keyboard
             .try_borrow_mut()?
             .owned_sysfs()?
@@ -732,9 +754,14 @@ impl ResidentSourceOwner {
         self.activate_at_startup_with_input(
             health,
             deadline,
-            || RequestInput::new(corner, None),
+            || RequestInput::new(corner.clone(), None),
             check,
-        )
+        )?;
+        #[cfg(feature = "installed-resident-output")]
+        if let Some(session) = self.session.as_ref() {
+            self.editor.configure_shortcut(corner, &session.identity());
+        }
+        Ok(())
     }
 
     #[cfg(all(
@@ -1160,13 +1187,13 @@ impl ResidentSourceOwner {
                 }
                 (reply.observation, reply.baseline)
             }
-            ReaderSavePending::Selected(_) => {
+            ReaderSavePending::Selected(..) => {
                 input.require_quiet()?;
-                let Some(observation) = save.watch.observe(&save.expected)? else {
+                let Some(reply) = save.watch.observe_selected_reply(&save.expected)? else {
                     return Ok(false);
                 };
                 input.require_quiet()?;
-                (observation, None)
+                (reply.observation, reply.baseline)
             }
         };
         ensure!(
@@ -1188,8 +1215,15 @@ impl ResidentSourceOwner {
                     stored_answer,
                 )?
             }
-            ReaderSavePending::Selected(selected) => {
-                selected.complete(observation)?;
+            ReaderSavePending::Selected(selected, keyboard) => {
+                let root = selected.complete_with_root(observation.clone())?;
+                if let (Some(keyboard), Some(page)) = (keyboard, baseline) {
+                    let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_reply(
+                        observation, selected.binding_revision(), root, page,
+                    ).ok();
+                    self.editor
+                        .arm_selected(selected.conversation(), keyboard.clone(), armed);
+                }
                 return Ok(true);
             }
         };
@@ -3610,6 +3644,15 @@ impl ResidentSourceOwner {
                 Some(prefix) => prefix + &expected,
                 None => expected,
             };
+            // Keep this renderer’s keyboard alive through the draft watch.
+            // Creating another one after touch monitoring starts invalidates the input witness.
+            let keyboard = if self.editor.enabled() {
+                self.session
+                    .as_ref()
+                    .and_then(|session| backend.typed_reply_keyboard(&session.identity()).ok())
+            } else {
+                None
+            };
             self.reader_save = Some(ReaderSave {
                 watch: output.watch,
                 first_page: None,
@@ -3617,7 +3660,7 @@ impl ResidentSourceOwner {
                 binding_revision: binding.binding_revision(),
                 render_session,
                 render_profile,
-                pending: Some(ReaderSavePending::Selected(Box::new(pending))),
+                pending: Some(ReaderSavePending::Selected(Box::new(pending), keyboard)),
                 question_ink: None,
                 input: None,
             });

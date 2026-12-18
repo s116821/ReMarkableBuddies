@@ -1620,6 +1620,12 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
+fn installed_selected_native_submit_uses_the_saved_answer_and_original_capture() -> Result<()> {
+    check_installed_selected_first_page_using(None, false, false, true)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
 fn installed_selected_reader_first_stock_append() -> Result<()> {
     check_installed_selected_first_page(None, true, false)
 }
@@ -1712,6 +1718,16 @@ fn check_installed_selected_first_page(
     timing: Option<FirstRecognitionTiming>,
     stock_append: bool,
     replace_deleted: bool,
+) -> Result<()> {
+    check_installed_selected_first_page_using(timing, stock_append, replace_deleted, false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_installed_selected_first_page_using(
+    timing: Option<FirstRecognitionTiming>,
+    stock_append: bool,
+    replace_deleted: bool,
+    native_submit: bool,
 ) -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
 
@@ -2440,6 +2456,116 @@ fn check_installed_selected_first_page(
                 ]
             );
             if timing.is_some() {
+                return Ok(());
+            }
+            if native_submit {
+                use crate::conversation::{
+                    receiving::SourceAssociation, selected_reviewed_save::submit_native_reader,
+                    Mode, SelectedBindingInspection, Turn,
+                };
+                let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
+                let (policy, token) = ReaderPreferences::from_binding(
+                    store.clone(),
+                    path.clone(),
+                    &reader,
+                    Instant::now(),
+                    group_binding.clone(),
+                    |_| panic!("unexpected transport"),
+                )?;
+                let bound = |token| -> Result<_> {
+                    let SelectedBindingInspection::HistoricalCandidate(bound) = reader
+                        .inspect_buddy_binding(token, binding.conversation, document, target)?
+                    else {
+                        anyhow::bail!("selected native conversation binding missing");
+                    };
+                    Ok(bound)
+                };
+                let initial = bound(&token)?;
+                let question = |text: &str| {
+                    let exchange = Uuid::new_v4();
+                    Turn {
+                        id: writer::stage(exchange, "composer-user"),
+                        conversation: binding.conversation,
+                        exchange,
+                        sequence: 0,
+                        role: Role::User,
+                        mode: Mode::Reader,
+                        outcome: Outcome::Interpreted,
+                        text: Some(text.to_owned()),
+                        sources: vec![],
+                        correction_of: None,
+                        created_ms: answer.updated_ms,
+                        updated_ms: answer.updated_ms,
+                        completion: None,
+                    }
+                };
+                let submit = |binding, observation, text: &str| {
+                    submit_native_reader(
+                        &reader,
+                        &policy,
+                        binding,
+                        observation,
+                        question(text),
+                        text,
+                    )
+                };
+                let mut wrong_scene = completion.observation.clone();
+                wrong_scene.content_revision = Some(digest(b"different saved transcript"));
+                assert!(submit(&initial, &wrong_scene, "double that").is_err());
+                assert!(submit_native_reader(
+                    &reader,
+                    &policy,
+                    &initial,
+                    &completion.observation,
+                    question("double that"),
+                    "unrelated text",
+                )
+                .is_err());
+                assert_eq!(
+                    store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+                    token
+                );
+
+                let submitted = submit(&initial, &completion.observation, "double that")?;
+                let prepared = submitted.context(&reader, &policy, &initial)?;
+                assert_eq!(prepared.context.request(), submitted.user());
+                assert_eq!(
+                    prepared.context.history(),
+                    [(*user).clone(), (*answer).clone()]
+                );
+                let [capture] = prepared.source.resident_captures.as_slice() else {
+                    anyhow::bail!("expected the one original Resident capture");
+                };
+                assert_eq!(capture.turn, user.id);
+                assert_eq!(capture.before.page, source);
+                assert!(user.sources.contains(&capture.id));
+                assert!(
+                    matches!(prepared.context.source(), SourceAssociation::CapturedPage {
+                    origin_turn,
+                    source_record,
+                } if *origin_turn == user.id && matches!(source_record.as_ref(),
+                    Record::ResidentCapture(original) if original.as_ref() == capture))
+                );
+                let expected = capture
+                    .images
+                    .iter()
+                    .map(|image| image.media.sha256.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let actual = prepared
+                    .images
+                    .attachments
+                    .iter()
+                    .map(|image| STANDARD.decode(image).map(|bytes| digest(&bytes)))
+                    .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;
+                assert_eq!(actual, expected);
+                assert!(prepared.images.associations.len() >= capture.images.len());
+                assert!(submit(&initial, &completion.observation, "double again").is_err());
+                let current = bound(submitted.token())?;
+                assert!(submit(&current, &completion.observation, "double again").is_err());
+                assert_eq!(
+                    store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+                    *submitted.token()
+                );
                 return Ok(());
             }
             original = Some(binding.conversation);

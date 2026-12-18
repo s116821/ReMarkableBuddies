@@ -26,6 +26,7 @@ pub(crate) struct SelectedSubmission<const SAVE: bool> {
     user_ref: IntentRecordRef,
     visit: SourceObservation,
     draft: Option<ReviewedDraft>,
+    native: bool,
 }
 
 impl<const SAVE: bool> SelectedSubmission<SAVE> {
@@ -75,33 +76,50 @@ impl SelectedSubmission<false> {
     ) -> Result<SelectedReaderRequest> {
         let [catalog, preference] = policy.gates();
         let mut reads = policy.reads(ReaderPhase::Submission)?;
-        let (records, mut snapshot, source) =
+        let (records, mut snapshot, source, association) =
             SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
                 let snapshot =
                     policy.verify_snapshot_locked(store, reader, &self.token, &mut reads)?;
                 let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
                 self.require_current(&projection, binding)?;
                 let records = projection.inspect(self.user.conversation)?;
-                let mut source = Ledger::stock_followup_page(
-                    &records,
-                    &self.user,
-                    binding.receipt(),
-                    ContextView::default(),
-                )?;
-                if let Some((_, Some(Record::TargetUse(used)))) =
-                    source.sources.first().and_then(|image| {
-                        projection.head(Namespace::Conversation, target::TargetUse::id(image.turn))
-                    })
-                {
-                    source.targets =
-                        projection.target_views(std::slice::from_ref(used.as_ref()))?;
-                    source.target_uses.push((**used).clone());
+                let (mut source, association) = if self.native {
+                    Ledger::selected_native_followup_page(&records, &self.user, binding.receipt())?
+                } else {
+                    (
+                        Ledger::stock_followup_page(
+                            &records,
+                            &self.user,
+                            binding.receipt(),
+                            ContextView::default(),
+                        )?,
+                        receiving::RequestSource::NoDocument,
+                    )
+                };
+                let origin = source
+                    .sources
+                    .first()
+                    .map(|image| image.turn)
+                    .or_else(|| source.resident_captures.first().map(|capture| capture.turn));
+                if let Some((_, Some(Record::TargetUse(used)))) = origin.and_then(|turn| {
+                    projection.head(Namespace::Conversation, target::TargetUse::id(turn))
+                }) {
+                    let targets = projection.target_views(std::slice::from_ref(used.as_ref()))?;
+                    if !self.native
+                        || targets.iter().all(|view| {
+                            matches!(&view.source, Record::ResidentCapture(capture)
+                            if source.resident_captures.first() == Some(capture.as_ref()))
+                        })
+                    {
+                        source.targets = targets;
+                        source.target_uses.push((**used).clone());
+                    }
                 }
-                Ok((records, snapshot, source))
+                Ok((records, snapshot, source, association))
             })?;
-        let context = Ledger::selected_stock_context(
+        let context = Ledger::selected_bound_reader_context(
             &self.user,
-            receiving::RequestSource::NoDocument,
+            association,
             binding.receipt(),
             records,
             &snapshot.transaction.selected.media,
@@ -178,7 +196,14 @@ impl SelectedSubmission<false> {
                 let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
                 let root = self.require_current(&projection, binding)?;
                 if accepted != &self.token {
-                    let operation = crate::writer::stage(self.user.id, "stock-reused-reader-scene");
+                    let operation = crate::writer::stage(
+                        self.user.id,
+                        if self.native {
+                            "installed-reused-reader-scene"
+                        } else {
+                            "stock-reused-reader-scene"
+                        },
+                    );
                     let transaction = &snapshot.transaction;
                     ensure!(
                         transaction.mutation
@@ -328,7 +353,7 @@ pub(crate) fn submit(
         crate::writer::is_reviewed_save_command(text),
         "selected composer did not submit a complete Save command"
     );
-    commit(reader, policy, binding, observation, user, text)
+    commit(reader, policy, binding, observation, user, text, false)
 }
 
 /// Retain a deliberate Reader submission before the editor clears its input.
@@ -344,7 +369,23 @@ pub(crate) fn submit_reader(
         policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
         "selected Reader submission requires an enabled Reader and non-Save text"
     );
-    commit(reader, policy, binding, observation, user, text)
+    commit(reader, policy, binding, observation, user, text, false)
+}
+
+/// Retain the exact text of a live installed editor Submit on a verified visit.
+pub(crate) fn submit_native_reader(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    user: Turn,
+    text: &str,
+) -> Result<SelectedSubmittedReader> {
+    ensure!(
+        policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
+        "selected native Reader submission requires an enabled Reader and non-Save text"
+    );
+    commit(reader, policy, binding, observation, user, text, true)
 }
 
 fn commit<const SAVE: bool>(
@@ -354,6 +395,7 @@ fn commit<const SAVE: bool>(
     observation: &SourceObservation,
     mut user: Turn,
     text: &str,
+    native: bool,
 ) -> Result<SelectedSubmission<SAVE>> {
     let token = binding.selection();
     let receipt = binding.receipt();
@@ -367,13 +409,24 @@ fn commit<const SAVE: bool>(
             && user.text.as_deref() == Some(text),
         "selected composer submission identity or text differs"
     );
-    ensure!(
-        receipt.conversation == conversation
-            && receipt.evidence_origin == STOCK_READER_ORIGIN
-            && receipt.observed_document == observation.document
-            && receipt.observed_page == observation.page
+    let matching_procedure = if native {
+        receipt.evidence_origin == "installed-native-guarded-v1"
+            && observation.session == receipt.source.session
+            && observation.capability_revision == receipt.source.capability_revision
+            && matches!(
+                observation.evidence_procedure.as_str(),
+                settlement::INSTALLED_FIRST_READER_READBACK | settlement::INSTALLED_REUSED_READBACK
+            )
+    } else {
+        receipt.evidence_origin == STOCK_READER_ORIGIN
             && observation.capability_revision == STOCK_READER_ORIGIN
             && observation.evidence_procedure == STOCK_READER_ORIGIN
+    };
+    ensure!(
+        receipt.conversation == conversation
+            && receipt.observed_document == observation.document
+            && receipt.observed_page == observation.page
+            && matching_procedure
             && observation
                 .content_revision
                 .as_deref()
@@ -406,6 +459,13 @@ fn commit<const SAVE: bool>(
                 && matches!(p.exact_reference(&bound)?, Record::Binding(stored) if stored.receipt == *receipt),
             "selected composer binding or root changed"
         );
+        if native {
+            ensure!(
+                binding.binding_actor() == store.actor_id,
+                "selected native Reader binding belongs to a different actor"
+            );
+            require_native_answer(&p, root, observation, store.actor_id)?;
+        }
         let receipt_id = Ledger::receipt_id(operation);
         ensure!(
             p.head(Namespace::Conversation, user.id).is_none()
@@ -427,6 +487,8 @@ fn commit<const SAVE: bool>(
         let fingerprint = Ledger::fingerprint(&(
             if SAVE {
                 "selected-typed-save-v1"
+            } else if native {
+                "selected-native-typed-reader-v1"
             } else {
                 "selected-typed-reader-v1"
             },
@@ -491,6 +553,7 @@ fn commit<const SAVE: bool>(
             user_ref,
             visit: observation.clone(),
             draft,
+            native,
         })
     };
     if SAVE {
@@ -518,6 +581,38 @@ fn commit<const SAVE: bool>(
             publish(store, current, &mut reads)
         })
     }
+}
+
+fn require_native_answer(
+    projection: &SelectedDomainProjection,
+    root: &Root,
+    observation: &SourceObservation,
+    actor: Uuid,
+) -> Result<()> {
+    let records = projection.inspect(root.id)?;
+    let prior = records.iter().rev().find_map(|record| match record {
+        Record::Turn(turn) => Some(turn),
+        _ => None,
+    });
+    ensure!(
+        prior.is_some_and(|turn| {
+            turn.conversation == root.id
+                && turn.sequence.checked_add(1) == Some(root.next_sequence)
+                && turn.role == Role::Assistant
+                && turn.mode == Mode::Reader
+                && turn.outcome == Outcome::Completed
+                && turn.completion.as_ref().is_some_and(|completed| {
+                    completed.observation == *observation
+                        && completed.procedure == observation.evidence_procedure
+                        && turn.text.as_deref() == Some(completed.exact_text.as_str())
+                })
+                && projection
+                    .head(Namespace::Conversation, turn.id)
+                    .is_some_and(|(head, _)| head.actor_id == actor)
+        }),
+        "selected native Submit does not match the latest saved Reader answer"
+    );
+    Ok(())
 }
 
 fn reviewed_draft(

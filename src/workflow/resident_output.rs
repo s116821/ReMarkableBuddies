@@ -65,13 +65,18 @@ pub trait ReaderSaveObservation {
     fn observe(&mut self, expected: &str)
         -> Result<Option<crate::conversation::SourceObservation>>;
 
-    /// Called only after the last answer key. Exact-only observers still
-    /// require quiet input and cannot supply a boundary for a new draft.
-    fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+    /// Preserve the exact saved page for an installed shared follow-up.
+    fn observe_selected_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
         Ok(self.observe(expected)?.map(|observation| ReaderReplySave {
             observation,
             baseline: None,
         }))
+    }
+
+    /// Called only after the last answer key. Exact-only observers still
+    /// require quiet input and cannot supply a boundary for a new draft.
+    fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+        self.observe_selected_reply(expected)
     }
 
     /// Check the exact already-submitted prefix without waiting for a save.
