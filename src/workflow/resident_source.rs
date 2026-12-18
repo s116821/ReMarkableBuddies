@@ -406,6 +406,7 @@ struct ReaderSave {
     render_session: String,
     render_profile: String,
     pending: Option<ReaderSavePending>,
+    question_ink: Option<(Request, Instant)>,
     input: Option<RequestInput>,
 }
 
@@ -939,7 +940,7 @@ impl ResidentSourceOwner {
                 self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
                 Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::BlankStart(_))
             ) {
-                self.check_reader_save();
+                self.check_reader_save(None);
             }
             self.reader_save = None;
             self.cancel_editor();
@@ -1046,16 +1047,24 @@ impl ResidentSourceOwner {
     pub(super) fn progress_idle(&mut self, health: &mut ServiceHealth) -> Result<()> {
         self.progress(health)?;
         #[cfg(feature = "installed-resident-output")]
-        self.check_reader_save();
+        self.check_reader_save(Some(health));
         Ok(())
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn check_reader_save(&mut self) {
+    fn check_reader_save(&mut self, health: Option<&mut ServiceHealth>) {
         if let Some(mut save) = self.reader_save.take() {
             match self.observe_reader_save(&mut save) {
                 Ok(false) => self.reader_save = Some(save),
-                Ok(true) => {}
+                Ok(true) => {
+                    // A new release always takes priority. Only inspect after the
+                    // saved answer and its draft baseline have been settled.
+                    if let (Some(health), Some(input), Some((request, end))) =
+                        (health, save.input.as_mut(), save.question_ink)
+                    {
+                        self.inspect_saved_question(health, input, request, end);
+                    }
+                }
                 Err(_) => log::debug!("Resident Reader save could not be verified"),
             }
         }
@@ -1578,7 +1587,7 @@ impl ResidentSourceOwner {
                 // A save may already be ready. Verify it while the request still
                 // owns the input witness. Later saves are checked at idle.
                 save.input = self.input.take();
-                self.check_reader_save();
+                self.check_reader_save(Some(health));
             } else {
                 self.reader_save = None;
             }
@@ -2007,7 +2016,7 @@ impl ResidentSourceOwner {
         end: Instant,
         mut external_input: Option<&mut RequestInput>,
     ) -> Result<ReaderFacts> {
-        match self.output_read(health, end, external_input.as_deref_mut(), Request::Observe)? {
+        match self.output_observation(health, end, external_input.as_deref_mut())? {
             Reply::Observed(facts) => {
                 admitted_progress(end, || self.progress(health))?;
                 if let Some(input) = external_input {
@@ -2019,24 +2028,18 @@ impl ResidentSourceOwner {
         }
     }
 
-    // Inspect once, after text submission and on the same connection. The
-    // observation neither settles the answer save nor authorizes an erase.
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn inspect_submitted_question(
-        &mut self,
-        health: &mut ServiceHealth,
-        bounds: [i32; 4],
-    ) {
-        let (Some(opened), Some(source), Some(ReaderSavePending::Ordinary(_))) = (
+    pub(super) fn attach_question_region(&mut self, bounds: [i32; 4]) {
+        let (Some(opened), Some(source), Some(save)) = (
             self.opened_output.as_ref(),
             self.captured_source.as_ref(),
-            self.reader_save
-                .as_ref()
-                .and_then(|save| save.pending.as_ref()),
+            self.reader_save.as_mut(),
         ) else {
             return;
         };
-        if self.reconnect || !editor::matches_preview(&opened.placement.runtime) {
+        if !matches!(save.pending, Some(ReaderSavePending::Ordinary(_)))
+            || !editor::matches_preview(&opened.placement.runtime)
+        {
             return;
         }
         let Some(region) = portrait_question(bounds) else {
@@ -2052,7 +2055,48 @@ impl ResidentSourceOwner {
             previous: previous.page,
             region,
         };
-        match self.output_read(health, opened.request_deadline, None, request) {
+        save.question_ink = Some((request, opened.request_deadline));
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn inspect_saved_question(
+        &mut self,
+        health: &mut ServiceHealth,
+        input: &mut RequestInput,
+        request: Request,
+        end: Instant,
+    ) {
+        let Request::InspectPreviousInk { region, .. } = request else {
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if Instant::now() >= end {
+            return;
+        }
+        match input.poll() {
+            Ok(InputProgress::Quiet) => {}
+            Ok(InputProgress::Canceled) => return,
+            Err(_) => {
+                self.fatal = true;
+                health.poison();
+                return;
+            }
+        }
+        // Reuse the resident read limit and the source deadline. A delayed
+        // save can arrive at idle, after the original socket was retired.
+        let end = end.min(Instant::now() + Duration::from_secs(10));
+        let result = (|| {
+            if self.reconnect {
+                session.reconnect(health, input, end)?;
+            }
+            session.request(health, input, operation(), request, end)
+        })();
+        if self.reconnect {
+            session.finish();
+        }
+        match result {
             Ok(Reply::PreviousInk(lines)) => {
                 let crossing = lines
                     .iter()
@@ -2068,16 +2112,19 @@ impl ResidentSourceOwner {
                     lines.len()
                 );
             }
+            Err(error) if error.kind == FailureKind::Integrity => {
+                self.fatal = true;
+                health.poison();
+            }
             _ => log::info!("Reader question ink unavailable"),
         }
     }
 
-    fn output_read(
+    fn output_observation(
         &mut self,
         health: &mut ServiceHealth,
         end: Instant,
         external_input: Option<&mut RequestInput>,
-        request: Request,
     ) -> Result<Reply> {
         admitted_progress(end, || self.progress(health))?;
         let input = match external_input {
@@ -2098,7 +2145,7 @@ impl ResidentSourceOwner {
                 health,
                 input,
                 operation(),
-                request,
+                Request::Observe,
                 end.min(Instant::now() + Duration::from_secs(10)),
             );
         result.or_else(|error| self.read_failure(health, error))
@@ -2407,7 +2454,7 @@ impl ResidentSourceOwner {
         if self.selected_foreground_interrupted() {
             return Ok(());
         }
-        let observation = self.output_read(health, end, None, Request::Observe);
+        let observation = self.output_observation(health, end, None);
         admitted_progress(end, || self.captured_progress(health))?;
         match observation {
             Ok(Reply::Observed(observed))
@@ -3451,6 +3498,7 @@ impl ResidentSourceOwner {
                 render_session,
                 render_profile,
                 pending: Some(ReaderSavePending::Selected(Box::new(pending))),
+                question_ink: None,
                 input: None,
             });
         }
@@ -3915,6 +3963,7 @@ impl ResidentSourceOwner {
                 pending: blank
                     .as_ref()
                     .map(|binding| ReaderSavePending::BlankStart(binding.root_revision())),
+                question_ink: None,
                 input: None,
             });
         }

@@ -571,12 +571,11 @@ impl<M: LLMEngine> Orchestrator<M> {
             head,
             marked.is_some(),
         )?;
-        if let (Some(region), Some(owner), Some(health)) = (
+        if let (Some(region), Some(owner)) = (
             marked_region.filter(|_| single_pass),
             self.workflow.resident_source.as_mut(),
-            self.workflow.service_health.as_mut(),
         ) {
-            owner.inspect_submitted_question(health, region);
+            owner.attach_question_region(region);
         }
         Ok(())
     }
