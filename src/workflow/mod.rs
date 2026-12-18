@@ -1081,11 +1081,11 @@ impl Workflow {
                     .wait_for_resident_reader(writer_enabled, None, &mut || {
                         owner.progress_idle(health)?;
                         #[cfg(feature = "installed-resident-output")]
-                        if config.is_some_and(|settings| {
+                        if let Some(settings) = config.filter(|settings| {
                             use conversation_dispatch::RuntimeRoute;
                             RuntimeRoute::for_config(settings) == RuntimeRoute::OrdinaryLocal
                         }) {
-                            owner.check_editor(health)?;
+                            owner.check_editor(health, settings.reader_enabled())?;
                         }
                         Ok(())
                     }) {

@@ -47,6 +47,7 @@ pub(in crate::workflow) struct StockTypedBaseline {
 
 mod replacement;
 pub(crate) mod research;
+pub(in crate::workflow) mod revisit;
 mod selected;
 mod submission;
 mod typed;
@@ -2139,12 +2140,11 @@ struct StockReplySave {
 }
 
 impl StockReplySave {
-    fn confirm(
+    fn read_saved(
         &mut self,
         notebook: &Notebook,
-        ledger: &Ledger,
         check_session: impl Fn(&str) -> Result<()>,
-    ) -> Result<Option<StockTypedBaseline>> {
+    ) -> Result<Option<(String, native_text::NativeText)>> {
         if !self.scene.watch.ready()? {
             return Ok(None);
         }
@@ -2161,6 +2161,18 @@ impl StockReplySave {
             return Ok(None);
         }
         check_session(&self.opened.session)?;
+        Ok(Some((revision, page)))
+    }
+
+    fn confirm(
+        &mut self,
+        notebook: &Notebook,
+        ledger: &Ledger,
+        check_session: impl Fn(&str) -> Result<()>,
+    ) -> Result<Option<StockTypedBaseline>> {
+        let Some((revision, page)) = self.read_saved(notebook, check_session)? else {
+            return Ok(None);
+        };
         let (observation, root) = match &self.completion {
             ReaderReadback::Answer(pending, answer) => {
                 let observation = submitted_observation(&self.opened, revision)?;

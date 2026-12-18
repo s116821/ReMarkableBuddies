@@ -10,7 +10,10 @@ use crate::{
         touch::TriggerCorner,
     },
     storage::Uuid,
-    workflow::{orchestrator::stock_reader::StockTypedBaseline, Workflow},
+    workflow::{
+        orchestrator::stock_reader::{revisit, StockTypedBaseline},
+        Workflow,
+    },
 };
 use anyhow::{ensure, Context, Result};
 use remarkable_open_sdk::{
@@ -23,6 +26,7 @@ pub(super) struct DraftInput {
     corner: Option<TriggerCorner>,
     visits: Option<VisitEvents>,
     visit_pending: bool,
+    returned: Vec<revisit::ReturnedAnswer>,
     baseline: Option<StockTypedBaseline>,
     waiting: bool,
     offer: Option<Offer>,
@@ -51,11 +55,12 @@ impl DraftInput {
     pub(super) fn configure(&mut self, corner: TriggerCorner, identity: &RuntimeIdentity) {
         // Optional preview mapping only. A v4 handshake alone also succeeds
         // with older plugins that have no draft commands.
-        if std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return")
-            && runtime_fingerprint(&identity.adapter_sha256)
-                == include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256").trim()
+        if runtime_fingerprint(&identity.adapter_sha256)
+            == include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256").trim()
         {
-            self.corner = Some(corner);
+            if std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return") {
+                self.corner = Some(corner);
+            }
             self.visit_pending = true;
             self.visits = Notebook::installed()
                 .and_then(|book| VisitEvents::new(&book))
@@ -128,7 +133,24 @@ impl ResidentSourceOwner {
         self.editor.waiting = false;
     }
 
-    fn check_visit(&mut self) {
+    fn check_visit(&mut self, health: &mut ServiceHealth, reader: bool) {
+        // A second notebook can reopen before the first has saved. Each
+        // confirmed live edit keeps its own read-only watch until settlement.
+        if !self.editor.returned.is_empty() {
+            if let Some(runtime) = self.native_reply_identity() {
+                let ledger = Ledger::new(self.store.clone());
+                let listen = self.editor.enabled();
+                let pending = &mut self.editor.visit_pending;
+                self.editor.returned.retain_mut(|returned| {
+                    match returned.confirm(&ledger, &runtime) {
+                        Ok(false) => return true,
+                        Ok(true) => *pending |= listen,
+                        Err(err) => log::warn!("Returned answer save unconfirmed: {err:#}"),
+                    }
+                    false
+                });
+            }
+        }
         // A navigation signal can precede the old subscription's refusal.
         // Coalesce it until the editor and the previous save have both settled.
         if let Some(events) = &self.editor.visits {
@@ -151,10 +173,38 @@ impl ResidentSourceOwner {
         };
         self.editor.visit_pending = false;
         let ledger = Ledger::new(self.store.clone());
-        // My files, an ordinary notebook, or an incomplete save has no
-        // recoverable listener. Wait for a new event, never retry on a timer.
-        if let Ok(Some((armed, _))) = StockTypedBaseline::selected_native(&ledger, &identity) {
-            self.editor.stage(Some(armed));
+        // Process only a retained answer on an ordinary idle Reader visit.
+        // A subscription is separate and still requires an explicit shortcut.
+        let mut attempted = false;
+        let visit = revisit::selected(
+            &ledger,
+            &identity,
+            reader,
+            self.editor.enabled(),
+            |conversation, insertion, start| {
+                attempted = true;
+                self.reconnect = true;
+                let session = self.editor_session()?;
+                let result = session.with_editor(health, true, |client, deadline, progress| {
+                    client.insert_text_with_progress(
+                        conversation,
+                        operation(),
+                        insertion,
+                        deadline,
+                        start,
+                        progress,
+                    )
+                });
+                session.finish_source_request();
+                result
+            },
+        );
+        match visit {
+            Ok(Some(revisit::Visit::Listen(armed))) => self.editor.stage(Some(*armed)),
+            Ok(Some(revisit::Visit::Saving(save))) => self.editor.returned.push(*save),
+            Err(err) if attempted => log::warn!("Returning saved answer: {err:#}"),
+            // My files and unbound pages have no message to deliver.
+            _ => {}
         }
     }
 
@@ -229,8 +279,12 @@ impl ResidentSourceOwner {
         })
     }
 
-    pub(in crate::workflow) fn check_editor(&mut self, health: &mut ServiceHealth) -> Result<()> {
-        self.check_visit();
+    pub(in crate::workflow) fn check_editor(
+        &mut self,
+        health: &mut ServiceHealth,
+        reader: bool,
+    ) -> Result<()> {
+        self.check_visit(health, reader);
         if self.editor_submitted(health)? {
             return Err(Submitted.into());
         }

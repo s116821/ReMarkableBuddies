@@ -5,7 +5,7 @@ use crate::storage::{captured::Captured, conditional::Refused};
 pub(crate) struct UnwrittenReaderReply {
     pub(crate) question: String,
     pub(crate) answer: String,
-    handwritten: bool,
+    pub(crate) handwritten: bool,
     draft: Turn,
     root: Uuid,
     revision: Uuid,
@@ -13,7 +13,7 @@ pub(crate) struct UnwrittenReaderReply {
 }
 
 impl UnwrittenReaderReply {
-    /// A source reply stores the About line with the answer but renders it above
+    /// A stock source reply stores the About line with the answer but renders it above
     /// the question. Typed answers are literal, even if they start with "About:".
     pub(crate) fn display_parts(&self) -> Result<(Option<&str>, &str)> {
         if !self.handwritten {
@@ -49,8 +49,9 @@ impl Ledger {
         scene: &str,
     ) -> Result<Option<UnwrittenReaderReply>> {
         let bound = binding.receipt();
+        let installed = binding.locally_installed();
         if !bound.acquisition.is_inserted()
-            || bound.evidence_origin != crate::device::stock_reader::PROCEDURE
+            || !(installed || bound.evidence_origin == crate::device::stock_reader::PROCEDURE)
         {
             return Ok(None);
         }
@@ -146,11 +147,40 @@ impl Ledger {
                 return Ok(None);
             };
             if image.actor_id != self.store.actor_id
+                || question.role != Role::User
+                || question.mode != Mode::Reader
                 || question.outcome != Outcome::Interpreted
                 || question.correction_of.is_some()
-                || !matches!(Self::decode(&image)?, Record::Source(capture)
-                    if receiving::stock_captured_page_matches(&capture, &question, bound))
             {
+                return Ok(None);
+            }
+            let matched = match Self::decode(&image)? {
+                Record::Source(capture) if !installed => {
+                    receiving::stock_captured_page_matches(&capture, &question, bound)
+                }
+                Record::ResidentCapture(capture) if installed => {
+                    capture.validate()?;
+                    // The capture links the handwritten request to the binding.
+                    // The independent prewrite proof identifies the saved question.
+                    capture.id == *source
+                        && capture.conversation == question.conversation
+                        && capture.turn == question.id
+                        && capture.reader_target.is_some()
+                        && capture.before.document == bound.source.document
+                        && capture.before.page == bound.source.page
+                        && bound.matches_resident_producer(
+                            &capture.correspondence.adapter_sha256,
+                            &capture.correspondence.profile_sha256,
+                        )
+                        && (capture.before.order == bound.expected_order
+                            || bound.matches_resident_placement(
+                                capture.before.page,
+                                capture.before.order.iter().copied(),
+                            ))
+                }
+                _ => false,
+            };
+            if !matched {
                 return Ok(None);
             }
         }
@@ -174,6 +204,25 @@ impl Ledger {
         notice: bool,
         write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<()>,
     ) -> Result<ReaderReadback> {
+        self.write_reader_return_with(reply, notice, |start| write(start).map(|()| true))
+    }
+
+    /// A confirmed refusal can release the claim after dispatch. Any other
+    /// error after starting leaves the edit uncertain and the claim in place.
+    pub(crate) fn try_write_reader_return(
+        &self,
+        reply: UnwrittenReaderReply,
+        write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<bool>,
+    ) -> Result<ReaderReadback> {
+        self.write_reader_return_with(reply, false, write)
+    }
+
+    fn write_reader_return_with(
+        &self,
+        reply: UnwrittenReaderReply,
+        notice: bool,
+        write: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<bool>,
+    ) -> Result<ReaderReadback> {
         let mut claim = self.claim_unwritten_reader_reply(reply)?;
         let mut started = false;
         let result = write(&mut || {
@@ -183,10 +232,12 @@ impl Ledger {
                 Ok(())
             })
         });
-        if !started {
+        if !started || matches!(&result, Ok(false)) {
             self.release_unwritten_reader_reply(claim)
-                .context("Could not release the unsent Reader answer")?;
-            result?;
+                .context("Could not release the unwritten Reader answer")?;
+            if !result? {
+                bail!("Reader reply was refused before editing");
+            }
             bail!("Reader reply was never submitted");
         }
         result?;
@@ -294,7 +345,8 @@ impl Ledger {
         })
     }
 
-    /// Only a live writer which has attempted zero answer keys can release its claim.
+    /// Release only when the writer knows no answer edit happened, or when
+    /// it sent only the notice and surrendered the prewrite proof.
     fn release_unwritten_reader_reply(&self, claim: ClaimedReaderReply) -> Result<Uuid> {
         // The claim published its own receipt and outcome fact alongside the root and draft.
         // Pin those two new records as well as the original question and page binding.
@@ -610,13 +662,14 @@ mod tests {
     enum Case {
         Staged,
         Canceled,
-        Revisit,
+        Revisit { installed: bool },
         Notice,
         NoticeInterrupted,
     }
 
     fn exercise_deferral(case: Case, fault: Fault) -> Result<()> {
-        let revisit = matches!(case, Case::Revisit);
+        let revisit = matches!(case, Case::Revisit { .. });
+        let installed = matches!(case, Case::Revisit { installed: true });
         let stale_question = matches!(case, Case::Canceled);
         let path = std::env::temp_dir().join(format!("reader-deferral-{}", Uuid::new_v4()));
         let result = (|| {
@@ -629,7 +682,12 @@ mod tests {
             let mut receipt: BindingReceipt =
                 serde_json::from_slice(include_bytes!("../../tests/fixtures/binding-v1.json"))?;
             if revisit {
-                receipt.evidence_origin = crate::device::stock_reader::PROCEDURE.into();
+                receipt.evidence_origin = if installed {
+                    "installed-native-guarded-v1"
+                } else {
+                    crate::device::stock_reader::PROCEDURE
+                }
+                .into();
             }
             let conversation = receipt.conversation;
             let (document, page) = (receipt.observed_document, receipt.observed_page);
@@ -795,7 +853,22 @@ mod tests {
                 let reply = ledger
                     .unwritten_reader_reply(&binding, &seal)?
                     .context("saved answer absent after restart")?;
-                let stale = ledger.unwritten_reader_reply(&binding, &seal)?.unwrap();
+                let reply = if installed {
+                    let error = ledger
+                        .try_write_reader_return(reply, |start| {
+                            start()?;
+                            Ok(false)
+                        })
+                        .err()
+                        .context("Confirmed refusal must not claim an edit")?;
+                    assert!(error.to_string().contains("refused before editing"));
+                    ledger
+                        .unwritten_reader_reply(&refresh()?, &seal)?
+                        .context("Confirmed refusal must release the answer")?
+                } else {
+                    reply
+                };
+                let stale = ledger.unwritten_reader_reply(&refresh()?, &seal)?.unwrap();
                 assert_eq!(reply.display_parts()?, (None, "4"));
                 assert_eq!(
                     (reply.question.as_str(), reply.answer.as_str()),
@@ -812,7 +885,11 @@ mod tests {
                 assert_eq!(returned.answer, "4");
                 let claim = ledger.claim_unwritten_reader_reply(returned)?;
                 assert_ne!(claim.pending.acknowledgment.operation, original_claim);
-                let profile = crate::device::stock_reader::PROCEDURE;
+                let profile = if installed {
+                    "installed-profile"
+                } else {
+                    crate::device::stock_reader::PROCEDURE
+                };
                 let observation = SourceObservation {
                     document,
                     page,
@@ -821,7 +898,12 @@ mod tests {
                     capability_revision: profile.into(),
                     content_revision: Some(digest(b"saved answer")),
                     order_revision: None,
-                    evidence_procedure: STOCK_SUBMITTED_READBACK.into(),
+                    evidence_procedure: if installed {
+                        settlement::INSTALLED_SUBMITTED_READBACK
+                    } else {
+                        STOCK_SUBMITTED_READBACK
+                    }
+                    .into(),
                 };
                 ledger.complete_saved_reader_output(
                     &claim.pending,
@@ -863,6 +945,9 @@ mod tests {
 
     #[test]
     fn returned_typed_answer_claims_the_original_exchange_once_after_restart() -> Result<()> {
-        exercise_deferral(Case::Revisit, Fault::None)
+        for installed in [false, true] {
+            exercise_deferral(Case::Revisit { installed }, Fault::None)?;
+        }
+        Ok(())
     }
 }

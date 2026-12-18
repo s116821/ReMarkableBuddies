@@ -340,6 +340,18 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     let (cursor, before_paragraphs) = return_question_position(&previous, question, None)?;
     assert_eq!(cursor, prefix.len());
     assert_eq!(before_paragraphs, 3);
+    use super::super::revisit::question_boundary;
+    assert_eq!(
+        question_boundary(&previous, question, false)?,
+        (prefix.clone(), history.into(), 3)
+    );
+    let labeled = format!("{title}\n\nAbout: 24 / 6\n{}", format_question(question));
+    let page = native_text::read(&scene(&format!("{labeled}{history}")))?;
+    assert_eq!(
+        question_boundary(&page, question, true)?,
+        (labeled, history.into(), 4)
+    );
+    assert!(question_boundary(&page, question, false).is_err());
     assert_eq!(
         return_question_position(&previous, question, Some("About: omitted"))?,
         (cursor, before_paragraphs)
