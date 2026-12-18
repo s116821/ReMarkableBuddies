@@ -119,10 +119,7 @@ impl ContactReducer {
                     return vec![Interaction::Reader];
                 }
                 if let Some(reason) = session.corner_hold {
-                    log::info!(
-                        "Stock Reader corner hold rejected reason={}",
-                        reason.label()
-                    );
+                    log::info!("Reader corner hold rejected reason={}", reason.label());
                 }
                 if !session.blocked
                     && !session.invalidated

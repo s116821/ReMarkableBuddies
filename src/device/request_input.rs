@@ -65,14 +65,7 @@ impl RequestInput {
         timestamp_release: bool,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ReleasedReaderInput> {
-        Self::wait_released(
-            corner,
-            blank_start,
-            timestamp_release,
-            false,
-            false,
-            progress,
-        )
+        Self::wait_released(corner, blank_start, timestamp_release, false, progress)
     }
 
     pub(crate) fn wait_released(
@@ -80,7 +73,6 @@ impl RequestInput {
         blank_start: bool,
         timestamp_release: bool,
         history: bool,
-        log_corner_holds: bool,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ReleasedReaderInput> {
         Self::wait_for_gesture_with(
@@ -89,13 +81,7 @@ impl RequestInput {
             timestamp_release,
             history,
             progress,
-            |clock, idle| {
-                let mut observer = InputObserver::open(corner.clone(), None, clock)?;
-                if idle && log_corner_holds {
-                    observer.enable_corner_hold_logging();
-                }
-                Ok(observer)
-            },
+            |clock| InputObserver::open(corner.clone(), None, clock),
             || std::thread::sleep(INPUT_POLL_INTERVAL),
         )
     }
@@ -106,12 +92,15 @@ impl RequestInput {
         timestamp_release: bool,
         history: bool,
         progress: &mut dyn FnMut() -> Result<()>,
-        mut open: impl FnMut(bool, bool) -> Result<InputObserver>,
+        mut open: impl FnMut(bool) -> Result<InputObserver>,
         mut pace: impl FnMut(),
     ) -> Result<ReleasedReaderInput> {
         let mut use_clock = timestamp_release;
         loop {
-            let mut input = open(use_clock, true)?;
+            let mut input = open(use_clock)?;
+            // Both the combined service and the standalone Reader listen here.
+            // The fresh observer handed to a running request stays silent.
+            input.enable_corner_hold_logging();
             if blank_start {
                 input.enable_blank_start();
             }
@@ -120,7 +109,7 @@ impl RequestInput {
                 corner.clone(),
                 history,
                 progress,
-                || open(false, false),
+                || open(false),
                 &mut pace,
             );
             if !use_clock || !input.lost_initial_clock_frame() {
@@ -178,6 +167,9 @@ impl RequestInput {
                 }
                 ensure!(next_quiet, "New resident input observer not quiet");
                 progress()?;
+                if gesture == ResidentGesture::Reader {
+                    log::info!("Reader corner hold released");
+                }
                 return Ok(ReleasedReaderInput {
                     released_at,
                     released_boot_second,

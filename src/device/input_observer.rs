@@ -962,7 +962,7 @@ mod gesture_clock_tests {
             true,
             false,
             &mut || Ok(()),
-            |clock, _idle| {
+            |clock| {
                 opened.push(clock);
                 match opened.len() {
                     1 => {
