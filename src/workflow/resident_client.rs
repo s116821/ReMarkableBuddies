@@ -188,6 +188,7 @@ fn validate_reply(original: &HistoricalFrame, response: &HistoricalFrame) -> Res
             Command::AcknowledgeDraft { retained: true, .. },
             Reply::DraftPreserved | Reply::DraftCleared,
         ) => {}
+        (Command::InsertText(_), Reply::TextInserted) => {}
         _ => bail!("wrong native effect response"),
     }
     Ok(reply.clone())
@@ -199,7 +200,9 @@ impl Attempt {
         ensure!(
             matches!(
                 request.frame().message,
-                Message::Request(Command::InsertAfter(_) | Command::SelectAdjacent(_))
+                Message::Request(
+                    Command::InsertAfter(_) | Command::SelectAdjacent(_) | Command::InsertText(_)
+                )
             ) || is_retained_ack(request.frame()),
             "journal contains unsupported effect"
         );
@@ -224,6 +227,10 @@ fn is_retained_ack(frame: &Frame) -> bool {
         if *draft == frame.operation)
 }
 
+fn is_editor_effect(frame: &Frame) -> bool {
+    is_retained_ack(frame) || matches!(&frame.message, Message::Request(Command::InsertText(_)))
+}
+
 impl HistoricalAttempt {
     fn known_no_effect(&self) -> bool {
         self.known_not_dispatched || matches!(self.reply, Some(Reply::Rejected(_)))
@@ -240,15 +247,20 @@ impl HistoricalAttempt {
         }
     }
 
+    fn editor_effect_resolved(&self) -> bool {
+        self.known_no_effect()
+            || matches!(
+                self.reply,
+                Some(Reply::DraftCleared | Reply::DraftPreserved | Reply::TextInserted)
+            )
+    }
+
     fn permits_followup(&self, next: &Frame) -> bool {
+        if is_editor_effect(self.request.frame()) {
+            return self.editor_effect_resolved();
+        }
         if self.known_no_effect() {
             return true;
-        }
-        if is_retained_ack(self.request.frame()) {
-            return matches!(
-                self.reply,
-                Some(Reply::DraftCleared | Reply::DraftPreserved)
-            );
         }
         let target = match &self.reply {
             Some(Reply::InsertionObserved { target, .. }) => *target,
@@ -271,7 +283,7 @@ impl State {
             "native journal capacity exceeded"
         );
         let mut operations = std::collections::HashSet::new();
-        // An editor clear and navigation have independent effect reservations.
+        // Editor edits and navigation have independent effect reservations.
         let mut reserved = std::collections::HashMap::<(Uuid, bool), usize>::new();
         let mut history: Vec<HistoricalAttempt> = Vec::new();
         for attempt in &self.attempts {
@@ -288,7 +300,7 @@ impl State {
                 operations.insert(value.request.frame().operation),
                 "duplicate native operation"
             );
-            let reservation = (value.conversation, is_retained_ack(value.request.frame()));
+            let reservation = (value.conversation, is_editor_effect(value.request.frame()));
             if let Some(index) = reserved.get(&reservation) {
                 ensure!(
                     history[*index].permits_followup(value.request.frame()),
@@ -337,14 +349,10 @@ pub(super) fn require_draft_available(store: &Store, conversation: Uuid) -> Resu
     let history = attempts(store)?;
     ensure!(history.len() < MAX_ATTEMPTS, "Native journal is full");
     for prior in history {
-        if prior.conversation == conversation && is_retained_ack(prior.request.frame()) {
+        if prior.conversation == conversation && is_editor_effect(prior.request.frame()) {
             ensure!(
-                prior.known_no_effect()
-                    || matches!(
-                        prior.reply,
-                        Some(Reply::DraftCleared | Reply::DraftPreserved)
-                    ),
-                "An earlier editor acknowledgement is unresolved"
+                prior.editor_effect_resolved(),
+                "An earlier editor effect is unresolved"
             );
         }
     }
@@ -383,7 +391,7 @@ fn reserve(store: &Store, conversation: Uuid, request: &Frame, expected: [u8; 32
             );
             ensure!(
                 prior.conversation != conversation
-                    || is_retained_ack(prior.request.frame()) != is_retained_ack(request)
+                    || is_editor_effect(prior.request.frame()) != is_editor_effect(request)
                     || prior.permits_followup(request),
                 "native conversation requires original-target reconciliation"
             );
@@ -472,7 +480,7 @@ mod linux {
         native_adapter::{
             transport::{Client, Failure, TransportError},
             ConnectionIdentity, DraftBinding, InsertAfter, LostRequest, ReaderFacts,
-            SelectAdjacent,
+            SelectAdjacent, TextInsertion,
         },
         OperationId,
     };
@@ -692,7 +700,7 @@ mod linux {
                     "retained native draft operation must match its UUID"
                 );
                 return self
-                    .execute_effect(conversation, operation, command, deadline, progress)
+                    .execute_effect(conversation, operation, command, deadline, None, progress)
                     .map_err(Into::into);
             }
             self.client
@@ -940,9 +948,33 @@ mod linux {
                 operation,
                 Command::InsertAfter(insertion),
                 deadline,
+                None,
                 progress,
             )
         }
+
+        /// Journal the exact local request before checking that the answer
+        /// claim still permits sending it. TextInserted confirms the live edit.
+        pub fn insert_text_with_progress(
+            &mut self,
+            conversation: Uuid,
+            operation: OperationId,
+            insertion: TextInsertion,
+            deadline: Instant,
+            start: &mut dyn FnMut() -> Result<()>,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Reply> {
+            self.execute_effect(
+                conversation,
+                operation,
+                Command::InsertText(insertion),
+                deadline,
+                Some(start),
+                progress,
+            )
+            .map_err(Into::into)
+        }
+
         /// Selection needs a qualified current/adjacent reuse decision. A stored
         /// success is historical evidence, never a fresh capture or write lease.
         pub fn select_adjacent(
@@ -973,6 +1005,7 @@ mod linux {
                 operation,
                 Command::SelectAdjacent(selection),
                 deadline,
+                None,
                 progress,
             )
         }
@@ -982,6 +1015,7 @@ mod linux {
             operation: OperationId,
             command: Command,
             deadline: Instant,
+            start: Option<&mut dyn FnMut() -> Result<()>>,
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> std::result::Result<Reply, EffectFailure> {
             #[cfg(feature = "development-native-close")]
@@ -1010,6 +1044,9 @@ mod linux {
                     reserve(&self.store, conversation, frame, hash)
                         .map_err(std::io::Error::other)?;
                     original = Some(frame.clone());
+                    if let Some(start) = start {
+                        start().map_err(progress_error)?;
+                    }
                     Ok(())
                 },
                 &mut || progress().map_err(progress_error),
@@ -1085,7 +1122,7 @@ mod linux {
             let original = attempts(&self.store)?
                 .into_iter()
                 .rev()
-                .find(|a| a.conversation == conversation && !is_retained_ack(a.request.frame()))
+                .find(|a| a.conversation == conversation && !is_editor_effect(a.request.frame()))
                 .context("native navigation attempt missing")?;
             self.reconcile_original(original, operation, deadline, progress)
         }
@@ -1139,7 +1176,7 @@ mod linux {
                 Message::Request(Command::SelectAdjacent(selection)) => {
                     Command::ReconcileSelection(selection)
                 }
-                _ => bail!("native draft acknowledgment has no replay or reconciliation command"),
+                _ => bail!("native editor effect has no replay or reconciliation command"),
             };
             self.client
                 .execute_with_progress(operation, command, deadline, |_, _| Ok(()), &mut || {

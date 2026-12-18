@@ -194,6 +194,30 @@ fn observed_and_unknown_replies_never_release_conversation() {
         )
         .unwrap();
         assert!(claim(&store, conversation, &clear).is_err());
+
+        // Returning a saved answer shares the editor reservation. An
+        // unconfirmed insertion must not release the writer or navigation.
+        let edit = Frame {
+            operation: OperationId(id(54)),
+            message: Message::Request(Command::InsertText(TextInsertion {
+                page: facts().page(),
+                before: "Q: Double that.\n".into(),
+                after: "A: 4\n".into(),
+                text: "\nA: 8\n".into(),
+            })),
+            ..original.clone()
+        };
+        claim(&store, conversation, &edit).unwrap();
+        assert!(claim(&store, conversation, &receipt(53)).is_err());
+        finish(
+            &store,
+            &edit,
+            Outcome::HistoricalReply {
+                frame: encode(&response(&edit, Reply::TextInserted)).unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(claim(&store, conversation, &edit).is_err());
         claim(&store, conversation, &receipt(53)).unwrap();
         assert!(claim(&store, conversation, &request(51, 14)).is_err());
     }
