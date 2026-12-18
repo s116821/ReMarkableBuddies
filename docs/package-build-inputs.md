@@ -218,13 +218,12 @@ sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
     --qt-editor-bundle "$sdk_bundle"
 ```
 
-Staging checks the candidate against the current Buddy revision and the archive
-against the pinned SHA256
-`9c756cc5bbc2926416066ef2a587bd7db7d65264e56075da8064a988701ef9f9`.
-This [editor build](https://github.com/s116821/ReMarkableOpenSDK/commit/925615f0960e7210c46f6c7bd9d8625cd7bc5873)
-can distinguish a submitted correction to a specific question from a new
-draft. The preview still uses draft-only input until correction submission
-and answer presentation are connected. The editor uses the QML library
+Use the OpenSDK revision pinned in [Cargo.toml](../Cargo.toml). Staging checks
+the candidate against the current Buddy revision and the archive against
+`QT_EDITOR_POLICY["sdk_bundle_sha256"]` in the [payload builder](../cicd/deploy/rm2-resident/build_payload.py).
+The editor distinguishes a submitted correction from a new draft. Corrections
+stay in the draft until submission and answer presentation are connected.
+The editor uses the QML library
 facade to look up the open document on 3.29. If the first observation fails, check
 the `Buddy editor refused` line in `stderr.log`. A `library-facade` refusal
 means the editor could not verify the facade or its readiness. The request
@@ -244,15 +243,16 @@ it. The editor checks the selected page and full text, and Buddy checks the
 saved result. A restart or page change grants no undo authority. No history
 gesture sends a prompt or retracts an exported note.
 
-The preview accepts an optional Return mapping for the ordinary local service.
+The preview accepts an optional Return mapping for local and shared Reader conversations.
 Set `REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in that service's environment
 only for an explicit keyboard trial. Leaving it unset preserves ordinary Return
 behavior. The application listens on the selected conversation after a verified
-answer save. When Buddy restarts or a notebook reopens, it can restore the
-listener if the saved conversation still matches its local record and the
-editor confirms the selected page. Return or a newline input-method commit
-at the end of a new draft can then submit it. A save or page turn alone
-never sends a question.
+answer save. On return or service restart, Buddy checks the saved answer
+before listening again. Shared notebooks require the same running tablet
+editor and the unchanged answer from this tablet. For a physical key with a native
+scan code, the editor sends the unchanged draft on release. Committed newline
+input and shortcuts without a scan code do not need a physical release.
+A save or page turn alone never sends a question.
 The physical keyboard events and the stock editor field still need confirmation
 on the device. The stable package qualification workflow continues to require
 its separately approved SDK release.
