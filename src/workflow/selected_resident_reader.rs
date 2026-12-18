@@ -37,6 +37,11 @@ pub(super) fn wait_for_release_using<T>(
     workflow: &mut Workflow,
     wait: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
 ) -> Result<T> {
+    #[cfg(feature = "installed-resident-output")]
+    let reader = workflow
+        .selected
+        .as_ref()
+        .map(|selected| selected.admission());
     let owner = workflow
         .resident_source
         .as_mut()
@@ -48,7 +53,7 @@ pub(super) fn wait_for_release_using<T>(
     wait(&mut || {
         owner.progress_idle(health)?;
         #[cfg(feature = "installed-resident-output")]
-        owner.check_selected_editor(health)?;
+        owner.check_selected_editor(health, reader.as_deref())?;
         Ok(())
     })
 }

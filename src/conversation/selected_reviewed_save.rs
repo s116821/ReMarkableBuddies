@@ -410,13 +410,7 @@ fn commit<const SAVE: bool>(
         "selected composer submission identity or text differs"
     );
     let matching_procedure = if native {
-        receipt.evidence_origin == "installed-native-guarded-v1"
-            && observation.session == receipt.source.session
-            && observation.capability_revision == receipt.source.capability_revision
-            && matches!(
-                observation.evidence_procedure.as_str(),
-                settlement::INSTALLED_FIRST_READER_READBACK | settlement::INSTALLED_REUSED_READBACK
-            )
+        native_answer_visit(receipt, observation)
     } else {
         receipt.evidence_origin == STOCK_READER_ORIGIN
             && observation.capability_revision == STOCK_READER_ORIGIN
@@ -464,7 +458,10 @@ fn commit<const SAVE: bool>(
                 binding.binding_actor() == store.actor_id,
                 "selected native Reader binding belongs to a different actor"
             );
-            require_native_answer(&p, root, observation, store.actor_id)?;
+            ensure!(
+                matches_latest_native_answer(&p, root, observation, store.actor_id)?,
+                "selected native Submit does not match the latest saved Reader answer"
+            );
         }
         let receipt_id = Ledger::receipt_id(operation);
         ensure!(
@@ -583,36 +580,62 @@ fn commit<const SAVE: bool>(
     }
 }
 
-fn require_native_answer(
+pub(super) const INSTALLED_SAVED_DRAFT: &str = "installed-saved-draft-v1";
+
+pub(super) fn native_answer_visit(
+    binding: &BindingReceipt,
+    observation: &SourceObservation,
+) -> bool {
+    binding.evidence_origin == "installed-native-guarded-v1"
+        && observation.session == binding.source.session
+        && observation.capability_revision == binding.source.capability_revision
+        && (matches!(
+            observation.evidence_procedure.as_str(),
+            settlement::INSTALLED_FIRST_READER_READBACK | settlement::INSTALLED_REUSED_READBACK
+        ) || (observation.evidence_procedure == INSTALLED_SAVED_DRAFT
+            && binding.acquisition.is_inserted()
+            && observation.order_revision.is_none()))
+}
+
+pub(super) fn matches_latest_native_answer(
     projection: &SelectedDomainProjection,
     root: &Root,
     observation: &SourceObservation,
     actor: Uuid,
-) -> Result<()> {
+) -> Result<bool> {
     let records = projection.inspect(root.id)?;
     let prior = records.iter().rev().find_map(|record| match record {
         Record::Turn(turn) => Some(turn),
         _ => None,
     });
-    ensure!(
-        prior.is_some_and(|turn| {
-            turn.conversation == root.id
-                && turn.sequence.checked_add(1) == Some(root.next_sequence)
-                && turn.role == Role::Assistant
-                && turn.mode == Mode::Reader
-                && turn.outcome == Outcome::Completed
-                && turn.completion.as_ref().is_some_and(|completed| {
-                    completed.observation == *observation
-                        && completed.procedure == observation.evidence_procedure
-                        && turn.text.as_deref() == Some(completed.exact_text.as_str())
-                })
-                && projection
-                    .head(Namespace::Conversation, turn.id)
-                    .is_some_and(|(head, _)| head.actor_id == actor)
-        }),
-        "selected native Submit does not match the latest saved Reader answer"
-    );
-    Ok(())
+    Ok(prior.is_some_and(|turn| {
+        turn.conversation == root.id
+            && turn.sequence.checked_add(1) == Some(root.next_sequence)
+            && turn.role == Role::Assistant
+            && turn.mode == Mode::Reader
+            && turn.outcome == Outcome::Completed
+            && turn.completion.as_ref().is_some_and(|completed| {
+                let saved = &completed.observation;
+                completed.procedure == saved.evidence_procedure
+                    && turn.text.as_deref() == Some(completed.exact_text.as_str())
+                    && if observation.evidence_procedure == INSTALLED_SAVED_DRAFT {
+                        matches!(
+                            saved.evidence_procedure.as_str(),
+                            settlement::INSTALLED_FIRST_READER_READBACK
+                                | settlement::INSTALLED_REUSED_READBACK
+                        ) && saved.document == observation.document
+                            && saved.page == observation.page
+                            && saved.session == observation.session
+                            && saved.capability_revision == observation.capability_revision
+                            && saved.content_revision == observation.content_revision
+                    } else {
+                        saved == observation
+                    }
+            })
+            && projection
+                .head(Namespace::Conversation, turn.id)
+                .is_some_and(|(head, _)| head.actor_id == actor)
+    }))
 }
 
 fn reviewed_draft(

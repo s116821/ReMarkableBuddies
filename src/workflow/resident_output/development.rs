@@ -322,14 +322,39 @@ impl NativeOutputBackend {
 
     pub(crate) fn installed(pin: InstalledOutput, corner: TriggerCorner) -> Result<Self> {
         pin.current()?;
-        Ok(Self::new(None, OutputPin::Installed(Box::new(pin)), corner))
+        Ok(Self::new(
+            None,
+            OutputPin::Installed(Box::new(pin)),
+            corner,
+            None,
+        ))
     }
 
-    fn new(plan: Option<Plan>, pin: OutputPin, corner: TriggerCorner) -> Self {
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn selected(
+        pin: InstalledOutput,
+        corner: TriggerCorner,
+        keyboard: ReplyKeyboard,
+    ) -> Result<Self> {
+        pin.current()?;
+        Ok(Self::new(
+            None,
+            OutputPin::Installed(Box::new(pin)),
+            corner,
+            Some(keyboard),
+        ))
+    }
+
+    fn new(
+        plan: Option<Plan>,
+        pin: OutputPin,
+        corner: TriggerCorner,
+        keyboard: Option<Rc<RefCell<Keyboard>>>,
+    ) -> Self {
         Self {
             plan,
             pin: Rc::new(pin),
-            keyboard: Rc::new(RefCell::new(Keyboard::new(false, true))),
+            keyboard: keyboard.unwrap_or_else(|| Rc::new(RefCell::new(Keyboard::new(false, true)))),
             corner,
             runtime: None,
             original: None,
@@ -472,7 +497,7 @@ impl NativeOutputBackend {
             identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
         };
         pin.current()?;
-        Ok(Self::new(Some(plan), OutputPin::Fixture(pin), corner))
+        Ok(Self::new(Some(plan), OutputPin::Fixture(pin), corner, None))
     }
     fn page_path(facts: &ReaderFacts) -> PathBuf {
         Self::scene_path(Path::new(NATIVE_ROOT), facts)

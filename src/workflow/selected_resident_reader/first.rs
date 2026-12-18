@@ -21,7 +21,8 @@ pub(super) fn open(
     let installed = owner
         .installed_output()?
         .context("selected output profile unavailable")?;
-    let backend = NativeOutputBackend::installed(installed, corner.clone())?;
+    let backend =
+        NativeOutputBackend::selected(installed, corner.clone(), owner.shared_keyboard()?)?;
     if !backend.supports_selected_notebook_source(source)? {
         owner.require_no_stock_first_page_attempt(source)?;
         ensure!(

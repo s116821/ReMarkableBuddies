@@ -3,6 +3,31 @@ use super::*;
 use crate::workflow::resident_output::{development::saved_reader::draft_scene, runtime_session};
 use remarkable_open_sdk::native_adapter::{Reply, RuntimeIdentity, TextInsertion};
 
+/// A returned shared answer supplies history only. The fresh editor
+/// observation supplies the visit for a subsequent explicit Submit.
+pub(in crate::workflow) fn shared(
+    reader: &crate::conversation::SelectedAdmission,
+    runtime: &RuntimeIdentity,
+) -> Result<Option<(Uuid, StockTypedBaseline)>> {
+    let notebook = Notebook::installed()?.for_typed_reply();
+    let opened = notebook.select_in(&format!("{}:{}", runtime.pid, runtime.start_ticks))?;
+    if crate::memory::catalog::document_key(opened.document())? != reader.scope().key_sha256 {
+        return Ok(None);
+    }
+    let (live, scene) = draft_scene(runtime, &opened.facts)?;
+    ensure!(live.visit == opened.visit, "Shared Reader visit changed");
+    let Some(binding) = reader.reopened_native_answer(&live, &opened.order())? else {
+        return Ok(None);
+    };
+    let armed = StockTypedBaseline::saved_selected_reply(
+        live,
+        binding.binding_revision(),
+        binding.root_revision(),
+        native_text::read(&scene)?,
+    )?;
+    Ok(Some((binding.receipt().conversation, armed)))
+}
+
 pub(in crate::workflow) enum Visit {
     Listen(Box<StockTypedBaseline>),
     Saving(Box<ReturnedAnswer>),

@@ -88,6 +88,10 @@ impl Workflow {
                     && current.capability_revision == expected.capability_revision,
                 "Shared Reader editor visit changed"
             );
+            ensure!(
+                binding.receipt().matches_resident_placement(expected.page, opened.order().into_iter()),
+                "Shared Reader page is no longer adjacent to its source"
+            );
             if let Some(order) = expected.order_revision.as_deref() {
                 ensure!(
                     order == digest(&serde_json::to_vec(&opened.order())?),
