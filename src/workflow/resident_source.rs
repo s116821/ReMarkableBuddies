@@ -342,6 +342,30 @@ struct OpenedOutput {
 }
 
 #[cfg(feature = "installed-resident-output")]
+fn portrait_question(bounds: [i32; 4]) -> Option<remarkable_open_sdk::native_adapter::InkRect> {
+    use remarkable_open_sdk::native_adapter::InkRect;
+
+    // Scale edges, not widths. Both axes use 1404/768 = 1872/1024 = 117/64.
+    let area = crate::conversation::reader_plan::checked_region(bounds).ok()?;
+    if bounds == [0, 0, 768, 1024] {
+        return None;
+    }
+    let edges = |start: i32, length: i32| {
+        let first = start as u32 * 117 / 64;
+        let end = ((start + length) as u32 * 117).div_ceil(64);
+        (first as u16, (end - first) as u16)
+    };
+    let (x, width) = edges(area.x, area.width);
+    let (y, height) = edges(area.y, area.height);
+    Some(InkRect {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
+#[cfg(feature = "installed-resident-output")]
 fn runtime_fingerprint(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -382,6 +406,7 @@ struct ReaderSave {
     render_session: String,
     render_profile: String,
     pending: Option<ReaderSavePending>,
+    question_ink: Option<(Request, Instant)>,
     input: Option<RequestInput>,
 }
 
@@ -915,7 +940,7 @@ impl ResidentSourceOwner {
                 self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
                 Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::BlankStart(_))
             ) {
-                self.check_reader_save();
+                self.check_reader_save(None);
             }
             self.reader_save = None;
             self.cancel_editor();
@@ -1022,16 +1047,24 @@ impl ResidentSourceOwner {
     pub(super) fn progress_idle(&mut self, health: &mut ServiceHealth) -> Result<()> {
         self.progress(health)?;
         #[cfg(feature = "installed-resident-output")]
-        self.check_reader_save();
+        self.check_reader_save(Some(health));
         Ok(())
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn check_reader_save(&mut self) {
+    fn check_reader_save(&mut self, health: Option<&mut ServiceHealth>) {
         if let Some(mut save) = self.reader_save.take() {
             match self.observe_reader_save(&mut save) {
                 Ok(false) => self.reader_save = Some(save),
-                Ok(true) => {}
+                Ok(true) => {
+                    // A new release always takes priority. Only inspect after the
+                    // saved answer and its draft baseline have been settled.
+                    if let (Some(health), Some(input), Some((request, end))) =
+                        (health, save.input.as_mut(), save.question_ink)
+                    {
+                        self.inspect_saved_question(health, input, request, end);
+                    }
+                }
                 Err(_) => log::debug!("Resident Reader save could not be verified"),
             }
         }
@@ -1554,7 +1587,7 @@ impl ResidentSourceOwner {
                 // A save may already be ready. Verify it while the request still
                 // owns the input witness. Later saves are checked at idle.
                 save.input = self.input.take();
-                self.check_reader_save();
+                self.check_reader_save(Some(health));
             } else {
                 self.reader_save = None;
             }
@@ -1992,6 +2025,98 @@ impl ResidentSourceOwner {
                 Ok(facts)
             }
             reply => anyhow::bail!("resident output observation refused: {reply:?}"),
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn attach_question_region(&mut self, bounds: [i32; 4]) {
+        let (Some(opened), Some(source), Some(save)) = (
+            self.opened_output.as_ref(),
+            self.captured_source.as_ref(),
+            self.reader_save.as_mut(),
+        ) else {
+            return;
+        };
+        if !matches!(save.pending, Some(ReaderSavePending::Ordinary(_)))
+            || !editor::matches_preview(&opened.placement.runtime)
+        {
+            return;
+        }
+        let Some(region) = portrait_question(bounds) else {
+            return;
+        };
+        let selected = opened.placement.target.page();
+        let previous = source.page();
+        if selected.document != previous.document {
+            return;
+        }
+        let request = Request::InspectPreviousInk {
+            selected,
+            previous: previous.page,
+            region,
+        };
+        save.question_ink = Some((request, opened.request_deadline));
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn inspect_saved_question(
+        &mut self,
+        health: &mut ServiceHealth,
+        input: &mut RequestInput,
+        request: Request,
+        end: Instant,
+    ) {
+        let Request::InspectPreviousInk { region, .. } = request else {
+            return;
+        };
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        if Instant::now() >= end {
+            return;
+        }
+        match input.poll() {
+            Ok(InputProgress::Quiet) => {}
+            Ok(InputProgress::Canceled) => return,
+            Err(_) => {
+                self.fatal = true;
+                health.poison();
+                return;
+            }
+        }
+        // Reuse the resident read limit and the source deadline. A delayed
+        // save can arrive at idle, after the original socket was retired.
+        let end = end.min(Instant::now() + Duration::from_secs(10));
+        let result = (|| {
+            if self.reconnect {
+                session.reconnect(health, input, end)?;
+            }
+            session.request(health, input, operation(), request, end)
+        })();
+        if self.reconnect {
+            session.finish();
+        }
+        match result {
+            Ok(Reply::PreviousInk(lines)) => {
+                let crossing = lines
+                    .iter()
+                    .filter(|line| {
+                        line.x < region.x
+                            || line.y < region.y
+                            || line.x + line.width > region.x + region.width
+                            || line.y + line.height > region.y + region.height
+                    })
+                    .count();
+                log::info!(
+                    "Reader question ink: intersecting={} crossing={crossing}",
+                    lines.len()
+                );
+            }
+            Err(error) if error.kind == FailureKind::Integrity => {
+                self.fatal = true;
+                health.poison();
+            }
+            _ => log::info!("Reader question ink unavailable"),
         }
     }
 
@@ -3373,6 +3498,7 @@ impl ResidentSourceOwner {
                 render_session,
                 render_profile,
                 pending: Some(ReaderSavePending::Selected(Box::new(pending))),
+                question_ink: None,
                 input: None,
             });
         }
@@ -3837,6 +3963,7 @@ impl ResidentSourceOwner {
                 pending: blank
                     .as_ref()
                     .map(|binding| ReaderSavePending::BlankStart(binding.root_revision())),
+                question_ink: None,
                 input: None,
             });
         }
