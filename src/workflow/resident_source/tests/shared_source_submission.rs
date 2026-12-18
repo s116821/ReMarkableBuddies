@@ -5967,6 +5967,7 @@ fn check_ordinary_submissions(
         if let (Some(scene), Some(readback)) =
             (scene, saved_readback.filter(|_| !switch_page && !refuse))
         {
+            let mut early_subscription = None;
             let mut answer = records
                 .iter()
                 .find_map(|record| match record {
@@ -6041,6 +6042,18 @@ fn check_ordinary_submissions(
                             .push(format!("{previous}{}", written.borrow().concat()));
                     }
                     SavedReadback::WithUnsentDraft { .. } => {
+                        let save = workflow
+                            .resident_source
+                            .as_mut()
+                            .unwrap()
+                            .reader_save
+                            .as_mut()
+                            .unwrap();
+                        early_subscription = Some(
+                            save.first_subscription()
+                                .context("first Submit was unavailable before save")?,
+                        );
+                        assert!(save.first_subscription().is_none());
                         let complete = written.borrow().concat();
                         let heading =
                             format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
@@ -6193,6 +6206,7 @@ fn check_ordinary_submissions(
                 )?
                 .context("verified visit was not restored")?;
                 let binding = resumed.subscription()?;
+                assert!(early_subscription.as_ref() == Some(&binding));
                 assert_eq!(
                     binding.page.document.to_string(),
                     visit.document.to_string()
