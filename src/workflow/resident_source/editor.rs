@@ -27,6 +27,12 @@ enum DraftWait {
     Answering,
 }
 
+enum Subscription {
+    WaitingForSave(DraftBinding),
+    First,
+    Ordinary,
+}
+
 #[derive(Default)]
 pub(super) struct DraftInput {
     corner: Option<TriggerCorner>,
@@ -36,7 +42,7 @@ pub(super) struct DraftInput {
     history: Option<Box<LiveExchange>>,
     returned: Vec<revisit::ReturnedAnswer>,
     baseline: Option<StockTypedBaseline>,
-    waiting: bool,
+    subscription: Option<Subscription>,
     offer: Option<Offer>,
 }
 
@@ -142,16 +148,35 @@ impl StockTypedBaseline {
         let (before, after) = self.draft_boundary()?;
         let source = self.observation();
         let key = |id: Uuid| NativeId::parse(&id.to_string()).context("Invalid editor page ID");
-        Ok(DraftBinding {
-            page: PageKey {
-                document: key(source.document)?,
-                page: key(source.page)?,
-            },
-            key_combination: 0x0100_0004, // Qt::Key_Return without modifiers
-            commit: "\n".into(),
-            before,
-            after,
-        })
+        let page = PageKey {
+            document: key(source.document)?,
+            page: key(source.page)?,
+        };
+        Ok(draft_binding(page, before, after))
+    }
+}
+
+fn draft_binding(page: PageKey, before: String, after: String) -> DraftBinding {
+    DraftBinding {
+        page,
+        key_combination: 0x0100_0004, // Qt::Key_Return without modifiers
+        commit: "\n".into(),
+        before,
+        after,
+    }
+}
+
+impl super::ReaderSave {
+    // Offer once, after the renderer releases the keyboard. The complete
+    // first transcript can identify a field but cannot authorize a clear.
+    pub(super) fn first_subscription(&mut self) -> Option<DraftBinding> {
+        if !matches!(self.pending, Some(super::ReaderSavePending::Ordinary(_))) {
+            return None;
+        }
+        let page = self.first_page.take()?;
+        let before = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+        let after = self.expected.strip_prefix(&before)?.to_owned();
+        Some(draft_binding(page, before, after))
     }
 }
 
@@ -212,17 +237,38 @@ impl ResidentSourceOwner {
             .context("Editor session absent")
     }
 
-    pub(super) fn cancel_editor(&mut self) {
-        if self.editor.waiting {
+    fn retire_subscription(&mut self) {
+        if self.editor.subscription.take().is_some() {
             if let Ok(session) = self.editor_session() {
                 session.retire_draft();
             }
             self.reconnect = true;
         }
+    }
+
+    pub(super) fn cancel_editor(&mut self) {
+        self.retire_subscription();
         self.editor.history = None;
         self.editor.baseline = None;
         self.editor.offer = None;
-        self.editor.waiting = false;
+    }
+
+    pub(super) fn keep_first_subscription(&mut self) -> bool {
+        let Some(Subscription::WaitingForSave(offered)) = &self.editor.subscription else {
+            return false;
+        };
+        let verified = self
+            .editor
+            .baseline
+            .as_ref()
+            .and_then(|b| b.subscription().ok());
+        if verified.as_ref() == Some(offered) {
+            self.editor.subscription = Some(Subscription::First);
+            return true;
+        }
+        // Keep any freshly verified history and baseline for a normal wait.
+        self.retire_subscription();
+        false
     }
 
     fn check_visit(&mut self, health: &mut ServiceHealth, reader: bool) {
@@ -301,12 +347,24 @@ impl ResidentSourceOwner {
     }
 
     fn poll_editor(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
-        let Some(armed) = self.editor.baseline.as_ref() else {
-            return Ok(false);
-        };
-        if !self.editor.waiting {
-            let binding = armed.subscription()?;
-            self.editor.waiting = true;
+        if self.editor.subscription.is_none() {
+            let binding = if let Some(armed) = self.editor.baseline.as_ref() {
+                let binding = armed.subscription()?;
+                self.editor.subscription = Some(Subscription::Ordinary);
+                binding
+            } else if self.editor.enabled() && matches!(wait, DraftWait::Idle) {
+                let Some(binding) = self
+                    .reader_save
+                    .as_mut()
+                    .and_then(super::ReaderSave::first_subscription)
+                else {
+                    return Ok(false);
+                };
+                self.editor.subscription = Some(Subscription::WaitingForSave(binding.clone()));
+                binding
+            } else {
+                return Ok(false);
+            };
             self.editor_session()?
                 .with_editor(health, true, |client, deadline, progress| match wait {
                     DraftWait::Idle => {
@@ -321,7 +379,14 @@ impl ResidentSourceOwner {
                 })?;
             return Ok(false);
         }
-        if !self.editor_session()?.draft_ready()? {
+        // Leave the offer on the original peer until the saved page agrees.
+        if self.editor.baseline.is_none()
+            || matches!(
+                self.editor.subscription,
+                Some(Subscription::WaitingForSave(_))
+            )
+            || !self.editor_session()?.draft_ready()?
+        {
             return Ok(false);
         }
         let corner = self.editor.corner.clone().context("Shortcut not enabled")?;
@@ -360,7 +425,7 @@ impl ResidentSourceOwner {
                 Ok(true)
             }
             Some(Reply::Rejected(_)) => {
-                self.cancel_editor();
+                self.refuse_subscription();
                 Ok(false)
             }
             None => Ok(false),
@@ -382,9 +447,19 @@ impl ResidentSourceOwner {
         Ok(())
     }
 
+    fn refuse_subscription(&mut self) {
+        if matches!(self.editor.subscription, Some(Subscription::First)) {
+            // The early peer could already have closed before the save.
+            // Keep the verified page for its ordinary post-save listener.
+            self.retire_subscription();
+        } else {
+            self.cancel_editor();
+        }
+    }
+
     fn editor_submitted(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
         self.poll_editor(health, wait).or_else(|error| {
-            self.cancel_editor();
+            self.refuse_subscription();
             self.progress(health)?;
             log::warn!("Editor subscription ended: {error:#}");
             Ok(false)

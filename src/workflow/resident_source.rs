@@ -433,6 +433,8 @@ pub(in crate::workflow) struct SelectedReaderPrefix {
 #[cfg(feature = "installed-resident-output")]
 struct ReaderSave {
     watch: Box<dyn super::resident_output::ReaderSaveObservation>,
+    // Only a fresh page has its entire transcript in expected.
+    first_page: Option<remarkable_open_sdk::PageKey>,
     expected: String,
     binding_revision: crate::storage::Uuid,
     render_session: String,
@@ -1093,15 +1095,21 @@ impl ResidentSourceOwner {
             match self.observe_reader_save(&mut save) {
                 Ok(false) => self.reader_save = Some(save),
                 Ok(true) => {
-                    // A new release always takes priority. Only inspect after the
-                    // saved answer and its draft baseline have been settled.
+                    // The optional ink read would reconnect and drop a Submit
+                    // already waiting on this editor connection.
+                    if self.keep_first_subscription() {
+                        return;
+                    }
                     if let (Some(health), Some(input), Some((request, end))) =
                         (health, save.input.as_mut(), save.question_ink)
                     {
                         self.inspect_saved_question(health, input, request, end);
                     }
                 }
-                Err(_) => log::debug!("Resident Reader save could not be verified"),
+                Err(_) => {
+                    self.cancel_editor();
+                    log::debug!("Resident Reader save could not be verified");
+                }
             }
         }
     }
@@ -3604,6 +3612,7 @@ impl ResidentSourceOwner {
             };
             self.reader_save = Some(ReaderSave {
                 watch: output.watch,
+                first_page: None,
                 expected,
                 binding_revision: binding.binding_revision(),
                 render_session,
@@ -4067,6 +4076,8 @@ impl ResidentSourceOwner {
             }
             self.reader_save = watch.map(|watch| ReaderSave {
                 watch,
+                first_page: (released && newly_created && bound_answer)
+                    .then_some(rendered_target.page()),
                 expected,
                 binding_revision: binding.binding_revision(),
                 render_session: runtime_session(&rendered_runtime),
