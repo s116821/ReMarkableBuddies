@@ -207,7 +207,7 @@ pub(crate) fn follow_up(
     let memory_part = snapshot.as_ref().and_then(|snapshot| snapshot.part());
     send_followup(
         engine,
-        (payload, images),
+        (payload, &images),
         preference,
         (route_composer, reader_enabled),
         memory_part,
@@ -243,7 +243,7 @@ pub(crate) fn followup_payload(
 /// The caller owns the actual provider handoff and its selection checks.
 pub(crate) fn send_followup(
     engine: &mut dyn LLMEngine,
-    (payload, images): (String, super::images::Images),
+    (payload, images): (String, &super::images::Images),
     preference: &crate::config::PersonalizationSnapshot,
     (route_composer, reader_enabled): (bool, bool),
     memory_part: Option<&str>,
@@ -284,8 +284,8 @@ pub(crate) fn send_followup(
     if let Some(part) = memory_part {
         owned.0.add_text_content(part);
     }
-    for image in images.attachments {
-        owned.0.add_image_content(&image);
+    for image in &images.attachments {
+        owned.0.add_image_content(image);
     }
     let mut progress_failed = false;
     let response = send(owned.0, &mut || {

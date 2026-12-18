@@ -21,6 +21,10 @@ use std::path::{Path, PathBuf};
 #[path = "selected_note_save.rs"]
 mod selected_note_save;
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[path = "typed_note.rs"]
+mod typed_note;
+
 struct Model<'a> {
     writer: &'a SelectedAdmission,
     store: &'a Store,
@@ -1557,7 +1561,7 @@ fn check_installed_selected_native_writer_save(
         &after_save,
         user_turn(FOLLOWUP),
         FOLLOWUP,
-        draft_revision,
+        crate::conversation::selected_reviewed_save::WriterDisplay::Draft(draft_revision),
     )?;
     let prepared = followup.context(reader, &policy, &binding)?;
     assert_eq!(prepared.context.request().text.as_deref(), Some(FOLLOWUP));
@@ -1943,6 +1947,13 @@ fn check_installed_selected_first_page(
 enum NativeSubmitVisit {
     Current,
     Reopened,
+    Writer,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn shared_typed_writer_reuses_the_reader_exchange_for_a_note_and_revision() -> Result<()> {
+    check_installed_selected_first_page_using(None, false, false, Some(NativeSubmitVisit::Writer))
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2467,7 +2478,10 @@ fn check_installed_selected_first_page_using(
         storage,
         scope,
         path,
-    } = shared_reader_fixture()?;
+    } = shared_reader_fixture_with_writer(matches!(
+        native_submit,
+        Some(NativeSubmitVisit::Writer)
+    ))?;
 
     let source = Uuid::new_v4();
     let observed = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -2758,6 +2772,24 @@ fn check_installed_selected_first_page_using(
                 let mut observation = completion.observation.clone();
                 let candidate = match visit {
                     NativeSubmitVisit::Current => *initial,
+                    NativeSubmitVisit::Writer => {
+                        return typed_note::exercise(
+                            &reader,
+                            &binding.receipt,
+                            &observation,
+                            &question,
+                            || {
+                                ReaderPreferences::from_binding(
+                                    store.clone(),
+                                    path.clone(),
+                                    &reader,
+                                    Instant::now(),
+                                    group_binding.clone(),
+                                    |_| panic!("unexpected transport"),
+                                )
+                            },
+                        );
+                    }
                     NativeSubmitVisit::Reopened => {
                         observation.visit = Uuid::new_v4().to_string();
                         observation.evidence_procedure = "installed-saved-draft-v1".into();

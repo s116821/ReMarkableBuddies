@@ -7,6 +7,7 @@ use crate::conversation::{
 use crate::storage::selection::{SelectionToken, SelectionTransaction};
 
 mod image;
+mod typed;
 #[cfg(all(
     target_os = "linux",
     feature = "development-resident-bootstrap",
@@ -21,6 +22,8 @@ pub(crate) use image::regional::{
 pub(crate) use image::{run_fresh_capture, run_fresh_stock_target};
 pub(crate) use image::{run_image, run_target};
 pub use image::{WriterImageRequest, WriterTargetRequest};
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use typed::run_typed;
 
 pub(crate) fn normalization_preparations(operation: Uuid) -> [Uuid; 2] {
     [
@@ -226,7 +229,34 @@ fn finish_run<E: LLMEngine>(
     canceled: &mut dyn FnMut() -> bool,
     text: &str,
     prepared: Result<SelectedWriterPreparation>,
+    image: Option<image::Continuation<'_>>,
+) -> SelectedReport {
+    finish_prepared(
+        writer,
+        engine,
+        request,
+        preferences,
+        memory,
+        canceled,
+        text,
+        prepared,
+        image,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_prepared<E: LLMEngine>(
+    writer: &SelectedAdmission,
+    engine: &mut E,
+    request: &Request,
+    preferences: Preferences<'_>,
+    memory: Option<&dyn crate::memory::Provider>,
+    canceled: &mut dyn FnMut() -> bool,
+    text: &str,
+    prepared: Result<SelectedWriterPreparation>,
     mut image: Option<image::Continuation<'_>>,
+    typed: Option<typed::Input<'_>>,
 ) -> SelectedReport {
     let personalization = preferences.personalization;
     let (prepared, permit) = match prepared {
@@ -274,13 +304,16 @@ fn finish_run<E: LLMEngine>(
         } else {
             writer.writer_input(&prepared)?
         };
-        // Bound the exact unmodified history sent below, including Generated,
-        // Failed and Canceled Writer turns excluded by Reader context assembly.
-        let history_bytes = input.history.iter().try_fold(0usize, |total, turn| {
+        // Typed requests keep the bounded prior context captured before their
+        // user turn was promoted to Writer.
+        let history = typed
+            .as_ref()
+            .map_or(input.history.as_slice(), |t| t.history);
+        let history_bytes = history.iter().try_fold(0usize, |total, turn| {
             total.checked_add(turn.text.as_ref().map_or(0, String::len))
         });
         regional_about = input.regional.as_ref().map(|r| r.about.clone());
-        if input.history.len() > 64 || history_bytes.is_none_or(|bytes| bytes > MAX_HISTORY) {
+        if history.len() > 64 || history_bytes.is_none_or(|bytes| bytes > MAX_HISTORY) {
             failure = Some(Failure::TooLarge);
             anyhow::bail!("selected Writer history bound");
         }
@@ -295,24 +328,34 @@ fn finish_run<E: LLMEngine>(
                 .map(|t| t.text.as_ref().map_or(0, String::len))
                 .sum())
         };
-        let view = if let Some(image) = &image {
-            image.draft_context(writer, &prepared, &context_budget, count)?
+        if typed.is_none() {
+            let view = if let Some(image) = &image {
+                image.draft_context(writer, &prepared, &context_budget, count)?
+            } else {
+                writer.context_range(
+                    &prepared.accepted,
+                    request.conversation(),
+                    None,
+                    &context_budget,
+                    count,
+                )?
+            };
+            ensure!(
+                view.missing_media.is_empty(),
+                "selected Writer history media missing"
+            );
+        }
+        let prior = input.prior.as_ref().and_then(|turn| turn.text.as_deref());
+        let history_json = if typed.is_some() {
+            serde_json::to_value(crate::conversation::receiving::model_history(history))?
         } else {
-            writer.context_range(
-                &prepared.accepted,
-                request.conversation(),
-                None,
-                &context_budget,
-                count,
-            )?
+            serde_json::to_value(history)?
         };
-        ensure!(
-            view.missing_media.is_empty(),
-            "selected Writer history media missing"
-        );
-        let payload = serde_json::to_string(
-            &serde_json::json!({"history":input.history,"request":text,"explicit_guidance":input.source.guidance,"source_provenance":{"document":input.source.document.document,"source_sha256":input.source.document.source_sha256,"extractor_revision":input.source.document.extractor_revision,"normalized_sha256":digest(&serde_json::to_vec(&input.source.document.units)?),"selection":input.source.selection,"coverage":"all selected supplied units; original notebook completeness unverified"},"source_units":input.source.selected(),"selected_draft":input.prior.as_ref().and_then(|t|t.text.as_deref())}),
-        )?;
+        let mut payload = serde_json::json!({"history":history_json,"request":text,"explicit_guidance":input.source.guidance,"source_provenance":{"document":input.source.document.document,"source_sha256":input.source.document.source_sha256,"extractor_revision":input.source.document.extractor_revision,"normalized_sha256":digest(&serde_json::to_vec(&input.source.document.units)?),"selection":input.source.selection,"coverage":"all selected supplied units; original notebook completeness unverified"},"source_units":input.source.selected(),"selected_draft":prior});
+        if let Some(typed) = &typed {
+            typed.complete_payload(&mut payload, &input, prior)?;
+        }
+        let payload = serde_json::to_string(&payload)?;
         if payload.len() > 96 * 1024 {
             failure = Some(Failure::TooLarge);
             anyhow::bail!("selected Writer payload bound");
@@ -351,6 +394,8 @@ fn finish_run<E: LLMEngine>(
             }
             if let Some(image) = &image {
                 return image.progress(writer, &prepared.accepted);
+            } else if let Some(typed) = &typed {
+                return (typed.check_progress)(&prepared.accepted);
             } else if let Some(preferences) = preferences.shared {
                 preferences.check_progress()?;
             }
@@ -366,7 +411,17 @@ fn finish_run<E: LLMEngine>(
         if let Some(part) = context {
             content.0.add_text_content(&part)
         }
+        if let Some(typed) = &typed {
+            content
+                .0
+                .add_text_content(typed.instructions(input.prior.is_some()));
+        }
         content.0.add_text_content(&payload);
+        if let Some(typed) = &typed {
+            for attachment in &typed.images.attachments {
+                content.0.add_image_content(attachment);
+            }
+        }
         if let (None, Some(provider), Some(view)) = (&image, memory, memory_view.as_ref()) {
             provider.check_selected_writer(view, writer)?;
         }
@@ -379,11 +434,14 @@ fn finish_run<E: LLMEngine>(
                 &mut progress,
             )
         } else if let Some(preferences) = preferences.shared {
-            content
-                .0
-                .execute_with_handoff(&mut progress, &mut |submit| {
-                    preferences.handoff(writer, &prepared, memory, memory_view.as_ref(), submit)
-                })
+            let mut handoff = |submit: &mut dyn FnMut() -> Result<()>| {
+                preferences.handoff(writer, &prepared, memory, memory_view.as_ref(), submit)
+            };
+            if let Some(typed) = &typed {
+                typed.execute(&mut *content.0, &mut progress, &mut handoff)
+            } else {
+                content.0.execute_with_handoff(&mut progress, &mut handoff)
+            }
         } else {
             content.0.execute_with_progress(&mut progress)
         };
@@ -428,19 +486,22 @@ fn finish_run<E: LLMEngine>(
         text: body,
         updated_ms: now(),
     };
-    let publication = if let Some(image) = &image {
-        image.finish_draft(writer, finish, memory.zip(memory_view.as_ref()))
-    } else if let Some(preferences) = preferences.shared {
-        preferences.finish(writer, finish, memory, memory_view.as_ref())
-    } else if outcome == Outcome::Generated {
-        if let (Some(provider), Some(view)) = (memory, memory_view.as_ref()) {
+    let publication = (|| {
+        if let Some(typed) = &typed {
+            (typed.require_result_time)()?;
+        }
+        if let Some(image) = &image {
+            image.finish_draft(writer, finish, memory.zip(memory_view.as_ref()))
+        } else if let Some(preferences) = preferences.shared {
+            preferences.finish(writer, finish, memory, memory_view.as_ref())
+        } else if let (Outcome::Generated, Some(provider), Some(view)) =
+            (&outcome, memory, memory_view.as_ref())
+        {
             provider.publish_selected_writer(view, writer, finish)
         } else {
             writer.finish_selected_writer(finish)
         }
-    } else {
-        writer.finish_selected_writer(finish)
-    };
+    })();
     match publication {
         Ok(publication) => {
             let historical = matches!(publication, SelectedWriterPublication::Historical { .. });

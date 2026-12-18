@@ -61,7 +61,7 @@ impl StockTypedBaseline {
             observation,
             binding_revision,
             root_revision: Some(root_revision),
-            writer_revision: None,
+            writer_display: None,
             retained_draft: None,
             page,
         })
@@ -76,7 +76,8 @@ impl StockTypedBaseline {
     ) -> Result<Self> {
         let mut armed =
             Self::saved_selected_reply(observation, binding_revision, root_revision, page)?;
-        armed.writer_revision = Some(draft_revision);
+        armed.writer_display =
+            Some(crate::conversation::selected_reviewed_save::WriterDisplay::Draft(draft_revision));
         Ok(armed)
     }
 
@@ -821,7 +822,7 @@ impl TypedReadback {
             observation,
             binding_revision,
             root_revision: None,
-            writer_revision: None,
+            writer_display: None,
             retained_draft: None,
             page,
         })
@@ -1313,7 +1314,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     observation: current.clone(),
                     binding_revision: binding.binding_revision(),
                     root_revision: Some(binding.root_revision()),
-                    writer_revision: None,
+                    writer_display: None,
                     retained_draft: None,
                     page,
                 });

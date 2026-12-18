@@ -15,7 +15,10 @@ impl SharedEditor<'_> {
         draft: OperationId,
         text: &str,
     ) -> Result<EditorReply> {
-        let revision = armed.writer_revision.context("No displayed Writer draft")?;
+        let revision = armed
+            .writer_display
+            .and_then(|display| display.draft())
+            .context("No displayed Writer draft")?;
         let expected = armed.observation();
         let (reader, policy, token) = workflow.shared_composer(self.config_path)?;
         let binding = bound_page(&reader, &token, self.conversation, expected)?;

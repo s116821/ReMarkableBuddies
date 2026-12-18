@@ -686,6 +686,32 @@ pub(crate) fn submitted_refinement(
     Ok(Some(SubmittedRefinement::Inline(draft.id)))
 }
 
+pub(crate) fn conversation_document(
+    document: Uuid,
+    history: &[Turn],
+) -> Result<NormalizedDocument> {
+    use crate::retrieval::{SourceFormat, SourceUnit};
+
+    let transcript = crate::conversation::receiving::model_history(history);
+    let units = history
+        .iter()
+        .filter_map(|turn| {
+            Some(SourceUnit {
+                page: None,
+                section: Some(format!("Conversation turn {}", turn.id)),
+                text: turn.text.as_ref()?.clone(),
+            })
+        })
+        .collect();
+    Ok(NormalizedDocument {
+        document,
+        format: SourceFormat::Notebook,
+        source_sha256: digest(&serde_json::to_vec(&transcript)?),
+        extractor_revision: CONVERSATION_SOURCE.into(),
+        units,
+    })
+}
+
 pub(crate) fn run_submitted(
     ledger: &Ledger,
     engine: &mut dyn LLMEngine,
@@ -698,8 +724,6 @@ pub(crate) fn run_submitted(
     deadline: Instant,
     canceled: &mut dyn FnMut() -> bool,
 ) -> Result<SubmittedReply> {
-    use crate::retrieval::{SourceFormat, SourceUnit};
-
     submitted.check_current(ledger)?;
     let owner = Owner::acquire(ledger.store()).context("Writer is busy")?;
     let user = submitted.turn();
@@ -728,29 +752,11 @@ pub(crate) fn run_submitted(
             draft,
         }
     } else {
-        let transcript = crate::conversation::receiving::model_history(&history.turns);
-        let units = history
-            .turns
-            .iter()
-            .filter_map(|turn| {
-                Some(SourceUnit {
-                    page: None,
-                    section: Some(format!("Conversation turn {}", turn.id)),
-                    text: turn.text.as_ref()?.clone(),
-                })
-            })
-            .collect();
         Request::Generate {
             conversation: user.conversation,
             operation: user.exchange,
             request,
-            document: NormalizedDocument {
-                document,
-                format: SourceFormat::Notebook,
-                source_sha256: digest(&serde_json::to_vec(&transcript)?),
-                extractor_revision: CONVERSATION_SOURCE.into(),
-                units,
-            },
+            document: conversation_document(document, &history.turns)?,
             selection: TextScope::SuppliedNotebook,
             guidance: None,
         }

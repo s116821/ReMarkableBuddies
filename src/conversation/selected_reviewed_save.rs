@@ -12,6 +12,7 @@ pub(crate) struct ReviewedDraft {
     pub(crate) written: Turn,
     pub(crate) request: Option<String>,
     pub(crate) about: Option<String>,
+    pub(crate) can_refine: bool,
 }
 
 /// Only a fresh append can issue either proof. A Reader turn cannot authorize export.
@@ -52,9 +53,6 @@ impl<const SAVE: bool> SelectedSubmission<SAVE> {
     pub(crate) fn visit(&self) -> &SourceObservation {
         &self.visit
     }
-}
-
-impl SelectedSubmission<true> {
     pub(crate) fn draft(&self) -> Option<&ReviewedDraft> {
         self.draft.as_ref()
     }
@@ -67,6 +65,27 @@ pub(crate) struct SelectedReaderRequest {
 }
 
 impl SelectedSubmission<false> {
+    pub(super) fn typed_writer_root<'a>(
+        &self,
+        store: &Store,
+        snapshot: &SelectedSnapshot,
+        projection: &'a SelectedDomainProjection,
+        binding: &SelectedBindingCandidate,
+    ) -> Result<&'a Root> {
+        let root = self.require_current(projection, binding)?;
+        ensure!(
+            self.native
+                && binding.binding_actor() == store.actor_id
+                && self.user.sequence.checked_add(1) == Some(root.next_sequence)
+                && projection
+                    .head(Namespace::Conversation, self.user.id)
+                    .is_some_and(|(head, _)| head.actor_id == store.actor_id),
+            "Typed Writer requires the current local editor question"
+        );
+        self.require_scene_claim(store, snapshot, projection, root)?;
+        Ok(root)
+    }
+
     /// The source comes from the same pinned selection as the request, even
     /// when newer typed exchanges have filled the recent text window.
     pub(crate) fn context(
@@ -445,11 +464,55 @@ pub(crate) fn submit_native_save(
         observation,
         user,
         text,
-        Submission::DisplayedWriter(draft_revision),
+        Submission::DisplayedWriter(WriterDisplay::Draft(draft_revision)),
     )
 }
 
-/// Continue the same conversation from a verified draft or its save feedback.
+/// A notice can continue the visit but never supplies a draft to Save.
+#[derive(Clone, Copy)]
+pub(crate) enum WriterDisplay {
+    Draft(Uuid),
+    Notice(Uuid),
+}
+
+impl WriterDisplay {
+    pub(crate) fn draft(self) -> Option<Uuid> {
+        match self {
+            Self::Draft(revision) => Some(revision),
+            Self::Notice(_) => None,
+        }
+    }
+}
+
+/// A Save without a reviewed draft can only ask for clarification. It issues
+/// no export permission and must not be routed to a model.
+pub(crate) fn submit_native_save_clarification(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    user: Turn,
+    text: &str,
+    display: Option<WriterDisplay>,
+) -> Result<SelectedSubmittedReader> {
+    ensure!(
+        policy.config().reader_enabled()
+            && crate::writer::is_reviewed_save_command(text)
+            && display.and_then(WriterDisplay::draft).is_none(),
+        "Save clarification requires a command without a reviewed draft"
+    );
+    commit(
+        reader,
+        policy,
+        binding,
+        observation,
+        user,
+        text,
+        display.map_or(Submission::Native, Submission::DisplayedWriter),
+    )
+}
+
+/// Continue from a verified draft or feedback on the same editor visit.
 pub(crate) fn submit_native_after_writer(
     reader: &SelectedAdmission,
     policy: &ReaderPreferences,
@@ -457,7 +520,7 @@ pub(crate) fn submit_native_after_writer(
     observation: &SourceObservation,
     user: Turn,
     text: &str,
-    draft_revision: Uuid,
+    display: WriterDisplay,
 ) -> Result<SelectedSubmittedReader> {
     ensure!(
         policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
@@ -470,7 +533,7 @@ pub(crate) fn submit_native_after_writer(
         observation,
         user,
         text,
-        Submission::DisplayedWriter(draft_revision),
+        Submission::DisplayedWriter(display),
     )
 }
 
@@ -518,7 +581,7 @@ enum Submission<'a> {
     Stock,
     Native,
     NativeSuccessor(&'a SelectedSubmittedReader),
-    DisplayedWriter(Uuid),
+    DisplayedWriter(WriterDisplay),
 }
 
 fn commit<const SAVE: bool>(
@@ -622,14 +685,29 @@ fn commit<const SAVE: bool>(
                     .is_none(),
             "selected Submit was already retained"
         );
-        let draft = if SAVE || matches!(submission, Submission::DisplayedWriter(_)) {
+        let retain_draft = !SAVE
+            && matches!(
+                submission,
+                Submission::Native | Submission::DisplayedWriter(WriterDisplay::Notice(_))
+            );
+        let draft = if SAVE || retain_draft || matches!(submission, Submission::DisplayedWriter(_))
+        {
             let records = p.inspect(conversation)?;
             let draft = crate::writer::latest_draft(&records, Some(root.next_sequence))
+                .filter(|turn| {
+                    !retain_draft
+                        || turn.sources.iter().all(|source| {
+                            matches!(p.head(Namespace::Source, *source), Some((_, Some(_))))
+                        })
+                })
                 .map(|turn| reviewed_draft(&p, turn, observation.document))
                 .transpose()?
                 .flatten();
-            if let Submission::DisplayedWriter(revision) = submission {
-                let saved = draft.as_ref().context("Displayed Writer draft absent")?;
+            let local = |id| {
+                p.head(Namespace::Conversation, id)
+                    .is_some_and(|(head, _)| head.actor_id == store.actor_id)
+            };
+            if let Submission::DisplayedWriter(display) = submission {
                 let last = records
                     .iter()
                     .rev()
@@ -638,32 +716,60 @@ fn commit<const SAVE: bool>(
                         _ => None,
                     })
                     .context("Displayed Writer turn absent")?;
-                let local = |id| {
-                    p.head(Namespace::Conversation, id)
-                        .is_some_and(|(head, _)| head.actor_id == store.actor_id)
-                };
-                // A confirmed Save notice leaves its command last. A later
-                // unrelated turn cannot borrow this draft's editor boundary.
-                let after_save = last.role == Role::User
-                    && last.id == crate::writer::stage(last.exchange, "composer-user")
-                    && last
-                        .text
-                        .as_deref()
-                        .is_some_and(crate::writer::is_reviewed_save_command)
-                    && observation.evidence_procedure == INSTALLED_SAVED_DRAFT;
                 ensure!(
-                    saved.turn.revision_id == revision
-                        && saved.request.is_some()
-                        && local(saved.written.id)
-                        && local(last.id)
-                        && last.sequence.checked_add(1) == Some(root.next_sequence)
-                        && (last == &saved.written || after_save),
-                    "Displayed Writer draft or last turn changed"
+                    local(last.id) && last.sequence.checked_add(1) == Some(root.next_sequence),
+                    "Writer feedback no longer belongs to the current turn"
                 );
+                match display {
+                    WriterDisplay::Notice(revision) => {
+                        ensure!(
+                            !SAVE
+                                && observation.evidence_procedure == INSTALLED_SAVED_DRAFT
+                                && p.current_reference(Namespace::Conversation, last.id)?
+                                    .revision_id
+                                    == revision
+                                && ((last.role == Role::User
+                                    && last.id
+                                        == crate::writer::stage(last.exchange, "composer-user")
+                                    && last.outcome == Outcome::Interpreted)
+                                    || (last.role == Role::Assistant
+                                        && last.mode == Mode::Writer
+                                        && last.outcome == Outcome::Failed)),
+                            "Writer notice does not match its original turn"
+                        );
+                    }
+                    WriterDisplay::Draft(revision) => {
+                        let saved = draft.as_ref().context("Displayed Writer draft absent")?;
+                        // A confirmed Save notice leaves its command last. A later
+                        // unrelated turn cannot borrow this draft's editor boundary.
+                        let after_save = last.role == Role::User
+                            && last.id == crate::writer::stage(last.exchange, "composer-user")
+                            && last
+                                .text
+                                .as_deref()
+                                .is_some_and(crate::writer::is_reviewed_save_command)
+                            && observation.evidence_procedure == INSTALLED_SAVED_DRAFT;
+                        ensure!(
+                            saved.turn.revision_id == revision
+                                && saved.request.is_some()
+                                && local(saved.written.id)
+                                && (last == &saved.written || after_save),
+                            "Displayed Writer draft or last turn changed"
+                        );
+                    }
+                }
             }
-            draft
+            if retain_draft {
+                // A saved Reader answer can stand above the retained Writer
+                // draft. Keep its exact source and revision for refinement.
+                draft.filter(|saved| {
+                    saved.can_refine && saved.request.is_some() && local(saved.written.id)
+                })
+            } else {
+                draft
+            }
         } else if let Submission::NativeSuccessor(active) = submission {
-            // A replacement keeps the same reviewed draft in Reader context.
+            // A replacement keeps the same draft in Reader context.
             active.draft.clone()
         } else {
             None
@@ -679,7 +785,12 @@ fn commit<const SAVE: bool>(
                 match submission {
                     Submission::Stock => "selected-typed-reader-v1",
                     Submission::Native => "selected-native-typed-reader-v1",
-                    Submission::DisplayedWriter(_) => "selected-native-reader-after-writer-v1",
+                    Submission::DisplayedWriter(WriterDisplay::Draft(_)) => {
+                        "selected-native-reader-after-writer-v1"
+                    }
+                    Submission::DisplayedWriter(WriterDisplay::Notice(_)) => {
+                        "selected-native-reader-after-notice-v1"
+                    }
                     Submission::NativeSuccessor(_) => "selected-native-typed-reader-successor-v1",
                 }
             },
@@ -841,23 +952,33 @@ fn reviewed_draft(
         return Ok(None);
     };
     let source = p.current_reference(Namespace::Source, *source_id)?;
-    let (owner, source_document, about) = match p.exact_reference(&source)? {
-        Record::NormalizedText(s) => (s.conversation, s.document.document, None),
+    let (owner, source_document, about, can_refine) = match p.exact_reference(&source)? {
+        Record::NormalizedText(s) => (s.conversation, s.document.document, None, true),
         Record::RegionSource(s) => (
             s.conversation,
             s.normalized.document.document,
             Some(s.about.clone()),
+            true,
         ),
-        Record::ArchivedNormalizedSource(s) => (s.conversation, s.document, None),
+        Record::ArchivedNormalizedSource(s) => (s.conversation, s.document, None, false),
         _ => return Ok(None),
     };
     if owner != turn.conversation || source_document != document {
         return Ok(None);
     }
-    let request = match p.head(
-        Namespace::Conversation,
-        crate::writer::stage(turn.exchange, "user"),
-    ) {
+    let composer = crate::writer::stage(turn.exchange, "composer-user");
+    let preparation = selected_writer::typed_preparation_operation(turn.exchange);
+    let author = match p.head(Namespace::Conversation, Ledger::receipt_id(preparation)) {
+        Some((_, Some(Record::Receipt(receipt))))
+            if receipt.acknowledgment.operation == preparation
+                && receipt.acknowledgment.conversation == owner
+                && receipt.acknowledgment.records.contains(&composer) =>
+        {
+            composer
+        }
+        _ => crate::writer::stage(turn.exchange, "user"),
+    };
+    let request = match p.head(Namespace::Conversation, author) {
         Some((_, Some(Record::Turn(user))))
             if user.conversation == owner
                 && user.exchange == turn.exchange
@@ -877,6 +998,7 @@ fn reviewed_draft(
         written: turn.clone(),
         request,
         about,
+        can_refine,
     }))
 }
 
