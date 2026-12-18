@@ -220,11 +220,13 @@ sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
 
 Staging checks the candidate against the current Buddy revision and the archive
 against the pinned SHA256
-`c6e2d0dbe611aaf09b9091126e3d3f58986f7e84f948fadb674c8737fa73f80d`.
-This [SDK build](https://github.com/s116821/ReMarkableOpenSDK/commit/cb417c8c087668ee42423ebafa842b8e9e0b0232)
-adds the focused draft protocol. When an initial
-observation fails, check the `Buddy editor refused` line in `stderr.log`
-before investigating insertion or model delivery.
+`2c22a4ef2f042947762b6144f6701184bb49e3b2c1e66552989bfc945175d88a`.
+This [editor build](https://github.com/s116821/ReMarkableOpenSDK/commit/c29a97e5f5cab822d80ea3d6be41bcfc082be49d)
+uses the QML library facade to look up the open document on 3.29 and
+retains the focused draft protocol. If the first observation fails, check
+the `Buddy editor refused` line in `stderr.log`. A `library-facade` refusal
+means the editor could not verify the facade or its readiness. The request
+has not yet reached page insertion or model delivery.
 
 The preview accepts an optional Return mapping for the ordinary local service.
 Set `REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in that service's environment
