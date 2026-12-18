@@ -10,6 +10,10 @@ use crate::{
     workflow::resident_output::{StockAppendSource, StockNotebookObservation},
 };
 use anyhow::{ensure, Context, Result};
+use nix::{
+    errno::Errno,
+    sys::inotify::{AddWatchFlags as Event, InitFlags, Inotify, InotifyEvent, WatchDescriptor},
+};
 use remarkable_open_sdk::{
     native_adapter::ReaderFacts, navigation::LogicalDirection, PageKey, Uuid as SdkUuid,
 };
@@ -190,6 +194,98 @@ pub(crate) struct Notebook {
     root: PathBuf,
     settings: PathBuf,
     usage: NotebookUse,
+}
+
+/// Completed saves can prompt a fresh visit check. They carry no page identity.
+pub(crate) struct VisitEvents {
+    events: Inotify,
+    settings: WatchDescriptor,
+    settings_name: std::ffi::OsString,
+    documents: WatchDescriptor,
+}
+
+impl VisitEvents {
+    pub(crate) fn new(notebook: &Notebook) -> Result<Self> {
+        let events = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
+        let mask = Event::IN_ONLYDIR
+            | Event::IN_DONT_FOLLOW
+            | Event::IN_CLOSE_WRITE
+            | Event::IN_MOVED_TO
+            | Event::IN_DELETE_SELF
+            | Event::IN_MOVE_SELF;
+        let settings = events.add_watch(
+            notebook
+                .settings
+                .parent()
+                .context("Reader settings directory unavailable")?,
+            mask,
+        )?;
+        let documents = events.add_watch(&notebook.root, mask)?;
+        let settings_name = notebook
+            .settings
+            .file_name()
+            .context("Reader settings name unavailable")?;
+        Ok(Self {
+            events,
+            settings,
+            settings_name: settings_name.to_owned(),
+            documents,
+        })
+    }
+
+    pub(crate) fn changed(&self) -> Result<bool> {
+        drain_saves(&self.events, |event| {
+            event.name.as_deref().is_some_and(|name| {
+                !event.mask.contains(Event::IN_ISDIR)
+                    && ((event.wd == self.settings && name == self.settings_name.as_os_str())
+                        || (event.wd == self.documents
+                            && matches!(
+                                Path::new(name)
+                                    .extension()
+                                    .and_then(std::ffi::OsStr::to_str),
+                                Some("content" | "metadata")
+                            )))
+            })
+        })
+    }
+}
+
+/// Drain one bounded batch, including any removal or loss after a matching save.
+pub(crate) fn drain_saves(
+    events: &Inotify,
+    relevant: impl Fn(&InotifyEvent) -> bool,
+) -> Result<bool> {
+    let mut saved = false;
+    // Each nonblocking read is bounded by nix's inotify buffer.
+    for _ in 0..8 {
+        let batch = match events.read_events() {
+            Ok(batch) => batch,
+            Err(Errno::EAGAIN) => return Ok(saved),
+            Err(error) => return Err(error.into()),
+        };
+        for event in batch {
+            ensure!(
+                !event.mask.intersects(
+                    Event::IN_Q_OVERFLOW
+                        | Event::IN_IGNORED
+                        | Event::IN_DELETE_SELF
+                        | Event::IN_MOVE_SELF
+                        | Event::IN_UNMOUNT
+                ),
+                "Reader save event continuity lost"
+            );
+            if relevant(&event) {
+                ensure!(
+                    event
+                        .mask
+                        .intersects(Event::IN_CLOSE_WRITE | Event::IN_MOVED_TO),
+                    "Reader save scene was removed"
+                );
+                saved = true;
+            }
+        }
+    }
+    anyhow::bail!("Reader save event traffic exceeded readback bound")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -930,10 +1026,13 @@ mod tests {
             let source = Uuid::new_v4();
             let successor = Uuid::new_v4();
             let notebook = Notebook::fixture(root.clone());
+            let visits = VisitEvents::new(&notebook)?;
+            assert!(!visits.changed()?);
             fs::write(
                 &notebook.settings,
                 format!("[General]\nLastOpen=@ByteArray({document})\n"),
             )?;
+            assert!(visits.changed()?);
             let meta = root.join(format!("{document}.metadata"));
             let content = root.join(format!("{document}.content"));
             let active = |selected| {
@@ -948,8 +1047,14 @@ mod tests {
                     }
                 })
             };
-            fs::write(&content, serde_json::to_vec(&active(source))?)?;
+            let temp = root.join("pending");
+            fs::write(&temp, serde_json::to_vec(&active(source))?)?;
+            assert!(!visits.changed()?);
+            fs::rename(&temp, &content)?;
+            assert!(visits.changed()?);
             fs::write(&meta, br#"{"type":"DocumentType","lastOpenedPage":0}"#)?;
+            assert!(visits.changed()?);
+            assert!(!visits.changed()?);
             let mut reads = Vec::new();
             let selected = notebook.saved_selection_with("17:2".into(), |path, limit| {
                 reads.push(path.to_owned());

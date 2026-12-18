@@ -2338,38 +2338,9 @@ pub(in crate::workflow) mod saved_reader {
         }
 
         fn read_events(&self) -> Result<bool> {
-            let mut saved = false;
-            // Each read is nonblocking and bounded by nix's inotify buffer.
-            // Refuse a burst we cannot fully classify during an idle pulse.
-            for _ in 0..8 {
-                let events = match self.events.read_events() {
-                    Ok(events) => events,
-                    Err(Errno::EAGAIN) => return Ok(saved),
-                    Err(error) => return Err(error.into()),
-                };
-                for event in events {
-                    ensure!(
-                        !event.mask.intersects(
-                            Event::IN_Q_OVERFLOW
-                                | Event::IN_IGNORED
-                                | Event::IN_DELETE_SELF
-                                | Event::IN_MOVE_SELF
-                                | Event::IN_UNMOUNT
-                        ),
-                        "Reader save event continuity lost"
-                    );
-                    if event.name.as_deref() == self.path.file_name() {
-                        ensure!(
-                            event
-                                .mask
-                                .intersects(Event::IN_CLOSE_WRITE | Event::IN_MOVED_TO),
-                            "Reader save scene was removed"
-                        );
-                        saved = true;
-                    }
-                }
-            }
-            anyhow::bail!("Reader save event traffic exceeded readback bound")
+            crate::device::stock_reader::drain_saves(&self.events, |event| {
+                event.name.as_deref() == self.path.file_name()
+            })
         }
 
         pub(in crate::workflow) fn ready(&mut self) -> Result<bool> {

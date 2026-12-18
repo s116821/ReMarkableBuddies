@@ -3,7 +3,12 @@
 //! or starting another gesture drops the subscription without touching text.
 use super::{operation, runtime_fingerprint, ResidentSourceOwner, ServiceHealth, Session};
 use crate::{
-    device::{request_input::RequestInput, touch::TriggerCorner},
+    conversation::Ledger,
+    device::{
+        request_input::RequestInput,
+        stock_reader::{Notebook, VisitEvents},
+        touch::TriggerCorner,
+    },
     storage::Uuid,
     workflow::{orchestrator::stock_reader::StockTypedBaseline, Workflow},
 };
@@ -16,6 +21,8 @@ use remarkable_open_sdk::{
 #[derive(Default)]
 pub(super) struct DraftInput {
     corner: Option<TriggerCorner>,
+    visits: Option<VisitEvents>,
+    visit_pending: bool,
     baseline: Option<StockTypedBaseline>,
     waiting: bool,
     offer: Option<Offer>,
@@ -47,6 +54,11 @@ impl DraftInput {
                 == include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256").trim()
         {
             self.corner = Some(corner);
+            self.visit_pending = true;
+            self.visits = Notebook::installed()
+                .and_then(|book| VisitEvents::new(&book))
+                .inspect_err(|err| log::warn!("Editor visit notifications unavailable: {err}"))
+                .ok();
         }
     }
 
@@ -56,6 +68,24 @@ impl DraftInput {
 
     pub(super) fn stage(&mut self, baseline: Option<StockTypedBaseline>) {
         self.baseline = baseline;
+    }
+}
+
+impl StockTypedBaseline {
+    pub(super) fn subscription(&self) -> Result<DraftBinding> {
+        let (before, after) = self.draft_boundary()?;
+        let source = self.observation();
+        let key = |id: Uuid| NativeId::parse(&id.to_string()).context("Invalid editor page ID");
+        Ok(DraftBinding {
+            page: PageKey {
+                document: key(source.document)?,
+                page: key(source.page)?,
+            },
+            key_combination: 0x0100_0004, // Qt::Key_Return without modifiers
+            commit: "\n".into(),
+            before,
+            after,
+        })
     }
 }
 
@@ -79,24 +109,43 @@ impl ResidentSourceOwner {
         self.editor.waiting = false;
     }
 
+    fn check_visit(&mut self) {
+        // A navigation signal can precede the old subscription's refusal.
+        // Coalesce it until the editor and the previous save have both settled.
+        if let Some(events) = &self.editor.visits {
+            match events.changed() {
+                Ok(changed) => self.editor.visit_pending |= changed,
+                Err(err) => {
+                    log::warn!("Editor visit notifications ended: {err}");
+                    self.editor.visits = None;
+                }
+            }
+        }
+        if !self.editor.visit_pending
+            || self.editor.baseline.is_some()
+            || self.reader_save.is_some()
+        {
+            return;
+        }
+        let Some(identity) = self.native_reply_identity() else {
+            return;
+        };
+        self.editor.visit_pending = false;
+        let ledger = Ledger::new(self.store.clone());
+        // My files, an ordinary notebook, or an incomplete save has no
+        // recoverable listener. Wait for a new event, never retry on a timer.
+        if let Ok(Some((armed, _))) = StockTypedBaseline::selected_native(&ledger, &identity) {
+            self.editor.stage(Some(armed));
+        }
+    }
+
     fn poll_editor(&mut self, health: &mut ServiceHealth) -> Result<bool> {
+        self.check_visit();
         let Some(armed) = self.editor.baseline.as_ref() else {
             return Ok(false);
         };
         if !self.editor.waiting {
-            let (before, after) = armed.draft_boundary()?;
-            let source = armed.observation();
-            let key = |id: Uuid| NativeId::parse(&id.to_string()).context("Invalid editor page ID");
-            let binding = DraftBinding {
-                page: PageKey {
-                    document: key(source.document)?,
-                    page: key(source.page)?,
-                },
-                key_combination: 0x0100_0004, // Qt::Key_Return without modifiers
-                commit: "\n".into(),
-                before,
-                after,
-            };
+            let binding = armed.subscription()?;
             self.editor.waiting = true;
             self.editor_session()?
                 .with_editor(health, true, |client, deadline, progress| {
