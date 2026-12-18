@@ -2433,22 +2433,23 @@ impl<M: LLMEngine> Orchestrator<M> {
                 continue;
             }
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            if let Some(offer) = self.workflow.take_editor_offer() {
+            if let Some(mut offer) = self.workflow.take_editor_offer() {
                 let Some(local) = dispatch.as_deref_mut() else {
                     self.workflow.finish_editor_offer(None);
                     continue;
                 };
-                let draft = offer.draft;
-                let delivery = self.submit_live_typed_followup(
-                    local,
-                    crate::storage::Uuid::from_bytes(*draft.0.as_bytes()),
-                    offer.armed,
-                    offer.text,
-                    offer.input,
-                    |workflow, input, conversation, _, _| {
-                        workflow.clear_editor_draft(input, conversation, draft)
-                    },
-                );
+                // A successor is already durable. Consume it only after the
+                // superseded provider call has unwound and joined its worker.
+                let delivery = loop {
+                    let result = self.submit_live_typed_followup(local, offer);
+                    if self.workflow.runtime_failed() {
+                        break result;
+                    }
+                    match self.workflow.take_editor_offer() {
+                        Some(next) => offer = next,
+                        None => break result,
+                    }
+                };
                 match delivery {
                     Ok((_, next)) => self.workflow.finish_editor_offer(next),
                     Err(error) => {

@@ -90,6 +90,21 @@ impl StockTypedBaseline {
             && saved.visit == current.visit
     }
 
+    pub(in crate::workflow) fn retain_live(
+        &self,
+        ledger: &Ledger,
+        operation: Uuid,
+        text: &str,
+    ) -> Result<SubmittedUser> {
+        ensure!(!operation.is_nil(), "Live Submit operation is absent");
+        let binding = self.current_native_binding(ledger)?;
+        crate::workflow::resident_client::require_draft_available(
+            ledger.store(),
+            binding.receipt().conversation,
+        )?;
+        Self::retain_draft(ledger, &binding, operation, self.observation(), text)
+    }
+
     fn retain_draft(
         ledger: &Ledger,
         binding: &HistoricalPageAssociation,
@@ -271,25 +286,18 @@ impl<M: LLMEngine> Orchestrator<M> {
     pub(in crate::workflow) fn submit_live_typed_followup(
         &mut self,
         dispatch: &mut Dispatch<'_>,
-        operation: Uuid,
-        armed: StockTypedBaseline,
-        text: String,
-        input: RequestInput,
-        clear_if_current: impl FnOnce(
-            &mut Workflow,
-            &mut RequestInput,
-            Uuid,
-            &SourceObservation,
-            &str,
-        ) -> Result<()>,
+        offer: crate::workflow::resident_source::editor::Offer,
     ) -> Result<(TypedReplyDelivery, Option<StockTypedBaseline>)> {
+        let draft = offer.draft;
         self.deliver_native_typed_followup(
             dispatch,
-            operation,
-            armed.observation(),
-            input,
-            Some((&armed, text)),
-            clear_if_current,
+            Uuid::from_bytes(*draft.0.as_bytes()),
+            offer.armed.observation(),
+            offer.input,
+            Some((&offer.armed, offer.text, offer.retained)),
+            |workflow, input, conversation, _, _| {
+                workflow.clear_editor_draft(input, conversation, draft)
+            },
         )
     }
 
@@ -299,7 +307,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         operation: Uuid,
         expected: &SourceObservation,
         input: RequestInput,
-        live: Option<(&StockTypedBaseline, String)>,
+        live: Option<(&StockTypedBaseline, String, Option<SubmittedUser>)>,
         clear_if_current: impl FnOnce(
             &mut Workflow,
             &mut RequestInput,
@@ -321,26 +329,14 @@ impl<M: LLMEngine> Orchestrator<M> {
             input,
             |workflow, input, identity, keyboard| {
                 let editor = format!("{}:{}", identity.pid, identity.start_ticks);
-                let selected = notebook.select_in(&editor)?;
-                ensure!(
-                    selected.document() == expected.document
-                        && selected.page() == expected.page
-                        && selected.visit == expected.visit,
-                    "Submitted native page changed"
-                );
+                let selected = StockTypedBaseline::submitted_page(&notebook, identity, expected)?;
                 input.require_quiet()?;
-                let (submitted, cleared, scene) = if let Some((armed, text)) = live {
-                    ensure!(!operation.is_nil(), "Live Submit operation is absent");
-                    let binding = armed.current_native_binding(&self.ledger)?;
-                    let conversation = binding.receipt().conversation;
-                    crate::workflow::resident_client::require_draft_available(self.ledger.store(), conversation)?;
-                    let submitted = StockTypedBaseline::retain_draft(
-                        &self.ledger,
-                        &binding,
-                        operation,
-                        expected,
-                        &text,
-                    )?;
+                let (submitted, cleared, scene) = if let Some((armed, text, retained)) = live {
+                    let submitted = match retained {
+                        Some(turn) => turn,
+                        None => armed.retain_live(&self.ledger, operation, &text)?,
+                    };
+                    let conversation = submitted.turn().conversation;
                     let confirm_clear = || -> Result<_> {
                         submitted.check_current(&self.ledger)?;
                         input.require_quiet()?;
@@ -359,8 +355,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                             progress()?;
                             let (cleared, scene) = draft_scene(identity, &selected.facts)?;
                             ensure!(
-                                armed.matches_visit(binding.binding_revision(), &cleared)
-                                    && cleared.capability_revision == expected.capability_revision,
+                                crate::workflow::conversation_dispatch::same_page_visit(expected, &cleared),
                                 "Editor visit changed after clearing the draft"
                             );
                             if let Some(watch) = &mut watch {
@@ -647,6 +642,7 @@ struct StockTypedPage<'a> {
     output: Option<StockWrite>,
     prefix: String,
     readback: TypedReadback,
+    question: Option<native_text::NativeText>,
 }
 
 enum TypedReadback {
@@ -840,6 +836,7 @@ impl<'a> StockTypedPage<'a> {
             output: None,
             prefix: String::new(),
             readback: TypedReadback::None,
+            question: None,
         })
     }
 
@@ -1094,8 +1091,13 @@ impl<'a> StockTypedPage<'a> {
             guard()?;
             saved
         };
-        self.readback =
-            TypedReadback::after_save(&self.visit, edit.action, &selected, &seal, saved_page)?;
+        if edit.action == EditAction::PresentUser && matches!(self.visit, TypedVisit::Native { .. })
+        {
+            self.question = Some(saved_page);
+        } else {
+            self.readback =
+                TypedReadback::after_save(&self.visit, edit.action, &selected, &seal, saved_page)?;
+        }
         self.state.content = edit.expected.clone();
         self.state.seal = seal;
         self.prefix = expected;
@@ -1197,6 +1199,35 @@ impl PageBackend for StockTypedPage<'_> {
 }
 
 impl SubmittedReaderPage for StockTypedPage<'_> {
+    fn observe_answer_progress(
+        &mut self,
+        ledger: &Ledger,
+        binding: &HistoricalPageAssociation,
+    ) -> Result<SourceObservation> {
+        let current = self.observe_source()?;
+        if matches!(self.visit, TypedVisit::Native { .. }) {
+            let question = self
+                .question
+                .take()
+                .filter(|_| self.state.matches_source(&current))
+                .map(|page| StockTypedBaseline {
+                    observation: current.clone(),
+                    binding_revision: binding.binding_revision(),
+                    root_revision: Some(binding.root_revision()),
+                    page,
+                });
+            self.workflow
+                .next_editor_message(ledger, &self.notebook, question)?;
+        }
+        Ok(current)
+    }
+
+    fn finish_answer_progress(&mut self) {
+        if matches!(self.visit, TypedVisit::Native { .. }) {
+            self.workflow.end_next_message_wait();
+        }
+    }
+
     fn observe_typed_answer(&mut self, evidence: &CompletionEvidence) -> Result<SourceObservation> {
         ensure!(
             matches!(&self.readback, TypedReadback::Answer(_, original, _)

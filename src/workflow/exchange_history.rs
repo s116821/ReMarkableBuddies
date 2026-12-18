@@ -143,6 +143,18 @@ pub trait PageBackend {
 pub trait SubmittedReaderPage: PageBackend {
     fn observe_source(&mut self) -> Result<SourceObservation>;
 
+    /// Only model progress may accept a subsequent Submit. Rendering also
+    /// observes the page, sometimes while holding the store's write lock.
+    fn observe_answer_progress(
+        &mut self,
+        _ledger: &Ledger,
+        _binding: &crate::conversation::HistoricalPageAssociation,
+    ) -> Result<SourceObservation> {
+        self.observe_source()
+    }
+
+    fn finish_answer_progress(&mut self) {}
+
     /// Recheck the observation used to settle a completed typed answer.
     fn observe_typed_answer(
         &mut self,

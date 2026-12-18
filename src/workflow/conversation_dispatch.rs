@@ -559,6 +559,11 @@ impl<'a> Dispatch<'a> {
             Ok(answer) => answer,
             Err(error) => {
                 let refusal = error.downcast_ref::<AnswerRefusal>();
+                // A new committed submission already owns the conversation.
+                // The old user message stays in history without a failure turn.
+                if refusal == Some(&AnswerRefusal::ProgressFailed) {
+                    submission.check_current(ledger)?;
+                }
                 let (outcome, reason) =
                     if refusal == Some(&AnswerRefusal::ProgressFailed) || progress().is_err() {
                         (Outcome::Canceled, AttemptReason::Canceled)
@@ -1197,7 +1202,7 @@ impl OutputPage {
     }
 }
 
-fn same_page_visit(before: &SourceObservation, after: &SourceObservation) -> bool {
+pub(super) fn same_page_visit(before: &SourceObservation, after: &SourceObservation) -> bool {
     before.document == after.document
         && before.page == after.page
         && before.session == after.session

@@ -191,7 +191,7 @@ impl Dispatch<'_> {
             );
         }
 
-        let received = match self.receive_reader(
+        let received = self.receive_reader(
             ledger,
             engine,
             super::ReaderInput::Submitted {
@@ -200,8 +200,10 @@ impl Dispatch<'_> {
             },
             None,
             &scope,
-            &mut || page.observe_source(),
-        ) {
+            &mut || page.observe_answer_progress(ledger, &binding),
+        );
+        page.finish_answer_progress();
+        let received = match received {
             Ok(super::ReceivedReply::Reader(output)) => Ok(*output),
             Ok(super::ReceivedReply::Draft(writer)) => {
                 let super::RoutedDraft {

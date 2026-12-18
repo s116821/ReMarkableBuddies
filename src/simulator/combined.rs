@@ -3193,13 +3193,14 @@ fn typed_writer_refines_the_latest_archived_notebook_draft_after_reopen() -> Res
 #[test]
 fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<()> {
     use super::exchange_history::{seed, ModeledPage};
-    use crate::conversation::CompletionEvidence;
+    use crate::conversation::{CompletionEvidence, HistoricalPageAssociation, SubmittedUser};
     use crate::workflow::conversation_dispatch::TypedReplyDelivery;
     use crate::workflow::exchange_history::{
         project, Content, Edit, EditAction, Effect, PageBackend, PageState, PresentationReceipt,
         SubmittedReaderPage, TypedPageEdit,
     };
     use anyhow::Context as _;
+    use std::{cell::Cell, rc::Rc};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Departure {
@@ -3207,6 +3208,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         WrongNotebookSave,
         BeforeAnswer,
         UnknownWrite,
+        SamePageSubmit,
     }
 
     struct SwitchedNotebook {
@@ -3215,6 +3217,9 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         original_save: Option<CompletionEvidence>,
         departure: Departure,
         departed: bool,
+        submit_ready: Rc<Cell<bool>>,
+        next: Option<SubmittedUser>,
+        progress_finished: usize,
     }
 
     impl PageBackend for SwitchedNotebook {
@@ -3276,6 +3281,29 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             self.original.observe_source()
         }
 
+        fn observe_answer_progress(
+            &mut self,
+            ledger: &Ledger,
+            binding: &HistoricalPageAssociation,
+        ) -> Result<SourceObservation> {
+            let current = self.observe_source()?;
+            if self.submit_ready.take() {
+                assert!(!self.departed);
+                let content = &self.original.state.content;
+                assert_eq!(content.exchanges[0].turns.len(), 1);
+                assert_eq!(content.exchanges[0].turns[0].text, "24 / 6");
+                let request = scope(ledger, binding.receipt().conversation, &current)?;
+                let next = submit_typed_question(ledger, &request, "double that")?;
+                assert!(self.next.replace(next).is_none());
+                anyhow::bail!("the editor committed the next question");
+            }
+            Ok(current)
+        }
+
+        fn finish_answer_progress(&mut self) {
+            self.progress_finished += 1;
+        }
+
         fn observe_typed_answer(
             &mut self,
             evidence: &CompletionEvidence,
@@ -3311,11 +3339,10 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             TypedPageEdit::Pending(Box::new(move || {
                 if let Effect::VerifiedPair { evidence, .. } = &mut effect {
                     assert_eq!(edit.action, EditAction::PresentAnswer);
-                    // Switch foreground after the answer has finished sending.
                     evidence.observation.evidence_procedure =
                         crate::conversation::STOCK_SUBMITTED_READBACK.into();
                     self.original_save = Some((**evidence).clone());
-                    self.departed = true;
+                    self.departed = self.departure != Departure::SamePageSubmit;
                 }
                 effect
             }))
@@ -3327,10 +3354,12 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         Departure::WrongNotebookSave,
         Departure::BeforeAnswer,
         Departure::UnknownWrite,
+        Departure::SamePageSubmit,
     ] {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
-        let (conversation, owner, ..) = seed(&ledger, 1)?;
+        let same_page_submit = departure == Departure::SamePageSubmit;
+        let (conversation, owner, ..) = seed(&ledger, usize::from(!same_page_submit))?;
         let history = project(&ledger, conversation, &owner, "draft still open")?.exchanges;
         let original = PageState {
             owner: owner.clone(),
@@ -3363,20 +3392,80 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             original_save: None,
             departure,
             departed: false,
+            submit_ready: Rc::new(Cell::new(false)),
+            next: None,
+            progress_finished: 0,
         };
         let source = page.observe_source()?;
         let request = scope(&ledger, conversation, &source)?;
-        let submitted = submit_typed_question(&ledger, &request, "What comes next?")?;
+        let question = if same_page_submit {
+            "24 / 6"
+        } else {
+            "What comes next?"
+        };
+        let submitted = submit_typed_question(&ledger, &request, question)?;
         let exchange = submitted.turn().exchange;
         let answer = "Try the next page.";
         let mut model = Model {
-            replies: [answer.to_owned()].into(),
+            replies: if same_page_submit {
+                ["LATE".into(), "8".into()].into()
+            } else {
+                [answer.to_owned()].into()
+            },
+            after_execute: if same_page_submit {
+                let ready = page.submit_ready.clone();
+                Some(Box::new(move || {
+                    // Publish the editor event just before the late answer returns.
+                    ready.set(true);
+                    Ok(())
+                }))
+            } else {
+                None
+            },
             ..Default::default()
         };
         let config = Config::default();
         let mut dispatch = Dispatch::local(&config, &ledger)?;
         let result =
             dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
+        if same_page_submit {
+            assert!(result.is_err());
+            assert_eq!(page.progress_finished, 1);
+            assert_eq!(
+                page.original.calls, 1,
+                "only the first question was written"
+            );
+            assert!(page.original.state.content.status.is_empty());
+            let next = page.next.take().context("second Submit was not retained")?;
+            let second_user = next.turn().id;
+            let second_revision = next.turn_revision();
+            let source = page.observe_source()?;
+            assert_eq!(
+                dispatch.answer_typed_followup(&ledger, &mut model, next, source, &mut page)?,
+                TypedReplyDelivery::Confirmed
+            );
+            assert_eq!(page.progress_finished, 2);
+            assert_eq!(page.original.calls, 3);
+            assert_eq!(model.seen.len(), 2);
+            let payload: Value = serde_json::from_str(&model.seen[1].0[1])?;
+            assert_eq!(payload["request"], "double that");
+            assert_eq!(payload["history"][0]["text"], "24 / 6");
+            let content = &page.original.state.content;
+            let [new, old] = content.exchanges.as_slice() else {
+                anyhow::bail!("expected only the two submitted exchanges");
+            };
+            assert_eq!(new.turns.len(), 2);
+            assert_eq!(
+                (new.turns[0].id, new.turns[0].revision),
+                (second_user, second_revision)
+            );
+            assert_eq!(new.turns[1].text, "8");
+            assert_eq!(old.id, exchange);
+            assert_eq!(old.turns.len(), 1);
+            assert_eq!(content.unrelated, "original ink");
+            assert!(content.status.is_empty());
+            continue;
+        }
         let answer_keys = matches!(
             departure,
             Departure::AfterAnswer | Departure::WrongNotebookSave
