@@ -981,6 +981,7 @@ impl DeviceBackend for RealDevice {
             blank_start,
             timestamp_release && blank_start,
             history,
+            stock_blank_start.is_some(),
             progress,
         )
     }

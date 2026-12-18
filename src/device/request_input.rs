@@ -65,7 +65,14 @@ impl RequestInput {
         timestamp_release: bool,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ReleasedReaderInput> {
-        Self::wait_released(corner, blank_start, timestamp_release, false, progress)
+        Self::wait_released(
+            corner,
+            blank_start,
+            timestamp_release,
+            false,
+            false,
+            progress,
+        )
     }
 
     pub(crate) fn wait_released(
@@ -73,6 +80,7 @@ impl RequestInput {
         blank_start: bool,
         timestamp_release: bool,
         history: bool,
+        log_corner_holds: bool,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ReleasedReaderInput> {
         Self::wait_for_gesture_with(
@@ -81,7 +89,13 @@ impl RequestInput {
             timestamp_release,
             history,
             progress,
-            |clock| InputObserver::open(corner.clone(), None, clock),
+            |clock, idle| {
+                let mut observer = InputObserver::open(corner.clone(), None, clock)?;
+                if idle && log_corner_holds {
+                    observer.enable_corner_hold_logging();
+                }
+                Ok(observer)
+            },
             || std::thread::sleep(INPUT_POLL_INTERVAL),
         )
     }
@@ -92,12 +106,12 @@ impl RequestInput {
         timestamp_release: bool,
         history: bool,
         progress: &mut dyn FnMut() -> Result<()>,
-        mut open: impl FnMut(bool) -> Result<InputObserver>,
+        mut open: impl FnMut(bool, bool) -> Result<InputObserver>,
         mut pace: impl FnMut(),
     ) -> Result<ReleasedReaderInput> {
         let mut use_clock = timestamp_release;
         loop {
-            let mut input = open(use_clock)?;
+            let mut input = open(use_clock, true)?;
             if blank_start {
                 input.enable_blank_start();
             }
@@ -106,7 +120,7 @@ impl RequestInput {
                 corner.clone(),
                 history,
                 progress,
-                || open(false),
+                || open(false, false),
                 &mut pace,
             );
             if !use_clock || !input.lost_initial_clock_frame() {
