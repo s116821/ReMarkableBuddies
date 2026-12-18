@@ -49,6 +49,24 @@ pub(super) fn return_question_position(
 }
 
 impl StockTypedBaseline {
+    pub(in crate::workflow) fn selected_native(
+        ledger: &Ledger,
+        identity: &remarkable_open_sdk::native_adapter::RuntimeIdentity,
+    ) -> Result<Option<(Self, Vec<u8>)>> {
+        let editor = format!("{}:{}", identity.pid, identity.start_ticks);
+        let selected = Notebook::installed()?
+            .for_typed_reply()
+            .select_in(&editor)?;
+        Self::reopen_native(ledger, selected.document(), selected.page(), || {
+            let (current, scene) = draft_scene(identity, &selected.facts)?;
+            ensure!(
+                current.visit == selected.visit,
+                "Native draft visit changed"
+            );
+            Ok((current, scene))
+        })
+    }
+
     pub(in crate::workflow) fn observation(&self) -> &SourceObservation {
         &self.observation
     }
@@ -221,18 +239,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         let Some(identity) = owner.native_reply_identity() else {
             return Ok(None);
         };
-        let editor = format!("{}:{}", identity.pid, identity.start_ticks);
-        let selected = Notebook::installed()?
-            .for_typed_reply()
-            .select_in(&editor)?;
-        StockTypedBaseline::native_draft(&self.ledger, selected.document(), selected.page(), || {
-            let (current, scene) = draft_scene(&identity, &selected.facts)?;
-            ensure!(
-                current.visit == selected.visit,
-                "Native draft visit changed"
-            );
-            Ok((current, scene))
-        })
+        let Some((armed, scene)) = StockTypedBaseline::selected_native(&self.ledger, &identity)?
+        else {
+            return Ok(None);
+        };
+        armed.saved_draft(&scene)
     }
 
     /// Receive one deliberate editor Submit. The editor must compare the

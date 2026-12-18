@@ -231,9 +231,12 @@ has not yet reached page insertion or model delivery.
 The preview accepts an optional Return mapping for the ordinary local service.
 Set `REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in that service's environment
 only for an explicit keyboard trial. Leaving it unset preserves ordinary Return
-behavior. The application arms the selected conversation after a verified answer
-save. A Return key or newline input-method commit at the end of a new draft can
-then submit that draft. A save or page turn alone never sends a question.
+behavior. The application listens on the selected conversation after a verified
+answer save. When Buddy restarts or a notebook reopens, it can restore the
+listener if the saved conversation still matches its local record and the
+editor confirms the selected page. Return or a newline input-method commit
+at the end of a new draft can then submit it. A save or page turn alone
+never sends a question.
 The physical keyboard events and the stock editor field still need confirmation
 on the device. The stable package qualification workflow continues to require
 its separately approved SDK release.

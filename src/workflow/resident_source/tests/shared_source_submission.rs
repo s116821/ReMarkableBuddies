@@ -5971,20 +5971,30 @@ fn check_ordinary_submissions(
                 let mut visit = current.clone();
                 visit.visit = "reopened-editor".into();
                 visit.evidence_procedure = "installed-saved-draft-v1".into();
-                assert!(StockTypedBaseline::native_draft(
+                assert!(StockTypedBaseline::reopen_native(
                     &reopened,
                     visit.document,
                     ConversationId::new_v4(),
                     || panic!("an unbound page must not be read"),
                 )?
                 .is_none());
+                let (resumed, saved) = StockTypedBaseline::reopen_native(
+                    &reopened,
+                    visit.document,
+                    visit.page,
+                    || Ok((visit.clone(), bytes.clone())),
+                )?
+                .context("verified visit was not restored")?;
+                let binding = resumed.subscription()?;
                 assert_eq!(
-                    StockTypedBaseline::native_draft(
-                        &reopened,
-                        visit.document,
-                        visit.page,
-                        || Ok((visit.clone(), bytes.clone())),
-                    )?,
+                    binding.page.document.to_string(),
+                    visit.document.to_string()
+                );
+                assert_eq!(binding.page.page.to_string(), visit.page.to_string());
+                assert_eq!(binding.before + &binding.after, written.borrow().concat());
+                assert_eq!(resumed.observation(), &visit);
+                assert_eq!(
+                    resumed.saved_draft(&saved)?,
                     Some((visit.clone(), UNSENT_READER_DRAFT.to_owned())),
                 );
                 let changed = staged_question_scene(
@@ -5992,7 +6002,7 @@ fn check_ordinary_submissions(
                 );
                 let mut stale = visit.clone();
                 stale.content_revision = Some(crate::storage::digest(&changed));
-                assert!(StockTypedBaseline::native_draft(
+                assert!(StockTypedBaseline::reopen_native(
                     &reopened,
                     stale.document,
                     stale.page,
@@ -6035,6 +6045,13 @@ fn check_ordinary_submissions(
                     },
                 )?;
                 assert_eq!(cleared_scene, original);
+                assert!(StockTypedBaseline::reopen_native(
+                    &reopened,
+                    visit.document,
+                    visit.page,
+                    || Ok((visit.clone(), bytes.clone())),
+                )?
+                .is_none());
                 assert!(StockTypedBaseline::submit_native(
                     &reopened,
                     ConversationId::new_v4(),

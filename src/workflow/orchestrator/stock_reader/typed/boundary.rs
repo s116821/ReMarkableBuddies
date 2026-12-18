@@ -216,12 +216,14 @@ impl StockTypedBaseline {
         Ok(Some(armed))
     }
 
-    pub(in crate::workflow) fn native_draft(
+    /// Only recover a transcript for a bound page. The saved selection can
+    /// suggest a subscription, but the editor must check the live selection.
+    pub(in crate::workflow) fn reopen_native(
         ledger: &Ledger,
         document: Uuid,
         page: Uuid,
         read: impl FnOnce() -> Result<(SourceObservation, Vec<u8>)>,
-    ) -> Result<Option<(SourceObservation, String)>> {
+    ) -> Result<Option<(Self, Vec<u8>)>> {
         let Some(binding) = stock_binding(ledger, document, page)?
             .filter(|binding| binding.receipt().evidence_origin == "installed-native-guarded-v1")
         else {
@@ -235,9 +237,16 @@ impl StockTypedBaseline {
         let Some(baseline) = Self::for_visit(None, ledger, &binding, &current, &scene)? else {
             return Ok(None);
         };
-        Ok(baseline
-            .draft(binding.binding_revision(), &current, &scene)?
-            .map(|text| (current, text)))
+        Ok(Some((baseline.into_owned(), scene)))
+    }
+
+    pub(in crate::workflow) fn saved_draft(
+        self,
+        scene: &[u8],
+    ) -> Result<Option<(SourceObservation, String)>> {
+        Ok(self
+            .draft(self.binding_revision, &self.observation, scene)?
+            .map(|text| (self.observation, text)))
     }
 
     pub(in crate::workflow::orchestrator::stock_reader) fn for_visit<'a>(
