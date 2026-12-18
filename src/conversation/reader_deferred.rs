@@ -42,6 +42,40 @@ pub(crate) enum ReaderReadback {
 }
 
 impl Ledger {
+    /// Only a matching target record proves the first line is a separate
+    /// source label. A literal answer can also begin with "About: ".
+    pub(crate) fn installed_answer_body<'a>(
+        &self,
+        conversation: Uuid,
+        question: Uuid,
+        text: &'a str,
+    ) -> Result<&'a str> {
+        let Some(record) = self
+            .store
+            .value(Namespace::Conversation, target::TargetUse::id(question))?
+        else {
+            return Ok(text);
+        };
+        let Record::TargetUse(used) = Self::decode(&record)? else {
+            bail!("Invalid answer source record");
+        };
+        ensure!(
+            used.conversation == conversation && used.turn == question,
+            "Source label belongs to a different exchange"
+        );
+        let Some(hash) = used.inline_body_sha256.as_deref() else {
+            return Ok(text);
+        };
+        ensure!(
+            crate::storage::digest(text.as_bytes()) == hash,
+            "Source answer changed"
+        );
+        let label = used.about.as_deref().context("Source label missing")?;
+        text.strip_prefix(label)
+            .and_then(|s| s.strip_prefix('\n'))
+            .context("Source label differs")
+    }
+
     /// Recover only a local Reader answer whose verified question is still on this page.
     pub(crate) fn unwritten_reader_reply(
         &self,
@@ -185,10 +219,16 @@ impl Ledger {
             }
         }
         let revision = saved.revision_id;
+        let stored = draft.text.as_deref().context("Saved answer has no text")?;
+        let display = if installed && !composer {
+            self.installed_answer_body(bound.conversation, question.id, stored)?
+        } else {
+            stored
+        };
         Ok(Some(UnwrittenReaderReply {
             handwritten: !composer,
             question: question.text.context("Saved question has no text")?,
-            answer: draft.text.clone().context("Saved answer has no text")?,
+            answer: display.to_owned(),
             draft,
             root: binding.root_revision(),
             revision,

@@ -20,6 +20,8 @@ pub enum InputProgress {
 pub(crate) enum ResidentGesture {
     Reader,
     BlankStart,
+    Undo,
+    Redo,
 }
 
 /// A genuine resident gesture release plus overlapping request input ownership.
@@ -63,10 +65,21 @@ impl RequestInput {
         timestamp_release: bool,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<ReleasedReaderInput> {
+        Self::wait_released(corner, blank_start, timestamp_release, false, progress)
+    }
+
+    pub(crate) fn wait_released(
+        corner: TriggerCorner,
+        blank_start: bool,
+        timestamp_release: bool,
+        history: bool,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ReleasedReaderInput> {
         Self::wait_for_gesture_with(
             corner.clone(),
             blank_start,
             timestamp_release,
+            history,
             progress,
             |clock| InputObserver::open(corner.clone(), None, clock),
             || std::thread::sleep(INPUT_POLL_INTERVAL),
@@ -77,6 +90,7 @@ impl RequestInput {
         corner: TriggerCorner,
         blank_start: bool,
         timestamp_release: bool,
+        history: bool,
         progress: &mut dyn FnMut() -> Result<()>,
         mut open: impl FnMut(bool) -> Result<InputObserver>,
         mut pace: impl FnMut(),
@@ -90,6 +104,7 @@ impl RequestInput {
             let result = Self::wait_released_with(
                 &mut input,
                 corner.clone(),
+                history,
                 progress,
                 || open(false),
                 &mut pace,
@@ -105,6 +120,7 @@ impl RequestInput {
     fn wait_released_with(
         prior: &mut InputObserver,
         corner: TriggerCorner,
+        history: bool,
         progress: &mut dyn FnMut() -> Result<()>,
         mut fresh: impl FnMut() -> Result<InputObserver>,
         mut pace: impl FnMut(),
@@ -112,11 +128,21 @@ impl RequestInput {
         loop {
             progress()?;
             let events = prior.poll_request()?;
-            if let Some(event) = events
-                .iter()
-                .copied()
-                .find(|event| matches!(event, Interaction::Reader | Interaction::BlankStart))
-            {
+            let primary = events.iter().copied().find_map(|event| match event {
+                Interaction::Reader => Some((event, ResidentGesture::Reader)),
+                Interaction::BlankStart => Some((event, ResidentGesture::BlankStart)),
+                _ => None,
+            });
+            let gesture = primary.or_else(|| match events.as_slice() {
+                [Interaction::Undo] if history && prior.quiescent() => {
+                    Some((Interaction::Undo, ResidentGesture::Undo))
+                }
+                [Interaction::Redo] if history && prior.quiescent() => {
+                    Some((Interaction::Redo, ResidentGesture::Redo))
+                }
+                _ => None,
+            });
+            if let Some((event, gesture)) = gesture {
                 let released_at = Instant::now();
                 let released_boot_second = prior.reader_release_second();
                 progress()?;
@@ -125,23 +151,23 @@ impl RequestInput {
                     "Resident trigger lacks a quiet complete release"
                 );
                 let mut next = fresh()?;
-                ensure!(
-                    prior.poll_request()?.is_empty() && prior.quiescent(),
-                    "Input changed during resident release handoff"
-                );
-                ensure!(
-                    next.poll_request()?.is_empty() && next.quiescent(),
-                    "New resident input observer not quiet"
-                );
+                let prior_quiet = prior.poll_request()?.is_empty() && prior.quiescent();
+                let history_gesture =
+                    matches!(gesture, ResidentGesture::Undo | ResidentGesture::Redo);
+                if history_gesture && !prior_quiet {
+                    continue;
+                }
+                ensure!(prior_quiet, "Input changed during resident release handoff");
+                let next_quiet = next.poll_request()?.is_empty() && next.quiescent();
+                if history_gesture && !next_quiet {
+                    continue;
+                }
+                ensure!(next_quiet, "New resident input observer not quiet");
                 progress()?;
                 return Ok(ReleasedReaderInput {
                     released_at,
                     released_boot_second,
-                    gesture: if event == Interaction::BlankStart {
-                        ResidentGesture::BlankStart
-                    } else {
-                        ResidentGesture::Reader
-                    },
+                    gesture,
                     input: Self {
                         observer: next,
                         corner,
@@ -394,6 +420,7 @@ mod tests {
             let result = RequestInput::wait_released_with(
                 &mut prior,
                 TriggerCorner::LowerRight,
+                false,
                 &mut || {
                     ensure!(!end_of_gesture.get(), "gesture ended without a request");
                     Ok(())
@@ -618,6 +645,7 @@ mod tests {
             let result = RequestInput::wait_released_with(
                 &mut prior,
                 TriggerCorner::LowerLeft,
+                false,
                 &mut || {
                     polls.set(polls.get() + 1);
                     ensure!(polls.get() < 20, "bounded fixture idle");
@@ -642,6 +670,52 @@ mod tests {
                 assert!(result.is_err(), "{fault}");
             }
         }
+
+        for (event, gesture) in [
+            (Interaction::Undo, ResidentGesture::Undo),
+            (Interaction::Redo, ResidentGesture::Redo),
+        ] {
+            for (history, mixed, interrupted) in [
+                (false, false, false),
+                (true, true, false),
+                (true, false, true),
+                (true, false, false),
+            ] {
+                let mut events = vec![event];
+                if mixed {
+                    events.push(Interaction::Invalidated);
+                }
+                let mut prior = InputObserver::scripted(vec![Ok(events), quiet(), quiet()]);
+                let idle_polls = Cell::new(0);
+                let result = RequestInput::wait_released_with(
+                    &mut prior,
+                    TriggerCorner::LowerLeft,
+                    history,
+                    &mut || {
+                        ensure!(idle_polls.get() == 0, "No history gesture accepted");
+                        Ok(())
+                    },
+                    || {
+                        Ok(InputObserver::scripted(vec![
+                            if interrupted {
+                                Ok(vec![Interaction::Invalidated])
+                            } else {
+                                quiet()
+                            },
+                            quiet(),
+                        ]))
+                    },
+                    || idle_polls.set(idle_polls.get() + 1),
+                );
+                if history && !mixed && !interrupted {
+                    let mut released = result.unwrap();
+                    assert_eq!(released.gesture, gesture);
+                    assert_eq!(released.input.poll().unwrap(), InputProgress::Quiet);
+                } else {
+                    assert!(result.is_err());
+                }
+            }
+        }
     }
     #[test]
     fn resident_release_refuses_seeded_and_dropped_raw_input() {
@@ -661,6 +735,7 @@ mod tests {
             assert!(RequestInput::wait_released_with(
                 &mut prior,
                 TriggerCorner::LowerLeft,
+                false,
                 &mut || {
                     polls += 1;
                     ensure!(polls < 10, "bounded raw input fixture");

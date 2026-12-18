@@ -1027,15 +1027,15 @@ impl Workflow {
     ) -> Result<crate::device::request_input::ReleasedReaderInput> {
         self.check_request_progress()?;
         let health = &mut self.service_health;
-        let released = self
-            .device
-            .wait_for_resident_reader(false, Some(true), &mut || {
-                if let Some(health) = health {
-                    health.progress()?;
-                }
-                on_idle();
-                Ok(())
-            })?;
+        let released =
+            self.device
+                .wait_for_resident_reader(false, Some(true), false, &mut || {
+                    if let Some(health) = health {
+                        health.progress()?;
+                    }
+                    on_idle();
+                    Ok(())
+                })?;
         log::info!("Stock Reader hold released");
         Ok(released)
     }
@@ -1075,30 +1075,49 @@ impl Workflow {
             let health = self.service_health.as_mut().expect("selected health owner");
             let owner = self.resident_source.as_mut().unwrap();
             let writer_enabled = config.is_none_or(|settings| settings.admits_writer(false));
-            let released =
-                match self
-                    .device
-                    .wait_for_resident_reader(writer_enabled, None, &mut || {
-                        owner.progress_idle(health)?;
-                        #[cfg(feature = "installed-resident-output")]
-                        if let Some(settings) = config.filter(|settings| {
-                            use conversation_dispatch::RuntimeRoute;
-                            RuntimeRoute::for_config(settings) == RuntimeRoute::OrdinaryLocal
-                        }) {
-                            owner.check_editor(health, settings.reader_enabled())?;
-                        }
-                        Ok(())
-                    }) {
-                    Ok(released) => released,
+            #[cfg(feature = "installed-resident-output")]
+            let history = owner.installed_output_selected()
+                && config.is_some_and(|settings| {
+                    use conversation_dispatch::RuntimeRoute;
+                    RuntimeRoute::for_config(settings) == RuntimeRoute::OrdinaryLocal
+                });
+            #[cfg(not(feature = "installed-resident-output"))]
+            let history = false;
+            let released = match self.device.wait_for_resident_reader(
+                writer_enabled,
+                None,
+                history,
+                &mut || {
+                    owner.progress_idle(health)?;
                     #[cfg(feature = "installed-resident-output")]
-                    Err(error) if error.is::<resident_source::editor::Submitted>() => {
-                        return Ok(true)
+                    if let Some(settings) = config.filter(|settings| {
+                        use conversation_dispatch::RuntimeRoute;
+                        RuntimeRoute::for_config(settings) == RuntimeRoute::OrdinaryLocal
+                    }) {
+                        owner.check_editor(health, settings.reader_enabled())?;
                     }
-                    Err(error) => {
-                        owner.fail_idle(health);
-                        return Err(error);
-                    }
-                };
+                    Ok(())
+                },
+            ) {
+                Ok(released) => released,
+                #[cfg(feature = "installed-resident-output")]
+                Err(error) if error.is::<resident_source::editor::Submitted>() => return Ok(true),
+                Err(error) => {
+                    owner.fail_idle(health);
+                    return Err(error);
+                }
+            };
+            if matches!(
+                released.gesture,
+                crate::device::request_input::ResidentGesture::Undo
+                    | crate::device::request_input::ResidentGesture::Redo
+            ) {
+                #[cfg(feature = "installed-resident-output")]
+                if history {
+                    owner.handle_exchange_history(health, released);
+                }
+                return Ok(false);
+            }
             match owner.admits_release(&released, config) {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),

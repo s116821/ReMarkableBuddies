@@ -1109,8 +1109,8 @@ impl ResidentSourceOwner {
                 )?;
                 if let Some(page) = baseline {
                     use super::orchestrator::stock_reader::StockTypedBaseline;
-                    if self.editor.enabled() {
-                        self.editor.stage(
+                    if self.editor.supports_history() {
+                        self.editor.delivered(
                             StockTypedBaseline::native_arm(
                                 &ledger,
                                 observation.clone(),

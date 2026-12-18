@@ -93,7 +93,7 @@ impl StockTypedBaseline {
         Ok(armed)
     }
 
-    pub(super) fn current_native_binding(
+    pub(in crate::workflow::orchestrator::stock_reader) fn current_native_binding(
         &self,
         ledger: &Ledger,
     ) -> Result<HistoricalPageAssociation> {

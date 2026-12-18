@@ -954,6 +954,7 @@ mod gesture_clock_tests {
             TriggerCorner::LowerRight,
             true,
             true,
+            false,
             &mut || Ok(()),
             |clock| {
                 opened.push(clock);

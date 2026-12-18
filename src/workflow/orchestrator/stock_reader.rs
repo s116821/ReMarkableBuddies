@@ -45,6 +45,7 @@ pub(in crate::workflow) struct StockTypedBaseline {
     page: native_text::NativeText,
 }
 
+pub(in crate::workflow) mod exchange;
 mod replacement;
 pub(crate) mod research;
 pub(in crate::workflow) mod revisit;
@@ -110,6 +111,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     deadline,
                     config.reader_enabled(),
                 ),
+                ResidentGesture::Undo | ResidentGesture::Redo => continue,
             };
             if let Err(err) = result {
                 log::warn!("Stock notebook {role} stopped this request: {err:#}");

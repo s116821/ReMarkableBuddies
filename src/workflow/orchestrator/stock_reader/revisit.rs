@@ -14,9 +14,8 @@ pub(in crate::workflow) struct ReturnedAnswer {
     rendered: SourceObservation,
 }
 
-/// The installed writer stores a literal answer. Its optional source label
-/// belongs to the verified question on the page, even if the answer itself
-/// happens to start with "About: ".
+/// Locate the question's optional source label on the saved page. Never
+/// infer a label by parsing an answer that happens to start with "About: ".
 pub(super) fn question_boundary(
     saved: &native_text::NativeText,
     question: &str,

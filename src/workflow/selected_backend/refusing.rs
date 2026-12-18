@@ -112,6 +112,7 @@ impl DeviceBackend for RefusingBackend {
         &mut self,
         _timestamp_release: bool,
         _stock_blank_start: Option<bool>,
+        _history: bool,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<crate::device::request_input::ReleasedReaderInput> {
         progress()?;
