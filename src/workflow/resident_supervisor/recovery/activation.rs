@@ -756,7 +756,7 @@ impl Session {
     pub(crate) fn source_pulse(&mut self, health: &mut ServiceHealth) -> Result<()> {
         let result = self
             .pending
-            .pulse(self.runtime.identity(), health)
+            .pulse(Some(self.runtime.identity()), health)
             .and_then(|()| self.runtime.pulse());
         if result.is_err() {
             self.pending.exit.fail();
@@ -875,7 +875,7 @@ impl Session {
         let mut pulse = || {
             check_deadline(deadline)?;
             input.require_quiet()?;
-            pending.pulse(&identity, health)
+            pending.pulse(Some(&identity), health)
         };
         runtime.with_connection(deadline, &mut pulse, |client, progress| {
             client.show_pending(operation, page, deadline, progress)
@@ -1001,7 +1001,7 @@ struct ActivationAdmission<'a> {
 impl crate::workflow::resident_runtime::ReadOnlyAdmission for ActivationAdmission<'_> {
     fn pulse(&mut self, deadline: Instant) -> Result<()> {
         check_deadline(deadline)?;
-        self.pending.activation_pulse(self.health)?;
+        self.pending.pulse(None, self.health)?;
         (self.progress)()?;
         check_deadline(deadline)
     }
@@ -1020,7 +1020,7 @@ struct SourceAdmission<'a> {
 impl crate::workflow::resident_runtime::ReadOnlyAdmission for SourceAdmission<'_> {
     fn pulse(&mut self, deadline: Instant) -> Result<()> {
         resident_request::admission(deadline, &mut || self.input.poll(), &mut || {
-            self.pending.pulse(&self.identity, self.health)
+            self.pending.pulse(Some(&self.identity), self.health)
         })
     }
     fn boundary(&mut self, deadline: Instant) -> Result<()> {
@@ -1043,35 +1043,58 @@ impl crate::workflow::resident_runtime::ReadOnlyAdmission for SourceAdmission<'_
 }
 
 impl Pending {
-    fn pulse(&self, identity: &RuntimeIdentity, health: &mut ServiceHealth) -> Result<()> {
-        self.activation_pulse(health)?;
-        let child = GroupBaseline::capture_process(
-            self.installation.profile.vendor().mount(),
-            BUDDY,
-            identity.pid,
-        )?;
-        let parent = self.lease.record().group();
-        ensure!(
-            child.context == parent.context
-                && child.group == parent.group
-                && child.parent.start_ticks == identity.start_ticks,
-            "resident child left admitted Buddy group"
-        );
-        Ok(())
-    }
-    fn activation_pulse(&self, health: &mut ServiceHealth) -> Result<()> {
+    fn pulse(&self, identity: Option<&RuntimeIdentity>, health: &mut ServiceHealth) -> Result<()> {
         self.exit.check(health)?;
         for artifact in &self.installation.artifacts {
             artifact.current()?;
         }
         self.lease.current()?;
-        self.lease.record().group().current_caller()?;
+        let owner = self.lease.record().group();
         ensure!(
-            self.stock_group.observe()? != GroupObservation::Populated,
+            owner.unit() == BUDDY
+                && owner.mount_path == self.installation.profile.vendor().mount()
+                && owner.parent == ProcessIdentity::current()?,
+            "lease caller mismatch"
+        );
+        let child = identity.map(|id| ProcessIdentity {
+            pid: id.pid,
+            start_ticks: id.start_ticks,
+        });
+        // Both live processes belong to the same admitted group. Bracket its
+        // population check with fresh PID, namespace and membership checks.
+        owner.check_member(&owner.parent)?;
+        let membership = child.as_ref().map(|p| owner.check_member(p)).transpose()?;
+        let [buddy, stock] = if let Some(vendor) = &self.vendor {
+            vendor.pins_current()?;
+            let [buddy, stock, companion] = GroupBaseline::observe_groups(
+                [owner, &self.stock_group, vendor.group()],
+                super::super::GroupContext::read,
+            )?;
+            ensure!(
+                companion != GroupObservation::Populated,
+                "original companion group returned"
+            );
+            [buddy, stock]
+        } else {
+            GroupBaseline::observe_groups(
+                [owner, &self.stock_group],
+                super::super::GroupContext::read,
+            )?
+        };
+        ensure!(
+            buddy == GroupObservation::Populated,
+            "caller no longer owns populated group"
+        );
+        ensure!(
+            stock != GroupObservation::Populated,
             "original stock group returned"
         );
-        if let Some(vendor) = &self.vendor {
-            vendor.pulse_stopped()?;
+        owner.check_member(&owner.parent)?;
+        if let Some(child) = child {
+            ensure!(
+                Some(owner.check_member(&child)?) == membership,
+                "resident child membership changed"
+            );
         }
         Ok(())
     }
@@ -1082,21 +1105,13 @@ impl Pending {
         deadline: Instant,
         pulse: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        if let Some(identity) = identity {
-            self.pulse(identity, health)?;
-        } else {
-            self.activation_pulse(health)?;
-        }
+        self.pulse(identity, health)?;
         let mut units = vec![BUDDY, HELPER, STOCK];
         if self.vendor.is_some() {
             units.push("rm-sync.service");
         }
         let mut checked = || {
-            if let Some(identity) = identity {
-                self.pulse(identity, health)?;
-            } else {
-                self.activation_pulse(health)?;
-            }
+            self.pulse(identity, health)?;
             pulse()?;
             check_deadline(deadline)
         };
@@ -1144,11 +1159,7 @@ impl Pending {
                 "original companion returned"
             );
         }
-        if let Some(identity) = identity {
-            self.pulse(identity, health)?;
-        } else {
-            self.activation_pulse(health)?;
-        }
+        self.pulse(identity, health)?;
         check_deadline(deadline)
     }
     fn session_current(

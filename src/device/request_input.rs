@@ -36,7 +36,10 @@ pub struct ReleasedReaderInput {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Interruption {
     ObservedAction,
-    NonquietContact,
+    NonquietContact {
+        pending_frame: bool,
+        committed_contact: bool,
+    },
     InputLost,
 }
 
@@ -44,7 +47,7 @@ impl Interruption {
     fn label(self) -> &'static str {
         match self {
             Self::ObservedAction => "observed-action",
-            Self::NonquietContact => "nonquiet-contact",
+            Self::NonquietContact { .. } => "nonquiet-contact",
             Self::InputLost => "input-loss",
         }
     }
@@ -220,7 +223,7 @@ impl RequestInput {
             }
         };
         ensure!(
-            self.observe_activity(&events, next.quiescent()),
+            self.observe_activity(&events, next.nonquiet_touch_frame()),
             "input changed during owned keyboard handoff"
         );
         self.observer = next;
@@ -246,7 +249,7 @@ impl RequestInput {
                 return Err(error);
             }
         };
-        Ok(self.observe_activity(&events, self.observer.quiescent()))
+        Ok(self.observe_activity(&events, self.observer.nonquiet_touch_frame()))
     }
 
     fn progress_state(&self) -> InputProgress {
@@ -257,22 +260,40 @@ impl RequestInput {
         }
     }
 
-    fn observe_activity(&mut self, events: &[Interaction], quiescent: bool) -> bool {
+    fn observe_activity(
+        &mut self,
+        events: &[Interaction],
+        nonquiet_touch: Option<(bool, bool)>,
+    ) -> bool {
         if !events.is_empty() {
             self.record_interruption(Interruption::ObservedAction);
-        } else if !quiescent {
-            self.record_interruption(Interruption::NonquietContact);
+        } else if let Some((pending_frame, committed_contact)) = nonquiet_touch {
+            self.record_interruption(Interruption::NonquietContact {
+                pending_frame,
+                committed_contact,
+            });
         }
-        events.is_empty() && quiescent
+        events.is_empty() && nonquiet_touch.is_none()
     }
 
     fn record_interruption(&mut self, reason: Interruption) {
         if self.first_interruption.is_none() {
             self.first_interruption = Some(reason);
-            log::info!(
-                "Resident request input interrupted reason={}",
-                reason.label()
-            );
+            if let Interruption::NonquietContact {
+                pending_frame,
+                committed_contact,
+            } = reason
+            {
+                log::info!(
+                    "Resident request input interrupted reason={} pending_frame={pending_frame} committed_contact={committed_contact}",
+                    reason.label()
+                );
+            } else {
+                log::info!(
+                    "Resident request input interrupted reason={}",
+                    reason.label()
+                );
+            }
         }
     }
 
@@ -357,7 +378,7 @@ impl RequestInput {
             let mut fresh = create()?;
             self.poll()?;
             let events = fresh.poll_request()?;
-            self.observe_activity(&events, fresh.quiescent());
+            self.observe_activity(&events, fresh.nonquiet_touch_frame());
             self.observer = fresh;
             Ok(self.progress_state())
         })();
@@ -528,18 +549,25 @@ mod tests {
     }
 
     #[test]
-    fn unfinished_contact_cancels_without_waiting_for_a_gesture() {
-        let mut guard = RequestInput::scripted(vec![]);
-        guard.observer = InputObserver::replay_request(vec![(
-            true,
-            vec![(3, 47, 0), (3, 57, 1), (3, 53, 80), (3, 54, 90)],
-        )]);
-        assert_eq!(guard.poll().unwrap(), InputProgress::Canceled);
-        assert_eq!(guard.poll().unwrap(), InputProgress::Canceled);
-        assert_eq!(
-            guard.first_interruption,
-            Some(Interruption::NonquietContact)
-        );
+    fn touch_contact_cancels_without_waiting_for_a_gesture() {
+        for (suffix, pending_frame, committed_contact) in [
+            (vec![], true, false),
+            (vec![(0, 0, 0)], false, true),
+            (vec![(0, 0, 0), (3, 57, -1)], true, true),
+        ] {
+            let mut frame = vec![(3, 47, 0), (3, 57, 1), (3, 53, 80), (3, 54, 90)];
+            frame.extend(suffix);
+            let mut guard = RequestInput::replay(vec![(true, frame)]);
+            assert_eq!(guard.poll().unwrap(), InputProgress::Canceled);
+            assert_eq!(guard.poll().unwrap(), InputProgress::Canceled);
+            assert_eq!(
+                guard.first_interruption,
+                Some(Interruption::NonquietContact {
+                    pending_frame,
+                    committed_contact,
+                })
+            );
+        }
     }
 
     #[test]

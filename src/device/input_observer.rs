@@ -222,6 +222,19 @@ impl InputObserver {
         self.owned_pen.is_none() && self.owned_touch.is_none() && self.quiescent_state()
     }
 
+    /// After a successful request poll, report whether a touch frame is pending
+    /// and whether the last complete frame contains a contact.
+    pub(super) fn nonquiet_touch_frame(&self) -> Option<(bool, bool)> {
+        (!self.quiescent()).then(|| {
+            (
+                !self.frames.ready_for_timer(),
+                self.frames
+                    .contacts()
+                    .is_some_and(|contacts| !contacts.is_empty()),
+            )
+        })
+    }
+
     fn quiescent_state(&self) -> bool {
         !self.lost
             && !self.initial_input

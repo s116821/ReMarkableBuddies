@@ -1033,6 +1033,7 @@ impl ResidentSourceOwner {
                 }
             }
         } else if self.reconnect {
+            let _timing = crate::measurement::Span::new("resident.source_reconnect");
             let end = deadline.min(Instant::now() + Duration::from_secs(30));
             let result = self.session.as_mut().unwrap().reconnect(health, input, end);
             if let Err(error) = result {
@@ -1490,13 +1491,16 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         let editor_order = session.supports_editor_order();
         let input = self.input.as_mut().unwrap();
-        let observed = session.request(
-            health,
-            input,
-            observation,
-            Request::Observe,
-            deadline.min(Instant::now() + Duration::from_secs(10)),
-        );
+        let observed = {
+            let _timing = crate::measurement::Span::new("resident.source_observe");
+            session.request(
+                health,
+                input,
+                observation,
+                Request::Observe,
+                deadline.min(Instant::now() + Duration::from_secs(10)),
+            )
+        };
         let facts = match observed {
             Ok(Reply::Observed(facts)) => facts,
             Ok(other) => {
@@ -1565,13 +1569,16 @@ impl ResidentSourceOwner {
         before(deadline)?;
         let session = self.session.as_mut().context("Resident Session absent")?;
         let input = self.input.as_mut().unwrap();
-        let reply = session.request(
-            health,
-            input,
-            capture,
-            Request::CaptureSource(facts.clone()),
-            deadline.min(Instant::now() + Duration::from_secs(10)),
-        );
+        let reply = {
+            let _timing = crate::measurement::Span::new("resident.source_pixels");
+            session.request(
+                health,
+                input,
+                capture,
+                Request::CaptureSource(facts.clone()),
+                deadline.min(Instant::now() + Duration::from_secs(10)),
+            )
+        };
         // End only this socket/request. Native Session/child remains owned.
         session.finish();
         self.reconnect = true;
