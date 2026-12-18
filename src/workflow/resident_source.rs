@@ -109,6 +109,25 @@ trait SourceSession {
     fn editor(&mut self) -> Option<&mut Session> {
         None
     }
+    #[cfg(feature = "installed-resident-output")]
+    fn show_pending(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: remarkable_open_sdk::PageKey,
+        input: &mut RequestInput,
+        request_deadline: Instant,
+    ) -> Option<Result<()>> {
+        if !editor::matches_preview(&self.identity()) {
+            return None;
+        }
+        Some(self.editor()?.offer_reader_progress(
+            health,
+            input,
+            operation(),
+            page,
+            request_deadline,
+        ))
+    }
     fn identity(&self) -> RuntimeIdentity {
         self.runtime().identity().clone()
     }
@@ -346,6 +365,7 @@ struct OpenedOutput {
     association: crate::conversation::HistoricalPageAssociation,
     initial_display: bool,
     title_pending: bool,
+    pending_label: bool,
     request_deadline: Instant,
     render_started: bool,
     answer_retained: bool,
@@ -1044,7 +1064,11 @@ impl ResidentSourceOwner {
         if let Some(input) = &mut self.input {
             match input.poll() {
                 Ok(InputProgress::Quiet) => {}
-                Ok(InputProgress::Canceled) => self.foreground_interrupted = true,
+                Ok(InputProgress::Canceled) => {
+                    self.foreground_interrupted = true;
+                    #[cfg(feature = "installed-resident-output")]
+                    self.clear_reader_progress();
+                }
                 Err(error) => {
                     self.fatal = true;
                     health.poison();
@@ -2662,6 +2686,7 @@ impl ResidentSourceOwner {
             association: *binding,
             initial_display,
             title_pending: stage_title,
+            pending_label: false,
             // Source delivery consumes the acquisition deadline before the model runs.
             request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
@@ -2744,6 +2769,57 @@ impl ResidentSourceOwner {
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn selected_foreground_interrupted(&self) -> bool {
         self.foreground_interrupted && !self.canceled && !self.fatal
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn show_reader_progress(&mut self, health: &mut ServiceHealth) {
+        if self.canceled()
+            || self.fatal
+            || self.reconnect
+            || self.displayed_reader_question().is_none()
+        {
+            return;
+        }
+        let (Some(opened), Some(session), Some(input)) =
+            (&mut self.opened_output, &mut self.session, &mut self.input)
+        else {
+            return;
+        };
+        let Some(result) = session.show_pending(
+            health,
+            opened.placement.target.page(),
+            input,
+            opened.request_deadline,
+        ) else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                opened.pending_label = true;
+                log::debug!("Reader progress offered to the conversation editor");
+            }
+            Err(_) => {
+                // A lost label has no document effect to reconcile.
+                // Never use that peer for the actual answer.
+                session.finish();
+                self.reconnect = true;
+                log::debug!("Reader progress unavailable");
+            }
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn clear_reader_progress(&mut self) {
+        if let Some(opened) = &mut self.opened_output {
+            if std::mem::take(&mut opened.pending_label) {
+                // Disconnect also removes the visual. A slow response can outlive
+                // the editor's idle socket, so re-admit the answer on a fresh peer.
+                if let Some(session) = &mut self.session {
+                    session.finish();
+                }
+                self.reconnect = true;
+            }
+        }
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -4223,6 +4299,31 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         fn supports_editor_order(&self) -> bool {
             self.events.borrow().contains(&"long Reader editor")
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn show_pending(
+            &mut self,
+            _health: &mut ServiceHealth,
+            page: remarkable_open_sdk::PageKey,
+            _input: &mut RequestInput,
+            _request_deadline: Instant,
+        ) -> Option<Result<()>> {
+            let mut events = self.events.borrow_mut();
+            if !events.contains(&"progress available") {
+                return None;
+            }
+            let (selected, _) = self._fixture.opened_page_probe();
+            let selected = std::fs::read_to_string(selected).unwrap();
+            assert_eq!(page.page, Uuid::parse(&selected).unwrap());
+            events.push("progress requested");
+            // A display peer can close during a long answer.
+            self.runtime.retire_connection();
+            Some(if events.contains(&"progress refused") {
+                Err(anyhow::anyhow!("progress unavailable"))
+            } else {
+                Ok(())
+            })
         }
 
         #[cfg(feature = "installed-resident-output")]

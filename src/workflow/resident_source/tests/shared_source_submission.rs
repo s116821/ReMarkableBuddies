@@ -4252,6 +4252,12 @@ fn check_ordinary_submissions(
         {
             events.borrow_mut().push("long Reader editor");
         }
+        if let Some(timing) = title_save {
+            events.borrow_mut().push("progress available");
+            if timing == TitleSave::NoWatch {
+                events.borrow_mut().push("progress refused");
+            }
+        }
         if stock_assigned == Some(StockOpening::Occupied) {
             let root = ordinary_source_fixture
                 .as_ref()
@@ -4703,6 +4709,18 @@ fn check_ordinary_submissions(
         if let Some(timing) = title_save {
             let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
             let writes = written.borrow();
+            assert_eq!(
+                events
+                    .borrow()
+                    .iter()
+                    .filter(|event| **event == "progress requested")
+                    .count(),
+                usize::from(matches!(
+                    timing,
+                    TitleSave::BeforeAnswer | TitleSave::NoWatch
+                )),
+                "only the displayed question can offer progress, once"
+            );
             if timing != TitleSave::PartialInput {
                 assert!(writes.first().unwrap().starts_with(&heading));
                 assert_eq!(writes.concat().matches(&heading).count(), 1);
