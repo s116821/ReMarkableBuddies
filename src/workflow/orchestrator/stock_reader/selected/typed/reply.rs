@@ -10,6 +10,8 @@ use crate::{
 };
 use remarkable_open_sdk::{native_adapter::RuntimeIdentity, OperationId};
 
+mod reviewed;
+
 impl Workflow {
     /// Called on a verified clear event for an explicit shared Reader Submit.
     /// A stale observation leaves the submission pending for the correct event.
@@ -50,7 +52,7 @@ impl Workflow {
 
     /// Retain the editor's exact offer in the selected conversation before
     /// acknowledging its clear. Only a verified save can arm another wait.
-    pub(in crate::workflow) fn submit_selected_native_reader(
+    pub(in crate::workflow) fn submit_selected_native_message(
         &mut self,
         config_path: &Path,
         conversation: Uuid,
@@ -71,6 +73,9 @@ impl Workflow {
             let mut replacement = None;
             let reply = self.with_native_reply_input(expected, input, |workflow, input, identity, keyboard| {
                 let editor = SharedEditor { config_path, conversation, notebook: &notebook, identity };
+                if retained.is_none() && armed.writer_revision.is_some() && crate::writer::is_reviewed_save_command(&text) {
+                    return editor.save(workflow, input, keyboard, &armed, draft, &text);
+                }
                 let (scope, opened, current) = match retained.take() {
                     Some(scope) => {
                         // The old worker has joined. Do not commit the next question twice.
@@ -184,6 +189,19 @@ impl SharedEditor<'_> {
         }
     }
 
+    fn user(&self, draft: OperationId, text: &str) -> Result<Turn> {
+        let operation = Uuid::from_bytes(*draft.0.as_bytes());
+        let mut user = turn(
+            self.conversation,
+            operation,
+            Role::User,
+            Outcome::Interpreted,
+            Some(text.to_owned()),
+        )?;
+        user.id = crate::writer::stage(operation, "composer-user");
+        Ok(user)
+    }
+
     fn retain(
         &self,
         workflow: &Workflow,
@@ -194,27 +212,22 @@ impl SharedEditor<'_> {
         active: Option<(&SelectedSubmittedReader, &SelectionToken)>,
     ) -> Result<(SharedStockReader, Selection, SourceObservation)> {
         use crate::conversation::selected_reviewed_save::{
-            submit_native_reader, submit_native_successor,
+            submit_native_after_writer, submit_native_reader, submit_native_successor,
         };
 
         let expected = armed.observation();
         let (reader, policy, token) = workflow.shared_composer(self.config_path)?;
         let binding = bound_page(&reader, &token, self.conversation, expected)?;
         let (opened, current) = self.checked_edit(&binding, input, armed, text)?;
-        let operation = Uuid::from_bytes(*draft.0.as_bytes());
-        let mut user = turn(
-            self.conversation,
-            operation,
-            Role::User,
-            Outcome::Interpreted,
-            Some(text.to_owned()),
-        )?;
-        user.id = crate::writer::stage(operation, "composer-user");
-        let submitted = match active {
-            Some(prior) => {
+        let user = self.user(draft, text)?;
+        let submitted = match (active, armed.writer_revision) {
+            (Some(prior), _) => {
                 submit_native_successor(&reader, &policy, &binding, expected, user, text, prior)?
             }
-            None => submit_native_reader(&reader, &policy, &binding, expected, user, text)?,
+            (None, Some(revision)) => submit_native_after_writer(
+                &reader, &policy, &binding, expected, user, text, revision,
+            )?,
+            (None, None) => submit_native_reader(&reader, &policy, &binding, expected, user, text)?,
         };
         let scope = SharedStockReader {
             reader,

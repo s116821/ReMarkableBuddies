@@ -2794,9 +2794,19 @@ impl Ledger {
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
     ) -> Result<Vec<Turn>> {
-        ensure!(budget.max_turns > 0, "empty recent context budget");
         let unconfirmed = include_unconfirmed.then(|| unconfirmed_reader_turns(records, binding));
-        let purpose = ContextPurpose::BoundReader(binding, unconfirmed.as_ref());
+        let purpose = ContextPurpose::BoundReader(binding, unconfirmed.as_ref(), None);
+        Self::recent_context_turns(records, purpose, budget, token_count)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn recent_context_turns(
+        records: &[Record],
+        purpose: ContextPurpose<'_>,
+        budget: &ContextBudget,
+        token_count: impl Fn(&[Turn]) -> Result<usize>,
+    ) -> Result<Vec<Turn>> {
+        ensure!(budget.max_turns > 0, "empty recent context budget");
         let selection = {
             let mut recent = records.iter().rev().filter_map(|record| match record {
                 Record::Turn(turn) if purpose.admits(turn) => Some(turn.sequence),
@@ -2838,7 +2848,7 @@ impl Ledger {
             .map(|binding| unconfirmed_reader_turns(&records, binding.receipt()))
             .unwrap_or_default();
         let purpose = binding.map_or(ContextPurpose::Model, |page| {
-            ContextPurpose::BoundReader(page.receipt(), Some(&unconfirmed_outputs))
+            ContextPurpose::BoundReader(page.receipt(), Some(&unconfirmed_outputs), None)
         });
         if !binding.is_some_and(HistoricalPageAssociation::uses_bound_followup_source) {
             return self.context_with_sources(records, selection, budget, token_count, purpose);
@@ -3270,7 +3280,11 @@ fn unconfirmed_reader_turns(records: &[Record], binding: &BindingReceipt) -> BTr
 #[derive(Clone, Copy)]
 enum ContextPurpose<'a> {
     Model,
-    BoundReader(&'a BindingReceipt, Option<&'a BTreeSet<Uuid>>),
+    BoundReader(
+        &'a BindingReceipt,
+        Option<&'a BTreeSet<Uuid>>,
+        Option<&'a Turn>,
+    ),
     Presentation,
     Pair(&'a Turn),
 }
@@ -3281,7 +3295,10 @@ impl ContextPurpose<'_> {
             (Outcome::Completed | Outcome::Interpreted | Outcome::Clarification, _) => true,
             (_, Self::Pair(draft)) if turn == draft => true,
             (Outcome::AwaitingPage { .. }, Self::Presentation) => true,
-            (Outcome::AwaitingPage { document, page, .. }, Self::BoundReader(binding, _)) => {
+            (Outcome::Generated, Self::BoundReader(_, _, Some(draft))) if turn == draft => {
+                turn.mode == Mode::Writer && turn.role == Role::Assistant
+            }
+            (Outcome::AwaitingPage { document, page, .. }, Self::BoundReader(binding, _, _)) => {
                 turn.mode == Mode::Reader
                     && turn.role == Role::Assistant
                     && turn.conversation == binding.conversation
@@ -3290,7 +3307,7 @@ impl ContextPurpose<'_> {
             }
             (
                 Outcome::Generated | Outcome::ReconcileRequired,
-                Self::BoundReader(binding, Some(unconfirmed_outputs)),
+                Self::BoundReader(binding, Some(unconfirmed_outputs), _),
             ) => {
                 turn.mode == Mode::Reader
                     && turn.role == Role::Assistant

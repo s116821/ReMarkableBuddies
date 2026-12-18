@@ -233,7 +233,7 @@ fn prewrite(
     }
 }
 
-fn native_observation(
+pub(super) fn native_observation(
     identity: &RuntimeIdentity,
     target: &StockOutputTarget<'_>,
     revision: &str,

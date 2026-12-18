@@ -3474,6 +3474,26 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn render_selected_first_writer(
+        &mut self,
+        health: &mut ServiceHealth,
+        mut page: super::selected_resident_reader::bound::FirstAnswerPage,
+        text: &str,
+        draft: Option<&crate::conversation::SelectedWriterAcknowledgment>,
+        end: Instant,
+        start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<()>,
+    ) -> Result<()> {
+        self.render_selected_first_output_with_writer(
+            health,
+            &mut page,
+            super::resident_output::ResidentOutputText::WriterSourceDraft(text),
+            end,
+            &mut |target| start(target).map(|()| None),
+            draft,
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn render_selected_first_output(
         &mut self,
         health: &mut ServiceHealth,
@@ -3485,6 +3505,23 @@ impl ResidentSourceOwner {
         ) -> Result<
             Option<crate::conversation::selected_reader_output::Pending>,
         >,
+    ) -> Result<()> {
+        self.render_selected_first_output_with_writer(health, page, text, end, start, None)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn render_selected_first_output_with_writer(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: &mut super::selected_resident_reader::bound::FirstAnswerPage,
+        text: super::resident_output::ResidentOutputText<'_>,
+        end: Instant,
+        start: &mut dyn FnMut(
+            &SelectedFirstOutputTarget,
+        ) -> Result<
+            Option<crate::conversation::selected_reader_output::Pending>,
+        >,
+        draft: Option<&crate::conversation::SelectedWriterAcknowledgment>,
     ) -> Result<()> {
         use super::resident_output::{exact, format_answer_after_question, ResidentOutputText};
 
@@ -3633,16 +3670,53 @@ impl ResidentSourceOwner {
             return Ok(());
         }
         if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
+            use super::orchestrator::stock_reader::StockTypedBaseline;
+
             ensure!(
                 pending.is_none(),
                 "Writer draft acquired Reader delivery authority"
             );
-            output.watch.confirm_question(&expected, end, &mut || {
-                admitted_progress(end, || self.progress(health))
-            })?;
+            let confirm_draft = draft.is_some() && self.editor.enabled();
+            let mut progress = || admitted_progress(end, || self.progress(health));
+            let saved = if confirm_draft {
+                output
+                    .watch
+                    .confirm_writer_draft(&expected, end, &mut progress)?
+            } else {
+                output
+                    .watch
+                    .confirm_question(&expected, end, &mut progress)?;
+                None
+            };
             let observed = self.output_observe(health, end)?;
             self.foreground_interrupted |= observed != target;
-            return exact(&observed, &target);
+            exact(&observed, &target)?;
+            if let (Some(draft), Some(save)) = (draft, saved) {
+                let observation = save.observation;
+                ensure!(
+                    observation.document == receipt.observed_document
+                        && observation.page == receipt.observed_page
+                        && observation.session == render_session
+                        && observation.capability_revision == render_profile
+                        && !observation.visit.is_empty()
+                        && observation
+                            .content_revision
+                            .as_deref()
+                            .is_some_and(crate::storage::valid_digest),
+                    "Writer save differs from its render visit"
+                );
+                if let Some(page) = save.baseline {
+                    let armed = StockTypedBaseline::saved_selected_writer(
+                        observation,
+                        binding.binding_revision(),
+                        draft.root.revision_id,
+                        page,
+                        draft.turn.revision_id,
+                    )?;
+                    self.editor.arm_selected(receipt.conversation, Some(armed));
+                }
+            }
+            return Ok(());
         }
         // Feedback stays a failed turn. Only a generated answer has a
         // Pending intent that can become a completed model answer.

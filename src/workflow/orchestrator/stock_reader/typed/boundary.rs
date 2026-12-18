@@ -303,6 +303,7 @@ impl StockTypedBaseline {
             observation,
             binding_revision,
             root_revision: Some(root_revision),
+            writer_revision: None,
             retained_draft: None,
             page,
         };
@@ -517,6 +518,7 @@ impl StockTypedBaseline {
             observation: current.clone(),
             binding_revision: binding.binding_revision(),
             root_revision: Some(binding.root_revision()),
+            writer_revision: None,
             retained_draft,
             page,
         })))

@@ -2844,22 +2844,18 @@ pub(in crate::workflow) mod saved_reader {
             deadline: Instant,
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> Result<()> {
-            loop {
-                progress()?;
-                crate::workflow::resident_request::before(
-                    deadline,
-                    "Reader question save deadline expired",
-                )?;
-                self.scene.drain()?;
-                let snapshot = self.read_scene(SavedText::Exact(expected));
-                if !self.scene.stable()? {
-                    continue;
-                }
-                if snapshot?.is_some() {
-                    return progress();
-                }
-                self.scene.wait_for_save(deadline, progress)?;
-            }
+            self.confirm_exact_scene(expected, deadline, progress)
+                .map(|_| ())
+        }
+
+        fn confirm_writer_draft(
+            &mut self,
+            expected: &str,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Option<ReaderReplySave>> {
+            let (revision, page) = self.confirm_exact_scene(expected, deadline, progress)?;
+            self.saved_reply(revision, page, false).map(Some)
         }
 
         fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
@@ -2878,6 +2874,31 @@ pub(in crate::workflow) mod saved_reader {
     }
 
     impl Watch {
+        fn confirm_exact_scene(
+            &mut self,
+            expected: &str,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<(String, NativeText)> {
+            loop {
+                progress()?;
+                crate::workflow::resident_request::before(
+                    deadline,
+                    "Reader question save deadline expired",
+                )?;
+                self.scene.drain()?;
+                let snapshot = self.read_scene(SavedText::Exact(expected));
+                if !self.scene.stable()? {
+                    continue;
+                }
+                if let Some(saved) = snapshot? {
+                    progress()?;
+                    return Ok(saved);
+                }
+                self.scene.wait_for_save(deadline, progress)?;
+            }
+        }
+
         fn read_saved(&mut self, expected: SavedText<'_>) -> Result<Option<ReaderReplySave>> {
             if !self.scene.ready()? {
                 return Ok(None);
@@ -2895,6 +2916,15 @@ pub(in crate::workflow) mod saved_reader {
                 Err(error) if submitted && error.is::<InexactSave>() => return Ok(None),
                 Err(error) => return Err(error),
             };
+            self.saved_reply(revision, page, submitted).map(Some)
+        }
+
+        fn saved_reply(
+            &self,
+            revision: String,
+            page: NativeText,
+            submitted: bool,
+        ) -> Result<ReaderReplySave> {
             let observation = SourceObservation {
                 document: self.owner.document.parse()?,
                 page: self.owner.page.parse()?,
@@ -2912,10 +2942,10 @@ pub(in crate::workflow) mod saved_reader {
                 }
                 .into(),
             };
-            Ok(Some(ReaderReplySave {
+            Ok(ReaderReplySave {
                 observation,
                 baseline: Some(page),
-            }))
+            })
         }
     }
 

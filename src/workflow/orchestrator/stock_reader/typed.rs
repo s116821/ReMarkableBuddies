@@ -61,9 +61,23 @@ impl StockTypedBaseline {
             observation,
             binding_revision,
             root_revision: Some(root_revision),
+            writer_revision: None,
             retained_draft: None,
             page,
         })
+    }
+
+    pub(in crate::workflow) fn saved_selected_writer(
+        observation: SourceObservation,
+        binding_revision: Uuid,
+        root_revision: Uuid,
+        page: native_text::NativeText,
+        draft_revision: Uuid,
+    ) -> Result<Self> {
+        let mut armed =
+            Self::saved_selected_reply(observation, binding_revision, root_revision, page)?;
+        armed.writer_revision = Some(draft_revision);
+        Ok(armed)
     }
 
     pub(in crate::workflow) fn selected_native(
@@ -807,6 +821,7 @@ impl TypedReadback {
             observation,
             binding_revision,
             root_revision: None,
+            writer_revision: None,
             retained_draft: None,
             page,
         })
@@ -1298,6 +1313,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     observation: current.clone(),
                     binding_revision: binding.binding_revision(),
                     root_revision: Some(binding.root_revision()),
+                    writer_revision: None,
                     retained_draft: None,
                     page,
                 });
