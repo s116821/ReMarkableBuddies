@@ -500,8 +500,11 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     let previous = history.last().unwrap()["text"]
                         .as_str()
                         .context("missing answer")?;
-                    assert_eq!(previous.lines().last(), Some(["4", "8", "16", "32"][index]));
-                    if index == 3 {
+                    assert_eq!(
+                        previous.lines().last(),
+                        Some(["4", "8", "16", "32", "64"][index])
+                    );
+                    if index >= 3 {
                         assert!(history.iter().all(|turn| turn["text"] != "24 / 6"));
                     } else {
                         assert_eq!(history[0]["text"], "24 / 6");
@@ -537,7 +540,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                 Ok(())
             })?;
             if self.submissions >= 3 && matches!(self.answer, Answer::Division) {
-                return Ok(["8", "16", "32", "64"][self.submissions - 3].into());
+                return Ok(["8", "16", "32", "64", "64 × 2 = 128"][self.submissions - 3].into());
             }
             match self.submissions {
                 1 => match self.recognition {
@@ -786,6 +789,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     ("*2", "16"),
                     ("*2", "32"),
                     ("*2", "64"),
+                    ("*2", "64 × 2 = 128"),
                 ]
                 .into_iter()
                 .enumerate()
@@ -818,6 +822,17 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                         })
                         .collect();
                     assert_eq!(new_turns.len(), (index + 1) * 2);
+                    if !exchange.1.is_ascii() {
+                        let notice = crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE;
+                        assert!(scene
+                            .starts_with(&format!("ReMarkableBuddies\n\nQ: *2\n\nA: {notice}\n")));
+                        assert!(!scene.contains(exchange.1));
+                        assert!(new_turns.iter().any(|turn| turn.role == Role::Assistant
+                            && turn.outcome == Outcome::Generated
+                            && turn.text.as_deref() == Some(exchange.1)
+                            && turn.completion.is_none()));
+                        continue;
+                    }
                     assert!(new_turns.iter().any(|turn| turn.role == Role::Assistant
                         && turn.outcome == Outcome::Completed
                         && turn.text.as_deref() == Some(exchange.1)

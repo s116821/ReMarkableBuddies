@@ -131,20 +131,9 @@ impl<'a> Question<'a> {
         token: &SelectionToken,
         generated: &SelectedReaderAcknowledgment,
         native: Option<&RuntimeIdentity>,
-    ) -> Result<(SourceObservation, native_text::NativeText, Uuid)> {
+    ) -> Result<Option<(SourceObservation, native_text::NativeText, Uuid)>> {
         let target = self.target;
         confirm_stock(target.notebook, target.opened, input)?;
-        ensure!(
-            generated.user == *scope.user(),
-            "Shared Reader answer belongs to another submission"
-        );
-        let answer = generated
-            .written
-            .text
-            .as_deref()
-            .context("Typed answer absent")?;
-        let tail = format_answer_after_question(answer);
-        self.output.check_text(&tail)?;
         let current = native
             .map(|identity| native_observation(identity, target, &self.revision))
             .transpose()?;
@@ -164,7 +153,9 @@ impl<'a> Question<'a> {
                 == Some(self.revision.as_str()),
             "Staged shared Reader question changed before the answer"
         );
-        let (pin, pending) = claim_answer(scope, &proof, token, generated)?;
+        let (pin, pending, tail) = claim_answer(scope, &proof, token, generated, |text| {
+            self.output.supports_text(text)
+        })?;
         confirm_stock(target.notebook, target.opened, input)?;
         self.output
             .write(workflow, target, input, &tail, Some(&self.revision))?;
@@ -187,6 +178,10 @@ impl<'a> Question<'a> {
             },
         )?;
         drop(pin);
+        let Some(pending) = pending else {
+            // Only the notice was saved. The full answer still has no display receipt.
+            return Ok(None);
+        };
         let saved = if let Some(identity) = native {
             // The last key has already been released. A new edit can share
             // the save, so keep checking the original visit and input health
@@ -204,7 +199,7 @@ impl<'a> Question<'a> {
             submitted_observation(target.opened, revision)?
         };
         let root_revision = pending.complete_with_root(saved.clone())?;
-        Ok((saved, page, root_revision))
+        Ok(Some((saved, page, root_revision)))
     }
 }
 
@@ -264,12 +259,28 @@ pub(super) fn claim_answer<'a>(
     proof: &SelectedFirstOutputTarget,
     token: &SelectionToken,
     generated: &SelectedReaderAcknowledgment,
+    supports: impl FnOnce(&str) -> bool,
 ) -> Result<(
     SelectedEffectPin<'a>,
-    crate::conversation::selected_reader_output::Pending,
+    Option<crate::conversation::selected_reader_output::Pending>,
+    String,
 )> {
+    ensure!(
+        generated.user == *scope.user(),
+        "Shared Reader answer belongs to another submission"
+    );
+    let answer = generated
+        .written
+        .text
+        .as_deref()
+        .context("Typed answer absent")?;
+    let (tail, notice) = stock_answer_tail(answer, supports);
+    if notice {
+        let pin = pin_stock_feedback(&scope.policy, &scope.reader, token)?;
+        return Ok((pin, None, tail));
+    }
     let operation = Uuid::new_v4();
-    pin_output(scope, token, operation, |store, reads| {
+    let (pin, pending) = pin_output(scope, token, operation, |store, reads| {
         scope.reader.start_installed_reader_output(
             store,
             token,
@@ -279,7 +290,8 @@ pub(super) fn claim_answer<'a>(
             proof,
             reads,
         )
-    })
+    })?;
+    Ok((pin, Some(pending), tail))
 }
 
 fn pin_output<'a, T>(
