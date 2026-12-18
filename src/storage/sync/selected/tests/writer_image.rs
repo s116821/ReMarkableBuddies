@@ -1621,7 +1621,10 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_native_submit_uses_the_saved_answer_and_original_capture() -> Result<()> {
-    check_installed_selected_first_page_using(None, false, false, true)
+    for visit in [NativeSubmitVisit::Current, NativeSubmitVisit::Reopened] {
+        check_installed_selected_first_page_using(None, false, false, Some(visit))?;
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1719,7 +1722,13 @@ fn check_installed_selected_first_page(
     stock_append: bool,
     replace_deleted: bool,
 ) -> Result<()> {
-    check_installed_selected_first_page_using(timing, stock_append, replace_deleted, false)
+    check_installed_selected_first_page_using(timing, stock_append, replace_deleted, None)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+enum NativeSubmitVisit {
+    Current,
+    Reopened,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1727,7 +1736,7 @@ fn check_installed_selected_first_page_using(
     timing: Option<FirstRecognitionTiming>,
     stock_append: bool,
     replace_deleted: bool,
-    native_submit: bool,
+    native_submit: Option<NativeSubmitVisit>,
 ) -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
 
@@ -2458,7 +2467,7 @@ fn check_installed_selected_first_page_using(
             if timing.is_some() {
                 return Ok(());
             }
-            if native_submit {
+            if let Some(visit) = &native_submit {
                 use crate::conversation::{
                     receiving::SourceAssociation, selected_reviewed_save::submit_native_reader,
                     Mode, SelectedBindingInspection, Turn,
@@ -2526,8 +2535,46 @@ fn check_installed_selected_first_page_using(
                     token
                 );
 
-                let submitted = submit(&initial, &completion.observation, "double that")?;
-                let prepared = submitted.context(&reader, &policy, &initial)?;
+                let mut observation = completion.observation.clone();
+                let candidate = match visit {
+                    NativeSubmitVisit::Current => *initial,
+                    NativeSubmitVisit::Reopened => {
+                        observation.visit = Uuid::new_v4().to_string();
+                        observation.evidence_procedure = "installed-saved-draft-v1".into();
+                        observation.order_revision = None;
+                        let order = [source, target];
+                        let mut wrong_scene = observation.clone();
+                        wrong_scene.content_revision = Some(digest(b"different saved transcript"));
+                        let mut wrong_session = observation.clone();
+                        wrong_session.session = Uuid::new_v4().to_string();
+                        assert!(reader
+                            .reopened_native_answer(&wrong_scene, &order)?
+                            .is_none());
+                        assert!(reader
+                            .reopened_native_answer(&wrong_session, &order)?
+                            .is_none());
+                        assert!(reader
+                            .reopened_native_answer(
+                                &observation,
+                                &[source, Uuid::new_v4(), target]
+                            )?
+                            .is_none());
+                        let reopened = reader
+                            .reopened_native_answer(&observation, &order)?
+                            .context("unchanged answer did not reopen on the fresh visit")?;
+                        assert_eq!(&reopened, initial.as_ref());
+                        assert!(submit(&reopened, &wrong_scene, "double that").is_err());
+                        assert!(submit(&reopened, &wrong_session, "double that").is_err());
+                        reopened
+                    }
+                };
+                assert_eq!(
+                    store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
+                    token
+                );
+                let submitted = submit(&candidate, &observation, "double that")?;
+                assert_eq!(submitted.visit(), &observation);
+                let prepared = submitted.context(&reader, &policy, &candidate)?;
                 assert_eq!(prepared.context.request(), submitted.user());
                 assert_eq!(
                     prepared.context.history(),
@@ -2559,9 +2606,9 @@ fn check_installed_selected_first_page_using(
                     .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;
                 assert_eq!(actual, expected);
                 assert!(prepared.images.associations.len() >= capture.images.len());
-                assert!(submit(&initial, &completion.observation, "double again").is_err());
+                assert!(submit(&candidate, &observation, "double again").is_err());
                 let current = bound(submitted.token())?;
-                assert!(submit(&current, &completion.observation, "double again").is_err());
+                assert!(submit(&current, &observation, "double again").is_err());
                 assert_eq!(
                     store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
                     *submitted.token()

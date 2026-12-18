@@ -3,7 +3,7 @@
 //! or starting another gesture drops the subscription without touching text.
 use super::{operation, runtime_fingerprint, ResidentSourceOwner, ServiceHealth, Session};
 use crate::{
-    conversation::{Ledger, SourceObservation, SubmittedUser},
+    conversation::{Ledger, SelectedAdmission, SourceObservation, SubmittedUser},
     device::{
         request_input::RequestInput,
         stock_reader::{Notebook, Selection, VisitEvents},
@@ -45,8 +45,9 @@ pub(super) struct DraftInput {
     baseline: Option<StockTypedBaseline>,
     subscription: Option<Subscription>,
     offer: Option<Offer>,
-    // Selected pages have a per-opening renderer rather than a device backend.
-    selected: Option<(Uuid, ReplyKeyboard)>,
+    selected: Option<Uuid>,
+    // A listener may retire while an input observer is still open.
+    pub(super) shared_keyboard: Option<ReplyKeyboard>,
 }
 
 pub(in crate::workflow) struct Offer {
@@ -107,12 +108,32 @@ impl DraftInput {
         self.configure_shortcut(corner, identity);
         if matches_preview(identity) {
             self.history_supported = true;
-            self.visit_pending = true;
-            self.visits = Notebook::installed()
-                .and_then(|book| VisitEvents::new(&book))
-                .inspect_err(|err| log::warn!("Editor visit notifications unavailable: {err}"))
-                .ok();
+            self.watch_visits();
         }
+    }
+
+    pub(super) fn configure_shared(
+        &mut self,
+        corner: TriggerCorner,
+        identity: &RuntimeIdentity,
+    ) -> Result<()> {
+        // Creating or dropping a virtual input device during the gesture
+        // wait invalidates that observer. Share one keyboard across visits.
+        let keyboard = crate::device::keyboard::Keyboard::try_new(false, true)?;
+        self.shared_keyboard = Some(std::rc::Rc::new(std::cell::RefCell::new(keyboard)));
+        self.configure_shortcut(corner, identity);
+        if self.enabled() {
+            self.watch_visits();
+        }
+        Ok(())
+    }
+
+    fn watch_visits(&mut self) {
+        self.visit_pending = true;
+        self.visits = Notebook::installed()
+            .and_then(|book| VisitEvents::new(&book))
+            .inspect_err(|err| log::warn!("Editor visit notifications unavailable: {err}"))
+            .ok();
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -127,20 +148,11 @@ impl DraftInput {
             self.stage(baseline);
         }
     }
-    pub(super) fn arm_selected(
-        &mut self,
-        conversation: Uuid,
-        keyboard: ReplyKeyboard,
-        next: Option<StockTypedBaseline>,
-    ) {
+    pub(super) fn arm_selected(&mut self, conversation: Uuid, next: Option<StockTypedBaseline>) {
         if self.enabled() && next.is_some() {
-            self.selected = Some((conversation, keyboard));
+            self.selected = Some(conversation);
             self.stage(next);
         }
-    }
-
-    pub(super) fn selected_keyboard(&self) -> Option<ReplyKeyboard> {
-        self.selected.as_ref().map(|(_, keyboard)| keyboard.clone())
     }
 
     pub(super) fn supports_history(&self) -> bool {
@@ -315,27 +327,9 @@ impl ResidentSourceOwner {
                 });
             }
         }
-        // A navigation signal can precede the old subscription's refusal.
-        // Coalesce it until the editor and the previous save have both settled.
-        if let Some(events) = &self.editor.visits {
-            match events.changed() {
-                Ok(changed) => self.editor.visit_pending |= changed,
-                Err(err) => {
-                    log::warn!("Editor visit notifications ended: {err}");
-                    self.editor.visits = None;
-                }
-            }
-        }
-        if !self.editor.visit_pending
-            || self.editor.baseline.is_some()
-            || self.reader_save.is_some()
-        {
-            return;
-        }
-        let Some(identity) = self.native_reply_identity() else {
+        let Some(identity) = self.next_visit() else {
             return;
         };
-        self.editor.visit_pending = false;
         let ledger = Ledger::new(self.store.clone());
         // Process only a retained answer on an ordinary idle Reader visit.
         // A subscription is separate and still requires an explicit shortcut.
@@ -492,11 +486,50 @@ impl ResidentSourceOwner {
         })
     }
 
+    pub(in crate::workflow) fn shared_keyboard(&self) -> Result<ReplyKeyboard> {
+        self.editor
+            .shared_keyboard
+            .clone()
+            .context("Shared Reader keyboard absent")
+    }
+
+    fn next_visit(&mut self) -> Option<RuntimeIdentity> {
+        // A navigation signal can precede the old subscription's refusal.
+        // Coalesce it until the editor and the previous save have both settled.
+        if let Some(events) = &self.editor.visits {
+            match events.changed() {
+                Ok(changed) => self.editor.visit_pending |= changed,
+                Err(err) => {
+                    log::warn!("Editor visit notifications ended: {err}");
+                    self.editor.visits = None;
+                }
+            }
+        }
+        if !self.editor.visit_pending
+            || self.editor.baseline.is_some()
+            || self.reader_save.is_some()
+        {
+            return None;
+        }
+        let identity = self.native_reply_identity()?;
+        self.editor.visit_pending = false;
+        Some(identity)
+    }
+
     pub(in crate::workflow) fn check_selected_editor(
         &mut self,
         health: &mut ServiceHealth,
+        reader: Option<&SelectedAdmission>,
     ) -> Result<()> {
-        // Reopening local history cannot supply a shared conversation.
+        if self.editor.enabled() {
+            if let (Some(reader), Some(identity)) = (reader, self.next_visit()) {
+                // My files, ordinary pages and edited transcripts have no
+                // matching shared answer. Keep the gesture listener available.
+                if let Ok(Some((conversation, armed))) = revisit::shared(reader, &identity) {
+                    self.editor.arm_selected(conversation, Some(armed));
+                }
+            }
+        }
         if self.editor.selected.is_some() && self.editor_submitted(health, DraftWait::Idle)? {
             return Err(Submitted.into());
         }
@@ -521,10 +554,10 @@ impl Workflow {
         &mut self,
         config: &std::path::Path,
     ) -> Result<()> {
-        let (conversation, keyboard) = self
+        let conversation = self
             .resident_source
             .as_ref()
-            .and_then(|owner| owner.editor.selected.clone())
+            .and_then(|owner| owner.editor.selected)
             .context("Selected Reader conversation missing")?;
         let offer = self
             .take_editor_offer()
@@ -539,9 +572,7 @@ impl Workflow {
         owner.cancel_editor();
         let reply = result?;
         if healthy && matches!(reply.delivery?, TypedReplyDelivery::Confirmed) {
-            owner
-                .editor
-                .arm_selected(conversation, keyboard, reply.next);
+            owner.editor.arm_selected(conversation, reply.next);
         }
         Ok(())
     }

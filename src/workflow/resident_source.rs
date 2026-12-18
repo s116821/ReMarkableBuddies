@@ -451,10 +451,7 @@ enum ReaderSavePending {
     // A blank conversation has a bound root but no turn to complete.
     BlankStart(crate::storage::Uuid),
     Ordinary(Box<(crate::conversation::PendingResidentReaderOutput, String)>),
-    Selected(
-        Box<crate::conversation::selected_reader_output::Pending>,
-        Option<super::resident_output::ReplyKeyboard>,
-    ),
+    Selected(Box<crate::conversation::selected_reader_output::Pending>),
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -588,7 +585,7 @@ impl super::Workflow {
         let keyboard = match self
             .resident_source
             .as_ref()
-            .and_then(|owner| owner.editor.selected_keyboard())
+            .and_then(|owner| owner.editor.shared_keyboard.clone())
         {
             Some(keyboard) => {
                 let pin = self
@@ -759,7 +756,11 @@ impl ResidentSourceOwner {
         )?;
         #[cfg(feature = "installed-resident-output")]
         if let Some(session) = self.session.as_ref() {
-            self.editor.configure_shortcut(corner, &session.identity());
+            if self.installed_output_selected() {
+                self.editor.configure_shared(corner, &session.identity())?;
+            } else {
+                self.editor.configure_shortcut(corner, &session.identity());
+            }
         }
         Ok(())
     }
@@ -1215,14 +1216,13 @@ impl ResidentSourceOwner {
                     stored_answer,
                 )?
             }
-            ReaderSavePending::Selected(selected, keyboard) => {
+            ReaderSavePending::Selected(selected) => {
                 let root = selected.complete_with_root(observation.clone())?;
-                if let (Some(keyboard), Some(page)) = (keyboard, baseline) {
+                if let Some(page) = baseline {
                     let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_reply(
                         observation, selected.binding_revision(), root, page,
                     ).ok();
-                    self.editor
-                        .arm_selected(selected.conversation(), keyboard.clone(), armed);
+                    self.editor.arm_selected(selected.conversation(), armed);
                 }
                 return Ok(true);
             }
@@ -3644,15 +3644,6 @@ impl ResidentSourceOwner {
                 Some(prefix) => prefix + &expected,
                 None => expected,
             };
-            // Keep this renderer’s keyboard alive through the draft watch.
-            // Creating another one after touch monitoring starts invalidates the input witness.
-            let keyboard = if self.editor.enabled() {
-                self.session
-                    .as_ref()
-                    .and_then(|session| backend.typed_reply_keyboard(&session.identity()).ok())
-            } else {
-                None
-            };
             self.reader_save = Some(ReaderSave {
                 watch: output.watch,
                 first_page: None,
@@ -3660,7 +3651,7 @@ impl ResidentSourceOwner {
                 binding_revision: binding.binding_revision(),
                 render_session,
                 render_profile,
-                pending: Some(ReaderSavePending::Selected(Box::new(pending), keyboard)),
+                pending: Some(ReaderSavePending::Selected(Box::new(pending))),
                 question_ink: None,
                 input: None,
             });

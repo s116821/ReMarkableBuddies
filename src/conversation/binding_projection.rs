@@ -71,6 +71,69 @@ impl SelectedAdmission {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn reopened_native_answer(
+        &self,
+        live: &super::SourceObservation,
+        order: &[Uuid],
+    ) -> Result<Option<SelectedBindingCandidate>> {
+        use super::selected_reviewed_save::{
+            matches_latest_native_answer, native_answer_visit, INSTALLED_SAVED_DRAFT,
+        };
+
+        Ledger::validate_observation(live)?;
+        if live.evidence_procedure != INSTALLED_SAVED_DRAFT
+            || !live
+                .content_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest)
+            || crate::memory::catalog::document_key(live.document)? != self.scope().key_sha256
+        {
+            return Ok(None);
+        }
+        self.with_ready_gates(|store| {
+            let Some(snapshot) =
+                store.selected_snapshot(self.scope(), crate::storage::MAX_ITEMS)?
+            else {
+                return Ok(None);
+            };
+            let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+            let binding_id = Ledger::binding_id(live.document, live.page);
+            let Some((_, Some(Record::Binding(binding)))) =
+                projection.head(Namespace::Conversation, binding_id)
+            else {
+                return Ok(None);
+            };
+            let SelectedBindingInspection::HistoricalCandidate(candidate) = inspect_projection(
+                &snapshot,
+                &projection,
+                binding.conversation,
+                live.document,
+                live.page,
+            )?
+            else {
+                return Ok(None);
+            };
+            let receipt = candidate.receipt();
+            if candidate.binding_actor() != store.actor_id
+                || receipt.source.document != live.document
+                || !native_answer_visit(receipt, live)
+                || !receipt.matches_resident_placement(live.page, order.iter().copied())
+            {
+                return Ok(None);
+            }
+            let Some((_, Some(Record::Root(root)))) =
+                projection.head(Namespace::Conversation, binding.conversation)
+            else {
+                return Ok(None);
+            };
+            Ok(
+                matches_latest_native_answer(&projection, root, live, store.actor_id)?
+                    .then_some(*candidate),
+            )
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn selected_successor_locked(
         &self,
         store: &crate::storage::Store,
