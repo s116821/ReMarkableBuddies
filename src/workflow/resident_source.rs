@@ -112,20 +112,13 @@ trait SourceSession {
         if !editor::matches_preview(&self.identity()) {
             return None;
         }
-        Some(
-            self.editor()?
-                .with_editor(health, false, |client, deadline, progress| {
-                    client.show_pending(
-                        operation(),
-                        page,
-                        deadline.min(request_deadline),
-                        &mut || {
-                            input.require_quiet()?;
-                            progress()
-                        },
-                    )
-                }),
-        )
+        Some(self.editor()?.offer_reader_progress(
+            health,
+            input,
+            operation(),
+            page,
+            request_deadline,
+        ))
     }
     fn identity(&self) -> RuntimeIdentity {
         self.runtime().identity().clone()
