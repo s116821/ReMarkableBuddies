@@ -91,6 +91,17 @@ pub trait ReaderSaveObservation {
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()>;
+
+    /// Confirm the full Writer draft and retain the exact scene when available.
+    fn confirm_writer_draft(
+        &mut self,
+        expected: &str,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<ReaderReplySave>> {
+        self.confirm_question(expected, deadline, progress)?;
+        Ok(None)
+    }
 }
 
 pub enum SelectedConversationRequest {

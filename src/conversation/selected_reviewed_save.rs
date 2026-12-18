@@ -5,6 +5,7 @@ use crate::storage::{
     sync::selected::{NotebookPhase, ReaderPhase, ReaderPreferences},
 };
 
+#[derive(Clone)]
 pub(crate) struct ReviewedDraft {
     pub(crate) turn: IntentRecordRef,
     pub(crate) source: IntentRecordRef,
@@ -123,6 +124,7 @@ impl SelectedSubmission<false> {
             binding.receipt(),
             records,
             &snapshot.transaction.selected.media,
+            self.draft.as_ref().map(|draft| &draft.written),
         )?;
         let images = receiving::images::resolve_with(&source, |reference| {
             notebook::selected::read_selected_media(&mut snapshot, reference, &mut reads)
@@ -421,6 +423,57 @@ pub(crate) fn submit_native_reader(
     )
 }
 
+/// The installed editor armed this exact Writer revision after its full
+/// presentation. Keep a Save out of Reader, including during generation.
+pub(crate) fn submit_native_save(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    user: Turn,
+    text: &str,
+    draft_revision: Uuid,
+) -> Result<SelectedReviewedSave> {
+    ensure!(
+        crate::writer::is_reviewed_save_command(text),
+        "Expected a complete reviewed Save command"
+    );
+    commit(
+        reader,
+        policy,
+        binding,
+        observation,
+        user,
+        text,
+        Submission::DisplayedWriter(draft_revision),
+    )
+}
+
+/// Continue the same conversation from a verified draft or its save feedback.
+pub(crate) fn submit_native_after_writer(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &SelectedBindingCandidate,
+    observation: &SourceObservation,
+    user: Turn,
+    text: &str,
+    draft_revision: Uuid,
+) -> Result<SelectedSubmittedReader> {
+    ensure!(
+        policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
+        "Expected a Reader message after Writer"
+    );
+    commit(
+        reader,
+        policy,
+        binding,
+        observation,
+        user,
+        text,
+        Submission::DisplayedWriter(draft_revision),
+    )
+}
+
 /// Retain a new Submit on a live, claimed question in the same installed editor visit.
 /// The editor owner must verify that the saved observation is the displayed question.
 pub(crate) fn submit_native_successor(
@@ -465,6 +518,7 @@ enum Submission<'a> {
     Stock,
     Native,
     NativeSuccessor(&'a SelectedSubmittedReader),
+    DisplayedWriter(Uuid),
 }
 
 fn commit<const SAVE: bool>(
@@ -552,7 +606,7 @@ fn commit<const SAVE: bool>(
                     "selected native Reader active question changed"
                 );
                 active.require_scene_claim(store, &current, &p, root)?;
-            } else {
+            } else if matches!(submission, Submission::Native) {
                 ensure!(
                     matches_latest_native_answer(&p, root, observation, store.actor_id)?,
                     "selected native Submit does not match the latest saved Reader answer"
@@ -568,22 +622,64 @@ fn commit<const SAVE: bool>(
                     .is_none(),
             "selected Submit was already retained"
         );
-        let draft = if SAVE {
+        let draft = if SAVE || matches!(submission, Submission::DisplayedWriter(_)) {
             let records = p.inspect(conversation)?;
-            crate::writer::latest_draft(&records, Some(root.next_sequence))
+            let draft = crate::writer::latest_draft(&records, Some(root.next_sequence))
                 .map(|turn| reviewed_draft(&p, turn, observation.document))
                 .transpose()?
-                .flatten()
+                .flatten();
+            if let Submission::DisplayedWriter(revision) = submission {
+                let saved = draft.as_ref().context("Displayed Writer draft absent")?;
+                let last = records
+                    .iter()
+                    .rev()
+                    .find_map(|record| match record {
+                        Record::Turn(turn) => Some(turn),
+                        _ => None,
+                    })
+                    .context("Displayed Writer turn absent")?;
+                let local = |id| {
+                    p.head(Namespace::Conversation, id)
+                        .is_some_and(|(head, _)| head.actor_id == store.actor_id)
+                };
+                // A confirmed Save notice leaves its command last. A later
+                // unrelated turn cannot borrow this draft's editor boundary.
+                let after_save = last.role == Role::User
+                    && last.id == crate::writer::stage(last.exchange, "composer-user")
+                    && last
+                        .text
+                        .as_deref()
+                        .is_some_and(crate::writer::is_reviewed_save_command)
+                    && observation.evidence_procedure == INSTALLED_SAVED_DRAFT;
+                ensure!(
+                    saved.turn.revision_id == revision
+                        && saved.request.is_some()
+                        && local(saved.written.id)
+                        && local(last.id)
+                        && last.sequence.checked_add(1) == Some(root.next_sequence)
+                        && (last == &saved.written || after_save),
+                    "Displayed Writer draft or last turn changed"
+                );
+            }
+            draft
+        } else if let Submission::NativeSuccessor(active) = submission {
+            // A replacement keeps the same reviewed draft in Reader context.
+            active.draft.clone()
         } else {
             None
         };
         let fingerprint = Ledger::fingerprint(&(
             if SAVE {
-                "selected-typed-save-v1"
+                if native {
+                    "selected-native-save-v1"
+                } else {
+                    "selected-typed-save-v1"
+                }
             } else {
                 match submission {
                     Submission::Stock => "selected-typed-reader-v1",
                     Submission::Native => "selected-native-typed-reader-v1",
+                    Submission::DisplayedWriter(_) => "selected-native-reader-after-writer-v1",
                     Submission::NativeSuccessor(_) => "selected-native-typed-reader-successor-v1",
                 }
             },

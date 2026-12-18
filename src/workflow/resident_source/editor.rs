@@ -562,7 +562,7 @@ impl Workflow {
         let offer = self
             .take_editor_offer()
             .context("Selected Reader offer missing")?;
-        let result = self.submit_selected_native_reader(config, conversation, offer);
+        let result = self.submit_selected_native_message(config, conversation, offer);
         let healthy = !self.runtime_failed();
         let owner = self
             .resident_source

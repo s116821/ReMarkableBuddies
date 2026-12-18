@@ -592,7 +592,7 @@ impl Opened {
         else {
             return Ok(());
         };
-        let draft = acknowledgment.written;
+        let draft = &acknowledgment.written;
         ensure!(
             !publication.replayed
                 && draft.conversation == page.binding.receipt().conversation
@@ -609,10 +609,7 @@ impl Opened {
             page,
             publication.token,
             &request,
-            draft
-                .text
-                .as_deref()
-                .context("published Writer draft has no text")?,
+            &acknowledgment,
         )
     }
 }
@@ -624,7 +621,7 @@ fn present_first_writer(
     page: FirstAnswerPage,
     token: SelectionToken,
     request: &str,
-    markdown: &str,
+    acknowledgment: &crate::conversation::SelectedWriterAcknowledgment,
 ) -> Result<()> {
     use crate::workflow::resident_output::{format_exchange, ResidentOutputText};
 
@@ -640,24 +637,34 @@ fn present_first_writer(
         .as_mut()
         .context("selected service health absent")?;
     let receipt = page.binding.receipt().clone();
+    let markdown = acknowledgment
+        .written
+        .text
+        .as_deref()
+        .context("published Writer draft has no text")?;
     let draft = crate::conversation_layout::writer_draft_text(markdown, None)?;
     let full = format_exchange(request, draft);
-    let full = ResidentOutputText::WriterSourceDraft(&full);
-    let text = if page
-        .backend
-        .supports_bound_reader_text(&receipt, full, true)?
-    {
-        full
+    let (text, draft) = if page.backend.supports_bound_reader_text(
+        &receipt,
+        ResidentOutputText::WriterSourceDraft(&full),
+        true,
+    )? {
+        (full.as_str(), Some(acknowledgment))
     } else {
-        ResidentOutputText::WriterSourceDraft("Full draft saved in Buddy history.\n")
+        ("Full draft saved in Buddy history.\n", None)
     };
 
     let [catalog, preference] = policy.gates();
     let store_owner = reader.writer_store();
     let operation = crate::writer::stage(receipt.operation, "shared-first-writer-output");
     let mut pin = None;
-    let result =
-        owner.render_selected_first_answer(health, page, text, policy.deadline(), &mut |target| {
+    let result = owner.render_selected_first_writer(
+        health,
+        page,
+        text,
+        draft,
+        policy.deadline(),
+        &mut |target| {
             ensure!(
                 receipt.conversation == target.conversation() && &receipt.source == target.source(),
                 "selected Writer target differs from the opened request"
@@ -677,8 +684,9 @@ fn present_first_writer(
                     )
                 },
             )?);
-            Ok(None)
-        });
+            Ok(())
+        },
+    );
     drop(pin);
     if !owner.selected_foreground_interrupted() || health.failed() {
         result?;

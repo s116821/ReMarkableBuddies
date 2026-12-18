@@ -1192,6 +1192,20 @@ fn shared_reader_fixture_with_handwriting(
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
+    check_installed_selected_writer_first_draft(&[false, true], false)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
+fn installed_selected_native_writer_draft_can_be_saved_and_followed_up() -> Result<()> {
+    check_installed_selected_writer_first_draft(&[false], true)
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_installed_selected_writer_first_draft(
+    oversized_cases: &[bool],
+    native_save: bool,
+) -> Result<()> {
     use crate::conversation::{Ledger, Mode, Outcome, Record, Role, SelectedDomainProjection};
     use std::{
         cell::{Cell, RefCell},
@@ -1202,7 +1216,7 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
 
     struct WriterModel<'a> {
         observed: PathBuf,
-        target: Uuid,
+        target: &'a Cell<Option<Uuid>>,
         calls: &'a Cell<usize>,
         markdown: &'a str,
     }
@@ -1225,10 +1239,10 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
             progress()?;
             let call = self.calls.get();
             handoff(&mut || {
-                assert_eq!(
-                    std::fs::read_to_string(&self.observed)?,
-                    self.target.to_string()
-                );
+                let opened = std::fs::read_to_string(&self.observed)?.parse::<Uuid>()?;
+                if let Some(expected) = self.target.replace(Some(opened)) {
+                    assert_eq!(opened, expected);
+                }
                 self.calls.set(call + 1);
                 Ok(())
             })?;
@@ -1241,7 +1255,7 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
         }
     }
 
-    for oversized in [false, true] {
+    for &oversized in oversized_cases {
         let markdown = if oversized {
             format!("# Draft\n\n**{}**", "x ".repeat(800).trim_end())
         } else {
@@ -1258,40 +1272,57 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
             store.clone(),
-            path,
+            path.clone(),
             &reader,
             Instant::now(),
-            group_binding,
+            group_binding.clone(),
             |_| panic!("unexpected transport"),
         )?;
         let source = Uuid::new_v4();
-        let target = Uuid::new_v4();
+        let stock_target = (!native_save).then(Uuid::new_v4);
+        let target = Cell::new(stock_target);
         let calls = Cell::new(0);
         let writes = Rc::new(RefCell::new(Vec::new()));
         let saved = Rc::new(RefCell::new(Vec::new()));
-        crate::workflow::stock_first_fixture(
-            reader,
-            policy,
-            token,
-            document,
-            &[source],
-            crate::workflow::StockFirstFixture::Append {
-                target,
-                confirms_append: true,
-                deleted_page: None,
-            },
-            Some(crate::workflow::FirstAnswerFixture {
-                writes: writes.clone(),
-                saved: Some(saved.clone()),
-                depart_during_question: false,
-            }),
-            |observed| WriterModel {
-                observed,
-                target,
-                calls: &calls,
-                markdown: &markdown,
-            },
-        )?;
+        let first_answer = Some(crate::workflow::FirstAnswerFixture {
+            writes: writes.clone(),
+            saved: Some(saved.clone()),
+            depart_during_question: false,
+        });
+        let model = |observed| WriterModel {
+            observed,
+            target: &target,
+            calls: &calls,
+            markdown: &markdown,
+        };
+        if let Some(stock_target) = stock_target {
+            crate::workflow::stock_first_fixture(
+                reader,
+                policy,
+                token,
+                document,
+                &[source],
+                crate::workflow::StockFirstFixture::Append {
+                    target: stock_target,
+                    confirms_append: true,
+                    deleted_page: None,
+                },
+                first_answer,
+                model,
+            )?;
+        } else {
+            crate::workflow::bound_writer_fixture_using(
+                reader,
+                policy,
+                token,
+                document,
+                &[source],
+                (true, None),
+                first_answer,
+                model,
+            )?;
+        }
+        let target = target.get().context("Writer never opened its bound page")?;
         assert_eq!(calls.get(), 3);
         let expected = if oversized {
             "ReMarkableBuddies\n\nFull draft saved in Buddy history.\n"
@@ -1313,6 +1344,7 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
             panic!("display target has no reopened binding");
         };
         assert_eq!(binding.receipt.source.page, source);
+        assert_eq!(binding.receipt.observed_order, [source, target]);
         let records = projection.inspect(binding.conversation)?;
         let mut turns: Vec<_> = records
             .iter()
@@ -1354,7 +1386,189 @@ fn installed_selected_writer_displays_its_first_draft() -> Result<()> {
         assert_eq!(draft.id, writer::stage(user.exchange, "draft"));
         assert_eq!(draft.outcome, Outcome::Generated);
         assert_eq!(draft.text.as_deref(), Some(markdown.as_str()));
+        if native_save {
+            let reader = SelectedAdmission::new(Arc::new(reopened), scope)?;
+            check_installed_selected_native_writer_save(
+                &reader,
+                path,
+                group_binding,
+                &binding.receipt,
+                draft,
+                &saved.borrow().concat(),
+            )?;
+            assert_eq!(calls.get(), 3);
+        }
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_installed_selected_native_writer_save(
+    reader: &SelectedAdmission,
+    path: PathBuf,
+    group_binding: Binding,
+    receipt: &crate::conversation::BindingReceipt,
+    draft: &crate::conversation::Turn,
+    saved: &str,
+) -> Result<()> {
+    use crate::conversation::{
+        selected_note_export::SelectedNoteExport,
+        selected_reviewed_save::{submit, submit_native_after_writer, submit_native_save},
+        Mode, Outcome, Role, SelectedBindingInspection, SelectedDomainProjection,
+        SourceObservation, Turn,
+    };
+
+    const SAVE: &str = "save that note";
+    const FOLLOWUP: &str = "Why was x set to 7?";
+
+    let store = reader.writer_store();
+    let snapshot = || {
+        store
+            .selected_snapshot(reader.scope(), MAX_ITEMS)?
+            .context("selected Writer history missing")
+    };
+    let open_policy = || {
+        ReaderPreferences::from_binding(
+            store.clone(),
+            path.clone(),
+            reader,
+            Instant::now(),
+            group_binding.clone(),
+            |_| panic!("unexpected transport"),
+        )
+    };
+    let bound = |token| match reader.inspect_buddy_binding(
+        token,
+        draft.conversation,
+        receipt.observed_document,
+        receipt.observed_page,
+    )? {
+        SelectedBindingInspection::HistoricalCandidate(binding) => Ok(binding),
+        _ => anyhow::bail!("selected native Writer binding missing"),
+    };
+    let user_turn = |text: &str| {
+        let exchange = Uuid::new_v4();
+        Turn {
+            id: writer::stage(exchange, "composer-user"),
+            conversation: draft.conversation,
+            exchange,
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Interpreted,
+            text: Some(text.to_owned()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: draft.updated_ms,
+            updated_ms: draft.updated_ms,
+            completion: None,
+        }
+    };
+
+    assert_eq!(receipt.evidence_origin, "installed-native-guarded-v1");
+    let original = snapshot()?;
+    let projection = SelectedDomainProjection::from_snapshot(&original)?;
+    let draft_revision = projection
+        .current_reference(Namespace::Conversation, draft.id)?
+        .revision_id;
+    let (policy, token) = open_policy()?;
+    let binding = bound(&token)?;
+    let observation = SourceObservation {
+        document: receipt.observed_document,
+        page: receipt.observed_page,
+        session: receipt.source.session.clone(),
+        visit: "fixture-open-page-visit".into(),
+        content_revision: Some(digest(saved.as_bytes())),
+        order_revision: Some(digest(&serde_json::to_vec(&receipt.observed_order)?)),
+        capability_revision: receipt.source.capability_revision.clone(),
+        evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1".into(),
+    };
+    let save = user_turn(SAVE);
+    assert!(submit(reader, &policy, &binding, &observation, save.clone(), SAVE).is_err());
+    assert!(submit_native_save(
+        reader,
+        &policy,
+        &binding,
+        &observation,
+        save.clone(),
+        SAVE,
+        Uuid::new_v4(),
+    )
+    .is_err());
+    assert_eq!(snapshot()?.token, token, "stale Save retained a turn");
+
+    let submitted = submit_native_save(
+        reader,
+        &policy,
+        &binding,
+        &observation,
+        save.clone(),
+        SAVE,
+        draft_revision,
+    )?;
+    assert_eq!(submitted.user().id, save.id);
+    assert_eq!(submitted.user().text.as_deref(), Some(SAVE));
+    assert_eq!(
+        submitted.draft().context("reviewed draft missing")?.written,
+        *draft
+    );
+    let journal = SelectedNoteExport::from_reviewed(reader, &policy, &binding, &submitted)?;
+    let note = journal.note();
+    assert_eq!(note.conversation, draft.conversation);
+    assert_eq!(note.title, "Draft");
+    assert_eq!(note.markdown, "**x = 7**");
+    assert_eq!(
+        note.correlation,
+        writer::page_note(receipt.source.document, receipt.source.page)
+    );
+
+    let (policy, token) = open_policy()?;
+    let binding = bound(&token)?;
+    let replay = submit_native_save(
+        reader,
+        &policy,
+        &binding,
+        &observation,
+        save,
+        SAVE,
+        draft_revision,
+    )
+    .err()
+    .context("duplicate Save was retained")?;
+    assert!(format!("{replay:#}").contains("already retained"));
+    assert_eq!(snapshot()?.token, token, "duplicate Save retained a turn");
+
+    // Model a post-clear status readback. Destination settlement is exercised
+    // by the selected note exporter tests.
+    let (heading, history) = saved.split_once("\n\n").context("Writer heading absent")?;
+    let after_save = format!(
+        "{heading}\n\nQ: {SAVE}\n\nA: Draft saved. Export could not be verified.\n{history}"
+    );
+    let after_save = SourceObservation {
+        content_revision: Some(digest(after_save.as_bytes())),
+        order_revision: None,
+        evidence_procedure: "installed-saved-draft-v1".into(),
+        ..observation
+    };
+    let followup = submit_native_after_writer(
+        reader,
+        &policy,
+        &binding,
+        &after_save,
+        user_turn(FOLLOWUP),
+        FOLLOWUP,
+        draft_revision,
+    )?;
+    let prepared = followup.context(reader, &policy, &binding)?;
+    assert_eq!(prepared.context.request().text.as_deref(), Some(FOLLOWUP));
+    assert!(prepared.context.history().contains(draft));
+    let [capture] = prepared.source.resident_captures.as_slice() else {
+        anyhow::bail!("expected the original Writer capture");
+    };
+    assert_eq!(capture.turn, writer::stage(draft.exchange, "user"));
+    assert_eq!(capture.before.document, receipt.source.document);
+    assert_eq!(capture.before.page, receipt.source.page);
+    assert!(!prepared.images.attachments.is_empty());
     Ok(())
 }
 
