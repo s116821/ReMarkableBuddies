@@ -11,7 +11,7 @@ use crate::{
     },
     storage::Uuid,
     workflow::{
-        orchestrator::stock_reader::{revisit, StockTypedBaseline},
+        orchestrator::stock_reader::{exchange::LiveExchange, revisit, StockTypedBaseline},
         Workflow,
     },
 };
@@ -26,6 +26,8 @@ pub(super) struct DraftInput {
     corner: Option<TriggerCorner>,
     visits: Option<VisitEvents>,
     visit_pending: bool,
+    history_supported: bool,
+    history: Option<Box<LiveExchange>>,
     returned: Vec<revisit::ReturnedAnswer>,
     baseline: Option<StockTypedBaseline>,
     waiting: bool,
@@ -61,6 +63,7 @@ impl DraftInput {
             if std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return") {
                 self.corner = Some(corner);
             }
+            self.history_supported = true;
             self.visit_pending = true;
             self.visits = Notebook::installed()
                 .and_then(|book| VisitEvents::new(&book))
@@ -73,6 +76,17 @@ impl DraftInput {
         self.corner.is_some()
     }
 
+    pub(super) fn delivered(&mut self, baseline: Option<StockTypedBaseline>) {
+        self.history = baseline
+            .as_ref()
+            .map(|saved| Box::new(LiveExchange::delivered(saved.clone())));
+        if self.enabled() {
+            self.stage(baseline);
+        }
+    }
+    pub(super) fn supports_history(&self) -> bool {
+        self.history_supported
+    }
     pub(super) fn stage(&mut self, baseline: Option<StockTypedBaseline>) {
         self.baseline = baseline;
     }
@@ -114,6 +128,53 @@ impl StockTypedBaseline {
 }
 
 impl ResidentSourceOwner {
+    pub(in crate::workflow) fn handle_exchange_history(
+        &mut self,
+        health: &mut ServiceHealth,
+        mut released: crate::device::request_input::ReleasedReaderInput,
+    ) {
+        use crate::device::{interaction::Interaction, request_input::ResidentGesture};
+        let action = match released.gesture {
+            ResidentGesture::Undo => Interaction::Undo,
+            ResidentGesture::Redo => Interaction::Redo,
+            _ => return,
+        };
+        let Some(mut history) = self.editor.history.take() else {
+            return;
+        };
+        let Some(runtime) = self.native_reply_identity() else {
+            return;
+        };
+        // Retire a pending listener before acquiring the same editor connection.
+        // It is safe to rearm only from a verified outcome.
+        self.cancel_editor();
+        self.reconnect = true;
+        let ledger = Ledger::new(self.store.clone());
+        let result = self.editor_session().and_then(|session| {
+            let result = history.handle(
+                action,
+                &ledger,
+                &runtime,
+                session,
+                health,
+                &mut released.input,
+            );
+            session.finish_source_request();
+            result
+        });
+        match result {
+            Ok(baseline) => {
+                self.editor.history = Some(history);
+                if self.editor.enabled() {
+                    self.editor.stage(Some(baseline));
+                }
+            }
+            Err(error) => {
+                self.editor.visit_pending = true;
+                log::info!("Conversation history action stopped: {error:#}");
+            }
+        }
+    }
     fn editor_session(&mut self) -> Result<&mut Session> {
         self.session
             .as_mut()
@@ -128,6 +189,7 @@ impl ResidentSourceOwner {
             }
             self.reconnect = true;
         }
+        self.editor.history = None;
         self.editor.baseline = None;
         self.editor.offer = None;
         self.editor.waiting = false;
@@ -382,7 +444,7 @@ impl Workflow {
         if let Some(owner) = self.resident_source.as_mut() {
             // Dropping the peer also cancels offers rejected before retention.
             owner.cancel_editor();
-            owner.editor.stage(next);
+            owner.editor.delivered(next);
         }
     }
 }

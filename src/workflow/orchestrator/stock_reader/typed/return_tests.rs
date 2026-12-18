@@ -385,6 +385,14 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
             )
         };
         let (revision, page) = readback()?.expect("complete saved answer");
+        let shorter = native_text::read(&scene(&format!("{title}\n\n{history}")))?;
+        super::super::exchange::verify_surroundings(&page, &shorter, true)?;
+        super::super::exchange::verify_surroundings(&shorter, &page, false)?;
+        let edited = native_text::read(&scene(&format!(
+            "{title}\n\n{}",
+            history.replace("A: 4", "A: 5")
+        )))?;
+        assert!(super::super::exchange::verify_surroundings(&page, &edited, true).is_err());
         assert_eq!(revision, digest(&saved));
         let binding_revision = Uuid::new_v4();
         let baseline = super::StockTypedBaseline {

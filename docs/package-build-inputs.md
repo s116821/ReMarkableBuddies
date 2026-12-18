@@ -220,8 +220,8 @@ sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
 
 Staging checks the candidate against the current Buddy revision and the archive
 against the pinned SHA256
-`fd92ded39f3cc69e4a05a1816078319f69ff229a3885a6a9e599e7cbdebbe0c1`.
-This [editor build](https://github.com/s116821/ReMarkableOpenSDK/commit/6bfa228a4814c450f0e9628e0000d4c112dab8e9)
+`0b4add3e8e14a7b8ba909eeab3bd0c4bed972ff49a50ed47200d4a2e9a261ae6`.
+This [editor build](https://github.com/s116821/ReMarkableOpenSDK/commit/f08b9a208aa6d47bd37aa7e97051e37d4eb74be8)
 uses the QML library facade to look up the open document on 3.29 and
 retains the focused draft protocol. If the first observation fails, check
 the `Buddy editor refused` line in `stderr.log`. A `library-facade` refusal
@@ -235,6 +235,12 @@ taking focus. The local operation journal contains that text and the surrounding
 conversation. Keep this file private. Only the subsequent saved page can
 confirm delivery. A refusal leaves the reply pending, and a lost acknowledgement
 requires reconciliation. Reopening never sends a new model request.
+
+After the ordinary service confirms a local reply, a four-finger Undo can
+remove the newest complete exchange on that visit. A two-finger Redo restores
+it. The editor checks the selected page and full text, and Buddy checks the
+saved result. A restart or page change grants no undo authority. No history
+gesture sends a prompt or retracts an exported note.
 
 The preview accepts an optional Return mapping for the ordinary local service.
 Set `REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in that service's environment

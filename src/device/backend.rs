@@ -200,6 +200,7 @@ pub trait DeviceBackend {
         &mut self,
         _timestamp_release: bool,
         _stock_blank_start: Option<bool>,
+        _history: bool,
         _progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::request_input::ReleasedReaderInput> {
         anyhow::bail!("Resident released-input handoff unavailable")
@@ -948,6 +949,7 @@ impl DeviceBackend for RealDevice {
         &mut self,
         timestamp_release: bool,
         stock_blank_start: Option<bool>,
+        history: bool,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::request_input::ReleasedReaderInput> {
         self.status_wait_cancellation.check()?;
@@ -974,10 +976,11 @@ impl DeviceBackend for RealDevice {
                 false
             }
         });
-        super::request_input::RequestInput::wait_released_reader(
+        super::request_input::RequestInput::wait_released(
             self.resident_corner.clone(),
             blank_start,
             timestamp_release && blank_start,
+            history,
             progress,
         )
     }

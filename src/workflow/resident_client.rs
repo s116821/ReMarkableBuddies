@@ -188,7 +188,8 @@ fn validate_reply(original: &HistoricalFrame, response: &HistoricalFrame) -> Res
             Command::AcknowledgeDraft { retained: true, .. },
             Reply::DraftPreserved | Reply::DraftCleared,
         ) => {}
-        (Command::InsertText(_), Reply::TextInserted) => {}
+        (Command::InsertText(_), Reply::TextInserted)
+        | (Command::RemoveText(_), Reply::TextRemoved) => {}
         _ => bail!("wrong native effect response"),
     }
     Ok(reply.clone())
@@ -201,7 +202,10 @@ impl Attempt {
             matches!(
                 request.frame().message,
                 Message::Request(
-                    Command::InsertAfter(_) | Command::SelectAdjacent(_) | Command::InsertText(_)
+                    Command::InsertAfter(_)
+                        | Command::SelectAdjacent(_)
+                        | Command::InsertText(_)
+                        | Command::RemoveText(_)
                 )
             ) || is_retained_ack(request.frame()),
             "journal contains unsupported effect"
@@ -228,7 +232,11 @@ fn is_retained_ack(frame: &Frame) -> bool {
 }
 
 fn is_editor_effect(frame: &Frame) -> bool {
-    is_retained_ack(frame) || matches!(&frame.message, Message::Request(Command::InsertText(_)))
+    is_retained_ack(frame)
+        || matches!(
+            &frame.message,
+            Message::Request(Command::InsertText(_) | Command::RemoveText(_))
+        )
 }
 
 impl HistoricalAttempt {
@@ -251,7 +259,12 @@ impl HistoricalAttempt {
         self.known_no_effect()
             || matches!(
                 self.reply,
-                Some(Reply::DraftCleared | Reply::DraftPreserved | Reply::TextInserted)
+                Some(
+                    Reply::DraftCleared
+                        | Reply::DraftPreserved
+                        | Reply::TextInserted
+                        | Reply::TextRemoved
+                )
             )
     }
 
@@ -480,7 +493,7 @@ mod linux {
         native_adapter::{
             transport::{Client, Failure, TransportError},
             ConnectionIdentity, DraftBinding, InsertAfter, LostRequest, ReaderFacts,
-            SelectAdjacent, TextInsertion,
+            SelectAdjacent, TextInsertion, TextSpan,
         },
         OperationId,
     };
@@ -968,6 +981,28 @@ mod linux {
                 conversation,
                 operation,
                 Command::InsertText(insertion),
+                deadline,
+                Some(start),
+                progress,
+            )
+            .map_err(Into::into)
+        }
+
+        /// Remove the exact span after journaling the request and checking the
+        /// caller's claim. TextRemoved confirms the live edit.
+        pub fn remove_text_with_progress(
+            &mut self,
+            conversation: Uuid,
+            operation: OperationId,
+            span: TextSpan,
+            deadline: Instant,
+            start: &mut dyn FnMut() -> Result<()>,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Reply> {
+            self.execute_effect(
+                conversation,
+                operation,
+                Command::RemoveText(span),
                 deadline,
                 Some(start),
                 progress,
