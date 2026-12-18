@@ -152,6 +152,7 @@ impl ResidentSourceOwner {
             "selected opening has unresolved native insertion work"
         );
         let runtime = session.identity();
+        let editor_order = session.supports_editor_order();
         backend.admit(&runtime, None, end)?;
         let document = capture.document();
         let stored = |uuid: Uuid| StoredUuid::from_bytes(*uuid.as_bytes());
@@ -190,7 +191,8 @@ impl ResidentSourceOwner {
             );
             let after_deleted = stock_predecessor(&data, source, backend, history)?;
             ensure!(
-                source.order().len() <= 16 && source.order().last() == Some(&source.page().page),
+                source.order().len() <= LEGACY_INSERTION_PAGES
+                    && source.order().last() == Some(&source.page().page),
                 "shared stock append requires a verified final page within the installed bound"
             );
             let conversation = StoredUuid::new_v4();
@@ -272,7 +274,7 @@ impl ResidentSourceOwner {
             (target, attempt, Some(pixels))
         } else {
             ensure!(
-                source.order().len() <= 16,
+                source.order().len() <= native_insertion_page_limit(editor_order),
                 "selected insertion order exceeds installed bound"
             );
             let conversation = StoredUuid::new_v4();

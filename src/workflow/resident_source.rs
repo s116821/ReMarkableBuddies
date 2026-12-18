@@ -45,9 +45,17 @@ use std::{
 
 pub(super) const ACQUISITION: Duration = Duration::from_secs(90);
 pub(super) const ORDINARY_RESEARCH_AFTER_ACQUISITION: Duration = Duration::from_secs(270);
-// The pinned SDK's CaptureSource codec and capture validator share this bound.
 #[cfg(feature = "installed-resident-output")]
-const MAX_INSTALLED_CAPTURE_PAGES: usize = 17;
+const LEGACY_INSTALLED_CAPTURE_PAGES: usize = 17;
+const LEGACY_INSERTION_PAGES: usize = 16;
+
+fn native_insertion_page_limit(installed_editor: bool) -> usize {
+    if installed_editor {
+        remarkable_open_sdk::native_adapter::MAX_EDITOR_ORIGINAL_PAGES
+    } else {
+        LEGACY_INSERTION_PAGES
+    }
+}
 #[cfg(feature = "installed-resident-output")]
 type OrdinaryBookCapture = (
     ResidentSourceCapture,
@@ -122,6 +130,10 @@ trait SourceSession {
     }
     fn identity(&self) -> RuntimeIdentity {
         self.runtime().identity().clone()
+    }
+    #[cfg(feature = "installed-resident-output")]
+    fn supports_editor_order(&self) -> bool {
+        editor::matches_preview(&self.identity())
     }
     #[cfg(all(
         feature = "development-resident-bootstrap",
@@ -1433,6 +1445,8 @@ impl ResidentSourceOwner {
         let capture = operation();
         let session = self.session.as_mut().context("Resident Session absent")?;
         let runtime = session.identity();
+        #[cfg(feature = "installed-resident-output")]
+        let editor_order = session.supports_editor_order();
         let input = self.input.as_mut().unwrap();
         let observed = session.request(
             health,
@@ -1490,11 +1504,18 @@ impl ResidentSourceOwner {
         };
         check(Some(&facts))?;
         #[cfg(feature = "installed-resident-output")]
-        ensure!(
-            !self.installed_output_selected() || facts.order().len() <= MAX_INSTALLED_CAPTURE_PAGES,
-            "Resident source capture supports at most {MAX_INSTALLED_CAPTURE_PAGES} pages (observed {})",
-            facts.order().len()
-        );
+        if self.installed_output_selected() {
+            let limit = if editor_order {
+                remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES
+            } else {
+                LEGACY_INSTALLED_CAPTURE_PAGES
+            };
+            ensure!(
+                facts.order().len() <= limit,
+                "Resident source capture supports at most {limit} pages (observed {})",
+                facts.order().len()
+            );
+        }
         let source = observed_source(self, health, &facts)?;
         if prepare_source {
             check(Some(&facts))?;
@@ -3292,11 +3313,25 @@ impl ResidentSourceOwner {
                 } {
                     return Ok(Err(Outcome::Unavailable));
                 }
-                ensure!(original.order().len() <= 16, "native insertion order bound");
+                #[cfg(feature = "installed-resident-output")]
+                let stock = backend.requires_stock_append()?;
+                #[cfg(feature = "installed-resident-output")]
+                let installed_editor = !stock
+                    && self.installed_output_selected()
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.supports_editor_order());
+                #[cfg(not(feature = "installed-resident-output"))]
+                let installed_editor = false;
+                ensure!(
+                    original.order().len() <= native_insertion_page_limit(installed_editor),
+                    "native insertion order bound"
+                );
                 let observed = self.output_observe(health, end)?;
                 exact(&observed, &original)?;
                 #[cfg(feature = "installed-resident-output")]
-                if backend.requires_stock_append()? {
+                if stock {
                     // Stock append is only for a captured Reader question on the final
                     // page. An uncertain result never falls back to resident insertion.
                     if !recover_confirmed || original.order().last() != Some(&original.page().page)
@@ -4261,6 +4296,11 @@ pub(crate) mod tests {
         }
     }
     impl SourceSession for OwnedSession {
+        #[cfg(feature = "installed-resident-output")]
+        fn supports_editor_order(&self) -> bool {
+            self.events.borrow().contains(&"long Reader editor")
+        }
+
         #[cfg(feature = "installed-resident-output")]
         fn show_pending(
             &mut self,
