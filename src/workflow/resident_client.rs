@@ -917,6 +917,20 @@ mod linux {
                 .map_err(|error| self.transport_failure(error).into())
         }
         #[cfg(feature = "installed-resident-output")]
+        pub fn show_pending(
+            &mut self,
+            operation: OperationId,
+            selected: remarkable_open_sdk::PageKey,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<()> {
+            self.client
+                .try_show_pending(operation, selected, deadline, &mut || {
+                    progress().map_err(progress_error)
+                })
+                .map_err(|error| self.transport_failure(error).into())
+        }
+        #[cfg(feature = "installed-resident-output")]
         pub fn inspect_previous_ink_with_progress(
             &mut self,
             operation: OperationId,

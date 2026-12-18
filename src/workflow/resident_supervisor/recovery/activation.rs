@@ -858,6 +858,30 @@ impl Session {
         self.runtime.retire_draft();
     }
 
+    /// Only a transient visual on the already admitted Reader peer. Reuse
+    /// the running request's ownership and input checks without launching a
+    /// fresh service inspection or creating a connection to display a label.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn offer_reader_progress(
+        &mut self,
+        health: &mut ServiceHealth,
+        input: &mut RequestInput,
+        operation: OperationId,
+        page: remarkable_open_sdk::PageKey,
+        deadline: Instant,
+    ) -> Result<()> {
+        let Self { pending, runtime } = self;
+        let identity = runtime.identity().clone();
+        let mut pulse = || {
+            check_deadline(deadline)?;
+            input.require_quiet()?;
+            pending.pulse(&identity, health)
+        };
+        runtime.with_connection(deadline, &mut pulse, |client, progress| {
+            client.show_pending(operation, page, deadline, progress)
+        })
+    }
+
     #[cfg(feature = "installed-resident-output")]
     pub(in crate::workflow) fn with_editor<T>(
         &mut self,
