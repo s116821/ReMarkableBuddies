@@ -1,4 +1,6 @@
-//! Typed source receiving only. Native Writer/confirmation ingress is not supplied here.
+//! Typed source receiving. The application owns shortcut activation and presentation.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(in crate::workflow) mod saved_question;
 use super::*;
 use crate::{
     conversation::{Record, TextScope},
@@ -11,7 +13,7 @@ use std::{collections::BTreeSet, io::Write};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImagePart {
     ImageUse(u32),
-    ResidentOriginal,
+    ResidentOriginal { binding_revision: Uuid },
 }
 
 #[derive(Clone)]
@@ -127,7 +129,7 @@ fn confirmation_image(
     scope: &RequestScope,
     image: &ImageRef,
 ) -> Result<(Turn, ConfirmationSample)> {
-    if image.part != ImagePart::ResidentOriginal {
+    let ImagePart::ResidentOriginal { binding_revision } = image.part else {
         let (_, turn, png) = resolve(ledger, scope, image)?;
         ensure!(
             png.len() <= handwriting::MAX_SAMPLE,
@@ -140,7 +142,7 @@ fn confirmation_image(
                 captured: None,
             },
         ));
-    }
+    };
 
     let binding_id = Ledger::binding_id(scope.source.document, scope.source.page);
     let captured = ledger.store().capture_values(BTreeSet::from([
@@ -165,8 +167,12 @@ fn confirmation_image(
     let Record::Root(root) = Ledger::decode(root)? else {
         anyhow::bail!("conversation root absent");
     };
-    let Record::Binding(binding) = Ledger::decode(value(Namespace::Conversation, binding_id)?)?
-    else {
+    let saved_binding = value(Namespace::Conversation, binding_id)?;
+    ensure!(
+        saved_binding.revision_id == binding_revision,
+        "Question binding changed"
+    );
+    let Record::Binding(binding) = Ledger::decode(saved_binding)? else {
         anyhow::bail!("active Buddy page has no conversation binding");
     };
     let (source, turn) = checked_records(
@@ -480,7 +486,7 @@ impl ConfirmationReport {
     }
 }
 impl Dispatch<'_> {
-    /// Native explicit-intent attachment is unfinished; never infer it from text.
+    /// A caller must supply a confirmed edit. Do not infer it from a draft or a save.
     #[allow(dead_code)]
     pub(crate) fn prepare_handwriting_confirmation(
         &mut self,
