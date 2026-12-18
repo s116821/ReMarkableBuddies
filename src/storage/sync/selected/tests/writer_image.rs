@@ -2508,7 +2508,9 @@ fn check_installed_selected_first_page_using(
                         completion: None,
                     }
                 };
-                let submit = |binding, observation, text: &str| {
+                let submit = |binding: &crate::conversation::SelectedBindingCandidate,
+                              observation: &crate::conversation::SourceObservation,
+                              text: &str| {
                     submit_native_reader(
                         &reader,
                         &policy,
