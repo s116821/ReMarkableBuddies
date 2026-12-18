@@ -445,9 +445,25 @@ impl SharedStockReader {
             &opened,
             &digest(&staged_question_scene(&insert(&prefix))),
         )?;
-        let (pin, pending) = page::claim_answer(&scope, &proof, &accepted, &generated)?;
+        let (pin, pending, tail) = page::claim_answer(
+            &scope,
+            &proof,
+            &accepted,
+            &generated,
+            Keyboard::rm2_maps_text,
+        )?;
         drop(pin);
-        let updated = insert(&format_exchange(prompt, expected));
+        let updated = insert(&format!("{prefix}{tail}"));
+        let Some(pending) = pending else {
+            assert_eq!(
+                tail,
+                format_answer_after_question(
+                    crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE
+                )
+            );
+            return Ok(updated);
+        };
+        assert_eq!(updated, insert(&format_exchange(prompt, expected)));
         let saved = SourceObservation {
             content_revision: Some(digest(&staged_question_scene(&updated))),
             evidence_procedure: crate::conversation::STOCK_SUBMITTED_READBACK.into(),

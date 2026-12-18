@@ -35,7 +35,8 @@ impl Workflow {
         })?;
         Ok(
             match question.finish(&scope, self, &mut input, &accepted, &generated, None) {
-                Ok(_) => TypedReplyDelivery::Confirmed,
+                Ok(Some(_)) => TypedReplyDelivery::Confirmed,
+                Ok(None) => TypedReplyDelivery::AwaitingPage,
                 Err(error) => {
                     log::info!(
                         "Shared Reader retained the answer without confirmed display: {error:#}"
@@ -142,7 +143,7 @@ impl Workflow {
                 )?
             };
             match question.finish(&scope, workflow, input, &accepted, &generated, Some(identity)) {
-                Ok((observation, page, root_revision)) => {
+                Ok(Some((observation, page, root_revision))) => {
                     let next = StockTypedBaseline::saved_selected_reply(
                         observation,
                         scope.binding.binding_revision(),
@@ -151,6 +152,7 @@ impl Workflow {
                     ).inspect_err(|error| log::warn!("Shared Reader next draft unavailable: {error:#}")).ok();
                     Ok(EditorReply { delivery: Ok(TypedReplyDelivery::Confirmed), next })
                 }
+                Ok(None) => Ok(EditorReply { delivery: Ok(TypedReplyDelivery::AwaitingPage), next: None }),
                 Err(error) => {
                     log::info!("Shared Reader retained the answer without confirmed native display: {error:#}");
                     Ok(EditorReply { delivery: Ok(TypedReplyDelivery::AwaitingPage), next: None })
