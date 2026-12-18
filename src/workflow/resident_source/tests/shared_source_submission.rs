@@ -3038,7 +3038,11 @@ impl ResidentRenderer for SavedSceneOutput {
             !self.fail_after_answer_input || typed != "\nA: Four.\n",
             "fixture lost the answer input acknowledgment"
         );
-        if self.edit_at_release && typed.ends_with("Four.\n") {
+        if self.edit_at_release
+            && (typed.ends_with("Four.\n")
+                || (lease.owner.blank_start_requested()
+                    && matches!(text, ResidentOutputText::Plain(""))))
+        {
             lease.owner.foreground_interrupted = true;
             let closing = lease.current();
             assert!(closing.is_err());
@@ -4279,11 +4283,15 @@ fn check_ordinary_submissions(
             (true, _) => EARLIER_SCENE,
             (false, _) => "",
         };
-        let scene = saved_readback.map(|readback| match readback {
-            SavedReadback::DuringRender | SavedReadback::FirstScene(_) => written.clone(),
-            _ if reuse => Rc::new(RefCell::new(vec![previous.to_owned()])),
-            _ => Rc::new(RefCell::new(Vec::new())),
-        });
+        let scene = if blank_start {
+            Some(Rc::new(RefCell::new(Vec::new())))
+        } else {
+            saved_readback.map(|readback| match readback {
+                SavedReadback::DuringRender | SavedReadback::FirstScene(_) => written.clone(),
+                _ if reuse => Rc::new(RefCell::new(vec![previous.to_owned()])),
+                _ => Rc::new(RefCell::new(Vec::new())),
+            })
+        };
         let source_digest = Rc::new(RefCell::new(None));
         let stock_navigation = stock_adjacent.then(|| Rc::new(RefCell::new(Vec::new())));
         let mut backend = RecognitionProbe {
@@ -4339,6 +4347,7 @@ fn check_ordinary_submissions(
                 Some(SavedReadback::WithUnsentDraft { .. }) => {
                     Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
                 }
+                _ if blank_start => Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
                 _ => cleanup_settled.then_some("installed-quiet-fresh-scene-exact-readback-v1"),
             },
             fail_after_answer_input: uncertain_answer,
@@ -5194,9 +5203,56 @@ fn check_ordinary_submissions(
                     Some(Reply::InsertionObserved { target: observed, after_order })
                     if *observed == target && after_order.as_slice() == [source_key, target.page, buddy_key]
                 ));
+                const FIRST_DRAFT: &str = "What is six times four?";
+                let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+                assert_eq!(written.borrow().as_slice(), &[heading.as_str()]);
+                let scene = scene.as_ref().context("blank title save fixture missing")?;
+                assert!(scene.borrow().is_empty());
+                let saved = format!("{heading}{FIRST_DRAFT}");
+                let bytes = staged_question_scene(&saved);
+                let root_before = ledger.expected(Namespace::Conversation, conversation)?;
+
+                let mut workflow = service.into_workflow();
+                let runtime = workflow
+                    .resident_source
+                    .as_ref()
+                    .and_then(ResidentSourceOwner::native_reply_identity)
+                    .context("blank title has no resident editor")?;
+                let visit = SourceObservation {
+                    document,
+                    page: opened,
+                    session: runtime_session(&runtime),
+                    visit: "fixture-open-page-visit".into(),
+                    content_revision: Some(crate::storage::digest(&bytes)),
+                    order_revision: None,
+                    capability_revision: crate::storage::digest(b"profile"),
+                    evidence_procedure: "installed-saved-draft-v1".into(),
+                };
+                use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
+                assert!(
+                    StockTypedBaseline::reopen_native(&ledger, document, opened, || {
+                        Ok((visit.clone(), bytes.clone()))
+                    })?
+                    .is_none()
+                );
+
+                scene.borrow_mut().push(saved);
+                assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
+                workflow.finish_request()?;
                 assert_eq!(steps.get(), 0);
-                assert_eq!(written.borrow().as_slice(), &[""]);
-                drop((service, ledger, store));
+                assert_eq!(
+                    ledger.expected(Namespace::Conversation, conversation)?,
+                    root_before
+                );
+                assert!(ledger
+                    .inspect(conversation, false)?
+                    .iter()
+                    .all(|record| !matches!(record, Record::Turn(_))));
+
+                drop((live, workflow, dispatch, ledger, store));
+                let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
+                check_blank_first_submit(&reopened, &visit, &heading, FIRST_DRAFT, &bytes)?;
+                drop(reopened);
                 std::fs::remove_dir_all(base)?;
                 continue;
             }
@@ -6172,6 +6228,63 @@ fn check_ordinary_submissions(
         }
         std::fs::remove_dir_all(base)?;
     }
+    Ok(())
+}
+
+fn check_blank_first_submit(
+    ledger: &Ledger,
+    visit: &SourceObservation,
+    heading: &str,
+    draft: &str,
+    bytes: &[u8],
+) -> Result<()> {
+    use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
+
+    let reopen = |current: &SourceObservation, scene: &[u8]| {
+        StockTypedBaseline::reopen_native(ledger, visit.document, visit.page, || {
+            Ok((current.clone(), scene.to_vec()))
+        })
+    };
+    let changed = staged_question_scene(&format!("Changed title\n\n{draft}"));
+    let mut stale = visit.clone();
+    stale.content_revision = Some(crate::storage::digest(&changed));
+    assert!(reopen(&stale, &changed)?.is_none());
+    let mut moved = visit.clone();
+    moved.page = ConversationId::new_v4();
+    assert!(reopen(&moved, bytes).is_err());
+
+    let (baseline, scene) = reopen(visit, bytes)?.context("saved blank title did not arm")?;
+    let binding = baseline.subscription()?;
+    assert_eq!(
+        binding.page.document.to_string(),
+        visit.document.to_string()
+    );
+    assert_eq!(binding.page.page.to_string(), visit.page.to_string());
+    assert_eq!(binding.before, heading);
+    assert!(binding.after.is_empty());
+    let (source, recovered) = baseline
+        .clone()
+        .saved_draft(&scene)?
+        .context("missing first draft")?;
+    assert_eq!(&source, visit);
+    assert_eq!(recovered, draft);
+
+    // The live editor retains an explicit Submit before asking for a clear.
+    let submitted = baseline.retain_live(ledger, ConversationId::new_v4(), &recovered)?;
+    submitted.check_current(ledger)?;
+    assert_eq!(submitted.turn().text.as_deref(), Some(draft));
+    assert!(baseline
+        .retain_live(ledger, ConversationId::new_v4(), draft)
+        .is_err());
+    let records = ledger.inspect(submitted.turn().conversation, false)?;
+    let turns: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turns, [submitted.turn()]);
     Ok(())
 }
 

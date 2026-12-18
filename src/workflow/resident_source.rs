@@ -387,6 +387,8 @@ struct ReaderSave {
 
 #[cfg(feature = "installed-resident-output")]
 enum ReaderSavePending {
+    // A blank conversation has a bound root but no turn to complete.
+    BlankStart(crate::storage::Uuid),
     Ordinary(Box<(crate::conversation::PendingResidentReaderOutput, String)>),
     Selected(Box<crate::conversation::selected_reader_output::Pending>),
 }
@@ -911,7 +913,7 @@ impl ResidentSourceOwner {
             // Drain a ready reply once, without waiting or writing more keys.
             if matches!(
                 self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
-                Some(ReaderSavePending::Ordinary(_))
+                Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::BlankStart(_))
             ) {
                 self.check_reader_save();
             }
@@ -1067,8 +1069,8 @@ impl ResidentSourceOwner {
             .as_ref()
             .context("Reader save pending acknowledgment absent")?;
         let (observation, baseline) = match pending {
-            ReaderSavePending::Ordinary(_) => {
-                // After the final key, a new edit can share the reply's save.
+            ReaderSavePending::Ordinary(_) | ReaderSavePending::BlankStart(_) => {
+                // After the final key, a new edit can share the title or reply save.
                 // Continue to reject input loss even when the scene proves the reply.
                 input.poll()?;
                 let Some(reply) = save.watch.observe_submitted_reply(&save.expected)? else {
@@ -1095,44 +1097,54 @@ impl ResidentSourceOwner {
                 && observation.capability_revision == save.render_profile,
             "Reader save differs from its render session"
         );
-        match pending {
+        let ledger = crate::conversation::Ledger::new(self.store.clone());
+        let root = match pending {
+            ReaderSavePending::BlankStart(root) => *root,
             ReaderSavePending::Ordinary(ordinary) => {
                 let (pending, stored_answer) = ordinary.as_ref();
-                let ledger = crate::conversation::Ledger::new(self.store.clone());
-                let root = ledger.complete_saved_reader_output(
+                ledger.complete_saved_reader_output(
                     pending,
                     save.binding_revision,
                     &save.render_session,
                     &save.render_profile,
                     observation.clone(),
                     stored_answer,
-                )?;
-                if let Some(page) = baseline {
-                    use super::orchestrator::stock_reader::StockTypedBaseline;
-                    if self.editor.supports_history() {
-                        self.editor.delivered(
-                            StockTypedBaseline::native_arm(
-                                &ledger,
-                                observation.clone(),
-                                save.binding_revision,
-                                root,
-                                page.clone(),
-                            )
-                            .ok(),
-                        );
+                )?
+            }
+            ReaderSavePending::Selected(selected) => {
+                selected.complete(observation)?;
+                return Ok(true);
+            }
+        };
+        if let Some(page) = baseline {
+            use super::orchestrator::stock_reader::StockTypedBaseline;
+            if self.editor.supports_history() {
+                let armed = StockTypedBaseline::native_arm(
+                    &ledger,
+                    observation.clone(),
+                    save.binding_revision,
+                    root,
+                    page.clone(),
+                )
+                .ok();
+                if matches!(pending, ReaderSavePending::BlankStart(_)) {
+                    // A title is a draft boundary, never an undoable exchange.
+                    if self.editor.enabled() {
+                        self.editor.stage(armed);
                     }
-                    if !StockTypedBaseline::remember_native_reply(
-                        &ledger,
-                        observation,
-                        save.binding_revision,
-                        root,
-                        page,
-                    ) {
-                        log::warn!("Could not cache the conversation for draft recovery");
-                    }
+                } else {
+                    self.editor.delivered(armed);
                 }
             }
-            ReaderSavePending::Selected(selected) => selected.complete(observation)?,
+            if !StockTypedBaseline::remember_native_reply(
+                &ledger,
+                observation,
+                save.binding_revision,
+                root,
+                page,
+            ) {
+                log::warn!("Could not cache the conversation for draft recovery");
+            }
         }
         Ok(true)
     }
@@ -1534,7 +1546,7 @@ impl ResidentSourceOwner {
                 .is_err_and(|e| e.is::<ForegroundInterrupted>())
             && matches!(
                 self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
-                Some(ReaderSavePending::Ordinary(_))
+                Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::BlankStart(_))
             );
         #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
@@ -3544,6 +3556,32 @@ impl ResidentSourceOwner {
             )?;
         }
         #[cfg(feature = "installed-resident-output")]
+        let blank = if !already_open
+            && newly_created
+            && self.blank_start_requested()
+            && text.is_empty()
+            && self.installed_output_selected()
+            && backend.opens_submission_page()
+        {
+            // Blank Start renders directly, without Reader's earlier model-dispatch
+            // step. Bind the inserted page now so its save watch precedes typing.
+            use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
+            backend.bind_opened_page(ledger, conversation, &target, None)?;
+            let HistoricalCandidate(binding) = ledger.inspect_page_association(
+                conversation,
+                crate::storage::Uuid::from_bytes(*target.page().document.as_bytes()),
+                crate::storage::Uuid::from_bytes(*target.page().page.as_bytes()),
+            )?
+            else {
+                anyhow::bail!("Blank conversation binding unavailable");
+            };
+            Some(binding)
+        } else {
+            None
+        };
+        #[cfg(feature = "installed-resident-output")]
+        let association = blank.as_deref().or(association);
+        #[cfg(feature = "installed-resident-output")]
         let reopened_watch = if reopened && !append {
             Some(
                 self.opened_output
@@ -3557,9 +3595,17 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         let mut watch = match (reopened_watch, text, association) {
             (Some(watch), _, _) => Some(watch),
-            (None, ResidentOutputText::Plain(""), Some(binding)) if showing_title => {
+            (None, ResidentOutputText::Plain(""), Some(binding))
+                if showing_title || blank.is_some() =>
+            {
+                use super::resident_output::development::saved_reader::WatchSetupUnavailable;
                 match backend.watch_reader_save(&runtime, &target, binding) {
                     Ok(Some(watch)) => Some(watch),
+                    // The renderer independently verifies a new blank page.
+                    // Only a missing watcher can fall back to a title without
+                    // Submit. A changed page or visit must still stop input.
+                    Ok(None) if blank.is_some() => None,
+                    Err(error) if blank.is_some() && error.is::<WatchSetupUnavailable>() => None,
                     _ => return Ok(Outcome::Unavailable),
                 }
             }
@@ -3676,7 +3722,8 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         let check_before_input = bound_input || scene_claim.is_some();
         #[cfg(feature = "installed-resident-output")]
-        let watched_reply = bound_answer && (append || watch.is_some());
+        let watched_reply =
+            (blank.is_some() && watch.is_some()) || (bound_answer && (append || watch.is_some()));
         #[cfg(not(feature = "installed-resident-output"))]
         let watched_reply = false;
         #[cfg(not(feature = "installed-resident-output"))]
@@ -3768,9 +3815,11 @@ impl ResidentSourceOwner {
             backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
         }
         #[cfg(feature = "installed-resident-output")]
-        if let (ResidentOutputText::Reader { .. }, Some(binding), Some(mut expected)) =
-            (text, association, _typed)
-        {
+        if let (true, Some(binding), Some(mut expected)) = (
+            blank.is_some() || matches!(text, ResidentOutputText::Reader { .. }),
+            association,
+            _typed,
+        ) {
             if let Some(shown) = self
                 .opened_output
                 .as_mut()
@@ -3785,7 +3834,9 @@ impl ResidentSourceOwner {
                 binding_revision: binding.binding_revision(),
                 render_session: runtime_session(&rendered_runtime),
                 render_profile: runtime_fingerprint(&rendered_runtime.profile_sha256),
-                pending: None,
+                pending: blank
+                    .as_ref()
+                    .map(|binding| ReaderSavePending::BlankStart(binding.root_revision())),
                 input: None,
             });
         }

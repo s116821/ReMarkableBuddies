@@ -2289,6 +2289,15 @@ pub(in crate::workflow) mod saved_reader {
         first_notebook: bool,
     }
 
+    #[derive(Debug)]
+    pub(in crate::workflow) struct WatchSetupUnavailable;
+
+    impl std::fmt::Display for WatchSetupUnavailable {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Cannot watch the notebook for a saved scene")
+        }
+    }
+
     pub(in crate::workflow) struct SceneEvents {
         events: Inotify,
         path: PathBuf,
@@ -2441,7 +2450,8 @@ pub(in crate::workflow) mod saved_reader {
                     && owner.page == target.page().page.to_string(),
                 "Reader save target is not the open page"
             );
-            let mut scene = SceneEvents::new(NativeOutputBackend::page_path(target))?;
+            let mut scene = SceneEvents::new(NativeOutputBackend::page_path(target))
+                .context(WatchSetupUnavailable)?;
             let (baseline, previous) =
                 baseline(&scene.path, (0, 0), fresh_revision, first_notebook)?;
             ensure!(
