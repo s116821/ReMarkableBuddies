@@ -13,6 +13,7 @@ use crate::{
         },
         resident_output::development::saved_reader::draft_scene,
         resident_output::{format_question, ReaderAbout},
+        resident_source::editor::EditorReply,
     },
 };
 
@@ -306,8 +307,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             input,
             None,
             |_, _, _, current, draft| clear_if_current(current, draft),
-        )
-        .map(|(delivery, _)| delivery)
+        )?
+        .delivery
     }
 
     /// Retain the deliberate live editor submission before asking it to clear.
@@ -315,7 +316,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         &mut self,
         dispatch: &mut Dispatch<'_>,
         offer: crate::workflow::resident_source::editor::Offer,
-    ) -> Result<(TypedReplyDelivery, Option<StockTypedBaseline>)> {
+    ) -> Result<EditorReply> {
         let draft = offer.draft;
         self.deliver_native_typed_followup(
             dispatch,
@@ -343,7 +344,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             &SourceObservation,
             &str,
         ) -> Result<()>,
-    ) -> Result<(TypedReplyDelivery, Option<StockTypedBaseline>)> {
+    ) -> Result<EditorReply> {
         dispatch.require_ledger(&self.ledger)?;
         ensure!(
             dispatch.admits(Mode::Reader, false) || dispatch.admits(Mode::Writer, false),
@@ -476,7 +477,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             next
         };
-        delivery.map(|delivery| (delivery, next))
+        Ok(EditorReply { delivery, next })
     }
 
     /// Read an edit above the last verified content on the same bound page.

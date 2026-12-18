@@ -299,6 +299,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
                 .into_baseline(binding)
                 .expect("verified feedback remains editable");
             assert_eq!(baseline.observation.evidence_procedure, super::PROCEDURE);
+            crate::workflow::resident_source::editor::check_failed_reply_subscription(&baseline)?;
             assert_eq!(
                 baseline
                     .draft(binding, &baseline.observation, &saved)?

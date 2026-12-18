@@ -2435,7 +2435,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             if let Some(mut offer) = self.workflow.take_editor_offer() {
                 let Some(local) = dispatch.as_deref_mut() else {
-                    self.workflow.finish_editor_offer(None);
+                    self.workflow.end_next_message_wait();
                     continue;
                 };
                 // A successor is already durable. Consume it only after the
@@ -2450,15 +2450,11 @@ impl<M: LLMEngine> Orchestrator<M> {
                         None => break result,
                     }
                 };
-                match delivery {
-                    Ok((_, next)) => self.workflow.finish_editor_offer(next),
-                    Err(error) => {
-                        self.workflow.finish_editor_offer(None);
-                        if self.workflow.runtime_failed() {
-                            return Err(error);
-                        }
-                        error!("Typed reply interrupted: {error:#}");
+                if let Err(error) = self.workflow.finish_editor_offer(delivery) {
+                    if self.workflow.runtime_failed() {
+                        return Err(error);
                     }
+                    error!("Typed reply interrupted: {error:#}");
                 }
                 continue;
             }

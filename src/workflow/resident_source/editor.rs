@@ -11,6 +11,7 @@ use crate::{
     },
     storage::Uuid,
     workflow::{
+        conversation_dispatch::TypedReplyDelivery,
         orchestrator::stock_reader::{exchange::LiveExchange, revisit, StockTypedBaseline},
         Workflow,
     },
@@ -41,6 +42,26 @@ pub(in crate::workflow) struct Offer {
     pub input: RequestInput,
     // Present only when a second Submit displaced an active Reader answer.
     pub retained: Option<SubmittedUser>,
+}
+
+// A verified failure notice can delimit the next draft even on a failed turn.
+pub(in crate::workflow) struct EditorReply {
+    pub delivery: Result<TypedReplyDelivery>,
+    pub next: Option<StockTypedBaseline>,
+}
+
+impl EditorReply {
+    fn finish(self, editor: Option<&mut DraftInput>) -> Result<()> {
+        if let Some(editor) = editor {
+            if self.delivery.is_ok() {
+                editor.delivered(self.next);
+            } else if editor.enabled() {
+                // A notice does not grant ownership of an undoable answer.
+                editor.stage(self.next);
+            }
+        }
+        self.delivery.map(|_| ())
+    }
 }
 
 // Unwind only the gesture wait. This wakeup does not admit a touch request.
@@ -456,11 +477,46 @@ impl Workflow {
         Ok(())
     }
 
-    pub(in crate::workflow) fn finish_editor_offer(&mut self, next: Option<StockTypedBaseline>) {
-        if let Some(owner) = self.resident_source.as_mut() {
+    pub(in crate::workflow) fn finish_editor_offer(
+        &mut self,
+        reply: Result<EditorReply>,
+    ) -> Result<()> {
+        let healthy = !self.runtime_failed();
+        let editor = self.resident_source.as_mut().and_then(|owner| {
             // Dropping the peer also cancels offers rejected before retention.
             owner.cancel_editor();
-            owner.editor.delivered(next);
-        }
+            healthy.then_some(&mut owner.editor)
+        });
+        reply?.finish(editor)
     }
+}
+
+#[cfg(test)]
+pub(in crate::workflow) fn check_failed_reply_subscription(
+    saved: &StockTypedBaseline,
+) -> Result<()> {
+    let expected = saved.subscription()?;
+    for (corner, next, armed) in [
+        (Some(TriggerCorner::LowerRight), Some(saved.clone()), true),
+        (Some(TriggerCorner::LowerRight), None, false),
+        (None, Some(saved.clone()), false),
+    ] {
+        let mut editor = DraftInput {
+            corner,
+            ..Default::default()
+        };
+        let reply = EditorReply {
+            delivery: Err(anyhow::anyhow!("provider failed")),
+            next,
+        };
+        let error = reply.finish(Some(&mut editor)).unwrap_err();
+        assert_eq!(error.to_string(), "provider failed");
+        assert!(editor.history.is_none() && editor.offer.is_none() && !editor.visit_pending);
+        let subscription = editor
+            .baseline
+            .map(|page| page.subscription())
+            .transpose()?;
+        assert!(subscription.as_ref() == armed.then_some(&expected));
+    }
+    Ok(())
 }
