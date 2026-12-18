@@ -153,6 +153,9 @@ impl OriginalCompanion {
             .stopped_samples(first.get(UNIT)?, group, last.get(UNIT)?, deadline)?
             .is_some())
     }
+    pub(in crate::workflow::resident_supervisor) fn group(&self) -> &super::super::GroupBaseline {
+        self.original.group()
+    }
     pub fn stopped_group(&self) -> Result<GroupObservation> {
         self.original.group().observe()
     }
