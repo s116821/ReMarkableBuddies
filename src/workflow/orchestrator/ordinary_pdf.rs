@@ -835,6 +835,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         attempt.advance_pdf_evidence(ledger, &expected, evidence.root())?;
         let answer = {
             let workflow = RefCell::new(&mut self.workflow);
+            let offered = std::cell::Cell::new(false);
             let progress = || {
                 source.check_deadline()?;
                 source.progress(&mut workflow.borrow_mut())
@@ -847,7 +848,18 @@ impl<M: LLMEngine> Orchestrator<M> {
                 progress()?;
                 attempt.check_selected()?;
                 source.require_current(&mut workflow.borrow_mut())?;
-                evidence.with_current(ledger, call)
+                evidence.with_current(ledger, call)?;
+                // Start the provider first. Research and composition may both
+                // dispatch, but they share a single question and progress label.
+                if source.book.is_none() && !offered.replace(true) {
+                    let workflow = &mut **workflow.borrow_mut();
+                    if let (Some(owner), Some(health)) =
+                        (&mut workflow.resident_source, &mut workflow.service_health)
+                    {
+                        owner.show_reader_progress(health);
+                    }
+                }
+                Ok(())
             };
             followup_research::answer(
                 ledger,
@@ -863,6 +875,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                 submit,
             )
         };
+        if let Some(owner) = self.workflow.resident_source.as_mut() {
+            owner.clear_reader_progress();
+        }
         let opened = self.workflow.opened_submission().is_some();
         let guard_failure = |error: anyhow::Error, root| {
             if opened {
