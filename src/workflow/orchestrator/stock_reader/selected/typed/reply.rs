@@ -6,6 +6,7 @@ use crate::{
         SelectedReaderAcknowledgment,
     },
     memory::{Provider, QueryResult},
+    workflow::resident_source::editor::{EditorReply, Offer},
 };
 
 impl Workflow {
@@ -19,17 +20,7 @@ impl Workflow {
         mut input: RequestInput,
     ) -> Result<TypedReplyDelivery> {
         let (scope, request) = self.take_shared_reader(pending, cleared, scene)?;
-        let effective = config::resolve(
-            scope.policy.config(),
-            Overrides::default(),
-            Environment::current(),
-        )?;
-        let mut engine = OpenAI::new(
-            effective.model,
-            effective.key.into_string(),
-            effective.base_url,
-        )
-        .with_single_request();
+        let mut engine = scope.engine()?;
         let notebook = Notebook::installed()?.for_typed_reply();
         let opened = notebook.select_in(&cleared.session)?;
         let target = StockOutputTarget {
@@ -38,13 +29,13 @@ impl Workflow {
             baseline: Some(scene),
             inserted: false,
         };
-        let (question, token) = page::Question::show(&scope, self, &target, &mut input)?;
+        let (question, token) = page::Question::show(&scope, self, &target, &mut input, None)?;
         let (accepted, generated) = scope.respond(&token, request, &mut engine, &mut || {
             self.check_request_progress()
         })?;
         Ok(
-            match question.finish(&scope, self, &mut input, &accepted, &generated) {
-                Ok(()) => TypedReplyDelivery::Confirmed,
+            match question.finish(&scope, self, &mut input, &accepted, &generated, None) {
+                Ok(_) => TypedReplyDelivery::Confirmed,
                 Err(error) => {
                     log::info!(
                         "Shared Reader retained the answer without confirmed display: {error:#}"
@@ -54,15 +45,149 @@ impl Workflow {
             },
         )
     }
+
+    /// Retain the editor's exact offer in the selected conversation before
+    /// acknowledging its clear. Only a verified save can arm another wait.
+    pub(in crate::workflow) fn submit_selected_native_reader(
+        &mut self,
+        config_path: &Path,
+        conversation: Uuid,
+        offer: Offer,
+    ) -> Result<EditorReply> {
+        let Offer {
+            armed,
+            draft,
+            text,
+            input,
+            retained,
+        } = offer;
+        ensure!(
+            retained.is_none(),
+            "Shared Reader requires an unretained Submit"
+        );
+        let operation = Uuid::from_bytes(*draft.0.as_bytes());
+        let expected = armed.observation();
+        let (reader, policy, token) = self.shared_composer(config_path)?;
+        let binding = bound_page(&reader, &token, conversation, expected)?;
+        ensure!(
+            binding.binding_revision() == armed.binding_revision
+                && armed.root_revision == Some(binding.root_revision()),
+            "Shared Reader conversation changed after the editor was armed"
+        );
+        let notebook = Notebook::installed()?.for_typed_reply();
+        self.with_native_reply_input(expected, input, |workflow, input, identity, keyboard| {
+            let opened = StockTypedBaseline::submitted_page(&notebook, identity, expected)?;
+            confirm_stock(&notebook, &opened, input)?;
+            use crate::workflow::resident_output::development::saved_reader::{
+                draft_scene, stock_typed_insertion,
+            };
+            let (current, current_scene) = draft_scene(identity, &opened.facts)?;
+            ensure!(
+                current.document == expected.document && current.page == expected.page
+                    && current.visit == expected.visit && current.session == expected.session
+                    && current.capability_revision == expected.capability_revision,
+                "Shared Reader editor visit changed"
+            );
+            if let Some(order) = expected.order_revision.as_deref() {
+                ensure!(
+                    order == digest(&serde_json::to_vec(&opened.order())?),
+                    "Shared Reader page order changed"
+                );
+            }
+            let page = native_text::read(&current_scene)?;
+            if page != armed.page {
+                let edited = stock_typed_insertion(&armed.page, &page)?;
+                ensure!(edited == text, "Shared Reader scene differs from the submitted draft");
+            }
+            input.require_quiet()?;
+            let mut user = turn(
+                conversation, operation, Role::User, Outcome::Interpreted, Some(text.clone()),
+            )?;
+            user.id = crate::writer::stage(operation, "composer-user");
+            let submitted = crate::conversation::selected_reviewed_save::submit_native_reader(
+                &reader, &policy, &binding, expected, user, &text,
+            )?;
+            let scope = SharedStockReader { reader, policy, binding, submitted, previous: armed.page.clone() };
+            let (cleared, scene) = workflow.confirm_native_clear(
+                &notebook, &opened, identity, input, &current, &scope.previous, &text,
+                Some(scope.policy.deadline()),
+                |workflow, input| workflow.clear_editor_draft(input, conversation, draft),
+            )?;
+            let request = scope.submitted.context(&scope.reader, &scope.policy, &scope.binding)?;
+            let target = StockOutputTarget {
+                notebook: &notebook, opened: &opened, baseline: Some(&scene), inserted: false,
+            };
+            let mut engine = scope.engine()?;
+            let (question, token) = page::Question::show(&scope, workflow, &target, input, Some((&cleared, keyboard)))?;
+            let (accepted, generated) = {
+                let observer = RefCell::new(&mut *input);
+                scope.respond_with_handoff(
+                    &token, request, &mut engine,
+                    &mut || {
+                        workflow.check_request_progress()?;
+                        // Keep observing loss during generation. A later edit vetoes
+                        // more keys, but does not invalidate an answer in progress.
+                        observer.borrow_mut().poll()?;
+                        Ok(())
+                    },
+                    &mut || {
+                        observer.borrow_mut().require_quiet()?;
+                        question.require_native_current(identity)?;
+                        observer.borrow_mut().require_quiet()
+                    },
+                )?
+            };
+            match question.finish(&scope, workflow, input, &accepted, &generated, Some(identity)) {
+                Ok((observation, page, root_revision)) => {
+                    let next = StockTypedBaseline::saved_selected_reply(
+                        observation,
+                        scope.binding.binding_revision(),
+                        root_revision,
+                        page,
+                    ).inspect_err(|error| log::warn!("Shared Reader next draft unavailable: {error:#}")).ok();
+                    Ok(EditorReply { delivery: Ok(TypedReplyDelivery::Confirmed), next })
+                }
+                Err(error) => {
+                    log::info!("Shared Reader retained the answer without confirmed native display: {error:#}");
+                    Ok(EditorReply { delivery: Ok(TypedReplyDelivery::AwaitingPage), next: None })
+                }
+            }
+        })
+    }
 }
 
 impl SharedStockReader {
+    fn engine(&self) -> Result<OpenAI> {
+        let effective = config::resolve(
+            self.policy.config(),
+            Overrides::default(),
+            Environment::current(),
+        )?;
+        Ok(OpenAI::new(
+            effective.model,
+            effective.key.into_string(),
+            effective.base_url,
+        )
+        .with_single_request())
+    }
+
     pub(super) fn respond(
         &self,
         token: &SelectionToken,
         request: SelectedReaderRequest,
         engine: &mut dyn LLMEngine,
         progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<(SelectionToken, SelectedReaderAcknowledgment)> {
+        self.respond_with_handoff(token, request, engine, progress, &mut || Ok(()))
+    }
+
+    fn respond_with_handoff(
+        &self,
+        token: &SelectionToken,
+        request: SelectedReaderRequest,
+        engine: &mut dyn LLMEngine,
+        progress: &mut dyn FnMut() -> Result<()>,
+        require_handoff: &mut dyn FnMut() -> Result<()>,
     ) -> Result<(SelectionToken, SelectedReaderAcknowledgment)> {
         let SelectedReaderRequest {
             context,
@@ -124,7 +249,7 @@ impl SharedStockReader {
                 progress()?;
                 self.policy.check_progress(&self.reader, token)
             },
-            |engine, progress| self.send(token, joined, engine, progress),
+            |engine, progress| self.send(token, joined, engine, progress, require_handoff),
         )?;
         let FollowupAnswer::ReaderAnswer { text } = answer else {
             anyhow::bail!("Expected a typed Reader reply");
@@ -145,6 +270,7 @@ impl SharedStockReader {
         memory: Option<(&dyn Provider, &QueryResult)>,
         engine: &mut dyn LLMEngine,
         progress: &mut dyn FnMut() -> Result<()>,
+        require_handoff: &mut dyn FnMut() -> Result<()>,
     ) -> Result<String> {
         let policy = &self.policy;
         let mut attempted = false;
@@ -160,6 +286,7 @@ impl SharedStockReader {
                     |store: &Store| policy.verify_locked(store, &self.reader, token, &mut reads);
                 let mut send = || {
                     ensure!(!sent, "Repeated shared Reader submission");
+                    require_handoff()?;
                     policy.start_model_wait()?;
                     submit()?;
                     sent = true;

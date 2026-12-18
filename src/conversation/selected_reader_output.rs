@@ -14,10 +14,14 @@ pub(crate) fn reader_scene_operation(
     user: &IntentRecordRef,
     target: &SelectedFirstOutputTarget,
 ) -> Uuid {
-    if target.source().evidence_procedure == settlement::STOCK_REUSED_PREWRITE {
-        crate::writer::stage(user.record_id, "stock-reused-reader-scene")
-    } else {
-        first_reader_scene_operation(opening)
+    match target.source().evidence_procedure.as_str() {
+        settlement::STOCK_REUSED_PREWRITE => {
+            crate::writer::stage(user.record_id, "stock-reused-reader-scene")
+        }
+        settlement::INSTALLED_REUSED_PREWRITE => {
+            crate::writer::stage(user.record_id, "installed-reused-reader-scene")
+        }
+        _ => first_reader_scene_operation(opening),
     }
 }
 
@@ -77,17 +81,20 @@ impl SelectedAdmission {
             id,
             BTreeSet::new(),
             Record::Receipt(Receipt {
-                fingerprint: if target.source().evidence_procedure
-                    == settlement::STOCK_REUSED_PREWRITE
-                {
-                    Ledger::fingerprint(&(
+                fingerprint: match target.source().evidence_procedure.as_str() {
+                    settlement::STOCK_REUSED_PREWRITE => Ledger::fingerprint(&(
                         "selected-stock-reused-reader-scene-v1",
                         root,
                         user,
                         target.source(),
-                    ))?
-                } else {
-                    Ledger::fingerprint(&("selected-first-reader-scene-v1", root, user))?
+                    ))?,
+                    settlement::INSTALLED_REUSED_PREWRITE => Ledger::fingerprint(&(
+                        "selected-installed-reused-reader-scene-v1",
+                        root,
+                        user,
+                        target.source(),
+                    ))?,
+                    _ => Ledger::fingerprint(&("selected-first-reader-scene-v1", root, user))?,
                 },
                 acknowledgment: Acknowledgment {
                     operation,
@@ -238,7 +245,19 @@ impl SelectedAdmission {
 }
 
 impl Pending {
+    pub(crate) fn conversation(&self) -> Uuid {
+        self.request.conversation
+    }
+
+    pub(crate) fn binding_revision(&self) -> Uuid {
+        self.binding.revision_id
+    }
+
     pub(crate) fn complete(&self, observation: SourceObservation) -> Result<()> {
+        self.complete_with_root(observation).map(|_| ())
+    }
+
+    pub(crate) fn complete_with_root(&self, observation: SourceObservation) -> Result<Uuid> {
         self.admission.mutate(|store| {
             let snapshot = store
                 .selected_snapshot(self.admission.scope(), MAX_ITEMS)?
@@ -352,7 +371,9 @@ impl Pending {
                 vec![completed, fact],
                 BTreeMap::new(),
             )?;
-            Ok(())
+            // Settlement advances the assistant and its outcome fact. The
+            // checked conversation root remains current in that publication.
+            Ok(root_head.revision_id)
         })
     }
 }

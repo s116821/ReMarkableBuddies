@@ -50,6 +50,22 @@ pub(super) fn return_question_position(
 }
 
 impl StockTypedBaseline {
+    pub(in crate::workflow) fn saved_selected_reply(
+        observation: SourceObservation,
+        binding_revision: Uuid,
+        root_revision: Uuid,
+        page: native_text::NativeText,
+    ) -> Result<Self> {
+        history_heading_steps(&page)?;
+        Ok(Self {
+            observation,
+            binding_revision,
+            root_revision: Some(root_revision),
+            retained_draft: None,
+            page,
+        })
+    }
+
     pub(in crate::workflow) fn selected_native(
         ledger: &Ledger,
         identity: &remarkable_open_sdk::native_adapter::RuntimeIdentity,
@@ -273,6 +289,71 @@ impl StockTypedBaseline {
     }
 }
 
+impl Workflow {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::workflow) fn confirm_native_clear(
+        &mut self,
+        notebook: &Notebook,
+        selected: &Selection,
+        identity: &remarkable_open_sdk::native_adapter::RuntimeIdentity,
+        input: &mut RequestInput,
+        expected: &SourceObservation,
+        previous: &native_text::NativeText,
+        text: &str,
+        request_deadline: Option<Instant>,
+        clear: impl FnOnce(&mut Workflow, &mut RequestInput) -> Result<()>,
+    ) -> Result<(SourceObservation, Vec<u8>)> {
+        input.require_quiet()?;
+        // Start observing before the editor can save the clear.
+        let mut watch = notebook
+            .scene_path(selected)
+            .and_then(SceneEvents::new)
+            .ok();
+        if let Some(end) = request_deadline {
+            ensure!(
+                Instant::now() < end,
+                "Reader Submit expired before clearing"
+            );
+        }
+        clear(self, input)?;
+        let save_limit = Instant::now() + SAVE_BUDGET;
+        let deadline = request_deadline.map_or(save_limit, |end| end.min(save_limit));
+        let mut progress = || {
+            self.check_request_progress()?;
+            input.require_quiet()
+        };
+        loop {
+            progress()?;
+            let (cleared, scene) = draft_scene(identity, &selected.facts)?;
+            ensure!(
+                crate::workflow::conversation_dispatch::same_page_visit(expected, &cleared),
+                "Editor visit changed after clearing the draft"
+            );
+            if let Some(watch) = &mut watch {
+                if !watch.stable()? {
+                    watch.wait_for_save(deadline, &mut progress)?;
+                    continue;
+                }
+            }
+            let page = native_text::read(&scene)?;
+            if &page == previous {
+                return Ok((cleared, scene));
+            }
+            // A saved copy of this draft can precede the clear save.
+            ensure!(
+                crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
+                    previous, &page,
+                )? == text,
+                "Editor changed more than the submitted draft"
+            );
+            watch
+                .as_mut()
+                .context("Editor clear save is pending without a scene watch")?
+                .wait_for_save(deadline, &mut progress)?;
+        }
+    }
+}
+
 impl<M: LLMEngine> Orchestrator<M> {
     /// Inspect only the open, bound conversation after the previous request
     /// finishes. A save by itself never submits or clears the draft.
@@ -366,51 +447,23 @@ impl<M: LLMEngine> Orchestrator<M> {
                         None => armed.retain_live(&self.ledger, operation, &text)?,
                     };
                     let conversation = submitted.turn().conversation;
-                    let confirm_clear = || -> Result<_> {
-                        submitted.check_current(&self.ledger)?;
-                        input.require_quiet()?;
-                        // Arm the same-page watch before the editor can save the clear.
-                        let mut watch = notebook
-                            .scene_path(&selected)
-                            .and_then(SceneEvents::new)
-                            .ok();
-                        clear_if_current(workflow, input, conversation, expected, &text)?;
-                        let deadline = Instant::now() + SAVE_BUDGET;
-                        let mut progress = || {
-                            workflow.check_request_progress()?;
-                            input.require_quiet()
-                        };
-                        loop {
-                            progress()?;
-                            let (cleared, scene) = draft_scene(identity, &selected.facts)?;
-                            ensure!(
-                                crate::workflow::conversation_dispatch::same_page_visit(expected, &cleared),
-                                "Editor visit changed after clearing the draft"
-                            );
-                            if let Some(watch) = &mut watch {
-                                if !watch.stable()? {
-                                    watch.wait_for_save(deadline, &mut progress)?;
-                                    continue;
-                                }
-                            }
-                            let page = native_text::read(&scene)?;
-                            if page == armed.page {
-                                return Ok((submitted, cleared, scene));
-                            }
-                            // A saved copy of this draft can precede the clear save.
-                            ensure!(
-                                crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
-                                    &armed.page, &page,
-                                )? == text,
-                                "Editor changed more than the submitted draft"
-                            );
-                            watch
-                                .as_mut()
-                                .context("Editor clear save is pending without a scene watch")?
-                                .wait_for_save(deadline, &mut progress)?;
-                        }
-                    };
-                    confirm_clear().context("Typed turn saved but draft clearing unconfirmed")?
+                    submitted.check_current(&self.ledger)?;
+                    let (cleared, scene) = workflow
+                        .confirm_native_clear(
+                            &notebook,
+                            &selected,
+                            identity,
+                            input,
+                            expected,
+                            &armed.page,
+                            &text,
+                            None,
+                            |workflow, input| {
+                                clear_if_current(workflow, input, conversation, expected, &text)
+                            },
+                        )
+                        .context("Typed turn saved but draft clearing unconfirmed")?;
+                    (submitted, cleared, scene)
                 } else {
                     StockTypedBaseline::submit_native(
                         &self.ledger,
@@ -419,10 +472,11 @@ impl<M: LLMEngine> Orchestrator<M> {
                         || draft_scene(identity, &selected.facts),
                         |current, draft| {
                             input.require_quiet()?;
-                            let conversation = stock_binding(&self.ledger, current.document, current.page)?
-                                .context("Submitted page has no local binding")?
-                                .receipt()
-                                .conversation;
+                            let conversation =
+                                stock_binding(&self.ledger, current.document, current.page)?
+                                    .context("Submitted page has no local binding")?
+                                    .receipt()
+                                    .conversation;
                             clear_if_current(workflow, input, conversation, current, draft)
                         },
                     )?

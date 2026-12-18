@@ -74,23 +74,28 @@ impl Ledger {
         binding: &super::BindingReceipt,
         preferred_capture: Option<Uuid>,
     ) -> Result<Option<Box<super::ResidentCaptureHistory>>> {
-        use std::collections::BTreeMap;
-
-        ensure!(
-            binding.conversation == request.conversation,
-            SourceResolutionRefusal::InvalidSource
-        );
-        let adjacent = binding
-            .observed_order
-            .windows(2)
-            .any(|pair| pair == [binding.source.page, binding.observed_page]);
-        if !adjacent || binding.source.document != binding.observed_document {
+        if !resident_source_is_bound(request, binding)? {
             return Ok(None);
         }
+        let records = self.inspect(request.conversation, false)?;
+        Ok(
+            Self::resident_reader_capture_from(&records, request, binding, preferred_capture)
+                .cloned()
+                .map(Box::new),
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn resident_reader_capture_from<'a>(
+        records: &'a [Record],
+        request: &Turn,
+        binding: &super::BindingReceipt,
+        preferred_capture: Option<Uuid>,
+    ) -> Option<&'a super::ResidentCaptureHistory> {
+        use std::collections::BTreeMap;
 
         // Scope each turn from the binding and retained captures. An older
         // request may have searched a whole file or used a different page.
-        let records = self.inspect(request.conversation, false)?;
         let prior = records
             .iter()
             .filter_map(|record| match record {
@@ -104,7 +109,7 @@ impl Ledger {
                 _ => None,
             })
             .collect::<BTreeMap<_, _>>();
-        let original = records
+        records
             .iter()
             .filter_map(|record| match record {
                 Record::ResidentCapture(capture)
@@ -119,8 +124,35 @@ impl Ledger {
                 _ => None,
             })
             .max_by_key(|(sequence, id, _)| (Some(*id) == preferred_capture, *sequence, *id))
-            .map(|(_, _, capture)| capture.clone());
-        Ok(original)
+            .map(|(_, _, capture)| capture.as_ref())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn selected_native_followup_page(
+        records: &[Record],
+        request: &Turn,
+        binding: &super::BindingReceipt,
+    ) -> Result<(super::ContextView, RequestSource)> {
+        ensure!(
+            resident_source_is_bound(request, binding)?,
+            SourceResolutionRefusal::InvalidSource
+        );
+        let original = Self::resident_reader_capture_from(records, request, binding, None)
+            .ok_or(SourceResolutionRefusal::InvalidSource)?;
+        let source = RequestSource::CapturedPage {
+            origin_turn: original.turn,
+            source_record: original.id,
+        };
+        let mut input = request.clone();
+        input.sources = vec![original.id];
+        Ok((
+            super::ContextView {
+                turns: vec![input],
+                resident_captures: vec![original.clone()],
+                ..Default::default()
+            },
+            source,
+        ))
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -289,6 +321,19 @@ impl Ledger {
             false,
         )
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn resident_source_is_bound(request: &Turn, binding: &super::BindingReceipt) -> Result<bool> {
+    ensure!(
+        binding.conversation == request.conversation,
+        SourceResolutionRefusal::InvalidSource
+    );
+    Ok(binding.source.document == binding.observed_document
+        && binding
+            .observed_order
+            .windows(2)
+            .any(|pair| pair == [binding.source.page, binding.observed_page]))
 }
 
 /// Only callers that have validated the complete ordinary snapshot may use this.

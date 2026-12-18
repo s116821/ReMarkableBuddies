@@ -42,8 +42,10 @@ pub enum IntentUncertainty {
     VerifiedSubmitted,
     VerifiedNoEffect,
 }
-pub(super) const INSTALLED_FIRST_READER_READBACK: &str =
+pub(crate) const INSTALLED_FIRST_READER_READBACK: &str =
     "installed-quiet-fresh-scene-exact-readback-v1";
+pub(crate) const INSTALLED_REUSED_PREWRITE: &str = "installed-reused-prewrite-v1";
+pub(crate) const INSTALLED_REUSED_READBACK: &str = "installed-reused-exact-readback-v1";
 // Ordinary installed output can share a file save with a subsequent edit.
 // This does not authorize settling a selected first-write transaction.
 pub(crate) const INSTALLED_SUBMITTED_READBACK: &str = "installed-submitted-scene-readback-v1";
@@ -58,6 +60,24 @@ pub(super) fn matches_reader_output_source(
     binding: &BindingReceipt,
     source: &SourceObservation,
 ) -> bool {
+    if source.evidence_procedure == INSTALLED_REUSED_PREWRITE {
+        return binding.acquisition.is_inserted()
+            && binding.evidence_origin == "installed-native-guarded-v1"
+            && source.document == binding.observed_document
+            && source.page == binding.observed_page
+            && source.session == binding.source.session
+            && !source.visit.is_empty()
+            && source.capability_revision == binding.source.capability_revision
+            && crate::storage::valid_digest(&source.capability_revision)
+            && source
+                .content_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest)
+            && source
+                .order_revision
+                .as_deref()
+                .is_some_and(crate::storage::valid_digest);
+    }
     source == &binding.source
         || (binding.acquisition.is_inserted()
             && binding.evidence_origin == STOCK_READER_ORIGIN
@@ -83,6 +103,7 @@ fn installed_reader_readback(procedure: &str) -> bool {
     matches!(
         procedure,
         INSTALLED_FIRST_READER_READBACK
+            | INSTALLED_REUSED_READBACK
             | STOCK_READER_READBACK
             | STOCK_REUSED_READBACK
             | STOCK_SUBMITTED_READBACK
@@ -94,12 +115,20 @@ pub(super) fn matches_installed_first_readback(
     source: &SourceObservation,
     saved: &SourceObservation,
 ) -> bool {
-    if source.evidence_procedure == STOCK_REUSED_PREWRITE {
-        return matches_reader_output_source(binding, source)
-            && matches!(
+    if matches!(
+        source.evidence_procedure.as_str(),
+        INSTALLED_REUSED_PREWRITE | STOCK_REUSED_PREWRITE
+    ) {
+        let procedure_matches = if source.evidence_procedure == INSTALLED_REUSED_PREWRITE {
+            saved.evidence_procedure == INSTALLED_REUSED_READBACK
+        } else {
+            matches!(
                 saved.evidence_procedure.as_str(),
                 STOCK_REUSED_READBACK | STOCK_SUBMITTED_READBACK
             )
+        };
+        return matches_reader_output_source(binding, source)
+            && procedure_matches
             && saved.document == source.document
             && saved.page == source.page
             && saved.session == source.session
@@ -624,6 +653,57 @@ mod tests {
     use crate::storage::selection::SelectionChange;
     use pending::tests::{Fixture, MockSource};
     use std::cell::Cell;
+
+    #[test]
+    fn installed_reused_readback_requires_a_new_scene_on_the_same_native_visit() {
+        let mut binding: BindingReceipt =
+            serde_json::from_str(include_str!("../../tests/fixtures/binding-v1.json")).unwrap();
+        binding.evidence_origin = "installed-native-guarded-v1".into();
+        binding.source.capability_revision = digest(b"profile");
+        let source = SourceObservation {
+            document: binding.observed_document,
+            page: binding.observed_page,
+            session: binding.source.session.clone(),
+            visit: "typed visit".into(),
+            content_revision: Some(digest(b"saved question")),
+            order_revision: Some(digest(
+                &serde_json::to_vec(&binding.observed_order).unwrap(),
+            )),
+            capability_revision: binding.source.capability_revision.clone(),
+            evidence_procedure: INSTALLED_REUSED_PREWRITE.into(),
+        };
+        let saved = SourceObservation {
+            content_revision: Some(digest(b"saved question and answer")),
+            evidence_procedure: INSTALLED_REUSED_READBACK.into(),
+            ..source.clone()
+        };
+        assert!(matches_installed_first_readback(&binding, &source, &saved));
+
+        for wrong in [
+            SourceObservation {
+                evidence_procedure: STOCK_REUSED_READBACK.into(),
+                ..saved.clone()
+            },
+            SourceObservation {
+                evidence_procedure: INSTALLED_SUBMITTED_READBACK.into(),
+                ..saved.clone()
+            },
+            SourceObservation {
+                content_revision: source.content_revision.clone(),
+                ..saved.clone()
+            },
+            SourceObservation {
+                visit: "another visit".into(),
+                ..saved.clone()
+            },
+            SourceObservation {
+                order_revision: Some(digest(b"changed page order")),
+                ..saved
+            },
+        ] {
+            assert!(!matches_installed_first_readback(&binding, &source, &wrong));
+        }
+    }
 
     // Synthetic domain fixture only. No native verification implementation.
     struct MockVerification {

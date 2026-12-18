@@ -45,7 +45,12 @@ pub(super) fn wait_for_release_using<T>(
         .service_health
         .as_mut()
         .context("selected service health absent")?;
-    wait(&mut || owner.progress_idle(health))
+    wait(&mut || {
+        owner.progress_idle(health)?;
+        #[cfg(feature = "installed-resident-output")]
+        owner.check_selected_editor(health)?;
+        Ok(())
+    })
 }
 
 pub(super) fn finish_selected_request(workflow: &mut Workflow) -> Result<()> {
@@ -165,9 +170,32 @@ pub(crate) fn run(
     drop(startup);
 
     loop {
-        let release = wait_for_release_using(&mut workflow, |progress| {
+        let release = match wait_for_release_using(&mut workflow, |progress| {
             RequestInput::wait_released_reader(corner.clone(), false, false, progress)
-        })?;
+        }) {
+            Ok(release) => release,
+            #[cfg(feature = "installed-resident-output")]
+            Err(error) if error.is::<resident_source::editor::Submitted>() => {
+                ensure!(
+                    store.sync_mode_snapshot()?.token == mode,
+                    "Selected Reader service mode changed"
+                );
+                let result = workflow.deliver_selected_offer(config_path);
+                ensure!(
+                    !workflow.runtime_failed(),
+                    "Selected Reader runtime lost during Submit"
+                );
+                ensure!(
+                    store.sync_mode_snapshot()?.token == mode,
+                    "Selected Reader service mode changed"
+                );
+                if result.is_err() {
+                    log::info!("Selected Reader Submit ended without confirmed delivery");
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         #[cfg(all(
             feature = "development-resident-bootstrap",
             feature = "development-input-diagnostics"

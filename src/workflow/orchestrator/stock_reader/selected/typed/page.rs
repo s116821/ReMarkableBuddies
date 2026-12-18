@@ -5,6 +5,7 @@ use crate::{
     storage::selection::{SelectedEffectPin, SelectedReadBudget},
     workflow::resident_source::SelectedFirstOutputTarget,
 };
+use remarkable_open_sdk::native_adapter::RuntimeIdentity;
 
 pub(super) struct Question<'a> {
     target: &'a StockOutputTarget<'a>,
@@ -15,18 +16,39 @@ pub(super) struct Question<'a> {
 }
 
 impl<'a> Question<'a> {
+    pub(super) fn require_native_current(&self, identity: &RuntimeIdentity) -> Result<()> {
+        ensure!(
+            self.target
+                .notebook
+                .select_in(&self.target.opened.session)?
+                == *self.target.opened,
+            "Shared Reader native destination changed before provider submission"
+        );
+        native_observation(identity, self.target, &self.revision)?;
+        Ok(())
+    }
+
     pub(super) fn show(
         scope: &SharedStockReader,
         workflow: &mut Workflow,
         target: &'a StockOutputTarget<'a>,
         input: &mut RequestInput,
+        native: Option<(
+            &SourceObservation,
+            crate::workflow::resident_output::ReplyKeyboard,
+        )>,
     ) -> Result<(Self, SelectionToken)> {
         confirm_stock(target.notebook, target.opened, input)?;
         let origin = scope.submitted.visit();
+        let session = native
+            .as_ref()
+            .map_or(target.opened.session.as_str(), |(observation, _)| {
+                observation.session.as_str()
+            });
         ensure!(
             target.opened.document() == origin.document
                 && target.opened.page() == origin.page
-                && target.opened.session == origin.session
+                && session == origin.session
                 && target.opened.visit == origin.visit
                 && target.previous()?.as_ref() == Some(&scope.previous),
             "Shared Reader target differs from the cleared submission"
@@ -37,24 +59,42 @@ impl<'a> Question<'a> {
             .as_deref()
             .context("Typed question absent")?;
         let deadline = scope.policy.deadline();
-        let (mut output, prefix, baseline) = StockWrite::prepare_result(
-            target,
-            workflow,
-            input,
-            Some(&scope.previous),
-            None,
-            ResidentOutputText::ReaderQuestion {
-                question,
-                about: None,
-            },
-            deadline,
-        )?;
-        let proof = SelectedFirstOutputTarget::for_reused_stock(
+        let content = ResidentOutputText::ReaderQuestion {
+            question,
+            about: None,
+        };
+        let (mut output, prefix, baseline) = if let Some((_, keyboard)) = &native {
+            ensure!(
+                Instant::now() < deadline,
+                "Shared Reader question expired before publication"
+            );
+            let mut output = StockWrite::watch_keyboard(
+                target.notebook.scene_path(target.opened)?,
+                keyboard.clone(),
+            )?;
+            output.cursor = StockCursor::AfterHeading(history_heading_steps(&scope.previous)?);
+            let prefix =
+                unified_stock_reader_text(false, content, |text| output.check_text(text).is_ok());
+            output.check_text(&prefix)?;
+            (output, prefix, target.revision())
+        } else {
+            StockWrite::prepare_result(
+                target,
+                workflow,
+                input,
+                Some(&scope.previous),
+                None,
+                content,
+                deadline,
+            )?
+        };
+        let proof = prewrite(
             &scope.binding,
             target.opened,
             baseline
                 .as_deref()
                 .context("Cleared scene revision absent")?,
+            native.map(|(observation, _)| observation),
         )?;
         let (pin, token) = claim_question(scope, &proof)?;
         confirm_stock(target.notebook, target.opened, input)?;
@@ -90,7 +130,8 @@ impl<'a> Question<'a> {
         input: &mut RequestInput,
         token: &SelectionToken,
         generated: &SelectedReaderAcknowledgment,
-    ) -> Result<()> {
+        native: Option<&RuntimeIdentity>,
+    ) -> Result<(SourceObservation, native_text::NativeText, Uuid)> {
         let target = self.target;
         confirm_stock(target.notebook, target.opened, input)?;
         ensure!(
@@ -104,10 +145,14 @@ impl<'a> Question<'a> {
             .context("Typed answer absent")?;
         let tail = format_answer_after_question(answer);
         self.output.check_text(&tail)?;
-        let proof = SelectedFirstOutputTarget::for_reused_stock(
+        let current = native
+            .map(|identity| native_observation(identity, target, &self.revision))
+            .transpose()?;
+        let proof = prewrite(
             &scope.binding,
             target.opened,
             &self.revision,
+            current.as_ref(),
         )?;
         ensure!(
             target
@@ -128,19 +173,72 @@ impl<'a> Question<'a> {
             .policy
             .deadline()
             .min(Instant::now() + self.save_budget);
-        let (saved, _) = self.output.wait_for_submitted_answer(
+        let (revision, page) = self.output.wait_for_submitted_text(
             target,
             Some(&scope.previous),
             &expected,
             end,
             &mut || {
                 workflow.check_request_progress()?;
+                if native.is_some() {
+                    input.poll()?;
+                }
                 target.notebook.check_session(&target.opened.session)
             },
         )?;
         drop(pin);
-        pending.complete(saved)
+        let saved = if let Some(identity) = native {
+            // The last key has already been released. A new edit can share
+            // the save, so keep checking the original visit and input health
+            // without treating the next draft as a failed write.
+            ensure!(
+                target.notebook.select_in(&target.opened.session)? == *target.opened,
+                "Shared Reader destination changed during save"
+            );
+            let mut saved = native_observation(identity, target, &revision)?;
+            input.poll()?;
+            saved.order_revision = proof.source().order_revision.clone();
+            saved.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
+            saved
+        } else {
+            submitted_observation(target.opened, revision)?
+        };
+        let root_revision = pending.complete_with_root(saved.clone())?;
+        Ok((saved, page, root_revision))
     }
+}
+
+fn prewrite(
+    binding: &SelectedBindingCandidate,
+    opened: &Selection,
+    revision: &str,
+    native: Option<&SourceObservation>,
+) -> Result<SelectedFirstOutputTarget> {
+    match native {
+        Some(observation) => {
+            SelectedFirstOutputTarget::for_reused_native(binding, opened, revision, observation)
+        }
+        None => SelectedFirstOutputTarget::for_reused_stock(binding, opened, revision),
+    }
+}
+
+fn native_observation(
+    identity: &RuntimeIdentity,
+    target: &StockOutputTarget<'_>,
+    revision: &str,
+) -> Result<SourceObservation> {
+    let (observation, _) =
+        crate::workflow::resident_output::development::saved_reader::draft_scene(
+            identity,
+            &target.opened.facts,
+        )?;
+    ensure!(
+        observation.session == crate::workflow::resident_output::runtime_session(identity)
+            && observation.visit == target.opened.visit
+            && observation.content_revision.as_deref() == Some(revision),
+        "Shared Reader native readback changed",
+    );
+    Ok(observation)
 }
 
 pub(super) fn claim_question<'a>(

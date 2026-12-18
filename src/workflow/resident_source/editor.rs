@@ -1,4 +1,4 @@
-//! One outstanding editor subscription in the ordinary installed Reader loop.
+//! One outstanding editor subscription in the installed Reader loop.
 //! The application only receives text on a deliberate action. Navigating away
 //! or starting another gesture drops the subscription without touching text.
 use super::{operation, runtime_fingerprint, ResidentSourceOwner, ServiceHealth, Session};
@@ -13,6 +13,7 @@ use crate::{
     workflow::{
         conversation_dispatch::TypedReplyDelivery,
         orchestrator::stock_reader::{exchange::LiveExchange, revisit, StockTypedBaseline},
+        resident_output::ReplyKeyboard,
         Workflow,
     },
 };
@@ -44,6 +45,8 @@ pub(super) struct DraftInput {
     baseline: Option<StockTypedBaseline>,
     subscription: Option<Subscription>,
     offer: Option<Offer>,
+    // Selected pages have a per-opening renderer rather than a device backend.
+    selected: Option<(Uuid, ReplyKeyboard)>,
 }
 
 pub(in crate::workflow) struct Offer {
@@ -92,11 +95,17 @@ pub(super) fn matches_preview(identity: &RuntimeIdentity) -> bool {
 }
 
 impl DraftInput {
+    pub(super) fn configure_shortcut(&mut self, corner: TriggerCorner, identity: &RuntimeIdentity) {
+        if matches_preview(identity)
+            && std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return")
+        {
+            self.corner = Some(corner);
+        }
+    }
+
     pub(super) fn configure(&mut self, corner: TriggerCorner, identity: &RuntimeIdentity) {
+        self.configure_shortcut(corner, identity);
         if matches_preview(identity) {
-            if std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return") {
-                self.corner = Some(corner);
-            }
             self.history_supported = true;
             self.visit_pending = true;
             self.visits = Notebook::installed()
@@ -118,6 +127,22 @@ impl DraftInput {
             self.stage(baseline);
         }
     }
+    pub(super) fn arm_selected(
+        &mut self,
+        conversation: Uuid,
+        keyboard: ReplyKeyboard,
+        next: Option<StockTypedBaseline>,
+    ) {
+        if self.enabled() && next.is_some() {
+            self.selected = Some((conversation, keyboard));
+            self.stage(next);
+        }
+    }
+
+    pub(super) fn selected_keyboard(&self) -> Option<ReplyKeyboard> {
+        self.selected.as_ref().map(|(_, keyboard)| keyboard.clone())
+    }
+
     pub(super) fn supports_history(&self) -> bool {
         self.history_supported
     }
@@ -251,6 +276,7 @@ impl ResidentSourceOwner {
         self.editor.history = None;
         self.editor.baseline = None;
         self.editor.offer = None;
+        self.editor.selected = None;
     }
 
     pub(super) fn keep_first_subscription(&mut self) -> bool {
@@ -466,6 +492,17 @@ impl ResidentSourceOwner {
         })
     }
 
+    pub(in crate::workflow) fn check_selected_editor(
+        &mut self,
+        health: &mut ServiceHealth,
+    ) -> Result<()> {
+        // Reopening local history cannot supply a shared conversation.
+        if self.editor.selected.is_some() && self.editor_submitted(health, DraftWait::Idle)? {
+            return Err(Submitted.into());
+        }
+        Ok(())
+    }
+
     pub(in crate::workflow) fn check_editor(
         &mut self,
         health: &mut ServiceHealth,
@@ -480,6 +517,35 @@ impl ResidentSourceOwner {
 }
 
 impl Workflow {
+    pub(in crate::workflow) fn deliver_selected_offer(
+        &mut self,
+        config: &std::path::Path,
+    ) -> Result<()> {
+        let (conversation, keyboard) = self
+            .resident_source
+            .as_ref()
+            .and_then(|owner| owner.editor.selected.clone())
+            .context("Selected Reader conversation missing")?;
+        let offer = self
+            .take_editor_offer()
+            .context("Selected Reader offer missing")?;
+        let result = self.submit_selected_native_reader(config, conversation, offer);
+        let healthy = !self.runtime_failed();
+        let owner = self
+            .resident_source
+            .as_mut()
+            .context("Selected Reader ended")?;
+        // Also release a rejected offer that never reached the clear.
+        owner.cancel_editor();
+        let reply = result?;
+        if healthy && matches!(reply.delivery?, TypedReplyDelivery::Confirmed) {
+            owner
+                .editor
+                .arm_selected(conversation, keyboard, reply.next);
+        }
+        Ok(())
+    }
+
     pub(in crate::workflow) fn take_editor_offer(&mut self) -> Option<Offer> {
         self.resident_source.as_mut()?.editor.offer.take()
     }

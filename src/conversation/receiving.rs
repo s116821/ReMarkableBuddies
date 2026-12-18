@@ -1004,7 +1004,7 @@ impl Ledger {
         records: Vec<Record>,
         media: &[crate::storage::ObjectRef],
     ) -> Result<FrozenRequestContext> {
-        Self::selected_stock_context(
+        Self::selected_bound_reader_context(
             request,
             RequestSource::CapturedPage {
                 origin_turn: request.id,
@@ -1017,7 +1017,7 @@ impl Ledger {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(super) fn selected_stock_context(
+    pub(super) fn selected_bound_reader_context(
         request: &Turn,
         source: RequestSource,
         binding: &BindingReceipt,
