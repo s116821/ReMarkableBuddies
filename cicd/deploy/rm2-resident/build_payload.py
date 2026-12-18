@@ -17,7 +17,7 @@ QT_EDITOR_FILES = {"profile.json", "LICENSE", QT_EDITOR_PLUGIN, "SHA256SUMS"}
 QT_EDITOR_POLICY = {
     "companion": "rm2-3.29.2.1-qt-editor-v1",
     "firmware": "3.29.2.1",
-    "sdk_bundle_sha256": "e9c912466b549b6fe7409f6dbe876424a416bcc351c3ed7031acc24f049288f2",
+    "sdk_bundle_sha256": "99fe842e1d2bd05e3187f99d72af57f94a9658319d1d6de9b07bc1fc1f33d314",
     "kernel": "5.4.70-v1.6.4-rm11x",
     "stock_executable_sha256": "dec257e07b443685a612a058119a88ede6dcba5365b81e265180785851ada6cc",
 }
