@@ -6110,6 +6110,18 @@ fn check_ordinary_submissions(
                 std::fs::remove_dir_all(base)?;
                 continue;
             }
+            if !reuse && readback == SavedReadback::Exact {
+                let capture = records
+                    .iter()
+                    .find_map(|record| match record {
+                        Record::ResidentCapture(capture) => Some(capture),
+                        _ => None,
+                    })
+                    .context("missing original Reader question image")?;
+                let saved = scene.borrow();
+                let saved = saved.last().context("missing saved Reader exchange")?;
+                check_explicit_question_correction(&ledger, &config, opened, capture, saved)?;
+            }
             if !cleanup_settled && !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,
@@ -6130,16 +6142,6 @@ fn check_ordinary_submissions(
                     ),
                     None,
                 )?;
-            }
-            if !reuse && readback == SavedReadback::Exact {
-                let capture = records
-                    .iter()
-                    .find_map(|record| match record {
-                        Record::ResidentCapture(capture) => Some(capture),
-                        _ => None,
-                    })
-                    .context("missing original Reader question image")?;
-                check_explicit_question_correction(&ledger, &config, opened, capture)?;
             }
             assert!(ledger.inspect(conversation, false)?.iter().any(|record| {
                 matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some(stored_answer)
@@ -6335,11 +6337,14 @@ fn check_explicit_question_correction(
     config: &crate::config::Config,
     buddy: ConversationId,
     capture: &crate::conversation::ResidentCaptureHistory,
+    saved: &str,
 ) -> Result<()> {
     use crate::workflow::conversation_dispatch::{
         handwriting::{ConfirmIntent, ImagePart, ImageRef},
         RequestScope,
     };
+    use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
+    use remarkable_open_sdk::{native_adapter::Reply, OperationId};
     let mut config = config.clone();
     config.handwriting.enabled = true;
     config.handwriting.profile = Some(ConversationId::new_v4());
@@ -6350,15 +6355,82 @@ fn check_explicit_question_correction(
     else {
         anyhow::bail!("expected the existing conversation page");
     };
-    let mut visit = binding.receipt().source.clone();
-    visit.page = buddy;
-    visit.content_revision = Some("saved-question-and-reply".into());
-    let scope = RequestScope {
-        conversation,
-        operation: ConversationId::new_v4(),
-        root: ledger.expected(Namespace::Conversation, conversation)?,
-        source: visit.clone(),
-    };
+    let records = ledger.inspect(conversation, false)?;
+    let question = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn) if turn.id == capture.turn && turn.role == Role::User => Some(turn),
+            _ => None,
+        })
+        .context("missing captured Reader question")?;
+    let visit = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn)
+                if turn.exchange == question.exchange
+                    && turn.role == Role::Assistant
+                    && turn.mode == Mode::Reader
+                    && turn.outcome == Outcome::Completed =>
+            {
+                turn.completion
+                    .as_ref()
+                    .map(|completion| completion.observation.clone())
+            }
+            _ => None,
+        })
+        .context("missing confirmed Reader answer save")?;
+    // The Exact fixture seals its saved text before encoding a native scene.
+    assert_eq!(
+        visit.content_revision,
+        Some(crate::storage::digest(saved.as_bytes()))
+    );
+    let bytes = staged_question_scene(saved);
+    let baseline = StockTypedBaseline::native_arm(
+        ledger,
+        visit.clone(),
+        binding.binding_revision(),
+        binding.root_revision(),
+        crate::device::native_text::read(&bytes)?,
+    )?;
+    let target = baseline.saved_question(ledger)?;
+    let (_, after) = baseline.draft_boundary()?;
+    let span = target.span();
+    let start = usize::from(span.start);
+    let end = usize::from(span.end);
+    assert_eq!(after.get(start..end), Some(QUESTION));
+    assert!(after
+        .get(..start)
+        .is_some_and(|prefix| prefix.ends_with("Q: ")));
+    let operation = ConversationId::new_v4();
+    let submission = OperationId(
+        remarkable_open_sdk::Uuid::parse(&operation.to_string())
+            .context("invalid replacement operation fixture")?,
+    );
+    let corrected_text = "What does the calculation on this page mean?";
+    assert!(target
+        .submitted(Reply::DraftSubmitted {
+            draft: submission,
+            revision: 7,
+            text: corrected_text.into(),
+        })
+        .is_err());
+    assert!(target
+        .submitted(Reply::ReplacementSubmitted {
+            submission,
+            revision: 7,
+            text: QUESTION.into(),
+        })
+        .is_err());
+    let (scope, confirmation) = target.submitted(Reply::ReplacementSubmitted {
+        submission,
+        revision: 7,
+        text: corrected_text.into(),
+    })?;
+    assert_eq!(scope.conversation, conversation);
+    assert_eq!(scope.operation, operation);
+    assert!(scope.root.0.contains(&binding.root_revision()));
+    assert_eq!(scope.source, visit);
+    assert_eq!(confirmation.corrected_text, corrected_text);
     let revision = |namespace, id| -> Result<ConversationId> {
         Ok(ledger
             .store()
@@ -6366,21 +6438,32 @@ fn check_explicit_question_correction(
             .context("expected a single current value")?
             .revision_id)
     };
-    let image = ImageRef {
-        source: capture.id,
-        revision: revision(Namespace::Source, capture.id)?,
-        turn: capture.turn,
-        turn_revision: revision(Namespace::Conversation, capture.turn)?,
-        part: ImagePart::ResidentOriginal,
-        page: 1,
-    };
-    let corrected_text = "What does the calculation on this page mean?";
+    let image = confirmation.image.clone();
+    assert_eq!(image.source, capture.id);
+    assert_eq!(image.turn, capture.turn);
+    assert_eq!(image.revision, revision(Namespace::Source, capture.id)?);
+    assert_eq!(
+        image.turn_revision,
+        revision(Namespace::Conversation, capture.turn)?
+    );
+    assert!(
+        matches!(image.part, ImagePart::ResidentOriginal { binding_revision }
+        if binding_revision == binding.binding_revision())
+    );
+    assert_eq!(image.page, 1);
+    assert!(confirmation.normalized_source.is_none());
     let intent = |image| ConfirmIntent {
         image,
         corrected_text: corrected_text.into(),
         normalized_source: None,
     };
     for invalid in [
+        ImageRef {
+            part: ImagePart::ResidentOriginal {
+                binding_revision: ConversationId::new_v4(),
+            },
+            ..image.clone()
+        },
         ImageRef {
             page: 2,
             ..image.clone()
@@ -6431,9 +6514,7 @@ fn check_explicit_question_correction(
     let held = object.with_extension("held-for-test");
     std::fs::rename(&object, &held)?;
     let result = dispatch
-        .prepare_handwriting_confirmation(ledger, &intent(image.clone()), &scope, &mut || {
-            Ok(visit.clone())
-        })
+        .prepare_handwriting_confirmation(ledger, &confirmation, &scope, &mut || Ok(visit.clone()))
         .and_then(|prepared| prepared.execute(ledger, &mut || Ok(visit.clone())));
     std::fs::rename(held, object)?;
     let result = result?;

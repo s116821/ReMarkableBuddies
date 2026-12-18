@@ -220,10 +220,12 @@ sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
 
 Staging checks the candidate against the current Buddy revision and the archive
 against the pinned SHA256
-`0b4add3e8e14a7b8ba909eeab3bd0c4bed972ff49a50ed47200d4a2e9a261ae6`.
-This [editor build](https://github.com/s116821/ReMarkableOpenSDK/commit/f08b9a208aa6d47bd37aa7e97051e37d4eb74be8)
-uses the QML library facade to look up the open document on 3.29 and
-retains the focused draft protocol. If the first observation fails, check
+`9c756cc5bbc2926416066ef2a587bd7db7d65264e56075da8064a988701ef9f9`.
+This [editor build](https://github.com/s116821/ReMarkableOpenSDK/commit/925615f0960e7210c46f6c7bd9d8625cd7bc5873)
+can distinguish a submitted correction to a specific question from a new
+draft. The preview still uses draft-only input until correction submission
+and answer presentation are connected. The editor uses the QML library
+facade to look up the open document on 3.29. If the first observation fails, check
 the `Buddy editor refused` line in `stderr.log`. A `library-facade` refusal
 means the editor could not verify the facade or its readiness. The request
 has not yet reached page insertion or model delivery.

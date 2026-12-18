@@ -82,13 +82,43 @@ impl LiveExchange {
     }
 }
 
-// The latest completed ledger turn must refer to this exact local write.
-// Its formatter determines the span. There is no search for Q/A delimiters.
 fn claim(
     ledger: &Ledger,
     saved: &StockTypedBaseline,
     opened: &Selection,
 ) -> Result<(OwnedSpan, PresentationReceipt)> {
+    let shown = presented(ledger, saved)?;
+    let span = TextSpan {
+        page: opened.facts.page(),
+        before: shown.receipt.page.content.header.clone(),
+        text: shown.question + &shown.answer,
+        after: shown.after,
+    };
+    Ok((
+        OwnedSpan {
+            conversation: shown.conversation,
+            span,
+            state: shown.receipt.page.clone(),
+        },
+        shown.receipt,
+    ))
+}
+
+pub(in crate::workflow) struct Presentation {
+    pub conversation: Uuid,
+    pub receipt: PresentationReceipt,
+    // The exact question block includes the optional source label.
+    pub question: String,
+    answer: String,
+    after: String,
+}
+
+// Undo and an explicit correction use the same verified presentation. Neither
+// finds a question by searching for text that might also occur in an answer.
+pub(in crate::workflow) fn presented(
+    ledger: &Ledger,
+    saved: &StockTypedBaseline,
+) -> Result<Presentation> {
     let observation = saved.observation();
     let binding = saved.current_native_binding(ledger)?;
     let conversation = binding.receipt().conversation;
@@ -99,6 +129,10 @@ fn claim(
         visit: observation.visit.clone(),
     };
     let view = exchange_history::project(ledger, conversation, &owner, "")?;
+    ensure!(
+        view.root == binding.root_revision() && view.binding == binding.binding_revision(),
+        "Conversation changed during presentation lookup"
+    );
     let pair = view.exchanges.first().context("No rendered exchange")?;
     let [question, answer] = pair.turns.as_slice() else {
         anyhow::bail!("Latest exchange is incomplete");
@@ -130,12 +164,7 @@ fn claim(
     let after = remainder
         .strip_prefix(&tail)
         .context("Latest answer changed")?;
-    let span = TextSpan {
-        page: opened.facts.page(),
-        before: header.clone(),
-        text: body[..body.len() - after.len()].to_owned(),
-        after: after.to_owned(),
-    };
+    let question = body[..body.len() - remainder.len()].to_owned();
     let state = PageState {
         owner,
         content: Content {
@@ -150,20 +179,18 @@ fn claim(
             .clone()
             .context("Missing presentation revision")?,
     };
-    let receipt = PresentationReceipt {
-        operation: completion.native_operation,
-        page: state.clone(),
-        root_revision: view.root,
-        binding_revision: view.binding,
-    };
-    Ok((
-        OwnedSpan {
-            conversation,
-            span,
-            state,
+    Ok(Presentation {
+        conversation,
+        receipt: PresentationReceipt {
+            operation: completion.native_operation,
+            page: state,
+            root_revision: view.root,
+            binding_revision: view.binding,
         },
-        receipt,
-    ))
+        question,
+        answer: tail,
+        after: after.to_owned(),
+    })
 }
 
 struct Page<'a> {
