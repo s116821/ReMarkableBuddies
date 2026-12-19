@@ -2160,6 +2160,9 @@ impl ResidentSourceOwner {
         Ok((expected, operation))
     }
 
+    // Observe runs the full service and broker boundary before dispatch and
+    // checks ownership again on reply. A standalone delivery check immediately
+    // before it would repeat the same work without observing the page.
     fn output_observe(&mut self, health: &mut ServiceHealth, end: Instant) -> Result<ReaderFacts> {
         self.output_observe_with(health, end, None)
     }
@@ -3497,8 +3500,13 @@ impl ResidentSourceOwner {
                     original.order().len() <= native_insertion_page_limit(installed_editor),
                     "native insertion order bound"
                 );
-                let observed = self.output_observe(health, end)?;
-                exact(&observed, &original)?;
+                // The installed editor checks the current document, source and
+                // full order inside InsertAfter, before invoking Qt. Keep the
+                // post-insert Observe because creation does not prove selection.
+                if !installed_editor || !opening {
+                    let observed = self.output_observe(health, end)?;
+                    exact(&observed, &original)?;
+                }
                 #[cfg(feature = "installed-resident-output")]
                 if stock {
                     // Stock append is only for a captured Reader question on the final
@@ -3673,27 +3681,17 @@ impl ResidentSourceOwner {
         );
         self.selection.current(end)?;
         self.reconnect_for_observation(health, end)?;
-        let session = self
+        let runtime = self
             .session
-            .as_mut()
-            .context("selected output session absent")?;
-        let runtime = session.identity();
+            .as_ref()
+            .context("selected output session absent")?
+            .identity();
         ensure!(
             runtime_session(&runtime) == receipt.source.session
                 && runtime_fingerprint(&runtime.profile_sha256)
                     == receipt.source.capability_revision,
             "selected output runtime changed"
         );
-        let delivery = session.delivery(
-            health,
-            self.input
-                .as_mut()
-                .context("selected output input absent")?,
-            end,
-        );
-        if let Err(error) = delivery {
-            return self.read_failure(health, error);
-        }
         let observed = self.output_observe(health, end)?;
         self.foreground_interrupted |= observed != target;
         exact(&observed, &target)?;
@@ -4010,16 +4008,6 @@ impl ResidentSourceOwner {
             return Ok(Outcome::ReusedWithoutWrite);
         }
         let target_ready = Instant::now();
-        // Fresh full service/broker admission plus a second exact Observe before
-        // requesting a live render lease. Historical Insert/PNG are not that lease.
-        let delivery =
-            self.session
-                .as_mut()
-                .unwrap()
-                .delivery(health, self.input.as_mut().unwrap(), end);
-        if let Err(error) = delivery {
-            return self.read_failure(health, error);
-        }
         let observed = self.output_observe(health, end)?;
         if already_open && observed != target {
             self.foreground_interrupted = true;
@@ -4142,14 +4130,6 @@ impl ResidentSourceOwner {
         // Non-cloneable scoped lease borrows the REAL retained owner and guard.
         // Every lower effect takes full admission + fresh native Observe before
         // contact and checks owned input/runtime/deadline throughout and after.
-        let final_admission = self.session.as_mut().unwrap().delivery(
-            health,
-            self.input.as_mut().context("target input absent")?,
-            end,
-        );
-        if let Err(error) = final_admission {
-            return self.read_failure(health, error);
-        }
         let final_target = self.output_observe(health, end)?;
         if already_open && final_target != target {
             self.foreground_interrupted = true;
@@ -4403,14 +4383,6 @@ impl DevelopmentTargetLease<'_> {
     ) -> Result<()> {
         ensure!(self.steps < 512, "development render step bound");
         self.current()?;
-        let result = self.owner.session.as_mut().unwrap().delivery(
-            self.health,
-            self.owner.input.as_mut().context("target input absent")?,
-            self.end,
-        );
-        if let Err(error) = result {
-            return self.owner.read_failure(self.health, error);
-        }
         let observed = self.owner.output_observe(self.health, self.end)?;
         #[cfg(feature = "installed-resident-output")]
         if (self.owner.opened_output.is_some() || self.selected_target) && observed != self.target {

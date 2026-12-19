@@ -4643,9 +4643,17 @@ fn check_ordinary_submissions(
             let inserted = events.iter().position(|event| *event == "insert").unwrap();
             let opening = &events[captured + 1..inserted];
             assert!(opening.contains(&"observe"));
+            if long_order.is_some() {
+                assert_eq!(opening, &["observe"]);
+            }
             assert!(!opening.contains(&"editor delivery"));
             assert_eq!(opening.contains(&"reconnect"), long_order.is_none());
-            assert!(events[inserted + 1..].contains(&"reconnect"));
+            let rendering = &events[inserted + 1..];
+            assert!(rendering.contains(&"reconnect"));
+            assert!(rendering.contains(&"observe"));
+            assert!(!rendering
+                .windows(2)
+                .any(|pair| pair == ["editor delivery", "observe"]));
         }
         if long_order == Some(remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES) {
             let error = result.expect_err("a full notebook cannot accept another conversation");
