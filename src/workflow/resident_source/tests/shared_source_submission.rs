@@ -5398,6 +5398,14 @@ fn check_ordinary_submissions(
             .get()
             .context("source classification absent")?;
         if reuse_long {
+            let events = events.borrow();
+            let captured = events.iter().position(|event| *event == "capture").unwrap();
+            let after_source = &events[captured + 1..];
+            let reconnect = after_source
+                .iter()
+                .position(|event| *event == "reconnect")
+                .unwrap();
+            assert!(!after_source[..reconnect].contains(&"capture"));
             let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
                 ledger.inspect_page_association(conversation, document, opened)?
             else {

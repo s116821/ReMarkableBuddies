@@ -392,7 +392,8 @@ pub trait ResidentOutputBackend {
     fn owned_keyboard(&mut self) -> Result<Option<std::path::PathBuf>> {
         Ok(None)
     }
-    /// Read-only, complete recognition; an absent binding alone cannot identify an ordinary page.
+    /// Pixels may be omitted only for a previously bound neighbor. Recheck its
+    /// binding against live facts. Never identify an ordinary page by absence.
     #[allow(clippy::too_many_arguments)]
     fn classify(
         &mut self,
@@ -400,7 +401,7 @@ pub trait ResidentOutputBackend {
         conversation: Uuid,
         runtime: &RuntimeIdentity,
         facts: &ReaderFacts,
-        pixels: &[u8],
+        pixels: Option<&[u8]>,
         blank_start_source: bool,
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
