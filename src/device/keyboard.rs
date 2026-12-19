@@ -324,99 +324,69 @@ impl Keyboard {
     }
 
     pub(crate) fn character_to_keypresses(&mut self, c: char, installed_text: bool) -> Result<()> {
-        let (Some(device), Some(&(key, shift))) = (&mut self.device, self.key_map.get(&c)) else {
+        let (Some(device), Some(&mapping)) = (&mut self.device, self.key_map.get(&c)) else {
             return Ok(());
         };
-        if self.rm2_keyboard && c == '^' {
-            // Inline xochitl composition can anchor the dead key
-            // before a still-pending preceding character. Let that
-            // character commit before starting caret composition.
-            thread::sleep(time::Duration::from_millis(50));
-        }
-        // Firmware 3.28 maps the equals sign through Alt+Shift.
-        if self.rm2_keyboard && c == '=' {
-            device.emit(&[InputEvent::new(
-                EvdevEventType::KEY.0,
-                EvdevKey::KEY_LEFTALT.code(),
-                1,
-            )])?;
-        }
-        if shift {
-            // Press Shift
-            device.emit(&[InputEvent::new(
-                EvdevEventType::KEY.0,
-                EvdevKey::KEY_LEFTSHIFT.code(),
-                1,
-            )])?;
-        }
-
-        Self::press_and_release(
+        Self::emit_character(
             c,
-            shift,
+            mapping,
+            self.rm2_keyboard,
             installed_text,
-            |value| device.emit(&[InputEvent::new(EvdevEventType::KEY.0, key.code(), value)]),
-            || thread::sleep(time::Duration::from_millis(10)),
-        )?;
-        if shift {
-            // Release Shift
-            device.emit(&[InputEvent::new(
-                EvdevEventType::KEY.0,
-                EvdevKey::KEY_LEFTSHIFT.code(),
-                0,
-            )])?;
-        }
-
-        if self.rm2_keyboard && c == '=' {
-            device.emit(&[InputEvent::new(
-                EvdevEventType::KEY.0,
-                EvdevKey::KEY_LEFTALT.code(),
-                0,
-            )])?;
-        }
-        if self.rm2_keyboard && c == '^' {
-            // RM2 treats Shift+6 as a dead superscript key. Space
-            // commits a literal caret instead of consuming the next
-            // exponent character (e.g. turning ^-11 into superscript
-            // minus followed by baseline 11).
-            thread::sleep(time::Duration::from_millis(10));
-            device.emit(&[InputEvent::new(
-                EvdevEventType::KEY.0,
-                EvdevKey::KEY_SPACE.code(),
-                1,
-            )])?;
-            device.emit(&[InputEvent::new(
-                EvdevEventType::KEY.0,
-                EvdevKey::KEY_SPACE.code(),
-                0,
-            )])?;
-            thread::sleep(time::Duration::from_millis(50));
-        }
-        // Sync event
-        device.emit(&[InputEvent::new(EvdevEventType::SYNCHRONIZATION.0, 0, 0)])?;
-        thread::sleep(time::Duration::from_millis(10));
-        Ok(())
+            |event| device.emit(&[event]),
+            |ms| thread::sleep(time::Duration::from_millis(ms)),
+        )
     }
 
-    fn press_and_release(
+    fn emit_character(
         c: char,
-        shifted: bool,
+        (key, shift): (EvdevKey, bool),
+        rm2_keyboard: bool,
         installed_text: bool,
-        mut emit: impl FnMut(i32) -> std::io::Result<()>,
-        mut wait: impl FnMut(),
-    ) -> std::io::Result<()> {
-        // Plain answer text uses the original pause between characters. Keep the
-        // transition timing for shortcuts, punctuation and modifier combinations.
-        let plain = installed_text && !shifted && matches!(c, 'a'..='z' | '0'..='9' | ' ');
-        let mut wait_for_transition = || {
+        mut emit: impl FnMut(InputEvent) -> std::io::Result<()>,
+        wait: impl Fn(u64),
+    ) -> Result<()> {
+        let mut send_key =
+            |key: EvdevKey, value| emit(InputEvent::new(EvdevEventType::KEY.0, key.code(), value));
+        // Plain installed text keeps its per-character input guard and sync event.
+        let plain = installed_text && !shift && matches!(c, 'a'..='z' | '0'..='9' | ' ');
+        let pause = || {
             if !plain {
-                wait();
+                wait(10);
             }
         };
-        wait_for_transition();
-        emit(1)?;
-        wait_for_transition();
-        emit(0)?;
-        wait_for_transition();
+
+        if rm2_keyboard && c == '^' {
+            // Let the preceding character commit before starting dead-key composition.
+            wait(50);
+        }
+        // Firmware 3.28 maps the equals sign through Alt+Shift.
+        if rm2_keyboard && c == '=' {
+            send_key(EvdevKey::KEY_LEFTALT, 1)?;
+        }
+        if shift {
+            send_key(EvdevKey::KEY_LEFTSHIFT, 1)?;
+        }
+        pause();
+        send_key(key, 1)?;
+        pause();
+        send_key(key, 0)?;
+        pause();
+        if shift {
+            send_key(EvdevKey::KEY_LEFTSHIFT, 0)?;
+        }
+        if rm2_keyboard && c == '=' {
+            send_key(EvdevKey::KEY_LEFTALT, 0)?;
+        }
+        if rm2_keyboard && c == '^' {
+            // RM2 treats Shift+6 as a dead superscript key. Space commits a
+            // literal caret instead of consuming the next exponent character.
+            wait(10);
+            send_key(EvdevKey::KEY_SPACE, 1)?;
+            send_key(EvdevKey::KEY_SPACE, 0)?;
+            wait(50);
+        }
+        emit(InputEvent::new(EvdevEventType::SYNCHRONIZATION.0, 0, 0))?;
+        pause();
         Ok(())
     }
 
@@ -670,33 +640,50 @@ mod tests {
 
     #[test]
     fn installed_plain_text_preserves_key_events_and_skips_transition_waits() {
+        use super::EvdevEventType;
+
         let map = Keyboard::create_key_map(true);
         let record = |c, shifted, installed| {
-            let waits = Cell::new(0);
+            let elapsed = Cell::new(0);
             let mut events = Vec::new();
-            Keyboard::press_and_release(
+            Keyboard::emit_character(
                 c,
-                shifted,
+                (map[&c].0, shifted),
+                true,
                 installed,
-                |value| {
-                    events.push((value, waits.get()));
+                |event| {
+                    events.push((
+                        event.event_type(),
+                        event.code(),
+                        event.value(),
+                        elapsed.get(),
+                    ));
                     Ok(())
                 },
-                || waits.set(waits.get() + 1),
+                |ms| elapsed.set(elapsed.get() + ms),
             )
             .unwrap();
-            (events, waits.get())
+            (events, elapsed.get())
         };
 
-        let paced = (vec![(1, 1), (0, 2)], 3);
-        let immediate = (vec![(1, 0), (0, 0)], 0);
         for c in ['a', 'z', '0', '9', ' '] {
-            assert_eq!(record(c, map[&c].1, true), immediate);
-            assert_eq!(record(c, map[&c].1, false), paced);
+            let (key, shift) = map[&c];
+            let events = |ms: u64| {
+                vec![
+                    (EvdevEventType::KEY, key.code(), 1, ms),
+                    (EvdevEventType::KEY, key.code(), 0, 2 * ms),
+                    (EvdevEventType::SYNCHRONIZATION, 0, 0, 3 * ms),
+                ]
+            };
+            assert_eq!(record(c, shift, true), (events(0), 0));
+            assert_eq!(record(c, shift, false), (events(10), 40));
         }
         for c in ['A', '=', '^', '+', '?', '.', '\n', '\t'] {
-            assert_eq!(record(c, map[&c].1, true), paced);
+            let shifted = map[&c].1;
+            let paced = record(c, shifted, true);
+            assert_eq!(paced.1, if c == '^' { 150 } else { 40 });
+            assert_eq!(paced, record(c, shifted, false));
         }
-        assert_eq!(record('a', true, true), paced);
+        assert_eq!(record('a', true, true).1, 40);
     }
 }
