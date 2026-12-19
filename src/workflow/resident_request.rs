@@ -3,7 +3,6 @@
 use super::{
     resident_client::{ConnectionFailure, EffectCause, EffectFailure, ResidentConnection},
     resident_runtime::ResidentRuntime,
-    resident_supervisor::service::CommandFailure,
 };
 use anyhow::Result;
 use remarkable_open_sdk::{
@@ -202,13 +201,7 @@ fn transport_kind(cause: &Failure) -> FailureKind {
     }
 }
 fn classify(error: &anyhow::Error) -> FailureKind {
-    // Failed cleanup or a verified integrity failure outranks request retirement.
-    if error.chain().any(|cause| {
-        cause.is::<IntegrityFailure>()
-            || cause
-                .downcast_ref::<CommandFailure>()
-                .is_some_and(|failure| !failure.reaped)
-    }) {
+    if error.chain().any(|cause| cause.is::<IntegrityFailure>()) {
         return FailureKind::Integrity;
     }
     if error.chain().any(|cause| cause.is::<Canceled>()) {
@@ -319,21 +312,6 @@ mod tests {
                     assert_eq!(classify(&error.context("outer context")), kind);
                 }
             }
-        }
-        for reaped in [false, true] {
-            let error = anyhow::Error::new(CommandFailure {
-                pid: 1,
-                reaped,
-                error: DeadlineExpired("owned command deadline").into(),
-            });
-            assert_eq!(
-                classify(&error),
-                if reaped {
-                    FailureKind::Deadline
-                } else {
-                    FailureKind::Integrity
-                }
-            );
         }
         // Text and elapsed clocks must not upgrade unrelated failures to timeout.
         let error = admission(
