@@ -38,7 +38,7 @@ pub(in crate::workflow) struct ResearchRequest<'a> {
     pub(in crate::workflow) directive: ResearchDirective,
     pub(in crate::workflow) search: Option<OrdinarySearch<'a>>,
     pub(in crate::workflow) deadline: Instant,
-    pub(in crate::workflow) original_image_only: bool,
+    pub(in crate::workflow) images: answer::AnswerImages,
     pub(in crate::workflow) display_answer_space: Option<usize>,
 }
 
@@ -59,7 +59,7 @@ impl<'a> FollowupResearch<'a> {
                 directive,
                 search,
                 deadline,
-                original_image_only: false,
+                images: answer::AnswerImages::History,
                 display_answer_space: None,
             },
         }
@@ -187,7 +187,7 @@ pub(in crate::workflow) fn answer(
     let images = FollowupAttachments::acquire(
         ledger,
         &context,
-        research.original_image_only,
+        &research.images,
         research.display_answer_space,
     )?;
     let memory = memory

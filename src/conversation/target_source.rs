@@ -946,8 +946,8 @@ pub(crate) mod tests {
         write(&mut frame).unwrap();
         frame.check(&ledger).unwrap();
         assert_ne!(frame.source().record.revision, original.revision);
-        // Same pixels, different target metadata. Only the historical path
-        // can load this revision after the interpretation was committed.
+        // Same pixels, different target metadata. The pre-interpretation
+        // proof cannot load the new revision.
         assert!(ledger
             .target_source_frame_for_attempt(conversation, id, Some(&proof))
             .is_err());
@@ -978,6 +978,43 @@ pub(crate) mod tests {
         let Record::ResidentCapture(origin) = &target.source else {
             panic!("expected pinned resident capture");
         };
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        {
+            use crate::conversation::receiving::images::resolve_followup;
+            use crate::device::screenshot::Screenshot;
+            let published = ledger
+                .store()
+                .value(Namespace::Source, id)
+                .unwrap()
+                .unwrap();
+            let current = proof.interpreted(&[published]).unwrap().unwrap();
+            let mut question = request.clone();
+            question.sources.clear();
+            let resolve = |proof| {
+                resolve_followup(
+                    &ledger,
+                    &ContextView::default(),
+                    &question,
+                    Some(&target.source),
+                    proof,
+                )
+            };
+            let historical = resolve(None).unwrap();
+            let before = Screenshot::reader_image_derivations();
+            let answer = resolve(Some(&current)).unwrap();
+            assert_eq!(Screenshot::reader_image_derivations(), before);
+            assert_eq!(answer.attachments, historical.attachments);
+            assert_eq!(
+                serde_json::to_vec(&answer.associations).unwrap(),
+                serde_json::to_vec(&historical.associations).unwrap()
+            );
+            assert!(resolve(Some(&proof)).is_err());
+            ledger
+                .store()
+                .set_fault(crate::storage::Fault::ReadObject)
+                .unwrap();
+            assert!(resolve(Some(&current)).is_err());
+        }
         let expected = expected_subject.map(|_| target.reference.clone());
         assert_eq!(
             ledger

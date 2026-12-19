@@ -1046,6 +1046,19 @@ impl Attempt {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn interpreted_images(
+        &self,
+        published: &[crate::storage::Envelope],
+    ) -> Result<Option<Box<ResidentImageProof>>> {
+        match &self.resident_images {
+            Some(proof) if self.current_reader_answer_page().is_none() => {
+                proof.interpreted(published)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(super) fn current_reader_answer_page(
         &self,
     ) -> Option<&crate::conversation::BindingReceipt> {

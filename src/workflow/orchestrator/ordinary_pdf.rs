@@ -10,7 +10,9 @@ use crate::{
     config::researched_reader::OrdinarySearch,
     conversation::{
         evidence::FollowupRequestHead,
-        receiving::{memory::research::ResearchRefusal, ReceivingBudget, RequestSource},
+        receiving::{
+            answer::AnswerImages, memory::research::ResearchRefusal, ReceivingBudget, RequestSource,
+        },
         resolution::SourceDirective,
         AttemptReason, ContextBudget,
     },
@@ -552,6 +554,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         if attempt.source_target_enabled() {
             result.about = Some(result.source_target_about()?);
         }
+        let images = if source.book.is_some() {
+            AnswerImages::History
+        } else {
+            AnswerImages::Original(attempt.interpreted_images(&interpreted)?)
+        };
         let display_answer_space =
             if source.book.is_none() && self.workflow.opened_submission().is_some() {
                 source.check_deadline()?;
@@ -589,7 +596,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             directive,
             search,
             deadline: source.deadline,
-            original_image_only: source.book.is_none(),
+            images,
             display_answer_space,
         };
         self.answer_ordinary_source(
