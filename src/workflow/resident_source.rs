@@ -1237,7 +1237,7 @@ impl ResidentSourceOwner {
                 )?
             }
             ReaderSavePending::Selected(selected) => {
-                let root = selected.complete_with_root(observation.clone())?;
+                let root = selected.complete_editor_answer(&observation, baseline.as_ref())?;
                 if let Some(page) = baseline {
                     let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_reply(
                         observation, selected.binding_revision(), root, page,

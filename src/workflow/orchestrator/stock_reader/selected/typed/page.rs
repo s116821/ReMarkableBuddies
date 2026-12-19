@@ -242,7 +242,11 @@ impl<'a> Question<'a> {
         } else {
             submitted_observation(target.opened, revision)?
         };
-        let root_revision = pending.complete_with_root(saved.clone())?;
+        let root_revision = if native.is_some() {
+            pending.complete_editor_answer(&saved, Some(&page))?
+        } else {
+            pending.complete_with_root(saved.clone())?
+        };
         Ok(Some((saved, page, root_revision)))
     }
 

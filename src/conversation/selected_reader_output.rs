@@ -245,6 +245,10 @@ impl SelectedAdmission {
 }
 
 impl Pending {
+    pub(crate) fn admission(&self) -> &SelectedAdmission {
+        &self.admission
+    }
+
     pub(crate) fn conversation(&self) -> Uuid {
         self.request.conversation
     }
