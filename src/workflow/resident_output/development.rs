@@ -2424,7 +2424,7 @@ pub(in crate::workflow) mod saved_reader {
         }
     }
 
-    fn current_owner(runtime: &RuntimeIdentity) -> Result<crate::workflow::history::Owner> {
+    fn current_session(runtime: &RuntimeIdentity) -> Result<String> {
         let session = format!("{}:{}", runtime.pid, runtime.start_ticks);
         ensure!(
             std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim()
@@ -2432,6 +2432,11 @@ pub(in crate::workflow) mod saved_reader {
                 && native_page::session_matches(Path::new("/proc"), &session)?,
             "Reader save runtime changed"
         );
+        Ok(session)
+    }
+
+    fn current_owner(runtime: &RuntimeIdentity) -> Result<crate::workflow::history::Owner> {
+        let session = current_session(runtime)?;
         native_page::observed_owner(
             Path::new(NATIVE_ROOT),
             Path::new("/home/root/.config/remarkable/xochitl.conf"),
@@ -2467,6 +2472,11 @@ pub(in crate::workflow) mod saved_reader {
         Ok((current, scene))
     }
 
+    enum SaveScope {
+        CurrentVisit,
+        OriginalPrefix,
+    }
+
     impl Watch {
         pub(super) fn new(
             runtime: &RuntimeIdentity,
@@ -2499,11 +2509,27 @@ pub(in crate::workflow) mod saved_reader {
             })
         }
 
-        fn read_scene(&self, expected: SavedText<'_>) -> Result<Option<(String, NativeText)>> {
-            ensure!(
-                current_owner(&self.runtime)? == self.owner,
-                "Reader save visit changed"
-            );
+        fn read_scene(
+            &self,
+            expected: SavedText<'_>,
+            scope: SaveScope,
+        ) -> Result<Option<(String, NativeText)>> {
+            let check_owner = || -> Result<()> {
+                match scope {
+                    SaveScope::CurrentVisit => ensure!(
+                        current_owner(&self.runtime)? == self.owner,
+                        "Reader save visit changed"
+                    ),
+                    // Navigation can flush the original page after focus moves.
+                    // Its path and baseline were bound before the first key.
+                    SaveScope::OriginalPrefix => ensure!(
+                        current_session(&self.runtime)? == self.owner.session,
+                        "Reader save session changed"
+                    ),
+                }
+                Ok(())
+            };
+            check_owner()?;
             let observed = read_revision_at(
                 &self.scene.path,
                 (0, 0),
@@ -2513,10 +2539,7 @@ pub(in crate::workflow) mod saved_reader {
                 self.first_notebook,
                 2,
             )?;
-            ensure!(
-                current_owner(&self.runtime)? == self.owner,
-                "Reader save visit changed"
-            );
+            check_owner()?;
             Ok(observed)
         }
     }
@@ -2852,7 +2875,7 @@ pub(in crate::workflow) mod saved_reader {
 
         fn check_prefix(&mut self, expected: &str) -> Result<bool> {
             self.scene.drain()?;
-            let snapshot = self.read_scene(SavedText::Exact(expected));
+            let snapshot = self.read_scene(SavedText::Exact(expected), SaveScope::CurrentVisit);
             Ok(self.scene.stable()? && snapshot?.is_some())
         }
 
@@ -2878,16 +2901,22 @@ pub(in crate::workflow) mod saved_reader {
 
         fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
             Ok(self
-                .read_saved(SavedText::Exact(expected))?
+                .read_saved(SavedText::Exact(expected), SaveScope::CurrentVisit)?
+                .map(|save| save.observation))
+        }
+
+        fn observe_original_prefix(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
+            Ok(self
+                .read_saved(SavedText::Exact(expected), SaveScope::OriginalPrefix)?
                 .map(|save| save.observation))
         }
 
         fn observe_selected_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
-            self.read_saved(SavedText::Exact(expected))
+            self.read_saved(SavedText::Exact(expected), SaveScope::CurrentVisit)
         }
 
         fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
-            self.read_saved(SavedText::SubmittedReply(expected))
+            self.read_saved(SavedText::SubmittedReply(expected), SaveScope::CurrentVisit)
         }
     }
 
@@ -2905,7 +2934,7 @@ pub(in crate::workflow) mod saved_reader {
                     "Reader question save deadline expired",
                 )?;
                 self.scene.drain()?;
-                let snapshot = self.read_scene(SavedText::Exact(expected));
+                let snapshot = self.read_scene(SavedText::Exact(expected), SaveScope::CurrentVisit);
                 if !self.scene.stable()? {
                     continue;
                 }
@@ -2917,12 +2946,16 @@ pub(in crate::workflow) mod saved_reader {
             }
         }
 
-        fn read_saved(&mut self, expected: SavedText<'_>) -> Result<Option<ReaderReplySave>> {
+        fn read_saved(
+            &mut self,
+            expected: SavedText<'_>,
+            scope: SaveScope,
+        ) -> Result<Option<ReaderReplySave>> {
             if !self.scene.ready()? {
                 return Ok(None);
             }
             let submitted = matches!(expected, SavedText::SubmittedReply(_));
-            let readback = self.read_scene(expected);
+            let readback = self.read_scene(expected, scope);
             if !self.scene.stable()? {
                 return Ok(None);
             }

@@ -2963,12 +2963,11 @@ impl ResidentSourceOwner {
 
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn observe_saved_reader_prefix(&mut self) {
-        if self.canceled() {
+        // Movement ends foreground input, not read-only observation of a save
+        // on the original page. Actual cancellation still ends the request.
+        if self.canceled || self.fatal || self.input.is_none() {
             return;
         }
-        let Some(input) = &mut self.input else {
-            return;
-        };
         let Some(opened) = &mut self.opened_output else {
             return;
         };
@@ -2979,14 +2978,13 @@ impl ResidentSourceOwner {
             return;
         }
         let receipt = opened.association.receipt();
-        prefix.prewrite = match prefix.watch.observe(&prefix.typed) {
+        prefix.prewrite = match prefix.watch.observe_original_prefix(&prefix.typed) {
             Ok(None) => Ok(None),
             Ok(Some(observation))
                 if observation.document == receipt.observed_document
                     && observation.page == receipt.observed_page
                     && observation.session == runtime_session(&opened.placement.runtime)
-                    && !observation.visit.is_empty()
-                    && input.require_quiet().is_ok() =>
+                    && !observation.visit.is_empty() =>
             {
                 observation
                     .content_revision
@@ -3045,6 +3043,8 @@ impl ResidentSourceOwner {
         attempt: &mut super::reader_attempt::Attempt,
         ledger: &crate::conversation::Ledger,
     ) -> Result<()> {
+        // Pick up a save that raced the final provider progress callback.
+        self.observe_saved_reader_prefix();
         let opened = self
             .opened_output
             .as_mut()
@@ -6351,6 +6351,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         saved_reader_scene: Option<Rc<RefCell<Vec<String>>>>,
         #[cfg(feature = "installed-resident-output")]
+        reader_switch: Option<PathBuf>,
+        #[cfg(feature = "installed-resident-output")]
         saved_reader_procedure: Option<&'static str>,
         #[cfg(feature = "installed-resident-output")]
         fail_after_answer_input: bool,
@@ -6859,6 +6861,7 @@ pub(crate) mod tests {
                         }),
                     }),
                     watch: Box::new(shared_source_submission::SavedScene {
+                        switch: None,
                         scene,
                         immediate_writes: true,
                         previous: String::new(),
@@ -7001,6 +7004,7 @@ pub(crate) mod tests {
                 session
             };
             Ok(Some(Box::new(shared_source_submission::SavedScene {
+                switch: self.reader_switch.clone(),
                 scene: scene.clone(),
                 immediate_writes: self
                     .rendered_text
