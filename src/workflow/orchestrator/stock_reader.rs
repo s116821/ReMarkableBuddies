@@ -1389,9 +1389,26 @@ fn retain_stock_interpretation(
     user.text = Some(interpretation.question().to_owned());
     user.outcome = Outcome::Interpreted;
     user.updated_ms = clock_ms()?;
+    // The question box is independent of the subject the user circled.
+    // Keep the latter on the original image even when there is no question box.
+    let target = match interpretation {
+        BoundAnalysis::Answer { reading, .. } => reading.target.as_ref(),
+        BoundAnalysis::MarkedOnly { .. } => None,
+    };
+    let target = match target {
+        Some(candidate) if ledger.store().source_target_generation()?.is_some() => {
+            let [source] = user.sources.as_slice() else {
+                anyhow::bail!("Stock Reader needs its original saved source");
+            };
+            let frame = ledger.target_source_frame(user.conversation, *source)?;
+            ensure!(frame.expected_root() == root, "Stock Reader source changed");
+            Some((frame, candidate))
+        }
+        _ => None,
+    };
     let operation = Uuid::new_v4();
-    match interpretation.marked_region() {
-        Some(region) => {
+    match (interpretation.marked_region(), target) {
+        (Some(region), target) => {
             let overview = views
                 .into_iter()
                 .next()
@@ -1400,12 +1417,22 @@ fn retain_stock_interpretation(
                 operation,
                 user.clone(),
                 (root, expected_turn),
-                region,
-                overview,
+                (region, overview),
+                target
+                    .as_ref()
+                    .map(|(frame, candidate)| (frame, *candidate)),
                 local.map(super::Dispatch::local_lifetime),
             )
         }
-        None => ledger.advance(operation, root, expected_turn, user.clone()),
+        (None, Some((mut frame, candidate))) => ledger.advance_with_source_target(
+            operation,
+            expected_turn,
+            user.clone(),
+            &mut frame,
+            candidate,
+            None,
+        ),
+        (None, None) => ledger.advance(operation, root, expected_turn, user.clone()),
     }
 }
 
@@ -2445,7 +2472,8 @@ mod tests {
 
     #[test]
     fn local_stock_answerable_marked_question_retains_exact_overview_on_reopen() -> Result<()> {
-        check_local_stock_marked_question(StockMarkCase::Answer)
+        check_local_stock_marked_question(StockMarkCase::Answer)?;
+        check_local_stock_marked_question(StockMarkCase::AnswerWithoutBox)
     }
 
     #[test]
@@ -2457,6 +2485,7 @@ mod tests {
     enum StockMarkCase {
         Clarification,
         Answer,
+        AnswerWithoutBox,
         IsolatedBackupAnswer,
     }
 
@@ -2488,6 +2517,8 @@ mod tests {
             binding.evidence_origin = PROCEDURE.into();
             binding.source.capability_revision = PROCEDURE.into();
             binding.source.evidence_procedure = PROCEDURE.into();
+            binding.source.content_revision = Some(digest(b"source"));
+            binding.source.order_revision = Some(digest(b"order"));
             let source = binding.source.clone();
             let conversation = binding.conversation;
             let ledger = open()?;
@@ -2513,7 +2544,7 @@ mod tests {
             } else {
                 None
             };
-            ledger.create_bound_conversation(binding)?;
+            ledger.create_bound_conversation(binding.clone())?;
             let root = || ledger.expected(Namespace::Conversation, conversation);
 
             let StockSourceImages { png, views } = StockSourceImages::from_blank(include_bytes!(
@@ -2548,15 +2579,19 @@ mod tests {
                 anyhow::bail!("prepared user differs");
             };
 
-            let header = "QUESTION: G? unc. here
-QUESTION_BOX: 12,24,48,16
-HANDWRITTEN_QUESTION_MARK: present";
+            let with_box = !matches!(case, StockMarkCase::AnswerWithoutBox);
+            let header = if with_box {
+                "QUESTION: G? unc. here\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present"
+            } else {
+                "QUESTION: G? unc. here\nQUESTION_BOX: 12,24,48,16"
+            };
             let response = if answerable {
                 format!(
                     r#"{header}
-SELECTION_CENTER: 36,25
+SELECTION_CENTER: 360,210
 SELECTION_SUBJECT: acceleration
 REQUEST_WEB_JSON: {{"version":1,"intent":"no-restriction"}}
+TARGET_JSON: {{"subject":"acceleration","geometry":{{"components":[[[300000,100000],[600000,100000],[600000,300000],[300000,300000]]]}},"understanding":{{"status":"interpreted"}}}}
 ---
 ANSWER: Deferred"#
                 )
@@ -2565,6 +2600,7 @@ ANSWER: Deferred"#
             };
             let (interpretation, intent) = stock_interpretation::<crate::OpenAI>(&response)?;
             assert_eq!(intent, answerable.then_some(Intent::NoRestriction));
+            assert_eq!(interpretation.marked_region().is_some(), with_box);
             let written = retain_stock_interpretation(
                 &ledger,
                 root()?,
@@ -2651,6 +2687,42 @@ ANSWER: Deferred"#
             let Record::Receipt(receipt_record) = Ledger::decode(&receipt)? else {
                 anyhow::bail!("stock marked question record differs");
             };
+            if answerable {
+                let followup = turn(
+                    conversation,
+                    Uuid::new_v4(),
+                    Role::User,
+                    Outcome::Interpreted,
+                    Some("Make a note about just the circled part.".into()),
+                )?;
+                reopened.append(
+                    Uuid::new_v4(),
+                    reopened.expected(Namespace::Conversation, conversation)?,
+                    followup.clone(),
+                    vec![],
+                )?;
+                let saved = reopened
+                    .store()
+                    .value(Namespace::Conversation, followup.id)?
+                    .context("follow-up absent")?;
+                let Record::Turn(saved) = Ledger::decode(&saved)? else {
+                    anyhow::bail!("follow-up is not a turn");
+                };
+                let page = reopened.bound_reader_followup_context(&saved, &binding)?;
+                let [view] = page.targets.as_slice() else {
+                    anyhow::bail!("follow-up lost the circled subject");
+                };
+                assert_eq!(view.target.source.record.record, source_id);
+                assert_eq!(view.target.introduced_by, user.id);
+                assert_eq!(view.target.candidate.subject, "acceleration");
+                assert!(view.target.candidate.geometry.is_some());
+            } else {
+                assert!(!records.iter().any(|r| matches!(r, Record::SourceTarget(_))));
+            }
+            if !with_box {
+                assert!(receipt_record.marked_question.is_none());
+                return Ok(());
+            }
             let mark = serde_json::to_value(
                 receipt_record
                     .marked_question
