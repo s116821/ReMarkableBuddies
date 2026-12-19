@@ -64,7 +64,7 @@ pub(crate) struct SelectedReaderRequest {
     pub(crate) images: receiving::images::Images,
 }
 
-pub(super) fn selected_target_use(
+fn selected_target_use(
     projection: &SelectedDomainProjection,
     conversation: Uuid,
 ) -> Result<Option<&target::TargetUse>> {
@@ -136,7 +136,7 @@ impl SelectedSubmission<false> {
                 self.require_current(&projection, binding)?;
                 let records = projection.inspect(self.user.conversation)?;
                 let (mut source, association) = if self.native {
-                    Ledger::selected_native_followup_page(&records, &self.user, binding.receipt())?
+                    self.native_followup_page(&projection, &records, binding.receipt())?
                 } else {
                     (
                         Ledger::stock_followup_page(
@@ -148,20 +148,20 @@ impl SelectedSubmission<false> {
                         receiving::RequestSource::NoDocument,
                     )
                 };
-                if self.native {
-                    self.include_native_target(&projection, &mut source)?;
-                } else if let Some((_, Some(Record::TargetUse(used)))) = source
-                    .sources
-                    .first()
-                    .map(|image| image.turn)
-                    .or_else(|| source.resident_captures.first().map(|capture| capture.turn))
-                    .and_then(|turn| {
-                        projection.head(Namespace::Conversation, target::TargetUse::id(turn))
-                    })
-                {
-                    source.targets =
-                        projection.target_views(std::slice::from_ref(used.as_ref()))?;
-                    source.target_uses.push((**used).clone());
+                if !self.native {
+                    if let Some((_, Some(Record::TargetUse(used)))) = source
+                        .sources
+                        .first()
+                        .map(|image| image.turn)
+                        .or_else(|| source.resident_captures.first().map(|capture| capture.turn))
+                        .and_then(|turn| {
+                            projection.head(Namespace::Conversation, target::TargetUse::id(turn))
+                        })
+                    {
+                        source.targets =
+                            projection.target_views(std::slice::from_ref(used.as_ref()))?;
+                        source.target_uses.push((**used).clone());
+                    }
                 }
                 Ok((records, snapshot, source, association))
             })?;
@@ -183,38 +183,56 @@ impl SelectedSubmission<false> {
         })
     }
 
-    fn include_native_target(
+    pub(super) fn native_followup_page(
         &self,
         projection: &SelectedDomainProjection,
-        source: &mut ContextView,
-    ) -> Result<()> {
-        let Some(capture) = source.resident_captures.first() else {
-            return Ok(());
-        };
+        records: &[Record],
+        binding: &BindingReceipt,
+    ) -> Result<(ContextView, receiving::RequestSource)> {
+        let target = self.native_followup_target(projection)?;
+        let preferred_capture = target
+            .as_ref()
+            .map(|(_, view)| view.target.source.record.record);
+        let (mut source, association) =
+            Ledger::selected_native_followup_page(records, &self.user, binding, preferred_capture)?;
+        if let Some((used, view)) = target {
+            if matches!(&view.source, Record::ResidentCapture(capture)
+                if source.resident_captures.first() == Some(capture.as_ref()))
+            {
+                source.targets.push(view);
+                source.target_uses.push(used.clone());
+            }
+        }
+        Ok((source, association))
+    }
+
+    fn native_followup_target<'a>(
+        &self,
+        projection: &'a SelectedDomainProjection,
+    ) -> Result<Option<(&'a target::TargetUse, target::TargetView)>> {
         let Some(used) = selected_target_use(projection, self.user.conversation)? else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(target) = &used.target else {
-            return Ok(());
+            return Ok(None);
         };
         if !projection
             .current_reference(Namespace::Source, target.record)
             .is_ok_and(|reference| reference == target_pin(target))
         {
-            return Ok(());
+            return Ok(None);
         }
-        let views = projection.target_views(std::slice::from_ref(used))?;
-        let [view] = views.as_slice() else {
-            bail!("Selected target use did not resolve to one mark");
-        };
-        if projection.current_reference(Namespace::Source, capture.id)?
-            == target_pin(&view.target.source.record)
-            && matches!(&view.source, Record::ResidentCapture(original) if original.as_ref() == capture)
-        {
-            source.targets = views;
-            source.target_uses.push(used.clone());
-        }
-        Ok(())
+        let view = projection
+            .target_views(std::slice::from_ref(used))?
+            .into_iter()
+            .next()
+            .context("Selected target use did not resolve to a mark")?;
+        let original = &view.target.source.record;
+        Ok((matches!(&view.source, Record::ResidentCapture(_))
+            && projection
+                .current_reference(Namespace::Source, original.record)
+                .is_ok_and(|reference| reference == target_pin(original)))
+        .then_some((used, view)))
     }
 
     fn require_current<'a>(

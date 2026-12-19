@@ -1,9 +1,7 @@
 //! Route the installed editor's already retained question to the selected Writer.
 use super::*;
 use crate::{
-    conversation::selected_reviewed_save::{
-        selected_target_use, target_pin, SelectedSubmittedReader,
-    },
+    conversation::selected_reviewed_save::{target_pin, SelectedSubmittedReader},
     retrieval::NormalizedDocument,
     storage::sync::selected::{ReaderPhase, ReaderPreferences},
     writer::{
@@ -127,8 +125,7 @@ impl SelectedSubmittedReader {
         document: &NormalizedDocument,
     ) -> Result<NormalizedTextSource> {
         let records = projection.inspect(self.user().conversation)?;
-        let (_, association) =
-            Ledger::selected_native_followup_page(&records, self.user(), binding)?;
+        let (_, association) = self.native_followup_page(projection, &records, binding)?;
         let frozen = Ledger::selected_bound_reader_context(
             self.user(),
             association,
@@ -422,21 +419,22 @@ impl SelectedSubmittedReader {
         else {
             bail!("Typed region target absent");
         };
-        let used = selected_target_use(&projection, root.id)?
-            .context("Typed region target state absent")?;
         let retained = current(&projection, &target_pin(&target.source.record))?;
         let Record::ResidentCapture(capture) = retained else {
             bail!("Typed region requires the original resident capture");
         };
-        let (source, _) = Ledger::selected_native_followup_page(
+        let (source, _) = self.native_followup_page(
+            &projection,
             &projection.inspect(root.id)?,
-            self.user(),
             binding.receipt(),
         )?;
         ensure!(
             target.as_ref() == image.target()
                 && target.conversation == root.id
-                && used.target.as_ref() == Some(image.reference())
+                && source
+                    .targets
+                    .first()
+                    .is_some_and(|view| &view.reference == image.reference())
                 && matches!(
                     target.candidate.understanding,
                     target::Understanding::Interpreted
