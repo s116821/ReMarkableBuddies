@@ -2413,12 +2413,12 @@ impl ResidentSourceOwner {
             PageTurn::Next(source) | PageTurn::NextFromObservation(source) => {
                 (source, LogicalDirection::Next)
             }
-            PageTurn::Previous(source) => {
-                // Never navigate backward from a page the user reached independently.
-                exact(&self.output_observe(health, end)?, source)?;
-                (source, LogicalDirection::Previous)
-            }
+            PageTurn::Previous(source) => (source, LogicalDirection::Previous),
         };
+        // Never navigate backward from a page the user reached independently.
+        if direction == LogicalDirection::Previous {
+            exact(&self.output_observe(health, end)?, source)?;
+        }
         admitted_progress(end, || self.progress(health))?;
         #[cfg(feature = "installed-resident-output")]
         let stock_target = if backend.uses_stock_notebook_navigation()? {
