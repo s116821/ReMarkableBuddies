@@ -194,6 +194,15 @@ impl Ledger {
         conversation: Uuid,
         capture: Uuid,
     ) -> Result<SourceFrame> {
+        self.target_source_frame_for_attempt(conversation, capture, None)
+    }
+
+    pub(crate) fn target_source_frame_for_attempt(
+        &self,
+        conversation: Uuid,
+        capture: Uuid,
+        proof: Option<&resident_capture::ResidentImageProof>,
+    ) -> Result<SourceFrame> {
         ensure!(
             self.store.ordinary_reader_family()?,
             "selected target frame requires selected admission"
@@ -231,7 +240,10 @@ impl Ledger {
             "target source/user association differs"
         );
         let original = match &record {
-            Record::ResidentCapture(_) => self.stored_resident_images(capture)?.original_png,
+            Record::ResidentCapture(history) => match proof {
+                Some(verified) => verified.original_for(self, history)?,
+                None => self.stored_resident_images(capture)?.original_png,
+            },
             Record::DevelopmentCapture(_) => self.stored_development_images(capture)?.original_png,
             Record::Capture(_) => self.stored_sdk_images(capture)?.native_parent.bytes,
             Record::LegacyCapture(_) => {
@@ -868,8 +880,10 @@ pub(crate) mod tests {
         request.text = None;
         let capture = super::super::resident_capture::tests::capture_for(Uuid::new_v4());
         let id = Uuid::new_v4();
-        ledger
-            .prepare_resident_historical(
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let before = crate::device::screenshot::Screenshot::reader_image_derivations();
+        let (proof, _) = ledger
+            .prepare_resident_reader_images(
                 Uuid::new_v4(),
                 ledger
                     .expected(Namespace::Conversation, conversation)
@@ -879,7 +893,15 @@ pub(crate) mod tests {
                 &capture,
             )
             .unwrap();
-        let mut frame = ledger.target_source_frame(conversation, id).unwrap();
+        let mut frame = ledger
+            .target_source_frame_for_attempt(conversation, id, Some(&proof))
+            .unwrap();
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        assert_eq!(
+            crate::device::screenshot::Screenshot::reader_image_derivations() - before,
+            1,
+            "preparing the target should reuse the verified capture"
+        );
         let original = frame.source().record.clone();
         request.sources = vec![id];
         request.text = Some("What is the answer to this?".into());
@@ -924,6 +946,18 @@ pub(crate) mod tests {
         write(&mut frame).unwrap();
         frame.check(&ledger).unwrap();
         assert_ne!(frame.source().record.revision, original.revision);
+        // Same pixels, different target metadata. Only the historical path
+        // can load this revision after the interpretation was committed.
+        assert!(ledger
+            .target_source_frame_for_attempt(conversation, id, Some(&proof))
+            .is_err());
+        assert_eq!(
+            ledger
+                .target_source_frame(conversation, id)
+                .unwrap()
+                .original(),
+            frame.original()
+        );
         let context = ledger
             .context_range(
                 conversation,
