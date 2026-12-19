@@ -754,8 +754,11 @@ impl Ledger {
         operation: Uuid,
         turn: Turn,
         (expected_root, expected_turn): (ExpectedHeads, ExpectedHeads),
-        region: [i32; 4],
-        png: Vec<u8>,
+        (region, png): ([i32; 4], Vec<u8>),
+        target: Option<(
+            &super::target_source::SourceFrame,
+            &super::target::Candidate,
+        )>,
         local: Option<&crate::mode_maintenance::LocalDispatchLifetime>,
     ) -> Result<super::WriteResult> {
         // Local dispatch already pins its Store in LocalOnly or IsolatedBackup.
@@ -794,7 +797,7 @@ impl Ledger {
             expected_turn,
             turn,
             None,
-            None,
+            target,
             None,
             Some(&captured),
             Some(mark),
