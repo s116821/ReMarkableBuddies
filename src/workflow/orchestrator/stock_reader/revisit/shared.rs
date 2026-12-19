@@ -255,11 +255,14 @@ impl SharedStockReader {
         };
         let pending = answer.send(reader, policy, &target, &mut insert)?;
         assert!(answer.send(reader, policy, &target, &mut insert).is_err());
-        let saved = staged_question_scene(&format!("{before}{}{prior}", edit.text));
+        // The first save includes a partial draft. The output observer
+        // returns the actual file revision and the verified clean transcript.
+        let transcript = format!("{before}{}{prior}", edit.text);
+        let saved = staged_question_scene(&transcript.replacen("\n\n", "\nadd\n", 1));
         let mut observation = target.source().clone();
         observation.content_revision = Some(digest(&saved));
         observation.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
-        let completed = native_text::read(&saved)?;
+        let completed = native_text::read(&staged_question_scene(&transcript))?;
         pending.complete_editor_answer(&observation, Some(&completed))?;
         assert!(answer.send(reader, policy, &target, &mut insert).is_err());
         assert_eq!(sent, 1);
@@ -269,7 +272,11 @@ impl SharedStockReader {
         let reopen = |current: &SourceObservation, bytes: &[u8]| {
             StockTypedBaseline::reopen_shared(reader, current, &order, bytes)
         };
-        assert!(reopen(&live, &saved)?.is_some());
+        let (_, partial) = reopen(&live, &saved)?.context("Missing draft saved with answer")?;
+        assert_eq!(
+            partial.saved_draft(&saved)?,
+            Some((live.clone(), "add".into()))
+        );
 
         let input = "  add one\nthen double it";
         let edited = completed
