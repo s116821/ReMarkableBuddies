@@ -80,7 +80,7 @@ fn coherent_batches_keep_complete_vendor_policy_and_refuse_bad_shapes() {
     }
 }
 #[test]
-fn batch_command_count_does_not_multiply_with_internal_poll_count() {
+fn batch_read_count_does_not_multiply_with_internal_poll_count() {
     for polls in [1, 1000] {
         let units = ["xochitl.service", "rm-sync.service"];
         let mut calls = 0;
@@ -92,9 +92,9 @@ fn batch_command_count_does_not_multiply_with_internal_poll_count() {
                 pulses += 1;
                 Ok(())
             },
-            |command, _, pulse| {
+            |requested, _, pulse| {
                 calls += 1;
-                assert_eq!(command.get_program(), "/bin/systemctl");
+                assert_eq!(requested, units);
                 for _ in 0..polls {
                     pulse()?;
                 }
@@ -128,16 +128,18 @@ impl ServiceBatch {
         count: &mut usize,
         pulse: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Self> {
-        observe_many_with(units, deadline, pulse, |command, deadline, pulse| {
-            assert_eq!(command.get_program(), "/bin/systemctl");
+        observe_many_with(units, deadline, pulse, |requested, deadline, pulse| {
+            assert_eq!(requested, units);
             *count += 1;
             for _ in 0..polls {
                 pulse()?;
             }
-            let raw = String::from_utf8(bytes(units))?;
-            let mut child = Command::new("/bin/sh");
-            child.args(["-c", "printf '%s' \"$1\"", "pid1-probe", &raw]);
-            run_with_progress(child, deadline, pulse)
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            native_bus::wait(&runtime, deadline, deadline, pulse, async {
+                Ok(bytes(requested))
+            })
         })
     }
 }
@@ -168,7 +170,7 @@ fn production_shaped_batch_refuses_duplicate_units_fields_unknown_controls_and_p
     .is_err());
 }
 #[test]
-fn actual_batch_subprocess_cancellation_preserves_cause_and_reaps_child() {
+fn pending_bus_read_preserves_cancellation_cause() {
     let mut polls = 0;
     let result = observe_many_with(
         &["xochitl.service"],
@@ -185,17 +187,14 @@ fn actual_batch_subprocess_cancellation_preserves_cause_and_reaps_child() {
             Ok(())
         },
         |_, deadline, pulse| {
-            let mut command = Command::new("/bin/sh");
-            command.args(["-c", "exec sleep 10"]);
-            run_with_progress(command, deadline, pulse)
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            native_bus::wait(&runtime, deadline, deadline, pulse, std::future::pending())
         },
     );
     let error = result.err().expect("cancel refused batch");
-    let child = error
-        .downcast_ref::<CommandFailure>()
-        .expect("actual runner child receipt");
-    assert!(child.reaped, "{child:?}");
-    assert!(!std::path::Path::new(&format!("/proc/{}", child.pid)).exists());
+    assert_eq!(polls, 2);
     assert!(crate::workflow::resident_request::is_request_retirement(
         &error
     ));

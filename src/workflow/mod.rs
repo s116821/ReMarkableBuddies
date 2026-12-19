@@ -747,6 +747,37 @@ impl Workflow {
         self.device.acquisition_kind()
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn acquire_reader_evidence_for_opening(&mut self) -> Result<AcquiredEvidence> {
+        if self.uses_installed_reader_history()
+            && self
+                .device
+                .resident_output_backend()
+                .is_some_and(|backend| backend.opens_submission_page())
+        {
+            self.check_request_progress()?;
+            let owner = self
+                .resident_source
+                .as_mut()
+                .expect("installed owner absent");
+            let health = self
+                .service_health
+                .as_mut()
+                .expect("installed health absent");
+            return Ok(AcquiredEvidence::ResidentHistorical(Box::new(
+                owner.acquire_for_opening(health)?,
+            )));
+        }
+        self.acquire_reader_evidence()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn retire_capture_peer(&mut self) {
+        if let Some(owner) = &mut self.resident_source {
+            owner.retire_capture_peer();
+        }
+    }
+
     /// Select first, acquire once, freeze all actual provider bytes under the guard.
     pub fn acquire_reader_evidence(&mut self) -> Result<AcquiredEvidence> {
         use crate::device::backend::AcquisitionKind;

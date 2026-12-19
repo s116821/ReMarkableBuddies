@@ -102,35 +102,24 @@ pub fn observe_many(
     deadline: Instant,
     pulse: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ServiceBatch> {
-    observe_many_with(units, deadline, pulse, |command, deadline, pulse| {
-        run_with_progress(command, deadline, pulse)
+    observe_many_with(units, deadline, pulse, |units, deadline, pulse| {
+        let keys = STATE
+            .iter()
+            .chain(POLICY)
+            .chain(EXTRA)
+            .copied()
+            .collect::<Vec<_>>();
+        native_bus::observe(units, &keys, deadline, pulse)
     })
 }
 fn observe_many_with(
     units: &[&str],
     deadline: Instant,
     pulse: &mut dyn FnMut() -> Result<()>,
-    mut run: impl FnMut(Command, Instant, &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>>,
+    run: impl FnOnce(&[&str], Instant, &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>>,
 ) -> Result<ServiceBatch> {
     validate_units(units)?;
-    let mut command = Command::new("/bin/systemctl");
-    command.args([
-        "--system",
-        "--no-pager",
-        "--no-ask-password",
-        "--all",
-        "show",
-    ]);
-    for key in STATE
-        .iter()
-        .chain(POLICY)
-        .chain(EXTRA)
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        command.arg(format!("--property={key}"));
-    }
-    command.arg("--").args(units);
-    ServiceBatch::parse(units, &run(command, deadline, pulse)?)
+    ServiceBatch::parse(units, &run(units, deadline, pulse)?)
 }
 
 #[cfg(test)]

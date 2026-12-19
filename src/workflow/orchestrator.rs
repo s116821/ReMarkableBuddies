@@ -469,10 +469,16 @@ impl<M: LLMEngine> Orchestrator<M> {
         #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
         let acquired = self.workflow.acquire_reader_evidence()?;
         #[cfg(target_os = "linux")]
-        if let Some(request) = self.workflow.selected_resident_conversation(
+        let selected = self.workflow.selected_resident_conversation(
             &acquired,
             config.is_none_or(|settings| settings.admits_writer(false)),
-        )? {
+        );
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        if !matches!(&selected, Ok(None)) {
+            self.workflow.retire_capture_peer();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(request) = selected? {
             use super::resident_output::SelectedConversationRequest;
             let super::AcquiredEvidence::ResidentHistorical(capture) = acquired else {
                 anyhow::bail!("selected conversation requires the retained native source");
@@ -508,12 +514,14 @@ impl<M: LLMEngine> Orchestrator<M> {
             let continue_captured_reader = local
                 .is_some_and(|dispatch| dispatch.config.reader_enabled())
                 && observed_book.as_ref().is_ok_and(Option::is_none);
-            self.workflow.open_installed_submission(
+            let opening = self.workflow.open_installed_submission(
                 &self.ledger,
                 capture,
                 current_page_writer::source_conversation(capture),
                 continue_captured_reader,
-            )?;
+            );
+            self.workflow.retire_capture_peer();
+            opening?;
         }
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         {

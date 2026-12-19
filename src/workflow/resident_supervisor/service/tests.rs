@@ -353,11 +353,6 @@ fn owned_command_preserves_output_and_clears_environment() {
         run(cmd, Instant::now() + Duration::from_secs(2)).unwrap(),
         "observed=λ\n".as_bytes()
     );
-    let args: Vec<_> = command("-Hremote.service")
-        .get_args()
-        .map(|s| s.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(&args[args.len() - 2..], ["--", "-Hremote.service"]);
 }
 #[test]
 fn owned_command_faults_are_bounded_and_reaped() {

@@ -1330,6 +1330,8 @@ mod linux {
                 });
             }
             let mut original = None;
+            let inserting = matches!(&command, Command::InsertAfter(_));
+            let mut transport = None;
             let result = self.client.execute_with_progress(
                 operation,
                 command,
@@ -1342,10 +1344,15 @@ mod linux {
                     if let Some(guard) = claim {
                         (guard.start)().map_err(progress_error)?;
                     }
+                    if inserting {
+                        transport =
+                            Some(crate::measurement::Span::new("resident.insert_transport"));
+                    }
                     Ok(())
                 },
                 &mut || progress().map_err(progress_error),
             );
+            drop(transport);
             match result {
                 Ok(reply) => {
                     let request = original.expect("SDK cannot reply before journal callback");
