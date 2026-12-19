@@ -577,7 +577,11 @@ impl SharedStockReader {
         token: &SelectionToken,
         request: &SelectedReaderRequest,
         model: &mut impl LLMEngine,
-    ) -> Result<Uuid> {
+    ) -> Result<(
+        SourceObservation,
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+    )> {
+        use super::super::super::tests::staged_question_scene;
         let mut route = |allowed: bool| {
             self.route(token, request, model, true, &mut || Ok(()), &mut || {
                 ensure!(allowed, "Editor changed before dispatch");
@@ -594,12 +598,38 @@ impl SharedStockReader {
         assert_eq!(reply.reason, AttemptReason::ProviderFailure);
         assert_eq!(reply.question, self.user().text);
         assert!(pin_stock_feedback(&self.policy, &self.reader, token).is_err());
-        drop(pin_stock_feedback(
-            &self.policy,
-            &self.reader,
-            &reply.selection,
-        )?);
-        Ok(revision)
+        let message = crate::conversation_feedback::describe_reason(&reply.reason, false).2;
+        let question = self.user().text.as_deref().context("Missing question")?;
+        let save = |confirmed: bool| {
+            displayed(page::save_notice(
+                self,
+                &reply.selection,
+                (revision, message),
+                |tail| {
+                    ensure!(confirmed, "Save unconfirmed");
+                    let page = staged_question_scene(&format!(
+                        "{}\n\n{}{tail}",
+                        crate::conversation_layout::CONVERSATION_TITLE,
+                        crate::workflow::resident_output::format_question(question),
+                    ));
+                    let mut observed = self.submitted.visit().clone();
+                    observed.content_revision = Some(digest(&page));
+                    Ok((observed, native_text::read(&page)?))
+                },
+            ))
+        };
+        assert!(save(false).next.is_none());
+        let saved = save(true);
+        assert!(matches!(saved.delivery?, TypedReplyDelivery::Confirmed));
+        let armed = saved.next.context("Notice did not arm another edit")?;
+        assert_eq!(
+            armed.draft_boundary()?.1,
+            format_exchange(question, message)
+        );
+        Ok((
+            armed.observation().clone(),
+            armed.writer_display.context("Missing notice")?,
+        ))
     }
 
     fn send(

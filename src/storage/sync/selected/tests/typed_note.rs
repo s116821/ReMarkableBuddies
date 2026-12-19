@@ -273,7 +273,7 @@ pub(super) fn exercise(
         .iter()
         .any(|turn| turn.text.as_deref() == Some(SHORT)));
 
-    let failed = scope.check_failed_followup(&claimed, &prepared, &mut model)?;
+    let (saved, notice) = scope.check_failed_followup(&claimed, &prepared, &mut model)?;
     assert_eq!(model.calls, 5);
     let current = reader
         .writer_store()
@@ -296,23 +296,15 @@ pub(super) fn exercise(
     let message = "The response service could not complete this request.";
     assert_eq!(reply.text.as_deref(), Some(message));
     assert_eq!(reply.sequence, question.sequence + 1);
-    observed.content_revision = Some(digest(message.as_bytes()));
+    assert!(notice.draft().is_none());
     let (policy, token) = open()?;
     let binding = bound(&token)?;
     let next = "Give another example";
-    let submit = |revision| {
-        submit_native_after_writer(
-            reader,
-            &policy,
-            &binding,
-            &observed,
-            user(next),
-            next,
-            WriterDisplay::Notice(revision),
-        )
+    let submit = |display| {
+        submit_native_after_writer(reader, &policy, &binding, &saved, user(next), next, display)
     };
-    assert!(submit(revision).is_err());
-    let following = submit(failed)?.context(reader, &policy, &binding)?;
+    assert!(submit(WriterDisplay::Notice(revision)).is_err());
+    let following = submit(notice)?.context(reader, &policy, &binding)?;
     assert_eq!(following.context.request().text.as_deref(), Some(next));
     assert_eq!(following.images.attachments, model.original);
     assert!(following

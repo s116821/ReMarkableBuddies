@@ -266,24 +266,9 @@ impl<'a> Question<'a> {
         (revision, message): (Uuid, &str),
         identity: &RuntimeIdentity,
     ) -> Result<Option<StockTypedBaseline>> {
-        let pin = pin_stock_feedback(&scope.policy, &scope.reader, token)?;
-        let tail = format_answer_after_question(message);
-        let (saved, page) = self.write_native_tail(scope, workflow, input, &tail, identity)?;
-        drop(pin);
-        let current = bound_page(&scope.reader, token, scope.user().conversation, &saved)?;
-        ensure!(
-            current.binding_revision() == scope.binding.binding_revision(),
-            "Conversation binding changed during notice"
-        );
-        let mut armed = StockTypedBaseline::saved_selected_reply(
-            saved,
-            current.binding_revision(),
-            current.root_revision(),
-            page,
-        )?;
-        armed.writer_display =
-            Some(crate::conversation::selected_reviewed_save::WriterDisplay::Notice(revision));
-        Ok(Some(armed))
+        save_notice(scope, token, (revision, message), |tail| {
+            self.write_native_tail(scope, workflow, input, tail, identity)
+        })
     }
 
     fn write_native_tail(
@@ -329,6 +314,32 @@ impl<'a> Question<'a> {
         input.poll()?;
         Ok((saved, page))
     }
+}
+
+pub(super) fn save_notice(
+    scope: &SharedStockReader,
+    token: &SelectionToken,
+    (revision, message): (Uuid, &str),
+    write: impl FnOnce(&str) -> Result<(SourceObservation, native_text::NativeText)>,
+) -> Result<Option<StockTypedBaseline>> {
+    let pin = pin_stock_feedback(&scope.policy, &scope.reader, token)?;
+    let tail = format_answer_after_question(message);
+    let (saved, page) = write(&tail)?;
+    drop(pin);
+    let current = bound_page(&scope.reader, token, scope.user().conversation, &saved)?;
+    ensure!(
+        current.binding_revision() == scope.binding.binding_revision(),
+        "Conversation binding changed during notice"
+    );
+    let mut armed = StockTypedBaseline::saved_selected_reply(
+        saved,
+        current.binding_revision(),
+        current.root_revision(),
+        page,
+    )?;
+    armed.writer_display =
+        Some(crate::conversation::selected_reviewed_save::WriterDisplay::Notice(revision));
+    Ok(Some(armed))
 }
 
 pub(super) fn pin_writer_output<'a>(
