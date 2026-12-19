@@ -1,6 +1,51 @@
 use super::*;
 use crate::workflow::resident_runtime::{ReadOnlyAdmission, ReadOnlyRequest};
 use crate::workflow::resident_supervisor::service::{companion as broker, ServiceBatch};
+#[test]
+fn editor_broker_polls_do_not_repeat_full_session_checks() {
+    use crate::workflow::resident_runtime::companion::checked_owner;
+
+    let fixture = Fixture::new();
+    let path = fixture.0.join("broker");
+    fs::write(&path, "1234").unwrap();
+    for polls in [1, 1000] {
+        broker::fixture_probe(polls);
+        let mut sessions = 0;
+        let mut progress = 0;
+        let result = checked_owner(
+            &mut |step| {
+                match step {
+                    ConnectionCheck::Session => {
+                        sessions += 1;
+                        if sessions == 2 && polls == 1000 {
+                            anyhow::bail!("session changed before delivery");
+                        }
+                    }
+                    ConnectionCheck::BrokerPoll => {
+                        assert_eq!(sessions, 1);
+                        progress += 1;
+                    }
+                }
+                Ok(())
+            },
+            |poll| {
+                broker::fixture_observe_owner(&path, Instant::now() + Duration::from_secs(5), poll)
+            },
+        );
+        assert_eq!(sessions, 2);
+        assert_eq!(broker::fixture_queries(), 6);
+        assert!(progress >= 6 * polls);
+        if polls == 1 {
+            assert_eq!(result.unwrap().unwrap().pid, 1234);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "session changed before delivery"
+            );
+        }
+    }
+}
+
 struct Admission {
     polls: usize,
     commands: usize,

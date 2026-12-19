@@ -908,12 +908,24 @@ impl Session {
         // Use the same bounded exchange as other resident reads. No lease or
         // operation deadline spans the time the user spends typing.
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut check = || pending.session_current(&identity, health, &mut || Ok(()), deadline);
-        check()?;
+        use crate::workflow::resident_runtime::ConnectionCheck;
+        let mut check = |step| match step {
+            ConnectionCheck::Session => {
+                pending.session_current(&identity, health, &mut || Ok(()), deadline)
+            }
+            ConnectionCheck::BrokerPoll => {
+                // Do not start systemctl processes from a busctl pipe poll.
+                check_deadline(deadline)?;
+                pending.installation.require_selected_profile()?;
+                pending.pulse(Some(&identity), health)?;
+                check_deadline(deadline)
+            }
+        };
+        check(ConnectionCheck::Session)?;
         if start {
-            runtime.reconnect(deadline, &mut check)?;
+            runtime.reconnect_with_checks(deadline, &mut check)?;
         }
-        runtime.with_connection(deadline, &mut check, |connection, progress| {
+        runtime.with_connection_checks(deadline, &mut check, |connection, progress| {
             action(connection, deadline, progress)
         })
     }
