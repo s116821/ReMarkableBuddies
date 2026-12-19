@@ -828,7 +828,8 @@ impl NativeOutputBackend {
                 == Some(source_page::OrdinaryPage::Notebook)
             && Self::stable_scene(&Self::scene_path(root, neighbor), owner, true, |bytes| {
                 Ok(crate::device::native_text::recognizes_ink_only(bytes)?
-                    || crate::retrieval::notebook::saved_render::supports_text_neighbor(bytes)?)
+                    || crate::retrieval::notebook::saved_render::text_scene_strokes(bytes)?
+                        .is_some())
             })?
             && saved == Self::saved_page_table(root, neighbor, owner)?)
     }
@@ -862,25 +863,33 @@ impl NativeOutputBackend {
             })
         };
         let heading_clear = || clear(HEADING_ROWS.start, HEADING_ROWS.end);
-        // Saved handwriting can occupy the top of either ordinary page.
-        // This check never grants ownership of an existing conversation.
-        let allow_saved_heading =
-            cfg!(feature = "installed-resident-output") && plan.is_none() && !blank_start_source;
         use source_page::OrdinaryPage;
         let scene = Self::scene_path(root, facts);
         let ordinary = match page {
-            OrdinaryPage::Notebook if plan.is_none_or(|plan| plan.recognize_plain_notebook) => {
-                match (heading_clear(), allow_saved_heading) {
-                    (true, _) => {
-                        let allow_missing_ink = blank_start_source && clear(110, 1720);
-                        Self::stable_ink_only(&scene, owner, allow_missing_ink, |_| Ok(true))?
+            #[cfg(feature = "installed-resident-output")]
+            OrdinaryPage::Notebook if plan.is_none() && !blank_start_source => {
+                Self::stable_scene(&scene, owner, false, |saved| {
+                    if crate::device::native_text::recognizes_ink_only(saved)? {
+                        return Ok(
+                            heading_clear() || Self::heading_matches_saved_ink(&image, saved)?
+                        );
                     }
-                    #[cfg(feature = "installed-resident-output")]
-                    (false, true) => Self::stable_ink_only(&scene, owner, false, |saved| {
-                        Self::heading_matches_saved_ink(&image, saved)
-                    })?,
-                    (false, _) => false,
-                }
+                    // The editor capture already includes text and ink together.
+                    // Comparing it with an ink-only rendering would discard typed subjects.
+                    Ok(
+                        crate::retrieval::notebook::saved_render::text_scene_strokes(saved)?
+                            .is_some_and(|strokes| strokes > 0),
+                    )
+                })?
+            }
+            OrdinaryPage::Notebook if plan.is_none_or(|plan| plan.recognize_plain_notebook) => {
+                heading_clear()
+                    && Self::stable_scene(
+                        &scene,
+                        owner,
+                        blank_start_source && clear(110, 1720),
+                        crate::device::native_text::recognizes_ink_only,
+                    )?
             }
             OrdinaryPage::OriginalPdf | OrdinaryPage::InsertedPdfNote
                 if plan.is_none_or(|plan| plan.recognize_original_pdf) =>
@@ -890,8 +899,14 @@ impl NativeOutputBackend {
                 if !allow_missing_ink && (!heading_clear() || clear(330, 1720)) {
                     return Ok(false);
                 }
-                let check_ink =
-                    || Self::stable_ink_only(&scene, owner, allow_missing_ink, |_| Ok(true));
+                let check_ink = || {
+                    Self::stable_scene(
+                        &scene,
+                        owner,
+                        allow_missing_ink,
+                        crate::device::native_text::recognizes_ink_only,
+                    )
+                };
                 if plan.is_none() {
                     crate::workflow::resident_source::original_pdf::confirms_installed_pdf_page(
                         facts, check_ink,
@@ -932,17 +947,6 @@ impl NativeOutputBackend {
                     }
             })
         }))
-    }
-
-    fn stable_ink_only(
-        path: &Path,
-        owner: (u32, u32),
-        allow_missing: bool,
-        corroborate: impl FnOnce(&[u8]) -> Result<bool>,
-    ) -> Result<bool> {
-        Self::stable_scene(path, owner, allow_missing, |bytes| {
-            Ok(crate::device::native_text::recognizes_ink_only(bytes)? && corroborate(bytes)?)
-        })
     }
 
     fn stable_scene(

@@ -2899,6 +2899,7 @@ fn restore_bound_reader_profile(config: &std::path::Path, archive: &std::path::P
 #[derive(Clone, Copy, Debug)]
 enum NotebookHeading {
     SavedInk,
+    TextAndInk,
     UnsavedOverlay,
     SavedLegacyText,
 }
@@ -3146,6 +3147,7 @@ fn installed_reader_opens_from_saved_ink_near_the_top_of_a_notebook() -> Result<
     check_ordinary_submissions(
         [
             NotebookHeading::SavedInk,
+            NotebookHeading::TextAndInk,
             NotebookHeading::UnsavedOverlay,
             NotebookHeading::SavedLegacyText,
         ]
@@ -3831,8 +3833,17 @@ fn check_ordinary_submissions(
         let writer_enabled = only_mode != Some(Mode::Reader);
         let opening_refused = matches!(failure, Some(SubmissionFailure::OpeningRefused));
         let blank_start = matches!(failure, Some(BlankStartBeforeText));
+        let mixed = matches!(
+            failure,
+            Some(SubmissionFailure::NotebookHeading(
+                NotebookHeading::TextAndInk
+            ))
+        )
+        .then(|| crate::retrieval::notebook::saved_render::tests::stock_text_scene(true));
         let original_ink: &[u8] = if blank_start {
             EMPTY_FIRST_SCENE
+        } else if let Some(scene) = &mixed {
+            scene
         } else {
             include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm")
         };
@@ -3995,6 +4006,9 @@ fn check_ordinary_submissions(
                 let ink = original_ink;
                 let mut capture = if blank_start {
                     image::RgbaImage::from_pixel(1404, 1872, image::Rgba([255; 4]))
+                } else if matches!(heading, NotebookHeading::TextAndInk) {
+                    let png = crate::retrieval::notebook::saved_render::render_stock_notebook_page(ink, None, None)?;
+                    image::load_from_memory(&png)?.into_rgba8()
                 } else {
                     render_saved_blank_page_rows(ink, 1872)?
                 };
@@ -5006,8 +5020,16 @@ fn check_ordinary_submissions(
             std::fs::remove_dir_all(base)?;
             continue;
         }
-        let result = if matches!(notebook_heading, Some(NotebookHeading::SavedInk)) {
-            result.context("saved top ink should open the conversation before the model")?;
+        let result = if matches!(
+            notebook_heading,
+            Some(NotebookHeading::SavedInk | NotebookHeading::TextAndInk)
+        ) {
+            result.context("saved handwriting should open the conversation before the model")?;
+            let path = base
+                .join("stock-source")
+                .join(document.to_string())
+                .join(format!("{page}.rm"));
+            assert_eq!(std::fs::read(path)?, original_ink);
             Ok(())
         } else {
             result

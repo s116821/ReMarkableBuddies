@@ -41,15 +41,15 @@ fn text_root(bytes: &[u8]) -> Result<Option<RootText>> {
     Ok(root)
 }
 
-/// A page that stays in place needs a supported scene, not a raster or a
-/// display-fit check. Its text never becomes part of the submitted source.
+/// Count live strokes in a supported text scene. A preserved neighbor may
+/// have none. A handwritten source must have ink as well as the text root.
+/// Neither route needs to lay out a second raster of the captured page.
 #[cfg(target_os = "linux")]
-pub(crate) fn supports_text_neighbor(bytes: &[u8]) -> Result<bool> {
+pub(crate) fn text_scene_strokes(bytes: &[u8]) -> Result<Option<usize>> {
     let Some(root) = text_root(bytes)? else {
-        return Ok(false);
+        return Ok(None);
     };
-    account_for_drawables(bytes, &root.layout()?)?;
-    Ok(true)
+    account_for_drawables(bytes, &root.layout()?).map(Some)
 }
 
 pub(super) fn scene(bytes: &[u8], default_layout: bool) -> Result<Option<Page>> {

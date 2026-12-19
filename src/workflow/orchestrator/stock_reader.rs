@@ -3267,33 +3267,10 @@ LastOpen=@ByteArray({document})
         use crate::device::stock_reader::CapturedSource;
         use std::fs;
 
-        // Retain the exact approved short stock text block and the exact
-        // published ink scene. Combining them isolates the supported layout
-        // from the historical mixed page that overflowed the viewport.
-        fn blocks(scene: &[u8]) -> impl Iterator<Item = &[u8]> {
-            let mut rest = &scene[43..];
-            std::iter::from_fn(move || {
-                if rest.is_empty() {
-                    return None;
-                }
-                let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
-                let (record, next) = rest.split_at(8 + size);
-                rest = next;
-                Some(record)
-            })
-        }
+        use crate::retrieval::notebook::saved_render::tests::stock_text_scene;
         let ink = include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm");
-        let text = include_bytes!("../../../tests/fixtures/native-history/tagged-deleted.rm");
-        let root = blocks(text)
-            .find(|block| block[7] == 7)
-            .context("retained stock text block missing")?;
-        let mut mixed = ink.to_vec();
-        mixed.extend_from_slice(root);
-        let mut text_only = ink[..43].to_vec();
-        for block in blocks(ink).filter(|block| block[7] != 5) {
-            text_only.extend_from_slice(block);
-        }
-        text_only.extend_from_slice(root);
+        let mixed = stock_text_scene(true);
+        let text_only = stock_text_scene(false);
         let document = Uuid::new_v4();
         let page = Uuid::new_v4();
         let root = std::env::temp_dir().join(format!("stock-mixed-reader-{document}"));

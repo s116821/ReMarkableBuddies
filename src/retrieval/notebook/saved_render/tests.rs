@@ -5,6 +5,34 @@ pub(crate) const WHITE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" vie
 const NONWHITE: &[u8] =
     br##"<svg xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#000"/></svg>"##;
 
+/// Combine the published pen scene with the short stock text and its
+/// matching PageInfo counters. Keep the same text when omitting the ink.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn stock_text_scene(with_ink: bool) -> Vec<u8> {
+    fn blocks(scene: &[u8]) -> impl Iterator<Item = &[u8]> {
+        let mut rest = &scene[HEADER.len()..];
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let size = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+            let (record, next) = rest.split_at(8 + size);
+            rest = next;
+            Some(record)
+        })
+    }
+    let ink = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
+    let text = include_bytes!("../../../../tests/fixtures/native-history/tagged-deleted.rm");
+    let mut scene = HEADER.to_vec();
+    for block in blocks(ink).filter(|block| block[7] != 10 && (with_ink || block[7] != 5)) {
+        scene.extend_from_slice(block);
+    }
+    for block in blocks(text).filter(|block| matches!(block[7], 7 | 10)) {
+        scene.extend_from_slice(block);
+    }
+    scene
+}
+
 fn record(scene: &mut Vec<u8>, kind: u8, version: u8, payload: &[u8]) {
     scene.extend((payload.len() as u32).to_le_bytes());
     scene.extend([0, version, version, kind]);
