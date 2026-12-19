@@ -38,13 +38,44 @@ use std::{
 
 type Acquisition = (AcquiredEvidence, Result<Option<OrdinaryBookSource>>);
 
-const QUESTION_VERIFICATION_SCOPE: &str = "Use the page layout to distinguish the handwritten request from its subject. A circle, outline, or highlight can mark the material the request refers to. When a separate question is written nearby, transcribe only that question, even when it refers to the marked content as 'this'. A marked equation, label, or passage is source material even when handwritten. If the request itself is inside the outline, transcribe only the writing that forms the request. Report unclear if you cannot distinguish the request from its subject.";
+const QUESTION_VERIFICATION_SCOPE: &str = "Use the page layout to distinguish the handwritten request from its subject. A circle, outline, or highlight can mark the material the request refers to. When a separate question is written nearby, transcribe only that question, even when it refers to the marked content as 'this'. A marked equation, label, or passage is source material even when handwritten. If the request itself is inside the outline, transcribe only the writing that forms the request.";
 
 pub(in crate::workflow) fn analysis_prompt(
     source_page: bool,
     targets: bool,
     single_pass: bool,
 ) -> String {
+    if single_pass {
+        // This call only identifies the request. The answer is composed from
+        // the accepted reading and context in the next step.
+        let subject = if targets {
+            "TARGET_JSON: [one object following the geometry contract]"
+        } else {
+            "SELECTION_SUBJECT: [Describe the selected subject in a short ASCII phrase of at most 120 characters. Use NONE if uncertain.]"
+        };
+        return format!(
+            "Transcribe the handwritten request exactly, including shorthand and punctuation. \
+             Leave the answer for the next step. All views belong to one page.\n\
+             {QUESTION_VERIFICATION_SCOPE}\n\
+             Associate the request with a deliberate outline or highlight using proximity or an arrow. \
+             Ignore printed shading and unrelated marks. Never guess unreadable words.\n\
+             {INTENT_INSTRUCTIONS}\n\
+             Write exactly these lines. Use integer pixel coordinates in the 768x1024 full page, \
+             measured from the top left. The box encloses the question. The center is inside the marked subject.\n\
+             QUESTION: [verbatim question]\n\
+             QUESTION_BOX: x,y,width,height\n\
+             HANDWRITTEN_QUESTION_MARK: [one of present, absent, unclear for this question only]\n\
+             REQUEST_WEB_JSON: {{\"version\":1,\"intent\":\"no-restriction\"}}\n\
+             SELECTION_CENTER: x,y\n\
+             {subject}\n\
+             ---\n\
+             ANSWER: Deferred\n\
+             Replace the intent as needed. Include quote only for no-internet. \
+             If a readable question has its own handwritten question mark but no clear selection, \
+             keep the first four fields, omit all selection and target fields, then write --- on its own line and ANSWER: NONE. \
+             Otherwise, if there is no usable request, return only NONE."
+        );
+    }
     let mut prompt = format!(
         "{}\n{INTENT_INSTRUCTIONS}\nTranscribe and locate the request only. Use ANSWER: Deferred as the format placeholder. The actual answer is generated later.",
         ANALYSIS_PROMPT.replace(
@@ -57,9 +88,6 @@ pub(in crate::workflow) fn analysis_prompt(
     }
     if !targets {
         prompt.push_str(&format!("\n{SOURCE_SUBJECT_PROMPT}"));
-    }
-    if single_pass {
-        prompt.push_str(&format!("\n{QUESTION_VERIFICATION_SCOPE}\nDo not guess missing words. If a clearly readable handwritten question with its own question mark has a missing or ambiguous selection, return its QUESTION, QUESTION_BOX, HANDWRITTEN_QUESTION_MARK: present and REQUEST_WEB_JSON, followed by the separator and ANSWER: NONE. Omit selection fields in that case. Use standalone NONE when there is no usable question to retain."));
     }
     prompt
 }
@@ -415,8 +443,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                     !single_pass,
                 );
             }
-            (Err(_), None) if single_pass => {
-                return Err(RefusedSubmission(AttemptReason::NoSelection).into())
+            (Err(reason), None) if single_pass => {
+                // Only fixed parser diagnostics. No response, text or coordinates.
+                log::debug!("Reader interpretation rejected: {reason}");
+                return Err(RefusedSubmission(AttemptReason::NoSelection).into());
             }
             (Err(error), None) => return Err(error),
         };
@@ -446,7 +476,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 attempt,
                 prepared,
                 source,
-                &format!("{QUESTION_VERIFICATION_SCOPE}\n{VERIFY_PROMPT}\n{INTENT_INSTRUCTIONS}"),
+                &format!("{QUESTION_VERIFICATION_SCOPE} Report unclear if you cannot distinguish the request from its subject.\n{VERIFY_PROMPT}\n{INTENT_INSTRUCTIONS}"),
                 verification,
                 true,
             );
