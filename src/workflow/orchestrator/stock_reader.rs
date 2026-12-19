@@ -2583,7 +2583,7 @@ mod tests {
             let header = if with_box {
                 "QUESTION: G? unc. here\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present"
             } else {
-                "QUESTION: G? unc. here\nQUESTION_BOX: 12,24,48,16"
+                "QUESTION: G? unc. here"
             };
             let response = if answerable {
                 format!(
