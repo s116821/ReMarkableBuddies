@@ -1948,12 +1948,16 @@ enum NativeSubmitVisit {
     Current,
     Reopened,
     Writer,
+    MarkedWriter,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn shared_typed_writer_reuses_the_reader_exchange_for_a_note_and_revision() -> Result<()> {
-    check_installed_selected_first_page_using(None, false, false, Some(NativeSubmitVisit::Writer))
+    for visit in [NativeSubmitVisit::Writer, NativeSubmitVisit::MarkedWriter] {
+        check_installed_selected_first_page_using(None, false, false, Some(visit))?;
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2480,7 +2484,7 @@ fn check_installed_selected_first_page_using(
         path,
     } = shared_reader_fixture_with_writer(matches!(
         native_submit,
-        Some(NativeSubmitVisit::Writer)
+        Some(NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter)
     ))?;
 
     let source = Uuid::new_v4();
@@ -2772,12 +2776,13 @@ fn check_installed_selected_first_page_using(
                 let mut observation = completion.observation.clone();
                 let candidate = match visit {
                     NativeSubmitVisit::Current => *initial,
-                    NativeSubmitVisit::Writer => {
+                    NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter => {
                         return typed_note::exercise(
                             &reader,
                             &binding.receipt,
                             &observation,
                             &question,
+                            matches!(visit, NativeSubmitVisit::MarkedWriter),
                             || {
                                 ReaderPreferences::from_binding(
                                     store.clone(),

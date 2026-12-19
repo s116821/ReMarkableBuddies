@@ -15,15 +15,44 @@ use crate::{
 };
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TypedNote {
+    Conversation,
+    Refine,
+    Marked,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl SelectedReaderRequest {
+    pub(crate) fn typed_mark(&self) -> Option<&crate::conversation::target::TargetView> {
+        use crate::conversation::{target::Understanding, Record};
+        let [view] = self.source.targets.as_slice() else {
+            return None;
+        };
+        let Record::ResidentCapture(image) = &view.source else {
+            return None;
+        };
+        (self.source.resident_captures.first() == Some(image.as_ref())
+            && view.target.candidate.geometry.is_some()
+            && matches!(
+                view.target.candidate.understanding,
+                Understanding::Interpreted
+            ))
+        .then_some(view)
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_typed<E: LLMEngine>(
     writer: &SelectedAdmission,
     policy: &ReaderPreferences,
     binding: &SelectedBindingCandidate,
-    claimed: &SelectionToken,
+    claimed: &mut SelectionToken,
     submitted: &SelectedSubmittedReader,
     request: &SelectedReaderRequest,
-    refine: bool,
+    note: TypedNote,
+    model_profile: &str,
     engine: &mut E,
     memory: Option<&dyn crate::memory::Provider>,
     canceled: &mut dyn FnMut() -> bool,
@@ -38,7 +67,39 @@ pub(crate) fn run_typed<E: LLMEngine>(
         .as_deref()
         .context("typed Writer request absent")?;
     let history = request.context.history();
-    let command = if refine {
+    let editor = Input {
+        history,
+        images: &request.images,
+        deadline: policy.deadline(),
+        check_progress: &|token| policy.check_progress(writer, token),
+        start_model_wait: &|| policy.start_model_wait(),
+        finish_model_wait: &|| policy.finish_model_wait(),
+        require_result_time: &|| policy.require_result_time(),
+    };
+    if note == TypedNote::Marked {
+        let view = request
+            .typed_mark()
+            .context("No bound selection for Writer")?;
+        return image::run_typed_region(
+            writer,
+            policy,
+            binding,
+            claimed,
+            submitted,
+            editor,
+            &WriterTargetRequest {
+                operation: user.exchange,
+                request: text.to_owned(),
+                target: view.reference.clone(),
+                guidance: None,
+                model_profile: model_profile.to_owned(),
+            },
+            engine,
+            memory,
+            canceled,
+        );
+    }
+    let command = if note == TypedNote::Refine {
         let draft = submitted
             .draft()
             .filter(|draft| draft.can_refine)
@@ -98,18 +159,11 @@ pub(crate) fn run_typed<E: LLMEngine>(
         text,
         prepared,
         None,
-        Some(Input {
-            history,
-            images: &request.images,
-            deadline: policy.deadline(),
-            check_progress: &|token| policy.check_progress(writer, token),
-            start_model_wait: &|| policy.start_model_wait(),
-            finish_model_wait: &|| policy.finish_model_wait(),
-            require_result_time: &|| policy.require_result_time(),
-        }),
+        Some(editor),
     ))
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Input<'a> {
     pub(super) history: &'a [Turn],
     pub(super) images: &'a Images,
@@ -139,7 +193,9 @@ impl Input<'_> {
             payload["selected_draft"] =
                 serde_json::to_value(draft_for_refinement(draft, input.regional.as_deref())?)?;
         }
-        payload["historical_images"] = serde_json::to_value(&self.images.associations)?;
+        if input.regional.is_none() {
+            payload["historical_images"] = serde_json::to_value(&self.images.associations)?;
+        }
         Ok(())
     }
 

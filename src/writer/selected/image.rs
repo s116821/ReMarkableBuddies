@@ -79,6 +79,17 @@ impl WriterImageRequest {
 
 type FreshCapture<'a> = (&'a IntentRecordRef, &'a dyn Fn() -> Result<()>);
 
+enum Origin<'a> {
+    Standard(Option<FreshCapture<'a>>),
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    Editor {
+        editor: typed::Input<'a>,
+        notice: &'a mut SelectionToken,
+        binding: &'a crate::conversation::SelectedBindingCandidate,
+        submitted: &'a crate::conversation::selected_reviewed_save::SelectedSubmittedReader,
+    },
+}
+
 type Memory<'a> = (
     &'a dyn crate::memory::Provider,
     &'a crate::memory::QueryResult,
@@ -99,6 +110,7 @@ pub(super) struct Continuation<'a> {
     fresh_user: Option<&'a IntentRecordRef>,
     runtime_progress: Option<&'a dyn Fn() -> Result<()>>,
     regional_slots: bool,
+    editor: Option<typed::Input<'a>>,
 }
 
 impl Continuation<'_> {
@@ -117,6 +129,9 @@ impl Continuation<'_> {
     }
 
     fn check_cutoff(&self, offset: u64) -> Result<()> {
+        if let Some(editor) = &self.editor {
+            (editor.require_result_time)()?;
+        }
         if self.regional_slots {
             ensure!(
                 !self.canceled.is_some_and(|c| c()),
@@ -135,6 +150,9 @@ impl Continuation<'_> {
             self.check_phase_time(Some(phase))
         } else {
             ensure!(!self.canceled.is_some_and(|c| c()), "Writer image canceled");
+            if let Some(editor) = &self.editor {
+                (editor.require_result_time)()?;
+            }
             self.preferences.writer_image_phase_time(phase)
         }
     }
@@ -238,47 +256,48 @@ impl Continuation<'_> {
         } else {
             self.preferences.writer_image_deadline()
         };
-        let response = engine.execute_with_deadline(
-            progress,
-            &mut |submit| {
-                ensure!(
-                    self.stage.get() == stage,
-                    "selected Writer handoff already attempted"
-                );
-                self.stage.set(stage + 1);
-                self.phase(
-                    writer,
-                    selection,
-                    NotebookPhase::Handoff,
-                    memory,
-                    |store, reads| {
-                        let check = || {
-                            if let Some(progress) = self.runtime_progress {
-                                progress()?;
-                            }
-                            self.check_storage_time(NotebookPhase::Handoff)?;
-                            ensure!(regional::now() < deadline, "Writer image model deadline");
-                            Ok(())
-                        };
-                        if stage == 0 {
-                            store.with_selected_operation_absent(
-                                selection.0,
-                                self.operation,
-                                reads,
-                                check,
-                                submit,
-                            )?;
-                        } else {
-                            check()?;
-                            submit()?;
+        let mut handoff = |submit: &mut dyn FnMut() -> Result<()>| {
+            ensure!(
+                self.stage.get() == stage,
+                "selected Writer handoff already attempted"
+            );
+            self.stage.set(stage + 1);
+            self.phase(
+                writer,
+                selection,
+                NotebookPhase::Handoff,
+                memory,
+                |store, reads| {
+                    let check = || {
+                        if let Some(progress) = self.runtime_progress {
+                            progress()?;
                         }
-                        self.submitted.set(stage + 1);
+                        self.check_storage_time(NotebookPhase::Handoff)?;
+                        ensure!(regional::now() < deadline, "Writer image model deadline");
                         Ok(())
-                    },
-                )
-            },
-            deadline,
-        )?;
+                    };
+                    if stage == 0 {
+                        store.with_selected_operation_absent(
+                            selection.0,
+                            self.operation,
+                            reads,
+                            check,
+                            submit,
+                        )?;
+                    } else {
+                        check()?;
+                        submit()?;
+                    }
+                    self.submitted.set(stage + 1);
+                    Ok(())
+                },
+            )
+        };
+        let response = if let Some(editor) = &self.editor {
+            editor.execute(engine, progress, &mut handoff)
+        } else {
+            engine.execute_with_deadline(progress, &mut handoff, deadline)
+        }?;
         ensure!(
             self.submitted.get() == stage + 1,
             "selected Writer result has no guarded handoff"
@@ -364,7 +383,7 @@ pub(crate) fn run_image<E: LLMEngine>(
         &preferences,
         memory,
         canceled,
-        None,
+        Origin::Standard(None),
     )
 }
 
@@ -388,7 +407,7 @@ pub(crate) fn run_fresh_capture<E: LLMEngine>(
         preferences,
         memory,
         canceled,
-        Some((&input.image.turn, progress)),
+        Origin::Standard(Some((&input.image.turn, progress))),
     )
 }
 
@@ -412,7 +431,43 @@ pub(crate) fn run_fresh_stock_target<E: LLMEngine>(
         preferences,
         memory,
         canceled,
-        Some((user, progress)),
+        Origin::Standard(Some((user, progress))),
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_typed_region<E: LLMEngine>(
+    writer: &SelectedAdmission,
+    policy: &crate::storage::sync::selected::ReaderPreferences,
+    binding: &crate::conversation::SelectedBindingCandidate,
+    claimed: &mut SelectionToken,
+    submitted: &crate::conversation::selected_reviewed_save::SelectedSubmittedReader,
+    editor: typed::Input<'_>,
+    input: &WriterTargetRequest,
+    engine: &mut E,
+    memory: Option<&dyn crate::memory::Provider>,
+    canceled: &mut dyn FnMut() -> bool,
+) -> Result<SelectedReport> {
+    policy.require_result_time()?;
+    run_input(
+        writer,
+        &Selection {
+            accepted: claimed.clone(),
+            root: submitted.root().clone(),
+            refine: None,
+        },
+        Input::Regional(input, false),
+        engine,
+        policy.writer_preferences(),
+        memory,
+        canceled,
+        Origin::Editor {
+            editor,
+            notice: claimed,
+            binding,
+            submitted,
+        },
     )
 }
 
@@ -425,23 +480,30 @@ fn run_input<E: LLMEngine>(
     preferences: &RequestPreferences,
     memory: Option<&dyn crate::memory::Provider>,
     canceled: &mut dyn FnMut() -> bool,
-    fresh_capture: Option<FreshCapture<'_>>,
+    origin: Origin<'_>,
 ) -> Result<SelectedReport> {
     let cancellation = RefCell::new(canceled);
     let is_canceled = || (cancellation.borrow_mut())();
     let mut canceled = || is_canceled();
     let fields = input.fields();
     input.validate(&selection.root)?;
-    // The stock receiver already committed this request in the result phase.
-    // Its capture window only governed opening and submitting recognition.
-    let prepare_phase = if fresh_capture.is_some() {
-        NotebookPhase::Publication
-    } else {
-        NotebookPhase::Admission
+    // A typed question already owns the exchange receipt. Only its Writer
+    // preparation and normalization children must still be absent.
+    let (operation, fresh_capture) = match &origin {
+        Origin::Standard(fresh) => (fields.operation, *fresh),
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        Origin::Editor { .. } => (
+            stage(fields.operation, "selected-typed-writer-prepare"),
+            None,
+        ),
     };
-    // A stock hold already chose its region inside the original Reader request
-    // window. Standalone regional requests retain their own staged cutoffs.
-    let regional_slots = input.regional() && fresh_capture.is_none();
+    let standalone = matches!(origin, Origin::Standard(None));
+    let prepare_phase = if standalone {
+        NotebookPhase::Admission
+    } else {
+        NotebookPhase::Publication
+    };
+    let regional_slots = input.regional() && standalone;
     if regional_slots {
         ensure!(
             regional::now() < preferences.regional_cutoff(60)?,
@@ -471,7 +533,7 @@ fn run_input<E: LLMEngine>(
         None,
         None,
         |store, reads| {
-            for operation in normalization_prerequisites(fields.operation) {
+            for operation in normalization_prerequisites(operation) {
                 ensure!(
                     store
                         .selected_receipt_with_budget(writer.scope(), operation, reads)?
@@ -542,7 +604,12 @@ fn run_input<E: LLMEngine>(
     let receiving = Continuation {
         preferences,
         original: &selection.accepted,
-        operation: fields.operation,
+        operation,
+        editor: match &origin {
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            Origin::Editor { editor, .. } => Some(*editor),
+            Origin::Standard(_) => None,
+        },
         source: frozen,
         canceled: Some(&is_canceled as &dyn Fn() -> bool),
         completed: Cell::new(0),
@@ -556,10 +623,8 @@ fn run_input<E: LLMEngine>(
         regional_slots,
     };
     let memory_pin = memory.zip(receiving.memory_view.as_ref());
-    let fingerprint = input.preparation_fingerprint(
-        &selection.root,
-        &IntentSelectionEvidence::from_token(&selection.accepted),
-    )?;
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    let mut typed = None;
     ensure!(!canceled(), "selected Writer image canceled");
     let WriterNormalizationPrepared { token, root } = receiving.phase(
         writer,
@@ -567,12 +632,48 @@ fn run_input<E: LLMEngine>(
         prepare_phase,
         memory_pin,
         |store, reads| {
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            if let Origin::Editor {
+                submitted,
+                binding,
+                notice,
+                ..
+            } = origin
+            {
+                let SourceProof::Regional(image) = &receiving.source else {
+                    anyhow::bail!("typed Writer has no selected region")
+                };
+                let proof = submitted.prepare_typed_region_locked(
+                    writer,
+                    store,
+                    &selection.accepted,
+                    binding,
+                    image,
+                    reads,
+                    &mut || receiving.check_storage_time(prepare_phase),
+                )?;
+                ensure!(
+                    proof.operation() == operation,
+                    "typed Writer operation differs"
+                );
+                let token = proof.token().clone();
+                *notice = token.clone();
+                typed = Some(proof);
+                return Ok(WriterNormalizationPrepared {
+                    token,
+                    root: selection.root.clone(),
+                });
+            }
+            let fingerprint = input.preparation_fingerprint(
+                &selection.root,
+                &IntentSelectionEvidence::from_token(&selection.accepted),
+            )?;
             writer.prepare_writer_normalization_locked(
                 store,
                 (&selection.accepted, &selection.root),
                 (input.preparation(), &fingerprint, now()),
                 reads,
-                &normalization_prerequisites(fields.operation),
+                &normalization_prerequisites(operation),
                 &mut || receiving.check_storage_time(prepare_phase),
             )
         },
@@ -587,6 +688,8 @@ fn run_input<E: LLMEngine>(
         &target,
         memory,
         &mut canceled,
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        typed,
     )
 }
 
@@ -601,6 +704,9 @@ fn continue_prepared<E: LLMEngine>(
     target: &notebook::AdmittedTarget,
     memory: Option<&dyn crate::memory::Provider>,
     canceled: &mut dyn FnMut() -> bool,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))] typed: Option<
+        crate::conversation::TypedRegionPreparation,
+    >,
 ) -> Result<SelectedReport> {
     let preferences = receiving.preferences;
     let page_number = receiving.source.page();
@@ -639,9 +745,16 @@ fn continue_prepared<E: LLMEngine>(
         );
     }
     let text_scope = TextScope::Page { page: page_number };
+    let user = stage(fields.operation, "user");
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    let user = if typed.is_some() {
+        stage(fields.operation, "composer-user")
+    } else {
+        user
+    };
     let normalized = NormalizedTextSource::new(
         root.record_id,
-        stage(fields.operation, "user"),
+        user,
         page.document.clone(),
         text_scope.clone(),
         fields.guidance.clone(),
@@ -694,6 +807,17 @@ fn continue_prepared<E: LLMEngine>(
             if let SourceProof::Regional(proof) = &receiving.source {
                 receiving.check_storage_time(NotebookPhase::Publication)?;
                 receiving.check_cutoff(150)?;
+                #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                if let Some(prior) = typed {
+                    return prior.finish_locked(
+                        writer,
+                        store,
+                        &prepare,
+                        proof.png(),
+                        reads,
+                        &mut || receiving.check_storage_time(NotebookPhase::Publication),
+                    );
+                }
                 writer.prepare_regional_writer_locked(
                     store,
                     &token,
@@ -727,7 +851,8 @@ fn continue_prepared<E: LLMEngine>(
         }
     }
     let personalization = preferences.config().personalization_snapshot()?;
-    Ok(finish_run(
+    let editor = receiving.editor;
+    Ok(finish_prepared(
         writer,
         engine,
         &request,
@@ -740,5 +865,6 @@ fn continue_prepared<E: LLMEngine>(
         &fields.request,
         prepared,
         Some(receiving),
+        editor,
     ))
 }

@@ -227,7 +227,7 @@ impl<'a> Question<'a> {
         workflow: &mut Workflow,
         input: &mut RequestInput,
         token: &SelectionToken,
-        draft: &SelectedWriterAcknowledgment,
+        (draft, about): (&SelectedWriterAcknowledgment, Option<&str>),
         identity: &RuntimeIdentity,
     ) -> Result<Option<StockTypedBaseline>> {
         let markdown = draft
@@ -235,7 +235,7 @@ impl<'a> Question<'a> {
             .text
             .as_deref()
             .context("Missing Writer draft")?;
-        let rendered = writer_draft_text(markdown, None)?;
+        let rendered = writer_draft_text(markdown, about)?;
         let full = format_answer_after_question(&rendered);
         let fits = self.output.check_text(&full).is_ok();
         let tail = if fits {
