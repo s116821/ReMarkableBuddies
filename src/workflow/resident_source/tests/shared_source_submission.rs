@@ -2619,6 +2619,8 @@ impl crate::LLMEngine for PageFirstModel {
         if interpreting {
             let prompt = &self.inner.text[0];
             assert!(prompt.contains("When a separate question is written nearby"));
+            assert!(prompt.contains("ANSWER: Deferred"));
+            assert!(!prompt.contains("ANSWER: [concise answer"));
             assert!(prompt.contains("A marked equation, label, or passage is source material"));
             if self.target_geometry {
                 assert!(prompt.contains(crate::conversation::target::GEOMETRY_CONTRACT));

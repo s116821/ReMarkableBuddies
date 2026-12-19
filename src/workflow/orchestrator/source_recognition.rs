@@ -198,27 +198,14 @@ pub(in crate::workflow) fn routing_prompt(destination: ExportDestination) -> Str
 
 pub(in crate::workflow) fn routing_with_reader_prompt(
     destination: ExportDestination,
-    reading_prompt: &str,
+    instructions: &str,
 ) -> String {
-    let instructions = reading_prompt
-        .replace(
-            "The first image is the full-page overview; the following three images are overlapping full-width detail strips in top-to-bottom order. They show the SAME page.",
-            "The sole source image shows the full page.",
-        )
-        .replace(
-            "Cross-check the question in the overview and full-width detail before answering.",
-            "Check the question against its location on the full page.",
-        );
-    routed_reader_prompt(destination, &instructions)
-}
-
-pub(super) fn routed_reader_prompt(destination: ExportDestination, instructions: &str) -> String {
     let routing = routing_prompt(destination).replace(
         r#"For a reading or research question, return {"intent":"reader"}."#,
         r#"For a reading or research question, return {"intent":"reader","reading":"<Reader interpretation>"}."#,
     );
     format!(
-        "{routing}\nFor Writer outlines use the normalized full-page coordinates in the geometry contract above. For the Reader route only, follow the Reader instructions below and put the entire result in the JSON string reading, escaping line breaks as \\n. No text may follow the JSON object. Express Reader pixel coordinates in the 768 by 1024 full-page overview space.\n{instructions}"
+        "{routing}\nFor Writer outlines use the normalized full-page coordinates in the geometry contract above. For the Reader route only, follow the Reader instructions below and put the entire result in the JSON string reading, escaping line breaks as \\n and embedded quotes as \\\". No text may follow the JSON object. Express Reader pixel coordinates in the 768 by 1024 full-page overview space.\n{instructions}"
     )
 }
 

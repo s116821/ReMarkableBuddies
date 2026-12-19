@@ -1311,7 +1311,7 @@ pub(crate) fn stock_recognition_inputs(
     prompt.push('\n');
     prompt.push_str(crate::conversation::target::GEOMETRY_CONTRACT);
     if let Some(destination) = routing {
-        prompt = super::source_recognition::routed_reader_prompt(destination, &prompt);
+        prompt = super::source_recognition::routing_with_reader_prompt(destination, &prompt);
     }
     if let Some(context) = handwriting {
         let parts = crate::handwriting::runtime::researched_reader_payload(
