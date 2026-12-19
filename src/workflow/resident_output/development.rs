@@ -1787,6 +1787,10 @@ impl ResidentOutputBackend for NativeOutputBackend {
         log::info!("Resident target unresolved: no qualified association or exact fixture proof");
         Ok(PageUse::Unresolved)
     }
+    fn needs_rendered_capture(&self) -> bool {
+        matches!(self.pin.as_ref(), OutputPin::Fixture(_))
+    }
+
     fn record_rendered(
         &mut self,
         runtime: &RuntimeIdentity,
