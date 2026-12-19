@@ -6,6 +6,7 @@ pub(crate) struct UnwrittenReaderReply {
     pub(crate) question: String,
     pub(crate) answer: String,
     pub(crate) handwritten: bool,
+    pub(crate) installed_about: Option<String>,
     draft: Turn,
     root: Uuid,
     revision: Uuid,
@@ -76,7 +77,7 @@ impl Ledger {
             .context("Source label differs")
     }
 
-    /// Recover only a local Reader answer whose verified question is still on this page.
+    /// Recover only a local answer for the exact saved question or first heading.
     pub(crate) fn unwritten_reader_reply(
         &self,
         binding: &HistoricalPageAssociation,
@@ -165,6 +166,7 @@ impl Ledger {
             question.exchange == draft.exchange && question.conversation == bound.conversation,
             "Saved Reader question belongs to another exchange"
         );
+        let mut installed_about = None;
         let composer = question.id == crate::writer::stage(draft.exchange, "composer-user");
         let typed_draft = draft.id == crate::writer::stage(draft.exchange, "reader-draft");
         if composer || typed_draft {
@@ -194,8 +196,12 @@ impl Ledger {
                 }
                 Record::ResidentCapture(capture) if installed => {
                     capture.validate()?;
+                    installed_about = capture
+                        .reader_subject
+                        .as_ref()
+                        .map(|subject| format!("About: {}", subject.as_str()));
                     // The capture links the handwritten request to the binding.
-                    // The independent prewrite proof identifies the saved question.
+                    // The independent proof identifies the saved prefix.
                     capture.id == *source
                         && capture.conversation == question.conversation
                         && capture.turn == question.id
@@ -221,12 +227,21 @@ impl Ledger {
         let revision = saved.revision_id;
         let stored = draft.text.as_deref().context("Saved answer has no text")?;
         let display = if installed && !composer {
-            self.installed_answer_body(bound.conversation, question.id, stored)?
+            let body = self.installed_answer_body(bound.conversation, question.id, stored)?;
+            // Only the verified target record can split off an inline About label.
+            if let Some(label) = stored
+                .strip_suffix(body)
+                .and_then(|prefix| prefix.strip_suffix('\n'))
+            {
+                installed_about = Some(target::about_display_text(label));
+            }
+            body
         } else {
             stored
         };
         Ok(Some(UnwrittenReaderReply {
             handwritten: !composer,
+            installed_about,
             question: question.text.context("Saved question has no text")?,
             answer: display.to_owned(),
             draft,

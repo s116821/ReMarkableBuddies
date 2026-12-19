@@ -2878,7 +2878,7 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn observe_saved_reader_question(&mut self) {
+    pub(super) fn observe_saved_reader_prefix(&mut self) {
         if self.canceled() {
             return;
         }
@@ -2888,17 +2888,14 @@ impl ResidentSourceOwner {
         let Some(opened) = &mut self.opened_output else {
             return;
         };
-        let Some(question) = &mut opened.prefix else {
+        let Some(prefix) = &mut opened.prefix else {
             return;
         };
-        if question.question.is_none()
-            || !matches!(question.prewrite, Ok(None))
-            || opened.render_started
-        {
+        if !matches!(prefix.prewrite, Ok(None)) || opened.render_started {
             return;
         }
         let receipt = opened.association.receipt();
-        question.prewrite = match question.watch.observe(&question.typed) {
+        prefix.prewrite = match prefix.watch.observe(&prefix.typed) {
             Ok(None) => Ok(None),
             Ok(Some(observation))
                 if observation.document == receipt.observed_document
@@ -2931,10 +2928,17 @@ impl ResidentSourceOwner {
             .prefix
             .as_ref()
             .filter(|shown| {
-                shown
-                    .question
-                    .as_deref()
-                    .is_some_and(|text| attempt.user.text.as_deref() == Some(text))
+                match shown.question.as_deref() {
+                    Some(text) => attempt.user.text.as_deref() == Some(text),
+                    // Only an acknowledged first heading can stand in for a
+                    // question we never started typing. An uncertain edit cannot.
+                    None => {
+                        opened.placement.newly_created
+                            && !opened.render_started
+                            && shown.typed
+                                == format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
+                    }
+                }
             })
             .and_then(|shown| shown.prewrite.as_ref().ok())
             .and_then(|revision| revision.as_deref());

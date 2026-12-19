@@ -656,7 +656,7 @@ impl Workflow {
             let owner = self.resident_source.as_mut().expect("opened source owner");
             owner
                 .captured_progress(self.service_health.as_mut().expect("selected health owner"))?;
-            owner.observe_saved_reader_question();
+            owner.observe_saved_reader_prefix();
             return Ok(());
         }
         self.check_request_progress()

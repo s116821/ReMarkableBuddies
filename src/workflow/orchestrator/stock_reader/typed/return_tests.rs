@@ -341,7 +341,24 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
     let (cursor, before_paragraphs) = return_question_position(&previous, question, None)?;
     assert_eq!(cursor, prefix.len());
     assert_eq!(before_paragraphs, 3);
-    use super::super::revisit::question_boundary;
+    use super::super::revisit::{question_boundary, return_edit};
+    let target = PageKey {
+        document: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
+        page: PageUuid::parse(&Uuid::new_v4().to_string()).unwrap(),
+    };
+    let heading = format!("{title}\n\n");
+    let first = native_text::read(&scene(&heading))?;
+    let (edit, paragraphs) = return_edit(target, &first, question, "8", true, Some("About: 4"))?;
+    assert_eq!(edit.before, heading);
+    assert_eq!(paragraphs, 2);
+    assert!(edit.after.is_empty());
+    assert_eq!(
+        edit.text,
+        format!("About: 4\n{}{tail}", format_question(question))
+    );
+    assert!(return_edit(target, &first, question, "8", false, None).is_err());
+    let changed = native_text::read(&scene(&format!("{heading}my draft")))?;
+    assert!(return_edit(target, &changed, question, "8", true, None).is_err());
     assert_eq!(
         question_boundary(&previous, question, false)?,
         (prefix.clone(), history.into(), 3)

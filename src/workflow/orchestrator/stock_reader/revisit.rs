@@ -66,6 +66,46 @@ pub(super) fn question_boundary(
     ))
 }
 
+/// The caller already matched the saved scene digest and the original
+/// question revision. A first heading has no question to append an answer to.
+pub(super) fn return_edit(
+    page: remarkable_open_sdk::PageKey,
+    saved: &native_text::NativeText,
+    question: &str,
+    answer: &str,
+    handwritten: bool,
+    about: Option<&str>,
+) -> Result<(TextInsertion, usize)> {
+    if handwritten
+        && matches!(saved.paragraphs.as_slice(), [_, _, body] if body.characters.is_empty())
+    {
+        history_heading_steps(saved)?;
+        let exchange = format_exchange(
+            question,
+            crate::conversation_layout::normalize_line_endings(answer),
+        );
+        return Ok((
+            TextInsertion {
+                page,
+                before: saved.text(),
+                after: String::new(),
+                text: Workflow::with_source_description(exchange, about),
+            },
+            2,
+        ));
+    }
+    let (before, after, paragraphs) = question_boundary(saved, question, handwritten)?;
+    Ok((
+        TextInsertion {
+            page,
+            before,
+            after,
+            text: format_answer_after_question(answer),
+        },
+        paragraphs,
+    ))
+}
+
 /// A saved selection only identifies a candidate. The plugin checks both the
 /// live selection and every character of the live editor before changing it.
 pub(in crate::workflow) fn selected(
@@ -103,21 +143,21 @@ pub(in crate::workflow) fn selected(
     };
 
     let previous = native_text::read(&bytes)?;
-    let (before, after, before_paragraphs) =
-        question_boundary(&previous, &reply.question, reply.handwritten)?;
-    let expected = format_answer_after_question(&reply.answer);
-    let request = TextInsertion {
-        page: opened.facts.page(),
-        before,
-        after,
-        text: expected.clone(),
-    };
+    let (request, before_paragraphs) = return_edit(
+        opened.facts.page(),
+        &previous,
+        &reply.question,
+        &reply.answer,
+        reply.handwritten,
+        reply.installed_about.as_deref(),
+    )?;
+    let expected = request.text.clone();
     let path = notebook.scene_path(&opened)?;
     let mut watch = SceneEvents::new(path.clone())?;
     // Watch before the last read, so even a synchronous save is observable.
     ensure!(
         notebook.scene(&opened)?.is_some_and(|seen| seen == bytes) && watch.stable()?,
-        "Saved question changed before insertion"
+        "Saved conversation changed before insertion"
     );
     let completion = ledger.try_write_reader_return(reply, |start| {
         match insert(binding.receipt().conversation, request, start)? {

@@ -2220,7 +2220,7 @@ struct NotebookSwitch {
     signal: std::path::PathBuf,
     step: usize,
     destination: [ConversationId; 2],
-    confirm_question_first: bool,
+    confirm_save_first: bool,
 }
 
 struct PageFirstModel {
@@ -2334,8 +2334,8 @@ impl crate::LLMEngine for PageFirstModel {
             })?;
         }
         if let Some(switch) = &self.switch_notebook {
-            if step == switch.step && switch.confirm_question_first {
-                // Deliver the question save while A is still current, before switching.
+            if step == switch.step && switch.confirm_save_first {
+                // Confirm the title or question save while A is still current.
                 progress()?;
                 std::fs::write(&switch.signal, serde_json::to_vec(&switch.destination)?)?;
             }
@@ -2407,7 +2407,12 @@ impl crate::LLMEngine for PageFirstModel {
                     display.scene.borrow().is_empty(),
                     "recognition starts before the title saves"
                 );
-                if matches!(timing, TitleSave::BeforeAnswer | TitleSave::ProviderRefused) {
+                if matches!(
+                    timing,
+                    TitleSave::BeforeAnswer
+                        | TitleSave::ProviderRefused
+                        | TitleSave::LeaveAfterTitle
+                ) {
                     display.scene.borrow_mut().push(heading);
                 }
             } else if answering {
@@ -2427,6 +2432,14 @@ impl crate::LLMEngine for PageFirstModel {
                             "answer request must not wait for the title save"
                         );
                         saved.push(heading);
+                    }
+                    TitleSave::LeaveAfterTitle => {
+                        assert_eq!(writes.as_slice(), [heading.as_str()]);
+                        assert_eq!(saved.as_slice(), [heading.as_str()]);
+                        assert!(self
+                            .switch_notebook
+                            .as_ref()
+                            .is_some_and(|switch| switch.signal.is_file()));
                     }
                     TitleSave::Edited => {
                         assert_eq!(writes.as_slice(), [heading.as_str()]);
@@ -2487,7 +2500,7 @@ impl crate::LLMEngine for PageFirstModel {
                 .all(|part| !part.contains(IN_FLIGHT_WRITER_EDIT)));
         }
         if let Some(switch) = &self.switch_notebook {
-            if step == switch.step && !switch.confirm_question_first {
+            if step == switch.step && !switch.confirm_save_first {
                 std::fs::write(&switch.signal, serde_json::to_vec(&switch.destination)?)?;
             }
         }
@@ -2727,6 +2740,7 @@ enum SubmissionFailure {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TitleSave {
     BeforeAnswer,
+    LeaveAfterTitle,
     DuringAnswer,
     NoWatch,
     PartialInput,
@@ -3195,6 +3209,7 @@ fn installed_reader_titles_a_blank_conversation_without_waiting_for_save() -> Re
     check_ordinary_submissions(
         [
             TitleSave::BeforeAnswer,
+            TitleSave::LeaveAfterTitle,
             TitleSave::DuringAnswer,
             TitleSave::NoWatch,
             TitleSave::PartialInput,
@@ -3206,7 +3221,7 @@ fn installed_reader_titles_a_blank_conversation_without_waiting_for_save() -> Re
                 None,
                 Submission::Reader,
                 false,
-                false,
+                timing == TitleSave::LeaveAfterTitle,
                 Some(SubmissionFailure::EarlyTitle(timing)),
                 None,
             )
@@ -3764,6 +3779,7 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::EarlyTitle(timing)) => Some(timing),
             _ => None,
         };
+        let leave_after_title = title_save == Some(TitleSave::LeaveAfterTitle);
         let long_answer = match failure {
             Some(SubmissionFailure::AnswerTooLong) => Some(oversized_reader_answer()),
             Some(SubmissionFailure::LegacyAnswerTooLong) => {
@@ -4546,10 +4562,11 @@ fn check_ordinary_submissions(
                 && saved_readback != Some(SavedReadback::EditedWhileAnswering))
             .then_some(NotebookSwitch {
                 signal: switch.clone(),
-                step: usize::from(!writer_enabled) + usize::from(saved_readback.is_some()),
+                step: usize::from(!writer_enabled)
+                    + usize::from(saved_readback.is_some() && !leave_after_title),
                 destination: [other_document, other_page],
-                confirm_question_first: saved_readback
-                    == Some(SavedReadback::ConfirmedBeforeLeaving),
+                confirm_save_first: leave_after_title
+                    || saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving),
             }),
             source_digest: source_digest.clone(),
             first: true,
@@ -4748,6 +4765,52 @@ fn check_ordinary_submissions(
                             && turn.outcome == Outcome::Completed && turn.completion.is_some())
                     }));
                     drop(workflow);
+                }
+                TitleSave::LeaveAfterTitle => {
+                    result.context("the original Reader request did not finish while away")?;
+                    assert_eq!(steps.get(), 2, "expected one interpretation and one answer");
+                    assert_eq!(writes.as_slice(), [heading.as_str()]);
+                    assert_eq!(scene.borrow().as_slice(), [heading.as_str()]);
+                    assert_eq!(
+                        serde_json::from_slice::<[ConversationId; 2]>(&std::fs::read(&switch)?)?,
+                        [other_document, other_page],
+                    );
+                    let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+                        ledger.inspect_page_association(attempt.conversation, document, opened)?
+                    else {
+                        anyhow::bail!("expected the original conversation binding");
+                    };
+                    // The production lookup checks the question, page, original
+                    // capture and revisions as well as the exact title save.
+                    let expected_scene = crate::storage::digest(heading.as_bytes());
+                    assert!(ledger
+                        .unwritten_reader_reply(
+                            &binding,
+                            &crate::storage::digest(b"changed scene")
+                        )?
+                        .is_none());
+                    let returned = ledger
+                        .unwritten_reader_reply(&binding, &expected_scene)?
+                        .context("no retained reply for the unchanged saved title")?;
+                    assert_eq!(returned.question, QUESTION);
+                    assert_eq!(returned.answer, "Four.");
+                    assert_eq!(returned.installed_about.as_deref(), Some("About: 24 / 6"));
+                    // A lost acknowledgment after dispatch cannot repeat this edit.
+                    let uncertain = ledger.try_write_reader_return(returned, |start| {
+                        start()?;
+                        anyhow::bail!("fixture lost editor acknowledgment")
+                    });
+                    assert_eq!(
+                        uncertain
+                            .err()
+                            .context("expected uncertain edit")?
+                            .to_string(),
+                        "fixture lost editor acknowledgment"
+                    );
+                    assert!(ledger
+                        .unwritten_reader_reply(&binding, &expected_scene)?
+                        .is_none());
+                    drop(service);
                 }
                 TitleSave::ProviderRefused => {
                     assert!(result.is_err(), "the provider refused recognition");
