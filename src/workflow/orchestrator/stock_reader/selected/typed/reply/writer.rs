@@ -10,7 +10,11 @@ impl SharedStockReader {
         } else if refine && !self.submitted.draft().is_some_and(|draft| draft.can_refine) {
             Route::Notice(MISSING_DRAFT)
         } else {
-            Route::Writer { refine }
+            Route::Writer(if refine {
+                TypedNote::Refine
+            } else {
+                TypedNote::Conversation
+            })
         }
     }
 }
@@ -23,65 +27,92 @@ impl SharedEditor<'_> {
         scope: &SharedStockReader,
         question: page::Question<'_>,
         token: &SelectionToken,
-        (request, refine): (&SelectedReaderRequest, bool),
+        (request, note): (&SelectedReaderRequest, TypedNote),
     ) -> Result<EditorReply> {
-        // The router is finished. A one-request engine cannot also draft a note.
+        // Start Writer with an empty request after routing.
         input.require_quiet()?;
         question.require_native_current(self.identity)?;
-        let mut writer = scope.engine()?;
+        let (mut writer, model) = scope.engine_with_profile()?;
         let memory = stock_memory(&scope.reader, &scope.policy)?;
+        // Recognition commits a receipt before the draft. A failure notice
+        // must use that exact successor, never the latest arbitrary selection.
+        let mut notice = token.clone();
+        let mut interrupted = false;
         let result = crate::writer::selected::run_typed(
             &scope.reader,
             &scope.policy,
             &scope.binding,
-            token,
+            &mut notice,
             &scope.submitted,
             request,
-            refine,
+            note,
+            &model,
             &mut writer,
             memory.as_deref(),
             &mut || {
-                workflow
+                interrupted |= workflow
                     .check_request_progress()
                     .and_then(|()| input.poll())
-                    .is_err()
+                    .is_err();
+                interrupted
             },
-        )?;
+        );
+        use crate::writer::Status;
+        let refused = match &result {
+            Ok(report) => {
+                report.publication.is_none()
+                    && matches!(report.report.status, Status::Busy | Status::Refused)
+            }
+            Err(_) => note == TypedNote::Marked,
+        };
+        if refused && !interrupted {
+            workflow.check_request_progress()?;
+            input.require_quiet()?;
+            return Ok(displayed(question.finish_notice(
+                scope,
+                workflow,
+                input,
+                &notice,
+                (
+                    scope.user_revision(),
+                    crate::conversation_feedback::draft_failure_message(),
+                ),
+                self.identity,
+            )));
+        }
         let Some(SelectedWriterPublication::Published {
             publication,
             acknowledgment,
-        }) = result.publication
+        }) = result?.publication
         else {
-            use crate::writer::Status;
-            if result.publication.is_none()
-                && matches!(result.report.status, Status::Busy | Status::Refused)
-            {
-                // Only the unchanged, already displayed question may receive this notice.
-                return Ok(displayed(question.finish_notice(
-                    scope,
-                    workflow,
-                    input,
-                    token,
-                    (
-                        scope.user_revision(),
-                        crate::conversation_feedback::draft_failure_message(),
-                    ),
-                    self.identity,
-                )));
-            }
             anyhow::bail!("Typed Writer has no fresh publication")
         };
         ensure!(
             !publication.replayed,
             "A historical Writer result cannot type again"
         );
+        let about = match note {
+            TypedNote::Marked => Some(
+                request
+                    .typed_mark()
+                    .context("Typed Writer selection missing")?
+                    .target
+                    .candidate
+                    .about()?,
+            ),
+            TypedNote::Refine => scope
+                .submitted
+                .draft()
+                .and_then(|draft| draft.about.clone()),
+            TypedNote::Conversation => None,
+        };
         match acknowledgment.written.outcome {
             Outcome::Generated => Ok(displayed(question.finish_writer(
                 scope,
                 workflow,
                 input,
                 &publication.token,
-                &acknowledgment,
+                (&acknowledgment, about.as_deref()),
                 self.identity,
             ))),
             Outcome::Failed => Ok(displayed(question.finish_notice(
@@ -160,19 +191,20 @@ impl SharedStockReader {
             &mut || Ok(()),
             &mut || Ok(()),
         )?;
-        let Route::Writer { refine } = route else {
+        let Route::Writer(note) = route else {
             anyhow::bail!("Typed message did not reach Writer");
         };
-        assert_eq!(refine, revise);
+        assert_eq!(note == TypedNote::Refine, revise);
         let mut run = |accepted: &SelectionToken| {
             crate::writer::selected::run_typed(
                 reader,
                 &scope.policy,
                 &scope.binding,
-                accepted,
+                &mut accepted.clone(),
                 &scope.submitted,
                 &request,
-                refine,
+                note,
+                "fixture",
                 model,
                 None,
                 &mut || false,

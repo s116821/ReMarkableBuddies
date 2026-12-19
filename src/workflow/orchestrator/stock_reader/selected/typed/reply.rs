@@ -7,6 +7,7 @@ use crate::{
     },
     memory::{Provider, QueryResult},
     workflow::resident_source::editor::{EditorReply, Offer, Submitted},
+    writer::selected::TypedNote,
 };
 use remarkable_open_sdk::{native_adapter::RuntimeIdentity, OperationId};
 
@@ -15,7 +16,7 @@ mod writer;
 
 enum Route {
     Answer(Box<(SelectionToken, SelectedReaderAcknowledgment)>),
-    Writer { refine: bool },
+    Writer(TypedNote),
     Notice(&'static str),
     Failed(Box<(FailureReply, Uuid)>),
 }
@@ -210,13 +211,13 @@ impl Workflow {
                                 });
                             Ok(displayed(result))
                         }
-                        Route::Writer { refine } => editor.write_note(
+                        Route::Writer(note) => editor.write_note(
                             workflow,
                             input,
                             &scope,
                             question,
                             &token,
-                            (&request, refine),
+                            (&request, note),
                         ),
                         Route::Failed(failure) => {
                             let (reply, revision) = *failure;
@@ -416,17 +417,22 @@ impl SharedEditor<'_> {
 
 impl SharedStockReader {
     fn engine(&self) -> Result<OpenAI> {
+        self.engine_with_profile().map(|(engine, _)| engine)
+    }
+
+    fn engine_with_profile(&self) -> Result<(OpenAI, String)> {
         let effective = config::resolve(
             self.policy.config(),
             Overrides::default(),
             Environment::current(),
         )?;
-        Ok(OpenAI::new(
-            effective.model,
+        let engine = OpenAI::new(
+            effective.model.clone(),
             effective.key.into_string(),
             effective.base_url,
         )
-        .with_single_request())
+        .with_single_request();
+        Ok((engine, effective.model))
     }
 
     pub(super) fn respond(
@@ -565,14 +571,13 @@ impl SharedStockReader {
                     matches!(answer, FollowupAnswer::ConversationRefinement),
                     self.policy.config().admits_writer(false),
                 )),
-            FollowupAnswer::MarkedDraft => {
-                let message = if self.policy.config().admits_writer(false) {
-                    MISSING_MARK
-                } else {
-                    disabled_buddy_reply(&Mode::Writer)
-                };
-                Ok(Route::Notice(message))
-            }
+            FollowupAnswer::MarkedDraft => Ok(if !self.policy.config().admits_writer(false) {
+                Route::Notice(disabled_buddy_reply(&Mode::Writer))
+            } else if request.typed_mark().is_some() {
+                Route::Writer(TypedNote::Marked)
+            } else {
+                Route::Notice(MISSING_MARK)
+            }),
             FollowupAnswer::ReaderAnswer { .. } | FollowupAnswer::ReaderRequest => {
                 Ok(Route::Notice(disabled_buddy_reply(&Mode::Reader)))
             }

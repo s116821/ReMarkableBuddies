@@ -379,6 +379,7 @@ impl<'a> FreshOperation<'a> {
             fresh_user: Some(&prepared.user),
             runtime_progress: Some(runtime_progress),
             regional_slots: true,
+            editor: None,
         };
         continue_prepared(
             writer,
@@ -395,6 +396,8 @@ impl<'a> FreshOperation<'a> {
             &target,
             memory,
             &mut || is_canceled(),
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            None,
         )
     }
 }

@@ -22,6 +22,8 @@ mod typed;
 ))]
 pub(crate) use fresh::FreshFrame;
 pub(crate) use regional::RegionalImage;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) use typed::TypedRegionPreparation;
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub enum SelectedWriterSource {

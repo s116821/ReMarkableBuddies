@@ -132,13 +132,15 @@ impl Ledger {
         records: &[Record],
         request: &Turn,
         binding: &super::BindingReceipt,
+        preferred_capture: Option<Uuid>,
     ) -> Result<(super::ContextView, RequestSource)> {
         ensure!(
             resident_source_is_bound(request, binding)?,
             SourceResolutionRefusal::InvalidSource
         );
-        let original = Self::resident_reader_capture_from(records, request, binding, None)
-            .ok_or(SourceResolutionRefusal::InvalidSource)?;
+        let original =
+            Self::resident_reader_capture_from(records, request, binding, preferred_capture)
+                .ok_or(SourceResolutionRefusal::InvalidSource)?;
         let source = RequestSource::CapturedPage {
             origin_turn: original.turn,
             source_record: original.id,

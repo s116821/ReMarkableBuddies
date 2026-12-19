@@ -23,7 +23,7 @@ pub(crate) use image::{run_fresh_capture, run_fresh_stock_target};
 pub(crate) use image::{run_image, run_target};
 pub use image::{WriterImageRequest, WriterTargetRequest};
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-pub(crate) use typed::run_typed;
+pub(crate) use typed::{run_typed, TypedNote};
 
 pub(crate) fn normalization_preparations(operation: Uuid) -> [Uuid; 2] {
     [
@@ -411,13 +411,15 @@ fn finish_prepared<E: LLMEngine>(
         if let Some(part) = context {
             content.0.add_text_content(&part)
         }
-        if let Some(typed) = &typed {
+        if typed.is_some() && input.regional.is_some() {
+            content.0.add_text_content("Use only the supplied regional transcription as the source. When revising, keep that same selection. Leave the About label to Buddy.");
+        } else if let Some(typed) = &typed {
             content
                 .0
                 .add_text_content(typed.instructions(input.prior.is_some()));
         }
         content.0.add_text_content(&payload);
-        if let Some(typed) = &typed {
+        if let Some(typed) = typed.as_ref().filter(|_| input.regional.is_none()) {
             for attachment in &typed.images.attachments {
                 content.0.add_image_content(attachment);
             }
