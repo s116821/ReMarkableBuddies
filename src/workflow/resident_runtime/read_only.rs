@@ -76,7 +76,7 @@ impl ResidentRuntime {
     ) -> Result<()> {
         before(deadline)?;
         self.full_read_only_boundary(deadline, admission)?;
-        self.observe_companion(deadline, &mut || admission.pulse(deadline))?;
+        self.observe_companion(deadline, &mut |_| admission.pulse(deadline))?;
         self.pulse()?;
         self.full_read_only_boundary(deadline, admission)?;
         before(deadline)
@@ -197,7 +197,7 @@ impl ResidentRuntime {
             (Ok(_), Err(error)) => return Err(error),
             (Ok(value), Ok(())) => value,
         };
-        self.observe_companion(deadline, &mut || admission.pulse(deadline))?;
+        self.observe_companion(deadline, &mut |_| admission.pulse(deadline))?;
         self.full_read_only_boundary(deadline, admission)?;
         self.pulse()?;
         before(deadline)?;

@@ -34,6 +34,13 @@ const CLEANUP: Duration = Duration::from_secs(2);
 mod companion;
 pub use companion::Profile as CompanionProfile;
 
+/// Only the internal polls of a broker query may use the lighter check.
+/// Both sides of the sample, the handshake and every editor operation stay full.
+pub(super) enum ConnectionCheck {
+    Session,
+    BrokerPoll,
+}
+
 /// Expected bytes from independently reviewed delivery, never peer assertions.
 pub struct Artifact {
     pub path: PathBuf,
@@ -333,13 +340,13 @@ impl ResidentRuntime {
     fn sample_companion(
         &mut self,
         deadline: Instant,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
     ) -> Result<bool> {
         let Some(mut companion) = self.prepared.companion.take() else {
             return Ok(true);
         };
-        let result = companion.observe(deadline, &mut || {
-            progress()?;
+        let result = companion.observe(deadline, &mut |step| {
+            progress(step)?;
             self.prepared.current(false).map_err(integrity)?;
             self.check_child().map_err(integrity)?;
             before(deadline)
@@ -350,7 +357,7 @@ impl ResidentRuntime {
     fn observe_companion(
         &mut self,
         deadline: Instant,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
     ) -> Result<()> {
         let result = self.sample_companion(deadline, progress).and_then(|ready| {
             ensure!(ready, "owned companion is not broker ready");
@@ -368,7 +375,7 @@ impl ResidentRuntime {
     ) -> Result<()> {
         loop {
             before(deadline)?;
-            if self.sample_companion(deadline, &mut || admit(deadline))? {
+            if self.sample_companion(deadline, &mut |_| admit(deadline))? {
                 return Ok(());
             }
             thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
@@ -420,6 +427,15 @@ impl ResidentRuntime {
         progress: &mut dyn FnMut() -> Result<()>,
         action: impl FnOnce(&mut ResidentConnection, &mut dyn FnMut() -> Result<()>) -> Result<T>,
     ) -> Result<T> {
+        self.with_connection_checks(deadline, &mut |_| progress(), action)
+    }
+
+    pub(super) fn with_connection_checks<T>(
+        &mut self,
+        deadline: Instant,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
+        action: impl FnOnce(&mut ResidentConnection, &mut dyn FnMut() -> Result<()>) -> Result<T>,
+    ) -> Result<T> {
         self.observe_companion(deadline, progress)?;
         let Self {
             child,
@@ -429,7 +445,7 @@ impl ResidentRuntime {
         } = self;
         let mut checked = || {
             before(deadline)?;
-            progress()?;
+            progress(ConnectionCheck::Session)?;
             prepared.current(true).map_err(integrity)?;
             check_children(child, prepared).map_err(integrity)?;
             before(deadline)
@@ -464,6 +480,14 @@ impl ResidentRuntime {
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
+        self.reconnect_with_checks(deadline, &mut |_| progress())
+    }
+
+    pub(super) fn reconnect_with_checks(
+        &mut self,
+        deadline: Instant,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
+    ) -> Result<()> {
         self.retire_connection();
         before(deadline)?;
         ensure!(
@@ -486,7 +510,7 @@ impl ResidentRuntime {
             OperationId(nonce()),
             deadline,
             &mut || {
-                progress()?;
+                progress(ConnectionCheck::Session)?;
                 self.prepared.current(true).map_err(integrity)?;
                 self.check_child().map_err(integrity)?;
                 before(deadline)
@@ -502,7 +526,7 @@ impl ResidentRuntime {
                 }
                 Err(error) => error,
             })?;
-        progress()?;
+        progress(ConnectionCheck::Session)?;
         self.prepared.current(true).map_err(integrity)?;
         self.check_child().map_err(integrity)?;
         self.observe_companion(deadline, progress)?;

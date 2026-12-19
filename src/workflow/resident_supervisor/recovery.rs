@@ -474,12 +474,16 @@ impl Installation {
         installation.current(deadline)?;
         Ok(installation)
     }
-    fn current(&self, deadline: Instant) -> Result<()> {
-        check_deadline(deadline)?;
+    fn require_selected_profile(&self) -> Result<()> {
         ensure!(
             profile_path()? == Some(self.profile.layout().recovery),
             "Installed recovery profile selection changed"
         );
+        Ok(())
+    }
+    fn current(&self, deadline: Instant) -> Result<()> {
+        check_deadline(deadline)?;
+        self.require_selected_profile()?;
         for artifact in &self.artifacts {
             artifact.current()?;
         }
