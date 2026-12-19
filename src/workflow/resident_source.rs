@@ -2348,17 +2348,10 @@ impl ResidentSourceOwner {
         expected: &remarkable_open_sdk::native_adapter::ReaderFacts,
         blank_start_source: bool,
         protect_source: bool,
-        retained: Option<&[u8]>,
+        pixels: Option<&[u8]>,
         end: Instant,
     ) -> Result<super::resident_output::PageUse> {
         let runtime = self.session.as_ref().unwrap().identity();
-        let fresh;
-        let pixels = if let Some(retained) = retained {
-            retained
-        } else {
-            fresh = self.output_capture(health, expected, end)?;
-            fresh.png()
-        };
         let role = backend.classify(
             ledger,
             conversation,
@@ -3297,24 +3290,31 @@ impl ResidentSourceOwner {
             return Ok(Err(Outcome::Unresolved));
         }
         let blank_start_source = self.blank_start_requested();
-        let current = self.output_role(
-            health,
-            backend,
-            ledger,
-            conversation,
-            &original,
-            blank_start_source,
-            matches!(
-                purpose,
-                OutputPurpose::Render(ResidentOutputText::WriterSourceDraft(_))
-            ),
-            match purpose {
+        let current = {
+            let captured;
+            let source_png = match purpose {
                 #[cfg(feature = "installed-resident-output")]
-                OutputPurpose::Open { retained, .. } => Some(retained),
-                OutputPurpose::Render(_) => None,
-            },
-            end,
-        )?;
+                OutputPurpose::Open { retained, .. } => retained,
+                OutputPurpose::Render(_) => {
+                    captured = self.output_capture(health, &original, end)?;
+                    captured.png()
+                }
+            };
+            self.output_role(
+                health,
+                backend,
+                ledger,
+                conversation,
+                &original,
+                blank_start_source,
+                matches!(
+                    purpose,
+                    OutputPurpose::Render(ResidentOutputText::WriterSourceDraft(_))
+                ),
+                Some(source_png),
+                end,
+            )?
+        };
         #[cfg(feature = "installed-resident-output")]
         if let Some(attempt) = recovering {
             if current != PageUse::ConfirmedNonBuddy {
@@ -3441,17 +3441,31 @@ impl ResidentSourceOwner {
                     before_effect,
                 )?;
                 exact(&observed, &expected)?;
-                let role = self.output_role(
-                    health,
-                    backend,
-                    ledger,
-                    conversation,
-                    &expected,
-                    false,
-                    false,
-                    None,
-                    end,
-                )?;
+                // The installed opening already checked this binding revision.
+                // Classify it again against the live selection after navigation.
+                let bound = opening
+                    && association.is_some_and(|binding| {
+                        binding.receipt().observed_page.as_bytes()
+                            == expected.page().page.as_bytes()
+                    });
+                let role = {
+                    let capture = if bound {
+                        None
+                    } else {
+                        Some(self.output_capture(health, &expected, end)?)
+                    };
+                    self.output_role(
+                        health,
+                        backend,
+                        ledger,
+                        conversation,
+                        &expected,
+                        false,
+                        false,
+                        capture.as_ref().map(|image| image.png()),
+                        end,
+                    )?
+                };
                 if role == PageUse::RelevantBuddy {
                     reuse = Some(expected);
                 } else {
@@ -7115,7 +7129,7 @@ pub(crate) mod tests {
             conversation: ConversationId,
             _: &RuntimeIdentity,
             _facts: &ReaderFacts,
-            _pixels: &[u8],
+            _pixels: Option<&[u8]>,
             _blank_start_source: bool,
             _: Instant,
             _: &mut dyn FnMut() -> Result<()>,
@@ -7129,7 +7143,7 @@ pub(crate) mod tests {
                         if !test_recognizes_ordinary_page(
                             root,
                             _facts,
-                            _pixels,
+                            _pixels.expect("ordinary recognition needs the page image"),
                             _blank_start_source,
                         )
                         .unwrap_or(false)
@@ -7142,13 +7156,15 @@ pub(crate) mod tests {
                 if source == _facts
                     || (self.unwritten_scene_root.is_some() && source.page() == _facts.page())
                 {
-                    *captured.borrow_mut() = Some(crate::storage::digest(_pixels));
+                    *captured.borrow_mut() = Some(crate::storage::digest(
+                        _pixels.context("source image missing")?,
+                    ));
                     return Ok(ordinary());
                 }
                 if self.reject_stock_neighbor {
                     return Ok(PageUse::Unresolved);
                 }
-                if (self.stock_navigation.is_some() || self.ordinary_neighbor)
+                if (_pixels.is_none() || self.stock_navigation.is_some() || self.ordinary_neighbor)
                     && !matches!(
                         _ledger.inspect_page_association(
                             conversation,
@@ -7158,7 +7174,9 @@ pub(crate) mod tests {
                         crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate(_)
                     )
                 {
-                    return Ok(if self.native_insert_with_swipes {
+                    return Ok(if _pixels.is_none() {
+                        PageUse::Unresolved
+                    } else if self.native_insert_with_swipes {
                         ordinary()
                     } else {
                         PageUse::ConfirmedNonBuddy

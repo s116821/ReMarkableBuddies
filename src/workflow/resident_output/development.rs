@@ -1648,7 +1648,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         conversation: Uuid,
         runtime: &RuntimeIdentity,
         facts: &ReaderFacts,
-        pixels: &[u8],
+        pixels: Option<&[u8]>,
         blank_start_source: bool,
         end: Instant,
         progress: &mut dyn FnMut() -> Result<()>,
@@ -1662,6 +1662,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         // Retain real native fixture observations even when classification refuses.
         // This diagnostic archive is not a binding or page authority registry.
         if let OutputPin::Fixture(pin) = self.pin.as_ref() {
+            let pixels = pixels.context("fixture recognition requires a capture")?;
             let stem = format!("observed-{}-{}", facts.page().page, uuid::Uuid::new_v4());
             let directory = pin.path.parent().context("development plan parent")?;
             let mut file = OpenOptions::new()
@@ -1738,6 +1739,10 @@ impl ResidentOutputBackend for NativeOutputBackend {
             ) => return Ok(PageUse::Unresolved),
             _ => {}
         }
+        let Some(pixels) = pixels else {
+            // A binding lost during navigation cannot authorize ordinary placement.
+            return Ok(PageUse::Unresolved);
+        };
         let capture = image::load_from_memory(pixels)?;
         use crate::conversation::HistoricalPageAssociationUnresolved::BindingMissing;
         if plan.is_none_or(|plan| plan.recognize_plain_notebook || plan.recognize_original_pdf) {
