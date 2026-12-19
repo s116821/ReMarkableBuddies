@@ -35,7 +35,26 @@ impl Dispatch<'_> {
         source: SourceObservation,
         page: &mut impl SubmittedReaderPage,
     ) -> Result<TypedReplyDelivery> {
+        let accepted = super::AcceptedTyped {
+            preference: self.config.request_personalization()?,
+            user: submitted,
+        };
+        self.answer_accepted_followup(ledger, engine, accepted, source, page)
+    }
+
+    pub(in crate::workflow) fn answer_accepted_followup(
+        &mut self,
+        ledger: &Ledger,
+        engine: &mut dyn LLMEngine,
+        accepted: super::AcceptedTyped,
+        source: SourceObservation,
+        page: &mut impl SubmittedReaderPage,
+    ) -> Result<TypedReplyDelivery> {
         self.require_ledger(ledger)?;
+        let super::AcceptedTyped {
+            user: submitted,
+            preference,
+        } = accepted;
         let user = submitted.turn();
         SubmittedUser::require_reader(user)?;
         ensure!(
@@ -196,6 +215,7 @@ impl Dispatch<'_> {
             engine,
             super::ReaderInput::Submitted {
                 submission: Box::new(submitted),
+                preference: Some(preference),
                 route_composer: composer_bound,
             },
             None,

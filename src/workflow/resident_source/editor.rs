@@ -3,7 +3,7 @@
 //! or starting another gesture drops the subscription without touching text.
 use super::{operation, runtime_fingerprint, ResidentSourceOwner, ServiceHealth, Session};
 use crate::{
-    conversation::{Ledger, SelectedAdmission, SourceObservation, SubmittedUser},
+    conversation::{Ledger, SelectedAdmission, SourceObservation},
     device::{
         request_input::RequestInput,
         stock_reader::{Notebook, Selection, VisitEvents},
@@ -11,7 +11,7 @@ use crate::{
     },
     storage::Uuid,
     workflow::{
-        conversation_dispatch::TypedReplyDelivery,
+        conversation_dispatch::{AcceptedTyped, TypedReplyDelivery},
         orchestrator::stock_reader::{exchange::LiveExchange, revisit, StockTypedBaseline},
         resident_output::ReplyKeyboard,
         Workflow,
@@ -57,7 +57,7 @@ pub(in crate::workflow) struct Offer {
     pub text: String,
     pub input: RequestInput,
     // Present only when a second Submit displaced an active Reader answer.
-    pub retained: Option<SubmittedUser>,
+    pub retained: Option<AcceptedTyped>,
 }
 
 // A verified failure notice can delimit the next draft even on a failed turn.
@@ -463,7 +463,12 @@ impl ResidentSourceOwner {
         }
     }
 
-    fn accept_next(&mut self, ledger: &Ledger, notebook: &Notebook) -> Result<()> {
+    fn accept_next(
+        &mut self,
+        ledger: &Ledger,
+        notebook: &Notebook,
+        config: &crate::config::Config,
+    ) -> Result<()> {
         let identity = self.native_reply_identity().context("Editor visit ended")?;
         let offer = self
             .editor
@@ -473,7 +478,11 @@ impl ResidentSourceOwner {
         StockTypedBaseline::submitted_page(notebook, &identity, offer.armed.observation())?;
         offer.input.require_quiet()?;
         let operation = Uuid::from_bytes(*offer.draft.0.as_bytes());
-        offer.retained = Some(offer.armed.retain_live(ledger, operation, &offer.text)?);
+        // The replacement is accepted now, even if the previous answer is still unwinding.
+        offer.retained = Some(AcceptedTyped {
+            preference: config.request_personalization()?,
+            user: offer.armed.retain_live(ledger, operation, &offer.text)?,
+        });
         Ok(())
     }
 
@@ -636,6 +645,7 @@ impl Workflow {
         &mut self,
         ledger: &Ledger,
         notebook: &Notebook,
+        config: &crate::config::Config,
         question: Option<StockTypedBaseline>,
     ) -> Result<()> {
         if self.poll_next_submit(question)? {
@@ -643,7 +653,7 @@ impl Workflow {
                 .resident_source
                 .as_mut()
                 .context("Missing editor owner")?;
-            match owner.accept_next(ledger, notebook) {
+            match owner.accept_next(ledger, notebook, config) {
                 Ok(()) => return Err(Submitted.into()),
                 Err(error) => {
                     owner.cancel_editor();

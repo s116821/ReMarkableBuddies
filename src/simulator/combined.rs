@@ -2149,6 +2149,7 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
     const UNRENDERABLE: &str = "# Conversation note\n\n2 × 3 = 6";
     const REFUSAL: &str = TYPED_WRITER_REFUSAL;
     const ACCEPT: &str = "Yes, go ahead.";
+    const QUESTION: &str = "Why do my notes use this notation?";
 
     let verify_cleanup = |paths, conversation| -> Result<()> {
         let mut session =
@@ -2169,7 +2170,7 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         (INPUT, Some(UNRENDERABLE), true, true),
         (INPUT, Some(REFUSAL), true, true),
         ("What does this mean?", None, false, true),
-        ("Why do my notes use this notation?", None, true, true),
+        (QUESTION, None, true, true),
         ("Don't write a note. Explain the answer.", None, true, true),
     ] {
         let files = SimulatorLedger::new();
@@ -2258,7 +2259,7 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         let user_id = submitted.turn().id;
         let exchange = submitted.turn().exchange;
         let sequence = submitted.turn().sequence;
-        let config = Config {
+        let mut config = Config {
             product_settings: Some(Some(serde_json::from_value(json!({
                 "schema_version": 1,
                 "reader_enabled": reader_enabled,
@@ -2266,6 +2267,29 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
                 "export_destination": "disabled"
             }))?)),
             ..Default::default()
+        };
+        // Change the live preference on the first page read after Submit.
+        // Both the routing request and a routed Writer draft must use the old one.
+        const BEFORE: &str = "Use short paragraphs.";
+        const AFTER: &str = "Answer in bullet points.";
+        let live = if matches!(input, ACCEPT | QUESTION) {
+            config.paths = ledger.store().paths.clone();
+            config.personalization.enabled = true;
+            config.personalization.text = BEFORE.into();
+            let path = files.0.join("config.json");
+            crate::storage::files::atomic(&path, &serde_json::to_vec(&config)?)?;
+            config = Config::load(Some(path.clone()))?;
+            let live = crate::config::personalization::start_live(&config, ledger.store().clone())?;
+            let mut pending = Some(path);
+            page.on_source_read = Some(Box::new(move |_, _| {
+                if let Some(path) = pending.take() {
+                    crate::config::personalization::fixture_save_live(&path, AFTER)?;
+                }
+                Ok(())
+            }));
+            Some(live)
+        } else {
+            None
         };
         let mut dispatch = Dispatch::local(&config, &ledger)?;
         let mut model = DraftModel::default();
@@ -2283,6 +2307,18 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         }
         let delivery =
             dispatch.answer_typed_followup(&ledger, &mut model, submitted, source, &mut page);
+        if let Some(live) = live {
+            assert_eq!(
+                config.request_personalization()?.effective_text(),
+                Some(AFTER)
+            );
+            let expected = crate::config::personalization::receiving_prompt_part(BEFORE);
+            for (parts, _) in &model.0.seen {
+                assert_eq!(parts.iter().filter(|part| **part == expected).count(), 1);
+                assert!(!parts.iter().any(|part| part.contains(AFTER)));
+            }
+            drop(live);
+        }
         let disabled = if !enabled && draft_reply.is_some() {
             Some(Mode::Writer)
         } else if !reader_enabled && draft_reply.is_none() {
