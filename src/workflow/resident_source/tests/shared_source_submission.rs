@@ -2433,13 +2433,18 @@ impl crate::LLMEngine for PageFirstModel {
                         );
                         saved.push(heading);
                     }
-                    TitleSave::LeaveAfterTitle => {
+                    TitleSave::LeaveAfterTitle | TitleSave::SaveAfterLeaving => {
                         assert_eq!(writes.as_slice(), [heading.as_str()]);
-                        assert_eq!(saved.as_slice(), [heading.as_str()]);
                         assert!(self
                             .switch_notebook
                             .as_ref()
                             .is_some_and(|switch| switch.signal.is_file()));
+                        if timing == TitleSave::SaveAfterLeaving {
+                            assert!(saved.is_empty());
+                            saved.push(heading);
+                        } else {
+                            assert_eq!(saved.as_slice(), [heading.as_str()]);
+                        }
                     }
                     TitleSave::Edited => {
                         assert_eq!(writes.as_slice(), [heading.as_str()]);
@@ -2743,6 +2748,7 @@ enum SubmissionFailure {
 enum TitleSave {
     BeforeAnswer,
     LeaveAfterTitle,
+    SaveAfterLeaving,
     DuringAnswer,
     NoWatch,
     PartialInput,
@@ -2898,6 +2904,7 @@ enum NotebookHeading {
 }
 
 pub(super) struct SavedScene {
+    pub(super) switch: Option<PathBuf>,
     pub(super) scene: Rc<RefCell<Vec<String>>>,
     pub(super) immediate_writes: bool,
     pub(super) previous: String,
@@ -2947,6 +2954,14 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
     }
 
     fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
+        ensure!(
+            !self.switch.as_ref().is_some_and(|switch| switch.is_file()),
+            "fixture Reader save visit changed"
+        );
+        self.observe_original_prefix(expected)
+    }
+
+    fn observe_original_prefix(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
         let scene = self.scene.borrow();
         let saved = if self.immediate_writes {
             scene.concat()
@@ -3210,6 +3225,7 @@ fn installed_reader_titles_a_blank_conversation_without_waiting_for_save() -> Re
         [
             TitleSave::BeforeAnswer,
             TitleSave::LeaveAfterTitle,
+            TitleSave::SaveAfterLeaving,
             TitleSave::DuringAnswer,
             TitleSave::NoWatch,
             TitleSave::PartialInput,
@@ -3221,7 +3237,10 @@ fn installed_reader_titles_a_blank_conversation_without_waiting_for_save() -> Re
                 None,
                 Submission::Reader,
                 false,
-                timing == TitleSave::LeaveAfterTitle,
+                matches!(
+                    timing,
+                    TitleSave::LeaveAfterTitle | TitleSave::SaveAfterLeaving
+                ),
                 Some(SubmissionFailure::EarlyTitle(timing)),
                 None,
             )
@@ -3779,7 +3798,10 @@ fn check_ordinary_submissions(
             Some(SubmissionFailure::EarlyTitle(timing)) => Some(timing),
             _ => None,
         };
-        let leave_after_title = title_save == Some(TitleSave::LeaveAfterTitle);
+        let leave_after_title = matches!(
+            title_save,
+            Some(TitleSave::LeaveAfterTitle | TitleSave::SaveAfterLeaving)
+        );
         let long_answer = match failure {
             Some(SubmissionFailure::AnswerTooLong) => Some(oversized_reader_answer()),
             Some(SubmissionFailure::LegacyAnswerTooLong) => {
@@ -4446,6 +4468,7 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
+            reader_switch: leave_after_title.then(|| switch.clone()),
             saved_reader_procedure: match saved_readback {
                 Some(SavedReadback::WithUnsentDraft { .. }) => {
                     Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
@@ -4792,7 +4815,7 @@ fn check_ordinary_submissions(
                     }));
                     drop(workflow);
                 }
-                TitleSave::LeaveAfterTitle => {
+                TitleSave::LeaveAfterTitle | TitleSave::SaveAfterLeaving => {
                     result.context("the original Reader request did not finish while away")?;
                     assert_eq!(steps.get(), 2, "expected one interpretation and one answer");
                     assert_eq!(writes.as_slice(), [heading.as_str()]);
