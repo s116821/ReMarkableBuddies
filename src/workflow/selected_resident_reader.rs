@@ -148,6 +148,11 @@ pub(crate) fn run(
         feature = "development-input-diagnostics"
     ))]
     let preactivate = installation.has_installed_output();
+    #[cfg(all(
+        feature = "development-resident-bootstrap",
+        feature = "development-input-diagnostics"
+    ))]
+    let reader_at_startup = startup.config().reader_enabled();
     let mut workflow = Workflow::selected_runtime(reader.clone(), false);
     let verify_startup = || verify_acquisition(&startup, &reader, &startup_token);
     verify_startup()?;
@@ -212,6 +217,9 @@ pub(crate) fn run(
                 .unwrap()
                 .peek_regional_writer();
             match pending {
+                // Editor-only startup must not turn a queued Writer request
+                // into permission to acquire a fresh handwritten page.
+                Ok(Some(_)) if !reader_at_startup => continue,
                 Ok(Some(pin)) => {
                     let result = receive_fresh_release(
                         &mut workflow,

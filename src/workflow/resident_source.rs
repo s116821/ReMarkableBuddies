@@ -2,6 +2,12 @@
 // The researched route is deliberately disabled pending intent admission.
 #[cfg(feature = "installed-resident-output")]
 pub(in crate::workflow) mod editor;
+
+#[cfg(feature = "installed-resident-output")]
+pub(crate) fn editor_shortcut_configured() -> bool {
+    std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return")
+}
+
 #[allow(dead_code)]
 pub(super) mod original_pdf;
 #[cfg(feature = "installed-resident-output")]

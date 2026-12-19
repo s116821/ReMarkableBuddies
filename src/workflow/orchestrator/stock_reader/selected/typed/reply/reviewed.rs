@@ -20,7 +20,7 @@ impl SharedEditor<'_> {
             .and_then(|display| display.draft())
             .context("No displayed Writer draft")?;
         let expected = armed.observation();
-        let (reader, policy, token) = workflow.shared_composer(self.config_path)?;
+        let (reader, policy, token) = workflow.shared_composer(self.config_path, true)?;
         let binding = bound_page(&reader, &token, self.conversation, expected)?;
         let (opened, current) = self.checked_edit(&binding, input, armed, text)?;
         let submitted = submit_native_save(

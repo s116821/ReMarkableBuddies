@@ -43,16 +43,34 @@ impl ReaderPreferences {
         reader: &SelectedAdmission,
         started: Instant,
     ) -> Result<(Self, SelectionToken)> {
+        let binding = Self::live_binding(&store)?;
+        Self::from_binding(store, path, reader, started, binding, Self::drive)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn open_editor(
+        store: Arc<Store>,
+        path: PathBuf,
+        reader: &SelectedAdmission,
+        started: Instant,
+    ) -> Result<(Self, SelectionToken)> {
+        let binding = Self::live_binding(&store)?;
+        Self::from_editor_binding(store, path, reader, started, binding, Self::drive)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drive(store: &Store) -> Result<GoogleDrive> {
+        GoogleDrive::open(store.paths.credentials.join("drive.json"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn live_binding(store: &Store) -> Result<Binding> {
         ensure!(
             !store.ordinary_reader_family()?,
             "selected Reader requires format 5"
         );
         let current = store.sync_mode_snapshot()?;
-        let binding =
-            Binding::qualified(current.mode.as_ref().context("shared Reader mode absent")?)?;
-        Self::from_binding(store, path, reader, started, binding, |store| {
-            GoogleDrive::open(store.paths.credentials.join("drive.json"))
-        })
+        Binding::qualified(current.mode.as_ref().context("shared Reader mode absent")?)
     }
 
     pub(in crate::storage::sync::selected) fn from_binding(
@@ -62,6 +80,58 @@ impl ReaderPreferences {
         started: Instant,
         binding: Binding,
         transport: impl FnOnce(&Store) -> Result<GoogleDrive>,
+    ) -> Result<(Self, SelectionToken)> {
+        Self::admit(
+            store,
+            path,
+            reader,
+            started,
+            binding,
+            transport,
+            Config::reader_enabled,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn editor_enabled(config: &Config) -> bool {
+        config.reader_enabled() || config.admits_writer(false)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn admits_editor(&self) -> bool {
+        Self::editor_enabled(self.config())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::storage::sync::selected) fn from_editor_binding(
+        store: Arc<Store>,
+        path: PathBuf,
+        reader: &SelectedAdmission,
+        started: Instant,
+        binding: Binding,
+        transport: impl FnOnce(&Store) -> Result<GoogleDrive>,
+    ) -> Result<(Self, SelectionToken)> {
+        Self::admit(
+            store,
+            path,
+            reader,
+            started,
+            binding,
+            transport,
+            Self::editor_enabled,
+        )
+    }
+
+    // Evaluate only the resolved shared settings, with the same document and
+    // request budget as Reader. The editor does not authorize a Reader release.
+    fn admit(
+        store: Arc<Store>,
+        path: PathBuf,
+        reader: &SelectedAdmission,
+        started: Instant,
+        binding: Binding,
+        transport: impl FnOnce(&Store) -> Result<GoogleDrive>,
+        enabled: fn(&Config) -> bool,
     ) -> Result<(Self, SelectionToken)> {
         let lifetime = Duration::from_secs(420);
         let inner = RequestPreferences::from_binding_at(
@@ -74,7 +144,7 @@ impl ReaderPreferences {
         )?;
         inner.require_writer(reader)?;
         ensure!(
-            inner.effective.reader_enabled()
+            enabled(&inner.effective)
                 && inner.effective.reader.selection.as_ref() == Some(reader.scope()),
             "effective selected Reader disabled or document changed"
         );

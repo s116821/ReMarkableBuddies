@@ -135,13 +135,19 @@ impl Workflow {
     fn shared_composer(
         &self,
         config_path: &Path,
+        native_editor: bool,
     ) -> Result<(Arc<SelectedAdmission>, ReaderPreferences, SelectionToken)> {
         let reader = self
             .selected
             .as_ref()
             .context("Shared service absent")?
             .admission();
-        let (policy, token) = ReaderPreferences::open(
+        let open = if native_editor {
+            ReaderPreferences::open_editor
+        } else {
+            ReaderPreferences::open
+        };
+        let (policy, token) = open(
             reader.writer_store().clone(),
             config_path.to_owned(),
             &reader,
@@ -161,7 +167,7 @@ impl Workflow {
         baseline: &[u8],
         edited: &[u8],
     ) -> Result<SharedStockReader> {
-        let (reader, policy, token) = self.shared_composer(config_path)?;
+        let (reader, policy, token) = self.shared_composer(config_path, false)?;
         SharedStockReader::commit(
             reader,
             (policy, token),
@@ -228,7 +234,7 @@ impl Workflow {
         user: Turn,
         text: &str,
     ) -> Result<SharedStockSave> {
-        let (reader, policy, token) = self.shared_composer(config_path)?;
+        let (reader, policy, token) = self.shared_composer(config_path, false)?;
         let binding = bound_page(&reader, &token, user.conversation, observation)?;
         let submitted = submit(&reader, &policy, &binding, observation, user, text)?;
         Ok(SharedStockSave {
