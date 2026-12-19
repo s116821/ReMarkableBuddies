@@ -242,14 +242,17 @@ impl InstalledReaderSelection {
         );
         Ok(())
     }
-    fn validate_native(installation: &Installation, deadline: Instant) -> Result<()> {
+    fn check_source_mode(profile: &Profile) -> Result<()> {
         ensure!(
-            ((installation.profile.version == 3
-                && installation.profile.source_mode.as_deref() == Some("resident-source-v1"))
-                || installation.profile.development_definition()
-                || installation.profile.installed_output_definition()),
+            (profile.version == 3 && profile.source_mode.as_deref() == Some("resident-source-v1"))
+                || profile.development_definition()
+                || profile.installed_output_definition(),
             "Installed resident source mode unsupported"
         );
+        Ok(())
+    }
+    fn validate_native(installation: &Installation, deadline: Instant) -> Result<()> {
+        Self::check_source_mode(&installation.profile)?;
         Pinned::verified(
             installation.profile.layout().native_profile,
             installation.profile.native_profile_sha256,
@@ -404,6 +407,22 @@ struct Pending {
 }
 
 impl Session {
+    /// Activation hashes and retains every installation file, including the
+    /// native profile and adapter. Check those same descriptors and their
+    /// protected paths before output without rereading the entire installation.
+    pub(crate) fn check_output_selection(
+        &self,
+        selection: &InstalledReaderSelection,
+        deadline: Instant,
+    ) -> Result<()> {
+        check_deadline(deadline)?;
+        let installed = &self.pending.installation;
+        selection.require_digest(installed.digest)?;
+        InstalledReaderSelection::check_source_mode(&installed.profile)?;
+        installed.profile.check_platform()?;
+        installed.current(deadline)
+    }
+
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"

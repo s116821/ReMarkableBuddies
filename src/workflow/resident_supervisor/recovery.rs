@@ -448,10 +448,7 @@ impl Installation {
         let path = profile_path()?.context("installed recovery profile absent")?;
         let (file, profile, digest) = read_profile(path, deadline)?;
         let layout = profile.layout();
-        ensure!(
-            resident_platform_current_for(&profile.firmware, &profile.kernel, 256)?,
-            "recovery platform mismatch"
-        );
+        profile.check_platform()?;
         let mut artifacts = vec![file];
         for (path, hash) in [
             (layout.app, profile.app_sha256),
@@ -594,6 +591,14 @@ fn hex_digest(text: &str) -> [u8; 32] {
     out
 }
 impl Profile {
+    fn check_platform(&self) -> Result<()> {
+        ensure!(
+            resident_platform_current_for(&self.firmware, &self.kernel, 256)?,
+            "recovery platform mismatch"
+        );
+        Ok(())
+    }
+
     fn vendor(&self) -> CompanionIdentity {
         if self.version == 6
             && self.companion.as_deref() == Some(service::vendor::QT_EDITOR_PROFILE_ID)
