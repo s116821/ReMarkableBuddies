@@ -179,6 +179,27 @@ pub(crate) enum WriterUser<'a> {
 }
 
 impl Ledger {
+    pub(crate) fn inherits_writer_target(
+        &self,
+        turn: &Turn,
+        reference: &target::RecordRef,
+    ) -> Result<bool> {
+        let Some(envelope) = self
+            .store
+            .value(Namespace::Conversation, target::TargetUse::id(turn.id))?
+        else {
+            return Ok(false);
+        };
+        let Record::TargetUse(used) = Self::decode(&envelope)? else {
+            return Ok(false);
+        };
+        Ok(used.action == target::Action::Inherit
+            && used.turn == turn.id
+            && used.conversation == turn.conversation
+            && used.target.as_ref() == Some(reference)
+            && self.current_target_reference(turn.conversation)?.as_ref() == Some(reference))
+    }
+
     pub(crate) fn writer_preparation_current(
         &self,
         conversation: Uuid,
@@ -430,7 +451,11 @@ impl Ledger {
             let exact_source = if let Some(prior) = &selected {
                 prior.sequence < saved.sequence && turn.correction_of == Some(prior.id)
             } else {
-                source.region.is_none() && source.turn == saved.id
+                source.turn == saved.id
+                    && match &source.region {
+                        Some(region) => self.inherits_writer_target(saved, &region.target)?,
+                        None => true,
+                    }
             };
             ensure!(
                 expected == submitted_root

@@ -94,7 +94,23 @@ struct RoutedDraft {
     submission: SubmittedUser,
     history: crate::conversation::ContextView,
     preference: crate::config::PersonalizationSnapshot,
-    refine: Option<writer::SubmittedRefinement>,
+    note: writer::SubmittedNote,
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn inherited_mark(
+    page: &crate::conversation::ContextView,
+) -> Option<crate::conversation::target::RecordRef> {
+    // The bound follow-up view has already matched the submitted turn's
+    // inherited target to the original capture on this binding.
+    let [view] = page.targets.as_slice() else {
+        return None;
+    };
+    matches!(
+        view.target.candidate.understanding,
+        crate::conversation::target::Understanding::Interpreted
+    )
+    .then(|| view.reference.clone())
 }
 
 enum ReceivedReply {
@@ -553,9 +569,19 @@ impl<'a> Dispatch<'a> {
                     .map(|provider| (provider, memory_document, persisted_user.created_ms)),
                 &mut progress,
             )?;
-            Ok((answer, context, preference))
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            let mark = bound_page
+                .as_ref()
+                .filter(|_| {
+                    matches!(answer, FollowupAnswer::MarkedDraft)
+                        && self.regional_writer_settings().is_ok()
+                })
+                .and_then(inherited_mark);
+            #[cfg(not(all(target_os = "linux", feature = "installed-resident-output")))]
+            let mark: Option<crate::conversation::target::RecordRef> = None;
+            Ok((answer, context, preference, mark))
         })();
-        let (answer, history, preference) = match answer {
+        let (answer, history, preference, mark) = match answer {
             Ok(answer) => answer,
             Err(error) => {
                 let refusal = error.downcast_ref::<AnswerRefusal>();
@@ -599,44 +625,47 @@ impl<'a> Dispatch<'a> {
                 return Err(error);
             }
         };
+        use crate::conversation_feedback::{disabled_buddy_reply, MISSING_DRAFT, MISSING_MARK};
         let text = match answer {
-            FollowupAnswer::ConversationDraft | FollowupAnswer::ConversationRefinement
-                if self.admits(Mode::Writer, false) =>
-            {
-                let refine = if matches!(answer, FollowupAnswer::ConversationRefinement) {
-                    match writer::submitted_refinement(ledger, persisted_user)? {
-                        Some(draft) => Some(draft),
-                        None => {
-                            return Ok(ReceivedReply::Notice(Box::new((
-                                submission,
-                                Mode::Writer,
-                                crate::conversation_feedback::MISSING_DRAFT,
-                            ))));
+            FollowupAnswer::ConversationDraft
+            | FollowupAnswer::ConversationRefinement
+            | FollowupAnswer::MarkedDraft => {
+                let note = if self.admits(Mode::Writer, false) {
+                    match answer {
+                        FollowupAnswer::ConversationDraft => {
+                            Ok(writer::SubmittedNote::Conversation)
                         }
+                        FollowupAnswer::ConversationRefinement => {
+                            writer::submitted_refinement(ledger, persisted_user)?
+                                .map(writer::SubmittedNote::Refine)
+                                .ok_or(MISSING_DRAFT)
+                        }
+                        FollowupAnswer::MarkedDraft => mark
+                            .map(|reference| writer::SubmittedNote::Marked(Box::new(reference)))
+                            .ok_or(MISSING_MARK),
+                        _ => unreachable!(),
                     }
                 } else {
-                    None
+                    Err(disabled_buddy_reply(&Mode::Writer))
                 };
-                return Ok(ReceivedReply::Draft(Box::new(RoutedDraft {
-                    submission,
-                    history,
-                    preference,
-                    refine,
-                })));
-            }
-            FollowupAnswer::ConversationDraft | FollowupAnswer::ConversationRefinement => {
-                return Ok(ReceivedReply::Notice(Box::new((
-                    submission,
-                    Mode::Writer,
-                    crate::conversation_feedback::disabled_buddy_reply(&Mode::Writer),
-                ))));
+                return Ok(match note {
+                    Ok(note) => ReceivedReply::Draft(Box::new(RoutedDraft {
+                        submission,
+                        history,
+                        preference,
+                        note,
+                    })),
+                    Err(message) => {
+                        ReceivedReply::Notice(Box::new((submission, Mode::Writer, message)))
+                    }
+                });
             }
             FollowupAnswer::ReaderAnswer { text } if reader_enabled => text,
             FollowupAnswer::ReaderAnswer { .. } | FollowupAnswer::ReaderRequest => {
                 return Ok(ReceivedReply::Notice(Box::new((
                     submission,
                     Mode::Reader,
-                    crate::conversation_feedback::disabled_buddy_reply(&Mode::Reader),
+                    disabled_buddy_reply(&Mode::Reader),
                 ))));
             }
         };

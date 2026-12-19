@@ -410,6 +410,7 @@ pub(crate) fn refine_submitted(
             root: finalized.root().revision_id,
             head: (draft.id, finalized.draft().revision_id),
             notebook_user_revision: Some(user_revision),
+            about: None,
             text: draft.text.context("refined notebook text absent")?,
             failed: false,
         });
@@ -450,6 +451,7 @@ pub(crate) fn refine_submitted(
         root: saved.historical.applied_root_revision,
         head: (id, envelope.revision_id),
         notebook_user_revision: Some(stopped.user_revision),
+        about: None,
         text: message.into(),
         failed: true,
     })

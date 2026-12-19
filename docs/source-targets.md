@@ -58,8 +58,15 @@ retained image on the binding's original source page and sends the saved draft
 through the existing guarded Writer placement path.
 
 The lower-right hold consumes a matching queued request first. An expired,
-foreign or unresolved queued request stops the attempt. The typed on-tablet
-composer does not yet publish this request.
+foreign or unresolved queued request stops the attempt.
+
+In a local conversation, typing “Make a note from just the circled part” selects
+the mark from the earlier question. Buddy uses the saved outline and original
+page image directly. The typed request needs no additional hold and does not
+create a pending command. If Buddy cannot identify or read the selection, it
+explains that on the conversation page. A general request for a conversation
+note still uses the transcript. Shared notebooks currently show the selection
+notice for this typed request.
 
 With the queue empty, the combined preview interprets the handwritten request on
 the open source page. A reading question goes to Reader when Reader is enabled.

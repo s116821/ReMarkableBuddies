@@ -547,7 +547,7 @@ impl SharedStockReader {
             }
             Err(error) => return Err(error),
         };
-        use crate::conversation_feedback::disabled_buddy_reply;
+        use crate::conversation_feedback::{disabled_buddy_reply, MISSING_MARK};
         match answer {
             FollowupAnswer::ReaderAnswer { text } if self.policy.config().reader_enabled() => {
                 let reply = self.submitted.retain_answer(
@@ -565,6 +565,14 @@ impl SharedStockReader {
                     matches!(answer, FollowupAnswer::ConversationRefinement),
                     self.policy.config().admits_writer(false),
                 )),
+            FollowupAnswer::MarkedDraft => {
+                let message = if self.policy.config().admits_writer(false) {
+                    MISSING_MARK
+                } else {
+                    disabled_buddy_reply(&Mode::Writer)
+                };
+                Ok(Route::Notice(message))
+            }
             FollowupAnswer::ReaderAnswer { .. } | FollowupAnswer::ReaderRequest => {
                 Ok(Route::Notice(disabled_buddy_reply(&Mode::Reader)))
             }

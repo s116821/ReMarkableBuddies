@@ -579,7 +579,8 @@ struct ReceivingPreferences<'a> {
 }
 struct RegionalInput<'a> {
     proof: crate::conversation::target::RegionSource,
-    accepted: Option<&'a Turn>,
+    accepted: WriterUser<'a>,
+    history: Option<&'a crate::conversation::ContextView>,
 }
 
 enum ReceivedInput<'a> {
@@ -598,8 +599,62 @@ pub(crate) struct SubmittedReply {
     pub(crate) root: Uuid,
     pub(crate) head: (Uuid, Uuid),
     pub(crate) notebook_user_revision: Option<Uuid>,
+    pub(crate) about: Option<String>,
     pub(crate) text: String,
     pub(crate) failed: bool,
+}
+
+impl SubmittedReply {
+    pub(crate) fn notice(
+        ledger: &Ledger,
+        submission: &SubmittedUser,
+        mode: Mode,
+        text: &'static str,
+    ) -> Result<Self> {
+        submission.check_current(ledger)?;
+        let user = submission.turn();
+        let id = if crate::conversation_feedback::is_refinement_notice(text) {
+            crate::conversation_feedback::refinement_notice_id(user.exchange)
+        } else {
+            crate::conversation_feedback::disabled_reply_id(user.exchange)
+        };
+        let feedback = Turn {
+            id,
+            sequence: 0,
+            role: crate::conversation::Role::Assistant,
+            mode,
+            outcome: Outcome::Failed,
+            text: Some(text.into()),
+            ..user.clone()
+        };
+        let operation = crate::conversation_feedback::typed_reply_operation(&feedback)
+            .context("typed notice operation missing")?;
+        let saved = ledger.append(operation, submission.heads().0, feedback, vec![])?;
+        let revision = ledger.expected(Namespace::Conversation, id)?;
+        Ok(Self {
+            root: saved.historical.applied_root_revision,
+            head: (
+                id,
+                *revision.0.first().context("typed notice revision absent")?,
+            ),
+            notebook_user_revision: None,
+            about: None,
+            text: text.into(),
+            failed: true,
+        })
+    }
+}
+
+pub(crate) enum SubmittedNote {
+    Conversation,
+    Marked(Box<crate::conversation::target::RecordRef>),
+    Refine(SubmittedRefinement),
+}
+
+pub(crate) struct SubmittedSettings<'a> {
+    pub(crate) personalization: &'a PersonalizationSnapshot,
+    pub(crate) memory: Option<&'a crate::memory::LocalMemory>,
+    pub(crate) region: Option<(&'a crate::config::Config, &'a str)>,
 }
 
 #[derive(Clone, Copy)]
@@ -715,12 +770,13 @@ pub(crate) fn conversation_document(
 pub(crate) fn run_submitted(
     ledger: &Ledger,
     engine: &mut dyn LLMEngine,
-    (submitted, refine): (&SubmittedUser, Option<SubmittedRefinement>),
+    (submitted, note): (&SubmittedUser, SubmittedNote),
     history: crate::conversation::ContextView,
-    (personalization, memory): (
-        &PersonalizationSnapshot,
-        Option<&crate::memory::LocalMemory>,
-    ),
+    SubmittedSettings {
+        personalization,
+        memory,
+        region,
+    }: SubmittedSettings<'_>,
     deadline: Instant,
     canceled: &mut dyn FnMut() -> bool,
 ) -> Result<SubmittedReply> {
@@ -734,34 +790,72 @@ pub(crate) fn run_submitted(
         .text
         .clone()
         .context("Writer composer request absent")?;
-    if let Some(SubmittedRefinement::Notebook(draft)) = refine {
-        return notebook::command::refine_submitted(
-            ledger,
-            engine,
-            (submitted, draft),
-            (&history, personalization, memory),
-            (&owner, deadline),
-            canceled,
-        );
-    }
-    let request = if let Some(SubmittedRefinement::Inline(draft)) = refine {
-        Request::Refine {
+    let mut produced = None;
+    let request = match note {
+        SubmittedNote::Marked(reference) => {
+            let (config, model_profile) = region.context("Writer recognition profile missing")?;
+            let input = target::Request::GenerateTarget {
+                conversation: user.conversation,
+                operation: user.exchange,
+                expected_root: submitted.heads().0,
+                target: *reference,
+                request,
+                guidance: None,
+            };
+            let report = target::receive(
+                ledger,
+                engine,
+                &input,
+                canceled,
+                target::TargetRun {
+                    config,
+                    personalization,
+                    model_profile,
+                    owner: &owner,
+                    limits: target::StageLimits::shared(deadline),
+                    accepted: None,
+                    installed_region: None,
+                },
+                &mut produced,
+                Some((submitted, &history)),
+            );
+            if report.status == Status::Refused && report.draft.is_none() && !canceled() {
+                // No Writer turn was prepared. The original submission can still
+                // receive an explanation if its exact saved revision is current.
+                return SubmittedReply::notice(
+                    ledger,
+                    submitted,
+                    Mode::Writer,
+                    crate::conversation_feedback::MISSING_MARK,
+                );
+            }
+            return submitted_reply(ledger, user, report, produced);
+        }
+        SubmittedNote::Refine(SubmittedRefinement::Notebook(draft)) => {
+            return notebook::command::refine_submitted(
+                ledger,
+                engine,
+                (submitted, draft),
+                (&history, personalization, memory),
+                (&owner, deadline),
+                canceled,
+            );
+        }
+        SubmittedNote::Refine(SubmittedRefinement::Inline(draft)) => Request::Refine {
             conversation: user.conversation,
             operation: user.exchange,
             request,
             draft,
-        }
-    } else {
-        Request::Generate {
+        },
+        SubmittedNote::Conversation => Request::Generate {
             conversation: user.conversation,
             operation: user.exchange,
             request,
             document: conversation_document(document, &history.turns)?,
             selection: TextScope::SuppliedNotebook,
             guidance: None,
-        }
+        },
     };
-    let mut produced = None;
     let report = run_owned_source(
         ledger,
         &mut ModelStage::new(engine, deadline),
@@ -782,11 +876,20 @@ pub(crate) fn run_submitted(
             history: &history,
         }),
     );
+    submitted_reply(ledger, user, report, produced)
+}
+
+fn submitted_reply(
+    ledger: &Ledger,
+    user: &Turn,
+    report: Report,
+    produced: Option<crate::conversation::WriterSelection>,
+) -> Result<SubmittedReply> {
     let id = report
         .draft
         .context("Submitted Writer did not save a reply")?;
     if let Some(selection) = produced {
-        let draft = selection.draft_value()?;
+        let (draft, source) = selection.values()?;
         ensure!(draft.id == id, "Submitted Writer draft differs");
         return Ok(SubmittedReply {
             root: *selection
@@ -796,6 +899,7 @@ pub(crate) fn run_submitted(
                 .context("Submitted Writer root absent")?,
             head: (id, selection.draft_revision()),
             notebook_user_revision: None,
+            about: source.region.map(|region| region.about),
             text: draft.text.context("Submitted Writer draft text absent")?,
             failed: false,
         });
@@ -838,6 +942,7 @@ pub(crate) fn run_submitted(
         root: acknowledgment.applied_root_revision,
         head: (id, saved.revision_id),
         notebook_user_revision: None,
+        about: None,
         text: message.into(),
         failed: true,
     })
@@ -853,13 +958,7 @@ fn run_owned_source<E: LLMEngine>(
     received: Option<ReceivedInput<'_>>,
 ) -> Report {
     let (accepted, regional, submitted_history) = match received {
-        Some(ReceivedInput::Regional(input)) => (
-            input
-                .accepted
-                .map_or(WriterUser::Fresh, WriterUser::Regional),
-            Some(input.proof),
-            None,
-        ),
+        Some(ReceivedInput::Regional(input)) => (input.accepted, Some(input.proof), input.history),
         Some(ReceivedInput::Composer { submitted, history }) => {
             (WriterUser::Composer(submitted), None, Some(history))
         }
@@ -936,8 +1035,7 @@ fn run_owned_source<E: LLMEngine>(
                 if let Some(region) = &regional {
                     region.validate()?;
                     ensure!(
-                        region.conversation == conversation
-                            && region.turn == stage(operation, "user"),
+                        region.conversation == conversation && region.turn == user_id,
                         "regional Writer identity differs"
                     );
                     crate::conversation::WriterSource {
@@ -1151,7 +1249,7 @@ fn run_owned_source<E: LLMEngine>(
         if let Some(context) = context {
             content.0.add_text_content(&context);
         }
-        if matches!(accepted, WriterUser::Regional(_)) {
+        if source.region.is_some() {
             content.0.add_text_content("Ground the note only in source_units from the masked region. Use conversation history and preferences to understand the request and format. They do not supply facts about the selected content.");
         }
         if matches!(accepted, WriterUser::Composer(_)) {
@@ -1159,7 +1257,7 @@ fn run_owned_source<E: LLMEngine>(
                 content.0.add_text_content(
                     "Revise the selected saved draft according to the exact new request. Preserve its original source and useful provenance. Use the current conversation to interpret the request without substituting a different draft or source.",
                 );
-            } else {
+            } else if source.region.is_none() {
                 content.0.add_text_content(
                     "Use the supplied conversation history as the source for this note. Keep any distinctions between what the user said and what a prior assistant inferred. Do not invent page numbers or imply that an additional notebook page was read.",
                 );

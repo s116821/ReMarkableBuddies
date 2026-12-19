@@ -1722,18 +1722,31 @@ fn run_notebook(scenario: &Scenario, preference_enabled: bool) -> Result<usize> 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn typed_reader_uses_the_corrected_target_on_its_bound_source_page() -> Result<()> {
-    use crate::conversation::{
-        target::{geometry::Geometry, Candidate, Understanding},
-        target_source::tests::{fixture, user},
-        BindingAcquisition, BindingReceipt, ExpectedHeads, TargetChange,
+    use crate::{
+        conversation::{
+            target::{geometry::Geometry, Candidate, RecordRef, Understanding},
+            target_source::tests::{fixture, user},
+            BindingAcquisition, BindingReceipt, ExpectedHeads, TargetChange,
+        },
+        workflow::{
+            conversation_dispatch::TypedReplyDelivery,
+            exchange_history::{PageOwner, SubmittedReaderPage},
+        },
     };
+    use anyhow::Context as _;
+
+    const REQUEST: &str = "Make a note from just the circled part.";
+    const REGION_TEXT: &str = "Divide 24 by 6.";
+    const DRAFT: &str = "# Marked note\n\nDivision within the selected region.";
 
     let (_files, ledger, conversation, _) = fixture();
     let source = fixture_source(Uuid::new_v4());
     let page_image = |tone| -> Result<Vec<u8>> {
         let mut png = Cursor::new(Vec::new());
-        image::GrayImage::from_pixel(12, 20, image::Luma([tone]))
-            .write_to(&mut png, image::ImageFormat::Png)?;
+        image::GrayImage::from_fn(192, 128, |x, y| {
+            image::Luma([if x < 96 && y < 64 { tone } else { 193 }])
+        })
+        .write_to(&mut png, image::ImageFormat::Png)?;
         Ok(png.into_inner())
     };
     let (capture, _) = resident::seed(&ledger, conversation, &source, page_image(41)?)?;
@@ -1789,10 +1802,120 @@ fn typed_reader_uses_the_corrected_target_on_its_bound_source_page() -> Result<(
         };
         Ok((serde_json::from_str(&parts[1])?, images.clone()))
     };
+    let draft_from_mark = |target: Option<&RecordRef>| -> Result<()> {
+        let owner = PageOwner {
+            document: visit.document,
+            page: visit.page,
+            visit: visit.visit.clone(),
+            session: visit.session.clone(),
+        };
+        let mut page = modeled_note_page(&ledger, conversation, owner)?;
+        let history = page.state.content.exchanges.clone();
+        let current = page.observe_source()?;
+        let request = scope(&ledger, conversation, &current)?;
+        let submitted = submit_typed_question(&ledger, &request, REQUEST)?;
+        let saved_user = submitted.turn().clone();
+        let mut model = DraftModel::default();
+        model
+            .0
+            .replies
+            .push_back(r#"{"kind":"marked-draft"}"#.into());
+        if target.is_some() {
+            model.0.replies.extend([
+                json!({"pages": [{"page": 1, "status": "transcribed", "text": REGION_TEXT}]})
+                    .to_string(),
+                DRAFT.into(),
+            ]);
+        }
+        let delivery = Dispatch::local(&config, &ledger)?
+            .with_regional_writer_model("fixture".into())
+            .answer_typed_followup(&ledger, &mut model, submitted, current, &mut page);
+        match target {
+            Some(_) => assert_eq!(delivery?, TypedReplyDelivery::Confirmed),
+            None => assert!(format!("{:#}", delivery.unwrap_err())
+                .contains(crate::conversation_feedback::MISSING_MARK)),
+        }
+        assert_eq!(page.state.content.exchanges[1..], history);
+        let [question, reply] = page.state.content.exchanges[0].turns.as_slice() else {
+            anyhow::bail!("expected the submitted question and one reply");
+        };
+        assert_eq!(
+            (question.id, question.text.as_str()),
+            (saved_user.id, REQUEST)
+        );
+        let draft_id = writer::stage(saved_user.exchange, "draft");
+        let Some(target) = target else {
+            assert_eq!(reply.text, crate::conversation_feedback::MISSING_MARK);
+            assert_eq!(model.0.seen.len(), 1);
+            assert!(ledger
+                .expected(Namespace::Conversation, draft_id)?
+                .0
+                .is_empty());
+            return Ok(());
+        };
+        assert_eq!(reply.id, draft_id);
+        assert!(reply.text.contains("About: 24 / 6"));
+        assert!(reply.text.contains("Division within the selected region."));
+        let [_, (_, normalization_images), (parts, writer_images)] = model.0.seen.as_slice() else {
+            anyhow::bail!("expected one routing, one normalization and one Writer request");
+        };
+        let [masked] = normalization_images.as_slice() else {
+            anyhow::bail!("normalization should receive only the masked source");
+        };
+        let masked = image::load_from_memory(&STANDARD.decode(masked)?)?.to_luma8();
+        assert_eq!(masked.dimensions(), (192, 128));
+        assert_eq!(masked.get_pixel(32, 32).0, [41]);
+        assert_eq!(masked.get_pixel(150, 32).0, [255]);
+        assert!(writer_images.is_empty());
+        let payload: Value = serde_json::from_str(parts.last().context("Writer payload absent")?)?;
+        assert_eq!(payload["request"], REQUEST);
+        assert_eq!(
+            payload["source_units"]
+                .as_array()
+                .context("Writer source units absent")?
+                .len(),
+            1
+        );
+        assert_eq!(payload["source_units"][0]["text"], REGION_TEXT);
+
+        let records = ledger.inspect(conversation, false)?;
+        let turns: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn) if turn.exchange == saved_user.exchange => Some(turn),
+                _ => None,
+            })
+            .collect();
+        let [question, draft] = turns.as_slice() else {
+            anyhow::bail!("the scoped draft must reuse the submitted exchange");
+        };
+        assert_eq!(
+            (question.id, question.sequence),
+            (saved_user.id, saved_user.sequence)
+        );
+        assert_eq!(question.text.as_deref(), Some(REQUEST));
+        assert_eq!(question.mode, Mode::Writer);
+        assert_eq!((draft.id, &draft.outcome), (draft_id, &Outcome::Generated));
+        let [source_id] = draft.sources.as_slice() else {
+            anyhow::bail!("scoped draft must have one source");
+        };
+        let regional = records
+            .iter()
+            .find_map(|record| match record {
+                Record::RegionSource(region) if region.id == *source_id => Some(region),
+                _ => None,
+            })
+            .context("scoped draft did not retain a regional source")?;
+        assert_eq!((&regional.target, regional.turn), (target, saved_user.id));
+        assert_eq!(regional.original.sha256, capture.original_png.sha256);
+        Ok(())
+    };
+
     // The fixture's earlier target belongs to another page in this conversation.
     let (before, attached) = ask()?;
     assert!(before.get("targets").is_none());
     assert!(!attached.is_empty());
+    draft_from_mark(None)?;
 
     let candidate = Candidate {
         subject: "24 / 8".into(),
@@ -1839,6 +1962,7 @@ fn typed_reader_uses_the_corrected_target_on_its_bound_source_page() -> Result<(
     assert_eq!(followup["target_uses"][0]["action"], "inherit");
     assert!(followup["target_uses"][0]["about"].is_null());
     assert_eq!(images, attached);
+    draft_from_mark(Some(&corrected))?;
     Ok(())
 }
 
