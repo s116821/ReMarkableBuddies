@@ -335,6 +335,40 @@ impl Selected {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn handwritten_return(
+        &self,
+        binding: &crate::conversation::SelectedBindingCandidate,
+        saved: &crate::conversation::SourceObservation,
+        question: &str,
+        answer: &str,
+    ) -> Result<crate::workflow::orchestrator::stock_reader::revisit::SharedReturn> {
+        let (policy, _) = self.first_output_admission()?;
+        let generated = self
+            .generation
+            .as_ref()
+            .and_then(|generation| generation.acknowledged.as_ref())
+            .context("selected Reader generation absent")?;
+        anyhow::ensure!(
+            generated.user.text.as_deref() == Some(question),
+            "Saved question differs from the generated Reader exchange"
+        );
+        Ok(
+            crate::workflow::orchestrator::stock_reader::revisit::SharedReturn::new(
+                policy,
+                binding,
+                &self.token,
+                generated,
+                &saved.visit,
+                saved
+                    .content_revision
+                    .as_deref()
+                    .context("Missing saved Reader question revision")?,
+                Some(answer),
+            ),
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(in crate::workflow) fn start_first_output<'a>(
         &'a self,
         binding: &crate::conversation::SelectedBindingCandidate,

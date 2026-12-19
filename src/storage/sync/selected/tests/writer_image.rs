@@ -1875,6 +1875,7 @@ enum FirstRecognitionTiming {
     RemoveDestination,
     ReturnToSource,
     SwitchNotebook,
+    SwitchNotebookDuringAnswer,
     LeaveEditor,
 }
 
@@ -1886,8 +1887,13 @@ impl FirstRecognitionTiming {
             Self::RemoveDestination
                 | Self::ReturnToSource
                 | Self::SwitchNotebook
+                | Self::SwitchNotebookDuringAnswer
                 | Self::LeaveEditor
         )
+    }
+
+    fn action_call(self) -> usize {
+        usize::from(self == Self::SwitchNotebookDuringAnswer)
     }
 }
 
@@ -1933,7 +1939,13 @@ fn installed_selected_first_reader_retains_the_reply_after_returning_to_source()
 #[test]
 fn installed_selected_first_reader_retains_the_reply_after_switching_during_recognition(
 ) -> Result<()> {
-    check_installed_selected_first_page(Some(FirstRecognitionTiming::SwitchNotebook), false, false)
+    for timing in [
+        FirstRecognitionTiming::SwitchNotebook,
+        FirstRecognitionTiming::SwitchNotebookDuringAnswer,
+    ] {
+        check_installed_selected_first_page(Some(timing), false, false)?;
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2044,9 +2056,9 @@ fn check_installed_selected_first_page_using(
                 if let Some(output) = &self.first_question_output {
                     let writes = output.borrow();
                     if call == 0
-                        || self
-                            .recognition_timing
-                            .is_some_and(|(timing, _)| timing.leaves_foreground())
+                        || self.recognition_timing.is_some_and(|(timing, _)| {
+                            timing.leaves_foreground() && timing.action_call() < call
+                        })
                     {
                         assert!(writes.is_empty());
                     } else {
@@ -2108,6 +2120,8 @@ fn check_installed_selected_first_page_using(
                         Instant::now() < acquisition,
                         "first handoff was already late"
                     );
+                }
+                if call == timing.action_call() {
                     match timing {
                         FirstRecognitionTiming::ReturnToSource => {
                             std::fs::write(
@@ -2133,7 +2147,8 @@ fn check_installed_selected_first_page_using(
                                 serde_json::to_vec(&(document, [target], false))?,
                             )?;
                         }
-                        FirstRecognitionTiming::SwitchNotebook => {
+                        FirstRecognitionTiming::SwitchNotebook
+                        | FirstRecognitionTiming::SwitchNotebookDuringAnswer => {
                             std::fs::write(
                                 self.observation.with_file_name("source-switch"),
                                 serde_json::to_vec(&[Uuid::new_v4(), Uuid::new_v4()])?,
@@ -2629,8 +2644,14 @@ fn check_installed_selected_first_page_using(
             })
             .collect::<Vec<_>>();
         if timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
-            assert!(visible.borrow().is_empty());
-            assert!(saved.borrow().is_empty());
+            if timing == Some(FirstRecognitionTiming::SwitchNotebookDuringAnswer) {
+                let question = ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n"];
+                assert_eq!(visible.borrow().as_slice(), question);
+                assert_eq!(saved.borrow().as_slice(), question);
+            } else {
+                assert!(visible.borrow().is_empty());
+                assert!(saved.borrow().is_empty());
+            }
             let [user, answer] = turns.as_slice() else {
                 panic!("expected exactly one exchange in the original notebook");
             };

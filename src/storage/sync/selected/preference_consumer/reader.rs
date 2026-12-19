@@ -274,6 +274,11 @@ impl ReaderPreferences {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn config_path(&self) -> &std::path::Path {
+        &self.inner.capture.path
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn saved_config_revision(&self) -> crate::config::SavedRevision {
         let capture = &self.inner.capture;
         crate::config::SavedRevision::from_observed_digest(
