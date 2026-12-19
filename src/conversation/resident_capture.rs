@@ -338,6 +338,45 @@ pub struct PreparedResidentCapture {
 pub(crate) struct ResidentImageProof(ResidentCaptureHistory);
 
 impl ResidentImageProof {
+    /// Only the interpretation just committed by this request may advance
+    /// the proof. It can add a target and subject, never change the pixels.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn interpreted(&self, published: &[Envelope]) -> Result<Option<Box<Self>>> {
+        let Some(source) = published
+            .iter()
+            .find(|record| record.namespace == Namespace::Source && record.record_id == self.0.id)
+        else {
+            return Ok(None);
+        };
+        let Record::ResidentCapture(capture) = Ledger::decode(source)? else {
+            bail!("interpreted Reader capture changed kind");
+        };
+        capture.validate()?;
+        let mut expected = self.0.clone();
+        expected.schema = capture.schema;
+        expected.reader_target = capture.reader_target;
+        expected.reader_subject = capture.reader_subject.clone();
+        ensure!(
+            self.0.reader_target.is_none()
+                && capture.reader_target.is_some()
+                && expected == *capture,
+            "interpreted Reader capture changed its image recipe"
+        );
+        Ok(Some(Box::new(Self(expected))))
+    }
+
+    pub(super) fn read_for(
+        &self,
+        ledger: &Ledger,
+        capture: &ResidentCaptureHistory,
+    ) -> Result<PreparedResidentCapture> {
+        ensure!(
+            &self.0 == capture,
+            "resident image proof does not match target"
+        );
+        ledger.read_verified_resident_recipe(capture)
+    }
+
     /// Only the capture prepared for this request can skip rebuilding the
     /// overview and strips. Reread the linked objects and check their hashes.
     pub(super) fn original_for(
@@ -345,11 +384,7 @@ impl ResidentImageProof {
         ledger: &Ledger,
         capture: &ResidentCaptureHistory,
     ) -> Result<Vec<u8>> {
-        ensure!(
-            &self.0 == capture,
-            "resident image proof does not match target"
-        );
-        Ok(ledger.read_verified_resident_recipe(capture)?.original_png)
+        Ok(self.read_for(ledger, capture)?.original_png)
     }
 }
 

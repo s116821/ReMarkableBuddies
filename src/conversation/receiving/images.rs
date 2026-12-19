@@ -1,6 +1,6 @@
 //! Model-facing historical derivatives. Acquisition parents remain provenance.
 use crate::{
-    conversation::{ContextView, Ledger, Record},
+    conversation::{resident_capture::ResidentImageProof, ContextView, Ledger, Record},
     storage::{Media, ObjectRef, Uuid},
 };
 use anyhow::{ensure, Context, Result};
@@ -50,6 +50,7 @@ pub(crate) fn resolve_followup(
     context: &ContextView,
     request: &crate::conversation::Turn,
     source: Option<&Record>,
+    proof: Option<&ResidentImageProof>,
 ) -> Result<Images> {
     let mut view = context.clone();
     let mut request = request.clone();
@@ -73,12 +74,24 @@ pub(crate) fn resolve_followup(
         }
     }
     view.turns.push(request);
-    resolve(ledger, &view)
+    resolve_inner(
+        &view,
+        |reference| ledger.store().read_object(reference),
+        proof.map(|p| (ledger, p)),
+    )
 }
 
 pub(crate) fn resolve_with(
     context: &ContextView,
+    read: impl FnMut(&ObjectRef) -> Result<Vec<u8>>,
+) -> Result<Images> {
+    resolve_inner(context, read, None)
+}
+
+fn resolve_inner(
+    context: &ContextView,
     mut read: impl FnMut(&ObjectRef) -> Result<Vec<u8>>,
+    current: Option<(&Ledger, &ResidentImageProof)>,
 ) -> Result<Images> {
     ensure!(
         context.missing_media.is_empty(),
@@ -313,12 +326,16 @@ pub(crate) fn resolve_with(
     // proof work even when the final provider attachments deduplicate.
     let mut verified_resident = BTreeMap::new();
     for capture in resident_proofs {
-        let verified = Ledger::resident_images_from_evidence(capture.clone(), |media| {
-            read(&ObjectRef {
-                sha256: media.sha256.clone(),
-                bytes: media.bytes,
-            })
-        })?;
+        let verified = if let Some((ledger, proof)) = current {
+            proof.read_for(ledger, capture)?
+        } else {
+            Ledger::resident_images_from_evidence(capture.clone(), |media| {
+                read(&ObjectRef {
+                    sha256: media.sha256.clone(),
+                    bytes: media.bytes,
+                })
+            })?
+        };
         for (image, bytes) in capture.images.iter().zip(verified.images) {
             verified_resident
                 .entry(image.media.sha256.clone())

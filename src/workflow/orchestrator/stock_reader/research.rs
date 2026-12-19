@@ -79,7 +79,7 @@ pub(super) fn answer_selected(
     let images = FollowupAttachments::acquire(
         ledger,
         &context,
-        true,
+        &answer::AnswerImages::Original(None),
         Some(KEYBOARD_MAX_CHARACTERS - format_answer_after_question("").len()),
     )?;
     let input = memory
@@ -226,7 +226,7 @@ pub(crate) fn answer(
         directive: ResearchDirective::UsePolicy,
         search: Some(OrdinarySearch::for_installed_page()),
         deadline,
-        original_image_only: true,
+        images: answer::AnswerImages::Original(None),
         display_answer_space: Some(
             KEYBOARD_MAX_CHARACTERS - format_answer_after_question("").len(),
         ),

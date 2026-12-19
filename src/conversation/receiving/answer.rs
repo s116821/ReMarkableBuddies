@@ -501,6 +501,11 @@ pub(crate) fn answer_followup_guarded(
     )
 }
 
+pub(crate) enum AnswerImages {
+    History,
+    Original(Option<Box<crate::conversation::resident_capture::ResidentImageProof>>),
+}
+
 pub(crate) struct FollowupAttachments {
     descriptor: String,
     images: Vec<String>,
@@ -511,20 +516,20 @@ impl FollowupAttachments {
     pub(crate) fn acquire(
         ledger: &crate::conversation::Ledger,
         context: &super::FrozenRequestContext,
-        original_only: bool,
+        scope: &AnswerImages,
         display_answer_space: Option<usize>,
     ) -> Result<Self> {
         let original = context.source().source_record();
         let original_view = crate::conversation::ContextView::default();
         let mut request;
-        let (view, request) = if original_only {
+        let (view, request, proof) = if let AnswerImages::Original(proof) = scope {
             request = context.request().clone();
             request.sources.clear();
-            (&original_view, &request)
+            (&original_view, &request, proof.as_deref())
         } else {
-            (context.media_view()?, context.request())
+            (context.media_view()?, context.request(), None)
         };
-        let images = super::images::resolve_followup(ledger, view, request, original)?;
+        let images = super::images::resolve_followup(ledger, view, request, original, proof)?;
         let descriptor = super::encoded(
             &serde_json::json!({
                 "historical_images": images.associations,
