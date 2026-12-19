@@ -3525,7 +3525,10 @@ LastOpen=@ByteArray({document})
             };
             let mut active = baseline();
             let draft = "  Existing question  ";
-            let edited = staged_question_scene(&format!("{title}{draft}"));
+            let with_draft = |input: &str| {
+                staged_question_scene(&title.replacen("\n\n", &format!("\n{input}\n"), 1))
+            };
+            let edited = with_draft(draft);
             let expected = typed::stock_observation(&selection, digest(&edited))?;
             let operation = Uuid::new_v4();
             let read_edit = || Ok((selection.clone(), edited.clone()));
@@ -3599,7 +3602,7 @@ LastOpen=@ByteArray({document})
                 |record| matches!(record, Record::Turn(previous) if previous.id == question.id && previous.text == question.text)
             ));
             // Even an editor acknowledgement is insufficient if the text remains.
-            let second = staged_question_scene(&format!("{title}Another question"));
+            let second = with_draft("Another question");
             let expected = typed::stock_observation(&selection, digest(&second))?;
             let read_edit = || Ok((selection.clone(), second.clone()));
             let failed = StockTypedBaseline::submit(
@@ -4141,7 +4144,7 @@ ANSWER: Deferred"#;
                 let edited = if notice {
                     prefix.clone()
                 } else {
-                    prefix.replacen("\n\n", "\n\ndouble that", 1)
+                    prefix.replacen("\n\n", "\ndouble that\n", 1)
                 };
                 let full = staged_question_scene(&format!("{edited}\nA: {shown}\n"));
                 if notice {

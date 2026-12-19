@@ -99,7 +99,9 @@ impl StockTypedBaseline {
                 page: u32::try_from(index + 1)?,
             },
             original: question.text.clone(),
-            span: u16::try_from(start)?..u16::try_from(end)?,
+            // The editor counts bytes from the end of the draft. Its
+            // suffix includes the newline just before the exchange.
+            span: u16::try_from(start + 1)?..u16::try_from(end + 1)?,
         })
     }
 }

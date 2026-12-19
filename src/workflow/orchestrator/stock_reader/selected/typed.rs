@@ -50,11 +50,8 @@ impl SharedStockReader {
         let binding = bound_page(&reader, &token, conversation, observation)?;
         let previous = native_text::read(baseline)?;
         history_heading_steps(&previous)?;
-        let text =
-            crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
-                &previous,
-                &native_text::read(edited)?,
-            )?;
+        let text = crate::workflow::resident_output::development::saved_reader::TopInsertion::Draft
+            .read(&previous, &native_text::read(edited)?)?;
         let mut user = turn(
             conversation,
             operation,
@@ -365,7 +362,7 @@ impl SharedStockReader {
         let workflow = Workflow::selected_owned_reader_fixture(reader.clone());
         let baseline = staged_question_scene(saved);
         let insert = |exchange: &str| saved.replacen("\n\n", &format!("\n\n{exchange}"), 1);
-        let edited = staged_question_scene(&insert(prompt));
+        let edited = staged_question_scene(&saved.replacen("\n\n", &format!("\n{prompt}\n"), 1));
         let mut observation = SourceObservation {
             document: receipt.observed_document,
             page: receipt.observed_page,

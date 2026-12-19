@@ -373,7 +373,7 @@ impl SharedEditor<'_> {
         text: &str,
     ) -> Result<(Selection, SourceObservation)> {
         use crate::workflow::resident_output::development::saved_reader::{
-            draft_scene, stock_typed_insertion,
+            draft_scene, TopInsertion,
         };
 
         let expected = armed.observation();
@@ -404,7 +404,7 @@ impl SharedEditor<'_> {
         }
         let page = native_text::read(&current_scene)?;
         if page != armed.page {
-            let edited = stock_typed_insertion(&armed.page, &page)?;
+            let edited = TopInsertion::Draft.read(&armed.page, &page)?;
             ensure!(
                 edited == text,
                 "Shared Reader scene differs from the submitted draft"
@@ -636,7 +636,7 @@ impl SharedStockReader {
         assert!(matches!(saved.delivery?, TypedReplyDelivery::Confirmed));
         let armed = saved.next.context("Notice did not arm another edit")?;
         assert_eq!(
-            armed.draft_boundary()?.1,
+            armed.history_boundary()?.1,
             format_exchange(question, message)
         );
         Ok((
