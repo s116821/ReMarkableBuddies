@@ -2976,9 +2976,7 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         use crate::{
             conversation::INSTALLED_SUBMITTED_READBACK,
             device::native_text,
-            workflow::resident_output::{
-                development::saved_reader::project_reply_baseline, ReaderReplySave,
-            },
+            workflow::resident_output::{development::saved_reader::TopInsertion, ReaderReplySave},
         };
 
         if self.evidence_procedure != INSTALLED_SUBMITTED_READBACK {
@@ -2993,7 +2991,7 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         };
         let bytes = staged_question_scene(saved);
         let mut baseline = native_text::read(&bytes)?;
-        project_reply_baseline(
+        TopInsertion::Draft.project(
             &mut baseline,
             self.previous.chars().count() + expected.chars().count(),
         )?;
@@ -5423,7 +5421,7 @@ fn check_ordinary_submissions(
                 assert_eq!(written.borrow().as_slice(), &[heading.as_str()]);
                 let scene = scene.as_ref().context("blank title save fixture missing")?;
                 assert!(scene.borrow().is_empty());
-                let saved = format!("{heading}{FIRST_DRAFT}");
+                let saved = heading.replacen("\n\n", &format!("\n{FIRST_DRAFT}\n"), 1);
                 let bytes = staged_question_scene(&saved);
                 let root_before = ledger.expected(Namespace::Conversation, conversation)?;
 
@@ -6146,9 +6144,10 @@ fn check_ordinary_submissions(
                         let partial = body
                             .strip_suffix("Four.\n")
                             .context("fixture reply omitted its answer")?;
+                        let title = crate::conversation_layout::CONVERSATION_TITLE;
                         scene
                             .borrow_mut()
-                            .push(format!("{heading}{UNSENT_READER_DRAFT}{partial}Fo"));
+                            .push(format!("{title}\n{UNSENT_READER_DRAFT}\n{partial}Fo"));
                         workflow
                             .resident_source
                             .as_mut()
@@ -6162,7 +6161,7 @@ fn check_ordinary_submissions(
                             .is_some());
                         scene
                             .borrow_mut()
-                            .push(format!("{heading}{UNSENT_READER_DRAFT}{body}"));
+                            .push(format!("{title}\n{UNSENT_READER_DRAFT}\n{body}"));
                     }
                     SavedReadback::Edited => {
                         let saved = if reuse {
@@ -6295,6 +6294,11 @@ fn check_ordinary_submissions(
                     visit.document.to_string()
                 );
                 assert_eq!(binding.page.page.to_string(), visit.page.to_string());
+                assert_eq!(
+                    binding.before,
+                    format!("{}\n", crate::conversation_layout::CONVERSATION_TITLE)
+                );
+                assert!(binding.after.starts_with('\n'));
                 assert_eq!(binding.before + &binding.after, written.borrow().concat());
                 assert_eq!(resumed.observation(), &visit);
                 assert_eq!(
@@ -6507,8 +6511,8 @@ fn check_blank_first_submit(
         visit.document.to_string()
     );
     assert_eq!(binding.page.page.to_string(), visit.page.to_string());
-    assert_eq!(binding.before, heading);
-    assert!(binding.after.is_empty());
+    assert_eq!(binding.before, heading.strip_suffix('\n').unwrap());
+    assert_eq!(binding.after, "\n");
     let (source, recovered) = baseline
         .clone()
         .saved_draft(&scene)?

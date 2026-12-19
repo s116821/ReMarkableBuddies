@@ -2628,7 +2628,7 @@ pub(in crate::workflow) mod saved_reader {
             SavedText::Exact(text) => text,
             SavedText::SubmittedReply(text) => {
                 let complete = previous.map_or(0, scene_characters) + text.chars().count();
-                project_reply_baseline(&mut saved, complete)?;
+                TopInsertion::Draft.project(&mut saved, complete)?;
                 text
             }
         };
@@ -2647,38 +2647,62 @@ pub(in crate::workflow) mod saved_reader {
             .saturating_sub(1)
     }
 
-    // The sole possible extra span starts immediately below the heading. Remove
-    // it only from the in-memory comparison, then require the entire original
-    // exchange, history, layout and ink to match. Keep the real file digest.
-    pub(in crate::workflow) fn project_reply_baseline(
-        saved: &mut NativeText,
-        complete: usize,
-    ) -> Result<()> {
-        let mut extra = scene_characters(saved).saturating_sub(complete);
-        if extra == 0 {
-            return Ok(());
-        }
-        let [title, spacer, body @ ..] = saved.paragraphs.as_mut_slice() else {
-            anyhow::bail!("Saved reply heading absent");
-        };
-        ensure!(
-            title
-                .characters
-                .iter()
-                .map(|c| c.value)
-                .eq(crate::conversation_layout::CONVERSATION_TITLE.chars())
-                && spacer.characters.is_empty(),
-            "Saved reply heading changed"
-        );
-        for (lines, paragraph) in body.iter_mut().enumerate() {
-            if extra <= paragraph.characters.len() {
-                paragraph.characters.drain(..extra);
-                saved.paragraphs.drain(2..2 + lines);
+    // Number of paragraphs before the insertion. Drafts occupy the blank
+    // line under the title. Rendered exchanges start on the following line.
+    #[derive(Clone, Copy)]
+    pub(in crate::workflow) enum TopInsertion {
+        Draft = 1,
+        Exchange = 2,
+    }
+
+    impl TopInsertion {
+        // Project only in memory. Callers compare the full original scene or
+        // its fingerprint, retaining the actual file digest.
+        pub(in crate::workflow) fn project(
+            self,
+            saved: &mut NativeText,
+            complete: usize,
+        ) -> Result<()> {
+            let mut extra = scene_characters(saved).saturating_sub(complete);
+            if extra == 0 {
                 return Ok(());
             }
-            extra -= paragraph.characters.len() + 1;
+            let [title, spacer, _, ..] = saved.paragraphs.as_slice() else {
+                anyhow::bail!("Saved reply heading absent");
+            };
+            ensure!(
+                title
+                    .characters
+                    .iter()
+                    .map(|c| c.value)
+                    .eq(crate::conversation_layout::CONVERSATION_TITLE.chars())
+                    && (matches!(self, Self::Draft) || spacer.characters.is_empty()),
+                "Saved reply heading changed"
+            );
+            let start = self as usize;
+            for (lines, paragraph) in saved.paragraphs[start..].iter_mut().enumerate() {
+                if extra <= paragraph.characters.len() {
+                    paragraph.characters.drain(..extra);
+                    saved.paragraphs.drain(start..start + lines);
+                    return Ok(());
+                }
+                extra -= paragraph.characters.len() + 1;
+            }
+            anyhow::bail!("Saved reply has no conversation body")
         }
-        anyhow::bail!("Saved reply has no conversation body")
+
+        pub(in crate::workflow) fn read(
+            self,
+            previous: &NativeText,
+            saved: &NativeText,
+        ) -> Result<String> {
+            let text = saved.text();
+            Ok(
+                reader_insertion(previous, saved, &text, None, true, self as usize)?
+                    .context("Saved stock insertion absent")?
+                    .to_owned(),
+            )
+        }
     }
 
     // Compare the complete saved page with its pre-render state. A matching
@@ -2690,18 +2714,6 @@ pub(in crate::workflow) mod saved_reader {
         expected: &str,
     ) -> Result<bool> {
         matches_reader_save(previous, saved, expected, false, 2)
-    }
-
-    /// Recover the exact top insertion from an independently established baseline.
-    /// A matching scene comparison does not establish Submit or editor custody.
-    pub(in crate::workflow) fn stock_typed_insertion(
-        previous: &NativeText,
-        saved: &NativeText,
-    ) -> Result<String> {
-        let text = saved.text();
-        Ok(reader_insertion(previous, saved, &text, None, true, 2)?
-            .context("Saved stock typed insertion absent")?
-            .to_owned())
     }
 
     fn matches_reader_save(
@@ -2737,9 +2749,10 @@ pub(in crate::workflow) mod saved_reader {
     ) -> Result<Option<&'a str>> {
         let before = previous.text();
         let (_, mut history) = before
-            .split_once("\n\n")
-            .context("Reader save title absent")?;
-        for _ in 2..before_paragraphs {
+            .split_once('\n')
+            .filter(|(_, rest)| rest.starts_with('\n'))
+            .context("Reader save title or input line absent")?;
+        for _ in 1..before_paragraphs {
             history = history
                 .split_once('\n')
                 .context("Saved question paragraph missing")?
@@ -2783,8 +2796,8 @@ pub(in crate::workflow) mod saved_reader {
         let old_formatting_preserved = if added.ends_with('\n') {
             saved.paragraphs.ends_with(older_paragraphs)
         } else if allow_mid_paragraph {
-            // The editor can save after a single key. The first historical
-            // paragraph then shares its start with the newly inserted text.
+            // A partial save can share its last line with the original
+            // input line or the first line of the previous exchange.
             saved
                 .paragraphs
                 .len()

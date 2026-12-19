@@ -2,9 +2,7 @@
 use super::*;
 use crate::{
     storage::files,
-    workflow::resident_output::development::saved_reader::{
-        project_reply_baseline, scene_characters,
-    },
+    workflow::resident_output::development::saved_reader::{scene_characters, TopInsertion},
 };
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
@@ -195,7 +193,7 @@ pub(super) fn project_history<'a>(
             page.text() == format!("{}{}{}", span.before, span.text, span.after),
             "History exchange changed"
         );
-        project_reply_baseline(page.to_mut(), shorter.chars().count())?;
+        TopInsertion::Exchange.project(page.to_mut(), shorter.chars().count())?;
     }
     ensure!(page.text() == shorter, "History surroundings changed");
     Ok(page)
@@ -502,7 +500,10 @@ impl StockTypedBaseline {
             return Ok(None);
         };
         let mut page = native_text::read(scene)?;
-        if project_reply_baseline(&mut page, boundary.characters).is_err() {
+        if TopInsertion::Draft
+            .project(&mut page, boundary.characters)
+            .is_err()
+        {
             return Ok(None);
         }
         let retained_draft = if boundary.retained.is_none()

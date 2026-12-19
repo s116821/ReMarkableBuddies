@@ -210,8 +210,7 @@ impl super::ReaderSave {
             return None;
         }
         let page = self.first_page.take()?;
-        let before = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
-        let after = self.expected.strip_prefix(&before)?.to_owned();
+        let (before, after) = StockTypedBaseline::composer_boundary(&self.expected)?;
         Some(draft_binding(page, before, after))
     }
 }

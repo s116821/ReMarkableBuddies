@@ -152,7 +152,7 @@ pub(in crate::workflow) fn presented(
             && record.revision_id == answer.revision,
         "The current answer differs from the original presentation"
     );
-    let (header, body) = saved.draft_boundary()?;
+    let (header, body) = saved.history_boundary()?;
     let handwritten = question.id != crate::writer::stage(pair.id, "composer-user");
     let (_, remainder, _) = revisit::question_boundary(&saved.page, &question.text, handwritten)?;
     let displayed = if handwritten {

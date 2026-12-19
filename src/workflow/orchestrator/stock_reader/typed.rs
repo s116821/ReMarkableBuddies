@@ -11,7 +11,7 @@ use crate::{
             Content, Edit, EditAction, Effect, PageBackend, PageOwner, PageState,
             PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
         },
-        resident_output::development::saved_reader::draft_scene,
+        resident_output::development::saved_reader::{draft_scene, TopInsertion},
         resident_output::{format_question, ReaderAbout},
         resident_source::editor::EditorReply,
     },
@@ -104,6 +104,19 @@ impl StockTypedBaseline {
     }
 
     pub(in crate::workflow) fn draft_boundary(&self) -> Result<(String, String)> {
+        history_heading_steps(&self.page)?;
+        Self::composer_boundary(&self.page.text()).context("Saved composer absent")
+    }
+
+    pub(in crate::workflow) fn composer_boundary(text: &str) -> Option<(String, String)> {
+        let before = format!("{}\n", crate::conversation_layout::CONVERSATION_TITLE);
+        let after = text
+            .strip_prefix(&before)
+            .filter(|rest| rest.starts_with('\n'))?;
+        Some((before, after.to_owned()))
+    }
+
+    pub(super) fn history_boundary(&self) -> Result<(String, String)> {
         history_heading_steps(&self.page)?;
         let text = self.page.text();
         let (_, after) = text.split_once("\n\n").context("Saved heading absent")?;
@@ -198,11 +211,7 @@ impl StockTypedBaseline {
         }
         // The first observed save can already include the next draft. Compare
         // the actual edit with the verified conversation even at that revision.
-        let text =
-            crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
-                &self.page,
-                &native_text::read(scene)?,
-            )?;
+        let text = TopInsertion::Draft.read(&self.page, &native_text::read(scene)?)?;
         if self.already_retained(&text) {
             return Ok(None);
         }
@@ -356,9 +365,7 @@ impl Workflow {
             }
             // A saved copy of this draft can precede the clear save.
             ensure!(
-                crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
-                    previous, &page,
-                )? == text,
+                TopInsertion::Draft.read(previous, &page)? == text,
                 "Editor changed more than the submitted draft"
             );
             watch
@@ -1235,9 +1242,7 @@ fn confirm_started_prefix(
     emitted: &str,
 ) -> Result<()> {
     ensure!(
-        crate::workflow::resident_output::development::saved_reader::stock_typed_insertion(
-            previous, saved,
-        )? == emitted,
+        TopInsertion::Exchange.read(previous, saved)? == emitted,
         "Typed stock prefix changed"
     );
     Ok(())
@@ -1441,7 +1446,7 @@ mod tests {
 
     #[test]
     fn stock_typed_insertion_keeps_exact_new_text_and_rejects_other_edits() -> Result<()> {
-        use crate::workflow::resident_output::development::saved_reader::stock_typed_insertion;
+        use super::TopInsertion::Draft;
 
         let previous = native_text::read(include_bytes!(
             "../../../../tests/fixtures/native-history/ink-before.rm"
@@ -1449,7 +1454,7 @@ mod tests {
         let appended = native_text::read(include_bytes!(
             "../../../../tests/fixtures/native-history/ink-applied.rm"
         ))?;
-        assert!(stock_typed_insertion(&previous, &appended).is_err());
+        assert!(Draft.read(&previous, &appended).is_err());
 
         let text = "  déjà vu  ";
         let characters = || {
@@ -1459,22 +1464,24 @@ mod tests {
                 italic: false,
             })
         };
+        let mut history_edit = previous.clone();
+        history_edit.paragraphs[2]
+            .characters
+            .splice(0..0, characters());
+        assert!(Draft.read(&previous, &history_edit).is_err());
         let mut inline = previous.clone();
-        inline.paragraphs[2].characters.splice(0..0, characters());
-        assert_eq!(stock_typed_insertion(&previous, &inline)?, text);
+        inline.paragraphs[1].characters.splice(0..0, characters());
+        assert_eq!(Draft.read(&previous, &inline)?, text);
 
         let mut separated = previous.clone();
         separated.paragraphs.insert(
-            2,
+            1,
             native_text::Paragraph {
                 style: 0,
                 characters: characters().collect(),
             },
         );
-        assert_eq!(
-            stock_typed_insertion(&previous, &separated)?,
-            format!("{text}\n")
-        );
+        assert_eq!(Draft.read(&previous, &separated)?, format!("{text}\n"));
 
         let mut stale = inline.clone();
         let old_character = stale.paragraphs[3..]
@@ -1483,9 +1490,9 @@ mod tests {
             .next()
             .context("prior text absent")?;
         old_character.value = if old_character.value == '!' { '?' } else { '!' };
-        assert!(stock_typed_insertion(&previous, &stale).is_err());
+        assert!(Draft.read(&previous, &stale).is_err());
         inline.root_layout.push(0);
-        assert!(stock_typed_insertion(&previous, &inline).is_err());
+        assert!(Draft.read(&previous, &inline).is_err());
         Ok(())
     }
 

@@ -159,7 +159,7 @@ fn confirmed_title_and_visible_notice_accept_only_the_next_top_edit() -> Result<
                 .draft(binding, &baseline.observation, &scene)?
                 .is_none());
             let draft = "  Explain this\n\n";
-            let edited = staged_question_scene(&format!("{title}\n\n{draft}{history}"));
+            let edited = staged_question_scene(&format!("{title}\n{draft}\n{history}"));
             let current = stock_observation(target.opened, digest(&edited))?;
             assert_eq!(
                 baseline.draft(binding, &current, &edited)?.as_deref(),
@@ -188,7 +188,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
         );
         let first = format!("{title}\n\n{draft}");
         let initial = staged_question_scene(&first);
-        let edited = staged_question_scene(&format!("{title}\n\nrevise\n{draft}"));
+        let edited = staged_question_scene(&format!("{title}\nrevise\n\n{draft}"));
         let writer = present(binding, &first, &edited)?;
         // The installed path uses the same writer and saved bytes, but its
         // completion belongs to the boot-qualified editor and runtime profile.
@@ -236,7 +236,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             ("revise", conversation_feedback::SAVED_DRAFT_NOTICE),
             ("why?", conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE),
         ] {
-            let typed = staged_question_scene(&format!("{title}\n\n{request}\n{draft}"));
+            let typed = staged_question_scene(&format!("{title}\n{request}\n\n{draft}"));
             let current = stock_observation(target.opened, digest(&typed))?;
             assert_eq!(
                 writer.draft(binding, &current, &typed)?,
@@ -259,7 +259,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             .is_none());
 
             let prefix = format!("{question}{}", format_answer_after_question(notice));
-            let saved = staged_question_scene(&format!("{title}\n\nwhy?\n{prefix}{draft}"));
+            let saved = staged_question_scene(&format!("{title}\nwhy?\n\n{prefix}{draft}"));
             let mut output = save(&saved)?;
             let (seal, page) = output.wait_for_submitted_text(
                 &reused,
@@ -451,7 +451,7 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         let draft = "  double that again — please\n\n";
         let prior = baseline.page.text();
         let (_, old_history) = prior.split_once("\n\n").unwrap();
-        let edited = scene(&format!("{title}\n\n{draft}{old_history}"));
+        let edited = scene(&format!("{title}\n{draft}\n{old_history}"));
         fs::write(&path, &edited)?;
         let (seal, projected) = readback()?.expect("answer and next edit saved together");
         assert_eq!(seal, digest(&edited));
@@ -512,7 +512,7 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         fs::write(
             &path,
             scene(&format!(
-                "{title}\n\n{draft}{}",
+                "{title}\n{draft}\n{}",
                 old_history.replace("A: 4", "A: 5")
             )),
         )?;

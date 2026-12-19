@@ -197,7 +197,7 @@ impl SharedStockReader {
         assert!(matches!(saved.delivery?, TypedReplyDelivery::Confirmed));
         let armed = saved.next.context("Notice did not arm another edit")?;
         assert_eq!(
-            armed.draft_boundary()?.1,
+            armed.history_boundary()?.1,
             format_exchange(question, message)
         );
         assert!(matches!(armed.writer_display, Some(WriterDisplay::Notice(id)) if id == revision));
