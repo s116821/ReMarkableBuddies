@@ -1295,6 +1295,7 @@ fn check_installed_selected_writer_first_draft(
             writes: writes.clone(),
             saved: Some(saved.clone()),
             depart_during_question: false,
+            progress_events: None,
         });
         let model = |observed| WriterModel {
             observed,
@@ -1689,6 +1690,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             writes: writes.clone(),
             saved: None,
             depart_during_question: false,
+            progress_events: None,
         }),
         |observation| MarkedModel {
             observation,
@@ -1790,6 +1792,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             writes: reused_writes.clone(),
             saved: None,
             depart_during_question: false,
+            progress_events: None,
         }),
         |observation| MarkedModel {
             observation,
@@ -1989,6 +1992,14 @@ fn check_installed_selected_first_page_using(
     native_submit: Option<NativeSubmitVisit>,
 ) -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
+    use std::{cell::RefCell, rc::Rc};
+
+    type ProgressEvents = Rc<RefCell<Vec<&'static str>>>;
+
+    struct FirstQuestionOutput {
+        writes: Rc<RefCell<Vec<String>>>,
+        progress_events: Option<ProgressEvents>,
+    }
 
     struct ReaderModel {
         observation: PathBuf,
@@ -1998,7 +2009,7 @@ fn check_installed_selected_first_page_using(
         replacement: bool,
         recognition_timing: Option<(FirstRecognitionTiming, Instant)>,
         prior_outcome: Outcome,
-        first_question_output: Option<std::rc::Rc<std::cell::RefCell<Vec<String>>>>,
+        first_question_output: Option<FirstQuestionOutput>,
         parts: Vec<String>,
     }
     impl LLMEngine for ReaderModel {
@@ -2021,9 +2032,27 @@ fn check_installed_selected_first_page_using(
             progress: &mut dyn FnMut() -> Result<()>,
             handoff: &mut ModelHandoff<'_>,
         ) -> Result<String> {
+            let progress_events = self
+                .first_question_output
+                .as_ref()
+                .and_then(|output| output.progress_events.as_ref());
+            let assert_progress_count = |expected| {
+                if let Some(events) = progress_events {
+                    assert_eq!(
+                        events
+                            .borrow()
+                            .iter()
+                            .filter(|event| **event == "progress requested")
+                            .count(),
+                        expected,
+                        "the pending label belongs to the dispatched answer"
+                    );
+                }
+            };
             progress()?;
             let call = self.calls.get();
             handoff(&mut || {
+                assert_progress_count(0);
                 let observed = Uuid::parse_str(&std::fs::read_to_string(&self.observation)?)?;
                 if let Some(expected) = self.selected.get() {
                     assert_eq!(observed, expected);
@@ -2054,7 +2083,7 @@ fn check_installed_selected_first_page_using(
                         .is_file());
                 }
                 if let Some(output) = &self.first_question_output {
-                    let writes = output.borrow();
+                    let writes = output.writes.borrow();
                     if call == 0
                         || self.recognition_timing.is_some_and(|(timing, _)| {
                             timing.leaves_foreground() && timing.action_call() < call
@@ -2108,6 +2137,12 @@ fn check_installed_selected_first_page_using(
                 self.calls.set(call + 1);
                 Ok(())
             })?;
+            if call == 1 && progress_events.is_some() {
+                for _ in 0..2 {
+                    progress()?;
+                    assert_progress_count(1);
+                }
+            }
             if let Some((timing, acquisition)) = self.recognition_timing {
                 let start = acquisition - Duration::from_secs(5);
                 eprintln!(
@@ -2266,6 +2301,7 @@ fn check_installed_selected_first_page_using(
                         writes: writes.clone(),
                         saved: Some(saved.clone()),
                         depart_during_question: false,
+                        progress_events: None,
                     }),
                     |observation| ReaderModel {
                         observation,
@@ -2275,7 +2311,10 @@ fn check_installed_selected_first_page_using(
                         replacement: false,
                         recognition_timing: None,
                         prior_outcome: Outcome::Completed,
-                        first_question_output: Some(writes.clone()),
+                        first_question_output: Some(FirstQuestionOutput {
+                            writes: writes.clone(),
+                            progress_events: None,
+                        }),
                         parts: Vec::new(),
                     },
                 );
@@ -2414,6 +2453,7 @@ fn check_installed_selected_first_page_using(
                                     writes: writes.clone(),
                                     saved: Some(saved.clone()),
                                     depart_during_question: false,
+                                    progress_events: None,
                                 }),
                                 |observation| ReaderModel {
                                     observation,
@@ -2423,7 +2463,10 @@ fn check_installed_selected_first_page_using(
                                     replacement: true,
                                     recognition_timing: None,
                                     prior_outcome: Outcome::Completed,
-                                    first_question_output: Some(writes.clone()),
+                                    first_question_output: Some(FirstQuestionOutput {
+                                        writes: writes.clone(),
+                                        progress_events: None,
+                                    }),
                                     parts: Vec::new(),
                                 },
                             );
@@ -2539,6 +2582,8 @@ fn check_installed_selected_first_page_using(
             (timing, policy.acquisition_deadline())
         });
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let progress_events = (!follow_up && timing.is_none() && native_submit.is_none())
+            .then(|| Rc::new(RefCell::new(vec!["progress available"])));
         let result = crate::workflow::bound_writer_fixture_using(
             reader,
             policy,
@@ -2550,6 +2595,7 @@ fn check_installed_selected_first_page_using(
                 writes: visible.clone(),
                 saved: Some(saved.clone()),
                 depart_during_question: false,
+                progress_events: progress_events.clone(),
             }),
             |observation| ReaderModel {
                 observation,
@@ -2559,7 +2605,10 @@ fn check_installed_selected_first_page_using(
                 replacement: false,
                 recognition_timing,
                 prior_outcome: Outcome::Completed,
-                first_question_output: (!follow_up).then(|| visible.clone()),
+                first_question_output: (!follow_up).then(|| FirstQuestionOutput {
+                    writes: visible.clone(),
+                    progress_events: progress_events.clone(),
+                }),
                 parts: Vec::new(),
             },
         );
@@ -2607,6 +2656,19 @@ fn check_installed_selected_first_page_using(
         }
         result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
         assert_eq!(calls.get(), 2);
+        if let Some(events) = progress_events {
+            let events = events.borrow();
+            let pending = events
+                .iter()
+                .position(|event| *event == "progress requested")
+                .context("answer progress was not offered")?;
+            let after = &events[pending + 1..];
+            assert!(!after.contains(&"progress requested"));
+            assert!(
+                after.contains(&"reconnect"),
+                "closed pending-label peer was reused"
+            );
+        }
         if timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
             let paths = store.paths.clone();
             drop(store);
@@ -3464,6 +3526,7 @@ fn check_installed_selected_first_page_using(
             writes: wrote.clone(),
             saved: None,
             depart_during_question: false,
+            progress_events: None,
         }),
         make_model,
     )
@@ -3560,6 +3623,7 @@ fn check_installed_selected_first_page_using(
             writes: new_writes.clone(),
             saved: None,
             depart_during_question: false,
+            progress_events: None,
         }),
         |observation| ReaderModel {
             follow_up: true,
@@ -3711,6 +3775,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             writes: Default::default(),
             saved: Some(Default::default()),
             depart_during_question,
+            progress_events: None,
         };
         let result = crate::workflow::bound_writer_fixture_using(
             reader,

@@ -2223,6 +2223,12 @@ impl<M: LLMEngine> Orchestrator<M> {
         require_answer: bool,
         prior_history: Option<&str>,
     ) -> Result<Option<crate::memory::QueryResult>> {
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let progress_page = self
+            .selected_first_answer
+            .as_ref()
+            .filter(|page| page.prefix.is_some())
+            .map(|page| page.target.page());
         let progress_check = self.answer_progress_check(require_answer);
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let mut progress_check = |workflow: &mut Workflow| -> Result<()> {
@@ -2282,6 +2288,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             let joined = self.memory.as_deref().zip(retrieved.as_ref());
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let mut request_failure = None;
+            let workflow = std::cell::RefCell::new(workflow);
             let answer = crate::memory::context::answer_with_resident_handoff(
                 &mut self.llm,
                 &result.question,
@@ -2292,10 +2299,21 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &mut || {
                     attempt
                         .model_progress()
-                        .and_then(|_| progress_check(workflow))
+                        .and_then(|_| progress_check(&mut workflow.borrow_mut()))
                 },
                 &mut |engine, progress| {
-                    let result = attempt.execute_enrichment(engine, progress, joined);
+                    let result =
+                        attempt.execute_enrichment(engine, progress, joined, |_deadline| {
+                            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                            if let Some(page) = progress_page {
+                                let workflow = &mut **workflow.borrow_mut();
+                                if let (Some(owner), Some(health)) =
+                                    (&mut workflow.resident_source, &mut workflow.service_health)
+                                {
+                                    owner.offer_reader_progress(health, page, _deadline);
+                                }
+                            }
+                        });
                     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                     if let Err(error) = &result {
                         request_failure = error.downcast_ref::<super::selected_resident_reader::feedback::RequestFailure>().cloned();
@@ -2304,8 +2322,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                 },
             );
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-            if let Some(failure) = request_failure {
-                return Err(failure.into());
+            {
+                if let Some(owner) = workflow.into_inner().resident_source.as_mut() {
+                    owner.clear_reader_progress();
+                }
+                if let Some(failure) = request_failure {
+                    return Err(failure.into());
+                }
             }
             result.answer = answer?;
             attempt.check_selected()?;

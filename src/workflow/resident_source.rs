@@ -373,7 +373,6 @@ struct OpenedOutput {
     association: crate::conversation::HistoricalPageAssociation,
     initial_display: bool,
     title_pending: bool,
-    pending_label: bool,
     request_deadline: Instant,
     render_started: bool,
     answer_retained: bool,
@@ -559,6 +558,8 @@ pub(super) struct ResidentSourceOwner {
     #[cfg(feature = "installed-resident-output")]
     opened_output: Option<OpenedOutput>,
     #[cfg(feature = "installed-resident-output")]
+    pending_label: bool,
+    #[cfg(feature = "installed-resident-output")]
     reader_save: Option<ReaderSave>,
     #[cfg(feature = "installed-resident-output")]
     editor: editor::DraftInput,
@@ -683,6 +684,8 @@ impl ResidentSourceOwner {
             captured_source: None,
             #[cfg(feature = "installed-resident-output")]
             opened_output: None,
+            #[cfg(feature = "installed-resident-output")]
+            pending_label: false,
             #[cfg(feature = "installed-resident-output")]
             reader_save: None,
             #[cfg(feature = "installed-resident-output")]
@@ -1720,6 +1723,7 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         {
             self.opened_output = None;
+            self.pending_label = false;
         }
         self.canceled = false;
         self.foreground_interrupted = false;
@@ -2751,7 +2755,6 @@ impl ResidentSourceOwner {
             association: *binding,
             initial_display,
             title_pending: stage_title,
-            pending_label: false,
             // Source delivery consumes the acquisition deadline before the model runs.
             request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
@@ -2838,29 +2841,40 @@ impl ResidentSourceOwner {
 
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn show_reader_progress(&mut self, health: &mut ServiceHealth) {
-        if self.canceled()
-            || self.fatal
-            || self.reconnect
-            || self.displayed_reader_question().is_none()
-        {
+        if self.displayed_reader_question().is_none() {
             return;
         }
-        let (Some(opened), Some(session), Some(input)) =
-            (&mut self.opened_output, &mut self.session, &mut self.input)
-        else {
+        if let Some(opened) = &self.opened_output {
+            self.offer_reader_progress(
+                health,
+                opened.placement.target.page(),
+                opened.request_deadline,
+            );
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn offer_reader_progress(
+        &mut self,
+        health: &mut ServiceHealth,
+        page: remarkable_open_sdk::PageKey,
+        deadline: Instant,
+    ) {
+        if self.canceled() || self.fatal || self.reconnect || self.pending_label {
+            return;
+        }
+        let (Some(session), Some(input)) = (&mut self.session, &mut self.input) else {
             return;
         };
-        let Some(result) = session.show_pending(
-            health,
-            opened.placement.target.page(),
-            input,
-            opened.request_deadline,
-        ) else {
+        // The display write is nonblocking, but its broker ownership checks
+        // can stall. Spend at most one existing provider progress interval.
+        let deadline = deadline.min(Instant::now() + super::indicator::CADENCE);
+        let Some(result) = session.show_pending(health, page, input, deadline) else {
             return;
         };
         match result {
             Ok(()) => {
-                opened.pending_label = true;
+                self.pending_label = true;
                 log::debug!("Reader progress offered to the conversation editor");
             }
             Err(_) => {
@@ -2875,15 +2889,13 @@ impl ResidentSourceOwner {
 
     #[cfg(feature = "installed-resident-output")]
     pub(super) fn clear_reader_progress(&mut self) {
-        if let Some(opened) = &mut self.opened_output {
-            if std::mem::take(&mut opened.pending_label) {
-                // Disconnect also removes the visual. A slow response can outlive
-                // the editor's idle socket, so re-admit the answer on a fresh peer.
-                if let Some(session) = &mut self.session {
-                    session.finish();
-                }
-                self.reconnect = true;
+        if std::mem::take(&mut self.pending_label) {
+            // Disconnect also removes the visual. A slow response can outlive
+            // the editor's idle socket, so re-admit the answer on a fresh peer.
+            if let Some(session) = &mut self.session {
+                session.finish();
             }
+            self.reconnect = true;
         }
     }
 
@@ -4495,8 +4507,12 @@ pub(crate) mod tests {
             _health: &mut ServiceHealth,
             page: remarkable_open_sdk::PageKey,
             _input: &mut RequestInput,
-            _request_deadline: Instant,
+            deadline: Instant,
         ) -> Option<Result<()>> {
+            assert!(
+                deadline.saturating_duration_since(Instant::now())
+                    <= crate::workflow::indicator::CADENCE
+            );
             let mut events = self.events.borrow_mut();
             if !events.contains(&"progress available") {
                 return None;
@@ -5546,6 +5562,7 @@ pub(crate) mod tests {
         pub writes: Rc<RefCell<Vec<String>>>,
         pub saved: Option<Rc<RefCell<Vec<String>>>>,
         pub depart_during_question: bool,
+        pub progress_events: Option<Rc<RefCell<Vec<&'static str>>>>,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -5685,10 +5702,14 @@ pub(crate) mod tests {
         workflow.enable_service_health(ServiceHealth::fixture(notify))?;
         workflow.configure_resident_source(profile, store.clone())?;
         let owner = workflow.resident_source.as_mut().unwrap();
+        let events = first_answer
+            .as_ref()
+            .and_then(|fixture| fixture.progress_events.clone())
+            .unwrap_or_default();
         owner.session = Some(Box::new(OwnedSession {
             runtime,
             _fixture: native,
-            events: Rc::new(RefCell::new(vec![])),
+            events,
             delivery_fault: false,
             observe_file_change: after_navigation.map(|callback| {
                 ObserveFileChange::AfterNavigation {
