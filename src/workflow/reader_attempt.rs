@@ -466,11 +466,27 @@ impl Attempt {
         engine: &mut dyn crate::LLMEngine,
         progress: &mut dyn FnMut() -> Result<()>,
         memory: Option<(&dyn crate::memory::Provider, &crate::memory::QueryResult)>,
+        mut after_submit: impl FnMut(std::time::Instant),
     ) -> Result<String> {
         self.selected
             .as_ref()
             .context("selected Reader attempt absent")?
-            .execute_model(engine, progress, memory)
+            .run_model_with_guard(
+                progress,
+                memory,
+                &mut || Ok(()),
+                |progress, handoff, deadline| {
+                    engine.execute_with_deadline(
+                        progress,
+                        &mut |submit| {
+                            handoff(submit)?;
+                            after_submit(deadline);
+                            Ok(())
+                        },
+                        deadline,
+                    )
+                },
+            )
     }
     pub(super) fn is_selected(&self) -> bool {
         self.selected.is_some()
