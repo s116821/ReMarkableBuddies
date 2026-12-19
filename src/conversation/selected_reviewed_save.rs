@@ -544,8 +544,8 @@ pub(crate) fn submit_native_reader(
     text: &str,
 ) -> Result<SelectedSubmittedReader> {
     ensure!(
-        policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
-        "selected native Reader submission requires an enabled Reader and non-Save text"
+        policy.admits_editor() && !crate::writer::is_reviewed_save_command(text),
+        "selected native submission requires shared editor admission and non-Save text"
     );
     commit(
         reader,
@@ -612,7 +612,7 @@ pub(crate) fn submit_native_save_clarification(
     display: Option<WriterDisplay>,
 ) -> Result<SelectedSubmittedReader> {
     ensure!(
-        policy.config().reader_enabled()
+        policy.admits_editor()
             && crate::writer::is_reviewed_save_command(text)
             && display.and_then(WriterDisplay::draft).is_none(),
         "Save clarification requires a command without a reviewed draft"
@@ -639,8 +639,8 @@ pub(crate) fn submit_native_after_writer(
     display: WriterDisplay,
 ) -> Result<SelectedSubmittedReader> {
     ensure!(
-        policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
-        "Expected a Reader message after Writer"
+        policy.admits_editor() && !crate::writer::is_reviewed_save_command(text),
+        "selected submission after Writer requires shared editor admission and non-Save text"
     );
     commit(
         reader,
@@ -667,8 +667,8 @@ pub(crate) fn submit_native_successor(
     let (pending, claimed) = active;
     let opened = pending.visit();
     ensure!(
-        policy.config().reader_enabled() && !crate::writer::is_reviewed_save_command(text),
-        "selected native Reader succession requires an enabled Reader and non-Save text"
+        policy.admits_editor() && !crate::writer::is_reviewed_save_command(text),
+        "selected native succession requires shared editor admission and non-Save text"
     );
     ensure!(
         pending.native

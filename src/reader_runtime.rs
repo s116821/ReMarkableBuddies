@@ -517,8 +517,19 @@ pub fn run_installed_selected(
     let admitted = (|| -> Result<_> {
         let store = Arc::new(Store::open_selected_target_preparation(&config)?);
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
-        let (policy, token) =
-            ReaderPreferences::open(store.clone(), config_path.clone(), &reader, started)?;
+        // Only the installed editor can receive a typed note independently
+        // of Reader. A new handwritten release still opens a Reader policy.
+        #[cfg(feature = "installed-resident-output")]
+        let open = if installation.has_installed_editor()
+            && crate::workflow::resident_source::editor_shortcut_configured()
+        {
+            ReaderPreferences::open_editor
+        } else {
+            ReaderPreferences::open
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
+        let open = ReaderPreferences::open;
+        let (policy, token) = open(store.clone(), config_path.clone(), &reader, started)?;
         let (store, reader, policy, token) = policy.promote_targets(store, reader, token)?;
         let health = NotificationEnvironment::capture()
             .connect()?

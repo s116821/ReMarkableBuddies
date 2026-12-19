@@ -1114,6 +1114,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 struct SharedReaderFixture {
     store: Arc<Store>,
+    wire: Wire,
     document: Uuid,
     group_binding: Binding,
     storage: Fixture,
@@ -1185,6 +1186,7 @@ fn shared_reader_fixture_with_handwriting(
     )?;
     Ok(SharedReaderFixture {
         store: f.a,
+        wire: f.wire,
         document: f.document,
         group_binding: f.binding,
         storage: f.storage,
@@ -1272,6 +1274,7 @@ fn check_installed_selected_writer_first_draft(
             storage: _storage,
             scope,
             path,
+            ..
         } = shared_reader_fixture_with_writer(true)?;
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
@@ -1653,6 +1656,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
         storage,
         scope,
         path,
+        ..
     } = shared_reader_fixture()?;
     let source = Uuid::new_v4();
     let target = Uuid::new_v4();
@@ -2192,6 +2196,7 @@ fn check_installed_selected_first_page_using(
                 storage,
                 scope,
                 path,
+                ..
             } = shared_reader_fixture()?;
             let source = Uuid::new_v4();
             let placement = |assigned, deleted_page| match assigned {
@@ -2482,6 +2487,7 @@ fn check_installed_selected_first_page_using(
         storage,
         scope,
         path,
+        wire,
     } = shared_reader_fixture_with_writer(matches!(
         native_submit,
         Some(NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter)
@@ -2777,21 +2783,50 @@ fn check_installed_selected_first_page_using(
                 let candidate = match visit {
                     NativeSubmitVisit::Current => *initial,
                     NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter => {
+                        let marked = matches!(visit, NativeSubmitVisit::MarkedWriter);
+                        if marked {
+                            let settings = json!({"reader_enabled":false,"writer_enabled":true});
+                            preference_command::set_fixture_preference(
+                                store.clone(),
+                                &path,
+                                group_binding.clone(),
+                                &wire,
+                                json!({"product_settings":settings}),
+                            )?;
+                            assert!(policy.check_progress(&reader, &token).is_err());
+                            let error = ReaderPreferences::from_binding(
+                                store.clone(),
+                                path.clone(),
+                                &reader,
+                                Instant::now(),
+                                group_binding.clone(),
+                                |_| panic!("unexpected transport"),
+                            )
+                            .err()
+                            .context("Writer-only settings admitted a Reader request")?;
+                            assert_eq!(
+                                error.to_string(),
+                                "effective selected Reader disabled or document changed"
+                            );
+                        }
                         return typed_note::exercise(
                             &reader,
                             &binding.receipt,
                             &observation,
                             &question,
-                            matches!(visit, NativeSubmitVisit::MarkedWriter),
+                            marked,
                             || {
-                                ReaderPreferences::from_binding(
+                                let (policy, token) = ReaderPreferences::from_editor_binding(
                                     store.clone(),
                                     path.clone(),
                                     &reader,
                                     Instant::now(),
                                     group_binding.clone(),
                                     |_| panic!("unexpected transport"),
-                                )
+                                )?;
+                                assert_eq!(policy.config().reader_enabled(), !marked);
+                                assert!(policy.config().admits_writer(false));
+                                Ok((policy, token))
                             },
                         );
                     }
@@ -3195,6 +3230,7 @@ fn check_installed_selected_first_page_using(
         storage,
         scope,
         path,
+        ..
     } = shared_reader_fixture()?;
     let recovery_source = Uuid::new_v4();
     let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
@@ -3303,6 +3339,7 @@ fn check_installed_selected_first_page_using(
         storage,
         scope,
         path,
+        ..
     } = shared_reader_fixture()?;
     let source = Uuid::new_v4();
     let wrote = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -3567,6 +3604,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             storage,
             scope,
             path,
+            ..
         } = shared_reader_fixture()?;
         let source = Uuid::new_v4();
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);

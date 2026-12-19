@@ -6,7 +6,7 @@ use crate::{
         selected_reviewed_save::{
             submit_native_after_writer, submit_native_reader, submit_native_save, WriterDisplay,
         },
-        BindingReceipt, Mode, Record, SelectedBindingInspection, SelectedDomainProjection,
+        BindingReceipt, Mode, Outcome, Record, SelectedBindingInspection, SelectedDomainProjection,
         SourceObservation, Turn,
     },
     storage::selection::SelectionToken,
@@ -92,6 +92,14 @@ impl NoteModel {
                     assert_eq!(payload["selected_draft"], DRAFT);
                     SHORT
                 }
+            }
+            5 => {
+                assert_eq!(payload["request"], ASK);
+                assert!(self
+                    .parts
+                    .iter()
+                    .any(|part| part.contains("Do not generate a Reader answer.")));
+                r#"{"kind":"reader-request"}"#
             }
             _ => panic!("repeated marked Writer call"),
         })
@@ -317,6 +325,9 @@ pub(super) fn exercise(
         assert_eq!(request.mode, Mode::Writer);
         assert_eq!(**answer, draft.written);
         if let Some((target, media)) = &original_mark {
+            assert!(!records
+                .iter()
+                .any(|record| matches!(record, Record::Export(_))));
             assert_eq!(
                 records
                     .iter()
@@ -346,7 +357,51 @@ pub(super) fn exercise(
         }
     }
     if marked {
-        assert_eq!(model.calls, 5);
+        let (policy, token) = open()?;
+        let binding = bound(&token)?;
+        let submitted = submit_native_after_writer(
+            reader,
+            &policy,
+            &binding,
+            &observed,
+            user(ASK),
+            ASK,
+            WriterDisplay::Draft(revision.context("revision absent")?),
+        )?;
+        let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+            &binding,
+            &opened,
+            observed
+                .content_revision
+                .as_deref()
+                .context("missing saved text")?,
+            &observed,
+        )?;
+        let (scope, prepared, claimed) =
+            SharedStockReader::claimed_editor_question(reader, policy, binding, submitted, &proof)?;
+        scope.check_disabled_reader_notice(&claimed, &prepared, &mut model)?;
+        assert_eq!(model.calls, 6);
+        let current = reader
+            .writer_store()
+            .selected_snapshot(reader.scope(), MAX_ITEMS)?
+            .context("disabled Reader question missing")?;
+        assert_eq!(current.token, claimed);
+        let records =
+            SelectedDomainProjection::from_snapshot(&current)?.inspect(receipt.conversation)?;
+        let mut turns = records.iter().filter_map(|record| match record {
+            Record::Turn(turn) if turn.exchange == scope.user().exchange => Some(turn),
+            _ => None,
+        });
+        let question = turns
+            .next()
+            .context("disabled Reader question was not retained")?;
+        assert_eq!(question, scope.user());
+        assert_eq!(question.text.as_deref(), Some(ASK));
+        assert_eq!(question.outcome, Outcome::Interpreted);
+        assert!(
+            turns.next().is_none(),
+            "disabled Reader published an answer"
+        );
         return Ok(());
     }
     assert_eq!(model.calls, 4);

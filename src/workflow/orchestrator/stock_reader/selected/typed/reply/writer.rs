@@ -162,6 +162,48 @@ impl SharedStockReader {
         Ok((scope, request, token))
     }
 
+    pub(crate) fn check_disabled_reader_notice(
+        &self,
+        token: &SelectionToken,
+        request: &SelectedReaderRequest,
+        model: &mut impl LLMEngine,
+    ) -> Result<()> {
+        use crate::{
+            conversation::selected_reviewed_save::WriterDisplay,
+            workflow::orchestrator::stock_reader::staged_question_scene,
+        };
+        let route = self.route(token, request, model, true, &mut || Ok(()), &mut || Ok(()))?;
+        let Route::Notice(message) = route else {
+            anyhow::bail!("Disabled Reader request did not produce a notice");
+        };
+        assert_eq!(message, "Reader is turned off.");
+        let revision = self.user_revision();
+        let question = self.user().text.as_deref().context("Missing question")?;
+        let saved = displayed(page::save_notice(
+            self,
+            token,
+            (revision, message),
+            |tail| {
+                let page = staged_question_scene(&format!(
+                    "{}\n\n{}{tail}",
+                    crate::conversation_layout::CONVERSATION_TITLE,
+                    crate::workflow::resident_output::format_question(question),
+                ));
+                let mut observed = self.submitted.visit().clone();
+                observed.content_revision = Some(digest(&page));
+                Ok((observed, native_text::read(&page)?))
+            },
+        ));
+        assert!(matches!(saved.delivery?, TypedReplyDelivery::Confirmed));
+        let armed = saved.next.context("Notice did not arm another edit")?;
+        assert_eq!(
+            armed.draft_boundary()?.1,
+            format_exchange(question, message)
+        );
+        assert!(matches!(armed.writer_display, Some(WriterDisplay::Notice(id)) if id == revision));
+        Ok(())
+    }
+
     pub(crate) fn check_typed_note(
         reader: &SelectedAdmission,
         policy: ReaderPreferences,

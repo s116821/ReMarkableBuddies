@@ -97,9 +97,7 @@ pub(super) fn matches_preview(identity: &RuntimeIdentity) -> bool {
 
 impl DraftInput {
     pub(super) fn configure_shortcut(&mut self, corner: TriggerCorner, identity: &RuntimeIdentity) {
-        if matches_preview(identity)
-            && std::env::var("REMARKABLE_BUDDIES_PREVIEW_SUBMIT").as_deref() == Ok("return")
-        {
+        if matches_preview(identity) && super::editor_shortcut_configured() {
             self.corner = Some(corner);
         }
     }

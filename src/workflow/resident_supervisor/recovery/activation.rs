@@ -102,6 +102,8 @@ pub struct InstalledReaderSelection {
         feature = "development-input-diagnostics"
     ))]
     installed_output: bool,
+    #[cfg(feature = "installed-resident-output")]
+    editor_profile: bool,
 }
 
 #[cfg(test)]
@@ -194,6 +196,10 @@ impl InstalledReaderSelection {
         self.installed_output
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn has_installed_editor(&self) -> bool {
+        self.has_installed_output() && self.editor_profile
+    }
     pub fn load(deadline: Instant) -> Result<Option<Self>> {
         let Some(path) = profile_path()? else {
             return Ok(None);
@@ -225,6 +231,8 @@ impl InstalledReaderSelection {
                 feature = "development-input-diagnostics"
             ))]
             installed_output: profile.installed_output_definition(),
+            #[cfg(feature = "installed-resident-output")]
+            editor_profile: profile.vendor() == CompanionIdentity::QtEditorPreview,
         })
     }
     pub(super) fn require_digest(&self, digest: [u8; 32]) -> Result<()> {
@@ -323,6 +331,8 @@ impl InstalledReaderSelection {
                 feature = "development-input-diagnostics"
             ))]
             installed_output: false,
+            #[cfg(feature = "installed-resident-output")]
+            editor_profile: false,
         }
     }
 
