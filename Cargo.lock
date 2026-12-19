@@ -3183,6 +3183,7 @@ dependencies = [
  "env_logger",
  "evdev",
  "figment",
+ "futures-util",
  "hayro",
  "image",
  "imageproc",

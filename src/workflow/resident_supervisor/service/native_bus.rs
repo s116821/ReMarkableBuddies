@@ -175,13 +175,15 @@ pub(super) fn observe(
     }
     progress()?;
     let replies = with_bus(deadline, progress, |bus, progress| {
-        wait(&bus.runtime, deadline, limit, progress, async {
-            let mut replies = Vec::with_capacity(units.len());
-            for unit in units {
-                replies.push(bus.fields(unit).await?);
-            }
-            Ok(replies)
-        })
+        // Units within one sample are independent. Finish this whole batch
+        // before checking the group or starting the other side of the bracket.
+        wait(
+            &bus.runtime,
+            deadline,
+            limit,
+            progress,
+            futures_util::future::try_join_all(units.iter().map(|unit| bus.fields(unit))),
+        )
     })?;
     let mut output = Vec::new();
     for reply in replies {
