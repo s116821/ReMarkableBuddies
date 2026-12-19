@@ -200,6 +200,7 @@ fn stock_writer_draft_and_typed_save_notice_preserve_the_next_top_edit() -> Resu
             ..writer.observation.clone()
         };
         let visit = super::TypedVisit::Native {
+            config: &crate::config::Config::default(),
             editor: target.opened.session.clone(),
             keyboard: super::ReplyKeyboard::new(Keyboard::try_new(true, true)?.into()),
             source: &source,

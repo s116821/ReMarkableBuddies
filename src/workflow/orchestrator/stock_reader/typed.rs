@@ -6,7 +6,7 @@ mod return_tests;
 use crate::{
     conversation::{CompletionEvidence, SubmittedUser},
     workflow::{
-        conversation_dispatch::{Dispatch, TypedReplyDelivery},
+        conversation_dispatch::{AcceptedTyped, Dispatch, TypedReplyDelivery},
         exchange_history::{
             Content, Edit, EditAction, Effect, PageBackend, PageOwner, PageState,
             PresentationReceipt, SubmittedReaderPage, TypedPageEdit,
@@ -439,7 +439,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         operation: Uuid,
         expected: &SourceObservation,
         input: RequestInput,
-        live: Option<(&StockTypedBaseline, String, Option<SubmittedUser>)>,
+        live: Option<(&StockTypedBaseline, String, Option<AcceptedTyped>)>,
         clear_if_current: impl FnOnce(
             &mut Workflow,
             &mut RequestInput,
@@ -463,13 +463,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                 let editor = format!("{}:{}", identity.pid, identity.start_ticks);
                 let selected = StockTypedBaseline::submitted_page(&notebook, identity, expected)?;
                 input.require_quiet()?;
-                let (submitted, cleared, scene) = if let Some((armed, text, retained)) = live {
-                    let submitted = match retained {
+                let (accepted, cleared, scene) = if let Some((armed, text, retained)) = live {
+                    let accepted = match retained {
                         Some(turn) => turn,
-                        None => armed.retain_live(&self.ledger, operation, &text)?,
+                        None => AcceptedTyped {
+                            preference: dispatch.config.request_personalization()?,
+                            user: armed.retain_live(&self.ledger, operation, &text)?,
+                        },
                     };
-                    let conversation = submitted.turn().conversation;
-                    submitted.check_current(&self.ledger)?;
+                    let conversation = accepted.user.turn().conversation;
+                    accepted.user.check_current(&self.ledger)?;
                     let (cleared, scene) = workflow
                         .confirm_native_clear(
                             &notebook,
@@ -485,9 +488,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                             },
                         )
                         .context("Typed turn saved but draft clearing unconfirmed")?;
-                    (submitted, cleared, scene)
+                    (accepted, cleared, scene)
                 } else {
-                    StockTypedBaseline::submit_native(
+                    let preference = dispatch.config.request_personalization()?;
+                    let (user, cleared, scene) = StockTypedBaseline::submit_native(
                         &self.ledger,
                         operation,
                         expected,
@@ -501,9 +505,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                                     .conversation;
                             clear_if_current(workflow, input, conversation, current, draft)
                         },
-                    )?
+                    )?;
+                    (AcceptedTyped { preference, user }, cleared, scene)
                 };
-                let conversation = submitted.turn().conversation;
+                let conversation = accepted.user.turn().conversation;
                 let mut page = StockTypedPage::new(
                     notebook,
                     workflow,
@@ -512,15 +517,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                     &scene,
                     operation,
                     TypedVisit::Native {
+                        config: dispatch.config,
                         editor,
                         keyboard,
                         source: &cleared,
                     },
                 )?;
-                let delivery = dispatch.answer_typed_followup(
+                let delivery = dispatch.answer_accepted_followup(
                     &self.ledger,
                     &mut self.llm,
-                    submitted,
+                    accepted,
                     cleared.clone(),
                     &mut page,
                 );
@@ -606,7 +612,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             "No enabled Buddy for stock Submit"
         );
         let notebook = Notebook::installed()?.for_typed_reply();
-        let (submitted, cleared, scene) = StockTypedBaseline::submit(
+        let preference = dispatch.config.request_personalization()?;
+        let (user, cleared, scene) = StockTypedBaseline::submit(
             &mut self.stock_typed_baseline,
             &self.ledger,
             operation,
@@ -623,7 +630,13 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
             |current| clear_if_current(current, &mut input),
         )?;
-        self.answer_stock_typed_followup(dispatch, submitted, cleared, &scene, input)
+        self.answer_accepted_stock(
+            dispatch,
+            AcceptedTyped { preference, user },
+            cleared,
+            &scene,
+            input,
+        )
     }
 
     pub(super) fn resume_stock_reader_answer(
@@ -692,8 +705,24 @@ impl<M: LLMEngine> Orchestrator<M> {
         submitted: SubmittedUser,
         cleared: SourceObservation,
         cleared_scene: &[u8],
+        input: RequestInput,
+    ) -> Result<TypedReplyDelivery> {
+        let accepted = AcceptedTyped {
+            preference: dispatch.config.request_personalization()?,
+            user: submitted,
+        };
+        self.answer_accepted_stock(dispatch, accepted, cleared, cleared_scene, input)
+    }
+
+    fn answer_accepted_stock(
+        &mut self,
+        dispatch: &mut Dispatch<'_>,
+        accepted: AcceptedTyped,
+        cleared: SourceObservation,
+        cleared_scene: &[u8],
         mut input: RequestInput,
     ) -> Result<TypedReplyDelivery> {
+        let submitted = &accepted.user;
         ensure!(
             submitted.composer_visit()
                 == Some((cleared.document, cleared.page, cleared.visit.as_str()))
@@ -720,10 +749,10 @@ impl<M: LLMEngine> Orchestrator<M> {
             submitted.turn().exchange,
             TypedVisit::Stock,
         )?;
-        let delivery = dispatch.answer_typed_followup(
+        let delivery = dispatch.answer_accepted_followup(
             &self.ledger,
             &mut self.llm,
-            submitted,
+            accepted,
             cleared,
             &mut page,
         );
@@ -854,6 +883,7 @@ pub(super) fn stock_observation(selected: &Selection, seal: String) -> Result<So
 enum TypedVisit<'a> {
     Stock,
     Native {
+        config: &'a crate::config::Config,
         editor: String,
         keyboard: ReplyKeyboard,
         source: &'a SourceObservation,
@@ -1310,7 +1340,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
         binding: &HistoricalPageAssociation,
     ) -> Result<SourceObservation> {
         let current = self.observe_source()?;
-        if matches!(self.visit, TypedVisit::Native { .. }) {
+        if let TypedVisit::Native { config, .. } = self.visit {
             let question = self
                 .question
                 .take()
@@ -1324,7 +1354,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     page,
                 });
             self.workflow
-                .next_editor_message(ledger, &self.notebook, question)?;
+                .next_editor_message(ledger, &self.notebook, config, question)?;
         }
         Ok(current)
     }

@@ -82,10 +82,17 @@ pub struct Dispatch<'a> {
     pub(crate) test_note_destination: Option<Arc<crate::writer_flow::tests::Destination>>,
 }
 
+/// The preference belongs to a single accepted request, never to its stored history.
+pub(super) struct AcceptedTyped {
+    pub(super) preference: crate::config::PersonalizationSnapshot,
+    pub(super) user: SubmittedUser,
+}
+
 enum ReaderInput<'a> {
     Text(&'a str),
     Submitted {
         submission: Box<SubmittedUser>,
+        preference: Option<crate::config::PersonalizationSnapshot>,
         route_composer: bool,
     },
 }
@@ -403,6 +410,7 @@ impl<'a> Dispatch<'a> {
             engine,
             ReaderInput::Submitted {
                 submission: Box::new(submission),
+                preference: None,
                 route_composer: false,
             },
             history_range,
@@ -464,7 +472,13 @@ impl<'a> Dispatch<'a> {
             }
         };
         let prepared = (|| -> Result<_> {
-            let preference = self.config.request_personalization()?;
+            let preference = match &input {
+                ReaderInput::Submitted {
+                    preference: Some(preference),
+                    ..
+                } => preference.clone(),
+                _ => self.config.request_personalization()?,
+            };
             let page_binding = match ledger.inspect_page_association(
                 admitted.conversation,
                 admitted.source.document,
