@@ -105,6 +105,11 @@ fn admitted_progress(deadline: Instant, progress: impl FnOnce() -> Result<()>) -
 }
 
 trait SourceSession {
+    fn check_selection(
+        &self,
+        selection: &InstalledReaderSelection,
+        deadline: Instant,
+    ) -> Result<()>;
     fn pulse(&mut self, health: &mut ServiceHealth) -> Result<()>;
     fn delivery(
         &mut self,
@@ -220,6 +225,13 @@ trait SourceSession {
     }
 }
 impl SourceSession for Session {
+    fn check_selection(
+        &self,
+        selection: &InstalledReaderSelection,
+        deadline: Instant,
+    ) -> Result<()> {
+        self.check_output_selection(selection, deadline)
+    }
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
@@ -2160,6 +2172,13 @@ impl ResidentSourceOwner {
         Ok((expected, operation))
     }
 
+    fn check_output_selection(&self, end: Instant) -> Result<()> {
+        self.session
+            .as_ref()
+            .context("resident output session absent")?
+            .check_selection(&self.selection, end)
+    }
+
     // Observe runs the full service and broker boundary before dispatch and
     // checks ownership again on reply. A standalone delivery check immediately
     // before it would repeat the same work without observing the page.
@@ -2556,7 +2575,7 @@ impl ResidentSourceOwner {
             self.captured_source.as_ref() == Some(source) && self.installed_output_selected(),
             "selected navigation requires its current installed source"
         );
-        self.selection.current(end)?;
+        self.check_output_selection(end)?;
         let end = end.min(self.check_source_delivery(health)?);
         self.reconnect_for_observation(health, end)?;
         let session = self
@@ -3159,7 +3178,7 @@ impl ResidentSourceOwner {
         use remarkable_open_sdk::{
             native_adapter::InsertAfter, navigation::LogicalDirection, PageKey,
         };
-        self.selection.current(end)?;
+        self.check_output_selection(end)?;
         admitted_progress(end, || self.progress(health))?;
         let original = self
             .captured_source
@@ -3693,7 +3712,7 @@ impl ResidentSourceOwner {
                 ),
             "selected output differs from its captured opening"
         );
-        self.selection.current(end)?;
+        self.check_output_selection(end)?;
         self.reconnect_for_observation(health, end)?;
         let runtime = self
             .session
@@ -3977,7 +3996,7 @@ impl ResidentSourceOwner {
             {
                 return Ok(Outcome::Unavailable);
             }
-            self.selection.current(end)?;
+            self.check_output_selection(end)?;
             self.reconnect_for_observation(health, end)?;
             ensure!(
                 self.session.as_ref().unwrap().identity() == placement.runtime,
@@ -4529,6 +4548,13 @@ pub(crate) mod tests {
         }
     }
     impl SourceSession for OwnedSession {
+        fn check_selection(
+            &self,
+            selection: &InstalledReaderSelection,
+            deadline: Instant,
+        ) -> Result<()> {
+            selection.current(deadline)
+        }
         #[cfg(feature = "installed-resident-output")]
         fn supports_editor_order(&self) -> bool {
             self.events.borrow().contains(&"long Reader editor")

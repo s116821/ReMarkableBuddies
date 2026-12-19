@@ -140,7 +140,7 @@ impl ResidentSourceOwner {
         }
         let native_history = if stock { &[][..] } else { history };
         let prior = self.first_page_attempt(source, native_history)?;
-        self.selection.current(end)?;
+        self.check_output_selection(end)?;
         let end = end.min(self.check_source_delivery(health)?);
         self.reconnect_for_observation(health, end)?;
         let session = self
