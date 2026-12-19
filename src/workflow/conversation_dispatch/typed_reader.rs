@@ -210,14 +210,21 @@ impl Dispatch<'_> {
                     submission,
                     history,
                     preference,
-                    refine,
+                    note,
                 } = *writer;
                 let reply = writer::run_submitted(
                     ledger,
                     engine,
-                    (&submission, refine),
+                    (&submission, note),
                     history,
-                    (&preference, self.memory.as_deref()),
+                    writer::SubmittedSettings {
+                        personalization: &preference,
+                        memory: self.memory.as_deref(),
+                        #[cfg(target_os = "linux")]
+                        region: self.regional_writer_settings().ok(),
+                        #[cfg(not(target_os = "linux"))]
+                        region: None,
+                    },
                     deadline,
                     &mut || {
                         scope
@@ -239,39 +246,7 @@ impl Dispatch<'_> {
             }
             Ok(super::ReceivedReply::Notice(notice)) => {
                 let (submission, mode, text) = *notice;
-                submission.check_current(ledger)?;
-                let user = submission.turn();
-                let id = if crate::conversation_feedback::is_refinement_notice(text) {
-                    crate::conversation_feedback::refinement_notice_id(user.exchange)
-                } else {
-                    crate::conversation_feedback::disabled_reply_id(user.exchange)
-                };
-                let feedback = Turn {
-                    id,
-                    sequence: 0,
-                    role: crate::conversation::Role::Assistant,
-                    mode,
-                    outcome: Outcome::Failed,
-                    text: Some(text.into()),
-                    ..user.clone()
-                };
-                let operation = crate::conversation_feedback::typed_reply_operation(&feedback)
-                    .context("typed notice operation missing")?;
-                let saved = ledger.append(operation, submission.heads().0, feedback, vec![])?;
-                let revision = ledger.expected(Namespace::Conversation, id)?;
-                let reply = writer::SubmittedReply {
-                    root: saved.historical.applied_root_revision,
-                    head: (
-                        id,
-                        *revision
-                            .0
-                            .first()
-                            .context("disabled module reply revision absent")?,
-                    ),
-                    notebook_user_revision: None,
-                    text: text.into(),
-                    failed: true,
-                };
+                let reply = writer::SubmittedReply::notice(ledger, &submission, mode, text)?;
                 scope.present_saved_reply(ledger, &submission, binding_head, shown, reply, page)?;
                 bail!("{text}");
             }
@@ -545,7 +520,7 @@ impl RequestScope {
         let rendered = if reply.failed {
             reply.text
         } else {
-            crate::conversation_layout::writer_draft_text(&reply.text, None)?
+            crate::conversation_layout::writer_draft_text(&reply.text, reply.about.as_deref())?
         };
         let user = submitted.turn();
         let revision = ledger

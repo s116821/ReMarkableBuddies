@@ -167,7 +167,6 @@ impl StageLimits {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(crate) fn shared(deadline: Instant) -> Self {
         Self {
             recognition: deadline,
@@ -192,6 +191,18 @@ pub(crate) fn run_owned<E: LLMEngine>(
     canceled: &mut dyn FnMut() -> bool,
     context: TargetRun<'_, '_>,
     produced: &mut Option<crate::conversation::WriterSelection>,
+) -> Report {
+    receive(ledger, engine, input, canceled, context, produced, None)
+}
+
+pub(super) fn receive<E: LLMEngine + ?Sized>(
+    ledger: &Ledger,
+    engine: &mut E,
+    input: &Request,
+    canceled: &mut dyn FnMut() -> bool,
+    context: TargetRun<'_, '_>,
+    produced: &mut Option<crate::conversation::WriterSelection>,
+    composer: Option<(&SubmittedUser, &crate::conversation::ContextView)>,
 ) -> Report {
     let TargetRun {
         config,
@@ -232,7 +243,24 @@ pub(crate) fn run_owned<E: LLMEngine>(
             .geometry
             .as_ref()
             .context("bounded target absent")?;
-        let user = super::stage(operation, "user");
+        let user = if let Some((submitted, _)) = composer {
+            submitted.check_current(ledger)?;
+            let turn = submitted.turn();
+            ensure!(
+                accepted.is_none()
+                    && installed_region.is_none()
+                    && turn.exchange == operation
+                    && turn.conversation == conversation
+                    && turn.text.as_ref() == Some(text)
+                    && submitted.heads().0 == root
+                    && turn.id == super::stage(operation, "composer-user")
+                    && ledger.inherits_writer_target(turn, reference)?,
+                "submitted Writer selection differs from the earlier question"
+            );
+            turn.id
+        } else {
+            super::stage(operation, "user")
+        };
         if let Some(accepted) = accepted {
             ensure!(
                 accepted.id == user
@@ -252,7 +280,8 @@ pub(crate) fn run_owned<E: LLMEngine>(
                 .store()
                 .value(Namespace::Conversation, stage)?
                 .is_none()
-                && (accepted.is_some()
+                && (composer.is_some()
+                    || accepted.is_some()
                     || ledger
                         .store()
                         .value(Namespace::Conversation, user)?
@@ -301,28 +330,31 @@ pub(crate) fn run_owned<E: LLMEngine>(
             "target handwriting context unavailable"
         );
         progress()?;
-        // A durable stage precedes the first POST. Reopen never repeats it.
-        let prepared = ledger.append(
-            super::stage(operation, "target-normalization-admission"),
-            root,
-            Turn {
-                id: stage,
-                conversation,
-                exchange: operation,
-                sequence: 0,
-                role: Role::User,
-                mode: Mode::Writer,
-                outcome: Outcome::Prepared,
-                text: None,
-                sources: vec![],
-                correction_of: None,
-                created_ms: now(),
-                updated_ms: now(),
-                completion: None,
-            },
-            vec![],
-        )?;
-        frame.acknowledge(ledger, &prepared)?;
+        // A composer submission is already a durable, one-use admission.
+        // Appending another user turn would invalidate its exact saved root.
+        if composer.is_none() {
+            let prepared = ledger.append(
+                super::stage(operation, "target-normalization-admission"),
+                root,
+                Turn {
+                    id: stage,
+                    conversation,
+                    exchange: operation,
+                    sequence: 0,
+                    role: Role::User,
+                    mode: Mode::Writer,
+                    outcome: Outcome::Prepared,
+                    text: None,
+                    sources: vec![],
+                    correction_of: None,
+                    created_ms: now(),
+                    updated_ms: now(),
+                    completion: None,
+                },
+                vec![],
+            )?;
+            frame.acknowledge(ledger, &prepared)?;
+        }
         let mut progress = || -> Result<()> {
             ensure!(
                 !canceled() && Instant::now() < limits.work,
@@ -357,7 +389,7 @@ pub(crate) fn run_owned<E: LLMEngine>(
         );
         let normalized = NormalizedTextSource::new(
             conversation,
-            super::stage(operation, "user"),
+            user,
             document.clone(),
             TextScope::Page { page: 1 },
             guidance.clone(),
@@ -421,7 +453,11 @@ pub(crate) fn run_owned<E: LLMEngine>(
             Some(super::ReceivedInput::Regional(Box::new(
                 super::RegionalInput {
                     proof: regional,
-                    accepted,
+                    accepted: match composer {
+                        Some((submitted, _)) => WriterUser::Composer(submitted),
+                        None => accepted.map_or(WriterUser::Fresh, WriterUser::Regional),
+                    },
+                    history: composer.map(|(_, history)| history),
                 },
             ))),
         ))
