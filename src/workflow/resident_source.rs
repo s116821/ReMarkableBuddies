@@ -4750,10 +4750,15 @@ pub(crate) mod tests {
                 if let Some(index) = events
                     .iter()
                     .position(|event| *event == "depart after observing target")
-                    .filter(|_| match &result {
-                        Ok(Reply::Observed(_)) => events.contains(&"insert"),
-                        Ok(Reply::Captured(_)) => self._fixture.successor_position().is_file(),
-                        _ => false,
+                    .filter(|_| {
+                        // The peer records the first selected non-source page before
+                        // replying to Observe, for both insertion and bound reuse.
+                        let Ok(Reply::Observed(facts)) = &result else {
+                            return false;
+                        };
+                        let (selected, _) = self._fixture.opened_page_probe();
+                        std::fs::read_to_string(selected)
+                            .is_ok_and(|page| page == facts.page().page.to_string())
                     })
                 {
                     events.remove(index);
@@ -4763,8 +4768,7 @@ pub(crate) mod tests {
                         switch,
                     )
                     .expect("fixture notebook switch");
-                    // Reuse captures the selected neighbor after observing it.
-                    // Allow the final proof read's guard, then leave the page.
+                    // Let the observation finish, then leave the page.
                     use crate::device::interaction::Interaction;
                     *input = RequestInput::scripted(
                         [Ok(vec![]), Ok(vec![Interaction::Invalidated])]
