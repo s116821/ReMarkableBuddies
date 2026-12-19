@@ -67,6 +67,210 @@ fn request(records: &[Record], conversation: Uuid, id: Uuid) -> Result<&Turn> {
 }
 
 impl Ledger {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn bound_resident_reader_capture(
+        &self,
+        request: &Turn,
+        binding: &super::BindingReceipt,
+        preferred_capture: Option<Uuid>,
+    ) -> Result<Option<Box<super::ResidentCaptureHistory>>> {
+        if !resident_source_is_bound(request, binding)? {
+            return Ok(None);
+        }
+        let records = self.inspect(request.conversation, false)?;
+        Ok(
+            Self::resident_reader_capture_from(&records, request, binding, preferred_capture)
+                .cloned()
+                .map(Box::new),
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn resident_reader_capture_from<'a>(
+        records: &'a [Record],
+        request: &Turn,
+        binding: &super::BindingReceipt,
+        preferred_capture: Option<Uuid>,
+    ) -> Option<&'a super::ResidentCaptureHistory> {
+        use std::collections::BTreeMap;
+
+        // Scope each turn from the binding and retained captures. An older
+        // request may have searched a whole file or used a different page.
+        let prior = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(turn)
+                    if turn.role == Role::User
+                        && turn.outcome == Outcome::Interpreted
+                        && turn.sequence < request.sequence =>
+                {
+                    Some((turn.id, turn))
+                }
+                _ => None,
+            })
+            .collect::<BTreeMap<_, _>>();
+        records
+            .iter()
+            .filter_map(|record| match record {
+                Record::ResidentCapture(capture)
+                    if capture.before.document == binding.source.document
+                        && capture.before.page == binding.source.page =>
+                {
+                    prior
+                        .get(&capture.turn)
+                        .filter(|turn| turn.sources.contains(&capture.id))
+                        .map(|turn| (turn.sequence, capture.id, capture))
+                }
+                _ => None,
+            })
+            .max_by_key(|(sequence, id, _)| (Some(*id) == preferred_capture, *sequence, *id))
+            .map(|(_, _, capture)| capture.as_ref())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn selected_native_followup_page(
+        records: &[Record],
+        request: &Turn,
+        binding: &super::BindingReceipt,
+        preferred_capture: Option<Uuid>,
+    ) -> Result<(super::ContextView, RequestSource)> {
+        ensure!(
+            resident_source_is_bound(request, binding)?,
+            SourceResolutionRefusal::InvalidSource
+        );
+        let original =
+            Self::resident_reader_capture_from(records, request, binding, preferred_capture)
+                .ok_or(SourceResolutionRefusal::InvalidSource)?;
+        let source = RequestSource::CapturedPage {
+            origin_turn: original.turn,
+            source_record: original.id,
+        };
+        let mut input = request.clone();
+        input.sources = vec![original.id];
+        Ok((
+            super::ContextView {
+                turns: vec![input],
+                resident_captures: vec![original.clone()],
+                ..Default::default()
+            },
+            source,
+        ))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn bound_reader_followup_context(
+        &self,
+        request: &Turn,
+        binding: &super::BindingReceipt,
+    ) -> Result<super::ContextView> {
+        use super::target::{Action, TargetUse};
+        use crate::storage::Namespace;
+
+        let mut page = super::ContextView::default();
+        if let Some(envelope) = self
+            .store
+            .value(Namespace::Conversation, TargetUse::id(request.id))?
+        {
+            let Record::TargetUse(used) = Self::decode(&envelope)? else {
+                anyhow::bail!("Reader turn target use differs");
+            };
+            ensure!(
+                used.turn == request.id && used.conversation == request.conversation,
+                "Reader turn target owner differs"
+            );
+            if used.action == Action::Inherit {
+                page.targets = self.target_views(std::slice::from_ref(&*used))?;
+                page.target_uses.push(*used);
+            }
+        }
+        let preferred = page
+            .targets
+            .first()
+            .map(|view| view.target.source.record.record);
+        if binding.evidence_origin == super::settlement::STOCK_READER_ORIGIN {
+            let records = self.inspect(request.conversation, false)?;
+            return Self::stock_followup_page(&records, request, binding, page);
+        }
+        let Some(capture) = self.bound_resident_reader_capture(request, binding, preferred)? else {
+            return Ok(super::ContextView::default());
+        };
+        let original = match page.targets.first().map(|view| &view.source) {
+            Some(Record::ResidentCapture(pinned)) if pinned.id == capture.id => {
+                ensure!(
+                    pinned.conversation == request.conversation
+                        && pinned.turn == capture.turn
+                        && pinned.before.page == capture.before.page
+                        && pinned.before.document == capture.before.document,
+                    "Inherited Reader target source differs"
+                );
+                (**pinned).clone()
+            }
+            _ => {
+                page.targets.clear();
+                page.target_uses.clear();
+                *capture
+            }
+        };
+        let mut input = request.clone();
+        input.sources = vec![original.id];
+        page.resident_captures.push(original);
+        page.turns.push(input);
+        Ok(page)
+    }
+
+    /// Select the bound source separately from the recent text window. Typed
+    /// exchanges have no new capture, even when the initial question ages out.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(super) fn stock_followup_page(
+        records: &[Record],
+        request: &Turn,
+        binding: &super::BindingReceipt,
+        mut page: super::ContextView,
+    ) -> Result<super::ContextView> {
+        let preferred = page
+            .targets
+            .first()
+            .map(|view| view.target.source.record.record);
+        let images: std::collections::BTreeMap<_, _> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Source(image) => Some((image.id, image)),
+                _ => None,
+            })
+            .collect();
+        let eligible = records.iter().filter_map(|record| match record {
+            Record::Turn(turn)
+                if turn.outcome == Outcome::Interpreted && turn.sequence < request.sequence =>
+            {
+                turn.sources.iter().find_map(|id| {
+                    let image = *images.get(id)?;
+                    stock_captured_page_matches(image, turn, binding)
+                        .then_some((turn.sequence, image))
+                })
+            }
+            _ => None,
+        });
+        let Some((_, image)) = eligible
+            .max_by_key(|(sequence, image)| (Some(image.id) == preferred, *sequence, image.id))
+        else {
+            return Ok(super::ContextView::default());
+        };
+        match page.targets.first().map(|view| &view.source) {
+            Some(Record::Source(pinned)) if pinned.id == image.id => {
+                ensure!(pinned == image, "Inherited Reader target source differs");
+            }
+            _ => {
+                page.targets.clear();
+                page.target_uses.clear();
+            }
+        }
+        let mut input = request.clone();
+        input.sources = vec![image.id];
+        page.sources.push(image.clone());
+        page.turns.push(input);
+        Ok(page)
+    }
+
     /// Resolve the caller's declaration as ordinary historical data only.
     /// A subsequent receiver must validate its own snapshot and Provider key.
     pub fn resolve_request_source(
@@ -115,8 +319,23 @@ impl Ledger {
             directive,
             &records,
             anchor.as_ref(),
+            false,
+            false,
         )
     }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn resident_source_is_bound(request: &Turn, binding: &super::BindingReceipt) -> Result<bool> {
+    ensure!(
+        binding.conversation == request.conversation,
+        SourceResolutionRefusal::InvalidSource
+    );
+    Ok(binding.source.document == binding.observed_document
+        && binding
+            .observed_order
+            .windows(2)
+            .any(|pair| pair == [binding.source.page, binding.observed_page]))
 }
 
 /// Only callers that have validated the complete ordinary snapshot may use this.
@@ -126,6 +345,8 @@ fn from_records(
     directive: SourceDirective,
     records: &[Record],
     historical: Option<&RequestEvidence>,
+    exact_original_bytes: bool,
+    allow_notebook: bool,
 ) -> Result<RequestSource> {
     use SourceResolutionRefusal as Refusal;
     ensure!(
@@ -135,20 +356,10 @@ fn from_records(
     let current = request(records, conversation, request_turn)?;
     match directive {
         SourceDirective::Explicit(choice) => {
-            match original(records, current, choice, 512 * 1024)
+            original(records, current, choice, 512 * 1024, allow_notebook)
                 .map_err(|_| Refusal::InvalidSource)?
-            {
-                SourceAssociation::NoDocument => Ok(RequestSource::NoDocument),
-                SourceAssociation::Original {
-                    origin_turn,
-                    source_record,
-                    expected,
-                } => Ok(RequestSource::Original {
-                    origin_turn,
-                    source_record: source_id(&source_record).ok_or(Refusal::InvalidSource)?,
-                    expected,
-                }),
-            }
+                .request_source()
+                .map_err(|_| Refusal::InvalidSource.into())
         }
         SourceDirective::Inherit {
             request_turn: prior_request,
@@ -185,10 +396,18 @@ fn from_records(
                     ensure!(expected.is_none(), Refusal::UnexpectedKey);
                     Ok(RequestSource::NoDocument)
                 }
+                prior @ SourceAssociation::CapturedPage { .. } => {
+                    ensure!(expected.is_none(), Refusal::UnexpectedKey);
+                    let choice = prior.request_source()?;
+                    let source = original(records, current, choice, 512 * 1024, allow_notebook)
+                        .map_err(|_| Refusal::InvalidSource)?;
+                    ensure!(source == prior, Refusal::ChangedSource);
+                    source.request_source()
+                }
                 SourceAssociation::Original {
                     origin_turn,
                     source_record,
-                    ..
+                    expected: original_key,
                 } => {
                     let source_identity =
                         source_id(&source_record).ok_or(Refusal::InvalidSource)?;
@@ -201,12 +420,22 @@ fn from_records(
                         origin_turn,
                         source_record: current_source,
                         expected,
-                    } = original(records, current, choice, 512 * 1024)
+                    } = original(records, current, choice, 512 * 1024, allow_notebook)
                         .map_err(|_| Refusal::InvalidSource)?
                     else {
                         return Err(Refusal::InvalidSource.into());
                     };
                     ensure!(current_source == source_record, Refusal::ChangedSource);
+                    if matches!(source_record.as_ref(), Record::ArchivedNormalizedSource(_)) {
+                        ensure!(expected == original_key, Refusal::ChangedSource);
+                    } else if exact_original_bytes {
+                        ensure!(
+                            expected.document == original_key.document
+                                && expected.format == original_key.format
+                                && expected.source_sha256 == original_key.source_sha256,
+                            Refusal::ChangedSource
+                        );
+                    }
                     Ok(RequestSource::Original {
                         origin_turn,
                         source_record: source_identity,
@@ -224,10 +453,20 @@ pub(super) fn for_frame(
     conversation: Uuid,
     request_turn: Uuid,
     directive: SourceDirective,
+    exact_original_bytes: bool,
+    allow_notebook: bool,
 ) -> Result<RequestSource> {
     match directive {
         SourceDirective::Explicit(source) => Ok(source),
-        inherited => from_records(conversation, request_turn, inherited, records, None),
+        inherited => from_records(
+            conversation,
+            request_turn,
+            inherited,
+            records,
+            None,
+            exact_original_bytes,
+            allow_notebook,
+        ),
     }
 }
 

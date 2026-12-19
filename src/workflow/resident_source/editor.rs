@@ -1,0 +1,747 @@
+//! One outstanding editor subscription in the installed Reader loop.
+//! The application only receives text on a deliberate action. Navigating away
+//! or starting another gesture drops the subscription without touching text.
+use super::{operation, runtime_fingerprint, ResidentSourceOwner, ServiceHealth, Session};
+use crate::{
+    conversation::{Ledger, SelectedAdmission, SourceObservation, SubmittedUser},
+    device::{
+        request_input::RequestInput,
+        stock_reader::{Notebook, Selection, VisitEvents},
+        touch::TriggerCorner,
+    },
+    storage::Uuid,
+    workflow::{
+        conversation_dispatch::TypedReplyDelivery,
+        orchestrator::stock_reader::{exchange::LiveExchange, revisit, StockTypedBaseline},
+        resident_output::ReplyKeyboard,
+        Workflow,
+    },
+};
+use anyhow::{ensure, Context, Result};
+use remarkable_open_sdk::{
+    native_adapter::{DraftBinding, Reply, RuntimeIdentity},
+    OperationId, PageKey, Uuid as NativeId,
+};
+
+enum DraftWait {
+    Idle,
+    Answering,
+}
+
+enum Subscription {
+    WaitingForSave(DraftBinding),
+    First,
+    Ordinary,
+}
+
+#[derive(Default)]
+pub(super) struct DraftInput {
+    corner: Option<TriggerCorner>,
+    visits: Option<VisitEvents>,
+    visit_pending: bool,
+    history_supported: bool,
+    history: Option<Box<LiveExchange>>,
+    returned: Vec<revisit::ReturnedAnswer>,
+    deferred: Option<Box<revisit::SharedReturn>>,
+    baseline: Option<StockTypedBaseline>,
+    subscription: Option<Subscription>,
+    offer: Option<Offer>,
+    selected: Option<Uuid>,
+    // A listener may retire while an input observer is still open.
+    pub(super) shared_keyboard: Option<ReplyKeyboard>,
+}
+
+pub(in crate::workflow) struct Offer {
+    pub armed: StockTypedBaseline,
+    pub draft: OperationId,
+    pub text: String,
+    pub input: RequestInput,
+    // Present only when a second Submit displaced an active Reader answer.
+    pub retained: Option<SubmittedUser>,
+}
+
+// A verified failure notice can delimit the next draft even on a failed turn.
+pub(in crate::workflow) struct EditorReply {
+    pub delivery: Result<TypedReplyDelivery>,
+    pub next: Option<StockTypedBaseline>,
+}
+
+impl EditorReply {
+    fn finish(self, editor: Option<&mut DraftInput>) -> Result<()> {
+        if let Some(editor) = editor {
+            if self.delivery.is_ok() {
+                editor.delivered(self.next);
+            } else if editor.enabled() {
+                // A notice does not grant ownership of an undoable answer.
+                editor.stage(self.next);
+            }
+        }
+        self.delivery.map(|_| ())
+    }
+}
+
+// Unwind only the gesture wait. This wakeup does not admit a touch request.
+#[derive(Debug)]
+pub(in crate::workflow) struct Submitted;
+impl std::fmt::Display for Submitted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Editor submitted a draft")
+    }
+}
+impl std::error::Error for Submitted {}
+
+// Protocol v4 also covers older plugins without draft or ink commands.
+pub(super) fn matches_preview(identity: &RuntimeIdentity) -> bool {
+    runtime_fingerprint(&identity.adapter_sha256)
+        == include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256").trim()
+}
+
+impl DraftInput {
+    pub(super) fn configure_shortcut(&mut self, corner: TriggerCorner, identity: &RuntimeIdentity) {
+        if matches_preview(identity) && super::editor_shortcut_configured() {
+            self.corner = Some(corner);
+        }
+    }
+
+    pub(super) fn configure(&mut self, corner: TriggerCorner, identity: &RuntimeIdentity) {
+        self.configure_shortcut(corner, identity);
+        if matches_preview(identity) {
+            self.history_supported = true;
+            self.watch_visits();
+        }
+    }
+
+    pub(super) fn configure_shared(
+        &mut self,
+        corner: TriggerCorner,
+        identity: &RuntimeIdentity,
+    ) -> Result<()> {
+        // Creating or dropping a virtual input device during the gesture
+        // wait invalidates that observer. Share one keyboard across visits.
+        let keyboard = crate::device::keyboard::Keyboard::try_new(false, true)?;
+        self.shared_keyboard = Some(std::rc::Rc::new(std::cell::RefCell::new(keyboard)));
+        self.configure_shortcut(corner, identity);
+        if matches_preview(identity) {
+            self.watch_visits();
+        }
+        Ok(())
+    }
+
+    fn watch_visits(&mut self) {
+        self.visit_pending = true;
+        self.visits = Notebook::installed()
+            .and_then(|book| VisitEvents::new(&book))
+            .inspect_err(|err| log::warn!("Editor visit notifications unavailable: {err}"))
+            .ok();
+    }
+
+    pub(super) fn enabled(&self) -> bool {
+        self.corner.is_some()
+    }
+
+    pub(super) fn delivered(&mut self, baseline: Option<StockTypedBaseline>) {
+        self.history = baseline
+            .as_ref()
+            .map(|saved| Box::new(LiveExchange::delivered(saved.clone())));
+        if self.enabled() {
+            self.stage(baseline);
+        }
+    }
+    pub(super) fn arm_selected(&mut self, conversation: Uuid, next: Option<StockTypedBaseline>) {
+        if self.enabled() && next.is_some() {
+            self.selected = Some(conversation);
+            self.stage(next);
+        }
+    }
+
+    pub(super) fn supports_history(&self) -> bool {
+        self.history_supported
+    }
+    pub(super) fn stage(&mut self, baseline: Option<StockTypedBaseline>) {
+        self.baseline = baseline;
+    }
+}
+
+impl StockTypedBaseline {
+    pub(in crate::workflow) fn submitted_page(
+        notebook: &Notebook,
+        identity: &RuntimeIdentity,
+        expected: &SourceObservation,
+    ) -> Result<Selection> {
+        let editor = format!("{}:{}", identity.pid, identity.start_ticks);
+        let selected = notebook.select_in(&editor)?;
+        ensure!(
+            super::runtime_session(identity) == expected.session
+                && selected.document() == expected.document
+                && selected.page() == expected.page
+                && selected.visit == expected.visit,
+            "Submitted native page changed"
+        );
+        Ok(selected)
+    }
+
+    pub(super) fn subscription(&self) -> Result<DraftBinding> {
+        let (before, after) = self.draft_boundary()?;
+        let source = self.observation();
+        let key = |id: Uuid| NativeId::parse(&id.to_string()).context("Invalid editor page ID");
+        let page = PageKey {
+            document: key(source.document)?,
+            page: key(source.page)?,
+        };
+        Ok(draft_binding(page, before, after))
+    }
+}
+
+fn draft_binding(page: PageKey, before: String, after: String) -> DraftBinding {
+    DraftBinding {
+        page,
+        key_combination: 0x0100_0004, // Qt::Key_Return without modifiers
+        commit: "\n".into(),
+        before,
+        after,
+    }
+}
+
+impl super::ReaderSave {
+    // Offer once, after the renderer releases the keyboard. The complete
+    // first transcript can identify a field but cannot authorize a clear.
+    pub(super) fn first_subscription(&mut self) -> Option<DraftBinding> {
+        if !matches!(self.pending, Some(super::ReaderSavePending::Ordinary(_))) {
+            return None;
+        }
+        let page = self.first_page.take()?;
+        let (before, after) = StockTypedBaseline::composer_boundary(&self.expected)?;
+        Some(draft_binding(page, before, after))
+    }
+}
+
+impl ResidentSourceOwner {
+    pub(in crate::workflow) fn handle_exchange_history(
+        &mut self,
+        health: &mut ServiceHealth,
+        mut released: crate::device::request_input::ReleasedReaderInput,
+    ) {
+        use crate::device::{interaction::Interaction, request_input::ResidentGesture};
+        let action = match released.gesture {
+            ResidentGesture::Undo => Interaction::Undo,
+            ResidentGesture::Redo => Interaction::Redo,
+            _ => return,
+        };
+        let Some(mut history) = self.editor.history.take() else {
+            return;
+        };
+        let Some(runtime) = self.native_reply_identity() else {
+            return;
+        };
+        // Retire a pending listener before acquiring the same editor connection.
+        // It is safe to rearm only from a verified outcome.
+        self.cancel_editor();
+        self.reconnect = true;
+        let ledger = Ledger::new(self.store.clone());
+        let result = self.editor_session().and_then(|session| {
+            let result = history.handle(
+                action,
+                &ledger,
+                &runtime,
+                session,
+                health,
+                &mut released.input,
+            );
+            // The dedicated editor connection has its own durable reservation.
+            // Do not turn a missing history reply into a permanent navigation loss.
+            session.retire_draft();
+            result
+        });
+        match result {
+            Ok(baseline) => {
+                self.editor.history = Some(history);
+                if self.editor.enabled() {
+                    self.editor.stage(Some(baseline));
+                }
+            }
+            Err(error) => {
+                self.editor.visit_pending = true;
+                log::info!("Conversation history action stopped: {error:#}");
+            }
+        }
+    }
+    fn editor_session(&mut self) -> Result<&mut Session> {
+        self.session
+            .as_mut()
+            .and_then(|s| s.editor())
+            .context("Editor session absent")
+    }
+
+    fn retire_subscription(&mut self) {
+        if self.editor.subscription.take().is_some() {
+            if let Ok(session) = self.editor_session() {
+                session.retire_draft();
+            }
+            self.reconnect = true;
+        }
+    }
+
+    pub(super) fn cancel_editor(&mut self) {
+        self.retire_subscription();
+        self.editor.history = None;
+        self.editor.baseline = None;
+        self.editor.offer = None;
+        self.editor.selected = None;
+    }
+
+    pub(super) fn keep_first_subscription(&mut self) -> bool {
+        let Some(Subscription::WaitingForSave(offered)) = &self.editor.subscription else {
+            return false;
+        };
+        let verified = self
+            .editor
+            .baseline
+            .as_ref()
+            .and_then(|b| b.subscription().ok());
+        if verified.as_ref() == Some(offered) {
+            self.editor.subscription = Some(Subscription::First);
+            return true;
+        }
+        // Keep any freshly verified history and baseline for a normal wait.
+        self.retire_subscription();
+        false
+    }
+
+    fn check_visit(
+        &mut self,
+        health: &mut ServiceHealth,
+        reader: bool,
+        shared: Option<&SelectedAdmission>,
+    ) {
+        // A second notebook can reopen before the first has saved. Each
+        // confirmed live edit keeps its own read-only watch until settlement.
+        if !self.editor.returned.is_empty() {
+            if let Some(runtime) = self.native_reply_identity() {
+                let ledger = Ledger::new(self.store.clone());
+                let listen = self.editor.enabled();
+                let pending = &mut self.editor.visit_pending;
+                self.editor.returned.retain_mut(|returned| {
+                    match returned.confirm(&ledger, &runtime) {
+                        Ok(false) => return true,
+                        Ok(true) => *pending |= listen,
+                        Err(err) => log::warn!("Returned answer save unconfirmed: {err:#}"),
+                    }
+                    false
+                });
+            }
+        }
+        let Some(identity) = self.next_visit() else {
+            return;
+        };
+        // Handwriting does not need a keyboard shortcut, but a return edit
+        // still requires the installed editor profile that supports InsertText.
+        if shared.is_some() && !matches_preview(&identity) {
+            return;
+        }
+        let store = self.store.clone();
+        let mut attempted = false;
+        let listen = self.editor.enabled();
+        let mut deferred = self.editor.deferred.take();
+        let insert = |conversation: Uuid, insertion, start: &mut dyn FnMut() -> Result<()>| {
+            attempted = true;
+            self.reconnect = true;
+            let session = self.editor_session()?;
+            let result = session.with_editor(health, true, |client, deadline, progress| {
+                client.insert_text_with_progress(
+                    conversation,
+                    operation(),
+                    insertion,
+                    deadline,
+                    start,
+                    progress,
+                )
+            });
+            session.finish_source_request();
+            result
+        };
+        let visit = match shared {
+            Some(admission) => revisit::shared(admission, &identity, &mut deferred, insert),
+            None => revisit::selected(&Ledger::new(store), &identity, reader, listen, insert),
+        };
+        self.editor.deferred = deferred;
+        match visit {
+            Ok(Some(revisit::Visit::Listen(conversation, armed))) if shared.is_some() => {
+                self.editor.arm_selected(conversation, Some(*armed));
+            }
+            Ok(Some(revisit::Visit::Listen(_, armed))) => self.editor.stage(Some(*armed)),
+            Ok(Some(revisit::Visit::Saving(save))) => self.editor.returned.push(*save),
+            Err(err) if attempted => log::warn!("Returning saved answer: {err:#}"),
+            // My files and unbound pages have no message to deliver.
+            _ => {}
+        }
+    }
+
+    fn poll_editor(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
+        if self.editor.subscription.is_none() {
+            let binding = if let Some(armed) = self.editor.baseline.as_ref() {
+                let binding = armed.subscription()?;
+                self.editor.subscription = Some(Subscription::Ordinary);
+                binding
+            } else if self.editor.enabled() && matches!(wait, DraftWait::Idle) {
+                let Some(binding) = self
+                    .reader_save
+                    .as_mut()
+                    .and_then(super::ReaderSave::first_subscription)
+                else {
+                    return Ok(false);
+                };
+                self.editor.subscription = Some(Subscription::WaitingForSave(binding.clone()));
+                binding
+            } else {
+                return Ok(false);
+            };
+            self.editor_session()?
+                .with_editor(health, true, |client, deadline, progress| match wait {
+                    DraftWait::Idle => {
+                        client.start_wait_for_draft(operation(), binding, deadline, progress)
+                    }
+                    DraftWait::Answering => client.start_wait_for_draft_with_progress(
+                        operation(),
+                        binding,
+                        deadline,
+                        progress,
+                    ),
+                })?;
+            return Ok(false);
+        }
+        // Leave the offer on the original peer until the saved page agrees.
+        if self.editor.baseline.is_none()
+            || matches!(
+                self.editor.subscription,
+                Some(Subscription::WaitingForSave(_))
+            )
+            || !self.editor_session()?.draft_ready()?
+        {
+            return Ok(false);
+        }
+        let corner = self.editor.corner.clone().context("Shortcut not enabled")?;
+        let mut input = RequestInput::new(corner, None)?;
+        let reply =
+            self.editor_session()?
+                .with_editor(health, false, |client, deadline, progress| {
+                    client.finish_wait_for_draft(deadline, progress)
+                })?;
+        match reply {
+            Some(Reply::DraftSubmitted { draft, text, .. }) => {
+                input.require_quiet()?;
+                if self
+                    .editor
+                    .baseline
+                    .as_ref()
+                    .is_some_and(|armed| armed.already_retained(&text))
+                {
+                    // Retire this offer without acknowledging or clearing it.
+                    // A correction on the same page must still reach Buddy.
+                    self.cancel_editor();
+                    self.editor.visit_pending = true;
+                    return Ok(false);
+                }
+                self.editor.offer = Some(Offer {
+                    armed: self
+                        .editor
+                        .baseline
+                        .take()
+                        .context("Missing editor baseline")?,
+                    draft,
+                    text,
+                    input,
+                    retained: None,
+                });
+                Ok(true)
+            }
+            Some(Reply::Rejected(_)) => {
+                self.refuse_subscription();
+                Ok(false)
+            }
+            None => Ok(false),
+            _ => anyhow::bail!("Unexpected response to editor subscription"),
+        }
+    }
+
+    fn accept_next(&mut self, ledger: &Ledger, notebook: &Notebook) -> Result<()> {
+        let identity = self.native_reply_identity().context("Editor visit ended")?;
+        let offer = self
+            .editor
+            .offer
+            .as_mut()
+            .context("Missing submitted draft")?;
+        StockTypedBaseline::submitted_page(notebook, &identity, offer.armed.observation())?;
+        offer.input.require_quiet()?;
+        let operation = Uuid::from_bytes(*offer.draft.0.as_bytes());
+        offer.retained = Some(offer.armed.retain_live(ledger, operation, &offer.text)?);
+        Ok(())
+    }
+
+    fn refuse_subscription(&mut self) {
+        if matches!(self.editor.subscription, Some(Subscription::First)) {
+            // The early peer could already have closed before the save.
+            // Keep the verified page for its ordinary post-save listener.
+            self.retire_subscription();
+        } else {
+            self.cancel_editor();
+        }
+    }
+
+    fn editor_submitted(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
+        self.poll_editor(health, wait).or_else(|error| {
+            self.refuse_subscription();
+            self.progress(health)?;
+            log::warn!("Editor subscription ended: {error:#}");
+            Ok(false)
+        })
+    }
+
+    pub(in crate::workflow) fn shared_keyboard(&self) -> Result<ReplyKeyboard> {
+        self.editor
+            .shared_keyboard
+            .clone()
+            .context("Shared Reader keyboard absent")
+    }
+
+    fn next_visit(&mut self) -> Option<RuntimeIdentity> {
+        // A navigation signal can precede the old subscription's refusal.
+        // Coalesce it until the editor and the previous save have both settled.
+        if let Some(events) = &self.editor.visits {
+            match events.changed() {
+                Ok(changed) => self.editor.visit_pending |= changed,
+                Err(err) => {
+                    log::warn!("Editor visit notifications ended: {err}");
+                    self.editor.visits = None;
+                }
+            }
+        }
+        if !self.editor.visit_pending
+            || self.editor.baseline.is_some()
+            || self.reader_save.is_some()
+        {
+            return None;
+        }
+        let identity = self.native_reply_identity()?;
+        self.editor.visit_pending = false;
+        Some(identity)
+    }
+
+    #[cfg(test)]
+    pub(in crate::workflow) fn check_deferred_handwritten_answer(&self, saved: &str) -> Result<()> {
+        self.editor
+            .deferred
+            .as_ref()
+            .context("Verified question has no deferred shared answer")?
+            .check_handwritten_tail(saved)
+    }
+
+    pub(in crate::workflow) fn check_selected_editor(
+        &mut self,
+        health: &mut ServiceHealth,
+        reader: Option<&SelectedAdmission>,
+    ) -> Result<()> {
+        // A saved handwritten reply needs the live editor but no shortcut.
+        if let Some(reader) = reader.filter(|_| {
+            self.editor.enabled()
+                || self.editor.deferred.is_some()
+                || !self.editor.returned.is_empty()
+        }) {
+            self.check_visit(health, true, Some(reader));
+        }
+        if self.editor.selected.is_some() && self.editor_submitted(health, DraftWait::Idle)? {
+            return Err(Submitted.into());
+        }
+        Ok(())
+    }
+
+    pub(in crate::workflow) fn check_editor(
+        &mut self,
+        health: &mut ServiceHealth,
+        reader: bool,
+    ) -> Result<()> {
+        self.check_visit(health, reader, None);
+        if self.editor_submitted(health, DraftWait::Idle)? {
+            return Err(Submitted.into());
+        }
+        Ok(())
+    }
+}
+
+impl Workflow {
+    pub(in crate::workflow) fn defer_shared_answer(&mut self, answer: revisit::SharedReturn) {
+        if let Some(owner) = self.resident_source.as_mut() {
+            // A service follows one selected document. A later generated
+            // answer supersedes the earlier selected winner.
+            owner.editor.deferred = Some(Box::new(answer));
+            owner.editor.visit_pending = true;
+        }
+    }
+
+    pub(in crate::workflow) fn deliver_selected_offer(
+        &mut self,
+        config: &std::path::Path,
+    ) -> Result<()> {
+        let conversation = self
+            .resident_source
+            .as_ref()
+            .and_then(|owner| owner.editor.selected)
+            .context("Selected Reader conversation missing")?;
+        let offer = self
+            .take_editor_offer()
+            .context("Selected Reader offer missing")?;
+        let result = self.submit_selected_native_message(config, conversation, offer);
+        let healthy = !self.runtime_failed();
+        let owner = self
+            .resident_source
+            .as_mut()
+            .context("Selected Reader ended")?;
+        // Also release a rejected offer that never reached the clear.
+        owner.cancel_editor();
+        let reply = result?;
+        if healthy && matches!(reply.delivery?, TypedReplyDelivery::Confirmed) {
+            owner.editor.arm_selected(conversation, reply.next);
+        }
+        Ok(())
+    }
+
+    pub(in crate::workflow) fn take_editor_offer(&mut self) -> Option<Offer> {
+        self.resident_source.as_mut()?.editor.offer.take()
+    }
+
+    /// Use only the question just presented by the running request. A visit
+    /// notification for a different page must never replace its listener.
+    pub(in crate::workflow) fn poll_next_submit(
+        &mut self,
+        question: Option<StockTypedBaseline>,
+    ) -> Result<bool> {
+        let Some(owner) = self.resident_source.as_mut().filter(|o| o.editor.enabled()) else {
+            return Ok(false);
+        };
+        if owner.editor.offer.is_some() {
+            return Err(Submitted.into());
+        }
+        if let Some(armed) = question {
+            owner.editor.stage(Some(armed));
+        }
+        let health = self
+            .service_health
+            .as_mut()
+            .context("Missing editor health")?;
+        // The question is already on the page. Share the successor listener
+        // so displaying progress never competes with the next Submit.
+        owner.editor_submitted(health, DraftWait::Answering)
+    }
+
+    pub(in crate::workflow) fn next_editor_message(
+        &mut self,
+        ledger: &Ledger,
+        notebook: &Notebook,
+        question: Option<StockTypedBaseline>,
+    ) -> Result<()> {
+        if self.poll_next_submit(question)? {
+            let owner = self
+                .resident_source
+                .as_mut()
+                .context("Missing editor owner")?;
+            match owner.accept_next(ledger, notebook) {
+                Ok(()) => return Err(Submitted.into()),
+                Err(error) => {
+                    owner.cancel_editor();
+                    log::warn!("Next draft was not accepted: {error:#}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::workflow) fn end_next_message_wait(&mut self) {
+        if let Some(owner) = self.resident_source.as_mut() {
+            if owner.editor.offer.is_none() {
+                owner.cancel_editor();
+            }
+        }
+    }
+
+    pub(in crate::workflow) fn clear_editor_draft(
+        &mut self,
+        input: &mut RequestInput,
+        conversation: Uuid,
+        draft: OperationId,
+    ) -> Result<()> {
+        let owner = self
+            .resident_source
+            .as_mut()
+            .context("Missing editor owner")?;
+        let health = self
+            .service_health
+            .as_mut()
+            .context("Missing editor health")?;
+        let receipt =
+            owner
+                .editor_session()?
+                .with_editor(health, false, |client, deadline, progress| {
+                    client.acknowledge_draft_with_progress(
+                        conversation,
+                        draft,
+                        draft,
+                        true,
+                        deadline,
+                        &mut || {
+                            progress()?;
+                            input.require_quiet()
+                        },
+                    )
+                })?;
+        ensure!(
+            matches!(receipt, Reply::DraftCleared),
+            "Editor did not confirm the clear"
+        );
+        // The acknowledged draft no longer needs its connection. A later
+        // question can now subscribe with its own operation and boundary.
+        owner.cancel_editor();
+        Ok(())
+    }
+
+    pub(in crate::workflow) fn finish_editor_offer(
+        &mut self,
+        reply: Result<EditorReply>,
+    ) -> Result<()> {
+        let healthy = !self.runtime_failed();
+        let editor = self.resident_source.as_mut().and_then(|owner| {
+            // Dropping the peer also cancels offers rejected before retention.
+            owner.cancel_editor();
+            healthy.then_some(&mut owner.editor)
+        });
+        reply?.finish(editor)
+    }
+}
+
+#[cfg(test)]
+pub(in crate::workflow) fn check_failed_reply_subscription(
+    saved: &StockTypedBaseline,
+) -> Result<()> {
+    let expected = saved.subscription()?;
+    for (corner, next, armed) in [
+        (Some(TriggerCorner::LowerRight), Some(saved.clone()), true),
+        (Some(TriggerCorner::LowerRight), None, false),
+        (None, Some(saved.clone()), false),
+    ] {
+        let mut editor = DraftInput {
+            corner,
+            ..Default::default()
+        };
+        let reply = EditorReply {
+            delivery: Err(anyhow::anyhow!("provider failed")),
+            next,
+        };
+        let error = reply.finish(Some(&mut editor)).unwrap_err();
+        assert_eq!(error.to_string(), "provider failed");
+        assert!(editor.history.is_none() && editor.offer.is_none() && !editor.visit_pending);
+        let subscription = editor
+            .baseline
+            .map(|page| page.subscription())
+            .transpose()?;
+        assert!(subscription.as_ref() == armed.then_some(&expected));
+    }
+    Ok(())
+}

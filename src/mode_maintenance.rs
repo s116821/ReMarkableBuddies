@@ -1,12 +1,15 @@
-//! Explicit local mode intent. No worker, provider or native activation.
+//! Explicit mode intent and separately qualified first-group control.
 use crate::{
     config::Config,
     storage::{
         self, files,
         maintenance::Refusal,
-        sync::mode::{
-            self, OrdinaryModeLease, SyncModeLease, SyncModeReceipt, SyncModeSnapshot,
-            SyncModeToken,
+        sync::{
+            isolated_provision, isolated_read,
+            mode::{
+                self, OrdinaryModeLease, SyncModeLease, SyncModeReceipt, SyncModeSnapshot,
+                SyncModeToken,
+            },
         },
         Store, Uuid,
     },
@@ -19,10 +22,18 @@ use std::{
     sync::Arc,
 };
 
+#[cfg(target_os = "linux")]
+mod download_output;
+mod drive_credential;
+#[cfg(target_os = "linux")]
+pub(crate) use drive_credential::RefreshWriter;
+#[cfg(target_os = "linux")]
+pub(crate) use drive_credential::{installed_drive_client_id, InstalledDriveRegistration};
+#[cfg(target_os = "linux")]
+pub(crate) use drive_credential::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};
+
 pub const MAX_INPUT: usize = 16 * 1024;
 pub const MAX_OUTPUT: usize = 16 * 1024;
-
-mod drive_credential;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -30,7 +41,11 @@ pub enum Operation {
     Initialize,
     Inspect,
     Choose,
+    CreateGroup,
+    ProvisionIsolatedBackup,
     DriveCredential,
+    ReadIsolatedBackup,
+    DownloadIsolatedBackup,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -131,6 +146,10 @@ struct Data {
     current_snapshot: Current,
     receipt: Option<SyncModeReceipt>,
     receipt_status: Option<ReceiptStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    control: Option<storage::sync::selected::GroupOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isolated_root: Option<isolated_provision::Outcome>,
 }
 
 struct OutputLease {
@@ -167,6 +186,8 @@ pub struct Report {
     _mode: Option<OutputLease>,
     #[serde(skip)]
     drive_credential: Option<drive_credential::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isolated_backup_read: Option<isolated_read::Report>,
 }
 impl Report {
     fn new(operation: Operation, status: Status) -> Self {
@@ -180,6 +201,7 @@ impl Report {
             _store: None,
             _mode: None,
             drive_credential: None,
+            isolated_backup_read: None,
         }
     }
     fn encoded(&self) -> Result<Vec<u8>> {
@@ -188,7 +210,12 @@ impl Report {
         }
         let mut bytes = serde_json::to_vec(self)?;
         bytes.push(b'\n');
-        if bytes.len() <= MAX_OUTPUT {
+        let limit = if self.operation == Operation::ReadIsolatedBackup {
+            isolated_read::MAX_OUTPUT
+        } else {
+            MAX_OUTPUT
+        };
+        if bytes.len() <= limit {
             return Ok(bytes);
         }
         let mut bytes = serde_json::to_vec(&Self::new(self.operation, Status::Unavailable))?;
@@ -223,6 +250,7 @@ fn mutation_status(error: &anyhow::Error) -> Status {
             Status::InvalidInput
         }
         "stop existing publisher leases before mode change" => Status::Busy,
+        "notebook storage does not support this sync mode transition" => Status::Unsupported,
         _ => Status::Failed,
     }
 }
@@ -268,6 +296,8 @@ fn finish(
         },
         receipt,
         receipt_status,
+        control: None,
+        isolated_root: None,
     });
     report
 }
@@ -288,7 +318,266 @@ pub fn run(
     if operation == Operation::DriveCredential {
         return drive_credential::run(input, config_path, stdin);
     }
+    if matches!(
+        operation,
+        Operation::ReadIsolatedBackup | Operation::DownloadIsolatedBackup
+    ) {
+        // This dispatcher only writes reports. Linux download streams enter
+        // through write_backup_cli_with; other callers still validate input.
+        let eligible =
+            operation == Operation::ReadIsolatedBackup && isolated_provision::installed_eligible();
+        let admitted =
+            match admit_isolated_backup_read(operation, input, config_path, stdin, eligible) {
+                Ok(admitted) => admitted,
+                Err(report) => return *report,
+            };
+        return admitted.read(storage::drive::GoogleDrive::open_installed_isolated);
+    }
+    run_with_provision(
+        operation,
+        input,
+        config_path,
+        stdin,
+        isolated_provision::run,
+    )
+}
+
+pub fn write_cli(
+    operation: Operation,
+    input: Option<&Path>,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+    stdout: &mut std::io::StdoutLock<'_>,
+) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if matches!(
+        operation,
+        Operation::ReadIsolatedBackup | Operation::DownloadIsolatedBackup
+    ) {
+        return write_backup_cli_with(
+            operation,
+            input,
+            config_path,
+            stdin,
+            stdout,
+            isolated_provision::installed_eligible(),
+            storage::drive::GoogleDrive::open_installed_isolated,
+        );
+    }
+    run(operation, input, config_path, stdin).write_to(stdout)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn write_backup_cli_with(
+    operation: Operation,
+    input: Option<&Path>,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+    stdout: &mut (impl Write + std::os::fd::AsFd),
+    eligible: bool,
+    open_drive: impl FnOnce(&Store, &Path) -> Result<storage::drive::GoogleDrive>,
+) -> Result<()> {
+    let admitted = match admit_isolated_backup_read(operation, input, config_path, stdin, eligible)
+    {
+        Ok(admitted) => admitted,
+        Err(report) => return report.write_to(stdout),
+    };
+    match operation {
+        Operation::ReadIsolatedBackup => admitted.read(open_drive).write_to(stdout),
+        Operation::DownloadIsolatedBackup => {
+            download_output::write(admitted, stdout.as_fd(), |admitted, output| {
+                isolated_read::download_with(
+                    &admitted.store,
+                    &admitted.config,
+                    &admitted.path,
+                    &admitted.request,
+                    admitted.deadline,
+                    output,
+                    || open_drive(&admitted.store, &admitted.path),
+                )
+            })
+        }
+        _ => unreachable!("only wired backup readers use this output path"),
+    }
+}
+
+struct IsolatedReadAdmission {
+    operation: Operation,
+    request: isolated_read::Request,
+    deadline: std::time::Instant,
+    path: PathBuf,
+    config: Config,
+    store: Arc<Store>,
+    lease: OutputLease,
+}
+
+impl IsolatedReadAdmission {
+    fn read(
+        self,
+        open_drive: impl FnOnce(&Store, &Path) -> Result<storage::drive::GoogleDrive>,
+    ) -> Report {
+        match isolated_read::read_with(
+            &self.store,
+            &self.config,
+            &self.path,
+            &self.request,
+            self.deadline,
+            || open_drive(&self.store, &self.path),
+        ) {
+            Ok(outcome) => {
+                let mut report = Report::new(self.operation, Status::Ok);
+                report._store = Some(self.store);
+                report._mode = Some(self.lease);
+                report.isolated_backup_read = Some(self.request.report(outcome));
+                report
+            }
+            Err(failure) => self.refusal(failure),
+        }
+    }
+
+    fn refusal(&self, failure: isolated_read::Failure) -> Report {
+        use isolated_read::Failure;
+        let status = match failure {
+            Failure::Conflict => Status::Conflict,
+            Failure::Unsupported => Status::Unsupported,
+            Failure::Unavailable | Failure::AuthorizationRequired => Status::Unavailable,
+        };
+        let mut report = Report::new(self.operation, status);
+        if matches!(failure, Failure::AuthorizationRequired) {
+            report.isolated_backup_read = Some(
+                self.request
+                    .report(isolated_read::Outcome::AuthorizationRequired),
+            );
+        }
+        report
+    }
+}
+
+fn admit_isolated_backup_read(
+    operation: Operation,
+    input: Option<&Path>,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+    eligible: bool,
+) -> std::result::Result<IsolatedReadAdmission, Box<Report>> {
+    let started = std::time::Instant::now();
+    let refuse = |status| Box::new(Report::new(operation, status));
+    let mut bytes = Vec::new();
+    if input != Some(Path::new("-"))
+        || stdin
+            .take((MAX_INPUT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+        || bytes.len() > MAX_INPUT
+    {
+        return Err(refuse(Status::InvalidInput));
+    }
+    let Ok(request) = isolated_read::Request::parse(&bytes) else {
+        return Err(refuse(Status::InvalidInput));
+    };
+    if request.is_download() != (operation == Operation::DownloadIsolatedBackup) {
+        return Err(refuse(Status::InvalidInput));
+    }
+    let deadline = request.deadline(started);
+    if !eligible {
+        let mut report = Report::new(operation, Status::Unsupported);
+        report.isolated_backup_read =
+            Some(request.report(isolated_read::Outcome::ProviderBindingUnqualified));
+        return Err(Box::new(report));
+    }
+    let Some(path) = config_path else {
+        return Err(refuse(Status::Unavailable));
+    };
+    let Ok(config) = Config::load(Some(path.clone())) else {
+        return Err(refuse(Status::Unavailable));
+    };
+    let store = match Store::open_existing_for_mode(config.paths.clone()) {
+        Ok(store) => Arc::new(store),
+        Err(Refusal::Busy) => return Err(refuse(Status::Busy)),
+        Err(Refusal::Unsupported) => return Err(refuse(Status::Unsupported)),
+        Err(Refusal::Unavailable) => return Err(refuse(Status::Unavailable)),
+    };
+    let Ok(snapshot) = store.sync_mode_snapshot() else {
+        return Err(refuse(Status::Unavailable));
+    };
+    let Ok(lease) = OutputLease::acquire(&store, &snapshot) else {
+        return Err(refuse(Status::Busy));
+    };
+    Ok(IsolatedReadAdmission {
+        operation,
+        request,
+        deadline,
+        path,
+        config,
+        store,
+        lease,
+    })
+}
+
+fn run_with_provision(
+    operation: Operation,
+    input: Option<&Path>,
+    config_path: Option<PathBuf>,
+    stdin: &mut impl Read,
+    provision: impl FnOnce(
+        Arc<Store>,
+        isolated_provision::Request,
+        &Path,
+    ) -> std::result::Result<
+        isolated_provision::Outcome,
+        isolated_provision::Failure,
+    >,
+) -> Report {
+    let group_request = if operation == Operation::CreateGroup {
+        let Some(path) = input else {
+            return Report::new(operation, Status::InvalidInput);
+        };
+        if path.as_os_str() != std::ffi::OsStr::new("-") {
+            return Report::new(operation, Status::InvalidInput);
+        }
+        let mut bytes = Vec::new();
+        if stdin
+            .take((MAX_INPUT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_INPUT
+        {
+            return Report::new(operation, Status::InvalidInput);
+        }
+        let request: storage::sync::selected::CreateGroupRequest =
+            match serde_json::from_slice(&bytes) {
+                Ok(request) => request,
+                Err(_) => return Report::new(operation, Status::InvalidInput),
+            };
+        if request.validate().is_err() {
+            return Report::new(operation, Status::InvalidInput);
+        }
+        Some(request)
+    } else {
+        None
+    };
+    let provision_request = if operation == Operation::ProvisionIsolatedBackup {
+        if input.is_none_or(|path| path.as_os_str() != std::ffi::OsStr::new("-")) {
+            return Report::new(operation, Status::InvalidInput);
+        }
+        let mut bytes = Vec::new();
+        if stdin
+            .take((MAX_INPUT + 1) as u64)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_INPUT
+        {
+            return Report::new(operation, Status::InvalidInput);
+        }
+        match isolated_provision::Request::parse(&bytes) {
+            Ok(value) => Some(value),
+            Err(_) => return Report::new(operation, Status::InvalidInput),
+        }
+    } else {
+        None
+    };
     let request = match (operation, input) {
+        (Operation::CreateGroup | Operation::ProvisionIsolatedBackup, _) => None,
         (Operation::Choose, Some(path)) => match read_request(path, stdin) {
             Ok(request) => Some(request),
             Err(_) => return Report::new(operation, Status::InvalidInput),
@@ -300,11 +589,16 @@ pub fn run(
     let Some(path) = config_path else {
         return Report::new(operation, Status::Unavailable);
     };
-    let config = match Config::load(Some(path)) {
+    let config = match Config::load(Some(path.clone())) {
         Ok(config) => config,
         Err(_) => return Report::new(operation, Status::Unavailable),
     };
     if operation != Operation::Inspect && config.sync.enabled {
+        return Report::new(operation, Status::Unsupported);
+    }
+    if provision_request.is_some()
+        && (config.reader.selection.is_some() || config.memory.selection.is_some())
+    {
         return Report::new(operation, Status::Unsupported);
     }
     let store = if operation == Operation::Initialize {
@@ -342,7 +636,63 @@ pub fn run(
         report._store = Some(store);
         return report;
     }
-    if let Some(request) = request {
+    if let Some(request) = provision_request {
+        use isolated_provision::{Failure, State};
+        match provision(store.clone(), request, &path) {
+            Ok(outcome) => {
+                let status = match outcome.outcome {
+                    State::RootVerified => Status::Ok,
+                    State::AuthorizationRequired | State::RetryLater | State::OutcomeUnknown => {
+                        Status::Unavailable
+                    }
+                    State::RecoveryRequired => Status::Failed,
+                    State::ProviderBindingUnqualified => Status::Unsupported,
+                };
+                let mut report = finish(operation, status, store, None);
+                if let Some(data) = &mut report.data {
+                    data.isolated_root = Some(outcome);
+                }
+                report
+            }
+            Err(failure) => finish(
+                operation,
+                match failure {
+                    Failure::Conflict => Status::Conflict,
+                    Failure::Unsupported => Status::Unsupported,
+                    Failure::Recovery => Status::Failed,
+                },
+                store,
+                None,
+            ),
+        }
+    } else if let Some(request) = group_request {
+        // Production qualification is deliberately closed. Keep the actual
+        // control dispatch, but refuse before any credential read or mutation.
+        match storage::sync::selected::create_group(store.clone(), request) {
+            Ok(outcome) => {
+                let mut report = finish(
+                    operation,
+                    Status::Ok,
+                    store,
+                    Some(outcome.mode_receipt.clone()),
+                );
+                if let Some(data) = &mut report.data {
+                    data.control = Some(outcome);
+                }
+                report
+            }
+            Err(error) => finish(
+                operation,
+                if error.to_string() == "shared provider application binding is not qualified" {
+                    Status::Unsupported
+                } else {
+                    mutation_status(&error)
+                },
+                store,
+                None,
+            ),
+        }
+    } else if let Some(request) = request {
         choose(store, request)
     } else {
         finish(operation, Status::Ok, store, None)
@@ -357,8 +707,13 @@ pub struct OrdinaryLifetime {
 
 pub(crate) struct LocalDispatchLifetime {
     store: Arc<Store>,
-    _mode: OrdinaryModeLease,
+    _mode: LocalDispatchMode,
     _data: storage::LocalDomainLease,
+}
+
+enum LocalDispatchMode {
+    Ordinary { _mode: OrdinaryModeLease },
+    Isolated { _mode: SyncModeLease },
 }
 
 impl LocalDispatchLifetime {
@@ -371,7 +726,35 @@ pub(crate) fn admit_local_dispatch(store: &Arc<Store>) -> Result<LocalDispatchLi
     let current = store.sync_mode_snapshot()?;
     Ok(LocalDispatchLifetime {
         store: store.clone(),
-        _mode: store.ordinary_mode_lease(&current.token)?,
+        _mode: LocalDispatchMode::Ordinary {
+            _mode: store.ordinary_mode_lease(&current.token)?,
+        },
+        _data: store.local_domain_lease()?,
+    })
+}
+pub(crate) fn admit_isolated_local_dispatch(
+    store: &Arc<Store>,
+    config: &Config,
+) -> Result<LocalDispatchLifetime> {
+    ensure!(
+        !config.sync.enabled
+            && config.reader.selection.is_none()
+            && config.memory.selection.is_none(),
+        "isolated ordinary runtime requires local Reader and memory configuration"
+    );
+    let current = store.sync_mode_snapshot()?;
+    ensure!(
+        matches!(current.mode, Some(mode::SyncMode::IsolatedBackup { .. })),
+        "isolated mode required"
+    );
+    let lease = store.sync_mode_lease(&current.token)?;
+    ensure!(
+        store.ordinary_isolated_family()?,
+        "isolated ordinary runtime requires an admitted ordinary generation"
+    );
+    Ok(LocalDispatchLifetime {
+        store: store.clone(),
+        _mode: LocalDispatchMode::Isolated { _mode: lease },
         _data: store.local_domain_lease()?,
     })
 }

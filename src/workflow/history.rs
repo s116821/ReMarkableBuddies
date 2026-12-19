@@ -72,7 +72,7 @@ pub struct History {
     pending: Option<(Record, Command)>,
 }
 
-fn preserves_prior(before: &NativeText, after: &NativeText) -> bool {
+pub(super) fn preserves_prior(before: &NativeText, after: &NativeText) -> bool {
     let Some(last) = before.paragraphs.last() else {
         return false;
     };

@@ -70,3 +70,9 @@ pub(super) fn run(
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::RefreshWriter;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{installed_drive_client_id, InstalledDriveRegistration};
+#[cfg(target_os = "linux")]
+pub(crate) use linux::{observe_live_drive, LiveDriveObservation, LiveDriveRequest};

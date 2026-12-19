@@ -1,12 +1,14 @@
 //! Owned vendor process. Service takeover/restoration remains the caller's job.
 use super::*;
 use crate::workflow::resident_supervisor::service::companion::{self as broker, BrokerOwner};
+use crate::workflow::resident_supervisor::service::vendor::CompanionIdentity;
 use std::os::unix::process::CommandExt;
 mod group;
 
 /// An explicit launch selection, not a firmware capability claim. Installed
 /// admission must independently pin both original services before using this.
 pub struct Profile {
+    pub(super) identity: CompanionIdentity,
     executable: Artifact,
     size: u64,
     arguments: Vec<String>,
@@ -18,6 +20,7 @@ impl Profile {
     pub(super) fn fixture(path: PathBuf, arguments: Vec<String>, broker_file: PathBuf) -> Self {
         let bytes = fs::read(&path).unwrap();
         Self {
+            identity: CompanionIdentity::Rm2_3_28_0_172,
             executable: Artifact {
                 path,
                 sha256: Sha256::digest(&bytes).into(),
@@ -27,17 +30,15 @@ impl Profile {
             broker_file: Some(broker_file),
         }
     }
-    pub fn rm2_3_28_0_172() -> Self {
+    pub fn for_vendor(identity: CompanionIdentity) -> Self {
+        let (path, sha256, size) = identity.executable();
         Self {
+            identity,
             executable: Artifact {
-                path: "/usr/bin/rm-sync".into(),
-                sha256: [
-                    0x1c, 0xaf, 0x64, 0x93, 0xcc, 0xe2, 0x13, 0x2a, 0xf8, 0x9a, 0x93, 0x77, 0x67,
-                    0x9c, 0x19, 0x00, 0x5b, 0xef, 0x1c, 0x5b, 0x0e, 0x65, 0x8f, 0x70, 0x4f, 0x95,
-                    0xb4, 0xfd, 0xbd, 0x07, 0x13, 0x8c,
-                ],
+                path: path.into(),
+                sha256,
             },
-            size: 3_409_308,
+            size,
             arguments: Vec::new(),
             #[cfg(test)]
             broker_file: None,
@@ -240,7 +241,7 @@ impl Companion {
     pub(super) fn observe(
         &mut self,
         deadline: Instant,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
     ) -> Result<bool> {
         let result = self.observe_inner(deadline, progress);
         result.map_err(|error| {
@@ -255,43 +256,39 @@ impl Companion {
     fn observe_inner(
         &mut self,
         deadline: Instant,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
     ) -> Result<bool> {
         #[cfg(test)]
         let fixture = self.broker_file.clone();
         #[cfg(test)]
         let command_probe = self.broker_commands;
-        let mut checked = || {
+        let mut checked = |step| {
             before(deadline)?;
-            progress()?;
+            progress(step)?;
             self.current()?;
             before(deadline)
         };
-        checked()?;
-        // Test broker evidence is explicitly local; production always queries the
-        // fixed system broker and never supplies a service activation operation.
-        #[cfg(test)]
-        let observed = if let Some(path) = fixture {
-            checked()?;
-            if command_probe {
-                broker::fixture_observe_owner(&path, deadline, &mut checked)?
-            } else {
-                match fs::read_to_string(path) {
-                    Ok(value) => Some(BrokerOwner {
+        let observed = checked_owner(&mut checked, |poll| {
+            // Only the fixture supplies a local broker. Production only queries
+            // the fixed system broker and never activates a service.
+            #[cfg(test)]
+            if let Some(path) = fixture {
+                poll()?;
+                if command_probe {
+                    return broker::fixture_observe_owner(&path, deadline, poll);
+                }
+                return match fs::read_to_string(path) {
+                    Ok(value) => Ok(Some(BrokerOwner {
                         broker_id: "0".repeat(32),
                         unique_name: ":1.42".into(),
                         pid: value.trim().parse()?,
-                    }),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(error) => return Err(error.into()),
-                }
+                    })),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(error) => Err(error.into()),
+                };
             }
-        } else {
-            broker::observe_owner(deadline, &mut checked)?
-        };
-        #[cfg(not(test))]
-        let observed = broker::observe_owner(deadline, &mut checked)?;
-        checked()?;
+            broker::observe_owner(deadline, poll)
+        })?;
         let Some(observed) = observed else {
             ensure!(self.owner.is_none(), "companion lost broker ownership");
             #[cfg(test)]
@@ -317,6 +314,17 @@ impl Companion {
         self.child.take().map(|child| (child, self.start_ticks))
     }
 }
+// Keep the two full checks inside the same failure/retirement path as the read.
+pub(super) fn checked_owner(
+    check: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
+    sample: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Option<BrokerOwner>>,
+) -> Result<Option<BrokerOwner>> {
+    check(ConnectionCheck::Session)?;
+    let owner = sample(&mut || check(ConnectionCheck::BrokerPoll))?;
+    check(ConnectionCheck::Session)?;
+    Ok(owner)
+}
+
 impl Drop for Companion {
     fn drop(&mut self) {
         if let Some((child, start)) = self.take_child() {

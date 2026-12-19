@@ -673,6 +673,17 @@ fn helper_requires_actual_main_process_invocation_and_oneshot_start() {
 }
 
 #[test]
+fn compiled_resident_platform_matches_packaged_policy() {
+    let policy: serde_json::Value = serde_json::from_slice(include_bytes!(
+        "../../../../cicd/deploy/rm2-resident/policy.json"
+    ))
+    .unwrap();
+    let (firmware, kernel) = RM2_RESIDENT_PLATFORM;
+    assert_eq!(policy["firmware"].as_str(), Some(firmware));
+    assert_eq!(policy["kernel"].as_str(), Some(kernel));
+}
+
+#[test]
 fn firmware_uses_observed_image_version_without_shell_evaluation() {
     assert_eq!(
         firmware_version("ID=codex\nVERSION_ID=5.8.203\nIMG_VERSION=\"3.28.0.172\"\n").unwrap(),

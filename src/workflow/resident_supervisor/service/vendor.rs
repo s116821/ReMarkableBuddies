@@ -1,21 +1,64 @@
 //! Fixed RM2 vendor-pair admission. Read-only: never starts or stops a service.
 //! Serialized baselines are historical evidence, not independent launch authority.
 use super::{baseline::ServiceBaseline, *};
-use crate::workflow::resident_supervisor::{
-    recovery::{firmware_version, verify_process, Pinned},
-    text,
+use crate::workflow::resident_supervisor::recovery::{
+    resident_platform_current_for, verify_process, Pinned, RM2_QT_PLATFORM, RM2_RESIDENT_PLATFORM,
 };
 use std::path::Path;
 
 const UNIT: &str = "rm-sync.service";
 const EXE: &str = "/usr/bin/rm-sync";
-const MOUNT: &str = "/sys/fs/cgroup/unified";
 pub const PROFILE_ID: &str = "rm2-3.28.0.172-v1";
-const EXE_SHA: &str = "1caf6493cce2132af89a9377679c19005bef1c5b0e658f704f95b4fdbd07138c";
+pub const QT_EDITOR_PROFILE_ID: &str = "rm2-3.29.2.1-qt-editor-v1";
 const UNIT_PATH: &str = "/usr/lib/systemd/system/rm-sync.service";
 const DROPIN: &str = "/usr/lib/systemd/system/rm-sync.service.d/rm-sync-service-override.conf";
 
+/// The companion executable selected by an explicitly admitted editor profile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CompanionIdentity {
+    Rm2_3_28_0_172,
+    QtEditorPreview,
+}
+
+impl CompanionIdentity {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Rm2_3_28_0_172 => PROFILE_ID,
+            Self::QtEditorPreview => QT_EDITOR_PROFILE_ID,
+        }
+    }
+
+    pub(in crate::workflow) fn mount(self) -> &'static Path {
+        match self {
+            Self::Rm2_3_28_0_172 => Path::new("/sys/fs/cgroup/unified"),
+            Self::QtEditorPreview => Path::new("/sys/fs/cgroup"),
+        }
+    }
+
+    pub fn platform(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Rm2_3_28_0_172 => RM2_RESIDENT_PLATFORM,
+            Self::QtEditorPreview => RM2_QT_PLATFORM,
+        }
+    }
+
+    pub(in crate::workflow) fn executable(self) -> (&'static str, [u8; 32], u64) {
+        let (sha, size) = match self {
+            Self::Rm2_3_28_0_172 => (
+                "1caf6493cce2132af89a9377679c19005bef1c5b0e658f704f95b4fdbd07138c",
+                3_409_308,
+            ),
+            Self::QtEditorPreview => (
+                "9a21998b536a979ca0a9a8060bfc6e63c4999a7a61889f462bb9f1449bc27d3d",
+                3_828_696,
+            ),
+        };
+        (EXE, digest(sha), size)
+    }
+}
+
 pub struct OriginalCompanion {
+    identity: CompanionIdentity,
     original: ServiceBaseline,
     pins: Vec<Pinned>,
 }
@@ -23,39 +66,44 @@ pub struct OriginalCompanion {
 impl OriginalCompanion {
     /// Explicit callers must bind this record to their candidate/lease before
     /// any stop. Loading validates fixed artifacts/policy, not original liveness.
-    pub fn load(record: &str, deadline: Instant) -> Result<Self> {
+    pub fn load(identity: CompanionIdentity, record: &str, deadline: Instant) -> Result<Self> {
         let original = ServiceBaseline::decode(record.as_bytes())?;
         ensure!(
             original.group().unit() == UNIT
-                && original.group().mount_path == Path::new(MOUNT)
+                && original.group().mount_path == identity.mount()
                 && original.original().property("WatchdogUSec") == Some("0"),
             "unexpected original companion baseline"
         );
+        let (exe, exe_digest, _) = identity.executable();
         let pins = [
-            (EXE, EXE_SHA),
+            (exe, exe_digest),
             (
                 UNIT_PATH,
-                "076675399604b9fdbee7f267900bd4490de88d32ab1cc49a32d8d45a75bcac8f",
+                digest("076675399604b9fdbee7f267900bd4490de88d32ab1cc49a32d8d45a75bcac8f"),
             ),
             (
                 DROPIN,
-                "4d4345a6299448ade99878ddeeb894dd9a1a90de230bc3371a5e44237da7a795",
+                digest("4d4345a6299448ade99878ddeeb894dd9a1a90de230bc3371a5e44237da7a795"),
             ),
         ]
         .into_iter()
-        .map(|(path, sha)| Pinned::verified(path, digest(sha), deadline))
+        .map(|(path, sha)| Pinned::verified(path, sha, deadline))
         .collect::<Result<Vec<_>>>()?;
-        let result = Self { original, pins };
+        let result = Self {
+            identity,
+            original,
+            pins,
+        };
         result.policy(deadline)?;
         Ok(result)
     }
 
     /// Developer inspection only; the protected candidate must select these
     /// bytes separately. No live sample becomes a release-approved profile.
-    pub fn inspect(deadline: Instant) -> Result<String> {
-        let original = ServiceBaseline::capture(Path::new(MOUNT), UNIT, deadline)?;
+    pub fn inspect(identity: CompanionIdentity, deadline: Instant) -> Result<String> {
+        let original = ServiceBaseline::capture(identity.mount(), UNIT, deadline)?;
         let record = String::from_utf8(original.encode()?)?;
-        let admitted = Self::load(&record, deadline)?;
+        let admitted = Self::load(identity, &record, deadline)?;
         admitted.current(deadline)?;
         Ok(record)
     }
@@ -70,10 +118,9 @@ impl OriginalCompanion {
         Ok(())
     }
     pub fn pins_current(&self) -> Result<()> {
+        let (firmware, kernel) = self.identity.platform();
         ensure!(
-            firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == "3.28.0.172"
-                && text(Path::new("/proc/sys/kernel/osrelease"), 1024)?.trim()
-                    == "5.4.70-v1.6.3-rm11x",
+            resident_platform_current_for(firmware, kernel, 1024)?,
             "unqualified vendor firmware/kernel"
         );
         for pin in &self.pins {
@@ -106,40 +153,21 @@ impl OriginalCompanion {
             .stopped_samples(first.get(UNIT)?, group, last.get(UNIT)?, deadline)?
             .is_some())
     }
+    pub(in crate::workflow::resident_supervisor) fn group(&self) -> &super::super::GroupBaseline {
+        self.original.group()
+    }
     pub fn stopped_group(&self) -> Result<GroupObservation> {
         self.original.group().observe()
     }
 
     pub fn policy(&self, deadline: Instant) -> Result<()> {
         before(deadline)?;
-        ensure!(
-            firmware_version(&text(Path::new("/etc/os-release"), 16 * 1024)?)? == "3.28.0.172"
-                && text(Path::new("/proc/sys/kernel/osrelease"), 1024)?.trim()
-                    == "5.4.70-v1.6.3-rm11x",
-            "unqualified vendor firmware/kernel"
-        );
-        for pin in &self.pins {
-            pin.current()?;
-        }
+        self.pins_current()?;
         for unit in ["xochitl.service", UNIT] {
             let expected = policy(unit);
-            let properties = expected.keys().copied().collect::<Vec<_>>().join(",");
-            let mut command = Command::new("/bin/systemctl");
-            command.args([
-                "--system",
-                "--no-pager",
-                "--no-ask-password",
-                "--all",
-                "show",
-                "--property",
-                &properties,
-                "--",
-                unit,
-            ]);
-            check_policy(
-                &run_with_progress(command, deadline, &mut || Ok(()))?,
-                &expected,
-            )?;
+            let keys = expected.keys().copied().collect::<Vec<_>>();
+            let bytes = native_bus::observe(&[unit], &keys, deadline, &mut || Ok(()))?;
+            check_policy(&bytes, &expected)?;
         }
         for pin in &self.pins {
             pin.current()?;
@@ -177,13 +205,8 @@ impl OriginalCompanion {
             "restored companion policy changed"
         );
         baseline.current(deadline)?;
-        verify_process(
-            baseline.group().parent(),
-            EXE,
-            digest(EXE_SHA),
-            &[EXE],
-            deadline,
-        )?;
+        let (exe, exe_digest, _) = self.identity.executable();
+        verify_process(baseline.group().parent(), exe, exe_digest, &[exe], deadline)?;
         let owner = companion::observe_owner(deadline, &mut || baseline.current(deadline))?;
         if let Some(owner) = &owner {
             ensure!(
@@ -214,7 +237,7 @@ impl OriginalCompanion {
                     && sample.property("Job") == Some("")
                     && sample.property("ControlPID") == Some("0")
                 {
-                    let running = ServiceBaseline::capture(Path::new(MOUNT), UNIT, deadline)?;
+                    let running = ServiceBaseline::capture(self.identity.mount(), UNIT, deadline)?;
                     ensure!(
                         running.original().same_observation(&sample),
                         "companion changed at recovery"

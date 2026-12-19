@@ -1,7 +1,9 @@
 //! Selected text publication. Acknowledgment and historical evidence are not effects.
 use super::*;
+pub(super) mod targets;
 use crate::storage::selection::{
-    SelectionMutation, SelectionPublication, SelectionToken, SelectionTransaction,
+    SelectedReadBudget, SelectionMutation, SelectionPublication, SelectionToken,
+    SelectionTransaction,
 };
 use crate::storage::{MAX_METADATA, MAX_RECORD};
 use serde::Serialize;
@@ -9,8 +11,48 @@ use serde::Serialize;
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub enum SelectedReaderText {
     Interpret,
-    Generate { assistant: Uuid },
+    InterpretMarked {
+        region: [i32; 4],
+        stock_overview: Option<StockMarkedOverview>,
+    },
+    InterpretTarget {
+        candidate: target::Candidate,
+    },
+    Generate {
+        assistant: Uuid,
+    },
+    GenerateAwaitingStockPage {
+        assistant: Uuid,
+    },
 }
+/// The exact full-page model input used to report overview coordinates.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct StockMarkedOverview {
+    pub(super) media: Media,
+    #[serde(skip)]
+    pub(super) png: std::sync::Arc<[u8]>,
+}
+
+impl StockMarkedOverview {
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn from_png(png: Vec<u8>) -> Result<Self> {
+        let media = Media {
+            sha256: digest(&png),
+            bytes: png.len() as u64,
+            media_type: "image/png".into(),
+        };
+        ensure!(
+            media.bytes <= MAX_METADATA as u64,
+            "stock marked overview exceeds bound"
+        );
+        Ledger::validate_image_bytes(&media, &png, 768, 1024)?;
+        Ok(Self {
+            media,
+            png: png.into(),
+        })
+    }
+}
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct SelectedReaderWrite {
     pub operation: Uuid,
@@ -51,7 +93,9 @@ fn input(request: &SelectedReaderWrite) -> Result<()> {
             && serde_json::to_vec(request)?.len() <= MAX_RECORD,
         "invalid selected Reader text request"
     );
-    if let SelectedReaderText::Generate { assistant } = request.kind {
+    if let SelectedReaderText::Generate { assistant }
+    | SelectedReaderText::GenerateAwaitingStockPage { assistant } = request.kind
+    {
         ensure!(
             !assistant.is_nil()
                 && assistant != request.root.record_id
@@ -76,6 +120,9 @@ fn record(
     value: Record,
 ) -> Result<Envelope> {
     let id = match &value {
+        Record::SourceTarget(v) => v.id,
+        Record::TargetUse(v) => v.id,
+        Record::TargetState(v) => v.id,
         Record::Root(root) => root.id,
         Record::Turn(turn) => turn.id,
         Record::Receipt(receipt) => Ledger::receipt_id(receipt.acknowledgment.operation),
@@ -83,8 +130,20 @@ fn record(
     };
     let envelope = Envelope {
         envelope_version: FORMAT,
-        namespace: Namespace::Conversation,
-        domain_schema_version: SCHEMA,
+        namespace: if matches!(&value, Record::SourceTarget(_)) {
+            Namespace::Source
+        } else {
+            Namespace::Conversation
+        },
+        domain_schema_version: match &value {
+            Record::SourceTarget(_) | Record::TargetUse(_) | Record::TargetState(_) => {
+                target::SCHEMA
+            }
+            Record::Receipt(receipt) if receipt.marked_question.is_some() => {
+                marked_question::SCHEMA
+            }
+            _ => SCHEMA,
+        },
         record_id: id,
         revision_id: Uuid::new_v5(
             &request.operation,
@@ -97,8 +156,15 @@ fn record(
         actor_id: actor,
         parents,
         kind: Kind::Value,
+        media_descriptors: match &value {
+            Record::SourceTarget(target) => target.media(),
+            Record::Receipt(receipt) => marked_question::receipt_overview_media(receipt, false)
+                .cloned()
+                .into_iter()
+                .collect(),
+            _ => vec![],
+        },
         payload: serde_json::to_value(value)?,
-        media_descriptors: vec![],
     };
     envelope.validate()?;
     Ledger::decode(&envelope)?;
@@ -111,12 +177,16 @@ fn record(
 fn projection(
     store: &Store,
     transaction: &SelectionTransaction,
+    mut reads: Option<&mut SelectedReadBudget>,
 ) -> Result<SelectedDomainProjection> {
     let records = transaction
         .selected
         .records
         .iter()
         .map(|reference| {
+            if let Some(reads) = reads.as_deref_mut() {
+                reads.charge(0, 1, reference.bytes, 0)?;
+            }
             serde_json::from_slice::<Envelope>(&store.read_object(reference)?).map_err(Into::into)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -150,8 +220,10 @@ fn prepare(
     transaction: &SelectionTransaction,
     request: &SelectedReaderWrite,
     actor: Uuid,
-) -> Result<(Vec<Envelope>, Turn, Turn)> {
-    let projection = projection(store, transaction)?;
+    fingerprint: &str,
+    reads: Option<&mut SelectedReadBudget>,
+) -> Result<(Vec<Envelope>, Turn, Turn, Receipt)> {
+    let projection = projection(store, transaction, reads)?;
     let (_, Record::Root(root)) = current(&projection, &request.root)? else {
         bail!("selected Reader root variant")
     };
@@ -222,8 +294,10 @@ fn prepare(
     let mut root = root.clone();
     root.updated_ms = request.updated_ms;
     let mut written = user.clone();
-    let parents = match request.kind {
-        SelectedReaderText::Interpret => {
+    let parents = match &request.kind {
+        SelectedReaderText::Interpret
+        | SelectedReaderText::InterpretMarked { .. }
+        | SelectedReaderText::InterpretTarget { .. } => {
             ensure!(
                 user.outcome == Outcome::Prepared && user.text.is_none(),
                 "selected request already interpreted"
@@ -231,20 +305,52 @@ fn prepare(
             written.outcome = Outcome::Interpreted;
             BTreeSet::from([request.user.revision_id])
         }
-        SelectedReaderText::Generate { assistant } => {
+        SelectedReaderText::Generate { assistant }
+        | SelectedReaderText::GenerateAwaitingStockPage { assistant } => {
             ensure!(
                 user.outcome == Outcome::Interpreted && user.text.is_some(),
                 "selected request not interpreted"
             );
             ensure!(
                 projection
-                    .head(Namespace::Conversation, assistant)
+                    .head(Namespace::Conversation, *assistant)
                     .is_none(),
                 "selected assistant already exists"
             );
-            written.id = assistant;
+            written.id = *assistant;
             written.role = Role::Assistant;
-            written.outcome = Outcome::Generated;
+            written.outcome = if matches!(
+                request.kind,
+                SelectedReaderText::GenerateAwaitingStockPage { .. }
+            ) {
+                let binding = root
+                    .binding
+                    .context("selected stock answer destination absent")?;
+                let Some((_, Some(Record::Binding(binding)))) =
+                    projection.head(Namespace::Conversation, binding)
+                else {
+                    bail!("selected stock answer destination deleted")
+                };
+                let [source] = user.sources.as_slice() else {
+                    bail!("selected stock answer has ambiguous source")
+                };
+                ensure!(
+                    binding.receipt.evidence_origin == settlement::STOCK_READER_ORIGIN
+                        && binding.conversation == user.conversation
+                        && matches!(projection.head(Namespace::Source, *source), Some((_, Some(Record::Source(capture))))
+                            if capture.observation.evidence_procedure == settlement::STOCK_READER_ORIGIN
+                                && capture.observation.document == binding.receipt.source.document
+                                && capture.observation.page == binding.receipt.source.page),
+                    "selected stock answer source differs from its destination"
+                );
+                Outcome::AwaitingPage {
+                    document: binding.receipt.observed_document,
+                    page: binding.receipt.observed_page,
+                    prewrite: None,
+                }
+            } else {
+                Outcome::Generated
+            };
             written.sequence = root.next_sequence;
             written.sources.clear();
             written.correction_of = None;
@@ -260,27 +366,69 @@ fn prepare(
     written.updated_ms = request.updated_ms;
     written.completion = None;
     Ledger::validate_turn(&written)?;
-    Ok((
-        vec![
-            record(
-                actor,
-                request,
-                BTreeSet::from([request.root.revision_id]),
-                Record::Root(root),
-            )?,
-            record(actor, request, parents, Record::Turn(written.clone()))?,
-        ],
-        user.clone(),
-        written,
-    ))
+    let root_binding = root.binding;
+    let mut records = vec![
+        record(
+            actor,
+            request,
+            BTreeSet::from([request.root.revision_id]),
+            Record::Root(root),
+        )?,
+        record(actor, request, parents, Record::Turn(written.clone()))?,
+    ];
+    records.extend(targets::records(&projection, request, &written, actor)?);
+    let acknowledgment = Acknowledgment {
+        operation: request.operation,
+        conversation: request.root.record_id,
+        records: vec![written.id, request.root.record_id],
+        applied_root_revision: records[0].revision_id,
+        binding: root_binding,
+    };
+    let marked_question = match request.kind {
+        SelectedReaderText::InterpretMarked {
+            region,
+            ref stock_overview,
+        } => Some(Box::new(MarkedQuestion::from_selected(
+            &projection,
+            &pending::pin(&records[1])?,
+            &written,
+            region,
+            stock_overview.as_ref().map(|overview| &overview.media),
+        )?)),
+        _ => None,
+    };
+    let fingerprint = match &marked_question {
+        Some(mark) => mark.fingerprint(&acknowledgment)?,
+        None => fingerprint.into(),
+    };
+    let receipt = Receipt {
+        fingerprint,
+        acknowledgment,
+        admitted_intent: None,
+        marked_question,
+    };
+    records.push(record(
+        actor,
+        request,
+        BTreeSet::new(),
+        Record::Receipt(receipt.clone()),
+    )?);
+    Ok((records, user.clone(), written, receipt))
 }
 fn recover(
     store: &Store,
     accepted: &SelectionToken,
     request: &SelectedReaderWrite,
     expected_fingerprint: &str,
+    mut reads: Option<&mut SelectedReadBudget>,
 ) -> Result<Option<(SelectionTransaction, SelectedReaderAcknowledgment)>> {
-    let Some(transaction) = store.selected_receipt(accepted.scope(), request.operation)? else {
+    let transaction = match reads.as_deref_mut() {
+        Some(reads) => {
+            store.selected_receipt_with_budget(accepted.scope(), request.operation, reads)
+        }
+        None => store.selected_receipt(accepted.scope(), request.operation),
+    }?;
+    let Some(transaction) = transaction else {
         return Ok(None);
     };
     ensure!(
@@ -288,9 +436,13 @@ fn recover(
             && transaction.previous_sha256.as_deref() == Some(accepted.selection_sha256()),
         "selected Reader original publication differs"
     );
-    let predecessor = store
-        .selected_predecessor(accepted.scope(), request.operation)?
-        .context("selected Reader predecessor absent")?;
+    let predecessor = match reads.as_deref_mut() {
+        Some(reads) => {
+            store.selected_predecessor_with_budget(accepted.scope(), request.operation, reads)
+        }
+        None => store.selected_predecessor(accepted.scope(), request.operation),
+    }?
+    .context("selected Reader predecessor absent")?;
     ensure!(
         predecessor.store_generation == accepted.store_generation()
             && predecessor.aggregate_generation == accepted.aggregate_generation()
@@ -298,7 +450,7 @@ fn recover(
             && predecessor.scope == *accepted.scope(),
         "selected Reader original token differs"
     );
-    let actual = projection(store, &transaction)?;
+    let actual = projection(store, &transaction, reads.as_deref_mut())?;
     let (receipt_envelope, Some(Record::Receipt(original_receipt))) = actual
         .head(
             Namespace::Conversation,
@@ -308,36 +460,20 @@ fn recover(
     else {
         bail!("selected Reader original receipt variant")
     };
+    let (expected, user, written, receipt) = prepare(
+        store,
+        &predecessor,
+        request,
+        receipt_envelope.actor_id,
+        expected_fingerprint,
+        reads,
+    )?;
     ensure!(
-        receipt_envelope.domain_schema_version == SCHEMA
-            && original_receipt.admitted_intent.is_none()
-            && original_receipt.fingerprint == expected_fingerprint,
-        "selected Reader original fingerprint differs"
+        *original_receipt == receipt,
+        "selected Reader original fingerprint or evidence differs"
     );
-    let actor = receipt_envelope.actor_id;
-    let (mut expected, user, written) = prepare(store, &predecessor, request, actor)?;
     let root = pending::pin(&expected[0])?;
     let turn = pending::pin(&expected[1])?;
-    let receipt = Receipt {
-        fingerprint: expected_fingerprint.into(),
-        acknowledgment: Acknowledgment {
-            operation: request.operation,
-            conversation: request.root.record_id,
-            records: vec![written.id, request.root.record_id],
-            applied_root_revision: root.revision_id,
-            binding: match &Ledger::decode(&expected[0])? {
-                Record::Root(root) => root.binding,
-                _ => None,
-            },
-        },
-        admitted_intent: None,
-    };
-    expected.push(record(
-        actor,
-        request,
-        BTreeSet::new(),
-        Record::Receipt(receipt.clone()),
-    )?);
     actual.inspect(request.root.record_id)?;
     for envelope in expected {
         let reference = pending::pin(&envelope)?;
@@ -358,6 +494,30 @@ fn recover(
     )))
 }
 impl SelectedAdmission {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn recover_reader_text(
+        &self,
+        accepted: &SelectionToken,
+        request: &SelectedReaderWrite,
+        reads: &mut SelectedReadBudget,
+    ) -> Result<bool> {
+        input(request)?;
+        ensure!(
+            accepted.scope() == self.scope(),
+            "foreign selected Reader scope"
+        );
+        Self::with_gates(&[self], |store| {
+            Ok(recover(
+                store,
+                accepted,
+                request,
+                &fingerprint(accepted, request)?,
+                Some(reads),
+            )?
+            .is_some())
+        })
+    }
+
     pub fn publish_reader_text(
         &self,
         accepted: &SelectionToken,
@@ -374,6 +534,37 @@ impl SelectedAdmission {
         additional: &[&SelectedAdmission],
         verify_new: impl FnOnce(&Store) -> Result<()>,
     ) -> Result<SelectedReaderPublication> {
+        self.publish_reader_text_with_reads(accepted, request, additional, None, |store, _| {
+            verify_new(store)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn publish_resident_reader_text_joined(
+        &self,
+        accepted: &SelectionToken,
+        request: SelectedReaderWrite,
+        additional: &[&SelectedAdmission],
+        reads: &mut SelectedReadBudget,
+        verify_new: impl FnOnce(&Store, &mut SelectedReadBudget) -> Result<()>,
+    ) -> Result<SelectedReaderPublication> {
+        self.publish_reader_text_with_reads(
+            accepted,
+            request,
+            additional,
+            Some(reads),
+            |store, reads| verify_new(store, reads.context("resident Reader allowance absent")?),
+        )
+    }
+
+    fn publish_reader_text_with_reads(
+        &self,
+        accepted: &SelectionToken,
+        request: SelectedReaderWrite,
+        additional: &[&SelectedAdmission],
+        mut reads: Option<&mut SelectedReadBudget>,
+        verify_new: impl FnOnce(&Store, Option<&mut SelectedReadBudget>) -> Result<()>,
+    ) -> Result<SelectedReaderPublication> {
         input(&request)?;
         ensure!(
             accepted.scope() == self.scope(),
@@ -383,50 +574,52 @@ impl SelectedAdmission {
         let mut admissions = Vec::with_capacity(additional.len() + 1);
         admissions.push(self);
         admissions.extend_from_slice(additional);
-        Self::with_gates(&admissions, |store| {
-            if let Some((transaction, acknowledgment)) =
-                recover(store, accepted, &request, &fingerprint)?
-            {
+        let resident = reads.is_some();
+        let publish = |store: &Store| {
+            let mut verify = Some(verify_new);
+            if let Some((transaction, acknowledgment)) = recover(
+                store,
+                accepted,
+                &request,
+                &fingerprint,
+                reads.as_deref_mut(),
+            )? {
                 return Ok(SelectedReaderPublication::Historical {
                     transaction,
                     acknowledgment: Box::new(acknowledgment),
                 });
             }
-            verify_new(store)?;
+            if !resident {
+                verify.take().unwrap()(store, reads.as_deref_mut())?;
+            }
             ensure!(
                 store.unavailable_commits()? == 0,
                 "selected Reader store incomplete"
             );
-            let _mode_lease = self.reader_mode_lease()?;
-            let snapshot = store
-                .selected_snapshot(self.scope(), MAX_ITEMS)?
-                .context("selected Reader scope absent")?;
+            let _mode_lease = if resident {
+                None
+            } else {
+                self.reader_mode_lease()?
+            };
+            let snapshot = match reads.as_deref_mut() {
+                Some(reads) => store
+                    .selected_snapshot_with_budget(self.scope(), MAX_ITEMS, reads)?
+                    .map(|read| read.snapshot),
+                None => store.selected_snapshot(self.scope(), MAX_ITEMS)?,
+            }
+            .context("selected Reader scope absent")?;
             ensure!(
                 snapshot.token == *accepted,
                 "selected Reader selection replaced"
             );
-            let (mut records, _, written) =
-                prepare(store, &snapshot.transaction, &request, store.actor_id)?;
-            let receipt = Receipt {
-                fingerprint: fingerprint.clone(),
-                acknowledgment: Acknowledgment {
-                    operation: request.operation,
-                    conversation: request.root.record_id,
-                    records: vec![written.id, request.root.record_id],
-                    applied_root_revision: records[0].revision_id,
-                    binding: match Ledger::decode(&records[0])? {
-                        Record::Root(root) => root.binding,
-                        _ => None,
-                    },
-                },
-                admitted_intent: None,
-            };
-            records.push(record(
-                store.actor_id,
+            let (records, _, _, _) = prepare(
+                store,
+                &snapshot.transaction,
                 &request,
-                BTreeSet::new(),
-                Record::Receipt(receipt),
-            )?);
+                store.actor_id,
+                &fingerprint,
+                reads.as_deref_mut(),
+            )?;
             ensure!(
                 records
                     .iter()
@@ -437,9 +630,18 @@ impl SelectedAdmission {
                     <= MAX_METADATA,
                 "selected Reader publication exceeds bound"
             );
-            let publication =
-                store.commit_selected(accepted, request.operation, records, BTreeMap::new());
-            let recovered = recover(store, accepted, &request, &fingerprint)?;
+            if let Some(verify) = verify {
+                verify(store, reads.as_deref_mut())?;
+            }
+            let media = match &request.kind {
+                SelectedReaderText::InterpretMarked {
+                    stock_overview: Some(overview),
+                    ..
+                } => BTreeMap::from([(overview.media.sha256.clone(), overview.png.to_vec())]),
+                _ => BTreeMap::new(),
+            };
+            let publication = store.commit_selected(accepted, request.operation, records, media);
+            let recovered = recover(store, accepted, &request, &fingerprint, reads)?;
             match (publication, recovered) {
                 (Ok(publication), Some((_, acknowledgment))) if !publication.replayed => {
                     Ok(SelectedReaderPublication::Published {
@@ -456,6 +658,11 @@ impl SelectedAdmission {
                 (Err(error), None) => Err(error),
                 (Ok(_), None) => bail!("selected Reader acknowledgment unavailable"),
             }
-        })
+        };
+        if resident {
+            Self::with_gates(&admissions, publish)
+        } else {
+            Self::with_ready_gate_set(&admissions, publish)
+        }
     }
 }

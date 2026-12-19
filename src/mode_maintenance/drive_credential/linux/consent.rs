@@ -1,7 +1,7 @@
 //! Connected Google Desktop consent. The host carries a loopback result only.
 use super::*;
 use crate::storage::drive::{
-    consent_json_response, response_read_error, TransportFailure, DRIVE_API, TOKEN_URL,
+    json_response, response_read_error, TransportFailure, DRIVE_API, TOKEN_URL,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
@@ -169,6 +169,34 @@ fn registration(config: &Path, target: &Path) -> Checked<(Registration, String)>
         return Err(Status::Unsupported);
     }
     Ok((registration, sha256))
+}
+
+/// Pins the same registration that tablet consent used. A local override may
+/// supply that registration's secret, but cannot approve a different client.
+pub(crate) struct InstalledDriveRegistration {
+    config: PathBuf,
+    target: PathBuf,
+    revision: String,
+}
+
+impl InstalledDriveRegistration {
+    pub(crate) fn pin(config: &Path, store: &Store, allowed_client_id: &str) -> Option<Self> {
+        let target = store.paths.credentials.join("drive.json");
+        let (registered, revision) = registration(config, &target).ok()?;
+        (registered.client_id == allowed_client_id).then(|| Self {
+            config: config.to_owned(),
+            target,
+            revision,
+        })
+    }
+
+    pub(crate) fn matches(&self, grant: &Credentials) -> bool {
+        registration(&self.config, &self.target).is_ok_and(|(registered, revision)| {
+            revision == self.revision
+                && registered.client_id == grant.client_id
+                && registered.client_secret == grant.client_secret
+        })
+    }
 }
 
 fn pending(config: &Path, target: &Path) -> Checked<Option<(Pending, leaf::Leaf)>> {
@@ -355,13 +383,11 @@ fn agent(deadline: Instant) -> ProviderResult<ureq::Agent> {
 
 fn provider_response(response: ureq::http::Response<ureq::Body>) -> ProviderResult<Value> {
     let asks_to_wait = response.headers().contains_key("retry-after");
-    consent_json_response(response).map_err(|error| {
-        match error.downcast_ref::<TransportFailure>() {
-            Some(failure) if failure.authorization_required => ProviderError::AuthorizationRequired,
-            Some(failure) if failure.retryable && !asks_to_wait => ProviderError::Temporary,
-            None if error.is::<std::io::Error>() && !asks_to_wait => ProviderError::Temporary,
-            _ => ProviderError::Unavailable,
-        }
+    json_response(response).map_err(|error| match error.downcast_ref::<TransportFailure>() {
+        Some(failure) if failure.authorization_required => ProviderError::AuthorizationRequired,
+        Some(failure) if failure.retryable && !asks_to_wait => ProviderError::Temporary,
+        None if error.is::<std::io::Error>() && !asks_to_wait => ProviderError::Temporary,
+        _ => ProviderError::Unavailable,
     })
 }
 
@@ -491,6 +517,12 @@ impl Provider for Google {
 
 type Identity = (Option<&'static str>, Option<Uuid>);
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LiveDriveRequest {
+    expected_mode: Option<ModeToken>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LiveDriveObservation {
@@ -514,6 +546,58 @@ impl LiveDriveObservation {
     }
 }
 
+pub(crate) fn observe_live_drive(
+    config: &Path,
+    store: &Store,
+    request: LiveDriveRequest,
+) -> Checked<LiveDriveObservation> {
+    if request
+        .expected_mode
+        .as_ref()
+        .is_some_and(|token| !token.valid())
+    {
+        return Err(Status::InvalidInput);
+    }
+    if !store
+        .ordinary_isolated_family()
+        .map_err(|_| Status::Unavailable)?
+    {
+        return Err(Status::Unsupported);
+    }
+    store
+        .with_credential_mode(|read_mode| {
+            let current = observe(config, store, read_mode().map_err(|_| Status::Unavailable)?)?;
+            if request
+                .expected_mode
+                .as_ref()
+                .is_some_and(|token| *token != current.original.mode_token)
+            {
+                return Err(Status::Conflict);
+            }
+            Ok(LiveDriveObservation::new(store, current.original))
+        })
+        .map_err(|_| Status::Unavailable)?
+}
+
+fn check_running(
+    config: &Path,
+    expected_mode: Option<ModeToken>,
+    identity: Identity,
+) -> Checked<Report> {
+    let request = LiveDriveRequest { expected_mode };
+    let live = crate::config::personalization::forward_drive_status(config, &request)
+        .map_err(|_| Status::Busy)??;
+    if !live.original.valid()
+        || request
+            .expected_mode
+            .as_ref()
+            .is_some_and(|token| *token != live.original.mode_token)
+    {
+        return Err(Status::Conflict);
+    }
+    live.report(identity)
+}
+
 pub(super) fn run(
     request: Request,
     config: &Path,
@@ -522,7 +606,16 @@ pub(super) fn run(
     hook: impl FnMut(Phase) -> Checked<()>,
 ) -> Checked<Report> {
     let identity = request.identity();
-    let custody = Custody::open(config)?;
+    let custody = match Custody::open(config) {
+        Ok(custody) => custody,
+        Err(Status::Busy) => {
+            if let Request::CheckConnection { expected_mode, .. } = request {
+                return check_running(config, expected_mode, identity);
+            }
+            return Err(Status::Busy);
+        }
+        Err(status) => return Err(status),
+    };
     let report = match request {
         Request::BeginConsent {
             expected_mode,

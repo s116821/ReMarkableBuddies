@@ -77,7 +77,13 @@ impl Drop for Fixture {
     }
 }
 fn claim(store: &Store, conversation: Uuid, frame: &Frame) -> Result<()> {
-    reserve(store, conversation, frame, frame.fingerprint().unwrap())
+    reserve(
+        store,
+        conversation,
+        frame,
+        frame.fingerprint().unwrap(),
+        None,
+    )
 }
 
 #[test]
@@ -168,9 +174,161 @@ fn observed_and_unknown_replies_never_release_conversation() {
         };
         finish(&store, &original, outcome.clone()).unwrap();
         finish(&store, &original, outcome).unwrap();
-        assert_eq!(attempts(&store).unwrap()[0].reply, Some(reply));
+        assert_eq!(attempts(&store).unwrap()[0].reply, Some(reply.clone()));
         assert!(finish(&store, &original, Outcome::NotDispatched {}).is_err());
         assert!(claim(&store, conversation, &request(51, 14)).is_err());
+
+        // A draft acknowledgement has its own reservation on the same
+        // conversation. A lost clear cannot replay or release navigation.
+        let receipt = |n| Frame {
+            operation: OperationId(id(n)),
+            message: Message::Request(Command::AcknowledgeDraft {
+                draft: OperationId(id(n)),
+                retained: true,
+            }),
+            ..original.clone()
+        };
+        let clear = receipt(52);
+        claim(&store, conversation, &clear).unwrap();
+        assert!(claim(&store, conversation, &receipt(53)).is_err());
+        finish(
+            &store,
+            &clear,
+            Outcome::HistoricalReply {
+                frame: encode(&response(&clear, Reply::DraftCleared)).unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(claim(&store, conversation, &clear).is_err());
+
+        // Returning a saved answer shares the editor reservation. An
+        // unconfirmed insertion must not release the writer or navigation.
+        let edit = Frame {
+            operation: OperationId(id(54)),
+            message: Message::Request(Command::InsertText(TextInsertion {
+                page: facts().page(),
+                before: "Q: Double that.\n".into(),
+                after: "A: 4\n".into(),
+                text: "\nA: 8\n".into(),
+            })),
+            ..original.clone()
+        };
+        claim(&store, conversation, &edit).unwrap();
+        assert!(claim(&store, conversation, &receipt(53)).is_err());
+        finish(
+            &store,
+            &edit,
+            Outcome::HistoricalReply {
+                frame: encode(&response(&edit, Reply::TextInserted)).unwrap(),
+            },
+        )
+        .unwrap();
+        assert!(claim(&store, conversation, &edit).is_err());
+        let lost = receipt(53);
+        claim(&store, conversation, &lost).unwrap();
+        if reply == Reply::Indeterminate {
+            finish(
+                &store,
+                &lost,
+                Outcome::HistoricalReply {
+                    frame: encode(&response(&lost, Reply::Indeterminate)).unwrap(),
+                },
+            )
+            .unwrap();
+        }
+        let previous = Uuid::from_bytes(*lost.operation.0.as_bytes());
+        let next = Uuid::from_bytes(*id(55).as_bytes());
+        let format = || {
+            let bytes = fs::read(store.paths.data.join(JOURNAL_FILE)).unwrap();
+            serde_json::from_slice::<State>(&bytes).unwrap().format
+        };
+        supersede_draft_clear(&store, conversation, Uuid::new_v4(), next).unwrap();
+        assert_eq!(format(), 2);
+        assert!(claim(&store, conversation, &receipt(55)).is_err());
+        supersede_draft_clear(&store, conversation, previous, next).unwrap();
+        assert_eq!(format(), 3);
+        let entries = attempts(&store).unwrap();
+        let prior = entries.last().unwrap();
+        assert_eq!(
+            prior.reply,
+            (reply == Reply::Indeterminate).then_some(Reply::Indeterminate)
+        );
+        assert!(!prior.known_not_dispatched);
+        assert!(claim(&store, conversation, &lost).is_err());
+        claim(&store, conversation, &receipt(55)).unwrap();
+        assert_eq!(format(), 3);
+        assert!(claim(&store, conversation, &request(51, 14)).is_err());
+    }
+}
+
+#[test]
+fn interrupted_exchange_requires_readback_even_with_an_editor_receipt() {
+    let fixture = Fixture::new();
+    let conversation = Uuid::new_v4();
+    let span = TextSpan {
+        page: facts().page(),
+        before: "Buddy\n\n".into(),
+        text: "Q: double that\n\nA: 8\n".into(),
+        after: "Q: first\n\nA: 4\n".into(),
+    };
+    let baseline = "a".repeat(64);
+    for (n, command) in [Command::RemoveText(span.clone()), Command::InsertText(span)]
+        .into_iter()
+        .enumerate()
+    {
+        let edit = Frame {
+            message: Message::Request(command),
+            ..request(70 + n as u32, 14)
+        };
+        {
+            let store = fixture.open();
+            reserve(
+                &store,
+                conversation,
+                &edit,
+                edit.fingerprint().unwrap(),
+                Some(HistorySave::new("c".repeat(64), baseline.clone())),
+            )
+            .unwrap();
+            if n == 1 {
+                finish(
+                    &store,
+                    &edit,
+                    Outcome::HistoricalReply {
+                        frame: encode(&response(&edit, Reply::TextInserted)).unwrap(),
+                    },
+                )
+                .unwrap();
+            }
+        }
+        let store = fixture.open();
+        let prior = attempts(&store).unwrap().pop().unwrap();
+        assert!(!prior.editor_effect_resolved());
+        assert!(
+            settle_history(&store, conversation, None, |_, _, _| bail!("changed scene")).is_err()
+        );
+        assert!(!attempts(&store)
+            .unwrap()
+            .last()
+            .unwrap()
+            .editor_effect_resolved());
+        settle_history(&store, conversation, None, |frame, original, shorter| {
+            assert_eq!(original, "c".repeat(64));
+            assert_eq!(frame.operation, edit.operation);
+            assert_eq!(shorter, baseline);
+            Ok("b".repeat(64))
+        })
+        .unwrap();
+        drop(store);
+        let reopened = fixture.open();
+        let settled = attempts(&reopened).unwrap().pop().unwrap();
+        assert!(settled.editor_effect_resolved());
+        assert_eq!(settled.reply, prior.reply);
+        assert!(claim(&reopened, conversation, &edit).is_err());
+        settle_history(&reopened, conversation, None, |_, _, _| {
+            panic!("already settled")
+        })
+        .unwrap();
     }
 }
 
@@ -180,7 +338,7 @@ fn wrong_reply_and_wrong_journal_digest_preserve_reservation() {
     let store = f.open();
     let original = request(50, 13);
     let conversation = Uuid::new_v4();
-    assert!(reserve(&store, conversation, &original, [0; 32]).is_err());
+    assert!(reserve(&store, conversation, &original, [0; 32], None).is_err());
     assert!(!store.paths.data.join(JOURNAL_FILE).exists());
     claim(&store, conversation, &original).unwrap();
     let bytes = fs::read(store.paths.data.join(JOURNAL_FILE)).unwrap();
@@ -286,6 +444,7 @@ fn retained_attempt_capacity_refuses_without_evicting_history() {
             frame: encode(&request).unwrap(),
             sha256: digest(&request).unwrap(),
             outcome: Outcome::NotDispatched {},
+            history: None,
         });
     }
     persist(&path, &state).unwrap();
@@ -305,6 +464,7 @@ fn legacy_state(store: &Store, conversation: Uuid, outcome: Outcome) -> State {
             frame: STANDARD.encode(V1_REQUEST),
             sha256: crate::storage::digest(V1_REQUEST),
             outcome,
+            history: None,
         }],
     }
 }

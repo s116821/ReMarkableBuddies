@@ -1,12 +1,8 @@
-//! Bounded PID1 observations and the recovery module's fixed stock-start command.
+//! Bounded PID1 observations and fixed stock activation and recovery requests.
 use super::{validate_invocation, validate_unit, GroupObservation, Lease, LeaseRecord};
 use anyhow::{ensure, Context, Result};
-use nix::libc;
 use std::{
     collections::BTreeMap,
-    io::Read,
-    os::fd::AsRawFd,
-    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -17,6 +13,8 @@ pub use batch::{observe_many, ServiceBatch};
 #[cfg(feature = "development-resident-bootstrap")]
 pub mod bootstrap;
 pub mod companion;
+mod native_bus;
+mod properties;
 pub mod vendor;
 
 const LIMIT: usize = 16 * 1024;
@@ -344,196 +342,34 @@ fn bracket(
 
 pub fn observe(unit: &str, deadline: Instant) -> Result<Snapshot> {
     validate_unit(unit)?;
-    let bytes = run(command(unit), deadline)?;
+    let keys = STATE.iter().chain(POLICY).copied().collect::<Vec<_>>();
+    let bytes = native_bus::observe(&[unit], &keys, deadline, &mut || Ok(()))?;
     Snapshot::parse(&bytes, unit)
 }
-fn command(unit: &str) -> Command {
-    let mut command = Command::new("/bin/systemctl");
-    command.args([
-        "--system",
-        "--no-pager",
-        "--no-ask-password",
-        "--all",
-        "show",
-    ]);
-    for property in STATE.iter().chain(POLICY) {
-        command.arg(format!("--property={property}"));
-    }
-    command.args(["--", unit]);
-    command
+
+/// Maintenance can inspect only the installed Buddy unit. The caller still
+/// requires a loaded, inactive, dead service with no main process.
+pub(crate) fn observe_buddy_state(deadline: Instant) -> Result<Vec<u8>> {
+    let fields = native_bus::observe(
+        &["reader-buddy.service"],
+        &["LoadState", "ActiveState", "SubState", "MainPID"],
+        deadline,
+        &mut || Ok(()),
+    )?;
+    ensure!(fields.len() <= 4096, "oversized Buddy service state");
+    Ok(fields)
 }
 
-/// Only the installed recovery admission path may request this mutation. A
-/// command failure does not imply that PID1 rejected or canceled the start job.
+/// Only installed recovery may start stock. A failed request can still have
+/// queued a job. Never retry it here or treat acceptance as a running service.
 pub(super) fn start_stock(deadline: Instant) -> Result<()> {
-    let output = run(start_command(), deadline)?;
-    ensure!(output.is_empty(), "unexpected stock-start command output");
-    Ok(())
+    native_bus::Job::Start.submit("xochitl.service", deadline)
 }
-/// Only the installed activation admission path may stop stock. Failure may
-/// leave a queued stop; its caller must exit so independent recovery can observe it.
+
+/// Only installed activation may stop stock. Independent recovery observes
+/// the outcome if activation exits before receiving the acknowledgment.
 pub(super) fn stop_stock(deadline: Instant) -> Result<()> {
-    let output = run(stop_command(), deadline)?;
-    ensure!(output.is_empty(), "unexpected stock-stop command output");
-    Ok(())
-}
-fn stop_command() -> Command {
-    let mut command = Command::new("/bin/systemctl");
-    command.args([
-        "--system",
-        "--no-pager",
-        "--no-ask-password",
-        "--no-block",
-        "--job-mode=fail",
-        "stop",
-        "--",
-        "xochitl.service",
-    ]);
-    command
-}
-fn start_command() -> Command {
-    let mut command = Command::new("/bin/systemctl");
-    command.args([
-        "--system",
-        "--no-pager",
-        "--no-ask-password",
-        "--no-block",
-        "--job-mode=fail",
-        "start",
-        "--",
-        "xochitl.service",
-    ]);
-    command
-}
-
-#[derive(Debug)]
-pub struct CommandFailure {
-    pub pid: u32,
-    pub reaped: bool,
-    pub error: anyhow::Error,
-}
-impl std::fmt::Display for CommandFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "service observation failed: {}; child={}, reaped={}",
-            self.error, self.pid, self.reaped
-        )
-    }
-}
-impl std::error::Error for CommandFailure {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.error.as_ref())
-    }
-}
-
-fn nonblocking(stream: &impl AsRawFd) -> Result<()> {
-    let flags = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
-    ensure!(flags >= 0, "pipe flags unavailable");
-    ensure!(
-        unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } == 0,
-        "nonblocking pipe setup failed"
-    );
-    Ok(())
-}
-fn drain(stream: &mut impl Read, bytes: &mut Vec<u8>) -> Result<bool> {
-    let mut chunk = [0; 4096];
-    loop {
-        match stream.read(&mut chunk) {
-            Ok(0) => return Ok(true),
-            Ok(count) => {
-                ensure!(bytes.len() + count <= LIMIT, "command output exceeds bound");
-                bytes.extend_from_slice(&chunk[..count]);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
-            Err(error) => return Err(error.into()),
-        }
-    }
-}
-fn reap(child: &mut Child) -> bool {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return true;
-    }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let _ = child.kill();
-    loop {
-        if matches!(child.try_wait(), Ok(Some(_))) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
-    }
-}
-fn run(command: Command, deadline: Instant) -> Result<Vec<u8>> {
-    run_with_progress(command, deadline, &mut || Ok(()))
-}
-fn run_with_progress(
-    mut command: Command,
-    deadline: Instant,
-    progress: &mut dyn FnMut() -> Result<()>,
-) -> Result<Vec<u8>> {
-    let caller_deadline = deadline;
-    let deadline = deadline.min(Instant::now() + Duration::from_secs(3));
-    let check = || -> Result<()> {
-        if deadline == caller_deadline {
-            crate::workflow::resident_request::before(
-                deadline,
-                "service observation deadline expired",
-            )
-        } else {
-            ensure!(
-                Instant::now() < deadline,
-                "service observation internal timeout"
-            );
-            Ok(())
-        }
-    };
-    check()?;
-    progress()?;
-    check()?;
-    let mut child = command
-        .env_clear()
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .env("SYSTEMD_COLORS", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let result = (|| -> Result<Vec<u8>> {
-        let mut out = child.stdout.take().context("missing stdout pipe")?;
-        let mut err = child.stderr.take().context("missing stderr pipe")?;
-        nonblocking(&out)?;
-        nonblocking(&err)?;
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        loop {
-            check()?;
-            progress()?;
-            check()?;
-            let out_eof = drain(&mut out, &mut stdout)?;
-            let err_eof = drain(&mut err, &mut stderr)?;
-            ensure!(stderr.is_empty(), "service command wrote stderr");
-            if let Some(status) = child.try_wait()? {
-                ensure!(status.success(), "service command exited unsuccessfully");
-                if out_eof && err_eof {
-                    progress()?;
-                    check()?;
-                    return Ok(stdout);
-                }
-            }
-            thread::sleep(POLL.min(deadline.saturating_duration_since(Instant::now())));
-        }
-    })();
-    result.map_err(|error| {
-        CommandFailure {
-            pid: child.id(),
-            reaped: reap(&mut child),
-            error,
-        }
-        .into()
-    })
+    native_bus::Job::Stop.submit("xochitl.service", deadline)
 }
 
 #[cfg(test)]

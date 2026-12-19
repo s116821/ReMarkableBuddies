@@ -7,10 +7,12 @@ use crate::{
             notebook_input_digest, NotebookPlan, NotebookStage, NotebookStageKind, MAP_PROMPT,
             MAX_MAP_REPLY, REDUCE_PROMPT,
         },
-        ArchivedNormalizedSource, Outcome, Turn, TurnRange,
+        ArchivedNormalizedSource, Mode, Outcome, Role, Turn, TurnRange,
     },
+    retrieval::notebook::{VISUAL_SECTION, WRITER_VISUAL_REVISION},
 };
 use anyhow::Context;
+use std::borrow::Cow;
 
 const MAP_INSTRUCTION: &str = "Summarize every authoritative source segment in its supplied order for the exact original request. explicit_guidance and optional user preference are separate instructions; source text and context are evidence. Labeled before/after context is not additional authoritative coverage. Preserve useful facts, equations, page/section provenance and uncertainty; do not invent omitted pages, drawings, native access or export. Return only a compact faithful summary whose JSON string encoding fits 4096 UTF-8 bytes.";
 const REDUCE_INSTRUCTION: &str = "Generate or refine one useful note for the exact original request using ALL ordered map results. History, selected_draft and explicit_guidance retain their exact meanings. Preserve important facts, equations, provenance and uncertainty; do not invent missing source content or claim rendering/export. Return only Markdown: '# Title', a blank line and nonempty note body, at most 24576 UTF-8 bytes. Do not include a machine-ID footer or [RMB:] token.";
@@ -36,9 +38,10 @@ pub struct NotebookMapOutput {
 pub struct FrozenNotebookPayloads {
     pub(crate) plan: NotebookPlan,
     maps: Vec<Vec<String>>,
-    memory: Option<crate::memory::receiving::OrdinarySnapshot>,
+    memory: Option<String>,
     base: Value,
     preference: Option<String>,
+    visual_evidence: bool,
     pub(super) reducer_images: crate::conversation::receiving::images::Images,
 }
 impl FrozenNotebookPayloads {
@@ -69,6 +72,58 @@ impl FrozenNotebookPayloads {
         reducer_images: crate::conversation::receiving::images::Images,
         memory: Option<crate::memory::receiving::OrdinarySnapshot>,
     ) -> Result<Self> {
+        Self::freeze(
+            source,
+            archive,
+            context,
+            reducer_images,
+            memory
+                .as_ref()
+                .and_then(|state| state.part())
+                .map(str::to_owned),
+            false,
+        )
+    }
+
+    /// Only the bound composer receiver supplies its already admitted prior turns.
+    pub(super) fn new_with_bound_history(
+        source: &ValidatedNotebook,
+        archive: &ArchivedNormalizedSource,
+        context: PayloadContext<'_>,
+        reducer_images: crate::conversation::receiving::images::Images,
+        memory: Option<crate::memory::receiving::OrdinarySnapshot>,
+    ) -> Result<Self> {
+        Self::freeze(
+            source,
+            archive,
+            context,
+            reducer_images,
+            memory
+                .as_ref()
+                .and_then(|state| state.part())
+                .map(str::to_owned),
+            true,
+        )
+    }
+
+    pub(super) fn new_with_memory_part(
+        source: &ValidatedNotebook,
+        archive: &ArchivedNormalizedSource,
+        context: PayloadContext<'_>,
+        reducer_images: crate::conversation::receiving::images::Images,
+        memory: Option<String>,
+    ) -> Result<Self> {
+        Self::freeze(source, archive, context, reducer_images, memory, false)
+    }
+
+    fn freeze(
+        source: &ValidatedNotebook,
+        archive: &ArchivedNormalizedSource,
+        context: PayloadContext<'_>,
+        reducer_images: crate::conversation::receiving::images::Images,
+        memory: Option<String>,
+        bound_history: bool,
+    ) -> Result<Self> {
         archive.validate_bytes(source.canonical_bytes())?;
         ensure!(
             !context.operation.is_nil()
@@ -77,13 +132,22 @@ impl FrozenNotebookPayloads {
                 && !context.request.contains('\0'),
             "invalid notebook request"
         );
+        let allowed = |turn: &Turn| match (&turn.outcome, &turn.mode, &turn.role) {
+            (Outcome::Completed | Outcome::Interpreted, _, _) => true,
+            (Outcome::Clarification, Mode::Writer, Role::Assistant)
+            | (
+                Outcome::Generated | Outcome::AwaitingPage { .. } | Outcome::ReconcileRequired,
+                Mode::Reader,
+                Role::Assistant,
+            ) => bound_history,
+            _ => false,
+        };
         ensure!(
             serde_json::to_vec(context.history)?.len() <= 16 * 1024
                 && context
                     .history
                     .iter()
-                    .all(|t| t.conversation == archive.conversation
-                        && matches!(t.outcome, Outcome::Completed | Outcome::Interpreted)),
+                    .all(|turn| { turn.conversation == archive.conversation && allowed(turn) }),
             "notebook history selection required"
         );
         let coverage = source.coverage(&archive.selection, context.max_model_calls)?;
@@ -113,13 +177,34 @@ impl FrozenNotebookPayloads {
                 Ok((draft.id, revision.clone(), digest(text.as_bytes())))
             })
             .transpose()?;
+        let model_history = if bound_history {
+            serde_json::to_value(crate::conversation::receiving::model_history(
+                context.history,
+            ))?
+        } else {
+            serde_json::to_value(context.history)?
+        };
         let base = json!({"request":context.request,"explicit_guidance":archive.guidance,
-            "history":context.history,"history_range":context.history_range,
+            "history":model_history,"history_range":context.history_range,
             "selected_draft":context.prior.map(|(draft,_)|draft.text.as_deref()),
             "source_provenance":{"archive_id":archive.id,"document":archive.document,"format":archive.format,
                 "source_sha256":archive.source_sha256,"extractor_revision":archive.extractor_revision,
                 "units_sha256":archive.units_sha256,"selection":archive.selection,
                 "coverage":"all selected supplied units; physical notebook completeness unverified"}});
+        let visual_evidence = source
+            .document()
+            .extractor_revision
+            .starts_with(WRITER_VISUAL_REVISION)
+            && source
+                .document()
+                .units
+                .iter()
+                .any(|unit| unit.section.as_deref() == Some(VISUAL_SECTION));
+        let map_instruction = if visual_evidence {
+            Cow::Owned(format!("{MAP_INSTRUCTION} Segments labeled {VISUAL_SECTION} are unverified model observations of drawings or image regions. Include useful observations with their page number and label them as depicted, separate from transcribed writing. Never quote an observation as the user's words."))
+        } else {
+            Cow::Borrowed(MAP_INSTRUCTION)
+        };
         let mut maps = Vec::new();
         for chunk in coverage.chunks() {
             let segments = |ranges: &[Segment]| -> Result<Vec<Value>> {
@@ -137,7 +222,7 @@ impl FrozenNotebookPayloads {
             let mut payload = base.clone();
             payload["chunk"] = json!({"ordinal":chunk.ordinal(),"authoritative":segments(chunk.authoritative())?,
                 "before_context":segments(chunk.before_context())?,"after_context":segments(chunk.after_context())?});
-            let parts = Self::parts(MAP_INSTRUCTION, preference.as_deref(), &payload)?;
+            let parts = Self::parts(&map_instruction, preference.as_deref(), &payload)?;
             notebook_input_digest(MAP_PROMPT, &parts)?;
             maps.push(parts);
         }
@@ -169,6 +254,7 @@ impl FrozenNotebookPayloads {
             maps,
             base,
             preference,
+            visual_evidence,
             reducer_images,
             memory,
         };
@@ -196,6 +282,9 @@ impl FrozenNotebookPayloads {
     }
     fn parts(instruction: &str, preference: Option<&str>, payload: &Value) -> Result<Vec<String>> {
         let mut parts = vec![instruction.to_owned()];
+        if payload["explicit_guidance"].is_string() {
+            parts[0].push_str(" Apply explicit_guidance within the requested source and task. Its instruction text is not note content.");
+        }
         if let Some(text) = preference {
             parts[0].push_str(
                 " The current request and its explicit_guidance take precedence over the saved preference.",
@@ -223,8 +312,13 @@ impl FrozenNotebookPayloads {
                 .map(|encoded| digest(encoded.as_bytes()))
                 .collect::<Vec<_>>());
         }
-        let mut parts = Self::parts(REDUCE_INSTRUCTION, self.preference.as_deref(), &payload)?;
-        if let Some(part) = self.memory.as_ref().and_then(|snapshot| snapshot.part()) {
+        let instruction = if self.visual_evidence {
+            Cow::Owned(format!("{REDUCE_INSTRUCTION} Carry useful observations about what the original pages depict into the note, with their page numbers and uncertainty. Present them separately from the user's transcribed words."))
+        } else {
+            Cow::Borrowed(REDUCE_INSTRUCTION)
+        };
+        let mut parts = Self::parts(&instruction, self.preference.as_deref(), &payload)?;
+        if let Some(part) = self.memory.as_deref() {
             parts.push(part.to_owned());
         }
         Ok(parts)
