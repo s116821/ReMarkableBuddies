@@ -13,6 +13,8 @@ use serde::Deserialize;
 ))]
 mod fresh;
 mod regional;
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+mod typed;
 #[cfg(all(
     target_os = "linux",
     feature = "development-resident-bootstrap",
@@ -1323,6 +1325,11 @@ fn prepared_identity(p: &SelectedWriterPrepared) -> Result<String> {
         &p.preparation_fingerprint,
     ))
 }
+
+pub(super) fn typed_preparation_operation(exchange: Uuid) -> Uuid {
+    crate::writer::stage(exchange, "selected-typed-writer-prepare")
+}
+
 fn prepared_input(
     p: &SelectedDomainProjection,
     prepared: &SelectedWriterPrepared,
@@ -1336,8 +1343,17 @@ fn prepared_input(
         Record::RegionSource(r) => (&r.normalized, Some(r.clone())),
         _ => bail!("Writer prepared source variant"),
     };
+    let operation = if user.id == crate::writer::stage(user.exchange, "composer-user") {
+        typed_preparation_operation(user.exchange)
+    } else {
+        ensure!(
+            user.id == crate::writer::stage(user.exchange, "user"),
+            "Writer prepared user identity changed"
+        );
+        user.exchange
+    };
     let (_, Some(Record::Receipt(receipt))) = p
-        .head(Namespace::Conversation, Ledger::receipt_id(user.exchange))
+        .head(Namespace::Conversation, Ledger::receipt_id(operation))
         .context("Writer preparation receipt absent")?
     else {
         bail!("Writer preparation receipt variant")
@@ -1347,7 +1363,7 @@ fn prepared_input(
             && receipt.acknowledgment.applied_root_revision == prepared.root.revision_id
             && receipt.acknowledgment.conversation == root.id
             && receipt.acknowledgment.records.contains(&user.id)
-            && user.id == crate::writer::stage(user.exchange, "user"),
+            && receipt.acknowledgment.operation == operation,
         "Writer preparation receipt differs"
     );
     source.validate()?;

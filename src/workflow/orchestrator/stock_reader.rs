@@ -42,8 +42,8 @@ pub(in crate::workflow) struct StockTypedBaseline {
     observation: SourceObservation,
     binding_revision: Uuid,
     root_revision: Option<Uuid>,
-    // Only a full, confirmed shared Writer draft or its save result supplies this.
-    writer_revision: Option<Uuid>,
+    // Only a full, confirmed shared draft or its Save result can authorize Save.
+    writer_display: Option<crate::conversation::selected_reviewed_save::WriterDisplay>,
     // A lost clear can leave an already retained question in the edit area.
     retained_draft: Option<(Uuid, String)>,
     page: native_text::NativeText,
@@ -2200,7 +2200,7 @@ impl StockReplySave {
             observation,
             binding_revision: self.binding_revision,
             root_revision: Some(root),
-            writer_revision: None,
+            writer_display: None,
             retained_draft: None,
             page,
         }))
@@ -3444,7 +3444,7 @@ LastOpen=@ByteArray({document})
                     observation: initial.clone(),
                     binding_revision: binding.binding_revision(),
                     root_revision: Some(binding.root_revision()),
-                    writer_revision: None,
+                    writer_display: None,
                     retained_draft: None,
                     page: page.clone(),
                 })

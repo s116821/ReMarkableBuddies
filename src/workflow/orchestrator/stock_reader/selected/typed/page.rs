@@ -1,7 +1,10 @@
 //! Guarded keyboard output on the original typed submission's cleared page.
 use super::*;
 use crate::{
-    conversation::{selected_reader_output::reader_scene_operation, SelectedReaderAcknowledgment},
+    conversation::{
+        selected_reader_output::reader_scene_operation, SelectedDomainProjection,
+        SelectedReaderAcknowledgment, SelectedWriterAcknowledgment,
+    },
     storage::selection::{SelectedEffectPin, SelectedReadBudget},
     workflow::resident_source::SelectedFirstOutputTarget,
 };
@@ -217,6 +220,167 @@ impl<'a> Question<'a> {
         let root_revision = pending.complete_with_root(saved.clone())?;
         Ok(Some((saved, page, root_revision)))
     }
+
+    pub(super) fn finish_writer(
+        self,
+        scope: &SharedStockReader,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        token: &SelectionToken,
+        draft: &SelectedWriterAcknowledgment,
+        identity: &RuntimeIdentity,
+    ) -> Result<Option<StockTypedBaseline>> {
+        let markdown = draft
+            .written
+            .text
+            .as_deref()
+            .context("Missing Writer draft")?;
+        let rendered = writer_draft_text(markdown, None)?;
+        let full = format_answer_after_question(&rendered);
+        let fits = self.output.check_text(&full).is_ok();
+        let tail = if fits {
+            full
+        } else {
+            format_answer_after_question(crate::conversation_feedback::SAVED_DRAFT_NOTICE)
+        };
+        let _pin = pin_writer_output(scope, token, draft)?;
+        let (saved, page) = self.write_native_tail(scope, workflow, input, &tail, identity)?;
+        if !fits {
+            return Ok(None);
+        }
+        Ok(Some(StockTypedBaseline::saved_selected_writer(
+            saved,
+            scope.binding.binding_revision(),
+            draft.root.revision_id,
+            page,
+            draft.turn.revision_id,
+        )?))
+    }
+
+    pub(super) fn finish_notice(
+        self,
+        scope: &SharedStockReader,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        token: &SelectionToken,
+        (revision, message): (Uuid, &str),
+        identity: &RuntimeIdentity,
+    ) -> Result<Option<StockTypedBaseline>> {
+        let pin = pin_stock_feedback(&scope.policy, &scope.reader, token)?;
+        let tail = format_answer_after_question(message);
+        let (saved, page) = self.write_native_tail(scope, workflow, input, &tail, identity)?;
+        drop(pin);
+        let current = bound_page(&scope.reader, token, scope.user().conversation, &saved)?;
+        ensure!(
+            current.binding_revision() == scope.binding.binding_revision(),
+            "Writer binding changed during notice"
+        );
+        let mut armed = StockTypedBaseline::saved_selected_reply(
+            saved,
+            current.binding_revision(),
+            current.root_revision(),
+            page,
+        )?;
+        armed.writer_display =
+            Some(crate::conversation::selected_reviewed_save::WriterDisplay::Notice(revision));
+        Ok(Some(armed))
+    }
+
+    fn write_native_tail(
+        mut self,
+        scope: &SharedStockReader,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        tail: &str,
+        identity: &RuntimeIdentity,
+    ) -> Result<(SourceObservation, native_text::NativeText)> {
+        let target = self.target;
+        confirm_stock(target.notebook, target.opened, input)?;
+        let current = native_observation(identity, target, &self.revision)?;
+        SelectedFirstOutputTarget::for_reused_native(
+            &scope.binding,
+            target.opened,
+            &self.revision,
+            &current,
+        )?;
+        self.output
+            .write(workflow, target, input, tail, Some(&self.revision))?;
+        let expected = format!("{}{tail}", self.prefix);
+        let end = scope
+            .policy
+            .deadline()
+            .min(Instant::now() + self.save_budget);
+        let (revision, page) = self.output.wait_for_submitted_text(
+            target,
+            Some(&scope.previous),
+            &expected,
+            end,
+            &mut || {
+                workflow.check_request_progress()?;
+                input.poll()?;
+                target.notebook.check_session(&target.opened.session)
+            },
+        )?;
+        ensure!(
+            target.notebook.select_in(&target.opened.session)? == *target.opened,
+            "Shared editor destination changed during response save"
+        );
+        let saved = native_observation(identity, target, &revision)?;
+        input.poll()?;
+        Ok((saved, page))
+    }
+}
+
+pub(super) fn pin_writer_output<'a>(
+    scope: &'a SharedStockReader,
+    token: &SelectionToken,
+    draft: &SelectedWriterAcknowledgment,
+) -> Result<SelectedEffectPin<'a>> {
+    let user = scope.user();
+    let written = &draft.written;
+    let binding = scope.binding.receipt();
+    let binding_id = Ledger::binding_id(binding.observed_document, binding.observed_page);
+    let finish = crate::writer::stage(user.exchange, "finish");
+    let operation = crate::writer::stage(draft.turn.revision_id, "selected-typed-writer-output");
+    ensure!(
+        scope.policy.config().admits_writer(false)
+            && written.id == crate::writer::stage(user.exchange, "draft")
+            && written.conversation == user.conversation
+            && written.exchange == user.exchange
+            && written.mode == Mode::Writer
+            && written.role == Role::Assistant
+            && written.outcome == Outcome::Generated
+            && draft.receipt.acknowledgment.operation == finish,
+        "Shared Writer draft differs from the submitted question"
+    );
+    let mut reads = scope.policy.reads(ReaderPhase::Result)?;
+    let [catalog, preference] = scope.policy.gates();
+    SelectedAdmission::with_gates(&[scope.reader.as_ref(), catalog, preference], |store| {
+        let snapshot =
+            scope
+                .policy
+                .verify_snapshot_locked(store, &scope.reader, token, &mut reads)?;
+        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        ensure!(
+            snapshot.transaction.operation == finish
+                && projection.current_reference(Namespace::Conversation, user.conversation)?
+                    == draft.root
+                && projection.current_reference(Namespace::Conversation, written.id)? == draft.turn
+                && matches!(projection.exact_reference(&draft.turn)?, Record::Turn(turn) if turn == written)
+                && projection
+                    .current_reference(Namespace::Conversation, binding_id)?
+                    .revision_id
+                    == scope.binding.binding_revision(),
+            "Shared Writer publication or binding changed before output"
+        );
+        scope.policy.require_result_time()?;
+        scope.reader.writer_store().pin_selected_effect(
+            token,
+            operation,
+            &[catalog.scope(), preference.scope()],
+            &mut reads,
+        )
+    })
 }
 
 fn prewrite(
