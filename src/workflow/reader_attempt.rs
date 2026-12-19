@@ -669,8 +669,11 @@ impl Attempt {
         };
         attempt.user = attempt.load_turn(ledger, attempt.user.id)?;
         if ledger.store().source_target_generation()?.is_some() {
-            attempt.target_frame =
-                Some(ledger.target_source_frame(attempt.user.conversation, attempt.evidence)?);
+            attempt.target_frame = Some(ledger.target_source_frame_for_attempt(
+                attempt.user.conversation,
+                attempt.evidence,
+                attempt.resident_images.as_deref(),
+            )?);
         }
         if kind == EvidenceKind::SdkFixture
             && crate::storage::sync::mode::ordinary_local(ledger.store())?

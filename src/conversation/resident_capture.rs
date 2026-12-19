@@ -337,6 +337,22 @@ pub struct PreparedResidentCapture {
 /// this request. Retain descriptors only, never the model image buffers.
 pub(crate) struct ResidentImageProof(ResidentCaptureHistory);
 
+impl ResidentImageProof {
+    /// Only the capture prepared for this request can skip rebuilding the
+    /// overview and strips. Reread the linked objects and check their hashes.
+    pub(super) fn original_for(
+        &self,
+        ledger: &Ledger,
+        capture: &ResidentCaptureHistory,
+    ) -> Result<Vec<u8>> {
+        ensure!(
+            &self.0 == capture,
+            "resident image proof does not match target"
+        );
+        Ok(ledger.read_verified_resident_recipe(capture)?.original_png)
+    }
+}
+
 impl ResidentCaptureHistory {
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
