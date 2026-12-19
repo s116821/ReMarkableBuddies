@@ -149,13 +149,13 @@ impl<'a> Question<'a> {
         input: &mut RequestInput,
         token: &SelectionToken,
         generated: &SelectedReaderAcknowledgment,
-        native: Option<(&RuntimeIdentity, &Path)>,
+        native: Option<&RuntimeIdentity>,
     ) -> Result<Option<(SourceObservation, native_text::NativeText, Uuid)>> {
         let target = self.target;
         if let Err(error) = confirm_stock(target.notebook, target.opened, input) {
             // Only a departure before any answer claim or keystroke may
             // offer this verified question to a later editor visit.
-            if let Some((_, path)) = native {
+            if native.is_some() {
                 input.poll()?;
                 if target
                     .notebook
@@ -165,20 +165,19 @@ impl<'a> Question<'a> {
                     != Some(target.opened)
                 {
                     workflow.defer_shared_answer(revisit::SharedReturn::new(
-                        path,
                         &scope.policy,
                         &scope.binding,
                         token,
                         generated,
-                        target.opened,
+                        &target.opened.visit,
                         &self.revision,
+                        None,
                     ));
                     return Ok(None);
                 }
             }
             return Err(error);
         }
-        let native = native.map(|(identity, _)| identity);
         let current = native
             .map(|identity| native_observation(identity, target, &self.revision))
             .transpose()?;

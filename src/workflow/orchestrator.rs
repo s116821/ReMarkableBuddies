@@ -1624,21 +1624,45 @@ impl<M: LLMEngine> Orchestrator<M> {
                             .service_health
                             .as_mut()
                             .context("selected output service health absent")?;
-                        if owner.selected_foreground_interrupted() {
-                            return Ok(());
+                        // The editor can lose the foreground while generating
+                        // or on the last observation before the first key.
+                        let saved = page
+                            .prefix
+                            .as_ref()
+                            .filter(|prefix| prefix.question == result.question)
+                            .and_then(|prefix| prefix.saved_question())
+                            .cloned();
+                        let mut started = false;
+                        let rendered = if owner.selected_foreground_interrupted() {
+                            Ok(())
+                        } else {
+                            owner.render_selected_first_answer(
+                                health,
+                                page,
+                                text,
+                                selected.output_deadline()?,
+                                &mut |target| {
+                                    started = true;
+                                    let (effect, pending) =
+                                        selected.start_first_output(&binding, target)?;
+                                    _pin = Some(effect);
+                                    Ok(Some(pending))
+                                },
+                            )
+                        };
+                        if !started && !health.failed() && owner.selected_foreground_interrupted() {
+                            if let Some(saved) = saved {
+                                self.workflow
+                                    .defer_shared_answer(selected.handwritten_return(
+                                        &binding,
+                                        &saved,
+                                        &result.question,
+                                        &result.answer,
+                                    )?);
+                                return Ok(());
+                            }
                         }
-                        return owner.render_selected_first_answer(
-                            health,
-                            page,
-                            text,
-                            selected.output_deadline()?,
-                            &mut |target| {
-                                let (effect, pending) =
-                                    selected.start_first_output(&binding, target)?;
-                                _pin = Some(effect);
-                                Ok(Some(pending))
-                            },
-                        );
+                        return rendered;
                     }
                 }
                 return Ok(());
@@ -2200,6 +2224,17 @@ impl<M: LLMEngine> Orchestrator<M> {
         prior_history: Option<&str>,
     ) -> Result<Option<crate::memory::QueryResult>> {
         let progress_check = self.answer_progress_check(require_answer);
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let mut progress_check = |workflow: &mut Workflow| -> Result<()> {
+            progress_check(workflow)?;
+            if let (Some(page), Some(owner)) = (
+                self.selected_first_answer.as_mut(),
+                workflow.resident_source.as_mut(),
+            ) {
+                owner.observe_selected_prefix(page);
+            }
+            Ok(())
+        };
         attempt.check_selected()?;
         progress_check(&mut self.workflow)?;
         let retrieved = self

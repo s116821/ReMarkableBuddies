@@ -1,4 +1,4 @@
-//! A live shared Submit can leave a verified question behind when its page closes.
+//! A shared Reader request can leave a verified question behind when its page closes.
 use super::*;
 use crate::{
     conversation::{
@@ -11,7 +11,6 @@ use crate::{
     },
     workflow::resident_source::SelectedFirstOutputTarget,
 };
-use std::path::Path;
 
 // Keep one candidate for the running service's selected document. Neither a
 // restored history nor a page visit can manufacture a new delivery request.
@@ -23,27 +22,68 @@ pub(in crate::workflow) struct SharedReturn {
     reply: SelectedReaderAcknowledgment,
     visit: String,
     revision: String,
+    // The handwritten turn retains its About line in history. It is already
+    // on the page above the question, so only insert the model's answer.
+    handwritten_answer: Option<String>,
 }
 
 impl SharedReturn {
     pub(in crate::workflow) fn new(
-        path: &Path,
         policy: &ReaderPreferences,
         binding: &SelectedBindingCandidate,
         token: &SelectionToken,
         generated: &SelectedReaderAcknowledgment,
-        opened: &Selection,
+        visit: &str,
         revision: &str,
+        handwritten_answer: Option<&str>,
     ) -> Self {
         Self {
-            config: path.to_owned(),
+            config: policy.config_path().to_owned(),
             mode: policy.mode_token().clone(),
             binding: binding.clone(),
             token: token.clone(),
             reply: generated.clone(),
-            visit: opened.visit.clone(),
+            visit: visit.to_owned(),
             revision: revision.to_owned(),
+            handwritten_answer: handwritten_answer.map(str::to_owned),
         }
+    }
+
+    fn edit(
+        &self,
+        page: remarkable_open_sdk::PageKey,
+        previous: &native_text::NativeText,
+    ) -> Result<(TextInsertion, usize)> {
+        return_edit(
+            page,
+            previous,
+            self.reply
+                .user
+                .text
+                .as_deref()
+                .context("Missing saved question")?,
+            self.handwritten_answer
+                .as_deref()
+                .or(self.reply.written.text.as_deref())
+                .context("Missing saved answer")?,
+            self.handwritten_answer.is_some(),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(in crate::workflow) fn check_handwritten_tail(&self, saved: &str) -> Result<()> {
+        use remarkable_open_sdk::{PageKey, Uuid as PageUuid};
+        let receipt = self.binding.receipt();
+        let page = PageKey {
+            document: PageUuid::parse(&receipt.observed_document.to_string()).unwrap(),
+            page: PageUuid::parse(&receipt.observed_page.to_string()).unwrap(),
+        };
+        let (edit, _) = self.edit(page, &native_text::read(&staged_question_scene(saved))?)?;
+        assert_eq!(edit.before, saved);
+        assert!(edit.after.is_empty());
+        assert_eq!(edit.text, format_answer_after_question("4"));
+        Ok(())
     }
 
     fn matches(&self, opened: &Selection) -> bool {
@@ -127,24 +167,7 @@ pub(in crate::workflow) fn shared(
     if let Some(answer) = deferred.take_if(|answer| answer.matches(&opened)) {
         let target = answer.target(&opened, &live)?;
         let previous = native_text::read(&scene)?;
-        let edit = return_edit(
-            opened.facts.page(),
-            &previous,
-            answer
-                .reply
-                .user
-                .text
-                .as_deref()
-                .context("Missing typed question")?,
-            answer
-                .reply
-                .written
-                .text
-                .as_deref()
-                .context("Missing typed answer")?,
-            false,
-            None,
-        )?;
+        let edit = answer.edit(opened.facts.page(), &previous)?;
         let (policy, token) = ReaderPreferences::open(
             reader.writer_store().clone(),
             answer.config.clone(),
@@ -211,13 +234,13 @@ impl SharedStockReader {
         );
         let bytes = staged_question_scene(&format!("{before}{prior}"));
         let answer = SharedReturn::new(
-            Path::new("unused"),
             policy,
             binding,
             accepted,
             generated,
-            original,
+            &original.visit,
             &digest(&bytes),
+            None,
         );
         let mut live = displayed.clone();
         live.content_revision = Some(digest(&bytes));
@@ -229,14 +252,7 @@ impl SharedStockReader {
         edited.content_revision = Some(digest(b"changed question"));
         assert!(answer.target(&opened, &edited).is_err());
         let target = answer.target(&opened, &live)?;
-        let (edit, _) = return_edit(
-            opened.facts.page(),
-            &native_text::read(&bytes)?,
-            generated.user.text.as_deref().unwrap(),
-            generated.written.text.as_deref().unwrap(),
-            false,
-            None,
-        )?;
+        let (edit, _) = answer.edit(opened.facts.page(), &native_text::read(&bytes)?)?;
         assert_eq!(edit.before, before);
         assert_eq!(edit.after, prior);
         assert_eq!(edit.text, format_answer_after_question("8"));

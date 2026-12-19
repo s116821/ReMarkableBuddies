@@ -121,7 +121,7 @@ impl DraftInput {
         let keyboard = crate::device::keyboard::Keyboard::try_new(false, true)?;
         self.shared_keyboard = Some(std::rc::Rc::new(std::cell::RefCell::new(keyboard)));
         self.configure_shortcut(corner, identity);
-        if self.enabled() {
+        if matches_preview(identity) {
             self.watch_visits();
         }
         Ok(())
@@ -334,6 +334,11 @@ impl ResidentSourceOwner {
         let Some(identity) = self.next_visit() else {
             return;
         };
+        // Handwriting does not need a keyboard shortcut, but a return edit
+        // still requires the installed editor profile that supports InsertText.
+        if shared.is_some() && !matches_preview(&identity) {
+            return;
+        }
         let store = self.store.clone();
         let mut attempted = false;
         let listen = self.editor.enabled();
@@ -522,12 +527,26 @@ impl ResidentSourceOwner {
         Some(identity)
     }
 
+    #[cfg(test)]
+    pub(in crate::workflow) fn check_deferred_handwritten_answer(&self, saved: &str) -> Result<()> {
+        self.editor
+            .deferred
+            .as_ref()
+            .context("Verified question has no deferred shared answer")?
+            .check_handwritten_tail(saved)
+    }
+
     pub(in crate::workflow) fn check_selected_editor(
         &mut self,
         health: &mut ServiceHealth,
         reader: Option<&SelectedAdmission>,
     ) -> Result<()> {
-        if let Some(reader) = reader.filter(|_| self.editor.enabled()) {
+        // A saved handwritten reply needs the live editor but no shortcut.
+        if let Some(reader) = reader.filter(|_| {
+            self.editor.enabled()
+                || self.editor.deferred.is_some()
+                || !self.editor.returned.is_empty()
+        }) {
             self.check_visit(health, true, Some(reader));
         }
         if self.editor.selected.is_some() && self.editor_submitted(health, DraftWait::Idle)? {

@@ -436,6 +436,16 @@ pub(in crate::workflow) struct SelectedReaderPrefix {
     pub(in crate::workflow) question: String,
     typed: String,
     output: super::resident_output::SelectedFirstRenderer,
+    prewrite: Result<Option<crate::conversation::SourceObservation>, ()>,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl SelectedReaderPrefix {
+    pub(in crate::workflow) fn saved_question(
+        &self,
+    ) -> Option<&crate::conversation::SourceObservation> {
+        self.prewrite.as_ref().ok().and_then(Option::as_ref)
+    }
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -2915,6 +2925,47 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn observe_selected_prefix(
+        &mut self,
+        page: &mut super::selected_resident_reader::bound::FirstAnswerPage,
+    ) {
+        let Some(prefix) = &mut page.prefix else {
+            return;
+        };
+        if !matches!(prefix.prewrite, Ok(None)) {
+            return;
+        }
+        if self.fatal || self.canceled() {
+            prefix.prewrite = Err(());
+            return;
+        }
+        let Some(input) = &mut self.input else {
+            prefix.prewrite = Err(());
+            return;
+        };
+        let receipt = page.binding.receipt();
+        // The watch binds its readback to the visit where typing started.
+        prefix.prewrite = match prefix.output.watch.observe(&prefix.typed) {
+            Ok(None) => Ok(None),
+            Ok(Some(observation))
+                if observation.document == receipt.observed_document
+                    && observation.page == receipt.observed_page
+                    && observation.session == receipt.source.session
+                    && observation.capability_revision == receipt.source.capability_revision
+                    && !observation.visit.is_empty()
+                    && observation
+                        .content_revision
+                        .as_deref()
+                        .is_some_and(crate::storage::valid_digest)
+                    && input.require_quiet().is_ok() =>
+            {
+                Ok(Some(observation))
+            }
+            _ => Err(()),
+        };
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn retain_opened_answer(
         &mut self,
         attempt: &mut super::reader_attempt::Attempt,
@@ -3676,6 +3727,7 @@ impl ResidentSourceOwner {
                 question: question.to_owned(),
                 typed: expected,
                 output,
+                prewrite: Ok(None),
             });
             return Ok(());
         }
@@ -5797,28 +5849,39 @@ pub(crate) mod tests {
                 .filter(|fixture| !fixture.writes.borrow().is_empty())
             {
                 if let Some(saved) = &fixture.saved {
-                    assert!(
-                        workflow
-                            .resident_source
-                            .as_ref()
-                            .unwrap()
-                            .reader_save
-                            .is_some(),
-                        "finalization claimed an unsaved reply"
-                    );
-                    wait_for_release_using(&mut workflow, |progress| {
-                        saved.replace(fixture.writes.borrow().clone());
-                        progress()
-                    })?;
-                    assert!(
-                        workflow
-                            .resident_source
-                            .as_ref()
-                            .unwrap()
-                            .reader_save
-                            .is_none(),
-                        "idle save was not consumed"
-                    );
+                    let question_only = {
+                        let writes = fixture.writes.borrow();
+                        matches!(writes.as_slice(), [text]
+                            if text.lines().any(|line| line.starts_with("Q: "))
+                                && !text.lines().any(|line| line.starts_with("A: ")))
+                            && saved.borrow().as_slice() == writes.as_slice()
+                    };
+                    let owner = workflow.resident_source.as_ref().unwrap();
+                    if question_only {
+                        assert!(
+                            owner.reader_save.is_none(),
+                            "question claimed an answer save"
+                        );
+                        owner.check_deferred_handwritten_answer(&saved.borrow().concat())?;
+                    } else {
+                        assert!(
+                            owner.reader_save.is_some(),
+                            "finalization claimed an unsaved reply"
+                        );
+                        wait_for_release_using(&mut workflow, |progress| {
+                            saved.replace(fixture.writes.borrow().clone());
+                            progress()
+                        })?;
+                        assert!(
+                            workflow
+                                .resident_source
+                                .as_ref()
+                                .unwrap()
+                                .reader_save
+                                .is_none(),
+                            "idle save was not consumed"
+                        );
+                    }
                 } else {
                     assert!(workflow
                         .resident_source
