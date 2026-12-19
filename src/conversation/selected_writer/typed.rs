@@ -65,7 +65,7 @@ impl SelectedSubmittedReader {
             ensure!(store.unavailable_commits()? == 0, "Writer store incomplete");
             let snapshot = policy.verify_snapshot_locked(store, reader, claimed, &mut reads)?;
             let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
-            let root = self.typed_writer_root(store, &snapshot, &projection, binding)?;
+            let root = self.typed_editor_root(store, &snapshot, &projection, binding)?;
             reader_uncertainty::validate_document_with_reads(
                 store,
                 &snapshot,

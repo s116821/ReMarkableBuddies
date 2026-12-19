@@ -65,7 +65,7 @@ pub(crate) struct SelectedReaderRequest {
 }
 
 impl SelectedSubmission<false> {
-    pub(super) fn typed_writer_root<'a>(
+    pub(super) fn typed_editor_root<'a>(
         &self,
         store: &Store,
         snapshot: &SelectedSnapshot,
@@ -80,7 +80,7 @@ impl SelectedSubmission<false> {
                 && projection
                     .head(Namespace::Conversation, self.user.id)
                     .is_some_and(|(head, _)| head.actor_id == store.actor_id),
-            "Typed Writer requires the current local editor question"
+            "Typed reply requires the current local editor question"
         );
         self.require_scene_claim(store, snapshot, projection, root)?;
         Ok(root)
@@ -219,6 +219,42 @@ impl SelectedSubmission<false> {
             "Selected Reader scene claim differs from the submitted question"
         );
         Ok(())
+    }
+
+    /// A failed reply consumes the displayed question, just like a successful one.
+    pub(crate) fn retain_typed_failure(
+        &self,
+        reader: &SelectedAdmission,
+        policy: &ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        accepted: &SelectionToken,
+        memory: Option<&crate::memory::QueryResult>,
+    ) -> Result<(selected_reader_output::feedback::FailureReply, Uuid)> {
+        let _mode = reader
+            .reader_mode_lease()?
+            .context("shared composer mode absent")?;
+        let [catalog, preference] = policy.gates();
+        let mut reads = policy.reads(ReaderPhase::Result)?;
+        crate::memory::selected::with_reader_result(
+            memory,
+            &[reader, catalog, preference],
+            |store| {
+                let snapshot =
+                    policy.verify_snapshot_locked(store, reader, accepted, &mut reads)?;
+                let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                self.typed_editor_root(store, &snapshot, &projection, binding)?;
+                policy.require_result_time()?;
+                reader.retain_installed_reader_failure(
+                    store,
+                    accepted,
+                    &self.root,
+                    &self.user_ref,
+                    binding,
+                    AttemptReason::ProviderFailure,
+                    &mut reads,
+                )
+            },
+        )
     }
 
     /// Publish a text-only draft from the original submission. The page owner
@@ -718,10 +754,21 @@ fn commit<const SAVE: bool>(
                     .context("Displayed Writer turn absent")?;
                 ensure!(
                     local(last.id) && last.sequence.checked_add(1) == Some(root.next_sequence),
-                    "Writer feedback no longer belongs to the current turn"
+                    "Feedback no longer belongs to the current turn"
                 );
                 match display {
                     WriterDisplay::Notice(revision) => {
+                        let provider_failure = last.mode == Mode::Reader
+                            && last.completion.is_none()
+                            && crate::conversation_feedback::is_opened_reply(last)
+                            && last.text.as_deref()
+                                == Some(
+                                    crate::conversation_feedback::describe_reason(
+                                        &AttemptReason::ProviderFailure,
+                                        false,
+                                    )
+                                    .2,
+                                );
                         ensure!(
                             !SAVE
                                 && observation.evidence_procedure == INSTALLED_SAVED_DRAFT
@@ -733,9 +780,9 @@ fn commit<const SAVE: bool>(
                                         == crate::writer::stage(last.exchange, "composer-user")
                                     && last.outcome == Outcome::Interpreted)
                                     || (last.role == Role::Assistant
-                                        && last.mode == Mode::Writer
-                                        && last.outcome == Outcome::Failed)),
-                            "Writer notice does not match its original turn"
+                                        && last.outcome == Outcome::Failed
+                                        && (last.mode == Mode::Writer || provider_failure))),
+                            "Notice does not match its original turn"
                         );
                     }
                     WriterDisplay::Draft(revision) => {

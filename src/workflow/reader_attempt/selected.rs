@@ -476,15 +476,17 @@ impl Selected {
     ) -> Result<crate::conversation::selected_reader_output::feedback::FailureReply> {
         let (policy, admission) = self.first_output_admission()?;
         self.with_resident(policy, ReaderPhase::Result, |store, reads| {
-            admission.retain_installed_reader_failure(
-                store,
-                &self.token,
-                &self.root,
-                &self.user,
-                binding,
-                reason,
-                reads,
-            )
+            admission
+                .retain_installed_reader_failure(
+                    store,
+                    &self.token,
+                    &self.root,
+                    &self.user,
+                    binding,
+                    reason,
+                    reads,
+                )
+                .map(|(reply, _)| reply)
         })
     }
 

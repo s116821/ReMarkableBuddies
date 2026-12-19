@@ -107,15 +107,13 @@ impl SharedEditor<'_> {
 // composer route and selected Writer handoff with the same retained input.
 #[cfg(test)]
 impl SharedStockReader {
-    pub(crate) fn check_typed_note(
+    pub(crate) fn claimed_editor_question(
         reader: &SelectedAdmission,
         policy: ReaderPreferences,
         binding: SelectedBindingCandidate,
         submitted: SelectedSubmittedReader,
         proof: &crate::workflow::resident_source::SelectedFirstOutputTarget,
-        model: &mut impl LLMEngine,
-        revise: bool,
-    ) -> Result<crate::conversation::SelectedWriterAcknowledgment> {
+    ) -> Result<(Self, SelectedReaderRequest, SelectionToken)> {
         let request = submitted.context(reader, &policy, &binding)?;
         let scope = Self {
             reader: Arc::new(reader.clone()),
@@ -128,6 +126,22 @@ impl SharedStockReader {
                 scene_records: vec![],
             },
         };
+        let (pin, token) = page::claim_question(&scope, proof)?;
+        drop(pin);
+        Ok((scope, request, token))
+    }
+
+    pub(crate) fn check_typed_note(
+        reader: &SelectedAdmission,
+        policy: ReaderPreferences,
+        binding: SelectedBindingCandidate,
+        submitted: SelectedSubmittedReader,
+        proof: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+        model: &mut impl LLMEngine,
+        revise: bool,
+    ) -> Result<crate::conversation::SelectedWriterAcknowledgment> {
+        let (scope, request, token) =
+            Self::claimed_editor_question(reader, policy, binding, submitted, proof)?;
         assert!(matches!(
             scope.writer_route(revise, false),
             Route::Notice("Writer is turned off.")
@@ -138,8 +152,6 @@ impl SharedStockReader {
                 Route::Notice(crate::conversation_feedback::MISSING_DRAFT)
             ));
         }
-        let (pin, token) = page::claim_question(&scope, proof)?;
-        drop(pin);
         let route = scope.route(
             &token,
             &request,

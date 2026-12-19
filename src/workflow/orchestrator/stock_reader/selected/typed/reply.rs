@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     conversation::{
-        receiving::answer::{followup_payload, send_followup, FollowupAnswer},
+        receiving::answer::{followup_payload, send_followup, AnswerRefusal, FollowupAnswer},
         SelectedReaderAcknowledgment,
     },
     memory::{Provider, QueryResult},
@@ -17,6 +17,7 @@ enum Route {
     Answer(Box<(SelectionToken, SelectedReaderAcknowledgment)>),
     Writer { refine: bool },
     Notice(&'static str),
+    Failed(Box<(FailureReply, Uuid)>),
 }
 
 impl Workflow {
@@ -217,6 +218,20 @@ impl Workflow {
                             &token,
                             (&request, refine),
                         ),
+                        Route::Failed(failure) => {
+                            let (reply, revision) = *failure;
+                            let message =
+                                crate::conversation_feedback::describe_reason(&reply.reason, false)
+                                    .2;
+                            Ok(displayed(question.finish_notice(
+                                &scope,
+                                workflow,
+                                input,
+                                &reply.selection,
+                                (revision, message),
+                                identity,
+                            )))
+                        }
                         Route::Notice(message) => Ok(displayed(question.finish_notice(
                             &scope,
                             workflow,
@@ -486,7 +501,8 @@ impl SharedStockReader {
                 })
             })
             .transpose()?;
-        let answer = send_followup(
+        let mut dispatched = false;
+        let result = send_followup(
             engine,
             (payload, images),
             &preference,
@@ -496,8 +512,41 @@ impl SharedStockReader {
                 progress()?;
                 self.policy.check_progress(&self.reader, token)
             },
-            |engine, progress| self.send(token, joined, engine, progress, require_handoff),
-        )?;
+            |engine, progress| {
+                self.send(
+                    token,
+                    joined,
+                    engine,
+                    progress,
+                    require_handoff,
+                    &mut dispatched,
+                )
+            },
+        );
+        let answer = match result {
+            Ok(answer) => answer,
+            Err(error)
+                if composer
+                    && dispatched
+                    && matches!(
+                        error.downcast_ref::<AnswerRefusal>(),
+                        Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
+                    ) =>
+            {
+                // Check for a replacement even when the model failed between progress callbacks.
+                progress()?;
+                require_handoff()?;
+                let failed = self.submitted.retain_typed_failure(
+                    &self.reader,
+                    &self.policy,
+                    &self.binding,
+                    token,
+                    joined.map(|(_, view)| view),
+                )?;
+                return Ok(Route::Failed(Box::new(failed)));
+            }
+            Err(error) => return Err(error),
+        };
         use crate::conversation_feedback::disabled_buddy_reply;
         match answer {
             FollowupAnswer::ReaderAnswer { text } if self.policy.config().reader_enabled() => {
@@ -522,6 +571,67 @@ impl SharedStockReader {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn check_failed_followup(
+        &self,
+        token: &SelectionToken,
+        request: &SelectedReaderRequest,
+        model: &mut impl LLMEngine,
+    ) -> Result<(
+        SourceObservation,
+        crate::conversation::selected_reviewed_save::WriterDisplay,
+    )> {
+        use super::super::super::tests::staged_question_scene;
+        let mut route = |allowed: bool| {
+            self.route(token, request, model, true, &mut || Ok(()), &mut || {
+                ensure!(allowed, "Editor changed before dispatch");
+                Ok(())
+            })
+        };
+        // The engine wraps this refusal too. It must leave the question untouched.
+        assert!(route(false).is_err());
+        self.policy.check_progress(&self.reader, token)?;
+        let Route::Failed(reply) = route(true)? else {
+            anyhow::bail!("Shared request did not end in provider feedback");
+        };
+        let (reply, revision) = *reply;
+        assert_eq!(reply.reason, AttemptReason::ProviderFailure);
+        assert_eq!(reply.question, self.user().text);
+        assert!(pin_stock_feedback(&self.policy, &self.reader, token).is_err());
+        let message = crate::conversation_feedback::describe_reason(&reply.reason, false).2;
+        let question = self.user().text.as_deref().context("Missing question")?;
+        let save = |confirmed: bool| {
+            displayed(page::save_notice(
+                self,
+                &reply.selection,
+                (revision, message),
+                |tail| {
+                    ensure!(confirmed, "Save unconfirmed");
+                    let page = staged_question_scene(&format!(
+                        "{}\n\n{}{tail}",
+                        crate::conversation_layout::CONVERSATION_TITLE,
+                        crate::workflow::resident_output::format_question(question),
+                    ));
+                    let mut observed = self.submitted.visit().clone();
+                    observed.content_revision = Some(digest(&page));
+                    Ok((observed, native_text::read(&page)?))
+                },
+            ))
+        };
+        assert!(save(false).next.is_none());
+        let saved = save(true);
+        assert!(matches!(saved.delivery?, TypedReplyDelivery::Confirmed));
+        let armed = saved.next.context("Notice did not arm another edit")?;
+        assert_eq!(
+            armed.draft_boundary()?.1,
+            format_exchange(question, message)
+        );
+        Ok((
+            armed.observation().clone(),
+            armed.writer_display.context("Missing notice")?,
+        ))
+    }
+
     fn send(
         &self,
         token: &SelectionToken,
@@ -529,6 +639,7 @@ impl SharedStockReader {
         engine: &mut dyn LLMEngine,
         progress: &mut dyn FnMut() -> Result<()>,
         require_handoff: &mut dyn FnMut() -> Result<()>,
+        dispatched: &mut bool,
     ) -> Result<String> {
         let policy = &self.policy;
         let mut attempted = false;
@@ -536,6 +647,7 @@ impl SharedStockReader {
         let result = engine.execute_with_deadline(
             progress,
             &mut |submit| {
+                *dispatched = false;
                 ensure!(!attempted, "Repeated shared Reader handoff");
                 attempted = true;
                 let mut reads = policy.reads(ReaderPhase::Submission)?;
@@ -550,7 +662,7 @@ impl SharedStockReader {
                     sent = true;
                     Ok(())
                 };
-                if let Some((provider, view)) = memory {
+                let authorized = if let Some((provider, view)) = memory {
                     provider.with_selected_reader_handoff(
                         view,
                         &self.reader,
@@ -563,7 +675,9 @@ impl SharedStockReader {
                         verify(store)?;
                         send()
                     })
-                }
+                };
+                *dispatched = sent && authorized.is_ok();
+                authorized
             },
             policy.deadline(),
         );
