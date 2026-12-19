@@ -1294,8 +1294,38 @@ impl ResidentSourceOwner {
         health: &mut ServiceHealth,
         check: impl FnMut(Option<&ReaderFacts>) -> Result<()>,
     ) -> Result<ResidentSourceCapture> {
-        self.acquire_with_source(health, None, check, |_, _, _| Ok(()))
+        self.acquire_with_source(health, None, false, check, |_, _, _| Ok(()))
             .map(|(capture, ())| capture)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn acquire_for_opening(
+        &mut self,
+        health: &mut ServiceHealth,
+    ) -> Result<ResidentSourceCapture> {
+        let retain_peer = self.gesture == Some(ResidentGesture::Reader)
+            && self.installed_output_selected()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| session.supports_editor_order());
+        let result =
+            self.acquire_with_source(health, None, retain_peer, |_| Ok(()), |_, _, _| Ok(()));
+        if retain_peer && result.is_err() {
+            self.retire_capture_peer();
+        }
+        result.map(|(capture, ())| capture)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn retire_capture_peer(&mut self) {
+        if self.reconnect {
+            return;
+        }
+        if let Some(session) = &mut self.session {
+            session.finish();
+            self.reconnect = true;
+        }
     }
 
     /// Acquire the original PDF under the existing released-input owner. The
@@ -1349,6 +1379,7 @@ impl ResidentSourceOwner {
         self.acquire_with_source(
             health,
             Some(deadline),
+            false,
             |_| Ok(()),
             |_owner, _, facts| {
                 // Only metadata is sampled here. Writer arbitration precedes
@@ -1464,11 +1495,16 @@ impl ResidentSourceOwner {
             &mut dyn FnMut() -> Result<()>,
         ) -> Result<T>,
     ) -> Result<(ResidentSourceCapture, T)> {
-        let result =
-            self.acquire_with_source(health, Some(deadline), check, |owner, health, facts| {
+        let result = self.acquire_with_source(
+            health,
+            Some(deadline),
+            false,
+            check,
+            |owner, health, facts| {
                 let mut pulse = || owner.original_pdf_progress(health, deadline, progress);
                 observe(facts, &mut pulse)
-            });
+            },
+        );
         if result.is_err() && !self.reconnect {
             // Refuse any retry against this release, even if local PDF
             // admission failed before the capture request reached the SDK.
@@ -1493,6 +1529,7 @@ impl ResidentSourceOwner {
         &mut self,
         health: &mut ServiceHealth,
         deadline: Option<Instant>,
+        retain_peer: bool,
         mut check: impl FnMut(Option<&ReaderFacts>) -> Result<()>,
         observed_source: impl FnOnce(&mut Self, &mut ServiceHealth, &ReaderFacts) -> Result<T>,
     ) -> Result<(ResidentSourceCapture, T)> {
@@ -1598,9 +1635,12 @@ impl ResidentSourceOwner {
                 deadline.min(Instant::now() + Duration::from_secs(10)),
             )
         };
-        // End only this socket/request. Native Session/child remains owned.
-        session.finish();
-        self.reconnect = true;
+        // An immediate native opening can use the same authenticated peer.
+        // The opening still independently admits Observe and any insertion.
+        if !retain_peer || !matches!(&reply, Ok(Reply::Captured(_))) {
+            session.finish();
+            self.reconnect = true;
+        }
         let historical = match reply {
             Ok(Reply::Captured(value)) => value,
             Ok(other) => anyhow::bail!("Resident source capture refused: {other:?}"),

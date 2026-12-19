@@ -914,7 +914,7 @@ impl Session {
                 pending.session_current(&identity, health, &mut || Ok(()), deadline)
             }
             ConnectionCheck::BrokerPoll => {
-                // Do not start systemctl processes from a busctl pipe poll.
+                // A broker poll must not recursively query the service manager.
                 check_deadline(deadline)?;
                 pending.installation.require_selected_profile()?;
                 pending.pulse(Some(&identity), health)?;
@@ -1154,7 +1154,7 @@ impl Pending {
         };
         let first = service::observe_many(&units, deadline, &mut || checked().map(|_| ()))?;
         // This fresh pulse already samples both stopped groups between the
-        // service reads. Never carry a pipe poll's observation across commands.
+        // service reads. Never carry a poll observation across samples.
         let (stock_group, vendor_group) = checked()?;
         let last = service::observe_many(&units, deadline, &mut || checked().map(|_| ()))?;
         for sample in [&first, &last] {

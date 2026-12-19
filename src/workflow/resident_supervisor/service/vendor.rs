@@ -165,23 +165,9 @@ impl OriginalCompanion {
         self.pins_current()?;
         for unit in ["xochitl.service", UNIT] {
             let expected = policy(unit);
-            let properties = expected.keys().copied().collect::<Vec<_>>().join(",");
-            let mut command = Command::new("/bin/systemctl");
-            command.args([
-                "--system",
-                "--no-pager",
-                "--no-ask-password",
-                "--all",
-                "show",
-                "--property",
-                &properties,
-                "--",
-                unit,
-            ]);
-            check_policy(
-                &run_with_progress(command, deadline, &mut || Ok(()))?,
-                &expected,
-            )?;
+            let keys = expected.keys().copied().collect::<Vec<_>>();
+            let bytes = native_bus::observe(&[unit], &keys, deadline, &mut || Ok(()))?;
+            check_policy(&bytes, &expected)?;
         }
         for pin in &self.pins {
             pin.current()?;

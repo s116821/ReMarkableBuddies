@@ -4629,6 +4629,23 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if matches!(
+            failure,
+            Some(
+                InsertBeforeInk
+                    | InsertBeforeInkLong(
+                        remarkable_open_sdk::native_adapter::MAX_EDITOR_ORIGINAL_PAGES
+                    )
+            )
+        ) {
+            let events = events.borrow();
+            let captured = events.iter().position(|event| *event == "capture").unwrap();
+            let inserted = events.iter().position(|event| *event == "insert").unwrap();
+            let opening = &events[captured + 1..inserted];
+            assert!(opening.contains(&"observe"));
+            assert_eq!(opening.contains(&"reconnect"), long_order.is_none());
+            assert!(events[inserted + 1..].contains(&"reconnect"));
+        }
         if long_order == Some(remarkable_open_sdk::native_adapter::MAX_EDITOR_CAPTURE_PAGES) {
             let error = result.expect_err("a full notebook cannot accept another conversation");
             assert!(

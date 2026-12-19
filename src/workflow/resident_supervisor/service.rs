@@ -21,6 +21,8 @@ pub use batch::{observe_many, ServiceBatch};
 #[cfg(feature = "development-resident-bootstrap")]
 pub mod bootstrap;
 pub mod companion;
+mod native_bus;
+mod properties;
 pub mod vendor;
 
 const LIMIT: usize = 16 * 1024;
@@ -348,23 +350,9 @@ fn bracket(
 
 pub fn observe(unit: &str, deadline: Instant) -> Result<Snapshot> {
     validate_unit(unit)?;
-    let bytes = run(command(unit), deadline)?;
+    let keys = STATE.iter().chain(POLICY).copied().collect::<Vec<_>>();
+    let bytes = native_bus::observe(&[unit], &keys, deadline, &mut || Ok(()))?;
     Snapshot::parse(&bytes, unit)
-}
-fn command(unit: &str) -> Command {
-    let mut command = Command::new("/bin/systemctl");
-    command.args([
-        "--system",
-        "--no-pager",
-        "--no-ask-password",
-        "--all",
-        "show",
-    ]);
-    for property in STATE.iter().chain(POLICY) {
-        command.arg(format!("--property={property}"));
-    }
-    command.args(["--", unit]);
-    command
 }
 
 /// Only the installed recovery admission path may request this mutation. A

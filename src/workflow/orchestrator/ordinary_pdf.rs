@@ -82,8 +82,9 @@ pub(super) fn acquire(
     {
         return acquire_original_file(workflow, local);
     }
-    #[cfg(not(test))]
-    let _ = local;
+    if local.is_some_and(|dispatch| dispatch.config.reader_enabled()) {
+        return Ok((workflow.acquire_reader_evidence_for_opening()?, Ok(None)));
+    }
     Ok((workflow.acquire_reader_evidence()?, Ok(None)))
 }
 
