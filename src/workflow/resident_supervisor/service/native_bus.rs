@@ -1,4 +1,4 @@
-//! Read the system bus directly on the request thread. Every sample is fresh.
+//! Direct system bus access on the owner thread. Every sample is fresh.
 //! Never use a session bus, an environment override or a shell fallback.
 use super::{properties, validate_unit, POLL};
 use anyhow::{ensure, Result};
@@ -163,12 +163,14 @@ impl Bus {
     }
 }
 
-pub(super) fn observe(
+type Fields = std::collections::HashMap<String, zbus::OwnedVariant>;
+
+fn sample(
     units: &[&str],
-    keys: &[&str],
     deadline: Instant,
     progress: &mut dyn FnMut() -> Result<()>,
-) -> Result<Vec<u8>> {
+    mut consume: impl FnMut(Fields) -> Result<()>,
+) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(3);
     for unit in units {
         validate_unit(unit)?;
@@ -185,21 +187,11 @@ pub(super) fn observe(
             futures_util::future::try_join_all(units.iter().map(|unit| bus.fields(unit))),
         )
     })?;
-    let mut output = Vec::new();
     for reply in replies {
-        if !output.is_empty() {
-            output.push(b'\n');
-        }
-        // GetAll includes unrelated Unit and Service properties. Bound that
-        // raw dictionary before decoding, then enforce the tighter snapshot
-        // limit across all the selected fields in the entire batch.
+        // Bound the full dictionary before decoding unrelated properties.
         let body = reply.body();
         ensure!(body.len() <= 256 * 1024, "oversized service property reply");
-        output.extend(properties::selected(body.deserialize()?, keys)?);
-        ensure!(
-            output.len() <= super::LIMIT,
-            "service observation exceeds bound"
-        );
+        consume(body.deserialize()?)?;
     }
     progress()?;
     crate::workflow::resident_request::before(deadline, "service observation deadline expired")?;
@@ -207,5 +199,110 @@ pub(super) fn observe(
         Instant::now() < limit,
         "service observation internal timeout"
     );
+    Ok(())
+}
+
+pub(super) fn observe(
+    units: &[&str],
+    keys: &[&str],
+    deadline: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    sample(units, deadline, progress, |fields| {
+        if !output.is_empty() {
+            output.push(b'\n');
+        }
+        output.extend(properties::selected(fields, keys)?);
+        ensure!(
+            output.len() <= super::LIMIT,
+            "service observation exceeds bound"
+        );
+        Ok(())
+    })?;
     Ok(output)
+}
+
+#[cfg(feature = "development-resident-bootstrap")]
+pub(super) fn observe_fields(unit: &str, deadline: Instant) -> Result<Fields> {
+    let mut result = None;
+    sample(&[unit], deadline, &mut || Ok(()), |fields| {
+        result = Some(fields);
+        Ok(())
+    })?;
+    result.ok_or_else(|| anyhow::anyhow!("missing service properties"))
+}
+
+pub(super) enum Job {
+    Start,
+    Stop,
+}
+
+impl Job {
+    fn request(self, unit: &str) -> (&'static str, (&str, &'static str)) {
+        let method = match self {
+            Self::Start => "StartUnit",
+            Self::Stop => "StopUnit",
+        };
+        (method, (unit, "fail"))
+    }
+
+    // An acknowledgment only means PID1 accepted the job. The caller owns
+    // terminal-state verification, including after a lost or delayed reply.
+    pub(super) fn submit(self, unit: &str, deadline: Instant) -> Result<()> {
+        validate_unit(unit)?;
+        let limit = Instant::now() + Duration::from_secs(3);
+        with_bus(deadline, &mut || Ok(()), |bus, progress| {
+            let (method, request) = self.request(unit);
+            let reply = wait(
+                &bus.runtime,
+                deadline,
+                limit,
+                progress,
+                bus.connection.call_method(
+                    Some(SYSTEMD),
+                    MANAGER_PATH,
+                    Some(MANAGER),
+                    method,
+                    &request,
+                ),
+            )?;
+            let path: OwnedObjectPath = reply.body().deserialize()?;
+            verify_job(path.as_str())
+        })
+    }
+}
+
+fn verify_job(path: &str) -> Result<()> {
+    let id = path
+        .strip_prefix("/org/freedesktop/systemd1/job/")
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+        .filter(|id| *id != 0)
+        .ok_or_else(|| anyhow::anyhow!("invalid service job reply"))?;
+    ensure!(
+        path == format!("/org/freedesktop/systemd1/job/{id}"),
+        "invalid service job path"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stock_jobs_require_an_actual_pid1_job_reply() {
+        let stock = "xochitl.service";
+        assert_eq!(Job::Start.request(stock), ("StartUnit", (stock, "fail")));
+        assert_eq!(Job::Stop.request(stock), ("StopUnit", (stock, "fail")));
+        assert!(verify_job("/org/freedesktop/systemd1/job/12").is_ok());
+        for path in [
+            "/",
+            "/other/12",
+            "/org/freedesktop/systemd1/job/0",
+            "/org/freedesktop/systemd1/job/012",
+        ] {
+            assert!(verify_job(path).is_err(), "{path}");
+        }
+    }
 }

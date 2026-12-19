@@ -10,6 +10,7 @@ use crate::workflow::resident_supervisor::{
     GroupBaseline, ProcessIdentity,
 };
 use anyhow::Context as _;
+use nix::libc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -17,6 +18,7 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
 };
 
 const MOUNT: &str = "/sys/fs/cgroup/unified";
@@ -860,38 +862,40 @@ impl Context {
                     }
                 }
             }
-            let extra = extra(&unit, deadline)?;
+            let extra = properties::bootstrap(native_bus::observe_fields(&unit, deadline)?, &unit)?;
             if name == "actor" {
-                diagnostic_trigger_modes(&extra)?;
+                diagnostic_trigger_modes(&extra.policy)?;
             }
             let runtime = if name == "actor" {
                 if self.candidate.kind == Kind::Native {
-                    "5min 10s"
+                    310_000_000
                 } else {
-                    "12s"
+                    12_000_000
                 }
             } else {
-                "infinity"
+                u64::MAX
             };
             ensure!(
-                extra["RuntimeMaxUSec"] == runtime,
+                extra.runtime_max_us == runtime,
                 "independent runtime bound mismatch"
             );
             ensure!(
-                extra["Before"]
+                extra.policy["Before"]
                     .split_whitespace()
                     .any(|v| v == "shutdown.target"),
                 "shutdown ordering absent"
             );
-            let exec = format!(
-                "path={} ; argv[]={} {name} {} ; ignore_errors=no ;",
-                self.stage.join("resident_bootstrap_control").display(),
-                self.stage.join("resident_bootstrap_control").display(),
-                self.nonce
-            );
+            let binary = self.stage.join("resident_bootstrap_control");
+            let binary = binary
+                .to_str()
+                .context("invalid bootstrap executable path")?;
             ensure!(
-                extra["ExecStart"].matches("path=").count() == 1
-                    && extra["ExecStart"].contains(&exec),
+                extra.exec_path == binary
+                    && extra.exec_argv.iter().map(String::as_str).eq([
+                        binary,
+                        name,
+                        self.nonce.as_str(),
+                    ]),
                 "loaded executable differs"
             );
         }
@@ -962,63 +966,6 @@ fn diagnostic_trigger_modes(fields: &BTreeMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-fn extra(unit: &str, deadline: Instant) -> Result<BTreeMap<String, String>> {
-    let mut command = Command::new("/bin/systemctl");
-    command.args([
-        "--system",
-        "--no-pager",
-        "--no-ask-password",
-        "--all",
-        "show",
-        "--property=RuntimeMaxUSec",
-        "--property=ExecStart",
-        "--property=Before",
-        "--property=OnSuccessJobMode",
-        "--property=OnFailureJobMode",
-        "--",
-        unit,
-    ]);
-    let bytes = run(command, deadline)?;
-    let input = std::str::from_utf8(&bytes)?;
-    let mut fields = BTreeMap::new();
-    for line in input.lines() {
-        let (k, v) = line.split_once('=').context("malformed extra policy")?;
-        ensure!(
-            [
-                "RuntimeMaxUSec",
-                "ExecStart",
-                "Before",
-                "OnSuccessJobMode",
-                "OnFailureJobMode"
-            ]
-            .contains(&k)
-                && fields.insert(k.into(), v.into()).is_none(),
-            "unexpected extra policy"
-        );
-    }
-    ensure!(fields.len() == 5, "incomplete extra policy");
-    Ok(fields)
-}
-fn request(action: &str, unit: &str, deadline: Instant) -> Result<()> {
-    ensure!(matches!(action, "start" | "stop"), "invalid action");
-    validate_unit(unit)?;
-    let mut command = Command::new("/bin/systemctl");
-    command.args([
-        "--system",
-        "--no-pager",
-        "--no-ask-password",
-        "--no-block",
-        "--job-mode=fail",
-        action,
-        "--",
-        unit,
-    ]);
-    ensure!(
-        run(command, deadline)?.is_empty(),
-        "unexpected service request output"
-    );
-    Ok(())
-}
 fn quiet(input: &mut Option<RequestInput>) -> Result<()> {
     if let Some(input) = input {
         ensure!(
@@ -1133,7 +1080,7 @@ fn actor(mut context: Context, deadline: Instant) -> Result<()> {
         stop_with_input(
             &mut input,
             || {
-                request("stop", baselines[index].group().unit(), deadline)?;
+                native_bus::Job::Stop.submit(baselines[index].group().unit(), deadline)?;
                 if new_admission {
                     context.intent("buddy.input-admission-ended")?;
                 }
@@ -1445,7 +1392,7 @@ fn restore(
             }
             check(deadline)?;
             requested = true;
-            request("start", baseline.group().unit(), deadline)?;
+            native_bus::Job::Start.submit(baseline.group().unit(), deadline)?;
             if role == "stock" && context.candidate.fault == Fault::RecoveryAfterStart {
                 context.intent("fixture-recovery-after-start")?;
                 unsafe { libc::raise(libc::SIGKILL) };

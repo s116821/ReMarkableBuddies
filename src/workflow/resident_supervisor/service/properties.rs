@@ -27,6 +27,67 @@ pub(super) fn selected(
     Ok(output.into_bytes())
 }
 
+#[cfg(feature = "development-resident-bootstrap")]
+pub(super) struct BootstrapProperties {
+    pub(super) runtime_max_us: u64,
+    pub(super) exec_path: String,
+    pub(super) exec_argv: Vec<String>,
+    pub(super) policy: std::collections::BTreeMap<String, String>,
+}
+
+#[cfg(feature = "development-resident-bootstrap")]
+pub(super) fn bootstrap(
+    mut fields: HashMap<String, OwnedVariant>,
+    unit: &str,
+) -> Result<BootstrapProperties> {
+    let mut take = |key: &str| {
+        fields
+            .remove(key)
+            .context("missing bootstrap service property")
+    };
+    ensure!(
+        property("Id", take("Id")?)? == unit,
+        "bootstrap service identity mismatch"
+    );
+    let runtime_max_us = decode(take("RuntimeMaxUSec")?)?;
+    // The Service ExecStart tuple includes process status after the command
+    // identity. Status is not part of the configured command.
+    type ExecStart = (String, Vec<String>, bool, u64, u64, u64, u64, u32, i32, i32);
+    let commands: Vec<ExecStart> = decode(take("ExecStart")?)?;
+    let [(exec_path, exec_argv, ignore_errors, ..)]: [ExecStart; 1] = commands
+        .try_into()
+        .ok()
+        .context("expected one bootstrap service command")?;
+    ensure!(!ignore_errors, "bootstrap service command ignores errors");
+
+    let mut policy = std::collections::BTreeMap::new();
+    for key in ["Before", "OnSuccessJobMode", "OnFailureJobMode"] {
+        policy.insert(key.to_owned(), property(key, take(key)?)?);
+    }
+    let mut bytes = "RuntimeMaxUSec=\nExecStart=\n".len() + 20;
+    for value in std::iter::once(&exec_path)
+        .chain(&exec_argv)
+        .chain(policy.values())
+    {
+        ensure!(
+            !value.bytes().any(|byte| byte.is_ascii_control()),
+            "control byte in bootstrap service property"
+        );
+        bytes += value.len() + 1;
+    }
+    bytes += policy.keys().map(|key| key.len() + 2).sum::<usize>();
+    ensure!(
+        bytes <= super::LIMIT,
+        "bootstrap service properties exceed bound"
+    );
+    Ok(BootstrapProperties {
+        runtime_max_us,
+        exec_path,
+        exec_argv,
+        policy,
+    })
+}
+
 fn property(key: &str, value: OwnedVariant) -> Result<String> {
     match key {
         "Id" => {
