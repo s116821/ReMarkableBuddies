@@ -1053,19 +1053,31 @@ impl crate::workflow::resident_runtime::ReadOnlyAdmission for SourceAdmission<'_
         deadline: Instant,
         runtime_pulse: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
-        self.pulse(deadline)?;
+        // source_boundary already checks the lease, artifacts and processes
+        // at both edges. Keep the input checks outside that same bracket.
+        let mut input =
+            || resident_request::admission(deadline, &mut || self.input.poll(), &mut || Ok(()));
+        input()?;
         self.pending
             .source_boundary(Some(&self.identity), self.health, deadline, &mut || {
                 runtime_pulse()?;
-                resident_request::admission(deadline, &mut || self.input.poll(), &mut || Ok(()))
+                input()
             })
             .map_err(resident_request::authority_error)?;
-        self.pulse(deadline)
+        input()
     }
 }
 
 impl Pending {
     fn pulse(&self, identity: Option<&RuntimeIdentity>, health: &mut ServiceHealth) -> Result<()> {
+        self.pulse_groups(identity, health).map(|_| ())
+    }
+
+    fn pulse_groups(
+        &self,
+        identity: Option<&RuntimeIdentity>,
+        health: &mut ServiceHealth,
+    ) -> Result<(GroupObservation, Option<GroupObservation>)> {
         self.exit.check(health)?;
         for artifact in &self.installation.artifacts {
             artifact.current()?;
@@ -1086,7 +1098,7 @@ impl Pending {
         // population check with fresh PID, namespace and membership checks.
         owner.check_member(&owner.parent)?;
         let membership = child.as_ref().map(|p| owner.check_member(p)).transpose()?;
-        let [buddy, stock] = if let Some(vendor) = &self.vendor {
+        let (buddy, stock, companion) = if let Some(vendor) = &self.vendor {
             vendor.pins_current()?;
             let [buddy, stock, companion] = GroupBaseline::observe_groups(
                 [owner, &self.stock_group, vendor.group()],
@@ -1096,12 +1108,13 @@ impl Pending {
                 companion != GroupObservation::Populated,
                 "original companion group returned"
             );
-            [buddy, stock]
+            (buddy, stock, Some(companion))
         } else {
-            GroupBaseline::observe_groups(
+            let [buddy, stock] = GroupBaseline::observe_groups(
                 [owner, &self.stock_group],
                 super::super::GroupContext::read,
-            )?
+            )?;
+            (buddy, stock, None)
         };
         ensure!(
             buddy == GroupObservation::Populated,
@@ -1118,8 +1131,9 @@ impl Pending {
                 "resident child membership changed"
             );
         }
-        Ok(())
+        Ok((stock, companion))
     }
+
     fn source_boundary(
         &self,
         identity: Option<&RuntimeIdentity>,
@@ -1132,20 +1146,17 @@ impl Pending {
         if self.vendor.is_some() {
             units.push("rm-sync.service");
         }
-        let mut checked = || {
-            self.pulse(identity, health)?;
+        let mut checked = || -> Result<_> {
+            let groups = self.pulse_groups(identity, health)?;
             pulse()?;
-            check_deadline(deadline)
+            check_deadline(deadline)?;
+            Ok(groups)
         };
-        let first = service::observe_many(&units, deadline, &mut checked)?;
-        checked()?;
-        let stock_group = self.stock_group.observe()?;
-        let vendor_group = self
-            .vendor
-            .as_ref()
-            .map(|v| v.stopped_group())
-            .transpose()?;
-        let last = service::observe_many(&units, deadline, &mut checked)?;
+        let first = service::observe_many(&units, deadline, &mut || checked().map(|_| ()))?;
+        // This fresh pulse already samples both stopped groups between the
+        // service reads. Never carry a pipe poll's observation across commands.
+        let (stock_group, vendor_group) = checked()?;
+        let last = service::observe_many(&units, deadline, &mut || checked().map(|_| ()))?;
         for sample in [&first, &last] {
             let buddy = sample.get(BUDDY)?;
             buddy_state(
