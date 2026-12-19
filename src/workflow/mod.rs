@@ -614,15 +614,24 @@ impl Workflow {
         )
     }
 
-    pub fn check_request_progress(&mut self) -> Result<()> {
+    fn ensure_runtime_active(&self) -> Result<()> {
         anyhow::ensure!(
             !self.runtime_failed(),
             "Runtime health or input lost; further activity stopped"
         );
+        Ok(())
+    }
+
+    pub fn check_request_progress(&mut self) -> Result<()> {
+        self.ensure_runtime_active()?;
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.resident_source {
             return owner.progress(self.service_health.as_mut().expect("selected health owner"));
         }
+        self.check_device_progress()
+    }
+
+    fn check_device_progress(&mut self) -> Result<()> {
         if let Err(error) = self.device.check_request_guard() {
             self.input_failed = true;
             return Err(error);
@@ -755,7 +764,9 @@ impl Workflow {
                 .resident_output_backend()
                 .is_some_and(|backend| backend.opens_submission_page())
         {
-            self.check_request_progress()?;
+            // Both resident capture paths poll input and session health at
+            // acquisition_current, inside the gesture deadline and before Observe.
+            self.ensure_runtime_active()?;
             let owner = self
                 .resident_source
                 .as_mut()
@@ -782,13 +793,14 @@ impl Workflow {
     pub fn acquire_reader_evidence(&mut self) -> Result<AcquiredEvidence> {
         use crate::device::backend::AcquisitionKind;
         use base64::{engine::general_purpose::STANDARD, Engine};
-        self.check_request_progress()?;
+        self.ensure_runtime_active()?;
         #[cfg(target_os = "linux")]
         if let Some(owner) = &mut self.resident_source {
             return Ok(AcquiredEvidence::ResidentHistorical(Box::new(
                 owner.acquire(self.service_health.as_mut().expect("selected health owner"))?,
             )));
         }
+        self.check_device_progress()?;
         match self.reader_acquisition_kind() {
             AcquisitionKind::Unsupported => anyhow::bail!("Reader acquisition unsupported"),
             AcquisitionKind::LegacyUnqualified => {
