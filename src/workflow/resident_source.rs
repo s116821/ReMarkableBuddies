@@ -365,6 +365,15 @@ enum OutputPurpose<'a> {
     Render(super::resident_output::ResidentOutputText<'a>),
 }
 
+/// Use the observation itself only when the caller has just checked the
+/// selected page and full order, with no intervening classification or effect.
+#[derive(Clone, Copy)]
+enum PageTurn<'a> {
+    Next(&'a ReaderFacts),
+    NextFromObservation(&'a ReaderFacts),
+    Previous(&'a ReaderFacts),
+}
+
 #[derive(Clone)]
 struct PlacedOutput {
     target: ReaderFacts,
@@ -2393,14 +2402,19 @@ impl ResidentSourceOwner {
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
-        source: &ReaderFacts,
-        direction: remarkable_open_sdk::navigation::LogicalDirection,
+        turn: PageTurn<'_>,
         end: Instant,
         before_effect: &mut dyn FnMut() -> Result<DispatchGuard>,
     ) -> Result<ReaderFacts> {
         use super::resident_output::exact;
         use remarkable_open_sdk::navigation::LogicalDirection;
 
+        let (source, direction) = match turn {
+            PageTurn::Next(source) | PageTurn::NextFromObservation(source) => {
+                (source, LogicalDirection::Next)
+            }
+            PageTurn::Previous(source) => (source, LogicalDirection::Previous),
+        };
         // Never navigate backward from a page the user reached independently.
         if direction == LogicalDirection::Previous {
             exact(&self.output_observe(health, end)?, source)?;
@@ -2421,7 +2435,7 @@ impl ResidentSourceOwner {
             }
             .copied()
             .context("stock navigation requires an existing adjacent page")?;
-            if direction == LogicalDirection::Next {
+            if matches!(turn, PageTurn::Next(_)) {
                 // Classification may have taken time since the original Observe.
                 exact(&self.output_observe(health, end)?, source)?;
             }
@@ -2491,7 +2505,7 @@ impl ResidentSourceOwner {
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<ReaderFacts>> {
         use super::resident_output::exact;
-        use remarkable_open_sdk::{navigation::LogicalDirection, PageKey};
+        use remarkable_open_sdk::PageKey;
 
         let source = insertion.source.page();
         let target = PageKey {
@@ -2546,8 +2560,7 @@ impl ResidentSourceOwner {
             let observed = self.output_navigate(
                 health,
                 backend,
-                &source_after,
-                LogicalDirection::Next,
+                PageTurn::NextFromObservation(&observed),
                 end,
                 before_effect,
             )?;
@@ -2569,7 +2582,6 @@ impl ResidentSourceOwner {
         before_dispatch: &mut dyn FnMut() -> Result<DispatchGuard>,
     ) -> Result<ReaderFacts> {
         use super::resident_output::exact;
-        use remarkable_open_sdk::navigation::LogicalDirection;
 
         ensure!(
             self.captured_source.as_ref() == Some(source) && self.installed_output_selected(),
@@ -2587,14 +2599,14 @@ impl ResidentSourceOwner {
             "selected navigation has unresolved native work"
         );
         backend.admit(&session.identity(), None, end)?;
-        exact(&self.output_observe(health, end)?, source)?;
         let expected = ReaderFacts::new(target, source.order().to_vec())
             .map_err(|error| anyhow::anyhow!("selected neighbor identity: {error:?}"))?;
+        let current = self.output_observe(health, end)?;
+        exact(&current, source)?;
         let observed = self.output_navigate(
             health,
             backend,
-            source,
-            LogicalDirection::Next,
+            PageTurn::NextFromObservation(&current),
             end,
             before_dispatch,
         )?;
@@ -2681,13 +2693,11 @@ impl ResidentSourceOwner {
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()> {
         use super::resident_output::exact;
-        use remarkable_open_sdk::navigation::LogicalDirection;
 
         let observed = self.output_navigate(
             health,
             backend,
-            neighbor,
-            LogicalDirection::Previous,
+            PageTurn::Previous(neighbor),
             end,
             before_effect,
         )?;
@@ -3175,9 +3185,7 @@ impl ResidentSourceOwner {
         use super::resident_output::{
             exact, PageUse, ResidentOutputOutcome as Outcome, ResidentOutputText,
         };
-        use remarkable_open_sdk::{
-            native_adapter::InsertAfter, navigation::LogicalDirection, PageKey,
-        };
+        use remarkable_open_sdk::{native_adapter::InsertAfter, PageKey};
         self.check_output_selection(end)?;
         admitted_progress(end, || self.progress(health))?;
         let original = self
@@ -3353,8 +3361,7 @@ impl ResidentSourceOwner {
             let observed = self.output_navigate(
                 health,
                 backend,
-                &original,
-                LogicalDirection::Next,
+                PageTurn::Next(&original),
                 end,
                 before_effect,
             )?;
@@ -3454,8 +3461,7 @@ impl ResidentSourceOwner {
                 let observed = self.output_navigate(
                     health,
                     backend,
-                    &original,
-                    LogicalDirection::Next,
+                    PageTurn::Next(&original),
                     end,
                     before_effect,
                 )?;

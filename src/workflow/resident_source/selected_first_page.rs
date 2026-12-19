@@ -5,7 +5,7 @@ use crate::workflow::{
     resident_client,
     resident_output::{exact, ResidentOutputBackend},
 };
-use remarkable_open_sdk::{native_adapter::InsertAfter, navigation::LogicalDirection, PageKey};
+use remarkable_open_sdk::{native_adapter::InsertAfter, PageKey};
 
 fn stock_predecessor(
     data: &std::path::Path,
@@ -261,14 +261,10 @@ impl ResidentSourceOwner {
                 .map_err(|error| anyhow::anyhow!("recovered selected target: {error:?}"))?;
             ordinary_binding_absent(&self.store, stored(expected.page))?;
             let operation = stored(original.operation.0);
-            let observed = self.output_navigate(
-                health,
-                backend,
-                source,
-                LogicalDirection::Next,
-                end,
-                &mut || before_effect(operation, Some(stored(expected.page))),
-            )?;
+            let observed =
+                self.output_navigate(health, backend, PageTurn::Next(source), end, &mut || {
+                    before_effect(operation, Some(stored(expected.page)))
+                })?;
             exact(&observed, &target)?;
             let pixels = self.output_capture(health, &target, end)?;
             (target, attempt, Some(pixels))
@@ -298,14 +294,8 @@ impl ResidentSourceOwner {
                 if backend.saved_neighbor_is_ordinary(&neighbor)? {
                     exact(&self.output_observe(health, end)?, source)?;
                 } else {
-                    let observed = self.output_navigate(
-                        health,
-                        backend,
-                        source,
-                        LogicalDirection::Next,
-                        end,
-                        check,
-                    )?;
+                    let observed =
+                        self.output_navigate(health, backend, PageTurn::Next(source), end, check)?;
                     exact(&observed, &neighbor)?;
                     let pixels = self.output_capture(health, &neighbor, end)?;
                     let ordinary = backend.selected_neighbor_is_ordinary(&neighbor, pixels.png());
