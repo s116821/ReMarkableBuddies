@@ -9,7 +9,7 @@ use crate::{
     handwriting::ConfirmedContext,
     llm::openai::OpenAI,
     storage::{
-        selection::SelectionToken,
+        selection::{SelectedEffectPin, SelectedReadBudget, SelectionToken},
         sync::{
             selected::{ReaderPhase, ReaderPreferences},
             Worker,
@@ -29,6 +29,28 @@ pub use typed::{SharedStockReader, SharedStockSave};
 mod writer;
 #[cfg(test)]
 pub(crate) mod writer_fixture;
+
+pub(super) fn pin_output<'a, T>(
+    reader: &'a SelectedAdmission,
+    policy: &ReaderPreferences,
+    token: &SelectionToken,
+    operation: Uuid,
+    claim: impl FnOnce(&Store, &mut SelectedReadBudget) -> Result<T>,
+) -> Result<(SelectedEffectPin<'a>, T)> {
+    let mut reads = policy.reads(ReaderPhase::Result)?;
+    let [catalog, preference] = policy.gates();
+    SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+        policy.verify_locked(store, reader, token, &mut reads)?;
+        policy.require_result_time()?;
+        let pin = reader.writer_store().pin_selected_effect(
+            token,
+            operation,
+            &[catalog.scope(), preference.scope()],
+            &mut reads,
+        )?;
+        Ok((pin, claim(store, &mut reads)?))
+    })
+}
 
 pub(crate) fn run_selected_stock_reader(
     store: Arc<Store>,

@@ -5,7 +5,7 @@ use crate::{
         selected_reader_output::reader_scene_operation, SelectedDomainProjection,
         SelectedReaderAcknowledgment, SelectedWriterAcknowledgment,
     },
-    storage::selection::{SelectedEffectPin, SelectedReadBudget},
+    storage::selection::SelectedEffectPin,
     workflow::resident_source::SelectedFirstOutputTarget,
 };
 use remarkable_open_sdk::native_adapter::RuntimeIdentity;
@@ -149,10 +149,36 @@ impl<'a> Question<'a> {
         input: &mut RequestInput,
         token: &SelectionToken,
         generated: &SelectedReaderAcknowledgment,
-        native: Option<&RuntimeIdentity>,
+        native: Option<(&RuntimeIdentity, &Path)>,
     ) -> Result<Option<(SourceObservation, native_text::NativeText, Uuid)>> {
         let target = self.target;
-        confirm_stock(target.notebook, target.opened, input)?;
+        if let Err(error) = confirm_stock(target.notebook, target.opened, input) {
+            // Only a departure before any answer claim or keystroke may
+            // offer this verified question to a later editor visit.
+            if let Some((_, path)) = native {
+                input.poll()?;
+                if target
+                    .notebook
+                    .select_in(&target.opened.session)
+                    .as_ref()
+                    .ok()
+                    != Some(target.opened)
+                {
+                    workflow.defer_shared_answer(revisit::SharedReturn::new(
+                        path,
+                        &scope.policy,
+                        &scope.binding,
+                        token,
+                        generated,
+                        target.opened,
+                        &self.revision,
+                    ));
+                    return Ok(None);
+                }
+            }
+            return Err(error);
+        }
+        let native = native.map(|(identity, _)| identity);
         let current = native
             .map(|identity| native_observation(identity, target, &self.revision))
             .transpose()?;
@@ -433,16 +459,22 @@ pub(super) fn claim_question<'a>(
 ) -> Result<(SelectedEffectPin<'a>, SelectionToken)> {
     let operation = reader_scene_operation(&scope.binding, scope.submitted.user_ref(), proof);
     let token = scope.submitted.token();
-    pin_output(scope, token, operation, |store, reads| {
-        scope.reader.claim_first_reader_scene(
-            store,
-            &scope.binding,
-            token,
-            (scope.submitted.root(), scope.submitted.user_ref()),
-            proof,
-            reads,
-        )
-    })
+    pin_output(
+        &scope.reader,
+        &scope.policy,
+        token,
+        operation,
+        |store, reads| {
+            scope.reader.claim_first_reader_scene(
+                store,
+                &scope.binding,
+                token,
+                (scope.submitted.root(), scope.submitted.user_ref()),
+                proof,
+                reads,
+            )
+        },
+    )
 }
 
 pub(super) fn claim_answer<'a>(
@@ -471,39 +503,22 @@ pub(super) fn claim_answer<'a>(
         return Ok((pin, None, tail));
     }
     let operation = Uuid::new_v4();
-    let (pin, pending) = pin_output(scope, token, operation, |store, reads| {
-        scope.reader.start_installed_reader_output(
-            store,
-            token,
-            generated,
-            &scope.binding,
-            operation,
-            proof,
-            reads,
-        )
-    })?;
+    let (pin, pending) = pin_output(
+        &scope.reader,
+        &scope.policy,
+        token,
+        operation,
+        |store, reads| {
+            scope.reader.start_installed_reader_output(
+                store,
+                token,
+                generated,
+                &scope.binding,
+                operation,
+                proof,
+                reads,
+            )
+        },
+    )?;
     Ok((pin, Some(pending), tail))
-}
-
-fn pin_output<'a, T>(
-    scope: &'a SharedStockReader,
-    token: &SelectionToken,
-    operation: Uuid,
-    claim: impl FnOnce(&Store, &mut SelectedReadBudget) -> Result<T>,
-) -> Result<(SelectedEffectPin<'a>, T)> {
-    let mut reads = scope.policy.reads(ReaderPhase::Result)?;
-    let [catalog, preference] = scope.policy.gates();
-    SelectedAdmission::with_gates(&[scope.reader.as_ref(), catalog, preference], |store| {
-        scope
-            .policy
-            .verify_locked(store, &scope.reader, token, &mut reads)?;
-        scope.policy.require_result_time()?;
-        let pin = scope.reader.writer_store().pin_selected_effect(
-            token,
-            operation,
-            &[catalog.scope(), preference.scope()],
-            &mut reads,
-        )?;
-        Ok((pin, claim(store, &mut reads)?))
-    })
 }
