@@ -16,6 +16,7 @@ use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid
 
 const GENERATE: &str = "Make a note from that explanation";
 const REVISE: &str = "Shorten that note";
+const ASK: &str = "What operation did you use?";
 const DRAFT: &str = "# Division\n\nTwenty-four divided by six is four.";
 const SHORT: &str = "# Division\n\n24 / 6 = 4";
 
@@ -67,6 +68,10 @@ impl LLMEngine for NoteModel {
                         .filter(|p| p.get("request").is_some())
                 })
                 .context("missing verbatim request")?;
+            if index == 4 {
+                assert_eq!(part["request"], ASK);
+                return Ok(());
+            }
             assert_eq!(part["request"], if index < 2 { GENERATE } else { REVISE });
             assert_eq!(part["history"][0]["text"], "24 / 6");
             assert_eq!(part["history"][1]["text"], "About: arithmetic\n4");
@@ -84,6 +89,7 @@ impl LLMEngine for NoteModel {
             1 => DRAFT,
             2 => r#"{"kind":"conversation-refinement"}"#,
             3 => SHORT,
+            4 => anyhow::bail!("sensitive provider detail"),
             _ => panic!("repeated model call"),
         }
         .into())
@@ -239,7 +245,7 @@ pub(super) fn exercise(
     assert_eq!(journal.note().markdown, "24 / 6 = 4");
     let (policy, token) = open()?;
     let binding = bound(&token)?;
-    let ask = "What operation did you use?";
+    let ask = ASK;
     let followup = submit_native_after_writer(
         reader,
         &policy,
@@ -249,9 +255,72 @@ pub(super) fn exercise(
         ask,
         WriterDisplay::Draft(revision),
     )?;
-    let prepared = followup.context(reader, &policy, &binding)?;
+    let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+        &binding,
+        &opened,
+        observed
+            .content_revision
+            .as_deref()
+            .context("missing saved text")?,
+        &observed,
+    )?;
+    let (scope, prepared, claimed) =
+        SharedStockReader::claimed_editor_question(reader, policy, binding, followup, &proof)?;
     assert_eq!(prepared.images.attachments, model.original);
     assert!(prepared
+        .context
+        .history()
+        .iter()
+        .any(|turn| turn.text.as_deref() == Some(SHORT)));
+
+    let failed = scope.check_failed_followup(&claimed, &prepared, &mut model)?;
+    assert_eq!(model.calls, 5);
+    let current = reader
+        .writer_store()
+        .selected_snapshot(reader.scope(), MAX_ITEMS)?
+        .context("missing failed exchange")?;
+    let records =
+        SelectedDomainProjection::from_snapshot(&current)?.inspect(receipt.conversation)?;
+    let pair: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) if turn.exchange == scope.user().exchange => Some(turn),
+            _ => None,
+        })
+        .collect();
+    let [question, reply] = pair.as_slice() else {
+        anyhow::bail!("expected one failed request and one safe reply")
+    };
+    assert_eq!(question.text.as_deref(), Some(ASK));
+    assert_eq!(question.outcome, crate::conversation::Outcome::Failed);
+    let message = "The response service could not complete this request.";
+    assert_eq!(reply.text.as_deref(), Some(message));
+    assert_eq!(reply.sequence, question.sequence + 1);
+    observed.content_revision = Some(digest(message.as_bytes()));
+    let (policy, token) = open()?;
+    let binding = bound(&token)?;
+    let next = "Give another example";
+    let submit = |revision| {
+        submit_native_after_writer(
+            reader,
+            &policy,
+            &binding,
+            &observed,
+            user(next),
+            next,
+            WriterDisplay::Notice(revision),
+        )
+    };
+    assert!(submit(revision).is_err());
+    let following = submit(failed)?.context(reader, &policy, &binding)?;
+    assert_eq!(following.context.request().text.as_deref(), Some(next));
+    assert_eq!(following.images.attachments, model.original);
+    assert!(following
+        .context
+        .history()
+        .iter()
+        .all(|turn| turn.exchange != question.exchange));
+    assert!(following
         .context
         .history()
         .iter()

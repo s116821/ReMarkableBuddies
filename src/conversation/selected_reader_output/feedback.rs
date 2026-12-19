@@ -82,7 +82,7 @@ impl SelectedAdmission {
         opening: &SelectedBindingCandidate,
         reason: AttemptReason,
         reads: &mut SelectedReadBudget,
-    ) -> Result<FailureReply> {
+    ) -> Result<(FailureReply, Uuid)> {
         ensure!(
             self.uses_store_ref(store) && accepted.scope() == self.scope(),
             "foreign selected failure Store"
@@ -176,6 +176,7 @@ impl SelectedAdmission {
             vec![],
         )?;
         let [assistant, fact] = records;
+        let revision = assistant.revision_id;
         let publication = store.commit_selected(
             accepted,
             operation,
@@ -186,11 +187,14 @@ impl SelectedAdmission {
             !publication.replayed,
             "historical failure does not authorize a reply"
         );
-        Ok(FailureReply {
-            selection: publication.token,
-            question,
-            reason,
-            locally_owned_binding,
-        })
+        Ok((
+            FailureReply {
+                selection: publication.token,
+                question,
+                reason,
+                locally_owned_binding,
+            },
+            revision,
+        ))
     }
 }

@@ -273,7 +273,7 @@ impl<'a> Question<'a> {
         let current = bound_page(&scope.reader, token, scope.user().conversation, &saved)?;
         ensure!(
             current.binding_revision() == scope.binding.binding_revision(),
-            "Writer binding changed during notice"
+            "Conversation binding changed during notice"
         );
         let mut armed = StockTypedBaseline::saved_selected_reply(
             saved,
