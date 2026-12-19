@@ -94,6 +94,14 @@ fn displayed_page_correlation(
                 && image.conversation == source.conversation
                 && image.before.document == source.document.document =>
         {
+            ensure!(
+                image.before.page == binding.source.page
+                    && image.before.document == binding.source.document
+                    && matches!(source.selection, TextScope::Page { page }
+                        if page.checked_sub(1).is_some_and(|i|
+                            image.before.order.get(i as usize) == Some(&image.before.page))),
+                "Reviewed capture differs from the bound source page"
+            );
             image.before.page
         }
         _ => bail!("Reviewed shared source has no exact physical page"),
@@ -109,10 +117,17 @@ pub(super) fn scope(
     if source.region.is_some() {
         return Ok(SelectedNoteScope::Region { separate: false });
     }
-    let id = if source
-        .document
-        .extractor_revision
-        .starts_with(crate::retrieval::notebook::WRITER_DISPLAYED_VISUAL_REVISION)
+    // A transcribed page and a visual page share the same original capture.
+    // A transcript-only draft has no capture and keeps its own note identity.
+    let captured_page = matches!(source.selection, TextScope::Page { .. })
+        && matches!(projection.head(Namespace::Conversation, source.turn),
+            Some((_, Some(Record::Turn(user))))
+                if user.sources.contains(&crate::writer::stage(user.exchange, "fresh-capture")));
+    let id = if captured_page
+        || source
+            .document
+            .extractor_revision
+            .starts_with(crate::retrieval::notebook::WRITER_DISPLAYED_VISUAL_REVISION)
     {
         displayed_page_correlation(projection, source, binding)?
     } else {
