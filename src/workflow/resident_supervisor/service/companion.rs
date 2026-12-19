@@ -44,15 +44,27 @@ fn owner_with(
     progress: &mut dyn FnMut() -> Result<()>,
     mut call: impl FnMut(&str, Option<&str>, Instant, &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>>,
 ) -> Result<Option<BrokerOwner>> {
-    let mut query = |method, argument| -> Result<Vec<u8>> {
-        crate::workflow::resident_request::before(deadline, "companion broker deadline expired")?;
-        progress()?;
-        crate::workflow::resident_request::before(deadline, "companion broker deadline expired")?;
+    // The bounded command runner already checks progress before each spawn,
+    // while draining the pipes, and before handing back a reply. Bracket the
+    // complete ownership sample here without repeating those checks per call.
+    let before =
+        || crate::workflow::resident_request::before(deadline, "companion broker deadline expired");
+    before()?;
+    progress()?;
+    let owner = sample_owner(|method, argument| {
+        before()?;
         let result = call(method, argument, deadline, progress)?;
-        progress()?;
-        crate::workflow::resident_request::before(deadline, "companion broker deadline expired")?;
+        before()?;
         Ok(result)
-    };
+    })?;
+    progress()?;
+    before()?;
+    Ok(owner)
+}
+
+fn sample_owner(
+    mut query: impl FnMut(&str, Option<&str>) -> Result<Vec<u8>>,
+) -> Result<Option<BrokerOwner>> {
     match query("NameHasOwner", Some(NAME))?.as_slice() {
         b"b false\n" => return Ok(None),
         b"b true\n" => {}
@@ -281,7 +293,7 @@ mod tests {
             .unwrap();
             assert_eq!(owner.pid, 1234);
             assert_eq!(queries, 6);
-            assert_eq!(pulses, 12 + 6 * polls);
+            assert_eq!(pulses, 2 + 6 * polls);
         }
     }
 }
