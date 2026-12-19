@@ -4645,6 +4645,7 @@ fn check_ordinary_submissions(
             let inserted = events.iter().position(|event| *event == "insert").unwrap();
             let opening = &events[captured + 1..inserted];
             assert!(opening.contains(&"observe"));
+            assert!(!opening.contains(&"editor delivery"));
             assert_eq!(opening.contains(&"reconnect"), long_order.is_none());
             assert!(events[inserted + 1..].contains(&"reconnect"));
         }

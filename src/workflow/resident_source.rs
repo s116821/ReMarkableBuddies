@@ -1279,11 +1279,12 @@ impl ResidentSourceOwner {
         }
         Ok(true)
     }
-    pub(super) fn acquisition_current(&mut self, health: &mut ServiceHealth) -> Result<()> {
+    pub(super) fn acquisition_current(&mut self, health: &mut ServiceHealth) -> Result<Instant> {
         let deadline = self
             .deadline
             .context("Resident source requires a released gesture")?;
-        admitted_progress(deadline, || self.progress(health))
+        admitted_progress(deadline, || self.progress(health))?;
+        Ok(deadline)
     }
     pub(super) fn acquire(&mut self, health: &mut ServiceHealth) -> Result<ResidentSourceCapture> {
         self.acquire_with_check(health, |_| Ok(()))
@@ -1697,8 +1698,7 @@ impl ResidentSourceOwner {
     }
 
     pub(super) fn check_source_delivery(&mut self, health: &mut ServiceHealth) -> Result<Instant> {
-        self.acquisition_current(health)?;
-        let deadline = self.deadline.unwrap();
+        let deadline = self.acquisition_current(health)?;
         let result = self
             .session
             .as_mut()
@@ -2697,7 +2697,14 @@ impl ResidentSourceOwner {
             self.opened_output.is_none(),
             "Buddy page already opened for this request"
         );
-        let end = self.check_source_delivery(health)?;
+        // Only an immediate Reader opening keeps the capture peer. On that
+        // connection the first Observe in place_output runs the full delivery
+        // boundary before dispatch, under the same acquisition deadline.
+        let end = if self.reconnect {
+            self.check_source_delivery(health)?
+        } else {
+            self.acquisition_current(health)?
+        };
         let placement = self
             .place_output(
                 health,
@@ -4662,6 +4669,10 @@ pub(crate) mod tests {
             input: &mut RequestInput,
             deadline: Instant,
         ) -> std::result::Result<(), RequestFailure> {
+            #[cfg(feature = "installed-resident-output")]
+            if self.supports_editor_order() {
+                self.events.borrow_mut().push("editor delivery");
+            }
             let result = self.runtime.read_only_boundary(
                 deadline,
                 &mut OwnedAdmission {
