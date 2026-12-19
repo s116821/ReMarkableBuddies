@@ -199,19 +199,10 @@ pub(in crate::workflow) fn shared(
         );
     }
 
-    let Some(binding) = reader.reopened_native_answer(&live, &opened.order())? else {
-        return Ok(None);
-    };
-    let armed = StockTypedBaseline::saved_selected_reply(
-        live,
-        binding.binding_revision(),
-        binding.root_revision(),
-        native_text::read(&scene)?,
-    )?;
-    Ok(Some(Visit::Listen(
-        binding.receipt().conversation,
-        Box::new(armed),
-    )))
+    Ok(
+        StockTypedBaseline::reopen_shared(reader, &live, &opened.order(), &scene)?
+            .map(|(conversation, armed)| Visit::Listen(conversation, Box::new(armed))),
+    )
 }
 
 #[cfg(test)]
@@ -268,13 +259,38 @@ impl SharedStockReader {
         let mut observation = target.source().clone();
         observation.content_revision = Some(digest(&saved));
         observation.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
-        pending.complete(observation)?;
+        let completed = native_text::read(&saved)?;
+        pending.complete_editor_answer(&observation, Some(&completed))?;
         assert!(answer.send(reader, policy, &target, &mut insert).is_err());
         assert_eq!(sent, 1);
+        live.visit = Uuid::new_v4().to_string();
         live.content_revision = Some(digest(&saved));
-        assert!(reader
-            .reopened_native_answer(&live, &opened.order())?
-            .is_some());
+        let order = opened.order();
+        let reopen = |current: &SourceObservation, bytes: &[u8]| {
+            StockTypedBaseline::reopen_shared(reader, current, &order, bytes)
+        };
+        assert!(reopen(&live, &saved)?.is_some());
+
+        let input = "  add one\nthen double it";
+        let edited = completed
+            .text()
+            .replacen("\n\n", &format!("\n{input}\n"), 1);
+        let scene = staged_question_scene(&edited);
+        let mut current = live.clone();
+        current.content_revision = Some(digest(&scene));
+        assert!(reader.reopened_native_answer(&current, &order)?.is_none());
+        let (conversation, armed) = reopen(&current, &scene)?.context("Missing shared input")?;
+        assert_eq!(conversation, binding.receipt().conversation);
+        assert_eq!(armed.observation(), &live);
+        assert_eq!(armed.saved_draft(&scene)?, Some((live, input.to_owned())));
+
+        let changed = staged_question_scene(&edited.replace("A: 8", "A: 9"));
+        let mut other = current.clone();
+        other.content_revision = Some(digest(&changed));
+        assert!(reopen(&other, &changed)?.is_none());
+        assert!(StockTypedBaseline::reopen_shared(reader, &current, &[], &scene)?.is_none());
+        current.session.push_str("-changed");
+        assert!(reopen(&current, &scene)?.is_none());
         Ok(())
     }
 }

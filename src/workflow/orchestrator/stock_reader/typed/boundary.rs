@@ -1,5 +1,6 @@
 //! A restart hint for the top edit. The notebook remains the only draft store.
 use super::*;
+mod shared;
 use crate::{
     storage::files,
     workflow::resident_output::development::saved_reader::{scene_characters, TopInsertion},
@@ -35,6 +36,14 @@ fn fingerprint(
     fingerprint_at(ledger, binding, page, binding.root_revision(), None)
 }
 
+fn hash_layout_and_ink(hash: &mut Sha256, page: &native_text::NativeText) {
+    // Stream opaque ink and layout bytes without building another scene.
+    for bytes in std::iter::once(&page.root_layout).chain(&page.scene_records) {
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(bytes);
+    }
+}
+
 fn fingerprint_at(
     ledger: &Ledger,
     binding: &HistoricalPageAssociation,
@@ -65,11 +74,7 @@ fn fingerprint_at(
             &page.paragraphs,
         ),
     )?;
-    // Stream opaque ink and layout bytes without building another scene.
-    for bytes in std::iter::once(&page.root_layout).chain(&page.scene_records) {
-        hash.update((bytes.len() as u64).to_le_bytes());
-        hash.update(bytes);
-    }
+    hash_layout_and_ink(&mut hash, page);
     if let Some((previous, next)) = retained {
         hash.update(previous.as_bytes());
         hash.update(next.as_bytes());

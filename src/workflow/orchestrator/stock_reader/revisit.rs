@@ -220,7 +220,7 @@ impl ReturnedAnswer {
             Completion::Shared(pending) => {
                 observation.evidence_procedure =
                     crate::conversation::INSTALLED_REUSED_READBACK.into();
-                pending.complete(observation)?;
+                pending.complete_editor_answer(&observation, Some(&page))?;
                 return Ok(true);
             }
             Completion::Local(ReaderReadback::Answer(pending, answer)) => (pending, answer),
