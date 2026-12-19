@@ -4303,9 +4303,7 @@ impl ResidentSourceOwner {
             opened.render_started = false;
             return Ok(Outcome::SubmittedUnverified);
         }
-        // The installed reply already has an armed scene observer. A diagnostic
-        // screenshot cannot confirm persistence and would race the user's edit.
-        if !released {
+        if !released && backend.needs_rendered_capture() {
             let rendered = self.output_capture(health, &rendered_target, end)?;
             backend.record_rendered(&rendered_runtime, &rendered_target, &rendered)?;
         }
@@ -6820,6 +6818,10 @@ pub(crate) mod tests {
     }
 
     impl ResidentOutputBackend for RecognitionProbe {
+        fn needs_rendered_capture(&self) -> bool {
+            false
+        }
+
         #[cfg(feature = "installed-resident-output")]
         fn prepare_selected_first_answer(
             &mut self,
@@ -7461,6 +7463,11 @@ pub(crate) mod tests {
                 PageUse::RelevantBuddy => {
                     result.unwrap();
                     assert_eq!(written.borrow().as_slice(), std::slice::from_ref(&draft));
+                    assert_ne!(
+                        events.borrow().last(),
+                        Some(&"capture"),
+                        "a backend without diagnostics must not capture the submitted draft"
+                    );
                 }
                 PageUse::ConfirmedNonBuddy => {
                     assert_eq!(

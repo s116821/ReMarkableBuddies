@@ -380,6 +380,12 @@ pub trait ResidentOutputBackend {
         self.supports_page_text(text, new_page)
     }
 
+    /// Backends that discard post-render diagnostics can skip the native capture.
+    /// Keep existing recorders enabled unless they explicitly opt out.
+    fn needs_rendered_capture(&self) -> bool {
+        true
+    }
+
     /// Optional diagnostics from fresh native pixels after rendering. This is
     /// neither a target permission nor a persistence receipt.
     fn record_rendered(
