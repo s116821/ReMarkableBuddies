@@ -3,39 +3,22 @@ use super::*;
 use crate::workflow::resident_output::{development::saved_reader::draft_scene, runtime_session};
 use remarkable_open_sdk::native_adapter::{Reply, RuntimeIdentity, TextInsertion};
 
-/// A returned shared answer supplies history only. The fresh editor
-/// observation supplies the visit for a subsequent explicit Submit.
-pub(in crate::workflow) fn shared(
-    reader: &crate::conversation::SelectedAdmission,
-    runtime: &RuntimeIdentity,
-) -> Result<Option<(Uuid, StockTypedBaseline)>> {
-    let notebook = Notebook::installed()?.for_typed_reply();
-    let opened = notebook.select_in(&format!("{}:{}", runtime.pid, runtime.start_ticks))?;
-    if crate::memory::catalog::document_key(opened.document())? != reader.scope().key_sha256 {
-        return Ok(None);
-    }
-    let (live, scene) = draft_scene(runtime, &opened.facts)?;
-    ensure!(live.visit == opened.visit, "Shared Reader visit changed");
-    let Some(binding) = reader.reopened_native_answer(&live, &opened.order())? else {
-        return Ok(None);
-    };
-    let armed = StockTypedBaseline::saved_selected_reply(
-        live,
-        binding.binding_revision(),
-        binding.root_revision(),
-        native_text::read(&scene)?,
-    )?;
-    Ok(Some((binding.receipt().conversation, armed)))
+mod shared;
+pub(in crate::workflow) use shared::{shared, SharedReturn};
+
+enum Completion {
+    Local(ReaderReadback),
+    Shared(Box<crate::conversation::selected_reader_output::Pending>),
 }
 
 pub(in crate::workflow) enum Visit {
-    Listen(Box<StockTypedBaseline>),
+    Listen(Uuid, Box<StockTypedBaseline>),
     Saving(Box<ReturnedAnswer>),
 }
 
 pub(in crate::workflow) struct ReturnedAnswer {
     notebook: Notebook,
-    saved: StockReplySave,
+    saved: StockReplySave<Completion>,
     rendered: SourceObservation,
 }
 
@@ -134,8 +117,11 @@ pub(in crate::workflow) fn selected(
     let Some(reply) = reply else {
         return if listen {
             Ok(
-                StockTypedBaseline::for_visit(None, ledger, &binding, &current, &bytes)?
-                    .map(|armed| Visit::Listen(Box::new(armed.into_owned()))),
+                StockTypedBaseline::for_visit(None, ledger, &binding, &current, &bytes)?.map(
+                    |armed| {
+                        Visit::Listen(binding.receipt().conversation, Box::new(armed.into_owned()))
+                    },
+                ),
             )
         } else {
             Ok(None)
@@ -151,6 +137,36 @@ pub(in crate::workflow) fn selected(
         reply.handwritten,
         reply.installed_about.as_deref(),
     )?;
+    write_return(
+        notebook,
+        opened,
+        current,
+        (previous, &bytes),
+        (request, before_paragraphs),
+        binding.binding_revision(),
+        |request, _, _| {
+            let completion = ledger.try_write_reader_return(reply, |start| {
+                match insert(binding.receipt().conversation, request, start)? {
+                    Reply::TextInserted => Ok(true),
+                    Reply::Rejected(_) => Ok(false),
+                    _ => anyhow::bail!("Editor insertion unconfirmed"),
+                }
+            })?;
+            Ok(Completion::Local(completion))
+        },
+    )
+}
+
+fn write_return(
+    notebook: Notebook,
+    opened: Selection,
+    current: SourceObservation,
+    (previous, bytes): (native_text::NativeText, &[u8]),
+    (request, before_paragraphs): (TextInsertion, usize),
+    binding_revision: Uuid,
+    send: impl FnOnce(TextInsertion, &Notebook, &Selection) -> Result<Completion>,
+) -> Result<Option<Visit>> {
+    let seal = digest(bytes);
     let expected = request.text.clone();
     let path = notebook.scene_path(&opened)?;
     let mut watch = SceneEvents::new(path.clone())?;
@@ -159,13 +175,7 @@ pub(in crate::workflow) fn selected(
         notebook.scene(&opened)?.is_some_and(|seen| seen == bytes) && watch.stable()?,
         "Saved conversation changed before insertion"
     );
-    let completion = ledger.try_write_reader_return(reply, |start| {
-        match insert(binding.receipt().conversation, request, start)? {
-            Reply::TextInserted => Ok(true),
-            Reply::Rejected(_) => Ok(false),
-            _ => anyhow::bail!("Editor insertion unconfirmed"),
-        }
-    })?;
+    let completion = send(request, &notebook, &opened)?;
     Ok(Some(Visit::Saving(Box::new(ReturnedAnswer {
         notebook,
         saved: StockReplySave {
@@ -179,7 +189,7 @@ pub(in crate::workflow) fn selected(
             baseline: Some(seal),
             previous: Some(previous),
             expected,
-            binding_revision: binding.binding_revision(),
+            binding_revision,
             completion,
         },
         rendered: current,
@@ -204,11 +214,20 @@ impl ReturnedAnswer {
             Err(err) if err.is::<InexactSave>() => return Ok(false),
             Err(err) => return Err(err),
         };
-        let ReaderReadback::Answer(pending, answer) = &self.saved.completion else {
-            anyhow::bail!("Expected a returned answer");
-        };
         let mut observation = self.rendered.clone();
         observation.content_revision = Some(revision);
+        let (pending, answer) = match &self.saved.completion {
+            Completion::Shared(pending) => {
+                observation.evidence_procedure =
+                    crate::conversation::INSTALLED_REUSED_READBACK.into();
+                pending.complete(observation)?;
+                return Ok(true);
+            }
+            Completion::Local(ReaderReadback::Answer(pending, answer)) => (pending, answer),
+            Completion::Local(ReaderReadback::Baseline(_)) => {
+                anyhow::bail!("Expected a returned answer")
+            }
+        };
         observation.evidence_procedure = crate::conversation::INSTALLED_SUBMITTED_READBACK.into();
         let binding = self.saved.binding_revision;
         let root = ledger.complete_saved_reader_output(

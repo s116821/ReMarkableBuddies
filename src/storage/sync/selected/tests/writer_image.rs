@@ -1843,7 +1843,11 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_native_submit_uses_the_saved_answer_and_original_capture() -> Result<()> {
-    for visit in [NativeSubmitVisit::Current, NativeSubmitVisit::Reopened] {
+    for visit in [
+        NativeSubmitVisit::Current,
+        NativeSubmitVisit::Reopened,
+        NativeSubmitVisit::ReturnedReply,
+    ] {
         check_installed_selected_first_page_using(None, false, false, Some(visit))?;
     }
     Ok(())
@@ -1951,6 +1955,7 @@ fn check_installed_selected_first_page(
 enum NativeSubmitVisit {
     Current,
     Reopened,
+    ReturnedReply,
     Writer,
     MarkedWriter,
 }
@@ -2781,7 +2786,7 @@ fn check_installed_selected_first_page_using(
 
                 let mut observation = completion.observation.clone();
                 let candidate = match visit {
-                    NativeSubmitVisit::Current => *initial,
+                    NativeSubmitVisit::Current | NativeSubmitVisit::ReturnedReply => *initial,
                     NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter => {
                         let marked = matches!(visit, NativeSubmitVisit::MarkedWriter);
                         if marked {
@@ -2981,6 +2986,68 @@ fn check_installed_selected_first_page_using(
                     |_| panic!("unexpected transport"),
                 )?;
                 assert_eq!(fresh_token, claimed);
+                if matches!(visit, NativeSubmitVisit::ReturnedReply) {
+                    let (accepted, generated) = submitted.retain_answer(
+                        &reader,
+                        &fresh_policy,
+                        &candidate,
+                        &claimed,
+                        "8",
+                        None,
+                    )?;
+                    assert_eq!(generated.written.outcome, Outcome::Generated);
+                    let (reopened_policy, token) = ReaderPreferences::from_binding(
+                        store.clone(),
+                        path.clone(),
+                        &reader,
+                        Instant::now(),
+                        group_binding.clone(),
+                        |_| panic!("unexpected transport"),
+                    )?;
+                    assert_eq!(token, accepted);
+                    crate::workflow::SharedStockReader::check_shared_return(
+                        &reader,
+                        &reopened_policy,
+                        &candidate,
+                        &accepted,
+                        &generated,
+                        &opened,
+                        &displayed,
+                    )?;
+
+                    let after = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                    let selected = SelectedDomainProjection::from_snapshot(&after)?
+                        .inspect(binding.conversation)?;
+                    let retained = selected
+                        .iter()
+                        .filter_map(|record| match record {
+                            Record::Turn(turn) => Some(turn),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let [original_user, original_answer, typed_user, completed] =
+                        retained.as_slice()
+                    else {
+                        anyhow::bail!("expected the original exchange and one returned reply");
+                    };
+                    assert_eq!(
+                        [*original_user, *original_answer, *typed_user],
+                        [*user, *answer, submitted.user()]
+                    );
+                    assert_eq!(completed.id, generated.written.id);
+                    assert_eq!(completed.exchange, submitted.user().exchange);
+                    assert_eq!(completed.text.as_deref(), Some("8"));
+                    assert_eq!(completed.outcome, Outcome::Completed);
+                    let saved = completed
+                        .completion
+                        .as_ref()
+                        .context("returned save absent")?;
+                    assert_eq!(saved.observation.document, document);
+                    assert_eq!(saved.observation.page, target);
+                    assert!(selected.iter().any(|record| matches!(record,
+                        Record::ResidentCapture(original) if original.as_ref() == capture)));
+                    return Ok(());
+                }
                 let claimed_binding = bound(&claimed)?;
                 let supersede =
                     |observation: &crate::conversation::SourceObservation, user, text, token| {

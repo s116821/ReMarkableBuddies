@@ -195,7 +195,7 @@ impl Workflow {
                                     input,
                                     &accepted,
                                     &generated,
-                                    Some(identity),
+                                    Some((identity, config_path)),
                                 )
                                 .and_then(|saved| {
                                     saved

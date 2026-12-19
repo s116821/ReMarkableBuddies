@@ -42,6 +42,7 @@ pub(super) struct DraftInput {
     history_supported: bool,
     history: Option<Box<LiveExchange>>,
     returned: Vec<revisit::ReturnedAnswer>,
+    deferred: Option<Box<revisit::SharedReturn>>,
     baseline: Option<StockTypedBaseline>,
     subscription: Option<Subscription>,
     offer: Option<Offer>,
@@ -307,7 +308,12 @@ impl ResidentSourceOwner {
         false
     }
 
-    fn check_visit(&mut self, health: &mut ServiceHealth, reader: bool) {
+    fn check_visit(
+        &mut self,
+        health: &mut ServiceHealth,
+        reader: bool,
+        shared: Option<&SelectedAdmission>,
+    ) {
         // A second notebook can reopen before the first has saved. Each
         // confirmed live edit keeps its own read-only watch until settlement.
         if !self.editor.returned.is_empty() {
@@ -328,35 +334,37 @@ impl ResidentSourceOwner {
         let Some(identity) = self.next_visit() else {
             return;
         };
-        let ledger = Ledger::new(self.store.clone());
-        // Process only a retained answer on an ordinary idle Reader visit.
-        // A subscription is separate and still requires an explicit shortcut.
+        let store = self.store.clone();
         let mut attempted = false;
-        let visit = revisit::selected(
-            &ledger,
-            &identity,
-            reader,
-            self.editor.enabled(),
-            |conversation, insertion, start| {
-                attempted = true;
-                self.reconnect = true;
-                let session = self.editor_session()?;
-                let result = session.with_editor(health, true, |client, deadline, progress| {
-                    client.insert_text_with_progress(
-                        conversation,
-                        operation(),
-                        insertion,
-                        deadline,
-                        start,
-                        progress,
-                    )
-                });
-                session.finish_source_request();
-                result
-            },
-        );
+        let listen = self.editor.enabled();
+        let mut deferred = self.editor.deferred.take();
+        let insert = |conversation: Uuid, insertion, start: &mut dyn FnMut() -> Result<()>| {
+            attempted = true;
+            self.reconnect = true;
+            let session = self.editor_session()?;
+            let result = session.with_editor(health, true, |client, deadline, progress| {
+                client.insert_text_with_progress(
+                    conversation,
+                    operation(),
+                    insertion,
+                    deadline,
+                    start,
+                    progress,
+                )
+            });
+            session.finish_source_request();
+            result
+        };
+        let visit = match shared {
+            Some(admission) => revisit::shared(admission, &identity, &mut deferred, insert),
+            None => revisit::selected(&Ledger::new(store), &identity, reader, listen, insert),
+        };
+        self.editor.deferred = deferred;
         match visit {
-            Ok(Some(revisit::Visit::Listen(armed))) => self.editor.stage(Some(*armed)),
+            Ok(Some(revisit::Visit::Listen(conversation, armed))) if shared.is_some() => {
+                self.editor.arm_selected(conversation, Some(*armed));
+            }
+            Ok(Some(revisit::Visit::Listen(_, armed))) => self.editor.stage(Some(*armed)),
             Ok(Some(revisit::Visit::Saving(save))) => self.editor.returned.push(*save),
             Err(err) if attempted => log::warn!("Returning saved answer: {err:#}"),
             // My files and unbound pages have no message to deliver.
@@ -519,14 +527,8 @@ impl ResidentSourceOwner {
         health: &mut ServiceHealth,
         reader: Option<&SelectedAdmission>,
     ) -> Result<()> {
-        if self.editor.enabled() {
-            if let (Some(reader), Some(identity)) = (reader, self.next_visit()) {
-                // My files, ordinary pages and edited transcripts have no
-                // matching shared answer. Keep the gesture listener available.
-                if let Ok(Some((conversation, armed))) = revisit::shared(reader, &identity) {
-                    self.editor.arm_selected(conversation, Some(armed));
-                }
-            }
+        if let Some(reader) = reader.filter(|_| self.editor.enabled()) {
+            self.check_visit(health, true, Some(reader));
         }
         if self.editor.selected.is_some() && self.editor_submitted(health, DraftWait::Idle)? {
             return Err(Submitted.into());
@@ -539,7 +541,7 @@ impl ResidentSourceOwner {
         health: &mut ServiceHealth,
         reader: bool,
     ) -> Result<()> {
-        self.check_visit(health, reader);
+        self.check_visit(health, reader, None);
         if self.editor_submitted(health, DraftWait::Idle)? {
             return Err(Submitted.into());
         }
@@ -548,6 +550,15 @@ impl ResidentSourceOwner {
 }
 
 impl Workflow {
+    pub(in crate::workflow) fn defer_shared_answer(&mut self, answer: revisit::SharedReturn) {
+        if let Some(owner) = self.resident_source.as_mut() {
+            // A service follows one selected document. A later generated
+            // answer supersedes the earlier selected winner.
+            owner.editor.deferred = Some(Box::new(answer));
+            owner.editor.visit_pending = true;
+        }
+    }
+
     pub(in crate::workflow) fn deliver_selected_offer(
         &mut self,
         config: &std::path::Path,

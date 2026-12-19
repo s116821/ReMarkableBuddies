@@ -2162,17 +2162,17 @@ impl StockReplySaves {
     }
 }
 
-struct StockReplySave {
+struct StockReplySave<C = ReaderReadback> {
     scene: StockScene,
     opened: Selection,
     baseline: Option<String>,
     previous: Option<native_text::NativeText>,
     expected: String,
     binding_revision: Uuid,
-    completion: ReaderReadback,
+    completion: C,
 }
 
-impl StockReplySave {
+impl<C> StockReplySave<C> {
     fn read_saved(
         &mut self,
         notebook: &Notebook,
@@ -2196,7 +2196,9 @@ impl StockReplySave {
         check_session(&self.opened.session)?;
         Ok(Some((revision, page)))
     }
+}
 
+impl StockReplySave {
     fn confirm(
         &mut self,
         notebook: &Notebook,
