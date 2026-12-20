@@ -1,84 +1,64 @@
 use super::*;
-fn bytes(units: &[&str]) -> Vec<u8> {
+fn records(units: &[&str]) -> Vec<properties::Selected> {
     units
         .iter()
-        .map(|unit| {
-            let mut fields: BTreeMap<String, String> = STATE
+        .map(|&unit| {
+            let vendor = if matches!(unit, "xochitl.service" | "rm-sync.service") {
+                vendor::policy(unit)
+            } else {
+                BTreeMap::new()
+            };
+            STATE
                 .iter()
                 .chain(POLICY)
                 .chain(EXTRA)
-                .map(|k| ((*k).into(), String::new()))
-                .collect();
-            for key in [
-                "MainPID",
-                "ControlPID",
-                "ExecMainPID",
-                "ExecMainStartTimestampMonotonic",
-            ] {
-                fields.insert(key.into(), "0".into());
-            }
-            fields.insert("Id".into(), (*unit).into());
-            for (key, value) in [
-                ("LoadState", "loaded"),
-                ("ActiveState", "inactive"),
-                ("SubState", "dead"),
-            ] {
-                fields.insert(key.into(), value.into());
-            }
-            if *unit == "xochitl.service" || *unit == "rm-sync.service" {
-                for (key, value) in vendor::policy(unit) {
-                    fields.insert(key.into(), value.into());
-                }
-            }
-            fields
-                .into_iter()
-                .map(|(k, v)| format!("{k}={v}\n"))
-                .collect::<String>()
+                .map(|&key| {
+                    let value = match key {
+                        "Id" => unit,
+                        "MainPID"
+                        | "ControlPID"
+                        | "ExecMainPID"
+                        | "ExecMainStartTimestampMonotonic" => "0",
+                        "LoadState" => "loaded",
+                        "ActiveState" => "inactive",
+                        "SubState" => "dead",
+                        _ => vendor.get(key).copied().unwrap_or(""),
+                    };
+                    (key, value.to_owned())
+                })
+                .collect()
         })
-        .collect::<Vec<_>>()
-        .join("\n")
-        .into_bytes()
+        .collect()
 }
+
 #[test]
 fn coherent_batches_keep_complete_vendor_policy_and_refuse_bad_shapes() {
     for units in [
         vec!["reader-buddy.service", "xochitl.service"],
         vec!["reader-buddy.service", "xochitl.service", "rm-sync.service"],
     ] {
-        let raw = bytes(&units);
-        let batch = ServiceBatch::parse(&units, &raw).unwrap();
-        for unit in units
-            .iter()
-            .filter(|u| **u == "xochitl.service" || **u == "rm-sync.service")
-        {
-            let expected = vendor::policy(unit);
-            vendor::check_policy(
-                &batch.policy_bytes(unit, expected.keys().copied()).unwrap(),
-                &expected,
-            )
-            .unwrap();
+        let mut rows = records(&units);
+        rows.reverse();
+        let batch = ServiceBatch::from_records(&units, rows.clone()).unwrap();
+        for &unit in &units {
+            let snapshot = batch.get(unit).unwrap();
+            assert_eq!(snapshot.property("Id"), Some(unit));
+            assert!(snapshot.property("Nice").is_none());
+            if matches!(unit, "xochitl.service" | "rm-sync.service") {
+                batch.check_vendor_policy(unit).unwrap();
+            }
         }
-        for bad in [
-            raw[..raw.len() - 5].to_vec(),
-            [raw.clone(), b"Id=foreign.service\n".to_vec()].concat(),
-            raw.iter()
-                .copied()
-                .chain(std::iter::repeat_n(b'x', LIMIT))
-                .collect(),
-            raw.iter().copied().filter(|_| false).collect(),
-        ] {
-            assert!(ServiceBatch::parse(&units, &bad).is_err());
+        assert!(ServiceBatch::from_records(&units, vec![]).is_err());
+        assert!(ServiceBatch::from_records(&units, rows[1..].to_vec()).is_err());
+        for key in ["NotifyAccess", "ControlPID", "Type"] {
+            let mut missing = rows.clone();
+            missing[0].retain(|(name, _)| *name != key);
+            assert!(ServiceBatch::from_records(&units, missing).is_err());
         }
-        let mut missing = String::from_utf8(raw.clone()).unwrap();
-        missing = missing
-            .lines()
-            .filter(|l| !l.starts_with("NotifyAccess="))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(ServiceBatch::parse(&units, missing.as_bytes()).is_err());
-        assert!(ServiceBatch::parse(&["xochitl.service", "xochitl.service"], &raw).is_err());
+        assert!(validate_units(&["xochitl.service", "xochitl.service"]).is_err());
     }
 }
+
 #[test]
 fn batch_read_count_does_not_multiply_with_internal_poll_count() {
     for polls in [1, 1000] {
@@ -98,7 +78,7 @@ fn batch_read_count_does_not_multiply_with_internal_poll_count() {
                 for _ in 0..polls {
                     pulse()?;
                 }
-                Ok(bytes(&units))
+                Ok(records(&units))
             },
         );
         assert!(result.is_ok());
@@ -112,7 +92,7 @@ fn batch_read_count_does_not_multiply_with_internal_poll_count() {
             |_, _, pulse| {
                 attempts += 1;
                 pulse()?;
-                Ok(bytes(&units))
+                Ok(records(&units))
             }
         )
         .is_err());
@@ -138,37 +118,45 @@ impl ServiceBatch {
                 .enable_all()
                 .build()?;
             native_bus::wait(&runtime, deadline, deadline, pulse, async {
-                Ok(bytes(requested))
+                Ok(records(requested))
             })
         })
     }
 }
 
 #[test]
-fn production_shaped_batch_refuses_duplicate_units_fields_unknown_controls_and_policy_skew() {
+fn production_shaped_batch_refuses_duplicate_units_fields_unknowns_and_policy_skew() {
     let units = ["xochitl.service", "rm-sync.service"];
-    let raw = String::from_utf8(bytes(&units)).unwrap();
-    for bad in [
-        raw.replace("Id=xochitl.service", "Id=foreign.service"),
-        raw.replace("Nice=19", "Nice=19\nNice=19"),
-        raw.replace("Nice=19", "Unknown=19"),
-        raw.replace("Nice=19", "Nice=19\r"),
-        raw.replace("\n\n", "\n"),
-        format!("{raw}\n{raw}"),
-    ] {
-        assert!(ServiceBatch::parse(&units, bad.as_bytes()).is_err());
+    let mut duplicate = records(&units);
+    duplicate[1] = duplicate[0].clone();
+    assert!(ServiceBatch::from_records(&units, duplicate).is_err());
+    assert!(ServiceBatch::from_records(&units, records(&[units[0], "foreign.service"])).is_err());
+    for key in ["Nice", "Id", "Unknown"] {
+        let mut bad = records(&units);
+        bad[1].push((key, "19".to_owned()));
+        assert!(ServiceBatch::from_records(&units, bad).is_err());
     }
-    let skew = raw.replace("NotifyAccess=none", "NotifyAccess=all");
-    let batch = ServiceBatch::parse(&units, skew.as_bytes()).unwrap();
-    let expected = vendor::policy("rm-sync.service");
-    assert!(vendor::check_policy(
-        &batch
-            .policy_bytes("rm-sync.service", expected.keys().copied())
-            .unwrap(),
-        &expected
-    )
-    .is_err());
+    for (key, change, accepted) in [
+        ("NotifyAccess", "all", false),
+        ("Restart", "no", false),
+        ("Requires", "sysinit.target system.slice", true),
+        (
+            "Requires",
+            "sysinit.target system.slice system.slice",
+            false,
+        ),
+    ] {
+        let mut rows = records(&units);
+        rows[1].iter_mut().find(|(name, _)| *name == key).unwrap().1 = change.to_owned();
+        let batch = ServiceBatch::from_records(&units, rows).unwrap();
+        assert_eq!(
+            batch.check_vendor_policy("rm-sync.service").is_ok(),
+            accepted,
+            "{key}"
+        );
+    }
 }
+
 #[test]
 fn pending_bus_read_preserves_cancellation_cause() {
     let mut polls = 0;

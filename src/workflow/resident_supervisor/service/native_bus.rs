@@ -202,25 +202,32 @@ fn sample(
     Ok(())
 }
 
-pub(super) fn observe(
+pub(super) fn observe_many(
     units: &[&str],
-    keys: &[&str],
+    keys: &[&'static str],
     deadline: Instant,
     progress: &mut dyn FnMut() -> Result<()>,
-) -> Result<Vec<u8>> {
-    let mut output = Vec::new();
+) -> Result<Vec<properties::Selected>> {
+    let mut records = Vec::with_capacity(units.len());
+    let mut size = 0;
     sample(units, deadline, progress, |fields| {
-        if !output.is_empty() {
-            output.push(b'\n');
-        }
-        output.extend(properties::selected(fields, keys)?);
-        ensure!(
-            output.len() <= super::LIMIT,
-            "service observation exceeds bound"
-        );
+        records.push(properties::selected(fields, keys, &mut size)?);
         Ok(())
     })?;
-    Ok(output)
+    Ok(records)
+}
+
+// The single-unit maintenance and startup consumers still use text records.
+pub(super) fn observe(unit: &str, keys: &[&'static str], deadline: Instant) -> Result<Vec<u8>> {
+    use std::fmt::Write;
+    let mut output = String::new();
+    sample(&[unit], deadline, &mut || Ok(()), |fields| {
+        for (key, value) in properties::selected(fields, keys, &mut 0)? {
+            writeln!(output, "{key}={value}")?;
+        }
+        Ok(())
+    })?;
+    Ok(output.into_bytes())
 }
 
 #[cfg(feature = "development-resident-bootstrap")]

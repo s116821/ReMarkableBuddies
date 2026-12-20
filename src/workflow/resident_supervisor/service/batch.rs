@@ -16,73 +16,65 @@ const EXTRA: &[&str] = &[
     "User",
     "Group",
 ];
-pub struct ServiceBatch {
-    snapshots: BTreeMap<String, Snapshot>,
-    fields: BTreeMap<String, BTreeMap<String, String>>,
+
+struct UnitSample {
+    snapshot: Snapshot,
+    extra: BTreeMap<&'static str, String>,
 }
+
+pub struct ServiceBatch {
+    samples: BTreeMap<String, UnitSample>,
+}
+
 impl ServiceBatch {
     pub fn get(&self, unit: &str) -> Result<&Snapshot> {
-        self.snapshots.get(unit).context("missing batch unit")
+        self.samples
+            .get(unit)
+            .map(|sample| &sample.snapshot)
+            .context("missing batch unit")
     }
-    pub(super) fn policy_bytes(
-        &self,
-        unit: &str,
-        keys: impl Iterator<Item = &'static str>,
-    ) -> Result<Vec<u8>> {
-        let fields = self.fields.get(unit).context("missing batch policy unit")?;
-        keys.map(|key| {
-            Ok(format!(
-                "{key}={}\n",
-                fields.get(key).context("missing batch property")?
-            ))
-        })
-        .collect::<Result<String>>()
-        .map(String::into_bytes)
+
+    pub(super) fn check_vendor_policy(&self, unit: &str) -> Result<()> {
+        let sample = self
+            .samples
+            .get(unit)
+            .context("missing batch policy unit")?;
+        for (key, wanted) in vendor::policy(unit) {
+            let value = sample
+                .snapshot
+                .property(key)
+                .or_else(|| sample.extra.get(key).map(String::as_str))
+                .context("missing batch property")?;
+            vendor::check_value(key, value, wanted)?;
+        }
+        Ok(())
     }
-    fn parse(units: &[&str], bytes: &[u8]) -> Result<Self> {
-        validate_units(units)?;
-        ensure!(
-            bytes.len() <= LIMIT,
-            "service batch exceeds unchanged bound"
-        );
-        let text = std::str::from_utf8(bytes)?;
-        ensure!(
-            !text.bytes().any(|c| c.is_ascii_control() && c != b'\n'),
-            "control byte in service batch"
-        );
-        let expected: std::collections::BTreeSet<_> =
-            STATE.iter().chain(POLICY).chain(EXTRA).copied().collect();
-        let mut snapshots = BTreeMap::new();
-        let mut all = BTreeMap::new();
-        for block in text.trim_end_matches('\n').split("\n\n") {
+
+    fn from_records(units: &[&str], records: Vec<properties::Selected>) -> Result<Self> {
+        let mut samples = BTreeMap::new();
+        for record in records {
+            // Only STATE and POLICY belong to a persisted v1 snapshot.
             let mut fields = BTreeMap::new();
-            for line in block.lines() {
-                let (key, value) = line.split_once('=').context("malformed batch field")?;
-                ensure!(
-                    expected.contains(key)
-                        && fields.insert(key.to_owned(), value.to_owned()).is_none(),
-                    "unknown or duplicate batch field"
-                );
+            let mut extra = BTreeMap::new();
+            for (key, value) in record {
+                let previous = if EXTRA.contains(&key) {
+                    extra.insert(key, value)
+                } else {
+                    fields.insert(key.to_owned(), value)
+                };
+                ensure!(previous.is_none(), "duplicate batch field");
             }
-            ensure!(fields.len() == expected.len(), "incomplete batch fields");
+            ensure!(extra.len() == EXTRA.len(), "incomplete batch fields");
             let unit = fields.get("Id").context("missing batch Id")?.clone();
             ensure!(
-                units.contains(&unit.as_str()) && !snapshots.contains_key(&unit),
+                units.contains(&unit.as_str()) && !samples.contains_key(&unit),
                 "unknown or duplicate batch unit"
             );
-            let raw = STATE
-                .iter()
-                .chain(POLICY)
-                .map(|key| format!("{key}={}\n", fields[*key]))
-                .collect::<String>();
-            snapshots.insert(unit.clone(), Snapshot::parse(raw.as_bytes(), &unit)?);
-            all.insert(unit, fields);
+            let snapshot = Snapshot::from_fields(fields, &unit)?;
+            samples.insert(unit, UnitSample { snapshot, extra });
         }
-        ensure!(snapshots.len() == units.len(), "missing batch unit");
-        Ok(Self {
-            snapshots,
-            fields: all,
-        })
+        ensure!(samples.len() == units.len(), "missing batch unit");
+        Ok(Self { samples })
     }
 }
 fn validate_units(units: &[&str]) -> Result<()> {
@@ -109,17 +101,21 @@ pub fn observe_many(
             .chain(EXTRA)
             .copied()
             .collect::<Vec<_>>();
-        native_bus::observe(units, &keys, deadline, pulse)
+        native_bus::observe_many(units, &keys, deadline, pulse)
     })
 }
 fn observe_many_with(
     units: &[&str],
     deadline: Instant,
     pulse: &mut dyn FnMut() -> Result<()>,
-    run: impl FnOnce(&[&str], Instant, &mut dyn FnMut() -> Result<()>) -> Result<Vec<u8>>,
+    run: impl FnOnce(
+        &[&str],
+        Instant,
+        &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<properties::Selected>>,
 ) -> Result<ServiceBatch> {
     validate_units(units)?;
-    ServiceBatch::parse(units, &run(units, deadline, pulse)?)
+    ServiceBatch::from_records(units, run(units, deadline, pulse)?)
 }
 
 #[cfg(test)]
