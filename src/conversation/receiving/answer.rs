@@ -178,7 +178,7 @@ pub(crate) enum FollowupAnswer {
 pub(crate) fn follow_up(
     ledger: &crate::conversation::Ledger,
     engine: &mut dyn LLMEngine,
-    context: &crate::conversation::ContextView,
+    (context, handwritten): (&crate::conversation::ContextView, &BTreeSet<Uuid>),
     request: &str,
     bound_page: Option<&crate::conversation::ContextView>,
     preference: &crate::config::PersonalizationSnapshot,
@@ -192,13 +192,7 @@ pub(crate) fn follow_up(
 ) -> Result<FollowupAnswer> {
     let source_view = bound_page.unwrap_or(context);
     let images = super::images::resolve(ledger, source_view)?;
-    let payload = followup_payload(
-        &context.turns,
-        &context.handwritten_questions(),
-        source_view,
-        request,
-        &images,
-    )?;
+    let payload = followup_payload(&context.turns, handwritten, source_view, request, &images)?;
     progress()?;
     let snapshot = memory
         .map(|(provider, document, now)| {

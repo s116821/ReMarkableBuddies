@@ -6945,7 +6945,7 @@ fn check_reopened_replacement(
     else {
         anyhow::bail!("replacement conversation lost its binding");
     };
-    let history = ledger.reader_prior_context(
+    let (history, handwritten) = ledger.reader_prior_context(
         conversation,
         None,
         None,
@@ -6957,7 +6957,11 @@ fn check_reopened_replacement(
         },
         |turns| Ok(turns.len()),
     )?;
-    assert_eq!(history.handwritten_questions(), source_turns);
+    assert_eq!(handwritten, source_turns);
+    assert!(
+        history.resident_captures.is_empty(),
+        "Writer history must stay text-only"
+    );
     assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
     Ok(())
 }

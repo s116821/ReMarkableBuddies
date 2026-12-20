@@ -232,17 +232,20 @@ pub struct FrozenRequestContext {
 
 impl ContextView {
     pub(crate) fn handwritten_questions(&self) -> BTreeSet<Uuid> {
-        self.turns
-            .iter()
-            .filter(|turn| {
-                self.resident_captures
-                    .iter()
-                    .any(|capture| capture.owns_reader_question(turn))
-            })
-            .map(|turn| turn.id)
-            .collect()
+        handwritten_questions(&self.turns, self.resident_captures.iter())
     }
 }
+
+pub(super) fn handwritten_questions<'a>(
+    turns: &[Turn],
+    captures: impl Iterator<Item = &'a super::ResidentCaptureHistory>,
+) -> BTreeSet<Uuid> {
+    captures
+        .filter(|capture| turns.iter().any(|turn| capture.owns_reader_question(turn)))
+        .map(|capture| capture.turn)
+        .collect()
+}
+
 impl fmt::Debug for FrozenRequestContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrozenRequestContext")

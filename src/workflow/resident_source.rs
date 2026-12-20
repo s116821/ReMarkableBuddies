@@ -6719,7 +6719,7 @@ pub(crate) mod tests {
         follow_up(
             &ledger,
             &mut continuation,
-            &context,
+            (&context, &context.handwritten_questions()),
             "Why again?",
             None,
             &crate::config::Personalization::default()
