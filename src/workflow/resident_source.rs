@@ -355,6 +355,23 @@ impl Factory for InstalledFactory {
     }
 }
 
+/// Only a retained Reader notice can turn plain text into a draft boundary.
+/// Keep the conversation revision out of the keyboard renderer.
+pub(crate) enum ResidentReply<'a> {
+    Text(super::resident_output::ResidentOutputText<'a>),
+    #[cfg(feature = "installed-resident-output")]
+    ReaderNotice {
+        body: &'a str,
+        root: crate::storage::Uuid,
+    },
+}
+
+impl<'a> From<super::resident_output::ResidentOutputText<'a>> for ResidentReply<'a> {
+    fn from(text: super::resident_output::ResidentOutputText<'a>) -> Self {
+        Self::Text(text)
+    }
+}
+
 #[derive(Clone, Copy)]
 enum OutputPurpose<'a> {
     #[cfg(feature = "installed-resident-output")]
@@ -484,8 +501,8 @@ struct ReaderSave {
 
 #[cfg(feature = "installed-resident-output")]
 enum ReaderSavePending {
-    // A blank conversation has a bound root but no turn to complete.
-    BlankStart(crate::storage::Uuid),
+    // Titles and failure notices already have a root. Neither settles an answer.
+    DraftBoundary(crate::storage::Uuid),
     Ordinary(Box<(crate::conversation::PendingResidentReaderOutput, String)>),
     Selected(Box<crate::conversation::selected_reader_output::Pending>),
 }
@@ -1040,7 +1057,7 @@ impl ResidentSourceOwner {
             // Drain a ready reply once, without waiting or writing more keys.
             if matches!(
                 self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
-                Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::BlankStart(_))
+                Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::DraftBoundary(_))
             ) {
                 self.check_reader_save(None);
             }
@@ -1215,7 +1232,7 @@ impl ResidentSourceOwner {
             .as_ref()
             .context("Reader save pending acknowledgment absent")?;
         let (observation, baseline) = match pending {
-            ReaderSavePending::Ordinary(_) | ReaderSavePending::BlankStart(_) => {
+            ReaderSavePending::Ordinary(_) | ReaderSavePending::DraftBoundary(_) => {
                 // After the final key, a new edit can share the title or reply save.
                 // Continue to reject input loss even when the scene proves the reply.
                 input.poll()?;
@@ -1245,7 +1262,7 @@ impl ResidentSourceOwner {
         );
         let ledger = crate::conversation::Ledger::new(self.store.clone());
         let root = match pending {
-            ReaderSavePending::BlankStart(root) => *root,
+            ReaderSavePending::DraftBoundary(root) => *root,
             ReaderSavePending::Ordinary(ordinary) => {
                 let (pending, stored_answer) = ordinary.as_ref();
                 ledger.complete_saved_reader_output(
@@ -1279,8 +1296,8 @@ impl ResidentSourceOwner {
                     page.clone(),
                 )
                 .ok();
-                if matches!(pending, ReaderSavePending::BlankStart(_)) {
-                    // A title is a draft boundary, never an undoable exchange.
+                if matches!(pending, ReaderSavePending::DraftBoundary(_)) {
+                    // A title or notice is never an undoable exchange.
                     if self.editor.enabled() {
                         self.editor.stage(armed);
                     }
@@ -1753,7 +1770,7 @@ impl ResidentSourceOwner {
                 .is_err_and(|e| e.is::<ForegroundInterrupted>())
             && matches!(
                 self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
-                Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::BlankStart(_))
+                Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::DraftBoundary(_))
             );
         #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
@@ -3899,13 +3916,13 @@ impl ResidentSourceOwner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_answer(
+    pub(super) fn render_answer<'a>(
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
         ledger: &crate::conversation::Ledger,
         conversation: crate::storage::Uuid,
-        text: super::resident_output::ResidentOutputText<'_>,
+        reply: impl Into<ResidentReply<'a>>,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<super::resident_output::ResidentOutputOutcome> {
@@ -3920,7 +3937,22 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let opened: Option<(PlacedOutput, crate::conversation::HistoricalPageAssociation)> = None;
         let already_open = opened.is_some();
+        let (text, notice_root): (_, Option<crate::storage::Uuid>) = match reply.into() {
+            ResidentReply::Text(text) => (text, None),
+            #[cfg(feature = "installed-resident-output")]
+            ResidentReply::ReaderNotice { body, root } => {
+                ensure!(
+                    already_open && !body.is_empty(),
+                    "Reader notice needs an open page"
+                );
+                (ResidentOutputText::Plain(body), Some(root))
+            }
+        };
         let bound_answer = already_open && matches!(text, ResidentOutputText::Reader { .. });
+        let bound_reply = bound_answer || notice_root.is_some();
+        let showing_question =
+            already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
+        let bound_input = showing_question || bound_reply;
         #[cfg(feature = "installed-resident-output")]
         let question_on_page = self.displayed_reader_question();
         #[cfg(not(feature = "installed-resident-output"))]
@@ -3940,15 +3972,9 @@ impl ResidentSourceOwner {
             .is_some_and(|(placement, binding)| !matches_runtime(binding, &placement.runtime));
         #[cfg(feature = "installed-resident-output")]
         ensure!(
-            !reopened
-                || matches!(
-                    text,
-                    ResidentOutputText::ReaderQuestion { .. } | ResidentOutputText::Reader { .. }
-                ),
+            !reopened || bound_input,
             "upgraded page requires a Reader exchange"
         );
-        let showing_question =
-            already_open && matches!(text, ResidentOutputText::ReaderQuestion { .. });
         #[cfg(feature = "installed-resident-output")]
         let end = if showing_title || showing_question || append {
             end.min(
@@ -4012,8 +4038,11 @@ impl ResidentSourceOwner {
             let new_page = self.opened_page_is_new() && !append;
             #[cfg(not(feature = "installed-resident-output"))]
             let new_page = placement.newly_created && !append;
-            if bound_answer {
+            if bound_reply {
                 if !backend.supports_bound_reader_text(binding.receipt(), output, new_page)? {
+                    if notice_root.is_some() {
+                        return Ok(Outcome::Unavailable);
+                    }
                     return Err(super::resident_output::ReaderTextUnavailable.into());
                 }
             } else if !backend.supports_page_text(output, new_page)? {
@@ -4052,7 +4081,7 @@ impl ResidentSourceOwner {
             self.foreground_interrupted = true;
         }
         exact(&observed, &target)?;
-        if !append && !bound_answer {
+        if !append && !bound_reply {
             before_effect()?;
         }
         admitted_progress(end, || self.progress(health))?;
@@ -4118,14 +4147,11 @@ impl ResidentSourceOwner {
                     _ => return Ok(Outcome::Unavailable),
                 }
             }
-            (
-                None,
-                ResidentOutputText::Reader { .. } | ResidentOutputText::ReaderQuestion { .. },
-                Some(binding),
-            ) if already_open
-                && !append
-                && self.installed_output_selected()
-                && binding.receipt().acquisition.is_inserted() =>
+            (None, _, Some(binding))
+                if bound_input
+                    && !append
+                    && self.installed_output_selected()
+                    && binding.receipt().acquisition.is_inserted() =>
             {
                 let watch = if initial_display {
                     backend.watch_reader_save(&runtime, &target, binding)
@@ -4190,7 +4216,7 @@ impl ResidentSourceOwner {
                 ledger,
                 association.context("opened output binding absent")?,
             )?;
-            if !bound_answer {
+            if !bound_reply {
                 before_effect()?;
             }
         }
@@ -4217,14 +4243,13 @@ impl ResidentSourceOwner {
         } else {
             None
         };
-        let bound_input = showing_question || bound_answer;
         #[cfg(feature = "installed-resident-output")]
         let mut verify_reopened_scene = reopened && !append;
         #[cfg(feature = "installed-resident-output")]
         let check_before_input = bound_input || scene_claim.is_some();
         #[cfg(feature = "installed-resident-output")]
         let watched_reply =
-            (blank.is_some() && watch.is_some()) || (bound_answer && (append || watch.is_some()));
+            (blank.is_some() && watch.is_some()) || (bound_reply && (append || watch.is_some()));
         #[cfg(not(feature = "installed-resident-output"))]
         let watched_reply = false;
         #[cfg(not(feature = "installed-resident-output"))]
@@ -4315,7 +4340,9 @@ impl ResidentSourceOwner {
         }
         #[cfg(feature = "installed-resident-output")]
         if let (true, Some(binding), Some(mut expected)) = (
-            blank.is_some() || matches!(text, ResidentOutputText::Reader { .. }),
+            blank.is_some()
+                || notice_root.is_some()
+                || matches!(text, ResidentOutputText::Reader { .. }),
             association,
             _typed,
         ) {
@@ -4335,9 +4362,9 @@ impl ResidentSourceOwner {
                 binding_revision: binding.binding_revision(),
                 render_session: runtime_session(&rendered_runtime),
                 render_profile: runtime_fingerprint(&rendered_runtime.profile_sha256),
-                pending: blank
-                    .as_ref()
-                    .map(|binding| ReaderSavePending::BlankStart(binding.root_revision())),
+                pending: notice_root
+                    .or_else(|| blank.as_ref().map(|binding| binding.root_revision()))
+                    .map(ReaderSavePending::DraftBoundary),
                 question_ink: None,
                 input: None,
             });
@@ -7146,7 +7173,11 @@ pub(crate) mod tests {
             let fits = fits_test_bound_keyboard(binding, text, new_page);
             if self.legacy_answer_binding {
                 assert!(fits_test_keyboard(text, new_page));
-                assert!(!fits, "the legacy markers must exceed the writer limit");
+                if matches!(text, ResidentOutputText::Plain(_)) {
+                    assert!(fits, "the short notice must fit the original binding");
+                } else {
+                    assert!(!fits, "the legacy markers must exceed the writer limit");
+                }
             }
             Ok(fits)
         }

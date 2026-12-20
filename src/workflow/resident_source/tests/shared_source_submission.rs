@@ -3110,6 +3110,7 @@ enum SavedReadback {
     ReplyOnly,
     StalePending,
     PriorSession,
+    ReaderNotice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3662,6 +3663,20 @@ fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> 
         .map(|(mode, failure)| (mode, Submission::Reader, false, false, Some(failure), None)),
         false,
         None,
+    )?;
+    check_ordinary_submissions(
+        [false, true].map(|reuse| {
+            (
+                None,
+                Submission::Reader,
+                reuse,
+                false,
+                Some(UnclearSelection),
+                None,
+            )
+        }),
+        false,
+        Some(SavedReadback::ReaderNotice),
     )
 }
 
@@ -3791,9 +3806,11 @@ fn check_ordinary_submissions(
         } else {
             saved_readback
         };
+        let notice_readback = saved_readback == Some(SavedReadback::ReaderNotice);
         let legacy_answer_binding = matches!(failure, Some(SubmissionFailure::LegacyAnswerTooLong));
         let upgraded_binding = match failure {
             Some(SubmissionFailure::UpgradedBinding(edit)) => Some(edit),
+            _ if notice_readback && reuse => Some(UpgradeEdit::BeforeBaseline),
             _ => None,
         };
         let title_save = match failure {
@@ -4413,7 +4430,7 @@ fn check_ordinary_submissions(
         const EARLIER_SCENE: &str =
             "ReMarkableBuddies\n\nQ: Earlier question\n\nA: Earlier answer\n";
         let previous = match (reuse, upgraded_binding) {
-            (true, Some(UpgradeEdit::BeforeBaseline)) => {
+            (true, Some(UpgradeEdit::BeforeBaseline)) if !notice_readback => {
                 concat!(
                     "ReMarkableBuddies\n\nQ: Earlier question\n\nA: Earlier answer\n",
                     "\nUser's saved annotation\n"
@@ -4484,7 +4501,7 @@ fn check_ordinary_submissions(
             saved_reader_scene: scene.clone(),
             reader_switch: leave_after_title.then(|| switch.clone()),
             saved_reader_procedure: match saved_readback {
-                Some(SavedReadback::WithUnsentDraft { .. }) => {
+                Some(SavedReadback::WithUnsentDraft { .. } | SavedReadback::ReaderNotice) => {
                     Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
                 }
                 _ if blank_start => Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
@@ -4932,9 +4949,6 @@ fn check_ordinary_submissions(
             std::fs::remove_dir_all(base)?;
             continue;
         }
-        if upgraded_binding.is_some() {
-            assert!(result.is_ok(), "{case}: {result:#?}");
-        }
         if let Some(navigation) = stock_navigation {
             use remarkable_open_sdk::navigation::LogicalDirection::{Next, Previous};
             assert!(!store.paths.data.join("stock-notebook-append").exists());
@@ -4979,7 +4993,7 @@ fn check_ordinary_submissions(
                 assert_eq!(std::fs::read_to_string(lag_log)?, format!("{page}\n"));
                 assert!(position.exists());
             }
-            assert!(result.is_ok(), "{case}: {result:#?}");
+            assert_eq!(result.is_err(), notice_readback, "{case}: {result:#?}");
         }
         if let Some(
             opening @ (StockOpening::Unobserved
@@ -5557,7 +5571,8 @@ fn check_ordinary_submissions(
             assert!(records.iter().any(|record| matches!(record, Record::Turn(turn) if turn.outcome == Outcome::Completed && turn.text.as_deref() == Some("Earlier answer"))));
         }
         let write_count = written.borrow().len();
-        let staged_question = saved_readback.is_some()
+        let staged_question = !notice_readback
+            && saved_readback.is_some()
             && submission == Submission::Reader
             && (failure.is_none()
                 || confirms_deletion_writes
@@ -5572,7 +5587,8 @@ fn check_ordinary_submissions(
             && upgraded_binding.is_none()
             || disabled_reader
             || missing_outline
-            || unclear;
+            || unclear
+            || notice_readback;
         if long_answer.is_some() || uncertain_answer {
             let error = result.expect_err("the complete answer could not be displayed");
             assert_eq!(steps.get(), 2, "one interpretation and one answer");
@@ -5781,6 +5797,10 @@ fn check_ordinary_submissions(
                     Mode::Reader
                 }
             );
+            if notice_readback {
+                assert_eq!(reply.outcome, Outcome::Failed);
+                assert!(reply.completion.is_none());
+            }
             assert!(view.turns.iter().any(|turn| turn.exchange == reply.exchange
                 && turn.role == Role::User
                 && turn.text.as_deref() == request));
@@ -5961,10 +5981,13 @@ fn check_ordinary_submissions(
             if show_feedback && staged_question {
                 assert_eq!(written.borrow()[1], format!("\nA: {message}\n"));
             } else if show_feedback {
-                let expected = request.map_or_else(
+                let mut expected = request.map_or_else(
                     || format!("A: {message}\n"),
                     |request| crate::workflow::resident_output::format_exchange(request, message),
                 );
+                if notice_readback && !reuse {
+                    expected.insert_str(0, "ReMarkableBuddies\n\n");
+                }
                 assert_eq!(written.borrow().as_slice(), &[expected]);
             }
         } else {
@@ -6112,6 +6135,64 @@ fn check_ordinary_submissions(
             );
         }
         let mut workflow = service.into_workflow();
+        if notice_readback {
+            use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
+
+            let owner = workflow.resident_source.as_mut().unwrap();
+            assert!(
+                owner.reader_save.is_some(),
+                "clarification has no save witness"
+            );
+            owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
+            assert!(
+                owner.reader_save.is_some(),
+                "the clarification has not saved yet"
+            );
+            let current = owner
+                .native_reply_identity()
+                .context("no retained Reader session")?;
+            let saved = format!("{previous}{}", written.borrow().concat());
+            let title = crate::conversation_layout::CONVERSATION_TITLE;
+            let body = saved
+                .strip_prefix(&format!("{title}\n"))
+                .context("no saved Buddy title")?;
+            let native_text = format!("{title}\n{UNSENT_READER_DRAFT}{body}");
+            let bytes = staged_question_scene(&native_text);
+            scene
+                .as_ref()
+                .context("no clarification scene fixture")?
+                .borrow_mut()
+                .push(native_text);
+            owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
+            assert!(
+                owner.reader_save.is_none(),
+                "the exact clarification did not settle"
+            );
+
+            let visit = SourceObservation {
+                document,
+                page: opened,
+                session: runtime_session(&current),
+                visit: "fixture-open-page-visit".into(),
+                content_revision: Some(crate::storage::digest(&bytes)),
+                order_revision: None,
+                capability_revision: crate::storage::digest(b"profile"),
+                evidence_procedure: "installed-saved-draft-v1".into(),
+            };
+            let (armed, scene) =
+                StockTypedBaseline::reopen_native(&ledger, document, opened, || {
+                    Ok((visit.clone(), bytes))
+                })?
+                .context("saved clarification did not arm the draft")?;
+            let binding = armed.subscription()?;
+            assert_eq!(binding.before + &binding.after, saved);
+            assert_eq!(
+                armed.saved_draft(&scene)?,
+                Some((visit, UNSENT_READER_DRAFT.to_owned()))
+            );
+            assert_eq!(written.borrow().len(), write_count);
+            assert_eq!(ledger.inspect(conversation, false)?, records);
+        }
         if let (Some(scene), Some(readback)) =
             (scene, saved_readback.filter(|_| !switch_page && !refuse))
         {
@@ -6253,7 +6334,8 @@ fn check_ordinary_submissions(
                     | SavedReadback::FirstScene(_)
                     | SavedReadback::ConfirmedBeforeLeaving
                     | SavedReadback::EditedWhileAnswering
-                    | SavedReadback::DestinationDeleted => {
+                    | SavedReadback::DestinationDeleted
+                    | SavedReadback::ReaderNotice => {
                         unreachable!()
                     }
                 }
