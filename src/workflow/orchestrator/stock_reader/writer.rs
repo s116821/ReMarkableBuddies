@@ -350,7 +350,10 @@ mod tests {
             max_turns: 64,
             provider_token_limit: Some(16 * 1024),
         };
-        let context = ledger.context(conversation, &budget, |turns| Ok(turns.len()))?;
+        let context =
+            ledger.reader_prior_context(conversation, None, None, None, &budget, |turns| {
+                Ok(turns.len())
+            })?;
         assert_eq!(
             context.handwritten,
             std::collections::BTreeSet::from([original.id])
