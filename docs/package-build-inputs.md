@@ -246,19 +246,32 @@ it. The editor checks the selected page and full text, and Buddy checks the
 saved result. A restart or page change grants no undo authority. No history
 gesture sends a prompt or retracts an exported note.
 
-The preview accepts an optional Return mapping for local and shared Reader conversations.
-Set `REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in that service's environment
-only for an explicit keyboard trial. Leaving it unset preserves ordinary Return
-behavior. The application listens on the selected conversation after a verified
-answer save. On return or service restart, Buddy checks the saved answer
-before listening again. Shared notebooks require the same running tablet
-editor and the unchanged answer from this tablet. For a physical key with a native
-scan code, the editor sends the unchanged draft on release. Committed newline
+#### Return shortcut
+
+For a keyboard trial in the RM2 Qt editor preview, set
+`REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in the service environment.
+Leave it unset for ordinary line breaks. See the [tablet instructions](../README.md#continuing-a-conversation-in-the-combined-preview).
+
+In a local conversation, Buddy can accept the first draft after it verifies
+the saved Blank Start heading. It can also queue a follow-up while a handwritten
+answer is saving. Buddy processes that submission only when the saved page
+and text match the expected conversation. A verified failure notice can also
+allow a new question.
+
+On return or service restart, Buddy checks the saved conversation before
+listening again. Shared notebooks require the same running tablet editor
+and matching saved content from this tablet. The shared Qt preview supports
+follow-ups on an existing conversation but has no three-finger Blank Start.
+
+For a physical key with a native scan code, the editor sends the unchanged
+draft on release. Committed newline
 input and shortcuts without a scan code do not need a physical release.
 A save or page turn alone never sends a question.
 The physical keyboard events and the stock editor field still need confirmation
 on the device. The stable package qualification workflow continues to require
 its separately approved SDK release.
+
+#### Staging the Qt editor bundle
 
 Update the Qt preview archive digest in [the payload builder](../cicd/deploy/rm2-resident/build_payload.py)
 (`QT_EDITOR_POLICY["sdk_bundle_sha256"]`) from the exact compressed archive.
