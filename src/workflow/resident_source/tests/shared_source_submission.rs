@@ -2216,6 +2216,26 @@ struct QuestionDisplay {
     edited: bool,
 }
 
+// The question can save before its answer. Both saves insert at the same
+// boundary, with the older history still below the new exchange.
+fn scene_edges(previous: &str) -> (&str, &str) {
+    if previous.is_empty() {
+        return ("", "");
+    }
+    let heading = "ReMarkableBuddies\n\n";
+    (
+        heading,
+        previous
+            .strip_prefix(heading)
+            .expect("missing prior heading"),
+    )
+}
+
+fn scene_with_exchange(previous: &str, inserted: &str) -> String {
+    let (heading, history) = scene_edges(previous);
+    format!("{heading}{inserted}{history}")
+}
+
 struct NotebookSwitch {
     signal: std::path::PathBuf,
     step: usize,
@@ -2481,7 +2501,7 @@ impl crate::LLMEngine for PageFirstModel {
                     let saved = if display.edited {
                         "My new page text".to_owned()
                     } else {
-                        format!("{}{}", display.previous, writes[0])
+                        scene_with_exchange(&display.previous, &writes[0])
                     };
                     display.scene.borrow_mut().push(saved);
                 }
@@ -2977,8 +2997,10 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         if saved == self.previous {
             return Ok(None);
         }
+        let (heading, history) = scene_edges(&self.previous);
         let added = saved
-            .strip_prefix(&self.previous)
+            .strip_prefix(heading)
+            .and_then(|body| body.strip_suffix(history))
             .context("fixture history changed")?;
         ensure!(
             expected.starts_with(added),
@@ -6198,17 +6220,7 @@ fn check_ordinary_submissions(
             );
         }
         let mut workflow = service.into_workflow();
-        let displayed_page = || -> Result<String> {
-            let typed = written.borrow().concat();
-            if !reuse {
-                return Ok(typed);
-            }
-            let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
-            let history = previous
-                .strip_prefix(&heading)
-                .context("missing prior heading")?;
-            Ok(format!("{heading}{typed}{history}"))
-        };
+        let displayed_page = || scene_with_exchange(previous, &written.borrow().concat());
         if notice_readback {
             use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
@@ -6226,7 +6238,7 @@ fn check_ordinary_submissions(
                 .native_reply_identity()
                 .context("no retained Reader session")?;
             let title = crate::conversation_layout::CONVERSATION_TITLE;
-            let saved = displayed_page()?;
+            let saved = displayed_page();
             let body = saved
                 .strip_prefix(&format!("{title}\n"))
                 .context("no saved Buddy title")?;
@@ -6374,9 +6386,7 @@ fn check_ordinary_submissions(
                     SavedReadback::Exact
                     | SavedReadback::StalePending
                     | SavedReadback::PriorSession => {
-                        scene
-                            .borrow_mut()
-                            .push(format!("{previous}{}", written.borrow().concat()));
+                        scene.borrow_mut().push(displayed_page());
                     }
                     SavedReadback::WithUnsentDraft { .. } => {
                         let save = workflow
@@ -6391,7 +6401,7 @@ fn check_ordinary_submissions(
                                 .context("Submit was unavailable before save")?,
                         );
                         assert!(save.early_subscription().is_none());
-                        let complete = displayed_page()?;
+                        let complete = displayed_page();
                         let heading =
                             format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
                         let body = complete
@@ -6425,11 +6435,7 @@ fn check_ordinary_submissions(
                     }
                     SavedReadback::Edited => {
                         let saved = if reuse {
-                            format!(
-                                "{}{}",
-                                previous.replace("Earlier answer", "Changed"),
-                                written.borrow().concat()
-                            )
+                            displayed_page().replace("Earlier answer", "Changed")
                         } else {
                             written.borrow().concat().replace("Four.", "Five.")
                         };
@@ -6437,9 +6443,10 @@ fn check_ordinary_submissions(
                     }
                     SavedReadback::Missing => {} // Only the earlier question was saved.
                     SavedReadback::ReplyOnly => {
-                        scene
-                            .borrow_mut()
-                            .push(format!("{previous}{}", written.borrow().last().unwrap()));
+                        scene.borrow_mut().push(scene_with_exchange(
+                            previous,
+                            written.borrow().last().unwrap(),
+                        ));
                     }
                     SavedReadback::DuringRender
                     | SavedReadback::DuringRenderThenCleanup
@@ -6466,7 +6473,11 @@ fn check_ordinary_submissions(
                 workflow.finish_request()?;
             }
             if upgraded_binding == Some(UpgradeEdit::BeforeBaseline) {
-                assert!(scene.borrow().last().unwrap().starts_with(previous));
+                assert!(scene
+                    .borrow()
+                    .last()
+                    .unwrap()
+                    .ends_with(scene_edges(previous).1));
                 assert_eq!(Some(conversation), existing_conversation);
                 assert!(ledger.inspect(conversation, false)?.iter().any(|record| {
                     matches!(record, Record::Turn(turn) if turn.text.as_deref() == Some("Four.")
@@ -6560,7 +6571,7 @@ fn check_ordinary_submissions(
                     format!("{}\n", crate::conversation_layout::CONVERSATION_TITLE)
                 );
                 assert!(binding.after.starts_with('\n'));
-                let displayed = displayed_page()?;
+                let displayed = displayed_page();
                 assert_eq!(binding.before + &binding.after, displayed);
                 assert_eq!(resumed.observation(), &visit);
                 assert_eq!(
