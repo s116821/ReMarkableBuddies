@@ -20,11 +20,26 @@ pub fn observe_owner(
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<BrokerOwner>> {
     native_bus::with_bus(deadline, progress, |bus, progress| {
+        // Recovery has no enclosing session checks. Keep both checks inside
+        // with_bus so a refusal discards the connection.
         owner_with(
             deadline,
             progress,
             |method, argument, deadline, progress| bus.broker(method, argument, deadline, progress),
         )
+    })
+}
+
+// The runtime checks the whole session on both sides of this sample. Only
+// connection setup and waits need progress callbacks inside that bracket.
+pub(in crate::workflow) fn sample_in_session(
+    deadline: Instant,
+    progress: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<BrokerOwner>> {
+    native_bus::with_bus(deadline, progress, |bus, progress| {
+        sample_owner(deadline, |method, argument| {
+            bus.broker(method, argument, deadline, progress)
+        })
     })
 }
 
@@ -38,26 +53,28 @@ fn owner_with(
         &mut dyn FnMut() -> Result<()>,
     ) -> Result<zbus::Message>,
 ) -> Result<Option<BrokerOwner>> {
-    // Check progress around the sample and during pending reads. Every
-    // reply is checked against the same caller deadline.
-    let before =
-        || crate::workflow::resident_request::before(deadline, "companion broker deadline expired");
-    before()?;
+    crate::workflow::resident_request::before(deadline, "companion broker deadline expired")?;
     progress()?;
-    let owner = sample_owner(|method, argument| {
-        before()?;
-        let reply = call(method, argument, deadline, progress)?;
-        before()?;
-        Ok(reply)
+    let owner = sample_owner(deadline, |method, argument| {
+        call(method, argument, deadline, progress)
     })?;
     progress()?;
-    before()?;
+    crate::workflow::resident_request::before(deadline, "companion broker deadline expired")?;
     Ok(owner)
 }
 
 fn sample_owner(
-    mut query: impl FnMut(&str, Option<&str>) -> Result<zbus::Message>,
+    deadline: Instant,
+    mut call: impl FnMut(&str, Option<&str>) -> Result<zbus::Message>,
 ) -> Result<Option<BrokerOwner>> {
+    let before =
+        || crate::workflow::resident_request::before(deadline, "companion broker deadline expired");
+    let mut query = |method: &str, argument: Option<&str>| -> Result<zbus::Message> {
+        before()?;
+        let reply = call(method, argument)?;
+        before()?;
+        Ok(reply)
+    };
     let present = query("NameHasOwner", Some(NAME))?
         .body()
         .deserialize::<bool>()
@@ -312,7 +329,7 @@ pub(crate) fn fixture_observe_owner(
     deadline: Instant,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<BrokerOwner>> {
-    owner_with(deadline, progress, |method, argument, _, progress| {
+    sample_owner(deadline, |method, argument| {
         let polls = PROBE.with(|v| {
             let (polls, count) = v.get();
             v.set((polls, count + 1));

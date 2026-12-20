@@ -34,7 +34,9 @@ fn editor_broker_polls_do_not_repeat_full_session_checks() {
         );
         assert_eq!(sessions, 2);
         assert_eq!(broker::fixture_queries(), 6);
-        assert!(progress >= 6 * polls);
+        // Each of six queries polls while waiting and twice around fixture I/O.
+        // The two session checks already bracket the entire sample.
+        assert_eq!(progress, 6 * (polls + 2));
         if polls == 1 {
             assert_eq!(result.unwrap().unwrap().pid, 1234);
         } else {
