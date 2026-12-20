@@ -6182,7 +6182,8 @@ fn check_ordinary_submissions(
             let body = saved
                 .strip_prefix(&format!("{title}\n"))
                 .context("no saved Buddy title")?;
-            let native_text = format!("{title}\n{UNSENT_READER_DRAFT}{body}");
+            let draft = "I meant 24/6\n\n";
+            let native_text = format!("{title}\n{draft}{body}");
             let bytes = staged_question_scene(&native_text);
             scene
                 .as_ref()
@@ -6213,11 +6214,40 @@ fn check_ordinary_submissions(
             let binding = armed.subscription()?;
             assert_eq!(binding.before + &binding.after, saved);
             assert_eq!(
-                armed.saved_draft(&scene)?,
-                Some((visit, UNSENT_READER_DRAFT.to_owned()))
+                armed.clone().saved_draft(&scene)?,
+                Some((visit.clone(), draft.to_owned()))
             );
             assert_eq!(written.borrow().len(), write_count);
             assert_eq!(ledger.inspect(conversation, false)?, records);
+            if !reuse {
+                let capture = records
+                    .iter()
+                    .find_map(|record| match record {
+                        Record::ResidentCapture(capture) if capture.before.page == page => {
+                            Some(capture)
+                        }
+                        _ => None,
+                    })
+                    .context("missing original page after an unreadable selection")?;
+                let mut images = Vec::new();
+                for bytes in ledger.stored_resident_images(capture.id)?.images {
+                    let encoded = STANDARD.encode(bytes);
+                    if !images.contains(&encoded) {
+                        images.push(encoded);
+                    }
+                }
+                assert!(!images.is_empty());
+                let submitted = armed.retain_live(&ledger, ConversationId::new_v4(), draft)?;
+                super::installed_reader_memory::check_submitted_reader(
+                    &ledger,
+                    &config,
+                    submitted,
+                    visit,
+                    None,
+                    Some(&images),
+                    None,
+                )?;
+            }
         }
         if let (Some(scene), Some(readback)) =
             (scene, saved_readback.filter(|_| !switch_page && !refuse))
@@ -6585,7 +6615,7 @@ fn check_ordinary_submissions(
                     &config,
                     submitted,
                     after,
-                    (QUESTION, Some(("Four.", "completed"))),
+                    Some((QUESTION, Some(("Four.", "completed")))),
                     None,
                     None,
                 )?;
@@ -7094,7 +7124,7 @@ fn check_explicit_question_correction(
         &config,
         submitted,
         visit,
-        (QUESTION, Some(("Four.", "completed"))),
+        Some((QUESTION, Some(("Four.", "completed")))),
         None,
         Some(question.id),
     )
