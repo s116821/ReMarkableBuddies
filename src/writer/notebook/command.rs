@@ -686,28 +686,29 @@ fn prepare_inner(
             )
         })
         .transpose()?;
-    let freeze = if submitted.is_some() {
-        FrozenNotebookPayloads::new_with_bound_history
-    } else {
-        FrozenNotebookPayloads::new_with_memory
+    let payload_context = PayloadContext {
+        operation: request.operation(),
+        request: text,
+        personalization: preference,
+        history: &context.turns,
+        history_range: range,
+        prior: prior
+            .as_ref()
+            .map(|(turn, revision, _)| (turn, revision.clone())),
+        max_model_calls: calls,
     };
-    let payloads = freeze(
-        &source,
-        &archive,
-        PayloadContext {
-            operation: request.operation(),
-            request: text,
-            personalization: preference,
-            history: &context.turns,
-            history_range: range,
-            prior: prior
-                .as_ref()
-                .map(|(turn, revision, _)| (turn, revision.clone())),
-            max_model_calls: calls,
-        },
-        images,
-        memory,
-    )?;
+    let payloads = if submitted.is_some() {
+        FrozenNotebookPayloads::new_with_bound_history(
+            &source,
+            &archive,
+            payload_context,
+            images,
+            memory,
+            &context.handwritten,
+        )?
+    } else {
+        FrozenNotebookPayloads::new_with_memory(&source, &archive, payload_context, images, memory)?
+    };
     let mut guards = Vec::new();
     for turn in &context.turns {
         let envelope = ledger

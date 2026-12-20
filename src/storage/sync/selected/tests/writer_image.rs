@@ -1575,6 +1575,7 @@ fn check_installed_selected_native_writer_save(
         anyhow::bail!("expected the original Writer capture");
     };
     assert_eq!(capture.turn, writer::stage(draft.exchange, "user"));
+    assert_eq!(prepared.context.handwritten, BTreeSet::from([capture.turn]));
     assert_eq!(capture.before.document, receipt.source.document);
     assert_eq!(capture.before.page, receipt.source.page);
     assert!(!prepared.images.attachments.is_empty());
@@ -4737,6 +4738,20 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
             })
             .collect::<Vec<_>>();
         assert_eq!(users, expected_users);
+        let turns: Vec<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                Record::Turn(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            crate::conversation::receiving::handwritten_inputs(&turns, &records),
+            expected_users
+                .iter()
+                .filter_map(|(id, _, _, request, _)| request.map(|_| *id))
+                .collect::<BTreeSet<_>>()
+        );
         let assistants = records
             .iter()
             .filter_map(|record| match record {

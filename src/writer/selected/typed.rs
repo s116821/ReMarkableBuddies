@@ -69,6 +69,7 @@ pub(crate) fn run_typed<E: LLMEngine>(
     let history = request.context.history();
     let editor = Input {
         history,
+        handwritten: &request.context.handwritten,
         images: &request.images,
         deadline: policy.deadline(),
         check_progress: &|token| policy.check_progress(writer, token),
@@ -166,6 +167,7 @@ pub(crate) fn run_typed<E: LLMEngine>(
 #[derive(Clone, Copy)]
 pub(super) struct Input<'a> {
     pub(super) history: &'a [Turn],
+    pub(super) handwritten: &'a std::collections::BTreeSet<Uuid>,
     pub(super) images: &'a Images,
     deadline: Instant,
     pub(super) check_progress: &'a dyn Fn(&SelectionToken) -> Result<()>,

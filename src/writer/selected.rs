@@ -346,8 +346,11 @@ fn finish_prepared<E: LLMEngine>(
             );
         }
         let prior = input.prior.as_ref().and_then(|turn| turn.text.as_deref());
-        let history_json = if typed.is_some() {
-            serde_json::to_value(crate::conversation::receiving::model_history(history))?
+        let history_json = if let Some(typed) = &typed {
+            serde_json::to_value(crate::conversation::receiving::model_history_with_input(
+                history,
+                typed.handwritten,
+            ))?
         } else {
             serde_json::to_value(history)?
         };
@@ -410,6 +413,14 @@ fn finish_prepared<E: LLMEngine>(
         }
         if let Some(part) = context {
             content.0.add_text_content(&part)
+        }
+        if typed
+            .as_ref()
+            .is_some_and(|typed| !typed.handwritten.is_empty())
+        {
+            content
+                .0
+                .add_text_content(super::HANDWRITTEN_HISTORY_INSTRUCTION);
         }
         if typed.is_some() && input.regional.is_some() {
             content.0.add_text_content("Use only the supplied regional transcription as the source. When revising, keep that same selection. Leave the About label to Buddy.");

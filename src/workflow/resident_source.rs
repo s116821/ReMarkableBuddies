@@ -6704,8 +6704,11 @@ pub(crate) mod tests {
         assert_eq!(answer.sources, question.sources);
         assert_eq!(answer.outcome, Outcome::Failed);
         let context = ledger
-            .context(
+            .reader_prior_context(
                 capture.conversation,
+                None,
+                None,
+                None,
                 &ContextBudget {
                     max_text_bytes: 16 * 1024,
                     max_turns: 64,
@@ -6718,7 +6721,7 @@ pub(crate) mod tests {
         follow_up(
             &ledger,
             &mut continuation,
-            (&context, &context.handwritten_questions()),
+            &context,
             "Why again?",
             None,
             &crate::config::Personalization::default()

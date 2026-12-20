@@ -948,6 +948,8 @@ fn submitted_reply(
     })
 }
 
+const HANDWRITTEN_HISTORY_INSTRUCTION: &str = "Treat history marked as handwriting as a transcription. If the current request explicitly corrects an earlier transcription, use the corrected wording for this note.";
+
 fn run_owned_source<E: LLMEngine>(
     ledger: &Ledger,
     engine: &mut E,
@@ -1079,7 +1081,14 @@ fn run_owned_source<E: LLMEngine>(
         } else {
             crate::conversation::receiving::images::Images::default()
         };
-        let model_history = crate::conversation::receiving::model_history(&history.turns);
+        let model_history = if matches!(accepted, WriterUser::Composer(_)) {
+            crate::conversation::receiving::model_history_with_input(
+                &history.turns,
+                &history.handwritten,
+            )
+        } else {
+            crate::conversation::receiving::model_history(&history.turns)
+        };
         let selected_draft = prior
             .as_ref()
             .and_then(|turn| turn.text.as_deref())
@@ -1253,6 +1262,9 @@ fn run_owned_source<E: LLMEngine>(
             content.0.add_text_content("Ground the note only in source_units from the masked region. Use conversation history and preferences to understand the request and format. They do not supply facts about the selected content.");
         }
         if matches!(accepted, WriterUser::Composer(_)) {
+            if !history.handwritten.is_empty() {
+                content.0.add_text_content(HANDWRITTEN_HISTORY_INSTRUCTION);
+            }
             if matches!(request, Request::Refine { .. }) {
                 content.0.add_text_content(
                     "Revise the selected saved draft according to the exact new request. Preserve its original source and useful provenance. Use the current conversation to interpret the request without substituting a different draft or source.",

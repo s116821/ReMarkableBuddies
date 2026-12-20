@@ -178,7 +178,7 @@ pub(crate) enum FollowupAnswer {
 pub(crate) fn follow_up(
     ledger: &crate::conversation::Ledger,
     engine: &mut dyn LLMEngine,
-    (context, handwritten): (&crate::conversation::ContextView, &BTreeSet<Uuid>),
+    context: &crate::conversation::ContextView,
     request: &str,
     bound_page: Option<&crate::conversation::ContextView>,
     preference: &crate::config::PersonalizationSnapshot,
@@ -192,7 +192,13 @@ pub(crate) fn follow_up(
 ) -> Result<FollowupAnswer> {
     let source_view = bound_page.unwrap_or(context);
     let images = super::images::resolve(ledger, source_view)?;
-    let payload = followup_payload(&context.turns, handwritten, source_view, request, &images)?;
+    let payload = followup_payload(
+        &context.turns,
+        &context.handwritten,
+        source_view,
+        request,
+        &images,
+    )?;
     progress()?;
     let snapshot = memory
         .map(|(provider, document, now)| {
@@ -225,12 +231,7 @@ pub(crate) fn followup_payload(
     images: &super::images::Images,
 ) -> Result<String> {
     // A single attached image can accompany several handwritten questions.
-    let mut turns = super::model_history(history);
-    for (turn, entry) in history.iter().zip(&mut turns) {
-        if handwritten.contains(&turn.id) {
-            entry.input = Some("handwriting");
-        }
-    }
+    let turns = super::model_history_with_input(history, handwritten);
     let mut payload = serde_json::json!({
         "request":request,
         "history":turns,

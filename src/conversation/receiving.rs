@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     io::{self, Write},
 };
@@ -56,6 +56,13 @@ fn serialize_model_outcome<S: serde::Serializer>(
 }
 
 pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
+    model_history_with_input(turns, &BTreeSet::new())
+}
+
+pub(crate) fn model_history_with_input<'a>(
+    turns: &'a [Turn],
+    handwritten: &BTreeSet<Uuid>,
+) -> Vec<ModelHistoryTurn<'a>> {
     turns
         .iter()
         .map(|turn| ModelHistoryTurn {
@@ -67,7 +74,7 @@ pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
             mode: &turn.mode,
             outcome: &turn.outcome,
             text: turn.text.as_deref(),
-            input: None,
+            input: handwritten.contains(&turn.id).then_some("handwriting"),
             sources: &turn.sources,
             correction_of: turn.correction_of,
             created_ms: turn.created_ms,
@@ -230,20 +237,111 @@ pub struct FrozenRequestContext {
     tokens: usize,
 }
 
-impl ContextView {
-    pub(crate) fn handwritten_questions(&self) -> BTreeSet<Uuid> {
-        handwritten_questions(&self.turns, self.resident_captures.iter())
+/// Derive origins from the already admitted snapshot, independently of the
+/// images selected for this particular model call.
+pub(crate) fn handwritten_inputs(turns: &[Turn], records: &[Record]) -> BTreeSet<Uuid> {
+    let mut sources = BTreeMap::new();
+    let mut prepared = BTreeMap::new();
+    for record in records {
+        let id = match record {
+            Record::Turn(t)
+                if t.role == Role::User
+                    && t.mode == Mode::Writer
+                    && t.outcome == Outcome::Prepared
+                    && t.text.is_none() =>
+            {
+                prepared.insert(t.id, t);
+                continue;
+            }
+            Record::ResidentCapture(c) => c.id,
+            Record::Source(s) => s.id,
+            Record::NormalizedText(s) => s.id,
+            Record::ArchivedNormalizedSource(s) => s.id,
+            _ => continue,
+        };
+        sources.insert(id, record);
     }
+    let mut inputs = BTreeSet::new();
+    for turn in turns {
+        if turn.role != Role::User || turn.outcome != Outcome::Interpreted {
+            continue;
+        }
+        let Some(source) = turn.sources.first().and_then(|id| sources.get(id)).copied() else {
+            continue;
+        };
+        let owns_ink = match turn.mode {
+            Mode::Reader => {
+                matches!(source, Record::ResidentCapture(c) if c.owns_reader_question(turn))
+            }
+            Mode::Writer => handwritten_writer(turn, source, &sources, &prepared),
+        };
+        if owns_ink {
+            inputs.insert(turn.id);
+        }
+    }
+    inputs
 }
 
-pub(super) fn handwritten_questions<'a>(
-    turns: &[Turn],
-    captures: impl Iterator<Item = &'a super::ResidentCaptureHistory>,
-) -> BTreeSet<Uuid> {
-    captures
-        .filter(|capture| turns.iter().any(|turn| capture.owns_reader_question(turn)))
-        .map(|capture| capture.turn)
-        .collect()
+fn handwritten_writer(
+    turn: &Turn,
+    source: &Record,
+    sources: &BTreeMap<Uuid, &Record>,
+    prepared: &BTreeMap<Uuid, &Turn>,
+) -> bool {
+    let stage = |name| crate::writer::stage(turn.exchange, name);
+    let user = stage("user");
+    let owner = stage("source-capture");
+    if (turn.id != user && turn.id != owner)
+        || turn.text.as_deref().is_none_or(|s| s.trim().is_empty())
+        || turn.correction_of.is_some()
+    {
+        return false;
+    }
+
+    let capture = |record: &Record| match record {
+        Record::ResidentCapture(c) if c.conversation == turn.conversation => {
+            Some((c.id, c.turn, c.before.document))
+        }
+        Record::Source(s)
+            if s.conversation == turn.conversation
+                && s.purpose == "writer-saved-source"
+                && s.ordinal == 0
+                && s.parent.is_none()
+                && s.crop.is_none()
+                && s.observation.evidence_procedure == super::settlement::STOCK_READER_ORIGIN
+                && s.observation.capability_revision == super::settlement::STOCK_READER_ORIGIN =>
+        {
+            Some((s.id, s.turn, s.observation.document))
+        }
+        _ => None,
+    };
+    let ordinary = stage("source-evidence");
+    if let Some((id, original, _)) = capture(source) {
+        return original == turn.id
+            && (id == ordinary || (original == user && id == stage("fresh-capture")));
+    }
+
+    // Ordinary page and notebook drafts store the capture on a separate
+    // preparation turn. The interpreted request owns the normalized source.
+    if turn.id != user || turn.sources.len() != 1 {
+        return false;
+    }
+    let document = match source {
+        Record::NormalizedText(s) if s.turn == user && s.conversation == turn.conversation => {
+            s.document.document
+        }
+        Record::ArchivedNormalizedSource(s)
+            if s.turn == user && s.conversation == turn.conversation =>
+        {
+            s.document
+        }
+        _ => return false,
+    };
+    prepared.get(&owner).is_some_and(|t| {
+        t.exchange == turn.exchange
+            && t.conversation == turn.conversation
+            && t.sources == [ordinary]
+    }) && sources.get(&ordinary).copied().and_then(capture) == Some((ordinary, owner, document))
 }
 
 impl fmt::Debug for FrozenRequestContext {
@@ -1222,7 +1320,7 @@ impl Ledger {
         // into the frame and discarding the independent media view.
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let handwritten = binding
-            .map(|_| view.handwritten_questions())
+            .map(|_| std::mem::take(&mut view.handwritten))
             .unwrap_or_default();
         let mut frame = Frame {
             schema: 1,

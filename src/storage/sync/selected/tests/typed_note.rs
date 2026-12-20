@@ -149,9 +149,12 @@ impl LLMEngine for NoteModel {
             }
             assert_eq!(part["request"], if index < 2 { GENERATE } else { REVISE });
             assert_eq!(part["history"][0]["text"], "24 / 6");
+            assert_eq!(part["history"][0]["input"], "handwriting");
+            assert!(part["history"][1].get("input").is_none());
             assert_eq!(part["history"][1]["text"], "About: arithmetic\n4");
             if index >= 2 {
                 assert_eq!(part["history"][2]["text"], GENERATE);
+                assert!(part["history"][2].get("input").is_none());
                 assert_eq!(part["history"][3]["text"], DRAFT);
             }
             if index == 3 {
