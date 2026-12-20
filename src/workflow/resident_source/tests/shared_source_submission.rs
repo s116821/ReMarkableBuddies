@@ -3011,7 +3011,13 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
             &mut baseline,
             self.previous.chars().count() + expected.chars().count(),
         )?;
-        if baseline.text().strip_prefix(&self.previous) != Some(expected) {
+        let added = if self.previous.is_empty() {
+            baseline.text()
+        } else {
+            let prior = native_text::read(&staged_question_scene(&self.previous))?;
+            TopInsertion::Exchange.read(&prior, &baseline)?
+        };
+        if added != expected {
             return Ok(None);
         }
         let mut observation = self.observation(saved, INSTALLED_SUBMITTED_READBACK);
@@ -6151,8 +6157,15 @@ fn check_ordinary_submissions(
             let current = owner
                 .native_reply_identity()
                 .context("no retained Reader session")?;
-            let saved = format!("{previous}{}", written.borrow().concat());
             let title = crate::conversation_layout::CONVERSATION_TITLE;
+            let mut saved = written.borrow().concat();
+            if reuse {
+                let heading = format!("{title}\n\n");
+                let history = previous
+                    .strip_prefix(&heading)
+                    .context("missing prior heading")?;
+                saved = format!("{heading}{saved}{history}");
+            }
             let body = saved
                 .strip_prefix(&format!("{title}\n"))
                 .context("no saved Buddy title")?;
