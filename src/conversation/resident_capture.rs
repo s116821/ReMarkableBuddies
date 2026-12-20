@@ -385,6 +385,18 @@ impl ResidentImageProof {
 }
 
 impl ResidentCaptureHistory {
+    /// A typed follow-up can reuse this image without owning the handwriting.
+    pub(crate) fn owns_reader_question(&self, turn: &Turn) -> bool {
+        turn.id == self.turn
+            && turn.conversation == self.conversation
+            && turn.role == Role::User
+            && turn.mode == Mode::Reader
+            && turn.outcome == Outcome::Interpreted
+            && turn.sources.as_slice() == [self.id]
+            && turn.id != crate::writer::stage(turn.exchange, "composer-user")
+            && turn.text.as_deref().is_some_and(|s| !s.trim().is_empty())
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             matches!(

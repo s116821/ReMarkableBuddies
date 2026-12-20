@@ -635,7 +635,15 @@ pub(super) fn check_typed_reader_on_bound_page(
             completion: None,
         },
     )?;
-    check_submitted_reader(ledger, config, submission, visit, prior, original_images)
+    check_submitted_reader(
+        ledger,
+        config,
+        submission,
+        visit,
+        prior,
+        original_images,
+        None,
+    )
 }
 
 pub(super) fn check_submitted_reader(
@@ -645,6 +653,7 @@ pub(super) fn check_submitted_reader(
     visit: crate::conversation::SourceObservation,
     prior: (&str, Option<(&str, &str)>),
     original_images: Option<&[String]>,
+    corrected_turn: Option<ConversationId>,
 ) -> Result<()> {
     use crate::conversation::Role;
     let conversation = submission.turn().conversation;
@@ -708,6 +717,17 @@ pub(super) fn check_submitted_reader(
             .context("Expected prior Reader history")?;
         assert!(history.iter().all(|turn| turn["id"] != json!(user)));
         assert!(history.iter().any(|turn| turn["text"] == prior.0));
+        if let Some(expected) = corrected_turn {
+            let mut tagged = history.iter().filter(|turn| turn["input"] == "handwriting");
+            let origin = tagged
+                .next()
+                .context("Missing corrected handwritten turn")?;
+            assert_eq!(origin["id"], json!(expected));
+            assert!(tagged.next().is_none());
+        }
+        if let Some(original_images) = original_images {
+            assert_eq!(images, original_images);
+        }
         if let Some((answer, expected_outcome)) = prior.1 {
             let replies: Vec<_> = history
                 .iter()
@@ -723,9 +743,6 @@ pub(super) fn check_submitted_reader(
         }
         assert_eq!(frame["archived_sources"], json!([]));
         assert_eq!(frame["normalized_text"], json!([]));
-        if let Some(original_images) = original_images {
-            assert_eq!(images, original_images);
-        }
     }
 
     Ok(())
