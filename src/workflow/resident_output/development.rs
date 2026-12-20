@@ -1896,6 +1896,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
                     .context(StockSwipeBeforeDispatch));
             }
         }
+        let facts = source.facts;
         let selected = crate::device::stock_notebook::append(
             input,
             source,
@@ -1909,10 +1910,9 @@ impl ResidentOutputBackend for NativeOutputBackend {
                     LogicalDirection::Next,
                     end,
                     Some(claim),
-                    &mut || {
-                        observation.progress()?;
-                        self.pin.current()
-                    },
+                    facts,
+                    observation,
+                    || self.pin.current(),
                 )
             },
         )?;
@@ -1932,7 +1932,7 @@ impl ResidentOutputBackend for NativeOutputBackend {
         direction: LogicalDirection,
         runtime: &RuntimeIdentity,
         end: Instant,
-        pulse: &mut dyn FnMut() -> Result<()>,
+        observation: &mut dyn StockNotebookObservation,
     ) -> Result<RequestInput> {
         ensure!(
             matches!(self.pin.as_ref(), OutputPin::Installed(_))
@@ -1951,10 +1951,15 @@ impl ResidentOutputBackend for NativeOutputBackend {
                     .context(StockSwipeBeforeDispatch),
             );
         }
-        crate::device::stock_notebook::swipe(&mut input, direction, end, None, &mut || {
-            pulse()?;
-            self.pin.current()
-        })?;
+        crate::device::stock_notebook::swipe(
+            &mut input,
+            direction,
+            end,
+            None,
+            source,
+            observation,
+            || self.pin.current(),
+        )?;
         Ok(input)
     }
 

@@ -773,7 +773,19 @@ impl Notebook {
                 "Bound page is not the immediate successor"
             );
             before_handoff(Uuid::new_v4())?;
-            stock_notebook::swipe(&mut input, LogicalDirection::Next, deadline, None, progress)?;
+            stock_notebook::swipe(
+                &mut input,
+                LogicalDirection::Next,
+                deadline,
+                None,
+                &source.facts,
+                &mut SavedObservation {
+                    notebook: self,
+                    session: &source.session,
+                    progress,
+                },
+                || Ok(()),
+            )?;
             stock_notebook::wait_for_adjacent_selection(
                 &source.facts,
                 &adjacent,
@@ -815,7 +827,9 @@ impl Notebook {
                         LogicalDirection::Next,
                         deadline,
                         Some(claim),
-                        &mut || observation.progress(),
+                        &source.facts,
+                        observation,
+                        || Ok(()),
                     )
                 },
             )?;

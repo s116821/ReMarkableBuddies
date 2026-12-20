@@ -171,6 +171,7 @@ impl RequestInput {
                 ensure!(next_quiet, "New resident input observer not quiet");
                 progress()?;
                 if gesture == ResidentGesture::Reader {
+                    next.follow_reader(corner.clone());
                     log::info!("Reader corner hold released");
                 }
                 return Ok(ReleasedReaderInput {
@@ -214,6 +215,7 @@ impl RequestInput {
             self.lost = true;
         })?;
         self.require_quiet()?;
+        next.continue_request(&self.observer);
         let events = match next.poll_request() {
             Ok(events) => events,
             Err(error) => {
@@ -311,23 +313,40 @@ impl RequestInput {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) fn wait_for_swipe_release(
+        &mut self,
+        end: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        // Only a physical swipe needs an empty touch device. Native insertion
+        // and model work can continue with a repeat down.
+        self.require_quiet()?;
+        if !self.observer.reader_repeat_down() {
+            return Ok(false);
+        }
+        loop {
+            progress()?;
+            let remaining = end
+                .checked_duration_since(Instant::now())
+                .ok_or_else(|| anyhow::anyhow!("Reader touch still held at swipe deadline"))?;
+            self.observer
+                .wait_for_input(remaining.min(INPUT_POLL_INTERVAL))?;
+            self.require_quiet()?;
+            if !self.observer.reader_repeat_down() {
+                return Ok(true);
+            }
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn with_owned_swipe(
         &mut self,
         writer: super::input_observer::DescriptorIdentity,
         points: &[(i32, i32)],
         tracking: i32,
-        first_swipe: bool,
         effect: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         use super::stock_notebook::StockSwipeBeforeDispatch;
-
-        self.require_quiet().map_err(|error| {
-            if first_swipe && !self.lost {
-                error.context(StockSwipeBeforeDispatch)
-            } else {
-                error
-            }
-        })?;
 
         let result = (|| {
             let &start = points
@@ -377,6 +396,7 @@ impl RequestInput {
             }
             let mut fresh = create()?;
             self.poll()?;
+            fresh.continue_request(&self.observer);
             let events = fresh.poll_request()?;
             self.observe_activity(&events, fresh.nonquiet_touch_frame());
             self.observer = fresh;
@@ -415,6 +435,92 @@ mod tests {
 
     fn quiet() -> Result<Vec<Interaction>> {
         Ok(vec![])
+    }
+
+    fn released_reader_guard() -> RequestInput {
+        let mut prior = InputObserver::replay_corner_release(Duration::from_secs(2), vec![]);
+        let released = RequestInput::wait_released_with(
+            &mut prior,
+            TriggerCorner::LowerRight,
+            false,
+            &mut || Ok(()),
+            || Ok(InputObserver::replay_request(vec![])),
+            || panic!("completed hold did not release the Reader request"),
+        )
+        .unwrap();
+        assert_eq!(released.gesture, ResidentGesture::Reader);
+        released.input
+    }
+
+    fn corner_down(slot: i32, tracking: i32) -> Vec<(u16, u16, i32)> {
+        vec![
+            (3, 47, slot),
+            (3, 57, tracking),
+            (3, 53, 1390),
+            (3, 54, 15),
+            (1, 330, 1),
+            (0, 0, 0),
+        ]
+    }
+
+    const CORNER_UP: [(u16, u16, i32); 3] = [(3, 57, -1), (1, 330, 0), (0, 0, 0)];
+
+    #[test]
+    fn released_reader_ignores_short_and_held_corner_repeats() {
+        let mut guard = released_reader_guard();
+        for tracking in [8, 9] {
+            let mut tap = corner_down(0, tracking);
+            tap.extend(CORNER_UP);
+            guard.observer.queue_request(true, tap);
+            assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
+            assert!(guard.observer.quiescent());
+        }
+
+        guard.observer.queue_request(true, corner_down(0, 10));
+        assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
+        assert!(!guard.observer.quiescent());
+        guard
+            .observer
+            .queue_request(true, vec![(3, 53, 1380), (0, 0, 0)]);
+        assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
+        assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
+        guard.observer.queue_request(true, CORNER_UP.to_vec());
+        assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
+        assert!(guard.observer.quiescent());
+        assert_eq!(guard.first_interruption, None);
+    }
+
+    #[test]
+    fn released_reader_still_refuses_other_input_during_corner_repeats() {
+        let mut excursion = vec![(3, 53, 80), (0, 0, 0), (3, 53, 1390), (0, 0, 0)];
+        excursion.extend(CORNER_UP);
+        for (case, touch, events) in [
+            ("outside and back in one poll", true, excursion),
+            ("second contact", true, corner_down(1, 9)),
+            (
+                "replacement without lift",
+                true,
+                vec![(3, 57, 9), (0, 0, 0)],
+            ),
+            ("partial frame", true, vec![(3, 53, 1380)]),
+            ("key", false, vec![(1, 28, 1), (0, 0, 0)]),
+            ("pen", false, vec![(1, 320, 1), (3, 24, 20), (0, 0, 0)]),
+        ] {
+            let mut guard = released_reader_guard();
+            guard.observer.queue_request(true, corner_down(0, 8));
+            assert_eq!(guard.poll().unwrap(), InputProgress::Quiet, "{case}");
+            guard.observer.queue_request(touch, events);
+            assert_eq!(guard.poll().unwrap(), InputProgress::Canceled, "{case}");
+            assert_eq!(guard.poll().unwrap(), InputProgress::Canceled, "{case}");
+        }
+
+        let mut guard = released_reader_guard();
+        guard.observer.queue_request(true, corner_down(0, 8));
+        assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
+        guard.observer.queue_request(true, vec![(0, 3, 0)]);
+        assert!(guard.poll().is_err());
+        assert!(guard.poll().is_err());
+        assert_eq!(guard.first_interruption, Some(Interruption::InputLost));
     }
 
     #[test]

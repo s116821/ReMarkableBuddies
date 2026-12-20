@@ -195,7 +195,9 @@ pub struct InputObserver {
     gesture_clock: GestureClock,
     reader_release_second: Option<u64>,
     lost: bool,
-    initial_input: bool,
+    initial_key: bool,
+    initial_touch: bool,
+    reader_repeat: Option<ReaderRepeat>,
     owned_pen: Option<OwnedPen>,
     owned_touch: Option<OwnedTouch>,
     #[cfg(feature = "development-input-diagnostics")]
@@ -204,6 +206,31 @@ pub struct InputObserver {
     scripted_polls: Option<std::collections::VecDeque<Result<Vec<Interaction>>>>,
     #[cfg(test)]
     replay: Option<Replay>,
+}
+
+/// Only an already released Reader request can consume a second corner press.
+/// Check every complete frame, including a press and lift read in one batch.
+struct ReaderRepeat {
+    corner: TriggerCorner,
+    held: Option<(u8, i32)>,
+    down_hint: bool,
+}
+
+impl ReaderRepeat {
+    fn accepts(&mut self, contacts: &[Contact]) -> bool {
+        let down_hint = std::mem::take(&mut self.down_hint);
+        match contacts {
+            [] => {
+                self.held = None;
+                !down_hint
+            }
+            [finger] if self.corner.contains(finger.x, finger.y) => {
+                let id = (finger.slot, finger.tracking);
+                *self.held.get_or_insert(id) == id
+            }
+            _ => false,
+        }
+    }
 }
 
 // Replace only OS reads for Linux regression tests. Raw event decoding,
@@ -225,6 +252,9 @@ impl InputObserver {
     /// After a successful request poll, report whether a touch frame is pending
     /// and whether the last complete frame contains a contact.
     pub(super) fn nonquiet_touch_frame(&self) -> Option<(bool, bool)> {
+        if self.reader_repeat_down() && self.frames.ready_for_timer() {
+            return None;
+        }
         (!self.quiescent()).then(|| {
             (
                 !self.frames.ready_for_timer(),
@@ -237,12 +267,53 @@ impl InputObserver {
 
     fn quiescent_state(&self) -> bool {
         !self.lost
-            && !self.initial_input
+            && !self.initial_key
+            && !self.initial_touch
             && self.frames.ready_for_timer()
             && self
                 .frames
                 .contacts()
                 .is_some_and(|contacts| contacts.is_empty())
+    }
+
+    pub(super) fn follow_reader(&mut self, corner: TriggerCorner) {
+        self.reader_repeat = Some(ReaderRepeat {
+            corner,
+            held: None,
+            down_hint: false,
+        });
+    }
+
+    pub(super) fn continue_request(&mut self, previous: &Self) {
+        self.reader_repeat = previous.reader_repeat.as_ref().map(|repeat| ReaderRepeat {
+            corner: repeat.corner.clone(),
+            held: if self.initial_touch {
+                repeat.held
+            } else {
+                None
+            },
+            down_hint: false,
+        });
+    }
+
+    pub(super) fn reader_repeat_down(&self) -> bool {
+        self.reader_repeat
+            .as_ref()
+            .is_some_and(|r| r.held.is_some())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn wait_for_input(&self, timeout: Duration) -> Result<()> {
+        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+        let mut fds = self
+            .sources
+            .iter()
+            .map(|source| PollFd::new(source.device.as_fd(), PollFlags::POLLIN))
+            .collect::<Vec<_>>();
+        match poll(&mut fds, PollTimeout::try_from(timeout)?) {
+            Ok(_) | Err(nix::errno::Errno::EINTR) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn new(corner: TriggerCorner, owned_sysfs: Option<&Path>) -> Result<Self> {
@@ -264,7 +335,8 @@ impl InputObserver {
         let owned = owned_sysfs.map(fs::canonicalize).transpose()?;
         let mut sources = Vec::new();
         let mut frames = None;
-        let mut initial_input = false;
+        let mut initial_key = false;
+        let mut initial_touch = false;
         let mut gesture_clock = GestureClock::Unavailable;
         for (path, identity) in &inventory_before {
             if owned.as_ref() == Some(&identity.sysfs) {
@@ -287,10 +359,10 @@ impl InputObserver {
             let device = RawDevice::from_fd(file.into())?;
             if touch {
                 let state = seed(&device)?;
-                initial_input |= !state.contacts().context("Unknown touch state")?.is_empty();
+                initial_touch = !state.contacts().context("Unknown touch state")?.is_empty();
                 frames = Some(state);
             } else {
-                initial_input |= device.get_key_state()?.iter().next().is_some();
+                initial_key |= device.get_key_state()?.iter().next().is_some();
             }
             let opened = descriptor_identity(device.as_fd())?;
             ensure!(
@@ -317,7 +389,9 @@ impl InputObserver {
             gesture_clock,
             reader_release_second: None,
             lost: false,
-            initial_input,
+            initial_key,
+            initial_touch,
+            reader_repeat: None,
             owned_pen: None,
             owned_touch: None,
             #[cfg(feature = "development-input-diagnostics")]
@@ -476,10 +550,12 @@ impl InputObserver {
         resident_request: bool,
     ) -> Result<()> {
         let result = (|| {
-            ensure!(
-                self.poll_observer(resident_request)?.is_empty() && self.quiescent(),
-                "Input before owned touch window"
-            );
+            // RequestInput has already polled at the swipe boundary, where a
+            // repeat can still wait for release without losing the observer.
+            if !resident_request {
+                ensure!(self.poll()?.is_empty(), "Input before owned touch window");
+            }
+            ensure!(self.quiescent(), "Input before owned touch window");
             let indices: Vec<_> = self
                 .sources
                 .iter()
@@ -591,10 +667,29 @@ impl InputObserver {
         if let Some(polls) = self.scripted_polls.as_mut() {
             return polls.pop_front().expect("unexpected diagnostic poll");
         }
+        let mut output = Vec::new();
+        if std::mem::take(&mut self.initial_touch) {
+            let contacts = self
+                .frames
+                .contacts()
+                .context("Unknown initial touch state")?;
+            if self.reader_repeat.is_some() {
+                // The previous request observer covered this descriptor handoff.
+                self.reduce_frame(contacts, None, &mut output);
+            } else {
+                self.reducer
+                    .frame(&Self::transform(self.model, contacts), self.clock.elapsed());
+                // The snapshot does not tell us where this contact began.
+                self.reducer.discard_seeded_corner_hold();
+                output.push(self.reducer.cancel());
+            }
+        }
+        if std::mem::take(&mut self.initial_key) {
+            output.push(self.reducer.cancel());
+        }
         #[cfg(test)]
         if let Some(replay) = self.replay.as_mut() {
             let batches = std::mem::take(&mut replay.batches);
-            let mut output = Vec::new();
             for (touch, events) in batches {
                 self.feed_events(
                     touch,
@@ -607,17 +702,6 @@ impl InputObserver {
             return Ok(output);
         }
         ensure!(self.inventory == inventory()?, "Input device set changed");
-        let mut output = Vec::new();
-        if self.initial_input {
-            self.initial_input = false;
-            if let Some(contacts) = self.frames.contacts() {
-                self.reducer
-                    .frame(&Self::transform(self.model, contacts), self.clock.elapsed());
-                // The snapshot does not tell us where this contact began.
-                self.reducer.discard_seeded_corner_hold();
-            }
-            output.push(self.reducer.cancel());
-        }
         for index in 0..self.sources.len() {
             let source = &mut self.sources[index];
             let events: Vec<_> = match source.device.fetch_events() {
@@ -702,6 +786,11 @@ impl InputObserver {
             if kind == 1 && !matches!(code, 330 | 325 | 333 | 334 | 335 | 328) {
                 output.push(self.reducer.cancel());
             }
+            if kind == 1 && matches!(code, 330 | 325) && value != 0 {
+                if let Some(repeat) = &mut self.reader_repeat {
+                    repeat.down_hint = true;
+                }
+            }
             match self.frames.feed(kind, code, value) {
                 Observation::Pending => {}
                 Observation::Lost => anyhow::bail!("Lost native contact frame"),
@@ -717,9 +806,14 @@ impl InputObserver {
         second: Option<u64>,
         output: &mut Vec<Interaction>,
     ) {
-        let actions = self
-            .reducer
-            .frame(&Self::transform(self.model, contacts), self.clock.elapsed());
+        let contacts = Self::transform(self.model, contacts);
+        if let Some(repeat) = &mut self.reader_repeat {
+            if !repeat.accepts(&contacts) {
+                output.push(Interaction::Invalidated);
+            }
+            return;
+        }
+        let actions = self.reducer.frame(&contacts, self.clock.elapsed());
         if actions.contains(&Interaction::Reader) {
             self.reader_release_second = second;
         }
@@ -819,21 +913,25 @@ impl InputObserver {
             0,
         )
         .unwrap();
-        let contacts = observer.frames.contacts().unwrap();
-        observer.reducer.frame(
-            &Self::transform(observer.model, contacts),
-            observer.clock.elapsed(),
-        );
-        // This is the same initial-input cancellation used after the actual
-        // kernel slot snapshot in poll_inner; a seeded lift cannot authorize.
-        observer.reducer.cancel();
+        observer.initial_touch = true;
         observer
     }
+
+    #[cfg(test)]
+    pub(super) fn queue_request(
+        &mut self,
+        touch: bool,
+        events: Vec<super::owned_pen_window::Event>,
+    ) {
+        self.replay.as_mut().unwrap().batches.push((touch, events));
+    }
+
     #[cfg(test)]
     pub(super) fn replay_request(
         batches: Vec<(bool, Vec<super::owned_pen_window::Event>)>,
     ) -> Self {
         let mut observer = Self::scripted(vec![]);
+        observer.frames = ContactFrames::seeded(vec![Slot::default(); 2], 0).unwrap();
         observer.scripted_polls = None;
         observer.replay = Some(Replay {
             batches,
@@ -854,7 +952,9 @@ impl InputObserver {
             gesture_clock: GestureClock::Unavailable,
             reader_release_second: None,
             lost: false,
-            initial_input: false,
+            initial_key: false,
+            initial_touch: false,
+            reader_repeat: None,
             owned_pen: None,
             owned_touch: None,
             #[cfg(feature = "development-input-diagnostics")]
@@ -964,6 +1064,43 @@ impl super::owned_pen_window::WindowIo for WindowAdapter<'_> {
 #[cfg(test)]
 mod gesture_clock_tests {
     use super::*;
+
+    #[test]
+    fn held_reader_repeat_survives_handoff_but_cannot_trigger_again_on_return_to_idle() {
+        let mut active = InputObserver::replay_request(vec![]);
+        active.follow_reader(TriggerCorner::LowerRight);
+        let down = vec![(3, 57, 7), (3, 53, 1390), (3, 54, 15), (0, 0, 0)];
+        active.queue_request(true, down.clone());
+        assert!(active.poll_request().unwrap().is_empty());
+        let reopen = || {
+            let mut next = InputObserver::replay_request(vec![]);
+            next.reducer = ContactReducer::new(TriggerCorner::LowerRight);
+            next.frames = active.frames.clone();
+            next.initial_touch = true;
+            next
+        };
+        let mut renewed = reopen();
+        renewed.continue_request(&active);
+        assert!(renewed.poll_request().unwrap().is_empty());
+        assert!(renewed.reader_repeat_down());
+        assert!(!renewed.quiescent());
+        let mut with_key = reopen();
+        with_key.initial_key = true;
+        with_key.continue_request(&active);
+        assert_eq!(with_key.poll_request().unwrap(), [Interaction::Invalidated]);
+
+        let mut idle = reopen();
+        assert_eq!(idle.poll_request().unwrap(), [Interaction::Invalidated]);
+        let lift = vec![(3, 57, -1), (0, 0, 0)];
+        idle.clock -= Duration::from_secs(2);
+        idle.queue_request(true, lift.clone());
+        assert!(idle.poll_request().unwrap().is_empty());
+        idle.queue_request(true, down);
+        assert!(idle.poll_request().unwrap().is_empty());
+        idle.clock -= Duration::from_secs(2);
+        idle.queue_request(true, lift);
+        assert_eq!(idle.poll_request().unwrap(), [Interaction::Reader]);
+    }
 
     #[test]
     fn lost_first_clocked_frame_reseeds_before_accepting_a_fresh_gesture() {

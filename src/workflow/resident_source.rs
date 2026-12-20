@@ -2479,7 +2479,18 @@ impl ResidentSourceOwner {
         let mut pulse = || admitted_progress(end, || self.progress(health));
         #[cfg(feature = "installed-resident-output")]
         let result = if stock_target.is_some() {
-            backend.navigate_stock_adjacent(old, source, direction, &runtime, end, &mut pulse)
+            backend.navigate_stock_adjacent(
+                old,
+                source,
+                direction,
+                &runtime,
+                end,
+                &mut StockNotebookRequest {
+                    owner: self,
+                    health,
+                    end,
+                },
+            )
         } else {
             backend.navigate(old, direction, &runtime, end, &mut pulse)
         };
@@ -7377,14 +7388,16 @@ pub(crate) mod tests {
             direction: LogicalDirection,
             runtime: &RuntimeIdentity,
             end: Instant,
-            progress: &mut dyn FnMut() -> Result<()>,
+            observation: &mut dyn super::super::resident_output::StockNotebookObservation,
         ) -> Result<RequestInput> {
             self.stock_navigation
                 .as_ref()
                 .context("unexpected stock swipe")?
                 .borrow_mut()
                 .push(direction);
-            let input = self.navigate(input, direction, runtime, end, progress)?;
+            let input = self.navigate(input, direction, runtime, end, &mut || {
+                observation.progress()
+            })?;
             let probe = self
                 .successor
                 .as_ref()

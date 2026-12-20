@@ -50,7 +50,7 @@ Use the signed resident installation or the stock notebook Reader preview
 described in [Firmware and installation](#installation).
 
 1. Start with a one-page portrait Blank notebook. Circle `24 / 6` and write “What is the answer to this?” beside it.
-2. Hold one finger in the **lower-right corner** for three seconds, then release once.
+2. Hold one finger in the **lower-right corner** for two seconds, then release once.
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
 With the complete resident installation, Buddy captures your source page, then
@@ -103,7 +103,7 @@ requests below. Enable Writer and set up a supported destination before saving.
 | Entire notebook | “Make a note from this entire notebook.” | “Save a note from this entire notebook.” |
 
 Write the request on the open source page. Hold one finger in the
-**lower-right corner** for three seconds, then release. On a successful run,
+**lower-right corner** for two seconds, then release. On a successful run,
 the adjacent Buddy page shows what Buddy read and the draft or save result.
 Check the **About** line on a circled note to confirm the selection. Ask to
 review the draft first if you want to decide whether to send it later. If
@@ -579,7 +579,7 @@ Set the environment variable: `export OPENAI_API_KEY=your-key`
 
 The default target is the lower-right corner of the display, roughly the last
 9% of its width and the bottom 7% of its height. If you chose a different
-corner, use that one. Keep one fingertip there for three seconds, then lift it
+corner, use that one. Keep one fingertip there for two seconds, then lift it
 to trigger the request. Starting with Buddy v0.78.4, your finger can shift
 within the corner during the hold.
 

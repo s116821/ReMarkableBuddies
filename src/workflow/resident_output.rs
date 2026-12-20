@@ -458,7 +458,7 @@ pub trait ResidentOutputBackend {
         _direction: LogicalDirection,
         _runtime: &RuntimeIdentity,
         _deadline: Instant,
-        _pulse: &mut dyn FnMut() -> Result<()>,
+        _observation: &mut dyn StockNotebookObservation,
     ) -> Result<RequestInput> {
         anyhow::bail!("stock adjacent navigation unavailable")
     }
