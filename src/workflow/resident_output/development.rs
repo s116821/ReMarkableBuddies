@@ -2487,7 +2487,7 @@ pub(in crate::workflow) mod saved_reader {
 
     enum SaveScope {
         CurrentVisit,
-        OriginalPrefix,
+        OriginalPage,
     }
 
     impl Watch {
@@ -2535,7 +2535,7 @@ pub(in crate::workflow) mod saved_reader {
                     ),
                     // Navigation can flush the original page after focus moves.
                     // Its path and baseline were bound before the first key.
-                    SaveScope::OriginalPrefix => ensure!(
+                    SaveScope::OriginalPage => ensure!(
                         current_session(&self.runtime)? == self.owner.session,
                         "Reader save session changed"
                     ),
@@ -2920,7 +2920,7 @@ pub(in crate::workflow) mod saved_reader {
 
         fn observe_original_prefix(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
             Ok(self
-                .read_saved(SavedText::Exact(expected), SaveScope::OriginalPrefix)?
+                .read_saved(SavedText::Exact(expected), SaveScope::OriginalPage)?
                 .map(|save| save.observation))
         }
 
@@ -2930,6 +2930,16 @@ pub(in crate::workflow) mod saved_reader {
 
         fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
             self.read_saved(SavedText::SubmittedReply(expected), SaveScope::CurrentVisit)
+        }
+
+        fn observe_notice(&mut self, expected: &str) -> Result<Option<(ReaderReplySave, bool)>> {
+            let Some(save) =
+                self.read_saved(SavedText::SubmittedReply(expected), SaveScope::OriginalPage)?
+            else {
+                return Ok(None);
+            };
+            let here = current_owner(&self.runtime).is_ok_and(|owner| owner == self.owner);
+            Ok(Some((save, here)))
         }
     }
 

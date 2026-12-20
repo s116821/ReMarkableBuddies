@@ -471,7 +471,13 @@ impl SharedStockReader {
             .text
             .as_deref()
             .context("Missing typed question")?;
-        let payload = followup_payload(context.history(), source, text, images)?;
+        let payload = followup_payload(
+            context.history(),
+            &context.handwritten,
+            source,
+            text,
+            images,
+        )?;
         let preference = self.policy.config().personalization_snapshot()?;
         let provider = stock_memory(&self.reader, &self.policy)?;
         let memory = provider

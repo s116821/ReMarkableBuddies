@@ -224,9 +224,28 @@ pub(super) fn recorded_source(json: &str) -> Result<SourceAssociation> {
 pub struct FrozenRequestContext {
     frame: Frame,
     media_view: Option<ContextView>,
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) handwritten: BTreeSet<Uuid>,
     encoded: String,
     tokens: usize,
 }
+
+impl ContextView {
+    pub(crate) fn handwritten_questions(&self) -> BTreeSet<Uuid> {
+        handwritten_questions(&self.turns, self.resident_captures.iter())
+    }
+}
+
+pub(super) fn handwritten_questions<'a>(
+    turns: &[Turn],
+    captures: impl Iterator<Item = &'a super::ResidentCaptureHistory>,
+) -> BTreeSet<Uuid> {
+    captures
+        .filter(|capture| turns.iter().any(|turn| capture.owns_reader_question(turn)))
+        .map(|capture| capture.turn)
+        .collect()
+}
+
 impl fmt::Debug for FrozenRequestContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FrozenRequestContext")
@@ -1199,6 +1218,12 @@ impl Ledger {
                 }
             }
         }
+        // Preserve origins from the pinned history before moving its turns
+        // into the frame and discarding the independent media view.
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let handwritten = binding
+            .map(|_| view.handwritten_questions())
+            .unwrap_or_default();
         let mut frame = Frame {
             schema: 1,
             scope: scope.into(),
@@ -1264,6 +1289,8 @@ impl Ledger {
         Ok(FrozenRequestContext {
             frame,
             media_view: keep_media.then_some(view),
+            #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+            handwritten,
             encoded: serialized,
             tokens,
         })

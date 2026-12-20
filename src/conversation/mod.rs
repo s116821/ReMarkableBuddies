@@ -2837,7 +2837,7 @@ impl Ledger {
         binding: Option<&HistoricalPageAssociation>,
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
-    ) -> Result<ContextView> {
+    ) -> Result<(ContextView, BTreeSet<Uuid>)> {
         Self::context_token_limit(selection, budget)?;
         let mut records = self.inspect(conversation, false)?;
         if let Some(before) = before {
@@ -2851,14 +2851,29 @@ impl Ledger {
             ContextPurpose::BoundReader(page.receipt(), Some(&unconfirmed_outputs), None)
         });
         if !binding.is_some_and(HistoricalPageAssociation::uses_bound_followup_source) {
-            return self.context_with_sources(records, selection, budget, token_count, purpose);
+            let view =
+                self.context_with_sources(records, selection, budget, token_count, purpose)?;
+            let handwritten = view.handwritten_questions();
+            return Ok((view, handwritten));
         }
         let (turns, _) =
             Self::context_turns(&records, selection, budget, Some(&token_count), purpose)?;
-        Ok(ContextView {
-            turns,
-            ..Default::default()
-        })
+        // Keep the history passed to Writer text-only. The bound page
+        // independently selects which image accompanies this request.
+        let handwritten = receiving::handwritten_questions(
+            &turns,
+            records.iter().filter_map(|record| match record {
+                Record::ResidentCapture(capture) => Some(capture.as_ref()),
+                _ => None,
+            }),
+        );
+        Ok((
+            ContextView {
+                turns,
+                ..Default::default()
+            },
+            handwritten,
+        ))
     }
 
     fn context_with_sources(

@@ -88,6 +88,14 @@ pub trait ReaderSaveObservation {
         self.observe_selected_reply(expected)
     }
 
+    /// A notice can save as the user leaves. Only the original visit may
+    /// attach its listener directly. Other visits must reopen the saved scene.
+    fn observe_notice(&mut self, expected: &str) -> Result<Option<(ReaderReplySave, bool)>> {
+        Ok(self
+            .observe_submitted_reply(expected)?
+            .map(|save| (save, true)))
+    }
+
     /// Check the exact already-submitted prefix without waiting for a save.
     fn check_prefix(&mut self, expected: &str) -> Result<bool> {
         Ok(self.observe(expected)?.is_some())

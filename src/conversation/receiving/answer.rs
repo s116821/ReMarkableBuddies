@@ -178,7 +178,7 @@ pub(crate) enum FollowupAnswer {
 pub(crate) fn follow_up(
     ledger: &crate::conversation::Ledger,
     engine: &mut dyn LLMEngine,
-    context: &crate::conversation::ContextView,
+    (context, handwritten): (&crate::conversation::ContextView, &BTreeSet<Uuid>),
     request: &str,
     bound_page: Option<&crate::conversation::ContextView>,
     preference: &crate::config::PersonalizationSnapshot,
@@ -192,7 +192,7 @@ pub(crate) fn follow_up(
 ) -> Result<FollowupAnswer> {
     let source_view = bound_page.unwrap_or(context);
     let images = super::images::resolve(ledger, source_view)?;
-    let payload = followup_payload(&context.turns, source_view, request, &images)?;
+    let payload = followup_payload(&context.turns, handwritten, source_view, request, &images)?;
     progress()?;
     let snapshot = memory
         .map(|(provider, document, now)| {
@@ -219,18 +219,15 @@ pub(crate) fn follow_up(
 
 pub(crate) fn followup_payload(
     history: &[crate::conversation::Turn],
+    handwritten: &BTreeSet<Uuid>,
     source_view: &crate::conversation::ContextView,
     request: &str,
     images: &super::images::Images,
 ) -> Result<String> {
-    // Use the actual origin, never the typed request that inherited the image.
+    // A single attached image can accompany several handwritten questions.
     let mut turns = super::model_history(history);
     for (turn, entry) in history.iter().zip(&mut turns) {
-        if source_view
-            .resident_captures
-            .iter()
-            .any(|capture| capture.owns_reader_question(turn))
-        {
+        if handwritten.contains(&turn.id) {
             entry.input = Some("handwriting");
         }
     }

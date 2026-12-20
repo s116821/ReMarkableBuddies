@@ -2986,27 +2986,45 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         Ok(Some(self.observation(&saved, self.evidence_procedure)))
     }
 
-    fn observe_selected_reply(
-        &mut self,
-        expected: &str,
-    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
-        let Some(observation) = self.observe(expected)? else {
-            return Ok(None);
-        };
-        let baseline = self
-            .native_scene
-            .then(|| crate::device::native_text::read(&staged_question_scene(expected)))
-            .transpose()?;
-        Ok(Some(crate::workflow::resident_output::ReaderReplySave {
-            observation,
-            baseline,
-        }))
-    }
-
     fn observe_submitted_reply(
         &mut self,
         expected: &str,
     ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+        ensure!(
+            !self.switch.as_ref().is_some_and(|switch| switch.is_file()),
+            "fixture Reader save visit changed"
+        );
+        self.submitted_scene(expected)
+    }
+
+    fn observe_notice(
+        &mut self,
+        expected: &str,
+    ) -> Result<Option<(crate::workflow::resident_output::ReaderReplySave, bool)>> {
+        let here = !self.switch.as_ref().is_some_and(|switch| switch.is_file());
+        let saved = if self.native_scene {
+            let Some(observation) = self.observe_original_prefix(expected)? else {
+                return Ok(None);
+            };
+            Some(crate::workflow::resident_output::ReaderReplySave {
+                observation,
+                baseline: Some(crate::device::native_text::read(&staged_question_scene(
+                    expected,
+                ))?),
+            })
+        } else {
+            self.submitted_scene(expected)?
+        };
+        Ok(saved.map(|save| (save, here)))
+    }
+}
+
+impl SavedScene {
+    fn submitted_scene(
+        &mut self,
+        expected: &str,
+    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+        use crate::workflow::resident_output::ReaderSaveObservation;
         use crate::{
             conversation::INSTALLED_SUBMITTED_READBACK,
             device::native_text,
@@ -4529,7 +4547,7 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
-            reader_switch: leave_after_title.then(|| switch.clone()),
+            reader_switch: (leave_after_title || notice_readback).then(|| switch.clone()),
             saved_reader_procedure: match saved_readback {
                 Some(SavedReadback::WithUnsentDraft { .. } | SavedReadback::ReaderNotice) => {
                     Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
@@ -6203,6 +6221,10 @@ fn check_ordinary_submissions(
             let draft = "I meant 24/6\n\n";
             let native_text = format!("{title}\n{draft}{body}");
             let bytes = staged_question_scene(&native_text);
+            if !reuse {
+                // Leaving flushes the notice and unsent draft together.
+                std::fs::write(&switch, serde_json::to_vec(&[other_document, other_page])?)?;
+            }
             scene
                 .as_ref()
                 .context("no clarification scene fixture")?
@@ -6915,6 +6937,30 @@ fn check_reopened_replacement(
             .count(),
         2,
         "the second hold appended an exchange to the replacement conversation",
+    );
+    // A clarification can refer to either question even when only the
+    // most recent image is attached.
+    let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+        ledger.inspect_page_association(conversation, document, target)?
+    else {
+        anyhow::bail!("replacement conversation lost its binding");
+    };
+    let (history, handwritten) = ledger.reader_prior_context(
+        conversation,
+        None,
+        None,
+        Some(&binding),
+        &ContextBudget {
+            max_text_bytes: 16 * 1024,
+            max_turns: 64,
+            provider_token_limit: Some(16 * 1024),
+        },
+        |turns| Ok(turns.len()),
+    )?;
+    assert_eq!(handwritten, source_turns);
+    assert!(
+        history.resident_captures.is_empty(),
+        "Writer history must stay text-only"
     );
     assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
     Ok(())

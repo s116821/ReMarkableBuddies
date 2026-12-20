@@ -154,6 +154,10 @@ impl DraftInput {
         self.corner.is_some()
     }
 
+    pub(super) fn recheck_after_notice(&mut self) {
+        self.visit_pending |= self.enabled();
+    }
+
     pub(super) fn delivered(&mut self, baseline: Option<StockTypedBaseline>) {
         self.history = baseline
             .as_ref()

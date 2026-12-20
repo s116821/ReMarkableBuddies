@@ -503,8 +503,16 @@ struct ReaderSave {
 enum ReaderSavePending {
     // Titles and failure notices already have a root. Neither settles an answer.
     DraftBoundary(crate::storage::Uuid),
+    Notice(crate::storage::Uuid),
     Ordinary(Box<(crate::conversation::PendingResidentReaderOutput, String)>),
     Selected(SelectedSave),
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl ReaderSavePending {
+    fn accepts_followup_input(&self) -> bool {
+        !matches!(self, Self::Selected(SelectedSave::Answer(_)))
+    }
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -1068,10 +1076,12 @@ impl ResidentSourceOwner {
         {
             // The next release can arrive before the idle loop sees the save.
             // Drain a ready reply once, without waiting or writing more keys.
-            if matches!(
-                self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
-                Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::DraftBoundary(_))
-            ) {
+            if self
+                .reader_save
+                .as_ref()
+                .and_then(|s| s.pending.as_ref())
+                .is_some_and(ReaderSavePending::accepts_followup_input)
+            {
                 self.check_reader_save(None);
             }
             self.reader_save = None;
@@ -1244,30 +1254,38 @@ impl ResidentSourceOwner {
             .pending
             .as_ref()
             .context("Reader save pending acknowledgment absent")?;
-        let (observation, baseline) = match pending {
-            ReaderSavePending::Ordinary(_) | ReaderSavePending::DraftBoundary(_) => {
-                // After the final key, a new edit can share the title or reply save.
-                // Continue to reject input loss even when the scene proves the reply.
-                input.poll()?;
-                let Some(reply) = save.watch.observe_submitted_reply(&save.expected)? else {
-                    return Ok(false);
-                };
-                if reply.baseline.is_some() {
-                    input.poll()?;
-                } else {
-                    input.require_quiet()?;
+        // A draft or navigation can flush a notice after the final key.
+        // Keep input loss fatal even when the original page verifies exactly.
+        let (reply, listen_here) = if pending.accepts_followup_input() {
+            input.poll()?;
+            let observed = match pending {
+                ReaderSavePending::Notice(_)
+                | ReaderSavePending::Selected(SelectedSave::Notice { .. }) => {
+                    save.watch.observe_notice(&save.expected)?
                 }
-                (reply.observation, reply.baseline)
-            }
-            ReaderSavePending::Selected(..) => {
+                _ => save
+                    .watch
+                    .observe_submitted_reply(&save.expected)?
+                    .map(|reply| (reply, true)),
+            };
+            let Some((reply, here)) = observed else {
+                return Ok(false);
+            };
+            if reply.baseline.is_some() {
+                input.poll()?;
+            } else {
                 input.require_quiet()?;
-                let Some(reply) = save.watch.observe_selected_reply(&save.expected)? else {
-                    return Ok(false);
-                };
-                input.require_quiet()?;
-                (reply.observation, reply.baseline)
             }
+            (reply, here)
+        } else {
+            input.require_quiet()?;
+            let Some(reply) = save.watch.observe_selected_reply(&save.expected)? else {
+                return Ok(false);
+            };
+            input.require_quiet()?;
+            (reply, true)
         };
+        let (observation, baseline) = (reply.observation, reply.baseline);
         ensure!(
             observation.session == save.render_session
                 && observation.capability_revision == save.render_profile,
@@ -1275,7 +1293,7 @@ impl ResidentSourceOwner {
         );
         let ledger = crate::conversation::Ledger::new(self.store.clone());
         let root = match pending {
-            ReaderSavePending::DraftBoundary(root) => *root,
+            ReaderSavePending::DraftBoundary(root) | ReaderSavePending::Notice(root) => *root,
             ReaderSavePending::Ordinary(ordinary) => {
                 let (pending, stored_answer) = ordinary.as_ref();
                 ledger.complete_saved_reader_output(
@@ -1313,6 +1331,10 @@ impl ResidentSourceOwner {
                         &scene,
                         Some(*revision),
                     );
+                    if !listen_here {
+                        self.editor.recheck_after_notice();
+                        return Ok(true);
+                    }
                     let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_notice(
                         observation, save.binding_revision, *root, scene, *revision,
                     )?;
@@ -1333,7 +1355,9 @@ impl ResidentSourceOwner {
         };
         if let Some(page) = baseline {
             use super::orchestrator::stock_reader::StockTypedBaseline;
-            if self.editor.supports_history() {
+            if !listen_here {
+                self.editor.recheck_after_notice();
+            } else if self.editor.supports_history() {
                 let armed = StockTypedBaseline::native_arm(
                     &ledger,
                     observation.clone(),
@@ -1342,7 +1366,10 @@ impl ResidentSourceOwner {
                     page.clone(),
                 )
                 .ok();
-                if matches!(pending, ReaderSavePending::DraftBoundary(_)) {
+                if matches!(
+                    pending,
+                    ReaderSavePending::DraftBoundary(_) | ReaderSavePending::Notice(_)
+                ) {
                     // A title or notice is never an undoable exchange.
                     if self.editor.enabled() {
                         self.editor.stage(armed);
@@ -1814,10 +1841,11 @@ impl ResidentSourceOwner {
             && result
                 .as_ref()
                 .is_err_and(|e| e.is::<ForegroundInterrupted>())
-            && matches!(
-                self.reader_save.as_ref().and_then(|s| s.pending.as_ref()),
-                Some(ReaderSavePending::Ordinary(_) | ReaderSavePending::DraftBoundary(_))
-            );
+            && self
+                .reader_save
+                .as_ref()
+                .and_then(|s| s.pending.as_ref())
+                .is_some_and(ReaderSavePending::accepts_followup_input);
         #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
             if (result.is_ok() || edited_after_reply) && save.pending.is_some() {
@@ -4441,9 +4469,11 @@ impl ResidentSourceOwner {
                 binding_revision: binding.binding_revision(),
                 render_session: runtime_session(&rendered_runtime),
                 render_profile: runtime_fingerprint(&rendered_runtime.profile_sha256),
-                pending: notice_root
-                    .or_else(|| blank.as_ref().map(|binding| binding.root_revision()))
-                    .map(ReaderSavePending::DraftBoundary),
+                pending: notice_root.map(ReaderSavePending::Notice).or_else(|| {
+                    blank
+                        .as_ref()
+                        .map(|binding| ReaderSavePending::DraftBoundary(binding.root_revision()))
+                }),
                 question_ink: None,
                 input: None,
             });
@@ -6689,7 +6719,7 @@ pub(crate) mod tests {
         follow_up(
             &ledger,
             &mut continuation,
-            &context,
+            (&context, &context.handwritten_questions()),
             "Why again?",
             None,
             &crate::config::Personalization::default()

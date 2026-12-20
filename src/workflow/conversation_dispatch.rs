@@ -553,7 +553,7 @@ impl<'a> Dispatch<'a> {
                 .context(AnswerRefusal::ProgressFailed)
         };
         let answer = (|| -> Result<_> {
-            let (preference, installed_binding, context) = prepared?;
+            let (preference, installed_binding, (context, handwritten)) = prepared?;
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let bound_page = installed_binding
                 .as_ref()
@@ -573,7 +573,7 @@ impl<'a> Dispatch<'a> {
             let answer = crate::conversation::receiving::answer::follow_up(
                 ledger,
                 engine,
-                &context,
+                (&context, &handwritten),
                 request,
                 bound_page.as_ref(),
                 &preference,

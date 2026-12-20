@@ -4535,7 +4535,7 @@ fn exercise_typed_page(
                     .to_string()
                     .contains("could not be confirmed on the page"));
             }
-            let context = reopened.reader_prior_context(
+            let (context, _) = reopened.reader_prior_context(
                 conversation,
                 None,
                 None,
