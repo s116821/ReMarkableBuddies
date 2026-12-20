@@ -180,17 +180,21 @@ impl Snapshot {
         for line in input.lines() {
             let (key, value) = line.split_once('=').context("invalid service property")?;
             ensure!(
-                STATE.contains(&key) || POLICY.contains(&key),
-                "unknown service property"
-            );
-            ensure!(
                 fields.insert(key.to_owned(), value.to_owned()).is_none(),
                 "duplicate service property"
             );
         }
+        Self::from_fields(fields, unit)
+    }
+
+    fn from_fields(fields: BTreeMap<String, String>, unit: &str) -> Result<Self> {
         ensure!(
-            fields.len() == STATE.len() + POLICY.len(),
-            "missing service property"
+            fields.len() == STATE.len() + POLICY.len()
+                && STATE
+                    .iter()
+                    .chain(POLICY)
+                    .all(|key| fields.contains_key(*key)),
+            "unknown or missing service property"
         );
         ensure!(fields["Id"] == unit, "service identity mismatch");
         for key in ["MainPID", "ControlPID", "ExecMainPID"] {
@@ -343,7 +347,7 @@ fn bracket(
 pub fn observe(unit: &str, deadline: Instant) -> Result<Snapshot> {
     validate_unit(unit)?;
     let keys = STATE.iter().chain(POLICY).copied().collect::<Vec<_>>();
-    let bytes = native_bus::observe(&[unit], &keys, deadline, &mut || Ok(()))?;
+    let bytes = native_bus::observe(unit, &keys, deadline)?;
     Snapshot::parse(&bytes, unit)
 }
 
@@ -351,10 +355,9 @@ pub fn observe(unit: &str, deadline: Instant) -> Result<Snapshot> {
 /// requires a loaded, inactive, dead service with no main process.
 pub(crate) fn observe_buddy_state(deadline: Instant) -> Result<Vec<u8>> {
     let fields = native_bus::observe(
-        &["reader-buddy.service"],
+        "reader-buddy.service",
         &["LoadState", "ActiveState", "SubState", "MainPID"],
         deadline,
-        &mut || Ok(()),
     )?;
     ensure!(fields.len() <= 4096, "oversized Buddy service state");
     Ok(fields)

@@ -3,28 +3,33 @@ use anyhow::{bail, ensure, Context, Result};
 use std::{collections::HashMap, fmt::Write};
 use zbus::{OwnedObjectPath, OwnedVariant, Type};
 
+pub(super) type Selected = Vec<(&'static str, String)>;
+
 pub(super) fn selected(
     mut fields: HashMap<String, OwnedVariant>,
-    keys: &[&str],
-) -> Result<Vec<u8>> {
+    keys: &[&'static str],
+    size: &mut usize,
+) -> Result<Selected> {
     ensure!(!keys.is_empty(), "empty D-Bus service property selection");
-    let mut output = String::new();
-    for key in keys {
+    let mut record = Vec::with_capacity(keys.len());
+    // Preserve the key=value plus newline budget and the separator between units.
+    if *size != 0 {
+        *size += 1;
+    }
+    for &key in keys {
         let value = fields
-            .remove(*key)
+            .remove(key)
             .context("missing D-Bus service property")?;
         let value = property(key, value)?;
         ensure!(
             !value.bytes().any(|byte| byte.is_ascii_control()),
             "control byte in D-Bus service property"
         );
-        ensure!(
-            output.len() + key.len() + value.len() + 2 <= super::LIMIT,
-            "service output exceeds bound"
-        );
-        writeln!(output, "{key}={value}")?;
+        *size += key.len() + value.len() + 2;
+        ensure!(*size <= super::LIMIT, "service observation exceeds bound");
+        record.push((key, value));
     }
-    Ok(output.into_bytes())
+    Ok(record)
 }
 
 #[cfg(feature = "development-resident-bootstrap")]
@@ -273,8 +278,8 @@ mod tests {
         ] {
             let fields = HashMap::from([(key.to_owned(), OwnedVariant::try_from(value)?)]);
             assert_eq!(
-                selected(fields, &[key])?,
-                format!("{key}={expected}\n").into_bytes()
+                selected(fields, &[key], &mut 0)?,
+                vec![(key, expected.to_owned())]
             );
         }
         Ok(())
@@ -289,10 +294,24 @@ mod tests {
                 Variant::Array(Array::from(Vec::<u32>::new())),
             ),
             ("User", Variant::from("root\nJob=")),
+            ("User", Variant::from("root\r")),
         ] {
             let fields = HashMap::from([(key.to_owned(), OwnedVariant::try_from(value)?)]);
-            assert!(selected(fields, &[key]).is_err());
+            assert!(selected(fields, &[key], &mut 0).is_err());
         }
+        let user = || -> Result<_> {
+            Ok(HashMap::from([(
+                "User".to_owned(),
+                OwnedVariant::try_from(Variant::from("root"))?,
+            )]))
+        };
+        let mut size = 0;
+        selected(user()?, &["User"], &mut size)?;
+        assert_eq!(size, "User=root\n".len());
+        size = super::super::LIMIT - "\nUser=root\n".len();
+        selected(user()?, &["User"], &mut size)?;
+        assert_eq!(size, super::super::LIMIT);
+        assert!(selected(user()?, &["User"], &mut size).is_err());
         Ok(())
     }
 }

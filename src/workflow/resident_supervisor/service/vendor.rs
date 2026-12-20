@@ -131,11 +131,7 @@ impl OriginalCompanion {
     pub fn validate_batch(&self, batch: &ServiceBatch) -> Result<()> {
         self.pins_current()?;
         for unit in ["xochitl.service", UNIT] {
-            let expected = policy(unit);
-            check_policy(
-                &batch.policy_bytes(unit, expected.keys().copied())?,
-                &expected,
-            )?;
+            batch.check_vendor_policy(unit)?;
         }
         self.pins_current()
     }
@@ -166,7 +162,7 @@ impl OriginalCompanion {
         for unit in ["xochitl.service", UNIT] {
             let expected = policy(unit);
             let keys = expected.keys().copied().collect::<Vec<_>>();
-            let bytes = native_bus::observe(&[unit], &keys, deadline, &mut || Ok(()))?;
+            let bytes = native_bus::observe(unit, &keys, deadline)?;
             check_policy(&bytes, &expected)?;
         }
         for pin in &self.pins {
@@ -348,23 +344,22 @@ pub(super) fn check_policy(bytes: &[u8], expected: &BTreeMap<&str, &str>) -> Res
         let (key, value) = line.split_once('=').context("invalid vendor policy")?;
         let wanted = expected.get(key).context("unknown vendor policy")?;
         ensure!(seen.insert(key), "duplicate vendor policy");
-        let equal = if matches!(
-            key,
-            "Requires"
-                | "Wants"
-                | "BindsTo"
-                | "PartOf"
-                | "Before"
-                | "After"
-                | "RestartForceExitStatus"
-        ) {
-            policy_unit_tokens(value)? == policy_unit_tokens(wanted)?
-        } else {
-            value == *wanted
-        };
-        ensure!(equal, "vendor loaded policy mismatch: {key}");
+        check_value(key, value, wanted)?;
     }
     ensure!(seen.len() == expected.len(), "missing vendor policy");
+    Ok(())
+}
+
+pub(super) fn check_value(key: &str, value: &str, wanted: &str) -> Result<()> {
+    let equal = if matches!(
+        key,
+        "Requires" | "Wants" | "BindsTo" | "PartOf" | "Before" | "After" | "RestartForceExitStatus"
+    ) {
+        policy_unit_tokens(value)? == policy_unit_tokens(wanted)?
+    } else {
+        value == wanted
+    };
+    ensure!(equal, "vendor loaded policy mismatch: {key}");
     Ok(())
 }
 
