@@ -3007,54 +3007,6 @@ fn check_installed_selected_first_page_using(
                     .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;
                 assert_eq!(actual, expected);
                 assert!(prepared.images.associations.len() >= capture.images.len());
-                if matches!(visit, NativeSubmitVisit::Correction) {
-                    use crate::handwriting::{selected::Owner, ProvenanceKind, Request};
-
-                    let confirmation = submitted
-                        .confirmed_handwriting(&reader, &policy, &candidate, user.id, "6", "3")?;
-                    assert!(submitted
-                        .confirmed_handwriting(&reader, &policy, &candidate, answer.id, "6", "3")
-                        .is_err());
-                    let Request::Confirm(input) = confirmation.request() else {
-                        anyhow::bail!("expected a new handwriting confirmation");
-                    };
-                    let correction = confirmation.correction().context("correction absent")?;
-                    assert_eq!(correction.original_text.as_deref(), Some("24 / 6"));
-                    assert_eq!(correction.corrected_text, "24 / 3");
-                    assert!(matches!(
-                        correction.provenance.kind,
-                        ProvenanceKind::CallerConfirmedSample
-                    ));
-                    assert_eq!(
-                        correction.provenance.source,
-                        Some([binding.conversation, user.id, capture.id])
-                    );
-                    let sample = confirmation.sample().context("correction PNG absent")?;
-                    assert_eq!(correction.sample, capture.original_png);
-                    assert_eq!(digest(sample), capture.original_png.sha256);
-
-                    let correction_scope = Owner::new(input.profile, input.correction)
-                        .and_then(|owner| {
-                            owner.scope(group_binding.group, group_binding.digest.clone())
-                        })
-                        .map_err(|_| anyhow::anyhow!("invalid confirmation scope"))?;
-                    assert!(store
-                        .selected_snapshot(&correction_scope, MAX_ITEMS)?
-                        .is_none());
-                    let after = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
-                    assert_eq!(&after.token, submitted.token());
-                    let selected = SelectedDomainProjection::from_snapshot(&after)?
-                        .inspect(binding.conversation)?;
-                    let turns = selected
-                        .iter()
-                        .filter_map(|record| match record {
-                            Record::Turn(turn) => Some(turn),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(turns, [*user, *answer, submitted.user()]);
-                    return Ok(());
-                }
                 assert!(submit(&candidate, &observation, "double again").is_err());
                 let current = bound(submitted.token())?;
                 assert!(submit(&current, &observation, "double again").is_err());
@@ -3063,7 +3015,7 @@ fn check_installed_selected_first_page_using(
                 cleared.evidence_procedure = "installed-saved-draft-v1".into();
                 cleared.order_revision = None;
                 let mut displayed = cleared.clone();
-                displayed.content_revision = Some(digest(b"Q: double that\n"));
+                displayed.content_revision = Some(digest(format!("Q: {typed}\n").as_bytes()));
                 let replacement = question("actually, triple that");
                 let missing_claim = submit_native_successor(
                     &reader,
@@ -3138,6 +3090,67 @@ fn check_installed_selected_first_page_using(
                     |_| panic!("unexpected transport"),
                 )?;
                 assert_eq!(fresh_token, claimed);
+                if matches!(visit, NativeSubmitVisit::Correction) {
+                    use crate::handwriting::{selected::Owner, ProvenanceKind, Request};
+
+                    let confirmation = submitted.confirmed_handwriting(
+                        &reader,
+                        &fresh_policy,
+                        &candidate,
+                        &claimed,
+                        user.id,
+                        ("6", "3"),
+                    )?;
+                    assert!(submitted
+                        .confirmed_handwriting(
+                            &reader,
+                            &fresh_policy,
+                            &candidate,
+                            &claimed,
+                            answer.id,
+                            ("6", "3")
+                        )
+                        .is_err());
+                    let Request::Confirm(input) = confirmation.request() else {
+                        anyhow::bail!("expected a new handwriting confirmation");
+                    };
+                    let correction = confirmation.correction().context("correction absent")?;
+                    assert_eq!(correction.original_text.as_deref(), Some("24 / 6"));
+                    assert_eq!(correction.corrected_text, "24 / 3");
+                    assert!(matches!(
+                        correction.provenance.kind,
+                        ProvenanceKind::CallerConfirmedSample
+                    ));
+                    assert_eq!(
+                        correction.provenance.source,
+                        Some([binding.conversation, user.id, capture.id])
+                    );
+                    let sample = confirmation.sample().context("correction PNG absent")?;
+                    assert_eq!(correction.sample, capture.original_png);
+                    assert_eq!(digest(sample), capture.original_png.sha256);
+
+                    let correction_scope = Owner::new(input.profile, input.correction)
+                        .and_then(|owner| {
+                            owner.scope(group_binding.group, group_binding.digest.clone())
+                        })
+                        .map_err(|_| anyhow::anyhow!("invalid confirmation scope"))?;
+                    assert!(store
+                        .selected_snapshot(&correction_scope, MAX_ITEMS)?
+                        .is_none());
+                    let after = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                    assert_eq!(after.token, claimed);
+                    let selected = SelectedDomainProjection::from_snapshot(&after)?
+                        .inspect(binding.conversation)?;
+                    let turns = selected
+                        .iter()
+                        .filter_map(|record| match record {
+                            Record::Turn(turn) => Some(turn),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(turns, [*user, *answer, submitted.user()]);
+                    return Ok(());
+                }
                 if matches!(visit, NativeSubmitVisit::ReturnedReply) {
                     let (accepted, generated) = submitted.retain_answer(
                         &reader,

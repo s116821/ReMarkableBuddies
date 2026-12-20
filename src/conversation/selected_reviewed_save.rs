@@ -192,22 +192,21 @@ impl SelectedSubmission<false> {
         reader: &SelectedAdmission,
         policy: &ReaderPreferences,
         binding: &SelectedBindingCandidate,
+        claimed: &SelectionToken,
         original: Uuid,
-        misread: &str,
-        intended: &str,
+        (misread, intended): (&str, &str),
     ) -> Result<crate::handwriting::ValidatedInput> {
         use crate::handwriting::{self, ConfirmInput, Request};
         let settings = &policy.config().handwriting;
-        ensure!(self.native && settings.enabled, "Handwriting unavailable");
+        ensure!(settings.enabled, "Handwriting unavailable");
         let profile = settings.profile.context("Handwriting profile absent")?;
         let [catalog, preference] = policy.gates();
-        let mut reads = policy.reads(ReaderPhase::Submission)?;
+        let mut reads = policy.reads(ReaderPhase::Result)?;
         let (mut snapshot, capture, transcription, corrected) =
             SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
-                let snapshot =
-                    policy.verify_snapshot_locked(store, reader, &self.token, &mut reads)?;
+                let snapshot = policy.verify_snapshot_locked(store, reader, claimed, &mut reads)?;
                 let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
-                self.require_current(&projection, binding)?;
+                self.typed_editor_root(store, &snapshot, &projection, binding)?;
                 let Some((_, Some(Record::Turn(question)))) =
                     projection.head(Namespace::Conversation, original)
                 else {
