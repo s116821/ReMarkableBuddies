@@ -20,7 +20,7 @@ use std::{
     fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     os::fd::AsRawFd,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::Arc,
@@ -833,16 +833,18 @@ impl Prepared {
         self.admission.current()?;
         if consumed {
             let claimed = fs::symlink_metadata(self.directory.path.join("admission.consumed"))?;
+            // The admission has a fixed size. Read it in place without seeking
+            // or growing a buffer on every input and transport callback.
+            let mut actual = [0; 168];
+            self.admission.file.read_exact_at(&mut actual, 0)?;
             let original = self.admission.file.metadata()?;
             ensure!(
-                same_file(&original, &claimed) && original.nlink() == 2 && claimed.nlink() == 2,
+                same_file(&original, &claimed)
+                    && original.size() == actual.len() as u64
+                    && original.nlink() == 2
+                    && claimed.nlink() == 2,
                 "resident admission consumption mismatch"
             );
-            self.admission.file.seek(SeekFrom::Start(0))?;
-            let mut actual = Vec::new();
-            (&mut self.admission.file)
-                .take(169)
-                .read_to_end(&mut actual)?;
             ensure!(
                 actual == self.admission_bytes,
                 "resident admission bytes changed"
