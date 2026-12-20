@@ -2934,6 +2934,10 @@ impl SavedScene {
 }
 
 impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
+    fn prior_transcript(&self) -> Option<String> {
+        (!self.previous.is_empty()).then(|| self.previous.clone())
+    }
+
     fn verify_prewrite(&mut self) -> Result<()> {
         let scene = self.scene.borrow();
         let saved = scene.last().map(String::as_str).unwrap_or_default();
@@ -3548,6 +3552,10 @@ fn installed_reader_followup_distinguishes_exact_and_unconfirmed_saves() -> Resu
 fn revisited_buddy_page_carries_answer_with_its_actual_delivery_status() -> Result<()> {
     for readback in [
         SavedReadback::Exact,
+        SavedReadback::WithUnsentDraft {
+            interrupt: false,
+            marked: false,
+        },
         SavedReadback::Edited,
         SavedReadback::PriorSession,
     ] {
@@ -6190,6 +6198,17 @@ fn check_ordinary_submissions(
             );
         }
         let mut workflow = service.into_workflow();
+        let displayed_page = || -> Result<String> {
+            let typed = written.borrow().concat();
+            if !reuse {
+                return Ok(typed);
+            }
+            let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+            let history = previous
+                .strip_prefix(&heading)
+                .context("missing prior heading")?;
+            Ok(format!("{heading}{typed}{history}"))
+        };
         if notice_readback {
             use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
@@ -6207,14 +6226,7 @@ fn check_ordinary_submissions(
                 .native_reply_identity()
                 .context("no retained Reader session")?;
             let title = crate::conversation_layout::CONVERSATION_TITLE;
-            let mut saved = written.borrow().concat();
-            if reuse {
-                let heading = format!("{title}\n\n");
-                let history = previous
-                    .strip_prefix(&heading)
-                    .context("missing prior heading")?;
-                saved = format!("{heading}{saved}{history}");
-            }
+            let saved = displayed_page()?;
             let body = saved
                 .strip_prefix(&format!("{title}\n"))
                 .context("no saved Buddy title")?;
@@ -6375,23 +6387,27 @@ fn check_ordinary_submissions(
                             .as_mut()
                             .unwrap();
                         early_subscription = Some(
-                            save.first_subscription()
-                                .context("first Submit was unavailable before save")?,
+                            save.early_subscription()
+                                .context("Submit was unavailable before save")?,
                         );
-                        assert!(save.first_subscription().is_none());
-                        let complete = written.borrow().concat();
+                        assert!(save.early_subscription().is_none());
+                        let complete = displayed_page()?;
                         let heading =
                             format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
                         let body = complete
                             .strip_prefix(&heading)
                             .context("fixture reply omitted its heading")?;
-                        let partial = body
-                            .strip_suffix("Four.\n")
+                        let (partial, history) = body
+                            .split_once("Four.\n")
                             .context("fixture reply omitted its answer")?;
                         let title = crate::conversation_layout::CONVERSATION_TITLE;
-                        scene
-                            .borrow_mut()
-                            .push(format!("{title}\n{UNSENT_READER_DRAFT}\n{partial}Fo"));
+                        // A partial insertion on a reused page still has the old history.
+                        let partial_save = if reuse {
+                            format!("{heading}{partial}Fo{history}")
+                        } else {
+                            format!("{title}\n{UNSENT_READER_DRAFT}\n{partial}Fo")
+                        };
+                        scene.borrow_mut().push(partial_save);
                         workflow
                             .resident_source
                             .as_mut()
@@ -6544,15 +6560,21 @@ fn check_ordinary_submissions(
                     format!("{}\n", crate::conversation_layout::CONVERSATION_TITLE)
                 );
                 assert!(binding.after.starts_with('\n'));
-                assert_eq!(binding.before + &binding.after, written.borrow().concat());
+                let displayed = displayed_page()?;
+                assert_eq!(binding.before + &binding.after, displayed);
                 assert_eq!(resumed.observation(), &visit);
                 assert_eq!(
                     resumed.saved_draft(&saved)?,
                     Some((visit.clone(), UNSENT_READER_DRAFT.to_owned())),
                 );
-                let changed = staged_question_scene(
-                    &scene.borrow().last().unwrap().replace("Four.", "Five."),
-                );
+                let (old, new) = if reuse {
+                    ("Earlier answer", "Changed")
+                } else {
+                    ("Four.", "Five.")
+                };
+                let changed =
+                    staged_question_scene(&scene.borrow().last().unwrap().replace(old, new));
+                assert_ne!(changed, bytes);
                 let mut stale = visit.clone();
                 stale.content_revision = Some(crate::storage::digest(&changed));
                 assert!(StockTypedBaseline::reopen_native(
@@ -6572,7 +6594,7 @@ fn check_ordinary_submissions(
                 )
                 .is_err());
 
-                let original = staged_question_scene(&written.borrow().concat());
+                let original = staged_question_scene(&displayed);
                 let cleared = Cell::new(false);
                 let (submitted, after, cleared_scene) = StockTypedBaseline::submit_native(
                     &reopened,
