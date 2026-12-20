@@ -97,6 +97,18 @@ pub(super) fn matches_preview(identity: &RuntimeIdentity) -> bool {
 }
 
 impl DraftInput {
+    #[cfg(test)]
+    pub(super) fn enable_notice_fixture(&mut self) {
+        self.corner = Some(TriggerCorner::LowerRight);
+    }
+
+    #[cfg(test)]
+    pub(super) fn notice_fixture(&self) -> Option<(SourceObservation, Uuid)> {
+        self.selected?;
+        let armed = self.baseline.as_ref()?;
+        Some((armed.observation().clone(), armed.saved_notice_revision()?))
+    }
+
     pub(super) fn configure_shortcut(&mut self, corner: TriggerCorner, identity: &RuntimeIdentity) {
         if matches_preview(identity) && super::editor_shortcut_configured() {
             self.corner = Some(corner);

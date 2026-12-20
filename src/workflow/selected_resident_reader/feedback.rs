@@ -63,6 +63,9 @@ pub(in crate::workflow) fn present(
         .context("selected service health absent")?;
     let [catalog, preference] = policy.gates();
     let store_owner = reader.writer_store();
+    let notice = failed
+        .recognition_notice
+        .filter(|_| page.binding.binding_actor() == store_owner.actor_id);
     let mut pin = None;
     owner.render_selected_first_answer(
         health,
@@ -87,7 +90,15 @@ pub(in crate::workflow) fn present(
                     )
                 },
             )?);
-            Ok(None)
+            Ok(notice.map(|(root, revision)| {
+                crate::workflow::resident_source::SelectedSave::Notice {
+                    conversation: receipt.conversation,
+                    document: receipt.observed_document,
+                    page: receipt.observed_page,
+                    root,
+                    revision,
+                }
+            }))
         },
     )?;
     drop(pin);

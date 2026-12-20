@@ -29,6 +29,7 @@ pub(crate) struct SelectedSubmission<const SAVE: bool> {
     visit: SourceObservation,
     draft: Option<ReviewedDraft>,
     native: bool,
+    missed_selection: Option<Uuid>,
 }
 
 impl<const SAVE: bool> SelectedSubmission<SAVE> {
@@ -189,12 +190,21 @@ impl SelectedSubmission<false> {
         records: &[Record],
         binding: &BindingReceipt,
     ) -> Result<(ContextView, receiving::RequestSource)> {
-        let target = self.native_followup_target(projection)?;
+        let target = if self.missed_selection.is_none() {
+            self.native_followup_target(projection)?
+        } else {
+            None
+        };
         let preferred_capture = target
             .as_ref()
             .map(|(_, view)| view.target.source.record.record);
-        let (mut source, association) =
-            Ledger::selected_native_followup_page(records, &self.user, binding, preferred_capture)?;
+        let (mut source, association) = Ledger::selected_native_followup_page(
+            records,
+            &self.user,
+            binding,
+            preferred_capture,
+            self.missed_selection,
+        )?;
         if let Some((used, view)) = target {
             if matches!(&view.source, Record::ResidentCapture(capture)
                 if source.resident_captures.first() == Some(capture.as_ref()))
@@ -801,6 +811,7 @@ fn commit<const SAVE: bool>(
                     .is_none(),
             "selected Submit was already retained"
         );
+        let mut missed_selection = None;
         let retain_draft = !SAVE
             && matches!(
                 submission,
@@ -823,6 +834,40 @@ fn commit<const SAVE: bool>(
                 p.head(Namespace::Conversation, id)
                     .is_some_and(|(head, _)| head.actor_id == store.actor_id)
             };
+            let unread = if matches!(
+                submission,
+                Submission::Native | Submission::DisplayedWriter(WriterDisplay::Notice(_))
+            ) {
+                Ledger::missed_selection_before(&records, root.next_sequence)
+            } else {
+                None
+            };
+            if let Some((question, notice, fact)) = unread {
+                let [source] = question.sources.as_slice() else {
+                    bail!("Unread Reader question has no single original capture");
+                };
+                ensure!(
+                    fact.id
+                        == crate::writer::stage(
+                            question.exchange,
+                            "selected-reader-request-failure"
+                        )
+                        && local(question.id)
+                        && local(fact.id)
+                        && local(notice.id)
+                        && matches!(
+                            p.head(Namespace::Source, *source),
+                            Some((head, Some(Record::ResidentCapture(capture))))
+                                if head.actor_id == store.actor_id
+                                    && capture.turn == question.id
+                                    && capture.conversation == conversation
+                                    && capture.before.document == receipt.source.document
+                                    && capture.before.page == receipt.source.page
+                        ),
+                    "Unread Reader question does not match its local bound capture"
+                );
+                missed_selection = Some(question.id);
+            }
             if let Submission::DisplayedWriter(display) = submission {
                 let last = records
                     .iter()
@@ -838,17 +883,21 @@ fn commit<const SAVE: bool>(
                 );
                 match display {
                     WriterDisplay::Notice(revision) => {
-                        let provider_failure = last.mode == Mode::Reader
-                            && last.completion.is_none()
-                            && crate::conversation_feedback::is_opened_reply(last)
-                            && last.text.as_deref()
-                                == Some(
-                                    crate::conversation_feedback::describe_reason(
-                                        &AttemptReason::ProviderFailure,
-                                        false,
+                        let reader_failure = |reason| {
+                            last.mode == Mode::Reader
+                                && last.completion.is_none()
+                                && crate::conversation_feedback::is_opened_reply(last)
+                                && last.text.as_deref()
+                                    == Some(
+                                        crate::conversation_feedback::describe_reason(
+                                            &reason, false,
+                                        )
+                                        .2,
                                     )
-                                    .2,
-                                );
+                        };
+                        let provider_failure = reader_failure(AttemptReason::ProviderFailure);
+                        let selection_notice =
+                            unread.is_some_and(|(_, notice, _)| notice.id == last.id);
                         ensure!(
                             !SAVE
                                 && observation.evidence_procedure == INSTALLED_SAVED_DRAFT
@@ -861,7 +910,9 @@ fn commit<const SAVE: bool>(
                                     && last.outcome == Outcome::Interpreted)
                                     || (last.role == Role::Assistant
                                         && last.outcome == Outcome::Failed
-                                        && (last.mode == Mode::Writer || provider_failure))),
+                                        && (last.mode == Mode::Writer
+                                            || provider_failure
+                                            || selection_notice))),
                             "Notice does not match its original turn"
                         );
                     }
@@ -896,7 +947,8 @@ fn commit<const SAVE: bool>(
                 draft
             }
         } else if let Submission::NativeSuccessor(active) = submission {
-            // A replacement keeps the same draft in Reader context.
+            // A replacement keeps the same source and draft in Reader context.
+            missed_selection = active.missed_selection;
             active.draft.clone()
         } else {
             None
@@ -983,6 +1035,7 @@ fn commit<const SAVE: bool>(
             visit: observation.clone(),
             draft,
             native,
+            missed_selection,
         })
     };
     if SAVE {

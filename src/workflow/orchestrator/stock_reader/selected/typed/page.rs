@@ -360,14 +360,13 @@ pub(super) fn save_notice(
         current.binding_revision() == scope.binding.binding_revision(),
         "Conversation binding changed during notice"
     );
-    let mut armed = StockTypedBaseline::saved_selected_reply(
+    let armed = StockTypedBaseline::saved_selected_notice(
         saved,
         current.binding_revision(),
         current.root_revision(),
         page,
+        revision,
     )?;
-    armed.writer_display =
-        Some(crate::conversation::selected_reviewed_save::WriterDisplay::Notice(revision));
     Ok(Some(armed))
 }
 

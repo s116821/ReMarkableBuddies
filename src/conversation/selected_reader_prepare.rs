@@ -231,7 +231,7 @@ impl ResidentPrepared {
         mut self,
         actor: Uuid,
         reason: &AttemptReason,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Uuid)> {
         use super::selected_reader_output::feedback::request_failure_records;
 
         let [root_record, user_record, _, receipt_record] = self.records.as_mut_slice() else {
@@ -245,10 +245,11 @@ impl ResidentPrepared {
             bail!("selected failure capture records differ");
         };
         ensure!(
-            user.outcome == Outcome::Prepared,
+            user.outcome == Outcome::Prepared && user.text.is_none(),
             "recognition failure had an interpreted request"
         );
         let terminal = request_failure_records(actor, &mut root, &mut user, reason)?;
+        let notice_revision = terminal[0].revision_id;
         root_record.payload = serde_json::to_value(Record::Root(root))?;
         user_record.payload = serde_json::to_value(Record::Turn(user))?;
         self.acknowledgment.root = pending::pin(root_record)?;
@@ -266,7 +267,7 @@ impl ResidentPrepared {
             .extend(terminal.iter().map(|record| record.record_id));
         receipt_record.payload = serde_json::to_value(Record::Receipt(receipt))?;
         self.records.extend(terminal);
-        Ok(self)
+        Ok((self, notice_revision))
     }
 
     #[allow(clippy::too_many_arguments)]

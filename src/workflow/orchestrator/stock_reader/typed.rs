@@ -67,6 +67,30 @@ impl StockTypedBaseline {
         })
     }
 
+    pub(in crate::workflow) fn saved_selected_notice(
+        observation: SourceObservation,
+        binding_revision: Uuid,
+        root_revision: Uuid,
+        page: native_text::NativeText,
+        revision: Uuid,
+    ) -> Result<Self> {
+        let mut armed =
+            Self::saved_selected_reply(observation, binding_revision, root_revision, page)?;
+        armed.writer_display =
+            Some(crate::conversation::selected_reviewed_save::WriterDisplay::Notice(revision));
+        Ok(armed)
+    }
+
+    #[cfg(test)]
+    pub(in crate::workflow) fn saved_notice_revision(&self) -> Option<Uuid> {
+        match &self.writer_display {
+            Some(crate::conversation::selected_reviewed_save::WriterDisplay::Notice(id)) => {
+                Some(*id)
+            }
+            _ => None,
+        }
+    }
+
     pub(in crate::workflow) fn saved_selected_writer(
         observation: SourceObservation,
         binding_revision: Uuid,

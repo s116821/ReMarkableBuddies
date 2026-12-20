@@ -11,8 +11,8 @@ use super::super::{
 use super::*;
 use crate::{
     conversation::{
-        selected_reader_prepare::ResidentPreparedAcknowledgment, ResidentSourceCapture,
-        SelectedBindingCandidate, SelectedWriterImage,
+        selected_reader_prepare::ResidentPreparedAcknowledgment, AttemptReason,
+        ResidentSourceCapture, SelectedBindingCandidate, SelectedWriterImage,
     },
     llm::LLMEngine,
     storage::sync::selected::NotebookPhase,
@@ -303,14 +303,14 @@ impl Opened {
         capture: &ResidentSourceCapture,
         operation: Uuid,
         timestamp: u64,
-        reason: crate::conversation::AttemptReason,
+        reason: AttemptReason,
     ) -> Result<crate::conversation::selected_reader_output::feedback::FailureReply> {
         let token = self.binding.selection();
         let [catalog, preference] = policy.gates();
         let mut reads = policy.reads(ReaderPhase::Result)?;
         SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
             policy.verify_locked(store, reader, token, &mut reads)?;
-            let (selection, _) = ResidentPrepared::new_bound(
+            let (prepared, notice_revision) = ResidentPrepared::new_bound(
                 store,
                 token,
                 capture,
@@ -320,14 +320,17 @@ impl Opened {
                 None,
                 &mut reads,
             )?
-            .into_request_failure(store.actor_id, &reason)?
-            .publish_locked(store, token, &mut reads)?;
+            .into_request_failure(store.actor_id, &reason)?;
+            let (selection, acknowledgment) = prepared.publish_locked(store, token, &mut reads)?;
+            let recognition_notice = (reason == AttemptReason::NoSelection)
+                .then_some((acknowledgment.root.revision_id, notice_revision));
             Ok(
                 crate::conversation::selected_reader_output::feedback::FailureReply {
                     selection,
                     question: None,
                     reason,
                     locally_owned_binding: false,
+                    recognition_notice,
                 },
             )
         })
@@ -464,12 +467,21 @@ impl Opened {
                     reading: Some(text),
                 },
                 _,
-            ) => Ok(Intent::Reader(Box::new(BoundReading {
-                analysis: Orchestrator::<M>::validate_bound_reading(&text)?,
-                history: self.history.clone(),
-                handwriting,
-                first_answer: None,
-            }))),
+            ) => {
+                if self.first_backend.is_some()
+                    && policy.config().reader_enabled()
+                    && !progress_failed.get()
+                    && text.trim().eq_ignore_ascii_case("NONE")
+                {
+                    return Err(super::feedback::RequestFailure(AttemptReason::NoSelection).into());
+                }
+                Ok(Intent::Reader(Box::new(BoundReading {
+                    analysis: Orchestrator::<M>::validate_bound_reading(&text)?,
+                    history: self.history.clone(),
+                    handwriting,
+                    first_answer: None,
+                })))
+            }
             (SourceIntent::Reader { reading: None } | SourceIntent::Unresolved, _) => {
                 anyhow::bail!("selected Reader interpretation absent")
             }

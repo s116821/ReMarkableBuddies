@@ -504,7 +504,19 @@ enum ReaderSavePending {
     // Titles and failure notices already have a root. Neither settles an answer.
     DraftBoundary(crate::storage::Uuid),
     Ordinary(Box<(crate::conversation::PendingResidentReaderOutput, String)>),
-    Selected(Box<crate::conversation::selected_reader_output::Pending>),
+    Selected(SelectedSave),
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(super) enum SelectedSave {
+    Answer(Box<crate::conversation::selected_reader_output::Pending>),
+    Notice {
+        conversation: crate::storage::Uuid,
+        document: crate::storage::Uuid,
+        page: crate::storage::Uuid,
+        root: crate::storage::Uuid,
+        revision: crate::storage::Uuid,
+    },
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -1274,7 +1286,32 @@ impl ResidentSourceOwner {
                     stored_answer,
                 )?
             }
-            ReaderSavePending::Selected(selected) => {
+            ReaderSavePending::Selected(SelectedSave::Notice {
+                conversation,
+                document,
+                page,
+                root,
+                revision,
+            }) => {
+                ensure!(
+                    observation.document == *document
+                        && observation.page == *page
+                        && !observation.visit.is_empty()
+                        && observation
+                            .content_revision
+                            .as_deref()
+                            .is_some_and(crate::storage::valid_digest),
+                    "Reader notice save differs from its render visit"
+                );
+                if let Some(scene) = baseline {
+                    let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_notice(
+                        observation, save.binding_revision, *root, scene, *revision,
+                    )?;
+                    self.editor.arm_selected(*conversation, Some(armed));
+                }
+                return Ok(true);
+            }
+            ReaderSavePending::Selected(SelectedSave::Answer(selected)) => {
                 let root = selected.complete_editor_answer(&observation, baseline.as_ref())?;
                 if let Some(page) = baseline {
                     let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_reply(
@@ -3683,11 +3720,7 @@ impl ResidentSourceOwner {
         mut page: super::selected_resident_reader::bound::FirstAnswerPage,
         text: super::resident_output::ResidentOutputText<'_>,
         end: Instant,
-        start: &mut dyn FnMut(
-            &SelectedFirstOutputTarget,
-        ) -> Result<
-            Option<crate::conversation::selected_reader_output::Pending>,
-        >,
+        start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
     ) -> Result<()> {
         self.render_selected_first_output(health, &mut page, text, end, start)
     }
@@ -3719,11 +3752,7 @@ impl ResidentSourceOwner {
         page: &mut super::selected_resident_reader::bound::FirstAnswerPage,
         text: super::resident_output::ResidentOutputText<'_>,
         end: Instant,
-        start: &mut dyn FnMut(
-            &SelectedFirstOutputTarget,
-        ) -> Result<
-            Option<crate::conversation::selected_reader_output::Pending>,
-        >,
+        start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
     ) -> Result<()> {
         self.render_selected_first_output_with_writer(health, page, text, end, start, None)
     }
@@ -3735,11 +3764,7 @@ impl ResidentSourceOwner {
         page: &mut super::selected_resident_reader::bound::FirstAnswerPage,
         text: super::resident_output::ResidentOutputText<'_>,
         end: Instant,
-        start: &mut dyn FnMut(
-            &SelectedFirstOutputTarget,
-        ) -> Result<
-            Option<crate::conversation::selected_reader_output::Pending>,
-        >,
+        start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
         draft: Option<&crate::conversation::SelectedWriterAcknowledgment>,
     ) -> Result<()> {
         use super::resident_output::{exact, format_answer_after_question, ResidentOutputText};
@@ -3928,8 +3953,7 @@ impl ResidentSourceOwner {
             }
             return Ok(());
         }
-        // Feedback stays a failed turn. Only a generated answer has a
-        // Pending intent that can become a completed model answer.
+        // A saved notice can arm a new Submit without completing an answer.
         if let Some(pending) = pending {
             let expected = match previous {
                 Some(prefix) => prefix + &expected,
@@ -3942,7 +3966,7 @@ impl ResidentSourceOwner {
                 binding_revision: binding.binding_revision(),
                 render_session,
                 render_profile,
-                pending: Some(ReaderSavePending::Selected(Box::new(pending))),
+                pending: Some(ReaderSavePending::Selected(pending)),
                 question_ink: None,
                 input: None,
             });
@@ -5701,10 +5725,15 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    type SavedNotice =
+        Rc<RefCell<Option<(crate::conversation::SourceObservation, ConversationId)>>>;
+
+    #[cfg(feature = "installed-resident-output")]
     #[derive(Clone)]
     pub(crate) struct FirstAnswerFixture {
         pub writes: Rc<RefCell<Vec<String>>>,
         pub saved: Option<Rc<RefCell<Vec<String>>>>,
+        pub notice: Option<SavedNotice>,
         pub depart_during_question: bool,
         pub progress_events: Option<Rc<RefCell<Vec<&'static str>>>>,
     }
@@ -5846,6 +5875,12 @@ pub(crate) mod tests {
         workflow.enable_service_health(ServiceHealth::fixture(notify))?;
         workflow.configure_resident_source(profile, store.clone())?;
         let owner = workflow.resident_source.as_mut().unwrap();
+        let notice = first_answer
+            .as_ref()
+            .and_then(|fixture| fixture.notice.as_ref());
+        if notice.is_some() {
+            owner.editor.enable_notice_fixture();
+        }
         let events = first_answer
             .as_ref()
             .and_then(|fixture| fixture.progress_events.clone())
@@ -6008,7 +6043,7 @@ pub(crate) mod tests {
             Err(error) => Err(error),
         };
         let finish = finish_selected_request(&mut workflow);
-        if result.is_ok() && finish.is_ok() && !writer_draft_only {
+        if (result.is_ok() || notice.is_some()) && finish.is_ok() && !writer_draft_only {
             if let Some(fixture) = first_answer
                 .as_ref()
                 .filter(|fixture| !fixture.writes.borrow().is_empty())
@@ -6033,6 +6068,9 @@ pub(crate) mod tests {
                             owner.reader_save.is_some(),
                             "finalization claimed an unsaved reply"
                         );
+                        if notice.is_some() {
+                            assert!(owner.editor.notice_fixture().is_none());
+                        }
                         wait_for_release_using(&mut workflow, |progress| {
                             saved.replace(fixture.writes.borrow().clone());
                             progress()
@@ -6046,6 +6084,10 @@ pub(crate) mod tests {
                                 .is_none(),
                             "idle save was not consumed"
                         );
+                        if let Some(out) = notice {
+                            let owner = workflow.resident_source.as_ref().unwrap();
+                            out.replace(owner.editor.notice_fixture());
+                        }
                     }
                 } else {
                     assert!(workflow
@@ -6649,7 +6691,9 @@ pub(crate) mod tests {
         )
         .unwrap();
         let (payload, images) = continuation.observed.unwrap();
-        assert_eq!(payload["history"], serde_json::json!([question]));
+        let mut expected_history = serde_json::json!([question]);
+        expected_history[0]["input"] = serde_json::json!("handwriting");
+        assert_eq!(payload["history"], expected_history);
         assert_eq!(images, batches.borrow()[0]);
         let images = payload["historical_images"].as_array().unwrap();
         assert_eq!(images.len(), 4);
@@ -6944,6 +6988,7 @@ pub(crate) mod tests {
                     watch: Box::new(shared_source_submission::SavedScene {
                         switch: None,
                         scene,
+                        native_scene: fixture.notice.is_some(),
                         immediate_writes: true,
                         previous: String::new(),
                         session: runtime_session(runtime),
@@ -7086,6 +7131,7 @@ pub(crate) mod tests {
             };
             Ok(Some(Box::new(shared_source_submission::SavedScene {
                 switch: self.reader_switch.clone(),
+                native_scene: false,
                 scene: scene.clone(),
                 immediate_writes: self
                     .rendered_text

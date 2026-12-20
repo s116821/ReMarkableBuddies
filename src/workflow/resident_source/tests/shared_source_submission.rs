@@ -2906,6 +2906,7 @@ enum NotebookHeading {
 
 pub(super) struct SavedScene {
     pub(super) switch: Option<PathBuf>,
+    pub(super) native_scene: bool,
     pub(super) scene: Rc<RefCell<Vec<String>>>,
     pub(super) immediate_writes: bool,
     pub(super) previous: String,
@@ -2983,6 +2984,23 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
             return Ok(None);
         }
         Ok(Some(self.observation(&saved, self.evidence_procedure)))
+    }
+
+    fn observe_selected_reply(
+        &mut self,
+        expected: &str,
+    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+        let Some(observation) = self.observe(expected)? else {
+            return Ok(None);
+        };
+        let baseline = self
+            .native_scene
+            .then(|| crate::device::native_text::read(&staged_question_scene(expected)))
+            .transpose()?;
+        Ok(Some(crate::workflow::resident_output::ReaderReplySave {
+            observation,
+            baseline,
+        }))
     }
 
     fn observe_submitted_reply(
