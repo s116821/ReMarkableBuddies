@@ -3,19 +3,8 @@ use remarkable_reader_buddy::conversation_layout::{plan, Geometry, PresentationI
 use remarkable_reader_buddy::storage::Uuid;
 fn context(turns: Vec<Turn>) -> ContextView {
     ContextView {
-        target_uses: vec![],
-        region_sources: vec![],
-        targets: vec![],
         turns,
-        sources: vec![],
-        normalized_text: vec![],
-        archived_sources: vec![],
-        captures: vec![],
-        legacy_captures: vec![],
-        development_captures: vec![],
-        resident_captures: vec![],
-        missing_media: vec![],
-        selection: None,
+        ..Default::default()
     }
 }
 fn identity(conversation: Uuid) -> PresentationIdentity {
