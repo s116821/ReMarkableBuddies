@@ -1332,7 +1332,7 @@ impl ResidentSourceOwner {
                         Some(*revision),
                     );
                     if !listen_here {
-                        self.editor.recheck_after_notice();
+                        self.editor.recheck_visit();
                         return Ok(true);
                     }
                     let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_notice(
@@ -1356,7 +1356,7 @@ impl ResidentSourceOwner {
         if let Some(page) = baseline {
             use super::orchestrator::stock_reader::StockTypedBaseline;
             if !listen_here {
-                self.editor.recheck_after_notice();
+                self.editor.recheck_visit();
             } else if self.editor.supports_history() {
                 let armed = StockTypedBaseline::native_arm(
                     &ledger,
