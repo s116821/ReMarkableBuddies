@@ -3823,6 +3823,12 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let records =
             SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+        let marks = records.iter().filter(|record| {
+            matches!(
+                record, Record::Receipt(receipt) if receipt.marked_question.is_some()
+            )
+        });
+        assert_eq!(marks.count(), usize::from(fail_at > 1));
         if depart_during_question {
             result.context("foreground loss discarded the accepted Reader question")?;
             let binding = records
