@@ -9,11 +9,13 @@ use std::{
 
 pub mod baseline;
 mod batch;
+pub(super) use batch::observe_phased;
 pub use batch::{observe_many, ServiceBatch};
 #[cfg(feature = "development-resident-bootstrap")]
 pub mod bootstrap;
 pub mod companion;
 mod native_bus;
+pub(super) use native_bus::SamplePoint;
 mod properties;
 pub mod vendor;
 

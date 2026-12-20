@@ -165,35 +165,61 @@ impl Bus {
 
 type Fields = std::collections::HashMap<String, zbus::OwnedVariant>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::workflow::resident_supervisor) enum SamplePoint {
+    Edge,
+    Wait,
+}
+
+impl SamplePoint {
+    pub(in crate::workflow::resident_supervisor) fn needs_owner_check(
+        self,
+        live_session: bool,
+    ) -> bool {
+        !live_session || self == Self::Wait
+    }
+}
+
+pub(super) fn with_sample_progress<T>(
+    progress: &mut dyn FnMut(SamplePoint) -> Result<()>,
+    read: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
+) -> Result<T> {
+    progress(SamplePoint::Edge)?;
+    let result = read(&mut || progress(SamplePoint::Wait))?;
+    progress(SamplePoint::Edge)?;
+    Ok(result)
+}
+
 fn sample(
     units: &[&str],
     deadline: Instant,
-    progress: &mut dyn FnMut() -> Result<()>,
+    progress: &mut dyn FnMut(SamplePoint) -> Result<()>,
     mut consume: impl FnMut(Fields) -> Result<()>,
 ) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(3);
     for unit in units {
         validate_unit(unit)?;
     }
-    progress()?;
-    let replies = with_bus(deadline, progress, |bus, progress| {
-        // Units within one sample are independent. Finish this whole batch
-        // before checking the group or starting the other side of the bracket.
-        wait(
-            &bus.runtime,
-            deadline,
-            limit,
-            progress,
-            futures_util::future::try_join_all(units.iter().map(|unit| bus.fields(unit))),
-        )
+    with_sample_progress(progress, |waiting| {
+        let replies = with_bus(deadline, waiting, |bus, progress| {
+            // Units within one sample are independent. Finish this whole batch
+            // before checking the group or starting the other side of the bracket.
+            wait(
+                &bus.runtime,
+                deadline,
+                limit,
+                progress,
+                futures_util::future::try_join_all(units.iter().map(|unit| bus.fields(unit))),
+            )
+        })?;
+        for reply in replies {
+            // Bound the full dictionary before decoding unrelated properties.
+            let body = reply.body();
+            ensure!(body.len() <= 256 * 1024, "oversized service property reply");
+            consume(body.deserialize()?)?;
+        }
+        Ok(())
     })?;
-    for reply in replies {
-        // Bound the full dictionary before decoding unrelated properties.
-        let body = reply.body();
-        ensure!(body.len() <= 256 * 1024, "oversized service property reply");
-        consume(body.deserialize()?)?;
-    }
-    progress()?;
     crate::workflow::resident_request::before(deadline, "service observation deadline expired")?;
     ensure!(
         Instant::now() < limit,
@@ -206,7 +232,7 @@ pub(super) fn observe_many(
     units: &[&str],
     keys: &[&'static str],
     deadline: Instant,
-    progress: &mut dyn FnMut() -> Result<()>,
+    progress: &mut dyn FnMut(SamplePoint) -> Result<()>,
 ) -> Result<Vec<properties::Selected>> {
     let mut records = Vec::with_capacity(units.len());
     let mut size = 0;
@@ -221,7 +247,7 @@ pub(super) fn observe_many(
 pub(super) fn observe(unit: &str, keys: &[&'static str], deadline: Instant) -> Result<Vec<u8>> {
     use std::fmt::Write;
     let mut output = String::new();
-    sample(&[unit], deadline, &mut || Ok(()), |fields| {
+    sample(&[unit], deadline, &mut |_| Ok(()), |fields| {
         for (key, value) in properties::selected(fields, keys, &mut 0)? {
             writeln!(output, "{key}={value}")?;
         }
@@ -233,7 +259,7 @@ pub(super) fn observe(unit: &str, keys: &[&'static str], deadline: Instant) -> R
 #[cfg(feature = "development-resident-bootstrap")]
 pub(super) fn observe_fields(unit: &str, deadline: Instant) -> Result<Fields> {
     let mut result = None;
-    sample(&[unit], deadline, &mut || Ok(()), |fields| {
+    sample(&[unit], deadline, &mut |_| Ok(()), |fields| {
         result = Some(fields);
         Ok(())
     })?;
