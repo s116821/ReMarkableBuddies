@@ -103,6 +103,20 @@ fn last_opened_identity(content: &Value) -> Result<(&str, &str)> {
     Ok((page, visit))
 }
 
+/// cPages can persist the deletion bit as an integer (observed on 3.29.2.1).
+/// Document metadata uses a different, top-level flag.
+pub(crate) fn page_deleted(row: &Value) -> Result<bool> {
+    let Some(deleted) = row.get("deleted") else {
+        return Ok(false);
+    };
+    match &deleted["value"] {
+        Value::Bool(value) => Ok(*value),
+        Value::Number(value) if value.as_u64() == Some(1) => Ok(true),
+        Value::Number(value) if value.as_u64() == Some(0) => Ok(false),
+        _ => anyhow::bail!("unknown page deletion state"),
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 pub(crate) fn page_marked_deleted(content: &Value, target: crate::storage::Uuid) -> Result<bool> {
     let target = target.to_string();
@@ -114,10 +128,10 @@ pub(crate) fn page_marked_deleted(content: &Value, target: crate::storage::Uuid)
             .as_str()
             .is_some_and(|id| id.eq_ignore_ascii_case(&target))
     });
-    Ok(matching
-        .next()
-        .is_some_and(|entry| entry["deleted"]["value"] == true)
-        && matching.next().is_none())
+    let Some(entry) = matching.next() else {
+        return Ok(false);
+    };
+    Ok(page_deleted(entry)? && matching.next().is_none())
 }
 
 /// Visible (ordering key, page ID) pairs from the saved notebook.
@@ -131,7 +145,7 @@ pub(crate) fn saved_page_order(content: &Value) -> Result<Vec<(&str, &str)>> {
     );
     let mut order = Vec::new();
     for entry in pages {
-        if entry["deleted"]["value"] == true {
+        if page_deleted(entry)? {
             continue;
         }
         let id = entry["id"].as_str().context("Missing ordered page ID")?;
@@ -306,14 +320,8 @@ pub(crate) fn ordered_pages(content: &Value) -> Result<Vec<OrderedPage>> {
     let mut order = Vec::new();
     let mut ids = std::collections::BTreeSet::new();
     for entry in entries {
-        let deleted = &entry["deleted"];
-        if !deleted.is_null() {
-            let value = deleted["value"]
-                .as_bool()
-                .context("Unknown page deletion state")?;
-            if value {
-                continue;
-            }
+        if page_deleted(entry)? {
+            continue;
         }
         let id = entry["id"].as_str().context("Missing navigation page ID")?;
         let key = entry["idx"]["value"]
@@ -679,7 +687,8 @@ pub(crate) enum OrdinaryPage {
 #[cfg(target_os = "linux")]
 pub(crate) fn eligible_page(content: &Value, page: &Value, installed: bool) -> bool {
     let notebook = content["fileType"] == "notebook";
-    let live = page.get("deleted").is_none() || (installed && page["deleted"]["value"] == false);
+    let live =
+        page.get("deleted").is_none() || (installed && matches!(page_deleted(page), Ok(false)));
     live && (!notebook || (page["template"]["value"] == "Blank" && page.get("redir").is_none()))
 }
 
@@ -711,7 +720,7 @@ pub(crate) fn backing_page(
                 if index >= count {
                     return Ok(None);
                 }
-                if installed && candidate["deleted"]["value"] == true {
+                if installed && page_deleted(candidate)? {
                     continue;
                 }
                 if !redirects.insert(index) {

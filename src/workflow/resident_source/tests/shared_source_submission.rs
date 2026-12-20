@@ -4270,10 +4270,16 @@ fn check_ordinary_submissions(
                     deletion,
                     StockOpening::UnprovenDeletion | StockOpening::RestoredMissing
                 ) {
+                    // The native editor retained an integer flag for the removed page on 3.29.
+                    let deleted = if native_deleted {
+                        serde_json::json!(1)
+                    } else {
+                        serde_json::json!(true)
+                    };
                     saved["cPages"]["pages"]
                         .as_array_mut()
                         .unwrap()
-                        .push(serde_json::json!({"id":target, "deleted":{"value":true}}));
+                        .push(serde_json::json!({"id":target, "deleted":{"value":deleted}}));
                 }
                 predecessor = Some(target);
                 conversation = replacement_conversation_id(conversation, target);

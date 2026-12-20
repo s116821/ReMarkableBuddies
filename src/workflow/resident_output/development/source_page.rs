@@ -47,12 +47,10 @@ fn order_matches(
             .iter()
             .any(|page| page.get("idx").is_some() || page.get("deleted").is_some())
     {
+        use crate::device::native_page::page_deleted;
         let page_id = facts.page().page.to_string();
         let mut seen_source = false;
         for entry in pages {
-            if let Some(deleted) = entry.get("deleted") {
-                ensure!(deleted["value"].is_boolean(), "unknown page deletion state");
-            }
             if entry["id"]
                 .as_str()
                 .is_some_and(|id| id.eq_ignore_ascii_case(&page_id))
@@ -63,12 +61,17 @@ fn order_matches(
         }
         // Unindexed PDF tables keep their saved array order.
         if !notebook && pages.iter().all(|entry| entry.get("idx").is_none()) {
-            let visible = pages
-                .iter()
-                .filter(|entry| entry["deleted"]["value"] != true);
-            return Ok(visible
-                .map(|entry| entry["id"].as_str().unwrap_or_default())
-                .eq(facts.order().iter().map(ToString::to_string)));
+            let mut expected = facts.order().iter();
+            for entry in pages {
+                if !page_deleted(entry)?
+                    && !expected
+                        .next()
+                        .is_some_and(|id| entry["id"] == id.to_string())
+                {
+                    return Ok(false);
+                }
+            }
+            return Ok(expected.next().is_none());
         }
         let visible = crate::device::native_page::saved_page_order(content)?;
         return Ok(visible.len() == facts.order().len()
@@ -245,6 +248,36 @@ mod tests {
         assert!(!eligible(&content, &source_row, false));
         assert!(!eligible(&content, &deleted_row, true));
 
+        // A one-page notebook on 3.29 retained the removed successor as a
+        // second indexed row with an integer tombstone.
+        let mut saved = json!({
+            "fileType":"notebook", "orientation":"portrait", "zoomMode":"bestFit",
+            "pageCount":1, "cPages":{"pages":[
+                {"id":source.to_string(), "idx":{"value":"ba"}, "template":{"value":"Blank"}},
+                {"id":removed, "idx":{"value":"bb"}, "deleted":{"timestamp":"1:1","value":1}}
+            ]}
+        });
+        assert_eq!(
+            ordinary_page(&saved, &single, true).unwrap(),
+            Some(OrdinaryPage::Notebook)
+        );
+        assert_eq!(
+            crate::device::native_page::ordered_pages(&saved)
+                .unwrap()
+                .len(),
+            1
+        );
+        #[cfg(feature = "installed-resident-output")]
+        assert!(
+            crate::device::native_page::page_marked_deleted(&saved, removed.parse().unwrap())
+                .unwrap()
+        );
+        saved["cPages"]["pages"][0]["deleted"] = json!({"value": 0});
+        assert_eq!(
+            ordinary_page(&saved, &single, true).unwrap(),
+            Some(OrdinaryPage::Notebook)
+        );
+
         let plain_source = json!({"id": source.to_string(), "template": {"value": "Blank"}});
         let plain = json!({"fileType": "notebook", "cPages": {"pages": [plain_source]}});
         assert!(matches_order(&plain, &single, true).unwrap());
@@ -262,7 +295,13 @@ mod tests {
         assert!(!matches_order(&content, &single, true).unwrap());
         assert!(!matches_order(&content, &observed(vec![neighbor, source]), true).unwrap());
         assert!(!matches_order(&content, &both, false).unwrap());
-        for unknown in [Value::Null, json!({}), json!({"value": "unknown"})] {
+        for unknown in [
+            Value::Null,
+            json!({}),
+            json!({"value": "unknown"}),
+            json!({"value": "1"}),
+            json!({"value": 2}),
+        ] {
             content["cPages"]["pages"][1]["deleted"] = unknown;
             assert!(matches_order(&content, &both, true).is_err());
         }

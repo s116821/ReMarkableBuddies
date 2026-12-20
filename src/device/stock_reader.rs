@@ -454,7 +454,9 @@ impl Notebook {
             .as_array()
             .and_then(|pages| {
                 pages.iter().find(|row| {
-                    row["id"] == page && row["deleted"]["value"] != true && row["redir"].is_null()
+                    row["id"] == page
+                        && matches!(native_page::page_deleted(row), Ok(false))
+                        && row["redir"].is_null()
                 })
             })
             .and_then(|row| row["template"]["value"].as_str())
