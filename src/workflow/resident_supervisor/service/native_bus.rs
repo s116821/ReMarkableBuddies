@@ -163,8 +163,6 @@ impl Bus {
     }
 }
 
-type Fields = std::collections::HashMap<String, zbus::OwnedVariant>;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::workflow::resident_supervisor) enum SamplePoint {
     Edge,
@@ -194,7 +192,7 @@ fn sample(
     units: &[&str],
     deadline: Instant,
     progress: &mut dyn FnMut(SamplePoint) -> Result<()>,
-    mut consume: impl FnMut(Fields) -> Result<()>,
+    mut consume: impl FnMut(&zbus::message::Body) -> Result<()>,
 ) -> Result<()> {
     let limit = Instant::now() + Duration::from_secs(3);
     for unit in units {
@@ -213,10 +211,10 @@ fn sample(
             )
         })?;
         for reply in replies {
-            // Bound the full dictionary before decoding unrelated properties.
+            // Bound the whole dictionary before either consumer decodes it.
             let body = reply.body();
             ensure!(body.len() <= 256 * 1024, "oversized service property reply");
-            consume(body.deserialize()?)?;
+            consume(&body)?;
         }
         Ok(())
     })?;
@@ -236,8 +234,8 @@ pub(super) fn observe_many(
 ) -> Result<Vec<properties::Selected>> {
     let mut records = Vec::with_capacity(units.len());
     let mut size = 0;
-    sample(units, deadline, progress, |fields| {
-        records.push(properties::selected(fields, keys, &mut size)?);
+    sample(units, deadline, progress, |body| {
+        records.push(properties::selected(body.deserialize()?, keys, &mut size)?);
         Ok(())
     })?;
     Ok(records)
@@ -247,8 +245,8 @@ pub(super) fn observe_many(
 pub(super) fn observe(unit: &str, keys: &[&'static str], deadline: Instant) -> Result<Vec<u8>> {
     use std::fmt::Write;
     let mut output = String::new();
-    sample(&[unit], deadline, &mut |_| Ok(()), |fields| {
-        for (key, value) in properties::selected(fields, keys, &mut 0)? {
+    sample(&[unit], deadline, &mut |_| Ok(()), |body| {
+        for (key, value) in properties::selected(body.deserialize()?, keys, &mut 0)? {
             writeln!(output, "{key}={value}")?;
         }
         Ok(())
@@ -257,10 +255,13 @@ pub(super) fn observe(unit: &str, keys: &[&'static str], deadline: Instant) -> R
 }
 
 #[cfg(feature = "development-resident-bootstrap")]
-pub(super) fn observe_fields(unit: &str, deadline: Instant) -> Result<Fields> {
+pub(super) fn observe_fields(
+    unit: &str,
+    deadline: Instant,
+) -> Result<std::collections::HashMap<String, zbus::OwnedVariant>> {
     let mut result = None;
-    sample(&[unit], deadline, &mut |_| Ok(()), |fields| {
-        result = Some(fields);
+    sample(&[unit], deadline, &mut |_| Ok(()), |body| {
+        result = Some(body.deserialize()?);
         Ok(())
     })?;
     result.ok_or_else(|| anyhow::anyhow!("missing service properties"))
