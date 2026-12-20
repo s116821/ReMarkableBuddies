@@ -269,11 +269,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         let exchange = opened.exchange;
         let id = opened_reply_id(exchange);
         let failure = error.downcast_ref::<OpenedReaderFailureAt>();
+        let (generation, heads) = self
+            .ledger
+            .store()
+            .conditional_snapshot(Namespace::Conversation, conversation)?;
         let mut expected = if let Some(failure) = failure {
-            let (generation, heads) = self
-                .ledger
-                .store()
-                .conditional_snapshot(Namespace::Conversation, conversation)?;
             if generation != failure.generation
                 || !matches!(heads.as_slice(), [head] if failure.root.0.contains(&head.revision_id))
             {
@@ -283,8 +283,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             failure.root.clone()
         } else {
-            self.ledger
-                .expected(Namespace::Conversation, conversation)?
+            crate::conversation::ExpectedHeads(
+                heads.into_iter().map(|head| head.revision_id).collect(),
+            )
         };
         let records = self.ledger.inspect(conversation, false)?;
         let turns: Vec<_> = records
@@ -338,6 +339,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let request = user
             .and_then(|turn| turn.text.as_deref())
             .or(opened.request.as_deref());
+        let reader = opened.mode == crate::conversation::Mode::Reader;
         let original = Turn {
             id: Uuid::new_v4(),
             conversation,
@@ -452,22 +454,25 @@ impl<M: LLMEngine> Orchestrator<M> {
             let output = request
                 .filter(|_| shown.is_none())
                 .map(|request| format_exchange(request, message));
+            use crate::workflow::resident_source::ResidentReply;
+            let root = feedback.historical.applied_root_revision;
             let mut render = |body: &str| {
                 self.workflow.render_resident_answer(
                     &self.ledger,
                     conversation,
-                    ResidentOutputText::Plain(body),
+                    if reader {
+                        ResidentReply::ReaderNotice { body, root }
+                    } else {
+                        ResidentOutputText::Plain(body).into()
+                    },
                     Some(binding),
                     &mut || {
-                        if let Some(failure) = failure {
-                            self.ledger.store().with_current_heads(
-                                failure.generation,
-                                Namespace::Conversation,
-                                [(conversation, feedback.historical.applied_root_revision)],
-                                || (),
-                            )?;
-                        }
-                        Ok(())
+                        self.ledger.store().with_current_heads(
+                            generation,
+                            Namespace::Conversation,
+                            [(conversation, root)],
+                            || (),
+                        )
                     },
                 )
             };

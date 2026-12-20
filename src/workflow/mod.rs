@@ -589,11 +589,11 @@ impl Workflow {
     #[cfg(target_os = "linux")]
     /// Selected resident output uses retained Session plus an explicit qualified
     /// native backend; it never downgrades to the ordinary legacy renderer.
-    pub(super) fn render_resident_answer(
+    pub(super) fn render_resident_answer<'a>(
         &mut self,
         ledger: &crate::conversation::Ledger,
         conversation: crate::storage::Uuid,
-        text: resident_output::ResidentOutputText<'_>,
+        text: impl Into<resident_source::ResidentReply<'a>>,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
         before_effect: &mut dyn FnMut() -> Result<()>,
     ) -> Result<resident_output::ResidentOutputOutcome> {
