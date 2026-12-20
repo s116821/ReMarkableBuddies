@@ -1262,7 +1262,7 @@ fn run_owned_source<E: LLMEngine>(
             content.0.add_text_content("Ground the note only in source_units from the masked region. Use conversation history and preferences to understand the request and format. They do not supply facts about the selected content.");
         }
         if matches!(accepted, WriterUser::Composer(_)) {
-            if !history.handwritten.is_empty() {
+            if submitted_history.is_some_and(|history| !history.handwritten.is_empty()) {
                 content.0.add_text_content(HANDWRITTEN_HISTORY_INSTRUCTION);
             }
             if matches!(request, Request::Refine { .. }) {
