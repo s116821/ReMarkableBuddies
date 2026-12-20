@@ -31,6 +31,7 @@ enum PublicationPoint {
 thread_local! {
     static PUBLICATION_FAULT: std::cell::Cell<Option<PublicationPoint>> = const { std::cell::Cell::new(None) };
     static AFTER_OUTCOME: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static ATTEMPT_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn after_next_outcome(action: impl FnOnce() + 'static) {
@@ -226,6 +227,8 @@ fn validate_reply(original: &HistoricalFrame, response: &HistoricalFrame) -> Res
 }
 impl Attempt {
     fn historical(&self) -> Result<HistoricalAttempt> {
+        #[cfg(test)]
+        ATTEMPT_DECODES.set(ATTEMPT_DECODES.get() + 1);
         ensure!(!self.conversation.is_nil(), "nil native conversation");
         let request = decode(&self.frame)?;
         ensure!(
@@ -359,12 +362,20 @@ impl State {
             self.attempts.len() <= MAX_ATTEMPTS,
             "native journal capacity exceeded"
         );
+        let history = self
+            .attempts
+            .iter()
+            .map(Attempt::historical)
+            .collect::<Result<Vec<_>>>()?;
+        self.check_reservations(&history)?;
+        Ok(history)
+    }
+
+    fn check_reservations(&self, history: &[HistoricalAttempt]) -> Result<()> {
         let mut operations = std::collections::HashSet::new();
         // Editor edits and navigation have independent effect reservations.
-        let mut reserved = std::collections::HashMap::<(Uuid, bool), usize>::new();
-        let mut history: Vec<HistoricalAttempt> = Vec::new();
-        for attempt in &self.attempts {
-            let value = attempt.historical()?;
+        let mut reserved = std::collections::HashMap::<(Uuid, bool), &HistoricalAttempt>::new();
+        for value in history {
             ensure!(
                 !value.draft_superseded || self.format >= 3,
                 "Superseded draft requires journal format 3"
@@ -382,18 +393,17 @@ impl State {
                 "duplicate native operation"
             );
             let reservation = (value.conversation, is_editor_effect(value.request.frame()));
-            if let Some(index) = reserved.get(&reservation) {
+            if let Some(prior) = reserved.get(&reservation) {
                 ensure!(
-                    history[*index].permits_followup(value.request.frame()),
+                    prior.permits_followup(value.request.frame()),
                     "native attempt violates prior conversation reservation"
                 );
             }
             if !value.known_no_effect() {
-                reserved.insert(reservation, history.len());
+                reserved.insert(reservation, value);
             }
-            history.push(value);
         }
-        Ok(history)
+        Ok(())
     }
 }
 fn load_validated(path: &Path, actor: Uuid) -> Result<(State, Vec<HistoricalAttempt>)> {
@@ -410,9 +420,13 @@ fn load_validated(path: &Path, actor: Uuid) -> Result<(State, Vec<HistoricalAtte
     let history = state.validate(actor)?;
     Ok((state, history))
 }
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(all(target_os = "linux", feature = "installed-resident-output"), test))]
 fn persist(path: &Path, state: &State) -> Result<()> {
     state.validate(state.actor)?;
+    write_validated(path, state)
+}
+#[cfg(any(target_os = "linux", test))]
+fn write_validated(path: &Path, state: &State) -> Result<()> {
     let bytes = serde_json::to_vec(state)?;
     ensure!(
         bytes.len() <= MAX_JOURNAL,
@@ -559,11 +573,14 @@ fn reserve(
         outcome: Outcome::Reserved {},
         history,
     };
-    attempt.historical()?;
+    let next = attempt.historical()?;
     store.with_owned_local_io(|root, actor| {
         let path = root.join(JOURNAL_FILE);
         let (mut state, history) = load_validated(&path, actor)?;
         ensure!(state.attempts.len() < MAX_ATTEMPTS, "native journal full");
+        // The locked history is valid. Check the one new reservation against
+        // every prior operation without decoding the unchanged frames again.
+        let request = next.request.frame();
         for prior in history {
             ensure!(
                 prior.request.frame().operation != request.operation,
@@ -580,20 +597,21 @@ fn reserve(
         state.attempts.push(attempt);
         #[cfg(test)]
         publication_fault(PublicationPoint::Reservation)?;
-        persist(&path, &state)
+        write_validated(&path, &state)
     })
 }
 #[cfg(any(target_os = "linux", test))]
 fn finish(store: &Store, request: &Frame, outcome: Outcome) -> Result<()> {
     store.with_owned_local_io(|root, actor| {
         let path = root.join(JOURNAL_FILE);
-        let (mut state, _) = load_validated(&path, actor)?;
+        let (mut state, mut history) = load_validated(&path, actor)?;
         let original = encode(request)?;
-        let attempt = state
+        let index = state
             .attempts
-            .iter_mut()
-            .find(|attempt| attempt.frame == original)
+            .iter()
+            .position(|attempt| attempt.frame == original)
             .context("native reservation missing")?;
+        let attempt = &mut state.attempts[index];
         ensure!(
             matches!(attempt.outcome, Outcome::Reserved {}) || attempt.outcome == outcome,
             "native outcome already recorded"
@@ -602,7 +620,11 @@ fn finish(store: &Store, request: &Frame, outcome: Outcome) -> Result<()> {
         state.format = state.format.max(2);
         #[cfg(test)]
         publication_fault(PublicationPoint::Outcome)?;
-        persist(&path, &state)?;
+        // Only this row changed under the same store lock. Its reply can
+        // affect later reservations, so check the entire sequence again.
+        history[index] = attempt.historical()?;
+        state.check_reservations(&history)?;
+        write_validated(&path, &state)?;
         #[cfg(test)]
         if let Some(action) = AFTER_OUTCOME.with(|slot| slot.borrow_mut().take()) {
             action();
