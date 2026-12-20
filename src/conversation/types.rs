@@ -379,6 +379,9 @@ pub struct ContextBudget {
 }
 #[derive(Clone, Debug, Default)]
 pub struct ContextView {
+    /// Interpreted requests tied to original ink in this snapshot. This is
+    /// model context only, never permission to teach the handwriting profile.
+    pub handwritten: BTreeSet<Uuid>,
     pub target_uses: Vec<super::target::TargetUse>,
     pub region_sources: Vec<super::target::RegionSource>,
     pub targets: Vec<super::target::TargetView>,

@@ -2837,7 +2837,7 @@ impl Ledger {
         binding: Option<&HistoricalPageAssociation>,
         budget: &ContextBudget,
         token_count: impl Fn(&[Turn]) -> Result<usize>,
-    ) -> Result<(ContextView, BTreeSet<Uuid>)> {
+    ) -> Result<ContextView> {
         Self::context_token_limit(selection, budget)?;
         let mut records = self.inspect(conversation, false)?;
         if let Some(before) = before {
@@ -2851,29 +2851,17 @@ impl Ledger {
             ContextPurpose::BoundReader(page.receipt(), Some(&unconfirmed_outputs), None)
         });
         if !binding.is_some_and(HistoricalPageAssociation::uses_bound_followup_source) {
-            let view =
-                self.context_with_sources(records, selection, budget, token_count, purpose)?;
-            let handwritten = view.handwritten_questions();
-            return Ok((view, handwritten));
+            return self.context_with_sources(records, selection, budget, token_count, purpose);
         }
         let (turns, _) =
             Self::context_turns(&records, selection, budget, Some(&token_count), purpose)?;
         // Keep the history passed to Writer text-only. The bound page
         // independently selects which image accompanies this request.
-        let handwritten = receiving::handwritten_questions(
-            &turns,
-            records.iter().filter_map(|record| match record {
-                Record::ResidentCapture(capture) => Some(capture.as_ref()),
-                _ => None,
-            }),
-        );
-        Ok((
-            ContextView {
-                turns,
-                ..Default::default()
-            },
-            handwritten,
-        ))
+        Ok(ContextView {
+            handwritten: receiving::handwritten_inputs(&turns, &records),
+            turns,
+            ..Default::default()
+        })
     }
 
     fn context_with_sources(
@@ -3058,6 +3046,12 @@ impl Ledger {
     ) -> Result<ContextView> {
         let (turns, bytes) =
             Self::context_turns(&records, selection, budget, token_count, purpose)?;
+        let handwritten = match purpose {
+            ContextPurpose::Model | ContextPurpose::BoundReader(..) => {
+                receiving::handwritten_inputs(&turns, &records)
+            }
+            ContextPurpose::Presentation | ContextPurpose::Pair(_) => BTreeSet::new(),
+        };
         let turn_ids = turns.iter().map(|turn| turn.id).collect::<BTreeSet<_>>();
         let target_uses = records
             .iter()
@@ -3160,6 +3154,7 @@ impl Ledger {
             }
         }
         Ok(ContextView {
+            handwritten,
             targets: vec![],
             target_uses,
             region_sources,

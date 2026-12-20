@@ -6718,7 +6718,7 @@ pub(crate) mod tests {
         follow_up(
             &ledger,
             &mut continuation,
-            (&context, &context.handwritten_questions()),
+            &context,
             "Why again?",
             None,
             &crate::config::Personalization::default()

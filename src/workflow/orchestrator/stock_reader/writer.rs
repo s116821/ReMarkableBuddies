@@ -345,6 +345,22 @@ mod tests {
             })
             .context("missing stock Writer image")?;
         assert_eq!(recorded.sources, [image.id]);
+        let budget = crate::conversation::ContextBudget {
+            max_text_bytes: 16 * 1024,
+            max_turns: 64,
+            provider_token_limit: Some(16 * 1024),
+        };
+        let context = ledger.context(conversation, &budget, |turns| Ok(turns.len()))?;
+        assert_eq!(
+            context.handwritten,
+            std::collections::BTreeSet::from([original.id])
+        );
+        let mut unrelated = records.clone();
+        unrelated.retain(|r| !matches!(r, Record::Turn(t) if t.id == recorded.id));
+        assert!(
+            crate::conversation::receiving::handwritten_inputs(&context.turns, &unrelated)
+                .is_empty()
+        );
         assert_eq!(image.observation, source);
         assert_eq!(image.image.sha256, digest(png));
         assert_eq!(

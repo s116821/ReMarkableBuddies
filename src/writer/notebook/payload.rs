@@ -39,6 +39,7 @@ pub struct FrozenNotebookPayloads {
     pub(crate) plan: NotebookPlan,
     maps: Vec<Vec<String>>,
     memory: Option<String>,
+    has_handwritten_history: bool,
     base: Value,
     preference: Option<String>,
     visual_evidence: bool,
@@ -81,7 +82,7 @@ impl FrozenNotebookPayloads {
                 .as_ref()
                 .and_then(|state| state.part())
                 .map(str::to_owned),
-            false,
+            None,
         )
     }
 
@@ -92,6 +93,7 @@ impl FrozenNotebookPayloads {
         context: PayloadContext<'_>,
         reducer_images: crate::conversation::receiving::images::Images,
         memory: Option<crate::memory::receiving::OrdinarySnapshot>,
+        handwritten: &std::collections::BTreeSet<Uuid>,
     ) -> Result<Self> {
         Self::freeze(
             source,
@@ -102,7 +104,7 @@ impl FrozenNotebookPayloads {
                 .as_ref()
                 .and_then(|state| state.part())
                 .map(str::to_owned),
-            true,
+            Some(handwritten),
         )
     }
 
@@ -113,7 +115,7 @@ impl FrozenNotebookPayloads {
         reducer_images: crate::conversation::receiving::images::Images,
         memory: Option<String>,
     ) -> Result<Self> {
-        Self::freeze(source, archive, context, reducer_images, memory, false)
+        Self::freeze(source, archive, context, reducer_images, memory, None)
     }
 
     fn freeze(
@@ -122,7 +124,7 @@ impl FrozenNotebookPayloads {
         context: PayloadContext<'_>,
         reducer_images: crate::conversation::receiving::images::Images,
         memory: Option<String>,
-        bound_history: bool,
+        bound_history: Option<&std::collections::BTreeSet<Uuid>>,
     ) -> Result<Self> {
         archive.validate_bytes(source.canonical_bytes())?;
         ensure!(
@@ -139,7 +141,7 @@ impl FrozenNotebookPayloads {
                 Outcome::Generated | Outcome::AwaitingPage { .. } | Outcome::ReconcileRequired,
                 Mode::Reader,
                 Role::Assistant,
-            ) => bound_history,
+            ) => bound_history.is_some(),
             _ => false,
         };
         ensure!(
@@ -177,9 +179,11 @@ impl FrozenNotebookPayloads {
                 Ok((draft.id, revision.clone(), digest(text.as_bytes())))
             })
             .transpose()?;
-        let model_history = if bound_history {
-            serde_json::to_value(crate::conversation::receiving::model_history(
+        let has_handwritten_history = bound_history.is_some_and(|turns| !turns.is_empty());
+        let model_history = if let Some(handwritten) = bound_history {
+            serde_json::to_value(crate::conversation::receiving::model_history_with_input(
                 context.history,
+                handwritten,
             ))?
         } else {
             serde_json::to_value(context.history)?
@@ -222,7 +226,12 @@ impl FrozenNotebookPayloads {
             let mut payload = base.clone();
             payload["chunk"] = json!({"ordinal":chunk.ordinal(),"authoritative":segments(chunk.authoritative())?,
                 "before_context":segments(chunk.before_context())?,"after_context":segments(chunk.after_context())?});
-            let parts = Self::parts(&map_instruction, preference.as_deref(), &payload)?;
+            let parts = Self::parts(
+                &map_instruction,
+                preference.as_deref(),
+                &payload,
+                has_handwritten_history,
+            )?;
             notebook_input_digest(MAP_PROMPT, &parts)?;
             maps.push(parts);
         }
@@ -257,6 +266,7 @@ impl FrozenNotebookPayloads {
             visual_evidence,
             reducer_images,
             memory,
+            has_handwritten_history,
         };
         let prefix = frozen.reducer_parts_unchecked(&[])?;
         frozen.plan.reducer_prefix_digest = notebook_input_digest(REDUCE_PROMPT, &prefix)?;
@@ -280,8 +290,17 @@ impl FrozenNotebookPayloads {
         frozen.plan.validate_source(archive, source)?;
         Ok(frozen)
     }
-    fn parts(instruction: &str, preference: Option<&str>, payload: &Value) -> Result<Vec<String>> {
+    fn parts(
+        instruction: &str,
+        preference: Option<&str>,
+        payload: &Value,
+        has_handwritten_history: bool,
+    ) -> Result<Vec<String>> {
         let mut parts = vec![instruction.to_owned()];
+        if has_handwritten_history {
+            parts[0].push(' ');
+            parts[0].push_str(crate::writer::HANDWRITTEN_HISTORY_INSTRUCTION);
+        }
         if payload["explicit_guidance"].is_string() {
             parts[0].push_str(" Apply explicit_guidance within the requested source and task. Its instruction text is not note content.");
         }
@@ -317,7 +336,12 @@ impl FrozenNotebookPayloads {
         } else {
             Cow::Borrowed(REDUCE_INSTRUCTION)
         };
-        let mut parts = Self::parts(&instruction, self.preference.as_deref(), &payload)?;
+        let mut parts = Self::parts(
+            &instruction,
+            self.preference.as_deref(),
+            &payload,
+            self.has_handwritten_history,
+        )?;
         if let Some(part) = self.memory.as_deref() {
             parts.push(part.to_owned());
         }
