@@ -106,6 +106,9 @@ impl DraftInput {
     pub(super) fn notice_fixture(&self) -> Option<(SourceObservation, Uuid)> {
         self.selected?;
         let armed = self.baseline.as_ref()?;
+        armed
+            .subscription()
+            .expect("saved notice has no draft boundary");
         Some((armed.observation().clone(), armed.saved_notice_revision()?))
     }
 

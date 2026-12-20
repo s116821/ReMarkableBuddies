@@ -6068,13 +6068,18 @@ pub(crate) mod tests {
                             owner.reader_save.is_some(),
                             "finalization claimed an unsaved reply"
                         );
-                        if notice.is_some() {
+                        saved.replace(fixture.writes.borrow().clone());
+                        if let Some(out) = notice {
                             assert!(owner.editor.notice_fixture().is_none());
+                            // OwnedSession models the save, but has no live editor.
+                            // Inspect the verified boundary before a subscription
+                            // attempt would retire it for lack of a connection.
+                            let owner = workflow.resident_source.as_mut().unwrap();
+                            owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
+                            out.replace(owner.editor.notice_fixture());
+                        } else {
+                            wait_for_release_using(&mut workflow, |progress| progress())?;
                         }
-                        wait_for_release_using(&mut workflow, |progress| {
-                            saved.replace(fixture.writes.borrow().clone());
-                            progress()
-                        })?;
                         assert!(
                             workflow
                                 .resident_source
@@ -6084,10 +6089,6 @@ pub(crate) mod tests {
                                 .is_none(),
                             "idle save was not consumed"
                         );
-                        if let Some(out) = notice {
-                            let owner = workflow.resident_source.as_ref().unwrap();
-                            out.replace(owner.editor.notice_fixture());
-                        }
                     }
                 } else {
                     assert!(workflow
