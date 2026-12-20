@@ -462,7 +462,9 @@ pub(crate) fn swipe(
     direction: LogicalDirection,
     end: Instant,
     claim: Option<Rc<AppendClaim>>,
-    progress: &mut dyn FnMut() -> Result<()>,
+    source: &ReaderFacts,
+    observation: &mut dyn StockNotebookObservation,
+    mut check_pin: impl FnMut() -> Result<()>,
 ) -> Result<()> {
     const TRACKING: i32 = 32760;
     let plan = plan_gesture(TabletModel::Remarkable2, Orientation::Portrait, direction)
@@ -474,28 +476,46 @@ pub(crate) fn swipe(
         .chain(plan.movements().iter().copied())
         .map(|point| touch.native_point(point))
         .collect();
-    progress()?;
-    input.with_owned_swipe(
-        touch.input_identity()?,
-        &points,
-        TRACKING,
-        first_swipe,
-        || {
-            let sent = (|| -> Result<()> {
-                touch.touch_start(plan.start())?;
-                std::thread::sleep(plan.hold_duration());
-                for &point in plan.movements() {
-                    progress()?;
-                    touch.goto_xy(point)?;
-                    std::thread::sleep(plan.movement_interval());
-                }
-                Ok(())
-            })();
-            let released = touch.touch_stop();
-            sent.and(released)
-        },
-    )?;
-    progress()
+    let writer = touch.input_identity()?;
+    let mut progress = |observation: &mut dyn StockNotebookObservation| {
+        observation.progress()?;
+        check_pin()
+    };
+    progress(observation)?;
+    (|| -> Result<()> {
+        while input.wait_for_swipe_release(end, &mut || progress(observation))? {
+            // A repeat can outlive the source observation, even if the
+            // entire tap was read in one poll. Recheck only on this path.
+            ensure!(
+                observation.observe(input, end)? == *source,
+                "Source changed during Reader repeat"
+            );
+            progress(observation)?;
+        }
+        Ok(())
+    })()
+    .map_err(|error| {
+        if first_swipe && !input.integrity_lost() {
+            error.context(StockSwipeBeforeDispatch)
+        } else {
+            error
+        }
+    })?;
+    input.with_owned_swipe(writer, &points, TRACKING, || {
+        let sent = (|| -> Result<()> {
+            touch.touch_start(plan.start())?;
+            std::thread::sleep(plan.hold_duration());
+            for &point in plan.movements() {
+                progress(observation)?;
+                touch.goto_xy(point)?;
+                std::thread::sleep(plan.movement_interval());
+            }
+            Ok(())
+        })();
+        let released = touch.touch_stop();
+        sent.and(released)
+    })?;
+    progress(observation)
 }
 
 #[cfg(test)]
