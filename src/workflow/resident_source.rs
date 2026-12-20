@@ -1675,7 +1675,7 @@ impl ResidentSourceOwner {
             )
         };
         // An immediate native opening can use the same authenticated peer.
-        // The opening still independently admits Observe and any insertion.
+        // Navigation and insertion still require fresh admission.
         if !retain_peer || !matches!(&reply, Ok(Reply::Captured(_))) {
             session.finish();
             self.reconnect = true;
@@ -2739,9 +2739,8 @@ impl ResidentSourceOwner {
             self.opened_output.is_none(),
             "Buddy page already opened for this request"
         );
-        // Only an immediate Reader opening keeps the capture peer. On that
-        // connection the first Observe in place_output runs the full delivery
-        // boundary before dispatch, under the same acquisition deadline.
+        // Only an immediate Reader opening keeps the capture peer. Its next
+        // Observe or InsertAfter runs full admission under this same deadline.
         let end = if self.reconnect {
             self.check_source_delivery(health)?
         } else {
@@ -3237,11 +3236,6 @@ impl ResidentSourceOwner {
                 .bind_owned_keyboard(&keyboard)?;
         }
 
-        self.reconnect_for_observation(health, end)?;
-        let fresh = self.output_observe(health, end)?;
-        exact(&fresh, &original)?;
-        // The capture before opening already bracketed these same source facts.
-        // An actual navigation or insertion still gets its own fresh observation.
         #[cfg(feature = "installed-resident-output")]
         let opening = matches!(purpose, OutputPurpose::Open { .. });
         #[cfg(not(feature = "installed-resident-output"))]
@@ -3256,6 +3250,32 @@ impl ResidentSourceOwner {
         );
         #[cfg(not(feature = "installed-resident-output"))]
         let recover_confirmed = false;
+        // CaptureSource already bracketed the pixels with the exact source and
+        // order. On this same Reader connection use them for planning only.
+        // InsertAfter checks both inside Qt, and a stock swipe checks the live
+        // selection in output_navigate. Neither trusts the capture to act.
+        #[cfg(feature = "installed-resident-output")]
+        let plan_from_capture = recover_confirmed
+            && !self.reconnect
+            && association.is_none()
+            && self.installed_output_selected()
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.supports_editor_order())
+            && !backend.requires_stock_append()?
+            && (original.order().last() == Some(&original.page().page)
+                || backend.uses_stock_notebook_navigation()?);
+        #[cfg(not(feature = "installed-resident-output"))]
+        let plan_from_capture = false;
+        if self.reconnect {
+            self.reconnect_for_observation(health, end)?;
+        }
+        if plan_from_capture {
+            admitted_progress(end, || self.progress(health))?;
+        } else {
+            exact(&self.output_observe(health, end)?, &original)?;
+        }
         let reader_boot = (opening
             || matches!(
                 purpose,
@@ -3266,7 +3286,7 @@ impl ResidentSourceOwner {
         .then_some(runtime.boot);
         let fence = unsettled_output_insertion(
             ledger,
-            &fresh,
+            &original,
             conversation,
             reader_boot,
             (recover_confirmed && association.is_none()).then_some(&runtime),
@@ -3291,9 +3311,9 @@ impl ResidentSourceOwner {
             && recover_confirmed
             && association.is_none()
             && (!backend.requires_stock_append()?
-                || fresh.order().last() == Some(&fresh.page().page))
+                || original.order().last() == Some(&original.page().page))
         {
-            fresh_opening_conversation(ledger, backend, &fresh, conversation, &mut || {
+            fresh_opening_conversation(ledger, backend, &original, conversation, &mut || {
                 admitted_progress(end, || self.progress(health))
             })?
         } else {
@@ -3415,6 +3435,10 @@ impl ResidentSourceOwner {
         }
         let mut newly_created = false;
         let target = if current == PageUse::RelevantBuddy {
+            if plan_from_capture {
+                // Current-page reuse involves neither an insertion nor a swipe.
+                exact(&self.output_observe(health, end)?, &original)?;
+            }
             original.clone() // current-first reuse: do not inspect a successor
         } else {
             if current != PageUse::ConfirmedNonBuddy {
