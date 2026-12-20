@@ -4153,6 +4153,7 @@ impl ResidentSourceOwner {
                     && self.installed_output_selected()
                     && binding.receipt().acquisition.is_inserted() =>
             {
+                use super::resident_output::development::saved_reader::WatchSetupUnavailable;
                 let watch = if initial_display {
                     backend.watch_reader_save(&runtime, &target, binding)
                 } else {
@@ -4160,9 +4161,19 @@ impl ResidentSourceOwner {
                 };
                 match watch {
                     Ok(watch) => watch,
+                    // A missing event watch must not hide a notice on a new page.
+                    // The renderer still verifies the page, but typing stays disarmed.
                     Err(error)
-                        if binding.receipt().persisted_revision
-                            == super::resident_output::development::UNWRITTEN_SCENE
+                        if initial_display
+                            && notice_root.is_some()
+                            && error.is::<WatchSetupUnavailable>() =>
+                    {
+                        None
+                    }
+                    Err(error)
+                        if notice_root.is_some()
+                            || binding.receipt().persisted_revision
+                                == super::resident_output::development::UNWRITTEN_SCENE
                             || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
                                 error.kind() == std::io::ErrorKind::NotFound
                             }) =>
