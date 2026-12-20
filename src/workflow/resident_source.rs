@@ -511,6 +511,7 @@ enum ReaderSavePending {
 pub(super) enum SelectedSave {
     Answer(Box<crate::conversation::selected_reader_output::Pending>),
     Notice {
+        reader: crate::conversation::SelectedAdmission,
         conversation: crate::storage::Uuid,
         document: crate::storage::Uuid,
         page: crate::storage::Uuid,
@@ -1287,6 +1288,7 @@ impl ResidentSourceOwner {
                 )?
             }
             ReaderSavePending::Selected(SelectedSave::Notice {
+                reader,
                 conversation,
                 document,
                 page,
@@ -1304,6 +1306,13 @@ impl ResidentSourceOwner {
                     "Reader notice save differs from its render visit"
                 );
                 if let Some(scene) = baseline {
+                    reader.remember_shared_input(
+                        &observation,
+                        save.binding_revision,
+                        *root,
+                        &scene,
+                        Some(*revision),
+                    );
                     let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_notice(
                         observation, save.binding_revision, *root, scene, *revision,
                     )?;

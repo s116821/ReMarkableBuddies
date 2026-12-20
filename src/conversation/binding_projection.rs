@@ -76,6 +76,16 @@ impl SelectedAdmission {
         live: &super::SourceObservation,
         order: &[Uuid],
     ) -> Result<Option<SelectedBindingCandidate>> {
+        self.reopened_native_reader(live, order, None)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn reopened_native_reader(
+        &self,
+        live: &super::SourceObservation,
+        order: &[Uuid],
+        notice: Option<Uuid>,
+    ) -> Result<Option<SelectedBindingCandidate>> {
         use super::selected_reviewed_save::{
             matches_latest_native_answer, native_answer_visit, INSTALLED_SAVED_DRAFT,
         };
@@ -126,10 +136,24 @@ impl SelectedAdmission {
             else {
                 return Ok(None);
             };
-            Ok(
+            let matches = if let Some(revision) = notice {
+                // A missed selection has no completed answer. Only its own
+                // latest local notice can restore the verified input line.
+                let records = projection.inspect(root.id)?;
+                Ledger::missed_selection_before(&records, root.next_sequence).is_some_and(
+                    |(_, last, _)| {
+                        last.sequence.checked_add(1) == Some(root.next_sequence)
+                            && projection
+                                .head(Namespace::Conversation, last.id)
+                                .is_some_and(|(head, _)| {
+                                    head.actor_id == store.actor_id && head.revision_id == revision
+                                })
+                    },
+                )
+            } else {
                 matches_latest_native_answer(&projection, root, live, store.actor_id)?
-                    .then_some(*candidate),
-            )
+            };
+            Ok(matches.then_some(*candidate))
         })
     }
 
