@@ -321,10 +321,7 @@ impl RequestInput {
         // Only a physical swipe needs an empty touch device. Native insertion
         // and model work can continue with a repeat down.
         self.require_quiet()?;
-        if !self.observer.reader_repeat_down() {
-            return Ok(false);
-        }
-        loop {
+        while self.observer.reader_repeat_down() {
             progress()?;
             let remaining = end
                 .checked_duration_since(Instant::now())
@@ -332,10 +329,9 @@ impl RequestInput {
             self.observer
                 .wait_for_input(remaining.min(INPUT_POLL_INTERVAL))?;
             self.require_quiet()?;
-            if !self.observer.reader_repeat_down() {
-                return Ok(true);
-            }
         }
+        // Also cover a complete tap drained in one poll or by an earlier observation.
+        Ok(self.observer.take_reader_repeat())
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -474,6 +470,12 @@ mod tests {
             guard.observer.queue_request(true, tap);
             assert_eq!(guard.poll().unwrap(), InputProgress::Quiet);
             assert!(guard.observer.quiescent());
+        }
+        #[cfg(feature = "installed-resident-output")]
+        {
+            let end = Instant::now() + Duration::from_secs(1);
+            assert!(guard.wait_for_swipe_release(end, &mut || Ok(())).unwrap());
+            assert!(!guard.wait_for_swipe_release(end, &mut || Ok(())).unwrap());
         }
 
         guard.observer.queue_request(true, corner_down(0, 10));

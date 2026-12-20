@@ -484,8 +484,8 @@ pub(crate) fn swipe(
     progress(observation)?;
     (|| -> Result<()> {
         while input.wait_for_swipe_release(end, &mut || progress(observation))? {
-            // Waiting for a second finger lift can outlive the source observation.
-            // Recheck only after a wait, then poll again before taking the device.
+            // A repeat can outlive the source observation, even if the
+            // entire tap was read in one poll. Recheck only on this path.
             ensure!(
                 observation.observe(input, end)? == *source,
                 "Source changed during Reader repeat"

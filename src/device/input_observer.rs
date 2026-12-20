@@ -214,6 +214,7 @@ struct ReaderRepeat {
     corner: TriggerCorner,
     held: Option<(u8, i32)>,
     down_hint: bool,
+    since_swipe_check: bool,
 }
 
 impl ReaderRepeat {
@@ -225,6 +226,7 @@ impl ReaderRepeat {
                 !down_hint
             }
             [finger] if self.corner.contains(finger.x, finger.y) => {
+                self.since_swipe_check = true;
                 let id = (finger.slot, finger.tracking);
                 *self.held.get_or_insert(id) == id
             }
@@ -281,12 +283,14 @@ impl InputObserver {
             corner,
             held: None,
             down_hint: false,
+            since_swipe_check: false,
         });
     }
 
     pub(super) fn continue_request(&mut self, previous: &Self) {
         self.reader_repeat = previous.reader_repeat.as_ref().map(|repeat| ReaderRepeat {
             corner: repeat.corner.clone(),
+            since_swipe_check: repeat.since_swipe_check,
             held: if self.initial_touch {
                 repeat.held
             } else {
@@ -300,6 +304,13 @@ impl InputObserver {
         self.reader_repeat
             .as_ref()
             .is_some_and(|r| r.held.is_some())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn take_reader_repeat(&mut self) -> bool {
+        self.reader_repeat
+            .as_mut()
+            .is_some_and(|repeat| std::mem::take(&mut repeat.since_swipe_check))
     }
 
     #[cfg(feature = "installed-resident-output")]
