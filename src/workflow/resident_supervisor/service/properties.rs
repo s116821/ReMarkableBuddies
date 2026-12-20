@@ -5,8 +5,10 @@ use zbus::{OwnedObjectPath, OwnedVariant, Type};
 
 pub(super) type Selected = Vec<(&'static str, String)>;
 
+// Borrow the full GetAll reply. Only the fields used by this snapshot need
+// owned values for the typed conversions below.
 pub(super) fn selected(
-    mut fields: HashMap<String, OwnedVariant>,
+    mut fields: HashMap<&str, zbus::Variant<'_>>,
     keys: &[&'static str],
     size: &mut usize,
 ) -> Result<Selected> {
@@ -20,7 +22,7 @@ pub(super) fn selected(
         let value = fields
             .remove(key)
             .context("missing D-Bus service property")?;
-        let value = property(key, value)?;
+        let value = property(key, value.try_into_owned()?)?;
         ensure!(
             !value.bytes().any(|byte| byte.is_ascii_control()),
             "control byte in D-Bus service property"
@@ -276,9 +278,11 @@ mod tests {
                 "75 HUP TERM",
             ),
         ] {
-            let fields = HashMap::from([(key.to_owned(), OwnedVariant::try_from(value)?)]);
+            let fields = HashMap::from([(key, value), ("Description", Variant::from("unused"))]);
+            let reply =
+                zbus::Message::method_call("/org/freedesktop/systemd1", "GetAll").build(&fields)?;
             assert_eq!(
-                selected(fields, &[key], &mut 0)?,
+                selected(reply.body().deserialize()?, &[key], &mut 0)?,
                 vec![(key, expected.to_owned())]
             );
         }
@@ -296,22 +300,17 @@ mod tests {
             ("User", Variant::from("root\nJob=")),
             ("User", Variant::from("root\r")),
         ] {
-            let fields = HashMap::from([(key.to_owned(), OwnedVariant::try_from(value)?)]);
+            let fields = HashMap::from([(key, value)]);
             assert!(selected(fields, &[key], &mut 0).is_err());
         }
-        let user = || -> Result<_> {
-            Ok(HashMap::from([(
-                "User".to_owned(),
-                OwnedVariant::try_from(Variant::from("root"))?,
-            )]))
-        };
+        let user = || HashMap::from([("User", Variant::from("root"))]);
         let mut size = 0;
-        selected(user()?, &["User"], &mut size)?;
+        selected(user(), &["User"], &mut size)?;
         assert_eq!(size, "User=root\n".len());
         size = super::super::LIMIT - "\nUser=root\n".len();
-        selected(user()?, &["User"], &mut size)?;
+        selected(user(), &["User"], &mut size)?;
         assert_eq!(size, super::super::LIMIT);
-        assert!(selected(user()?, &["User"], &mut size).is_err());
+        assert!(selected(user(), &["User"], &mut size).is_err());
         Ok(())
     }
 }
