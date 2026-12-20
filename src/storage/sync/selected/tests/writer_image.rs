@@ -2129,6 +2129,13 @@ fn check_installed_selected_first_page_using(
                         panic!("prior transcript absent or duplicated");
                     };
                     let turns: Vec<serde_json::Value> = serde_json::from_str(history)?;
+                    let mut transcriptions =
+                        turns.iter().filter(|turn| turn["input"] == "handwriting");
+                    let original = transcriptions
+                        .next()
+                        .context("missing handwritten question")?;
+                    assert_eq!(original["text"], "24 / 6");
+                    assert!(transcriptions.next().is_none());
                     assert_eq!(
                         turns
                             .iter()

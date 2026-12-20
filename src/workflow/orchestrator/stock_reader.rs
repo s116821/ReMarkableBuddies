@@ -375,37 +375,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         self.stock_typed_baseline = None;
         let history = if let Some(binding) = &existing_binding {
             let prior = self.ledger.inspect(conversation, false)?;
-            const HISTORY_BYTES: usize = 24 * 1024;
-            let turns = Ledger::recent_bound_reader_turns(
-                &prior,
-                binding.receipt(),
-                true,
-                &ContextBudget {
-                    max_text_bytes: HISTORY_BYTES,
-                    max_turns: 6,
-                    provider_token_limit: Some(HISTORY_BYTES),
-                },
-                |turns| {
-                    Ok(turns
-                        .iter()
-                        .filter_map(|turn| turn.text.as_deref())
-                        .map(str::len)
-                        .sum())
-                },
-            )?;
-            if turns.is_empty() {
-                None
-            } else {
-                let transcript =
-                    serde_json::to_string(&crate::conversation::receiving::model_history(&turns))?;
-                ensure!(
-                    transcript.len() <= 64 * 1024,
-                    "Stock Reader transcript exceeds bound"
-                );
-                Some(format!(
-                    "Previous turns are conversation context only. Use the current request and source as authority. Give an explicit user correction priority over an earlier reply. A generated, awaiting-page, or reconcile-required reply has unconfirmed delivery. Use its text without assuming it was shown.\nPRIOR_CONVERSATION: {transcript}"
-                ))
-            }
+            Ledger::source_page_history(&prior, binding.receipt())?.reader_history_prompt()?
         } else {
             None
         };
@@ -2710,6 +2680,9 @@ ANSWER: Deferred"#
                 let Record::Turn(saved) = Ledger::decode(&saved)? else {
                     anyhow::bail!("follow-up is not a turn");
                 };
+                let prior =
+                    Ledger::source_page_history(&reopened.inspect(conversation, false)?, &binding)?;
+                assert_eq!(prior.handwritten, [user.id].into());
                 let page = reopened.bound_reader_followup_context(&saved, &binding)?;
                 let [view] = page.targets.as_slice() else {
                     anyhow::bail!("follow-up lost the circled subject");

@@ -164,7 +164,7 @@ impl SelectedAdmission {
         token: &SelectionToken,
         source: &remarkable_open_sdk::native_adapter::ReaderFacts,
         reads: &mut crate::storage::selection::SelectedReadBudget,
-    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
+    ) -> Result<Option<(SelectedBindingCandidate, super::ContextView, bool)>> {
         self.successor_locked(store, token, source, "installed-native-guarded-v1", reads)
     }
 
@@ -213,7 +213,7 @@ impl SelectedAdmission {
         token: &SelectionToken,
         source: &remarkable_open_sdk::native_adapter::ReaderFacts,
         reads: &mut crate::storage::selection::SelectedReadBudget,
-    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
+    ) -> Result<Option<(SelectedBindingCandidate, super::ContextView, bool)>> {
         self.successor_locked(
             store,
             token,
@@ -231,7 +231,7 @@ impl SelectedAdmission {
         source: &remarkable_open_sdk::native_adapter::ReaderFacts,
         origin: &str,
         reads: &mut crate::storage::selection::SelectedReadBudget,
-    ) -> Result<Option<(SelectedBindingCandidate, Vec<super::Turn>, bool)>> {
+    ) -> Result<Option<(SelectedBindingCandidate, super::ContextView, bool)>> {
         ensure!(
             self.uses_store_ref(store) && token.scope() == self.scope(),
             "foreign selection"
@@ -299,24 +299,7 @@ impl SelectedAdmission {
         let context_only =
             super::reader_uncertainty::bound_reader_context(store, &snapshot, receipt, reads)?;
         let records = projection.inspect(receipt.conversation)?;
-        const HISTORY_BYTES: usize = 24 * 1024;
-        let history = Ledger::recent_bound_reader_turns(
-            &records,
-            receipt,
-            true,
-            &super::ContextBudget {
-                max_text_bytes: HISTORY_BYTES,
-                max_turns: 6,
-                provider_token_limit: Some(HISTORY_BYTES),
-            },
-            |turns| {
-                Ok(turns
-                    .iter()
-                    .filter_map(|turn| turn.text.as_deref())
-                    .map(str::len)
-                    .sum())
-            },
-        )?;
+        let history = Ledger::source_page_history(&records, receipt)?;
         Ok(Some((*candidate, history, context_only)))
     }
 }

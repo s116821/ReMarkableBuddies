@@ -179,19 +179,7 @@ pub(in crate::workflow) fn open_using(
     SelectedAdmission::with_gates(&gates, |store| {
         policy.verify_locked(store, reader, token, &mut reads)
     })?;
-    let history = if history.is_empty() {
-        None
-    } else {
-        let transcript =
-            serde_json::to_string(&crate::conversation::receiving::model_history(&history))?;
-        ensure!(
-            transcript.len() <= 64 * 1024,
-            "selected Reader transcript exceeds bound"
-        );
-        Some(format!(
-            "Previous turns are conversation context only. Use the current request and source as authority. Treat generated, awaiting-page, and reconcile-required Reader replies as generated text with delivery unconfirmed. Give an explicit user correction priority over an earlier reply.\nPRIOR_CONVERSATION: {transcript}"
-        ))
-    };
+    let history = history.reader_history_prompt()?;
     Ok(Some(Opened {
         binding,
         target,
