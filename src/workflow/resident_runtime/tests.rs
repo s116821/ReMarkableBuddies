@@ -281,14 +281,28 @@ fn real_child_consumes_exact_admission_connects_once_and_is_reaped() {
     let identity = runtime.identity().clone();
     assert_ne!(identity.pid, std::process::id());
     assert_eq!(process_start(identity.pid).unwrap(), identity.start_ticks);
+    // Exercise the read-only polling policy on this real socket exchange.
+    // The number of frame callbacks depends on how the socket is scheduled.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut steps = Vec::new();
     let reply = runtime
-        .connection()
-        .unwrap()
-        .observe(
-            OperationId(nonce()),
-            Instant::now() + Duration::from_secs(2),
+        .with_connection_checks(
+            deadline,
+            &mut |step| {
+                steps.push(step);
+                Ok(())
+            },
+            ConnectionCheck::Poll,
+            |client, progress| {
+                client.observe_with_progress(OperationId(nonce()), deadline, progress)
+            },
         )
         .unwrap();
+    assert!(matches!(
+        steps.as_slice(),
+        [ConnectionCheck::Session, polls @ .., ConnectionCheck::Session]
+            if !polls.is_empty() && polls.iter().all(|step| matches!(step, ConnectionCheck::Poll))
+    ));
     assert_eq!(reply, Reply::Rejected(Rejection::Unsupported));
     let root = runtime.evidence_directory().to_owned();
     assert_eq!(fs::metadata(&root).unwrap().mode() & 0o7777, 0o700);

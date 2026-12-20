@@ -21,7 +21,7 @@ fn editor_broker_polls_do_not_repeat_full_session_checks() {
                             anyhow::bail!("session changed before delivery");
                         }
                     }
-                    ConnectionCheck::BrokerPoll => {
+                    ConnectionCheck::Poll => {
                         assert_eq!(sessions, 1);
                         progress += 1;
                     }

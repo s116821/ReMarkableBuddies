@@ -421,11 +421,7 @@ impl ResidentSourceOwner {
         }
         let corner = self.editor.corner.clone().context("Shortcut not enabled")?;
         let mut input = RequestInput::new(corner, None)?;
-        let reply =
-            self.editor_session()?
-                .with_editor(health, false, |client, deadline, progress| {
-                    client.finish_wait_for_draft(deadline, progress)
-                })?;
+        let reply = self.editor_session()?.finish_wait_for_draft(health)?;
         match reply {
             Some(Reply::DraftSubmitted { draft, text, .. }) => {
                 input.require_quiet()?;

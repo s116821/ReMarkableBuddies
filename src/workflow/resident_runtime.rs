@@ -34,11 +34,12 @@ const CLEANUP: Duration = Duration::from_secs(2);
 mod companion;
 pub use companion::Profile as CompanionProfile;
 
-/// Only the internal polls of a broker query may use the lighter check.
-/// Both sides of the sample, the handshake and every editor operation stay full.
+/// Broker queries and the read of an already offered draft use ownership
+/// pulses inside the exchange. Both edges and all edit checks stay full.
+#[derive(Clone, Copy)]
 pub(super) enum ConnectionCheck {
     Session,
-    BrokerPoll,
+    Poll,
 }
 
 /// Expected bytes from independently reviewed delivery, never peer assertions.
@@ -427,13 +428,19 @@ impl ResidentRuntime {
         progress: &mut dyn FnMut() -> Result<()>,
         action: impl FnOnce(&mut ResidentConnection, &mut dyn FnMut() -> Result<()>) -> Result<T>,
     ) -> Result<T> {
-        self.with_connection_checks(deadline, &mut |_| progress(), action)
+        self.with_connection_checks(
+            deadline,
+            &mut |_| progress(),
+            ConnectionCheck::Session,
+            action,
+        )
     }
 
     pub(super) fn with_connection_checks<T>(
         &mut self,
         deadline: Instant,
         progress: &mut dyn FnMut(ConnectionCheck) -> Result<()>,
+        during: ConnectionCheck,
         action: impl FnOnce(&mut ResidentConnection, &mut dyn FnMut() -> Result<()>) -> Result<T>,
     ) -> Result<T> {
         self.observe_companion(deadline, progress)?;
@@ -443,21 +450,21 @@ impl ResidentRuntime {
             prepared,
             ..
         } = self;
-        let mut checked = || {
+        let mut checked = |step| {
             before(deadline)?;
-            progress(ConnectionCheck::Session)?;
+            progress(step)?;
             prepared.current(true).map_err(integrity)?;
             check_children(child, prepared).map_err(integrity)?;
             before(deadline)
         };
-        checked()?;
+        checked(ConnectionCheck::Session)?;
         let connection = connection
             .as_mut()
             .context("resident connection absent; reconnect explicitly")?;
-        let result = action(connection, &mut checked)?;
+        let result = action(connection, &mut || checked(during))?;
         // A journal outcome can take time after SDK response completion. Reject
         // stale caller delivery without changing that retained historical result.
-        checked()?;
+        checked(ConnectionCheck::Session)?;
         self.observe_companion(deadline, progress)?;
         Ok(result)
     }

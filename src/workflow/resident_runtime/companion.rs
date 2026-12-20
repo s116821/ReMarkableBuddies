@@ -320,7 +320,7 @@ pub(super) fn checked_owner(
     sample: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Option<BrokerOwner>>,
 ) -> Result<Option<BrokerOwner>> {
     check(ConnectionCheck::Session)?;
-    let owner = sample(&mut || check(ConnectionCheck::BrokerPoll))?;
+    let owner = sample(&mut || check(ConnectionCheck::Poll))?;
     check(ConnectionCheck::Session)?;
     Ok(owner)
 }
