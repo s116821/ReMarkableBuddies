@@ -4695,28 +4695,34 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
-        if matches!(
-            failure,
-            Some(
-                InsertBeforeInk
-                    | InsertBeforeInkLong(
-                        remarkable_open_sdk::native_adapter::MAX_EDITOR_ORIGINAL_PAGES
-                    )
+        // The editor case after rejecting an oversized source starts a new
+        // one-page notebook. The long ink case inserts in the middle.
+        let editor_append = matches!(after_oversized, Some(OversizedObservation::EditorFullOrder));
+        if editor_append
+            || matches!(
+                failure,
+                Some(
+                    InsertBeforeInk
+                        | InsertBeforeInkLong(
+                            remarkable_open_sdk::native_adapter::MAX_EDITOR_ORIGINAL_PAGES
+                        )
+                )
             )
-        ) {
+        {
             let events = events.borrow();
             let captured = events.iter().position(|event| *event == "capture").unwrap();
             let inserted = events.iter().position(|event| *event == "insert").unwrap();
             let opening = &events[captured + 1..inserted];
-            assert!(opening.contains(&"observe"));
-            if long_order.is_some() {
-                assert_eq!(opening, &["observe"]);
+            if editor_append || long_order.is_some() {
+                assert!(opening.is_empty(), "{case}: {opening:?}");
+            } else {
+                assert!(opening.contains(&"reconnect"));
+                assert!(opening.contains(&"observe"));
             }
             assert!(!opening.contains(&"editor delivery"));
-            assert_eq!(opening.contains(&"reconnect"), long_order.is_none());
             let rendering = &events[inserted + 1..];
+            assert_eq!(rendering.first(), Some(&"observe"), "{case}");
             assert!(rendering.contains(&"reconnect"));
-            assert!(rendering.contains(&"observe"));
             assert!(!rendering
                 .windows(2)
                 .any(|pair| pair == ["editor delivery", "observe"]));
@@ -5477,6 +5483,7 @@ fn check_ordinary_submissions(
                 .position(|event| *event == "reconnect")
                 .unwrap();
             assert!(!after_source[..reconnect].contains(&"capture"));
+            assert_eq!(after_source.first(), Some(&"observe"), "{case}");
             let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
                 ledger.inspect_page_association(conversation, document, opened)?
             else {
