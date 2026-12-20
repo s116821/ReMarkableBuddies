@@ -451,13 +451,13 @@ impl Attempt {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(super) fn accept_bound_interpretation(
         &mut self,
-        question: String,
+        analysis: &super::selected_resident_reader::bound::BoundAnalysis,
         context: Option<crate::handwriting::ConfirmedContext>,
     ) -> Result<()> {
         self.selected
             .as_mut()
             .context("selected Reader attempt absent")?
-            .accept_bound_interpretation(question, context)
+            .accept_bound_interpretation(analysis, context)
     }
 
     #[cfg(any(target_os = "linux", test))]

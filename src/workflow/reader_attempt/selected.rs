@@ -175,6 +175,12 @@ struct Frozen {
     #[cfg(target_os = "linux")]
     research_intent: Option<String>,
 }
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+struct BoundQuestion {
+    text: String,
+    marked_region: Option<[i32; 4]>,
+}
+
 pub(in crate::workflow) struct Selected {
     admission: Arc<SelectedAdmission>,
     token: SelectionToken,
@@ -190,7 +196,7 @@ pub(in crate::workflow) struct Selected {
     #[cfg(any(target_os = "linux", test))]
     model_stage: std::cell::Cell<u8>,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    bound_question: Option<String>,
+    bound_question: Option<BoundQuestion>,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     stock: bool,
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -823,7 +829,7 @@ impl Selected {
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(super) fn accept_bound_interpretation(
         &mut self,
-        question: String,
+        analysis: &crate::workflow::selected_resident_reader::bound::BoundAnalysis,
         context: Option<crate::handwriting::ConfirmedContext>,
     ) -> Result<()> {
         anyhow::ensure!(
@@ -835,7 +841,10 @@ impl Selected {
             "selected Reader bound interpretation already consumed"
         );
         self.check()?;
-        self.bound_question = Some(question);
+        self.bound_question = Some(BoundQuestion {
+            text: analysis.question().to_owned(),
+            marked_region: analysis.marked_region(),
+        });
         self.handwriting = context;
         Ok(())
     }
@@ -1561,6 +1570,13 @@ impl Selected {
         } else {
             None
         };
+        // The question box and the outlined subject describe different ink.
+        // Publish both with the same User turn, never with its answer.
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let mark = match &self.bound_question {
+            Some(question) if !generated => question.marked_region.map(|region| (region, None)),
+            _ => mark,
+        };
         let slot = if generated {
             &mut self.generation
         } else {
@@ -1584,10 +1600,14 @@ impl Selected {
                             SelectedReaderText::InterpretMarked {
                                 region: prior,
                                 stock_overview: prior_overview,
+                                candidate: prior_candidate,
                             },
-                            None,
+                            now,
                             Some((region, stock_overview)),
-                        ) => prior == region && prior_overview == stock_overview,
+                        ) =>
+                            prior == region
+                                && prior_overview == stock_overview
+                                && prior_candidate.as_ref() == now,
                         (
                             SelectedReaderText::Interpret
                             | SelectedReaderText::Generate { .. }
@@ -1630,6 +1650,7 @@ impl Selected {
                         SelectedReaderText::InterpretMarked {
                             region,
                             stock_overview,
+                            candidate: candidate.cloned(),
                         }
                     } else if let Some(candidate) = candidate {
                         SelectedReaderText::InterpretTarget {
@@ -1678,7 +1699,7 @@ impl Selected {
                     if generated {
                         self.interpretation.is_some() && self.model_stage.get() == 1
                     } else {
-                        text == question && self.model_stage.get() == 0
+                        text == question.text && self.model_stage.get() == 0
                     }
                 });
             anyhow::ensure!(verified, "selected Reader verification not submitted");

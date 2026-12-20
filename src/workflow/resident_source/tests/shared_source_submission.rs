@@ -2277,7 +2277,7 @@ ANSWER: Deferred";
 
 const READABLE_QUESTION_WITHOUT_SELECTION: &str = "\
 QUESTION: Explain this?\n\
-QUESTION_BOX: 130,496,438,33\n\
+QUESTION_BOX: 130,35,200,50\n\
 HANDWRITTEN_QUESTION_MARK: present\n\
 REQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n\
 ---\n\
@@ -5688,9 +5688,15 @@ fn check_ordinary_submissions(
                             source_digest.borrow().as_deref(),
                             Some(crate::storage::digest(&source.original_png).as_str())
                         );
-                        assert!(!records.iter().any(|record| matches!(
-                            record, Record::Receipt(receipt) if receipt.marked_question.is_some()
-                        )));
+                        assert_eq!(user.outcome, Outcome::Interpreted);
+                        assert!(source.evidence.reader_target.is_none());
+                        super::installed_reader_memory::check_marked_region(
+                            &records,
+                            &source.evidence,
+                            document,
+                            page,
+                            true,
+                        )?;
                         Some("Explain this?")
                     } else {
                         None

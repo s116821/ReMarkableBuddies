@@ -442,7 +442,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     } else {
                         AttemptReason::NoSelection
                     },
-                    !single_pass,
+                    single_pass,
                 );
             }
             (Err(reason), None) if single_pass => {
@@ -492,7 +492,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         source,
                         marked,
                         AttemptReason::ProviderFailure,
-                        true,
+                        false,
                     );
                 }
                 (Err(error), _) => return Err(error),
@@ -513,7 +513,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                     };
                     if let Some(marked) = &marked {
                         return self.preserve_ordinary_marked_question(
-                            attempt, prepared, source, marked, reason, true,
+                            attempt, prepared, source, marked, reason, false,
                         );
                     }
                     return Err(RefusedSubmission(reason).into());
@@ -625,16 +625,17 @@ impl<M: LLMEngine> Orchestrator<M> {
         source: &OrdinarySource<'_>,
         marked: &MarkedFragment,
         reason: AttemptReason,
-        retain_mark: bool,
+        single_pass: bool,
     ) -> Result<()> {
         source.require_current(&mut self.workflow)?;
+        let region = (!single_pass || marked.region != [0, 0, 768, 1024]).then_some(marked.region);
         let (head, _) = attempt.interpret_ordinary_pdf(
             &self.ledger,
             &marked.text,
-            marked.target.as_ref().filter(|_| retain_mark),
+            marked.target.as_ref().filter(|_| !single_pass),
             None,
             prepared,
-            retain_mark.then_some(marked.region),
+            region,
         )?;
         let current = head.capture_interpreted(&self.ledger, &attempt.user)?;
         if self.workflow.opened_submission().is_some() {

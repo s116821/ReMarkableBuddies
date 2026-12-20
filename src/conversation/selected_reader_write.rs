@@ -14,6 +14,8 @@ pub enum SelectedReaderText {
     InterpretMarked {
         region: [i32; 4],
         stock_overview: Option<StockMarkedOverview>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        candidate: Option<target::Candidate>,
     },
     InterpretTarget {
         candidate: target::Candidate,
@@ -388,6 +390,7 @@ fn prepare(
         SelectedReaderText::InterpretMarked {
             region,
             ref stock_overview,
+            ..
         } => Some(Box::new(MarkedQuestion::from_selected(
             &projection,
             &pending::pin(&records[1])?,
@@ -471,6 +474,12 @@ fn recover(
     ensure!(
         *original_receipt == receipt,
         "selected Reader original fingerprint or evidence differs"
+    );
+    // The mark pins the question and capture. Also reject a replay that
+    // silently drops the selected subject from the original interpretation.
+    ensure!(
+        transaction.selected.records.len() == predecessor.selected.records.len() + expected.len(),
+        "selected Reader original record count differs"
     );
     let root = pending::pin(&expected[0])?;
     let turn = pending::pin(&expected[1])?;
