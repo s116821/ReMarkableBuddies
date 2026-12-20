@@ -2800,6 +2800,36 @@ impl Ledger {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn source_page_history(
+        records: &[Record],
+        binding: &BindingReceipt,
+    ) -> Result<ContextView> {
+        const HISTORY_BYTES: usize = 24 * 1024;
+        let turns = Self::recent_bound_reader_turns(
+            records,
+            binding,
+            true,
+            &ContextBudget {
+                max_text_bytes: HISTORY_BYTES,
+                max_turns: 6,
+                provider_token_limit: Some(HISTORY_BYTES),
+            },
+            |turns| {
+                Ok(turns
+                    .iter()
+                    .filter_map(|turn| turn.text.as_deref())
+                    .map(str::len)
+                    .sum())
+            },
+        )?;
+        Ok(ContextView {
+            handwritten: receiving::handwritten_inputs(&turns, records),
+            turns,
+            ..Default::default()
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     fn recent_context_turns(
         records: &[Record],
         purpose: ContextPurpose<'_>,

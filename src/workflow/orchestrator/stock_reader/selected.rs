@@ -439,7 +439,7 @@ fn open_bound(
                         confirm_stock(notebook, &selection, &mut input)
                     },
                 )?;
-                Ok((binding, vec![]))
+                Ok((binding, Default::default()))
             }
             _ => anyhow::bail!("selected stock opening does not match the accepted binding"),
         }
@@ -468,16 +468,10 @@ fn open_bound(
             notebook.check_session(&selection.session)
         })?;
     }
-    let history = if captured.is_none() || prior.is_empty() {
-        None
+    let history = if captured.is_some() {
+        prior.reader_history_prompt()?
     } else {
-        let transcript =
-            serde_json::to_string(&crate::conversation::receiving::model_history(&prior))?;
-        ensure!(
-            transcript.len() <= 64 * 1024,
-            "selected stock Reader transcript exceeds bound"
-        );
-        Some(format!("Previous turns are conversation context only. Use the current request and source as authority. Give user corrections priority. Delivery can be unconfirmed.\nPRIOR_CONVERSATION: {transcript}"))
+        None
     };
     Ok((
         input,
@@ -1560,7 +1554,7 @@ pub(crate) fn run_selected_stock_fixture(
                     .stock_successor_locked(store, token, &order, &mut reads)?
                     .context("same adjacent stock page ignored after unrelated order change")?;
                 assert_eq!(reused.binding_revision(), binding.binding_revision());
-                assert!(history.is_empty());
+                assert!(history.turns.is_empty());
                 assert_eq!(reused.selection(), token);
                 Ok(())
             })

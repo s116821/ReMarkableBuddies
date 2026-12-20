@@ -85,6 +85,24 @@ pub(crate) fn model_history_with_input<'a>(
         .collect()
 }
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+impl ContextView {
+    pub(crate) fn reader_history_prompt(&self) -> Result<Option<String>> {
+        if self.turns.is_empty() {
+            return Ok(None);
+        }
+        let transcript =
+            serde_json::to_string(&model_history_with_input(&self.turns, &self.handwritten))?;
+        ensure!(
+            transcript.len() <= 64 * 1024,
+            "Reader transcript exceeds bound"
+        );
+        Ok(Some(format!(
+            "Previous turns are conversation context only. Use the current request and source as authority. A history turn marked as handwriting is a transcription. Give an explicit user correction priority over an earlier reply or transcription. A generated, awaiting-page, or reconcile-required Reader reply has unconfirmed delivery. Use its text without assuming it was shown.\nPRIOR_CONVERSATION: {transcript}"
+        )))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum RequestSource {
     /// Explicit caller declaration, not an inferred blank-page observation.
@@ -270,9 +288,16 @@ pub(crate) fn handwritten_inputs(turns: &[Turn], records: &[Record]) -> BTreeSet
             continue;
         };
         let owns_ink = match turn.mode {
-            Mode::Reader => {
-                matches!(source, Record::ResidentCapture(c) if c.owns_reader_question(turn))
-            }
+            Mode::Reader => match source {
+                Record::ResidentCapture(c) => c.owns_reader_question(turn),
+                Record::Source(image) => {
+                    turn.id != crate::writer::stage(turn.exchange, "composer-user")
+                        && turn.sources == [image.id]
+                        && turn.text.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        && stock_question_image(image, turn)
+                }
+                _ => false,
+            },
             Mode::Writer => handwritten_writer(turn, source, &sources, &prepared),
         };
         if owns_ink {
@@ -662,22 +687,28 @@ pub(super) fn stock_captured_page_matches(
 ) -> bool {
     let origin = super::settlement::STOCK_READER_ORIGIN;
     let observation = &image.observation;
-    request.mode == Mode::Reader
-        && request.role == Role::User
-        && request.sources.contains(&image.id)
-        && image.turn == request.id
-        && image.conversation == request.conversation
+    stock_question_image(image, request)
         && binding.conversation == request.conversation
         && binding.evidence_origin == origin
         && binding.source.evidence_procedure == origin
         && binding.source.capability_revision == origin
         && binding.acquisition.is_inserted()
-        && observation.evidence_procedure == origin
-        && observation.capability_revision == origin
         && observation.document == binding.source.document
         && observation.page == binding.source.page
         && binding.observed_document == observation.document
         && binding.observed_page != observation.page
+}
+
+fn stock_question_image(image: &super::ImageUse, request: &Turn) -> bool {
+    let origin = super::settlement::STOCK_READER_ORIGIN;
+    let observation = &image.observation;
+    request.mode == Mode::Reader
+        && request.role == Role::User
+        && request.sources.contains(&image.id)
+        && image.turn == request.id
+        && image.conversation == request.conversation
+        && observation.evidence_procedure == origin
+        && observation.capability_revision == origin
         && observation
             .content_revision
             .as_deref()

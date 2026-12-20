@@ -586,14 +586,31 @@ fn answer_with_dispatch(
     } else {
         INSTRUCTIONS.to_owned()
     };
-    if context
-        .source_memory_context()
-        .source_context()
+    let source = context.source_memory_context().source_context();
+    if !source.history().is_empty() {
+        instructions.push_str(" Give an explicit user correction priority over an earlier answer or handwriting interpretation. Do not infer a reply to an unanswered question.");
+    }
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    {
+        // Keep the frozen evidence intact. Its request is separate from history.
+        let sequences: Vec<_> = source
+            .history()
+            .iter()
+            .filter(|turn| source.handwritten.contains(&turn.id))
+            .map(|turn| turn.sequence)
+            .collect();
+        if !sequences.is_empty() {
+            instructions.push_str(&format!(
+                " History entries with sequence values {sequences:?} are handwriting transcriptions."
+            ));
+        }
+    }
+    if source
         .history()
         .iter()
         .any(|turn| !super::ContextPurpose::Model.admits(turn))
     {
-        instructions.push_str(" A generated, awaiting-page, or reconcile-required Reader answer in this history is the exact prior reply with delivery unconfirmed. Use it without assuming it was shown. Give an explicit user correction priority and do not infer a reply to an unanswered question.");
+        instructions.push_str(" A generated, awaiting-page, or reconcile-required Reader answer in this history is the exact prior reply with delivery unconfirmed. Use it without assuming it was shown.");
     }
     if let Some(space) = attachments.and_then(|images| images.display_answer_space) {
         append_tablet_answer_limit(&mut instructions, context, space);

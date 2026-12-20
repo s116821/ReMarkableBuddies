@@ -2547,7 +2547,13 @@ impl crate::LLMEngine for PageFirstModel {
                 let texts: Vec<_> = history.iter().map(|turn| turn["text"].as_str()).collect();
                 if reopened {
                     assert_eq!(texts, [Some(QUESTION), Some("Four.")]);
+                    assert!(instructions.contains("Give an explicit user correction priority"));
+                    assert!(instructions.contains(&format!(
+                        "sequence values [{}] are handwriting transcriptions",
+                        history[0]["sequence"]
+                    )));
                 } else {
+                    assert!(!instructions.contains("handwriting transcriptions"));
                     assert!(
                         texts.is_empty(),
                         "new conversation imported the orphan transcript"
@@ -2574,6 +2580,11 @@ impl crate::LLMEngine for PageFirstModel {
                     request["context"]["request_context"]["request"]["id"]
                 );
                 assert!(instructions.contains("delivery unconfirmed"));
+                assert!(instructions.contains("Give an explicit user correction priority"));
+                assert!(instructions.contains(&format!(
+                    "sequence values [{}] are handwriting transcriptions",
+                    question["sequence"]
+                )));
                 let descriptor: serde_json::Value = serde_json::from_str(
                     self.inner
                         .text
@@ -7073,6 +7084,23 @@ fn check_explicit_question_correction(
     let operation = ConversationId::new_v4();
     let message = "Actually I meant that, not this.";
     let submitted = baseline.retain_live(ledger, operation, message)?;
+    let prior =
+        Ledger::source_page_history(&ledger.inspect(conversation, false)?, binding.receipt())?;
+    let prompt = prior
+        .reader_history_prompt()?
+        .context("prior exchange absent")?;
+    let (_, history) = prompt
+        .split_once("PRIOR_CONVERSATION: ")
+        .context("history missing")?;
+    let turns: Vec<serde_json::Value> = serde_json::from_str(history)?;
+    let [original, answer, clarification] = turns.as_slice() else {
+        anyhow::bail!("expected the original exchange and one correction");
+    };
+    assert_eq!(original["text"], QUESTION);
+    assert_eq!(original["input"], "handwriting");
+    assert!(answer.get("input").is_none());
+    assert_eq!(clarification["text"], message);
+    assert!(clarification.get("input").is_none());
     let mut inherited = submitted.turn().clone();
     inherited.sources.push(capture.id);
     assert!(!capture.owns_reader_question(&inherited));
