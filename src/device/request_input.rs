@@ -101,9 +101,6 @@ impl RequestInput {
         let mut use_clock = timestamp_release;
         loop {
             let mut input = open(use_clock)?;
-            // Both the combined service and the standalone Reader listen here.
-            // The fresh observer handed to a running request stays silent.
-            input.enable_corner_hold_logging();
             if blank_start {
                 input.enable_blank_start();
             }
@@ -131,6 +128,7 @@ impl RequestInput {
         mut fresh: impl FnMut() -> Result<InputObserver>,
         mut pace: impl FnMut(),
     ) -> Result<ReleasedReaderInput> {
+        prior.listen_for_reader(corner.clone());
         loop {
             progress()?;
             let events = prior.poll_request()?;
@@ -152,26 +150,39 @@ impl RequestInput {
                 let released_at = Instant::now();
                 let released_boot_second = prior.reader_release_second();
                 progress()?;
+                let reader = gesture == ResidentGesture::Reader;
+                if reader {
+                    prior.follow_reader(corner.clone());
+                }
+                let clear = |input: &InputObserver| {
+                    if reader {
+                        input.nonquiet_touch_frame().is_none()
+                    } else {
+                        input.quiescent()
+                    }
+                };
                 ensure!(
-                    events == [event] && prior.quiescent(),
+                    events == [event] && clear(prior),
                     "Resident trigger lacks a quiet complete release"
                 );
                 let mut next = fresh()?;
-                let prior_quiet = prior.poll_request()?.is_empty() && prior.quiescent();
+                let prior_quiet = prior.poll_request()?.is_empty() && clear(prior);
                 let history_gesture =
                     matches!(gesture, ResidentGesture::Undo | ResidentGesture::Redo);
                 if history_gesture && !prior_quiet {
                     continue;
                 }
                 ensure!(prior_quiet, "Input changed during resident release handoff");
-                let next_quiet = next.poll_request()?.is_empty() && next.quiescent();
+                if reader {
+                    next.continue_request(prior);
+                }
+                let next_quiet = next.poll_request()?.is_empty() && clear(&next);
                 if history_gesture && !next_quiet {
                     continue;
                 }
                 ensure!(next_quiet, "New resident input observer not quiet");
                 progress()?;
-                if gesture == ResidentGesture::Reader {
-                    next.follow_reader(corner.clone());
+                if reader {
                     log::info!("Reader corner hold released");
                 }
                 return Ok(ReleasedReaderInput {
@@ -763,7 +774,8 @@ mod tests {
     #[test]
     fn resident_release_handoff_requires_quiet_overlap_without_touch_fallback() {
         use std::cell::Cell;
-        for fault in ["none", "held", "old", "new", "loss"] {
+        for fault in ["none", "repeat", "held", "old", "new", "loss"] {
+            let repeat = fault == "repeat";
             let events = if fault == "loss" {
                 vec![Err(anyhow::anyhow!("lost observer"))]
             } else {
@@ -777,7 +789,12 @@ mod tests {
                 ]
             };
             let mut prior = InputObserver::scripted(events);
-            if fault == "held" {
+            if repeat {
+                prior = InputObserver::replay_corner_release(Duration::from_secs(2), vec![]);
+                let mut tap = corner_down(0, 8);
+                tap.extend(CORNER_UP);
+                prior.queue_request(true, tap);
+            } else if fault == "held" {
                 prior = InputObserver::replay_request(vec![(
                     true,
                     vec![(3, 47, 0), (3, 57, 1), (3, 53, 80), (3, 54, 90)],
@@ -786,7 +803,11 @@ mod tests {
             let polls = Cell::new(0);
             let result = RequestInput::wait_released_with(
                 &mut prior,
-                TriggerCorner::LowerLeft,
+                if repeat {
+                    TriggerCorner::LowerRight
+                } else {
+                    TriggerCorner::LowerLeft
+                },
                 false,
                 &mut || {
                     polls.set(polls.get() + 1);
@@ -794,6 +815,12 @@ mod tests {
                     Ok(())
                 },
                 || {
+                    if repeat {
+                        return Ok(InputObserver::replay_request(vec![(
+                            true,
+                            corner_down(0, 9),
+                        )]));
+                    }
                     Ok(InputObserver::scripted(vec![
                         if fault == "new" {
                             Ok(vec![Interaction::Invalidated])
@@ -806,8 +833,15 @@ mod tests {
                 },
                 || {},
             );
-            if fault == "none" {
-                assert_eq!(result.unwrap().input.poll().unwrap(), InputProgress::Quiet);
+            if fault == "none" || repeat {
+                let mut input = result.unwrap().input;
+                assert_eq!(input.poll().unwrap(), InputProgress::Quiet);
+                if repeat {
+                    assert!(input.observer.reader_repeat_down());
+                    input.observer.queue_request(true, CORNER_UP.to_vec());
+                    assert_eq!(input.poll().unwrap(), InputProgress::Quiet);
+                    assert!(input.observer.quiescent());
+                }
             } else {
                 assert!(result.is_err(), "{fault}");
             }

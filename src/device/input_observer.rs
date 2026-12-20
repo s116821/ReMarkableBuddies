@@ -193,6 +193,7 @@ pub struct InputObserver {
     model: DeviceModel,
     clock: Instant,
     gesture_clock: GestureClock,
+    reader_corner: Option<TriggerCorner>,
     reader_release_second: Option<u64>,
     lost: bool,
     initial_key: bool,
@@ -279,7 +280,7 @@ impl InputObserver {
     }
 
     pub(super) fn follow_reader(&mut self, corner: TriggerCorner) {
-        self.reader_repeat = Some(ReaderRepeat {
+        self.reader_repeat.get_or_insert(ReaderRepeat {
             corner,
             held: None,
             down_hint: false,
@@ -398,6 +399,7 @@ impl InputObserver {
             model,
             clock: Instant::now(),
             gesture_clock,
+            reader_corner: None,
             reader_release_second: None,
             lost: false,
             initial_key,
@@ -433,7 +435,8 @@ impl InputObserver {
         self.reducer.enable_blank_start();
     }
 
-    pub(super) fn enable_corner_hold_logging(&mut self) {
+    pub(super) fn listen_for_reader(&mut self, corner: TriggerCorner) {
+        self.reader_corner = Some(corner);
         self.reducer.enable_corner_hold_logging();
     }
 
@@ -728,29 +731,21 @@ impl InputObserver {
             }
             ensure!(events.len() <= 8192, "Input observer event limit");
             let touch = source.touch;
-            let timestamp_touch = touch
-                && matches!(
-                    self.gesture_clock,
-                    GestureClock::FirstEvent | GestureClock::Ready
-                );
+            let timestamp_touch = touch && self.reader_corner.is_some();
             self.feed_events(
                 touch,
                 resident_request,
                 events.into_iter().map(|event| {
                     let kind = event.event_type().0;
                     let code = event.code();
-                    let second = if timestamp_touch && kind == 0 && code == 0 {
+                    let reported = if timestamp_touch && kind == 0 && code == 0 {
                         // evdev represents the raw timeval relative to UNIX_EPOCH
                         // even when the descriptor's selected clock is BOOTTIME.
-                        event
-                            .timestamp()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .ok()
-                            .map(|t| t.as_secs())
+                        event.timestamp().duration_since(std::time::UNIX_EPOCH).ok()
                     } else {
                         None
                     };
-                    ((kind, code, event.value()), second)
+                    ((kind, code, event.value()), reported)
                 }),
                 &mut output,
             )?;
@@ -763,10 +758,10 @@ impl InputObserver {
         &mut self,
         touch: bool,
         resident_request: bool,
-        events: impl IntoIterator<Item = (super::owned_pen_window::Event, Option<u64>)>,
+        events: impl IntoIterator<Item = (super::owned_pen_window::Event, Option<Duration>)>,
         output: &mut Vec<Interaction>,
     ) -> Result<()> {
-        for ((kind, code, value), second) in events {
+        for ((kind, code, value), reported) in events {
             if touch && self.gesture_clock == GestureClock::FirstEvent {
                 // Even a passive timestamp ends the first-event boundary.
                 self.gesture_clock = if (kind, code) == (0, 3) {
@@ -805,7 +800,7 @@ impl InputObserver {
             match self.frames.feed(kind, code, value) {
                 Observation::Pending => {}
                 Observation::Lost => anyhow::bail!("Lost native contact frame"),
-                Observation::Frame(contacts) => self.reduce_frame(contacts, second, output),
+                Observation::Frame(contacts) => self.reduce_frame(contacts, reported, output),
             }
         }
         Ok(())
@@ -814,7 +809,7 @@ impl InputObserver {
     fn reduce_frame(
         &mut self,
         contacts: Vec<Contact>,
-        second: Option<u64>,
+        reported: Option<Duration>,
         output: &mut Vec<Interaction>,
     ) {
         let contacts = Self::transform(self.model, contacts);
@@ -824,9 +819,18 @@ impl InputObserver {
             }
             return;
         }
-        let actions = self.reducer.frame(&contacts, self.clock.elapsed());
+        let actions = self
+            .reducer
+            .frame_at(&contacts, self.clock.elapsed(), reported);
         if actions.contains(&Interaction::Reader) {
-            self.reader_release_second = second;
+            // Only BOOTTIME identifies the release relative to this boot.
+            if self.gesture_clock == GestureClock::Ready {
+                self.reader_release_second = reported.map(|at| at.as_secs());
+            }
+            if let Some(corner) = self.reader_corner.take() {
+                // Later frames may already be in this same read.
+                self.follow_reader(corner);
+            }
         }
         output.extend(actions);
     }
@@ -961,6 +965,7 @@ impl InputObserver {
             model: DeviceModel::Remarkable2,
             clock: Instant::now(),
             gesture_clock: GestureClock::Unavailable,
+            reader_corner: None,
             reader_release_second: None,
             lost: false,
             initial_key: false,
@@ -1162,23 +1167,50 @@ mod gesture_clock_tests {
     }
 
     #[test]
-    fn late_poll_preserves_the_release_frames_boot_second_or_leaves_it_unknown() {
-        for release_second in [Some(119), None] {
-            let mut observer = InputObserver::scripted(Vec::new());
+    fn queued_corner_frames_measure_the_hold_at_release_and_preserve_boot_time_only_when_known() {
+        for (held_ms, boot_clock, expected) in [
+            (1_999, true, false),
+            (2_000, true, true),
+            (2_000, false, true),
+        ] {
+            let mut observer = InputObserver::replay_request(vec![]);
             observer.reducer = ContactReducer::new(TriggerCorner::LowerRight);
+            observer.listen_for_reader(TriggerCorner::LowerRight);
+            if boot_clock {
+                observer.gesture_clock = GestureClock::FirstEvent;
+            }
             let mut events = Vec::new();
-            let contact = Contact {
-                slot: 0,
-                tracking: 7,
-                x: 1390,
-                y: 15,
-            };
-            observer.reduce_frame(vec![contact], Some(116), &mut events);
-            observer.clock = Instant::now() - Duration::from_secs(4);
-            observer.reduce_frame(Vec::new(), release_second, &mut events);
+            let down = Duration::from_millis(116_900);
+            let lift = down + Duration::from_millis(held_ms);
+            // Down, normal drift within the corner, and lift all arrive in
+            // one poll. The 1,999 ms case also crosses two second boundaries.
+            observer
+                .feed_events(
+                    true,
+                    true,
+                    [
+                        ((3, 57, 7), None),
+                        ((3, 53, 1390), None),
+                        ((3, 54, 15), None),
+                        ((0, 0, 0), Some(down)),
+                        ((3, 53, 1360), None),
+                        ((0, 0, 0), Some(down + Duration::from_millis(100))),
+                        ((3, 57, -1), None),
+                        ((0, 0, 0), Some(lift)),
+                    ],
+                    &mut events,
+                )
+                .unwrap();
             observer.finish_poll(&mut events).unwrap();
-            assert_eq!(events, [Interaction::Reader]);
-            assert_eq!(observer.reader_release_second(), release_second);
+            if expected {
+                assert_eq!(events, [Interaction::Reader]);
+            } else {
+                assert!(!events.contains(&Interaction::Reader));
+            }
+            assert_eq!(
+                observer.reader_release_second(),
+                (boot_clock && expected).then_some(118)
+            );
         }
     }
 }
