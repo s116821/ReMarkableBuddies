@@ -6218,7 +6218,7 @@ fn check_ordinary_submissions(
                 document,
                 page: opened,
                 session: runtime_session(&current),
-                visit: "fixture-open-page-visit".into(),
+                visit: "fixture-return-to-clarify".into(),
                 content_revision: Some(crate::storage::digest(&bytes)),
                 order_revision: None,
                 capability_revision: crate::storage::digest(b"profile"),

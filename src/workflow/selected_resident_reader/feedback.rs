@@ -92,6 +92,7 @@ pub(in crate::workflow) fn present(
             )?);
             Ok(notice.map(|(root, revision)| {
                 crate::workflow::resident_source::SelectedSave::Notice {
+                    reader: reader.clone(),
                     conversation: receipt.conversation,
                     document: receipt.observed_document,
                     page: receipt.observed_page,

@@ -1,5 +1,5 @@
-//! A local hint for the empty input line of a completed shared answer.
-//! The selected conversation still has to confirm the original completion.
+//! A local hint for the input line after a verified shared answer or notice.
+//! The selected conversation still has to confirm the corresponding turn.
 use super::*;
 use crate::conversation::{selected_reader_output::Pending, SelectedAdmission};
 
@@ -9,6 +9,8 @@ struct SharedBoundary {
     completion: String,
     characters: usize,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notice: Option<Uuid>,
 }
 
 fn cache_path(reader: &SelectedAdmission, source: &SourceObservation) -> PathBuf {
@@ -26,6 +28,7 @@ fn fingerprint(
     binding: Uuid,
     root: Uuid,
     page: &native_text::NativeText,
+    notice: Option<Uuid>,
 ) -> Result<String> {
     let mut hash = Sha256::new();
     serde_json::to_writer(
@@ -43,7 +46,37 @@ fn fingerprint(
         ),
     )?;
     hash_layout_and_ink(&mut hash, page);
+    if let Some(revision) = notice {
+        hash.update(revision.as_bytes());
+    }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+impl SelectedAdmission {
+    pub(in crate::workflow) fn remember_shared_input(
+        &self,
+        saved: &SourceObservation,
+        binding: Uuid,
+        root: Uuid,
+        page: &native_text::NativeText,
+        notice: Option<Uuid>,
+    ) {
+        let cache = || -> Result<()> {
+            let boundary = SharedBoundary {
+                completion: saved
+                    .content_revision
+                    .clone()
+                    .context("Missing saved scene digest")?,
+                characters: scene_characters(page),
+                fingerprint: fingerprint(self, saved, binding, root, page, notice)?,
+                notice,
+            };
+            files::atomic_json(&cache_path(self, saved), &boundary)
+        };
+        if cache().is_err() {
+            log::warn!("Could not cache the shared Reader input boundary");
+        }
+    }
 }
 
 impl Pending {
@@ -54,21 +87,13 @@ impl Pending {
     ) -> Result<Uuid> {
         let root = self.complete_with_root(saved.clone())?;
         if let Some(page) = page {
-            let reader = self.admission();
-            let cache = || -> Result<()> {
-                let boundary = SharedBoundary {
-                    completion: saved
-                        .content_revision
-                        .clone()
-                        .context("Missing saved answer digest")?,
-                    characters: scene_characters(page),
-                    fingerprint: fingerprint(reader, saved, self.binding_revision(), root, page)?,
-                };
-                files::atomic_json(&cache_path(reader, saved), &boundary)
-            };
-            if cache().is_err() {
-                log::warn!("Could not cache the shared Reader input boundary");
-            }
+            self.admission().remember_shared_input(
+                saved,
+                self.binding_revision(),
+                root,
+                page,
+                None,
+            );
         }
         Ok(root)
     }
@@ -81,24 +106,28 @@ impl StockTypedBaseline {
         order: &[Uuid],
         scene: &[u8],
     ) -> Result<Option<(Uuid, Self)>> {
-        // Keep the fresh editor visit. Only the completion digest belongs to
+        // Keep the fresh editor visit. Only the scene digest belongs to
         // the earlier save. checked_edit will verify the actual edit again.
         if let Ok(hint) = files::json::<SharedBoundary>(&cache_path(reader, live), 256) {
             let mut saved = live.clone();
             saved.content_revision = Some(hint.completion);
-            if let Some(binding) = reader.reopened_native_answer(&saved, order)? {
+            if let Some(binding) = reader.reopened_native_reader(&saved, order, hint.notice)? {
                 let mut page = native_text::read(scene)?;
                 let revision = binding.binding_revision();
                 let root = binding.root_revision();
                 if TopInsertion::Draft
                     .project(&mut page, hint.characters)
                     .is_ok()
-                    && fingerprint(reader, &saved, revision, root, &page)? == hint.fingerprint
+                    && fingerprint(reader, &saved, revision, root, &page, hint.notice)?
+                        == hint.fingerprint
                 {
-                    let armed = Self::saved_selected_reply(saved, revision, root, page)?;
+                    let armed = match hint.notice {
+                        Some(id) => Self::saved_selected_notice(saved, revision, root, page, id)?,
+                        None => Self::saved_selected_reply(saved, revision, root, page)?,
+                    };
                     return Ok(Some((binding.receipt().conversation, armed)));
                 }
-                if saved.content_revision != live.content_revision {
+                if hint.notice.is_some() || saved.content_revision != live.content_revision {
                     return Ok(None);
                 }
             }

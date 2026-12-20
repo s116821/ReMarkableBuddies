@@ -207,6 +207,39 @@ pub(in crate::workflow) fn shared(
 
 #[cfg(test)]
 impl SharedStockReader {
+    pub(crate) fn check_shared_notice_return(
+        reader: &SelectedAdmission,
+        binding: &SelectedBindingCandidate,
+        mut saved: SourceObservation,
+        message: &str,
+        question: &str,
+    ) -> Result<(SourceObservation, Uuid)> {
+        let order = &binding.receipt().observed_order;
+        let title = crate::conversation_layout::CONVERSATION_TITLE;
+        let scene = staged_question_scene(&format!("{title}\n{question}\nA: {message}\n"));
+        saved.visit = Uuid::new_v4().to_string();
+        let mut current = saved.clone();
+        current.content_revision = Some(digest(&scene));
+        assert!(reader.reopened_native_answer(&current, order)?.is_none());
+        let changed = staged_question_scene(&format!("{title}\n{question}\nA: Other\n"));
+        let mut edited = current.clone();
+        edited.content_revision = Some(digest(&changed));
+        assert!(StockTypedBaseline::reopen_shared(reader, &edited, order, &changed)?.is_none());
+        let (conversation, armed) =
+            StockTypedBaseline::reopen_shared(reader, &current, order, &scene)?
+                .context("Missed selection did not reopen on a fresh visit")?;
+        assert_eq!(conversation, binding.receipt().conversation);
+        let revision = armed
+            .saved_notice_revision()
+            .context("Expected the original notice")?;
+        let (visit, draft) = armed
+            .saved_draft(&scene)?
+            .context("Missing clarification")?;
+        assert_eq!(visit, saved);
+        assert_eq!(draft, question);
+        Ok((visit, revision))
+    }
+
     // The existing native Submit fixture supplies the real selected history.
     // Only page selection, editor acknowledgement and saved bytes are modeled.
     pub(crate) fn check_shared_return(

@@ -4147,6 +4147,14 @@ fn check_shared_clarification(
     // The Submit owner reads the same saved boundary through the editor.
     saved.evidence_procedure = "installed-saved-draft-v1".into();
     saved.order_revision = None;
+    let (saved, reopened) = crate::workflow::SharedStockReader::check_shared_notice_return(
+        &reader,
+        &binding,
+        saved,
+        notice.text.as_deref().context("missing selection notice")?,
+        QUESTION,
+    )?;
+    assert_eq!(reopened, revision);
     let exchange = Uuid::new_v4();
     let user = Turn {
         id: writer::stage(exchange, "composer-user"),
