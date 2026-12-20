@@ -592,13 +592,15 @@ fn check_bound_reader_page(start: BoundStart) -> Result<()> {
     Ok(())
 }
 
+type PriorExchange<'a> = (&'a str, Option<(&'a str, &'a str)>);
+
 pub(super) fn check_typed_reader_on_bound_page(
     ledger: &Ledger,
     config: &crate::config::Config,
     conversation: ConversationId,
     document: ConversationId,
     buddy: ConversationId,
-    prior: (&str, Option<(&str, &str)>),
+    prior: PriorExchange<'_>,
     original_images: Option<&[String]>,
 ) -> Result<()> {
     use crate::conversation::{Mode, Outcome, Role, Turn};
@@ -640,7 +642,7 @@ pub(super) fn check_typed_reader_on_bound_page(
         config,
         submission,
         visit,
-        prior,
+        Some(prior),
         original_images,
         None,
     )
@@ -651,7 +653,7 @@ pub(super) fn check_submitted_reader(
     config: &crate::config::Config,
     submission: crate::conversation::SubmittedUser,
     visit: crate::conversation::SourceObservation,
-    prior: (&str, Option<(&str, &str)>),
+    prior: Option<PriorExchange<'_>>,
     original_images: Option<&[String]>,
     corrected_turn: Option<ConversationId>,
 ) -> Result<()> {
@@ -716,7 +718,11 @@ pub(super) fn check_submitted_reader(
             .as_array()
             .context("Expected prior Reader history")?;
         assert!(history.iter().all(|turn| turn["id"] != json!(user)));
-        assert!(history.iter().any(|turn| turn["text"] == prior.0));
+        if let Some((question, _)) = prior {
+            assert!(history.iter().any(|turn| turn["text"] == question));
+        } else {
+            assert!(history.is_empty(), "a failed reading is not a transcript");
+        }
         if let Some(expected) = corrected_turn {
             let mut tagged = history.iter().filter(|turn| turn["input"] == "handwriting");
             let origin = tagged
@@ -728,7 +734,7 @@ pub(super) fn check_submitted_reader(
         if let Some(original_images) = original_images {
             assert_eq!(images, original_images);
         }
-        if let Some((answer, expected_outcome)) = prior.1 {
+        if let Some((_, Some((answer, expected_outcome)))) = prior {
             let replies: Vec<_> = history
                 .iter()
                 .filter(|turn| turn["role"] == "assistant" && turn["text"] == answer)

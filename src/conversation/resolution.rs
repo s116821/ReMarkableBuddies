@@ -92,7 +92,24 @@ impl Ledger {
         binding: &super::BindingReceipt,
         preferred_capture: Option<Uuid>,
     ) -> Option<&'a super::ResidentCaptureHistory> {
-        use std::collections::BTreeMap;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        // A typed clarification can point back to the image even when the
+        // first read found no selection. No transcription was accepted.
+        let mut unread = BTreeSet::new();
+        if request.id == crate::writer::stage(request.exchange, "composer-user") {
+            for record in records {
+                let Record::OutcomeFact(fact) = record else {
+                    continue;
+                };
+                if fact.conversation == request.conversation
+                    && fact.outcome == Outcome::Failed
+                    && fact.reason == super::AttemptReason::NoSelection
+                {
+                    unread.insert(fact.turn);
+                }
+            }
+        }
 
         // Scope each turn from the binding and retained captures. An older
         // request may have searched a whole file or used a different page.
@@ -101,7 +118,11 @@ impl Ledger {
             .filter_map(|record| match record {
                 Record::Turn(turn)
                     if turn.role == Role::User
-                        && turn.outcome == Outcome::Interpreted
+                        && (turn.outcome == Outcome::Interpreted
+                            || (turn.mode == Mode::Reader
+                                && turn.outcome == Outcome::Failed
+                                && turn.text.is_none()
+                                && unread.contains(&turn.id)))
                         && turn.sequence < request.sequence =>
                 {
                     Some((turn.id, turn))
