@@ -287,7 +287,7 @@ impl Companion {
                     Err(error) => Err(error.into()),
                 };
             }
-            broker::observe_owner(deadline, poll)
+            broker::sample_in_session(deadline, poll)
         })?;
         let Some(observed) = observed else {
             ensure!(self.owner.is_none(), "companion lost broker ownership");
