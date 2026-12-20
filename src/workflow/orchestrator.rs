@@ -220,18 +220,18 @@ impl<M: LLMEngine> Orchestrator<M> {
             crate::storage::sync::selected::ReaderPhase::Result,
         )?;
         let (analysis, history, context, first_answer) = reading.into_parts();
-        attempt.accept_bound_interpretation(analysis.question().to_owned(), context)?;
+        attempt.accept_bound_interpretation(&analysis, context)?;
         self.selected_first_answer = first_answer;
         let result = match analysis {
             BoundAnalysis::Answer { reading, .. } => {
                 self.run_prepared_with(&mut attempt, Some((reading, history)))
             }
-            BoundAnalysis::MarkedOnly { question, region } => {
+            BoundAnalysis::MarkedOnly { question, .. } => {
                 // A readable question with no usable target has no answer to
                 // generate. Keep the original Capture/Interpret and present
                 // only on a newly opened page that already owns first output.
                 (|| {
-                    attempt.interpret_selected_marked(&question, region, None)?;
+                    attempt.interpret_with_selection(&self.ledger, &question, None)?;
                     if let Some(page) = self.selected_first_answer.take() {
                         let selected = attempt.selected_first_answer()?;
                         let clarification = selected.retain_first_request_failure(
@@ -294,9 +294,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                     .is_some_and(|bounds| (0..1024).contains(&bounds.y) && bounds.height > 0),
             "bound Reader interpretation unclear"
         );
+        let marked_region = Self::parse_marked_fragment(text)
+            .filter(|mark| mark.text == result.question && mark.region != [0, 0, 768, 1024])
+            .map(|mark| mark.region);
         Ok(BoundAnalysis::Answer {
             reading: result,
-            marked_region: None,
+            marked_region,
         })
     }
 

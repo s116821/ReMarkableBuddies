@@ -34,9 +34,11 @@ pub(super) fn records(
     actor: Uuid,
 ) -> Result<Vec<Envelope>> {
     match &request.kind {
-        SelectedReaderText::InterpretTarget { candidate } => {
-            interpret(projection, request, written, actor, candidate)
-        }
+        SelectedReaderText::InterpretTarget { candidate }
+        | SelectedReaderText::InterpretMarked {
+            candidate: Some(candidate),
+            ..
+        } => interpret(projection, request, written, actor, candidate),
         SelectedReaderText::Generate { .. }
         | SelectedReaderText::GenerateAwaitingStockPage { .. } => {
             let id = TargetUse::id(request.user.record_id);

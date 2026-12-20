@@ -135,22 +135,43 @@ fn run_cases(cases: &[Case]) {
         .unwrap();
         let snapshot = f.a.selected_snapshot(&scope, MAX_ITEMS).unwrap().unwrap();
         let candidate=serde_json::from_value(serde_json::json!({"subject":"Left concept","geometry":{"components":[[[0,0],[500000,0],[500000,1000000],[0,1000000]]]},"understanding":{"status":"interpreted"}})).unwrap();
+        let mut request = SelectedReaderWrite {
+            operation: Uuid::new_v4(),
+            root: capture.root,
+            user: capture.user,
+            updated_ms: 3,
+            text: "Explain the left concept".into(),
+            kind: if case == Case::ReaderCompleted {
+                SelectedReaderText::InterpretMarked {
+                    region: [500, 80, 100, 24],
+                    stock_overview: None,
+                    candidate: Some(candidate),
+                }
+            } else {
+                SelectedReaderText::InterpretTarget { candidate }
+            },
+        };
         let interpreted = writer
-            .publish_reader_text(
-                &snapshot.token,
-                SelectedReaderWrite {
-                    operation: Uuid::new_v4(),
-                    root: capture.root,
-                    user: capture.user,
-                    updated_ms: 3,
-                    text: "Explain the left concept".into(),
-                    kind: SelectedReaderText::InterpretTarget { candidate },
-                },
-            )
+            .publish_reader_text(&snapshot.token, request.clone())
             .unwrap();
         let SelectedReaderPublication::Published { acknowledgment, .. } = interpreted else {
             panic!("fresh interpretation")
         };
+        if case == Case::ReaderCompleted {
+            assert!(matches!(
+                writer
+                    .publish_reader_text(&snapshot.token, request.clone())
+                    .unwrap(),
+                SelectedReaderPublication::Historical { .. }
+            ));
+            let SelectedReaderText::InterpretMarked { candidate, .. } = &mut request.kind else {
+                unreachable!()
+            };
+            *candidate = None;
+            assert!(writer
+                .publish_reader_text(&snapshot.token, request)
+                .is_err());
+        }
         if matches!(case, Case::ReaderCompleted | Case::ClearedTarget) {
             let current = f.a.selected_snapshot(&scope, MAX_ITEMS).unwrap().unwrap();
             let generated = writer

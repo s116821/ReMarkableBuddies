@@ -1581,6 +1581,22 @@ fn check_installed_selected_native_writer_save(
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn mark_for(records: &[crate::conversation::Record], user: Uuid) -> Result<serde_json::Value> {
+    use crate::conversation::Record;
+    records
+        .iter()
+        .find_map(|record| match record {
+            Record::Receipt(receipt) if receipt.acknowledgment.records.contains(&user) => {
+                receipt.marked_question.as_deref()
+            }
+            _ => None,
+        })
+        .map(serde_json::to_value)
+        .transpose()?
+        .context("selected marked-question evidence absent")
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
@@ -1745,19 +1761,6 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
         if capture.turn == question.id && question.sources == [capture.id])));
     let old_turn = projection.current_reference(Namespace::Conversation, question.id)?;
     let old_capture = projection.current_reference(Namespace::Source, question.sources[0])?;
-    let mark_for = |records: &[Record], user| -> Result<serde_json::Value> {
-        records
-            .iter()
-            .find_map(|record| match record {
-                Record::Receipt(receipt) if receipt.acknowledgment.records.contains(&user) => {
-                    receipt.marked_question.as_deref()
-                }
-                _ => None,
-            })
-            .map(serde_json::to_value)
-            .transpose()?
-            .context("selected marked-question evidence absent")
-    };
     let first_mark = mark_for(&records, question.id)?;
     assert_eq!(first_mark["region"], json!([12, 24, 48, 16]));
     assert_eq!(first_mark["source"]["document"], json!(document));
@@ -3736,7 +3739,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             let geometry = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
             let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
             Ok(json!({"intent":"reader","reading":format!(
-                "QUESTION: 24 / 6\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{geometry}\n{web}\n---\nANSWER: Deferred"
+                "QUESTION: 24 / 6\nQUESTION_BOX: 10,10,60,30\nHANDWRITTEN_QUESTION_MARK: present\nSELECTION_CENTER: 153,204\n{geometry}\n{web}\n---\nANSWER: Deferred"
             )}).to_string())
         }
     }
@@ -3820,6 +3823,12 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let snapshot = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
         let records =
             SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+        let marks = records.iter().filter(|record| {
+            matches!(
+                record, Record::Receipt(receipt) if receipt.marked_question.is_some()
+            )
+        });
+        assert_eq!(marks.count(), usize::from(fail_at > 1));
         if depart_during_question {
             result.context("foreground loss discarded the accepted Reader question")?;
             let binding = records
@@ -3846,6 +3855,11 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             assert_eq!(question.exchange, answer.exchange);
             assert_eq!(question.text.as_deref(), Some("24 / 6"));
             assert_eq!(question.outcome, Outcome::Interpreted);
+            let mark = mark_for(&records, question.id)?;
+            assert_eq!(mark["region"], json!([10, 10, 60, 30]));
+            assert_eq!(mark["source"]["document"], json!(document));
+            assert_eq!(mark["source"]["page"], json!(source));
+            assert_eq!(mark["capture"]["record"], json!(question.sources[0]));
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n4"));
             assert_eq!(answer.outcome, Outcome::Generated);
             assert!(answer.completion.is_none());
