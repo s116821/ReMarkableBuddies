@@ -1294,6 +1294,7 @@ fn check_installed_selected_writer_first_draft(
         let first_answer = Some(crate::workflow::FirstAnswerFixture {
             writes: writes.clone(),
             saved: Some(saved.clone()),
+            notice: None,
             depart_during_question: false,
             progress_events: None,
         });
@@ -1705,6 +1706,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
         Some(crate::workflow::FirstAnswerFixture {
             writes: writes.clone(),
             saved: None,
+            notice: None,
             depart_during_question: false,
             progress_events: None,
         }),
@@ -1794,6 +1796,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
         Some(crate::workflow::FirstAnswerFixture {
             writes: reused_writes.clone(),
             saved: None,
+            notice: None,
             depart_during_question: false,
             progress_events: None,
         }),
@@ -2303,6 +2306,7 @@ fn check_installed_selected_first_page_using(
                     Some(crate::workflow::FirstAnswerFixture {
                         writes: writes.clone(),
                         saved: Some(saved.clone()),
+                        notice: None,
                         depart_during_question: false,
                         progress_events: None,
                     }),
@@ -2455,6 +2459,7 @@ fn check_installed_selected_first_page_using(
                                 Some(crate::workflow::FirstAnswerFixture {
                                     writes: writes.clone(),
                                     saved: Some(saved.clone()),
+                                    notice: None,
                                     depart_during_question: false,
                                     progress_events: None,
                                 }),
@@ -2597,6 +2602,7 @@ fn check_installed_selected_first_page_using(
             (!follow_up).then(|| crate::workflow::FirstAnswerFixture {
                 writes: visible.clone(),
                 saved: Some(saved.clone()),
+                notice: None,
                 depart_during_question: false,
                 progress_events: progress_events.clone(),
             }),
@@ -3528,6 +3534,7 @@ fn check_installed_selected_first_page_using(
         Some(crate::workflow::FirstAnswerFixture {
             writes: wrote.clone(),
             saved: None,
+            notice: None,
             depart_during_question: false,
             progress_events: None,
         }),
@@ -3625,6 +3632,7 @@ fn check_installed_selected_first_page_using(
         Some(crate::workflow::FirstAnswerFixture {
             writes: new_writes.clone(),
             saved: None,
+            notice: None,
             depart_during_question: false,
             progress_events: None,
         }),
@@ -3676,7 +3684,18 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
     use crate::conversation::{
         AttemptReason, Mode, Outcome, Record, Role, SelectedDomainProjection,
     };
-    use std::{cell::Cell, rc::Rc};
+    use crate::storage::selection::{SelectedReadBudget, SelectionToken};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Failure {
+        Provider,
+        Local,
+        NoSelection,
+    }
 
     struct FailingReader {
         observation: PathBuf,
@@ -3685,8 +3704,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         fail_at: usize,
         switch_page: bool,
         edit_prefix: bool,
-        saved_scene: Rc<std::cell::RefCell<Vec<String>>>,
-        local_failure: bool,
+        saved_scene: Rc<RefCell<Vec<String>>>,
+        failure: Failure,
         provider_calls: Rc<Cell<usize>>,
     }
 
@@ -3715,11 +3734,14 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 self.calls.set(call);
                 Ok(())
             })?;
-            if call == self.fail_at && self.local_failure {
+            if call == self.fail_at && self.failure == Failure::Local {
                 anyhow::bail!("private predispatch setup error");
             }
             self.provider_calls.set(self.provider_calls.get() + 1);
             if call == self.fail_at {
+                if self.failure == Failure::NoSelection {
+                    return Ok(json!({"intent":"reader","reading":"NONE"}).to_string());
+                }
                 if self.switch_page {
                     std::fs::write(
                         self.observation.with_file_name("source-switch"),
@@ -3744,14 +3766,16 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         }
     }
 
-    for (fail_at, switch_page, edit_prefix, local_failure, depart_during_question) in [
-        (1, false, false, false, false),
-        (2, false, false, false, false),
-        (2, true, false, false, false),
-        (2, false, true, false, false),
-        (1, false, false, true, false),
-        (3, false, false, false, true),
+    for (fail_at, switch_page, edit_prefix, failure, depart_during_question) in [
+        (1, false, false, Failure::Provider, false),
+        (2, false, false, Failure::Provider, false),
+        (2, true, false, Failure::Provider, false),
+        (2, false, true, Failure::Provider, false),
+        (1, false, false, Failure::Local, false),
+        (3, false, false, Failure::Provider, true),
+        (1, false, false, Failure::NoSelection, false),
     ] {
+        let missed_selection = failure == Failure::NoSelection;
         let SharedReaderFixture {
             store,
             document,
@@ -3760,23 +3784,51 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             scope,
             path,
             ..
-        } = shared_reader_fixture()?;
+        } = shared_reader_fixture_with_handwriting(false, missed_selection)?;
+        let correction_heads = |store: &Store| -> Result<Vec<SelectionToken>> {
+            let mut reads =
+                SelectedReadBudget::new(64, MAX_ITEMS as u64, MAX_METADATA as u64, MAX_MEDIA);
+            store
+                .selected_scope_candidates(
+                    scope.group,
+                    &scope.binding_sha256,
+                    Namespace::Handwriting,
+                    &mut reads,
+                )?
+                .into_iter()
+                .map(|scope| {
+                    Ok(store
+                        .selected_snapshot(&scope, MAX_ITEMS)?
+                        .context("missing shared correction scope")?
+                        .token)
+                })
+                .collect()
+        };
+        let original_corrections = if missed_selection {
+            let heads = correction_heads(&store)?;
+            assert_eq!(heads.len(), 1, "expected one seeded handwriting correction");
+            heads
+        } else {
+            Vec::new()
+        };
         let source = Uuid::new_v4();
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
             store.clone(),
-            path,
+            path.clone(),
             &reader,
             Instant::now(),
-            group_binding,
+            group_binding.clone(),
             |_| panic!("unexpected transport"),
         )?;
         let calls = Rc::new(Cell::new(0));
         let provider_calls = Rc::new(Cell::new(0));
         let opened = Rc::new(Cell::new(None));
+        let notice = Rc::new(RefCell::new(None));
         let fixture = crate::workflow::FirstAnswerFixture {
             writes: Default::default(),
             saved: Some(Default::default()),
+            notice: missed_selection.then(|| notice.clone()),
             depart_during_question,
             progress_events: None,
         };
@@ -3796,7 +3848,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 switch_page,
                 edit_prefix,
                 saved_scene: fixture.saved.as_ref().unwrap().clone(),
-                local_failure,
+                failure,
                 provider_calls: provider_calls.clone(),
             },
         );
@@ -3804,7 +3856,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         assert_eq!(calls.get(), expected_calls);
         assert_eq!(
             provider_calls.get(),
-            if local_failure {
+            if failure == Failure::Local {
                 expected_calls - 1
             } else {
                 expected_calls
@@ -3909,16 +3961,19 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             "failure leaked into provider history"
         );
         assert_eq!(user.text.as_deref(), (fail_at == 2).then_some("24 / 6"));
-        let (reason, message) = if local_failure {
-            (
+        let (reason, message) = match failure {
+            Failure::NoSelection => (
+                AttemptReason::NoSelection,
+                "No usable source selection was found.",
+            ),
+            Failure::Local => (
                 AttemptReason::RequestFailed,
                 "This request could not be completed.",
-            )
-        } else {
-            (
+            ),
+            Failure::Provider => (
                 AttemptReason::ProviderFailure,
                 "The response service could not complete this request.",
-            )
+            ),
         };
         assert_eq!(reply.text.as_deref(), Some(message));
         assert!(records
@@ -3954,8 +4009,143 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 [question.to_owned(), format!("\nA: {message}\n")]
             );
         }
+        drop(writes);
+        if missed_selection {
+            assert_eq!(
+                fixture.saved.as_ref().unwrap().borrow().as_slice(),
+                [format!("ReMarkableBuddies\n\nA: {message}\n")]
+            );
+            let (saved, revision) = notice
+                .take()
+                .context("confirmed selected notice did not arm Submit")?;
+            check_shared_clarification(
+                &store,
+                &scope,
+                (&path, group_binding),
+                (saved, revision),
+                (user, reply),
+                &records,
+            )?;
+            assert_eq!(correction_heads(&store)?, original_corrections);
+        }
         drop((store, storage));
     }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn check_shared_clarification(
+    store: &Arc<Store>,
+    scope: &SelectionScope,
+    (path, group_binding): (&Path, Binding),
+    (mut saved, revision): (crate::conversation::SourceObservation, Uuid),
+    (original, notice): (&crate::conversation::Turn, &crate::conversation::Turn),
+    records: &[crate::conversation::Record],
+) -> Result<()> {
+    use crate::conversation::{
+        selected_reviewed_save::{submit_native_after_writer, WriterDisplay},
+        Mode, Outcome, Record, Role, SelectedBindingInspection, SelectedDomainProjection, Turn,
+    };
+
+    const QUESTION: &str = "Actually, I meant the handwritten division on the original page.";
+
+    let capture = records
+        .iter()
+        .find_map(|record| match record {
+            Record::ResidentCapture(capture) if capture.turn == original.id => Some(capture),
+            _ => None,
+        })
+        .context("missing original image from the failed recognition")?;
+    let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
+    let (policy, token) = ReaderPreferences::from_editor_binding(
+        store.clone(),
+        path.to_path_buf(),
+        &reader,
+        Instant::now(),
+        group_binding,
+        |_| panic!("clarification unexpectedly opened a transport"),
+    )?;
+    assert!(policy.writer_preferences().config().handwriting.enabled);
+    let SelectedBindingInspection::HistoricalCandidate(binding) =
+        reader.inspect_buddy_binding(&token, original.conversation, saved.document, saved.page)?
+    else {
+        anyhow::bail!("selected notice lost the original conversation binding");
+    };
+    // The Submit owner reads the same saved boundary through the editor.
+    saved.evidence_procedure = "installed-saved-draft-v1".into();
+    saved.order_revision = None;
+    let exchange = Uuid::new_v4();
+    let user = Turn {
+        id: writer::stage(exchange, "composer-user"),
+        conversation: original.conversation,
+        exchange,
+        sequence: 0,
+        role: Role::User,
+        mode: Mode::Reader,
+        outcome: Outcome::Interpreted,
+        text: Some(QUESTION.into()),
+        sources: vec![],
+        correction_of: None,
+        created_ms: notice.updated_ms,
+        updated_ms: notice.updated_ms,
+        completion: None,
+    };
+    assert!(submit_native_after_writer(
+        &reader,
+        &policy,
+        &binding,
+        &saved,
+        user.clone(),
+        QUESTION,
+        WriterDisplay::Notice(Uuid::new_v4()),
+    )
+    .is_err());
+    let submitted = submit_native_after_writer(
+        &reader,
+        &policy,
+        &binding,
+        &saved,
+        user,
+        QUESTION,
+        WriterDisplay::Notice(revision),
+    )?;
+    assert_eq!(submitted.user().text.as_deref(), Some(QUESTION));
+    assert!(submitted.user().sources.is_empty());
+    assert!(submitted.user().correction_of.is_none());
+    let request = submitted.context(&reader, &policy, &binding)?;
+    assert_eq!(request.context.request(), submitted.user());
+    assert!(request.context.history().is_empty());
+    assert_eq!(request.source.resident_captures, [capture.as_ref().clone()]);
+    let mut seen = BTreeSet::new();
+    let expected_images: Vec<_> = capture
+        .images
+        .iter()
+        .map(|image| &image.media.sha256)
+        .filter(|hash| seen.insert(*hash))
+        .collect();
+    assert!(!expected_images.is_empty());
+    let actual_images = request
+        .images
+        .attachments
+        .iter()
+        .map(|image| STANDARD.decode(image).map(|bytes| digest(&bytes)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(actual_images.iter().collect::<Vec<_>>(), expected_images);
+
+    let snapshot = store
+        .selected_snapshot(scope, MAX_ITEMS)?
+        .context("missing clarification")?;
+    assert_eq!(&snapshot.token, submitted.token());
+    let retained =
+        SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(original.conversation)?;
+    let turns: Vec<_> = retained
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turns, [original, notice, submitted.user()]);
     Ok(())
 }
 

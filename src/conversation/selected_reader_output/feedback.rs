@@ -6,6 +6,8 @@ pub(crate) struct FailureReply {
     pub(crate) question: Option<String>,
     pub(crate) reason: AttemptReason,
     pub(crate) locally_owned_binding: bool,
+    /// Accepted root and notice revisions for an unread first recognition.
+    pub(crate) recognition_notice: Option<(Uuid, Uuid)>,
 }
 
 pub(in crate::conversation) fn request_failure_records(
@@ -14,20 +16,23 @@ pub(in crate::conversation) fn request_failure_records(
     user: &mut Turn,
     reason: &AttemptReason,
 ) -> Result<[Envelope; 2]> {
+    let unread_selection = *reason == AttemptReason::NoSelection
+        && user.outcome == Outcome::Prepared
+        && user.text.is_none();
     ensure!(
         root.id == user.conversation
             && root.binding.is_some()
             && user.role == Role::User
             && user.mode == Mode::Reader
             && user.completion.is_none()
-            && matches!(
+            && (matches!(
                 reason,
                 AttemptReason::UnclearRequest
                     | AttemptReason::ProviderFailure
                     | AttemptReason::RequestFailed
-            )
+            ) || unread_selection)
             && matches!(user.outcome, Outcome::Prepared | Outcome::Interpreted),
-        "selected provider failure no longer owns its request"
+        "selected Reader failure no longer owns its request"
     );
     let clarification = *reason == AttemptReason::UnclearRequest;
     if clarification {
@@ -86,6 +91,10 @@ impl SelectedAdmission {
         ensure!(
             self.uses_store_ref(store) && accepted.scope() == self.scope(),
             "foreign selected failure Store"
+        );
+        ensure!(
+            reason != AttemptReason::NoSelection,
+            "no-selection notice requires first recognition"
         );
         let snapshot = store
             .selected_snapshot_with_budget(self.scope(), MAX_ITEMS, reads)?
@@ -193,6 +202,7 @@ impl SelectedAdmission {
                 question,
                 reason,
                 locally_owned_binding,
+                recognition_notice: None,
             },
             revision,
         ))

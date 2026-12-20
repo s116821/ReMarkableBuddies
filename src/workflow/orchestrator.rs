@@ -1657,7 +1657,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                                     let (effect, pending) =
                                         selected.start_first_output(&binding, target)?;
                                     _pin = Some(effect);
-                                    Ok(Some(pending))
+                                    Ok(Some(super::resident_source::SelectedSave::Answer(
+                                        Box::new(pending),
+                                    )))
                                 },
                             )
                         };
