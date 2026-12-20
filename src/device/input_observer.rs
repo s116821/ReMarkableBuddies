@@ -292,11 +292,9 @@ impl InputObserver {
         self.reader_repeat = previous.reader_repeat.as_ref().map(|repeat| ReaderRepeat {
             corner: repeat.corner.clone(),
             since_swipe_check: repeat.since_swipe_check,
-            held: if self.initial_touch {
-                repeat.held
-            } else {
-                None
-            },
+            // The new descriptor's snapshot can predate the last old poll.
+            // Validate its own seed, then track lifts and presses in order.
+            held: None,
             down_hint: false,
         });
     }
@@ -1105,9 +1103,20 @@ mod gesture_clock_tests {
         with_key.continue_request(&active);
         assert_eq!(with_key.poll_request().unwrap(), [Interaction::Invalidated]);
 
+        let mut overlap = reopen();
         let mut idle = reopen();
         assert_eq!(idle.poll_request().unwrap(), [Interaction::Invalidated]);
         let lift = vec![(3, 57, -1), (0, 0, 0)];
+        // The old observer has reached the next press while the new one
+        // still has the previous finger in its opening snapshot.
+        let mut next_press = lift.clone();
+        next_press.extend([(3, 57, 8), (3, 53, 1390), (3, 54, 15), (0, 0, 0)]);
+        active.queue_request(true, next_press.clone());
+        assert!(active.poll_request().unwrap().is_empty());
+        overlap.queue_request(true, next_press);
+        overlap.continue_request(&active);
+        assert!(overlap.poll_request().unwrap().is_empty());
+        assert!(overlap.reader_repeat_down());
         idle.clock -= Duration::from_secs(2);
         idle.queue_request(true, lift.clone());
         assert!(idle.poll_request().unwrap().is_empty());
