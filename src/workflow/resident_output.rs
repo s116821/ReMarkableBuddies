@@ -58,6 +58,12 @@ pub struct ReaderReplySave {
 /// A nonblocking saved-scene observation armed before typing.
 #[cfg(feature = "installed-resident-output")]
 pub trait ReaderSaveObservation {
+    /// The reused page before this exchange. Only used to start listening
+    /// for a draft. Saved readback still has to confirm the entire page.
+    fn prior_transcript(&self) -> Option<String> {
+        None
+    }
+
     fn verify_prewrite(&mut self) -> Result<()> {
         anyhow::bail!("Reader scene baseline unavailable")
     }

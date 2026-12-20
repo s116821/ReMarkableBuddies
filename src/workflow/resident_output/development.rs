@@ -2861,6 +2861,10 @@ pub(in crate::workflow) mod saved_reader {
     }
 
     impl ReaderSaveObservation for Watch {
+        fn prior_transcript(&self) -> Option<String> {
+            self.previous.as_ref().map(NativeText::text)
+        }
+
         fn verify_prewrite(&mut self) -> Result<()> {
             let revision = self
                 .baseline

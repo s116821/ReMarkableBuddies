@@ -30,7 +30,7 @@ enum DraftWait {
 
 enum Subscription {
     WaitingForSave(DraftBinding),
-    First,
+    VerifiedEarly,
     Ordinary,
 }
 
@@ -235,14 +235,21 @@ fn draft_binding(page: PageKey, before: String, after: String) -> DraftBinding {
 }
 
 impl super::ReaderSave {
-    // Offer once, after the renderer releases the keyboard. The complete
-    // first transcript can identify a field but cannot authorize a clear.
-    pub(super) fn first_subscription(&mut self) -> Option<DraftBinding> {
+    // Offer once. Only an exact match after save can authorize a clear.
+    pub(super) fn early_subscription(&mut self) -> Option<DraftBinding> {
         if !matches!(self.pending, Some(super::ReaderSavePending::Ordinary(_))) {
             return None;
         }
-        let page = self.first_page.take()?;
-        let (before, after) = StockTypedBaseline::composer_boundary(&self.expected)?;
+        let page = self.released_page.take()?;
+        let (before, after) = if let Some(previous) = self.watch.prior_transcript() {
+            let (before, mut after) = StockTypedBaseline::composer_boundary(&previous)?;
+            // The blank input line ends at the first newline in `after`.
+            // The renderer prepends the new exchange just below that line.
+            after.insert_str(1, &self.expected);
+            (before, after)
+        } else {
+            StockTypedBaseline::composer_boundary(&self.expected)?
+        };
         Some(draft_binding(page, before, after))
     }
 }
@@ -321,7 +328,7 @@ impl ResidentSourceOwner {
         self.editor.selected = None;
     }
 
-    pub(super) fn keep_first_subscription(&mut self) -> bool {
+    pub(super) fn keep_early_subscription(&mut self) -> bool {
         let Some(Subscription::WaitingForSave(offered)) = &self.editor.subscription else {
             return false;
         };
@@ -331,7 +338,7 @@ impl ResidentSourceOwner {
             .as_ref()
             .and_then(|b| b.subscription().ok());
         if verified.as_ref() == Some(offered) {
-            self.editor.subscription = Some(Subscription::First);
+            self.editor.subscription = Some(Subscription::VerifiedEarly);
             return true;
         }
         // Keep any freshly verified history and baseline for a normal wait.
@@ -418,7 +425,7 @@ impl ResidentSourceOwner {
                 let Some(binding) = self
                     .reader_save
                     .as_mut()
-                    .and_then(super::ReaderSave::first_subscription)
+                    .and_then(super::ReaderSave::early_subscription)
                 else {
                     return Ok(false);
                 };
@@ -515,7 +522,7 @@ impl ResidentSourceOwner {
     }
 
     fn refuse_subscription(&mut self) {
-        if matches!(self.editor.subscription, Some(Subscription::First)) {
+        if matches!(self.editor.subscription, Some(Subscription::VerifiedEarly)) {
             // The early peer could already have closed before the save.
             // Keep the verified page for its ordinary post-save listener.
             self.retire_subscription();
