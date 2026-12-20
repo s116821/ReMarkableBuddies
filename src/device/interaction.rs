@@ -49,6 +49,7 @@ struct Session {
     reference: Vec<Contact>,
     current: Vec<Contact>,
     since: Duration,
+    reader_down: Option<Duration>,
     reader_held_in_corner: bool,
     // An uninterrupted candidate can only be rejected for a short hold.
     corner_hold: Option<CornerHoldRejection>,
@@ -105,17 +106,29 @@ impl ContactReducer {
     /// Must also be called on a timer with the last frame so stationary contacts
     /// qualify without requiring the hardware to send redundant position events.
     pub fn frame(&mut self, contacts: &[Contact], now: Duration) -> Vec<Interaction> {
+        self.frame_at(contacts, now, None)
+    }
+
+    // Only Reader measures the interval between hardware reports. Stationary
+    // multi-finger gestures still use the timer that qualifies them.
+    pub(super) fn frame_at(
+        &mut self,
+        contacts: &[Contact],
+        now: Duration,
+        reported: Option<Duration>,
+    ) -> Vec<Interaction> {
         let mut contacts = contacts.to_vec();
         contacts.sort_by_key(|c| c.slot);
         let mut events = Vec::new();
         if contacts.is_empty() {
             if let Some(session) = self.session.take() {
+                let held = match (session.reader_down, reported) {
+                    (Some(down), Some(up)) => up.saturating_sub(down),
+                    _ => now.saturating_sub(session.since),
+                };
                 // Native corner menus act on release. Dispatching earlier lets
                 // the release reopen a menu after Reader has dismissed it.
-                if !session.blocked
-                    && session.reader_held_in_corner
-                    && now.saturating_sub(session.since) >= HOLD
-                {
+                if !session.blocked && session.reader_held_in_corner && held >= HOLD {
                     return vec![Interaction::Reader];
                 }
                 if let Some(reason) = session.corner_hold {
@@ -146,6 +159,7 @@ impl ContactReducer {
             reference: contacts.clone(),
             current: contacts.clone(),
             since: now,
+            reader_down: reported,
             reader_held_in_corner: reader_in_corner,
             corner_hold: (self.log_corner_holds && reader_in_corner)
                 .then_some(CornerHoldRejection::Short),
@@ -237,7 +251,11 @@ impl ContactReducer {
                     && elapsed >= FORMATION))
         {
             session.invalidated = true;
-            events.push(Interaction::Invalidated);
+            // A single finger can lose Undo/Redo eligibility while retaining
+            // the corner hold. Do not invalidate that same queued Reader lift.
+            if reported.is_none() || session.blocked || !session.reader_held_in_corner {
+                events.push(Interaction::Invalidated);
+            }
         }
         events
     }
