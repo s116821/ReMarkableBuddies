@@ -1,5 +1,5 @@
 //! Distinct resident historical evidence; never native output or binding authority.
-use super::capture_facts::ExactU64;
+use super::capture_facts::{hex, ExactU64};
 use super::*;
 use remarkable_open_sdk::native_adapter::{
     HistoricalCapture, ReaderFacts, RuntimeIdentity, CAPTURE_PROCEDURE, MAX_CAPTURE_PIXELS,
@@ -186,6 +186,30 @@ impl ResidentSourceCapture {
             [0, (h - th) / 2, w, th],
             [0, h - th, w, th],
         ];
+        // The SDK already verified the immutable original, including a full decode.
+        // Read the dimensions of our freshly encoded PNGs for the recipe check.
+        // Stored or imported images still go through resident_images_from_evidence.
+        let images = provider_images
+            .iter()
+            .enumerate()
+            .map(|(ordinal, bytes)| {
+                let (width, height) = image::ImageReader::with_format(
+                    std::io::Cursor::new(bytes),
+                    image::ImageFormat::Png,
+                )
+                .into_dimensions()?;
+                Ok(ResidentImage {
+                    media: Media {
+                        sha256: digest(bytes),
+                        bytes: bytes.len() as u64,
+                        media_type: "image/png".into(),
+                    },
+                    dimensions: [width, height],
+                    provider_ordinal: ordinal as u32,
+                    parent_crop: crops[ordinal],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let evidence = ResidentCaptureHistory {
             schema: 1,
             sdk_source: RESIDENT_SDK_SOURCE.into(),
@@ -201,7 +225,7 @@ impl ResidentSourceCapture {
                 .map_err(anyhow::Error::msg)?,
             procedure: self.capture.procedure().into(),
             original_png: Media {
-                sha256: digest(self.capture.png()),
+                sha256: hex(self.capture.sha256()),
                 bytes: self.capture.png().len() as u64,
                 media_type: "image/png".into(),
             },
@@ -209,31 +233,9 @@ impl ResidentSourceCapture {
             provider_procedure: "reader-nearest-overview-overlapping-strips-v1".into(),
             reader_target: None,
             reader_subject: None,
-            images: provider_images
-                .iter()
-                .enumerate()
-                .map(|(ordinal, bytes)| ResidentImage {
-                    media: Media {
-                        sha256: digest(bytes),
-                        bytes: bytes.len() as u64,
-                        media_type: "image/png".into(),
-                    },
-                    dimensions: if ordinal == 0 { [768, 1024] } else { [w, th] },
-                    provider_ordinal: ordinal as u32,
-                    parent_crop: crops[ordinal],
-                })
-                .collect(),
+            images,
         };
         evidence.validate()?;
-        Ledger::validate_image_bytes(&evidence.original_png, self.capture.png(), w, h)?;
-        for (image, bytes) in evidence.images.iter().zip(&provider_images) {
-            Ledger::validate_image_bytes(
-                &image.media,
-                bytes,
-                image.dimensions[0],
-                image.dimensions[1],
-            )?;
-        }
         Ok(PreparedResidentCapture {
             evidence,
             original_png: self.capture.png().to_vec(),
@@ -253,21 +255,15 @@ impl ResidentSourceCapture {
             capture.before() == &expected && capture.after() == &expected,
             "resident source samples differ from request"
         );
-        let hex = |bytes: &[u8]| {
-            bytes
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
         let correspondence = ResidentCorrespondence {
             boot: Uuid::from_bytes(*runtime.boot.as_bytes()),
             activation: Uuid::from_bytes(*runtime.activation.as_bytes()),
             pid: runtime.pid,
             start_ticks: ExactU64::try_from(runtime.start_ticks.to_string())
                 .map_err(anyhow::Error::msg)?,
-            profile_sha256: hex(&runtime.profile_sha256),
-            executable_sha256: hex(&runtime.executable_sha256),
-            adapter_sha256: hex(&runtime.adapter_sha256),
+            profile_sha256: hex(runtime.profile_sha256),
+            executable_sha256: hex(runtime.executable_sha256),
+            adapter_sha256: hex(runtime.adapter_sha256),
             observe_operation: Uuid::from_bytes(*observe.0.as_bytes()),
             capture_operation: Uuid::from_bytes(*operation.0.as_bytes()),
             expected: (&expected).into(),
@@ -1188,6 +1184,7 @@ pub(crate) mod tests {
                 &captured,
             )
             .unwrap();
+        assert_eq!(same.evidence, prepared.evidence);
         assert_eq!(same.images, prepared.images);
         assert!(ledger
             .prepare_resident_historical(

@@ -178,7 +178,7 @@ pub struct HistoricalDerivation {
     filter: Filter,
     procedure: String,
 }
-fn hex(digest: [u8; 32]) -> String {
+pub(super) fn hex(digest: [u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 impl From<&DerivationFacts> for HistoricalDerivation {
