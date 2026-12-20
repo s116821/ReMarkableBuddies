@@ -223,6 +223,9 @@ the candidate against the current Buddy revision and the archive against
 `QT_EDITOR_POLICY["sdk_bundle_sha256"]` in the [payload builder](../cicd/deploy/rm2-resident/build_payload.py).
 Submit corrections as new messages in the composer. Editing a displayed
 question does not submit it or teach Buddy a handwriting example.
+If focus changes before Buddy can clear a saved local draft, enter a different
+question in the composer and submit it. Repeating the unchanged text sends
+nothing. An attempted edit with an unknown result still needs reconciliation.
 The editor uses the QML library
 facade to look up the open document on 3.29. If the first observation fails, check
 the `Buddy editor refused` line in `stderr.log`. A `library-facade` refusal

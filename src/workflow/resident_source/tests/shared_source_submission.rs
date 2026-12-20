@@ -6611,6 +6611,17 @@ fn check_ordinary_submissions(
                     // saved scene may still show the previously submitted edit.
                     drop((submitted, reopened));
                     let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
+                    // A focus change alone can preserve the draft. The page
+                    // and visit may still be the ones that submitted it.
+                    let (same_visit, current) = StockTypedBaseline::reopen_native(
+                        &reopened,
+                        visit.document,
+                        visit.page,
+                        || Ok((visit.clone(), bytes.clone())),
+                    )?
+                    .context("Could not resume on the same page after Submit")?;
+                    assert!(same_visit.already_retained(UNSENT_READER_DRAFT));
+                    assert!(same_visit.saved_draft(&current)?.is_none());
                     let mut next_visit = visit.clone();
                     next_visit.visit = "next-editor".into();
                     let (listener, saved) = StockTypedBaseline::reopen_native(

@@ -154,8 +154,21 @@ impl DraftInput {
         self.corner.is_some()
     }
 
-    pub(super) fn recheck_after_notice(&mut self) {
+    pub(super) fn recheck_visit(&mut self) {
         self.visit_pending |= self.enabled();
+    }
+
+    fn confirm_clear(&mut self, receipt: &Reply) -> Result<()> {
+        if self.selected.is_none() && matches!(receipt, Reply::DraftPreserved) {
+            // The local ledger can verify a retained draft without a page turn.
+            // A pending turn alone cannot authorize a shared submission.
+            self.recheck_visit();
+        }
+        ensure!(
+            matches!(receipt, Reply::DraftCleared),
+            "Editor did not confirm the clear"
+        );
+        Ok(())
     }
 
     pub(super) fn delivered(&mut self, baseline: Option<StockTypedBaseline>) {
@@ -717,10 +730,7 @@ impl Workflow {
                         },
                     )
                 })?;
-        ensure!(
-            matches!(receipt, Reply::DraftCleared),
-            "Editor did not confirm the clear"
-        );
+        owner.editor.confirm_clear(&receipt)?;
         // The acknowledged draft no longer needs its connection. A later
         // question can now subscribe with its own operation and boundary.
         owner.cancel_editor();
@@ -764,9 +774,20 @@ pub(in crate::workflow) fn check_failed_reply_subscription(
         assert!(editor.history.is_none() && editor.offer.is_none() && !editor.visit_pending);
         let subscription = editor
             .baseline
+            .take()
             .map(|page| page.subscription())
             .transpose()?;
         assert!(subscription.as_ref() == armed.then_some(&expected));
+        assert!(editor.confirm_clear(&Reply::Indeterminate).is_err());
+        assert!(!editor.visit_pending);
+        editor.confirm_clear(&Reply::DraftCleared)?;
+        assert!(!editor.visit_pending);
+        assert!(editor.confirm_clear(&Reply::DraftPreserved).is_err());
+        assert_eq!(editor.visit_pending, editor.enabled());
+        editor.visit_pending = false;
+        editor.selected = Some(Uuid::new_v4());
+        assert!(editor.confirm_clear(&Reply::DraftPreserved).is_err());
+        assert!(!editor.visit_pending);
     }
     Ok(())
 }
