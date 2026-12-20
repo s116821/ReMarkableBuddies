@@ -1165,17 +1165,23 @@ impl Pending {
         if self.vendor.is_some() {
             units.push("rm-sync.service");
         }
-        let mut checked = || -> Result<_> {
-            let groups = self.pulse_groups(identity, health)?;
-            pulse()?;
-            check_deadline(deadline)?;
-            Ok(groups)
+        // The live session already checks ownership before, between and after
+        // the two batches. Still poll input at every edge, including before
+        // validating the batch. Activation and every bus wait check both.
+        let sample = |health: &mut ServiceHealth, pulse: &mut dyn FnMut() -> Result<()>| {
+            service::observe_phased(&units, deadline, &mut |point| {
+                if point.needs_owner_check(identity.is_some()) {
+                    self.pulse(identity, health)?;
+                }
+                pulse()?;
+                check_deadline(deadline)
+            })
         };
-        let first = service::observe_many(&units, deadline, &mut || checked().map(|_| ()))?;
-        // This fresh pulse already samples both stopped groups between the
-        // service reads. Never carry a poll observation across samples.
-        let (stock_group, vendor_group) = checked()?;
-        let last = service::observe_many(&units, deadline, &mut || checked().map(|_| ()))?;
+        let first = sample(health, pulse)?;
+        let (stock_group, vendor_group) = self.pulse_groups(identity, health)?;
+        pulse()?;
+        check_deadline(deadline)?;
+        let last = sample(health, pulse)?;
         for sample in [&first, &last] {
             let buddy = sample.get(BUDDY)?;
             buddy_state(

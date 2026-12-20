@@ -94,6 +94,14 @@ pub fn observe_many(
     deadline: Instant,
     pulse: &mut dyn FnMut() -> Result<()>,
 ) -> Result<ServiceBatch> {
+    observe_phased(units, deadline, &mut |_| pulse())
+}
+
+pub(in crate::workflow::resident_supervisor) fn observe_phased(
+    units: &[&str],
+    deadline: Instant,
+    pulse: &mut dyn FnMut(SamplePoint) -> Result<()>,
+) -> Result<ServiceBatch> {
     observe_many_with(units, deadline, pulse, |units, deadline, pulse| {
         let keys = STATE
             .iter()
@@ -107,11 +115,11 @@ pub fn observe_many(
 fn observe_many_with(
     units: &[&str],
     deadline: Instant,
-    pulse: &mut dyn FnMut() -> Result<()>,
+    pulse: &mut dyn FnMut(SamplePoint) -> Result<()>,
     run: impl FnOnce(
         &[&str],
         Instant,
-        &mut dyn FnMut() -> Result<()>,
+        &mut dyn FnMut(SamplePoint) -> Result<()>,
     ) -> Result<Vec<properties::Selected>>,
 ) -> Result<ServiceBatch> {
     validate_units(units)?;
