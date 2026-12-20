@@ -1275,7 +1275,7 @@ fn check_installed_selected_writer_first_draft(
             scope,
             path,
             ..
-        } = shared_reader_fixture_with_writer(true)?;
+        } = shared_reader_fixture_with_handwriting(true, native_save)?;
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (policy, token) = ReaderPreferences::from_binding(
             store.clone(),
@@ -1412,6 +1412,79 @@ fn check_installed_selected_writer_first_draft(
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn claim_reused_scene(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &crate::conversation::SelectedBindingCandidate,
+    followup: &crate::conversation::selected_reviewed_save::SelectedSubmittedReader,
+    visit: &crate::conversation::SourceObservation,
+) -> Result<(
+    crate::storage::selection::SelectionToken,
+    crate::device::stock_reader::Selection,
+)> {
+    use crate::conversation::selected_reader_output::reader_scene_operation;
+    use crate::workflow::resident_source::SelectedFirstOutputTarget;
+    use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
+
+    let receipt = binding.receipt();
+    let id = |value: Uuid| PageUuid::parse(&value.to_string()).context("invalid page ID");
+    let opened = crate::device::stock_reader::Selection {
+        facts: ReaderFacts::new(
+            PageKey {
+                document: id(receipt.observed_document)?,
+                page: id(receipt.observed_page)?,
+            },
+            receipt
+                .observed_order
+                .iter()
+                .copied()
+                .map(id)
+                .collect::<Result<_>>()?,
+        )
+        .map_err(|error| anyhow::anyhow!("native conversation page: {error:?}"))?,
+        session: visit
+            .session
+            .split_once(':')
+            .context("native editor session absent")?
+            .1
+            .into(),
+        visit: visit.visit.clone(),
+        template: "Blank".into(),
+        pdf: None,
+    };
+    let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+        binding,
+        &opened,
+        visit
+            .content_revision
+            .as_deref()
+            .context("cleared scene absent")?,
+        visit,
+    )?;
+    let operation = reader_scene_operation(binding, followup.user_ref(), &proof);
+    let [catalog, preference] = policy.gates();
+    let claimed = SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+        let mut reads = policy.reads(ReaderPhase::Result)?;
+        policy.verify_locked(store, reader, followup.token(), &mut reads)?;
+        let _pin = store.pin_selected_effect(
+            followup.token(),
+            operation,
+            &[catalog.scope(), preference.scope()],
+            &mut reads,
+        )?;
+        reader.claim_first_reader_scene(
+            store,
+            binding,
+            followup.token(),
+            (followup.root(), followup.user_ref()),
+            &proof,
+            &mut reads,
+        )
+    })?;
+    Ok((claimed, opened))
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn check_installed_selected_native_writer_save(
     reader: &SelectedAdmission,
     path: PathBuf,
@@ -1428,7 +1501,7 @@ fn check_installed_selected_native_writer_save(
     };
 
     const SAVE: &str = "save that note";
-    const FOLLOWUP: &str = "Why was x set to 7?";
+    const FOLLOWUP: &str = "I meant this section. Why was x set to 7?";
 
     let store = reader.writer_store();
     let snapshot = || {
@@ -1579,6 +1652,59 @@ fn check_installed_selected_native_writer_save(
     assert_eq!(capture.before.document, receipt.source.document);
     assert_eq!(capture.before.page, receipt.source.page);
     assert!(!prepared.images.attachments.is_empty());
+
+    let (claimed, _) = claim_reused_scene(reader, &policy, &binding, &followup, &after_save)?;
+    let (confirmation_policy, current) = open_policy()?;
+    assert_eq!(current, claimed);
+    let confirmation = followup.confirmed_handwriting(
+        reader,
+        &confirmation_policy,
+        &binding,
+        &claimed,
+        capture.turn,
+        ("page", "section"),
+    )?;
+    let crate::handwriting::Request::Confirm(input) = confirmation.request() else {
+        anyhow::bail!("expected a new Writer handwriting confirmation");
+    };
+    assert_eq!(
+        input.operation,
+        writer::stage(followup.user().exchange, "writer-handwriting-correction")
+    );
+    let correction = confirmation.correction().context("correction absent")?;
+    assert_eq!(
+        correction.original_text.as_deref(),
+        Some("make a note from this page")
+    );
+    assert_eq!(correction.corrected_text, "make a note from this section");
+    assert_eq!(
+        correction.provenance.source,
+        Some([draft.conversation, capture.turn, capture.id])
+    );
+    assert_eq!(correction.sample, capture.original_png);
+    assert_eq!(
+        digest(confirmation.sample().context("correction PNG absent")?),
+        capture.original_png.sha256
+    );
+    assert!(followup
+        .confirmed_handwriting(
+            reader,
+            &confirmation_policy,
+            &binding,
+            &claimed,
+            submitted.user().id,
+            ("note", "section"),
+        )
+        .is_err());
+    let mut inherited = submitted.user().clone();
+    inherited.mode = Mode::Writer;
+    inherited.sources = vec![capture.id];
+    assert!(crate::conversation::receiving::original_handwriting(
+        &inherited,
+        projection.current_records(),
+    )
+    .is_err());
+    assert_eq!(snapshot()?.token, claimed, "preparation modified history");
     Ok(())
 }
 
@@ -2818,12 +2944,9 @@ fn check_installed_selected_first_page_using(
             if let Some(visit) = &native_submit {
                 use crate::conversation::{
                     receiving::SourceAssociation,
-                    selected_reader_output::reader_scene_operation,
                     selected_reviewed_save::{submit_native_reader, submit_native_successor},
                     Mode, SelectedBindingInspection, Turn,
                 };
-                use crate::workflow::resident_source::SelectedFirstOutputTarget;
-                use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
                 let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
                 let (policy, token) = ReaderPreferences::from_binding(
                     store.clone(),
@@ -3039,57 +3162,8 @@ fn check_installed_selected_first_page_using(
                 .context("successor was accepted without a scene claim")?;
                 assert!(missing_claim.to_string().contains("scene claim differs"));
 
-                let id =
-                    |value: Uuid| PageUuid::parse(&value.to_string()).context("invalid page ID");
-                let opened = crate::device::stock_reader::Selection {
-                    facts: ReaderFacts::new(
-                        PageKey {
-                            document: id(document)?,
-                            page: id(target)?,
-                        },
-                        vec![id(source)?, id(target)?],
-                    )
-                    .map_err(|error| anyhow::anyhow!("native Reader page: {error:?}"))?,
-                    session: cleared
-                        .session
-                        .split_once(':')
-                        .context("native editor session absent")?
-                        .1
-                        .into(),
-                    visit: cleared.visit.clone(),
-                    template: "Blank".into(),
-                    pdf: None,
-                };
-                let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
-                    &candidate,
-                    &opened,
-                    cleared
-                        .content_revision
-                        .as_deref()
-                        .context("cleared scene absent")?,
-                    &cleared,
-                )?;
-                let operation = reader_scene_operation(&candidate, submitted.user_ref(), &proof);
-                let [catalog, preference] = policy.gates();
-                let claimed =
-                    SelectedAdmission::with_gates(&[&reader, catalog, preference], |store| {
-                        let mut reads = policy.reads(ReaderPhase::Result)?;
-                        policy.verify_locked(store, &reader, submitted.token(), &mut reads)?;
-                        let _pin = store.pin_selected_effect(
-                            submitted.token(),
-                            operation,
-                            &[catalog.scope(), preference.scope()],
-                            &mut reads,
-                        )?;
-                        reader.claim_first_reader_scene(
-                            store,
-                            &candidate,
-                            submitted.token(),
-                            (submitted.root(), submitted.user_ref()),
-                            &proof,
-                            &mut reads,
-                        )
-                    })?;
+                let (claimed, opened) =
+                    claim_reused_scene(&reader, &policy, &candidate, &submitted, &cleared)?;
                 let (fresh_policy, fresh_token) = ReaderPreferences::from_binding(
                     store.clone(),
                     path.clone(),

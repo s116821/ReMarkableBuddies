@@ -202,7 +202,7 @@ impl SelectedSubmission<false> {
         let profile = settings.profile.context("Handwriting profile absent")?;
         let [catalog, preference] = policy.gates();
         let mut reads = policy.reads(ReaderPhase::Result)?;
-        let (mut snapshot, capture, transcription, corrected) =
+        let (mut snapshot, capture, transcription, corrected, operation) =
             SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
                 let snapshot = policy.verify_snapshot_locked(store, reader, claimed, &mut reads)?;
                 let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
@@ -212,14 +212,8 @@ impl SelectedSubmission<false> {
                 else {
                     bail!("Original question absent");
                 };
-                let [source] = question.sources.as_slice() else {
-                    bail!("No single handwritten source");
-                };
-                let Some((_, Some(Record::ResidentCapture(capture)))) =
-                    projection.head(Namespace::Source, *source)
-                else {
-                    bail!("Original capture absent");
-                };
+                let capture =
+                    receiving::original_handwriting(question, projection.current_records())?;
                 ensure!(
                     capture.before.document == self.visit.document
                         && capture.before.page == binding.receipt().source.page
@@ -227,8 +221,15 @@ impl SelectedSubmission<false> {
                     "Original handwriting unavailable on this page"
                 );
                 let corrected =
-                    capture.corrected_question(question, &self.user, misread, intended)?;
-                Ok((snapshot, capture.clone(), question.text.clone(), corrected))
+                    receiving::corrected_request(question, &self.user, misread, intended)?;
+                let operation = receiving::correction_stage(&question.mode);
+                Ok((
+                    snapshot,
+                    capture.clone(),
+                    question.text.clone(),
+                    corrected,
+                    operation,
+                ))
             })?;
         let media = &capture.original_png;
         let png = notebook::selected::read_selected_media(
@@ -244,7 +245,7 @@ impl SelectedSubmission<false> {
         Ledger::validate_image_bytes(media, &png, width, height)?;
         let input = ConfirmInput::from_runtime(
             profile,
-            crate::writer::stage(self.user.exchange, "reader-handwriting-correction"),
+            crate::writer::stage(self.user.exchange, operation),
             [self.user.conversation, original, capture.id],
             transcription,
             corrected,

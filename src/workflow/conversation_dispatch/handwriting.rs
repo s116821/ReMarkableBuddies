@@ -13,7 +13,16 @@ use std::{collections::BTreeSet, io::Write};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImagePart {
     ImageUse(u32),
-    ResidentOriginal { binding_revision: Uuid },
+    ResidentOriginal {
+        binding_revision: Uuid,
+    },
+    /// A Writer instruction can refer to a normalized source while its
+    /// original ink belongs to a preparation turn in the same exchange.
+    WriterInstruction {
+        binding_revision: Uuid,
+        preparation: (Uuid, Uuid),
+        normalized: (Uuid, Uuid),
+    },
 }
 
 #[derive(Clone)]
@@ -85,7 +94,12 @@ fn checked_records(
         turn.id == image.turn
             && turn.conversation == scope.conversation
             && turn.role == Role::User
-            && turn.sources.contains(&image.source),
+            && match image.part {
+                ImagePart::WriterInstruction { normalized, .. } => {
+                    turn.mode == Mode::Writer && turn.sources == [normalized.0]
+                }
+                _ => turn.sources.contains(&image.source),
+            },
         "source turn association changed"
     );
     Ok((Ledger::decode(source)?, turn))
@@ -129,35 +143,51 @@ fn confirmation_image(
     scope: &RequestScope,
     image: &ImageRef,
 ) -> Result<(Turn, ConfirmationSample)> {
-    let ImagePart::ResidentOriginal { binding_revision } = image.part else {
-        let (_, turn, png) = resolve(ledger, scope, image)?;
-        ensure!(
-            png.len() <= handwriting::MAX_SAMPLE,
-            "retained sample exceeds correction bound"
-        );
-        return Ok((
-            turn,
-            ConfirmationSample {
-                png,
-                captured: None,
-            },
-        ));
+    let binding_revision = match image.part {
+        ImagePart::ResidentOriginal { binding_revision }
+        | ImagePart::WriterInstruction {
+            binding_revision, ..
+        } => binding_revision,
+        ImagePart::ImageUse(_) => {
+            let (_, turn, png) = resolve(ledger, scope, image)?;
+            ensure!(
+                png.len() <= handwriting::MAX_SAMPLE,
+                "retained sample exceeds correction bound"
+            );
+            return Ok((
+                turn,
+                ConfirmationSample {
+                    png,
+                    captured: None,
+                },
+            ));
+        }
     };
 
     let binding_id = Ledger::binding_id(scope.source.document, scope.source.page);
-    let captured = ledger.store().capture_values(BTreeSet::from([
+    let mut keys = BTreeSet::from([
         (Namespace::Conversation, scope.conversation),
         (Namespace::Conversation, binding_id),
         (Namespace::Conversation, image.turn),
         (Namespace::Source, image.source),
-    ]))?;
+    ]);
+    if let ImagePart::WriterInstruction {
+        preparation,
+        normalized,
+        ..
+    } = image.part
+    {
+        keys.insert((Namespace::Conversation, preparation.0));
+        keys.insert((Namespace::Source, normalized.0));
+    }
+    let captured = ledger.store().capture_values(keys)?;
     let value = |namespace, id| {
         captured
             .records
             .iter()
             .map(|(e, _)| e)
             .find(|e| e.namespace == namespace && e.record_id == id)
-            .context("missing Reader question or page binding")
+            .context("missing request or page binding")
     };
     let root = value(Namespace::Conversation, scope.conversation)?;
     ensure!(
@@ -181,16 +211,32 @@ fn confirmation_image(
         value(Namespace::Source, image.source)?,
         value(Namespace::Conversation, image.turn)?,
     )?;
-    let Record::ResidentCapture(capture) = source else {
-        anyhow::bail!("original Reader page capture absent");
-    };
+    let mut inputs = vec![source];
+    if let ImagePart::WriterInstruction {
+        preparation,
+        normalized,
+        ..
+    } = image.part
+    {
+        for (namespace, (id, revision)) in [
+            (Namespace::Conversation, preparation),
+            (Namespace::Source, normalized),
+        ] {
+            let record = value(namespace, id)?;
+            ensure!(
+                record.revision_id == revision,
+                "Writer instruction evidence changed"
+            );
+            inputs.push(Ledger::decode(record)?);
+        }
+    }
+    let capture = crate::conversation::receiving::original_handwriting(&turn, &inputs)?;
     ensure!(
-        capture.owns_reader_question(&turn)
-            && capture.id == image.source
+        capture.id == image.source
             && capture.before.document == scope.source.document
             && capture.before.page != scope.source.page
             && capture.before.order.get((image.page - 1) as usize) == Some(&capture.before.page),
-        "original Reader page and interpreted question do not correspond"
+        "original page and interpreted request do not correspond"
     );
     Ledger::validate_binding_receipt(&binding.receipt)?;
     ensure!(
@@ -500,14 +546,14 @@ impl Dispatch<'_> {
         admitted.check(ledger, observe)?;
         let (turn, sample) = confirmation_image(ledger, admitted, &intent.image)?;
         notebook::static_png(&sample.png)?;
-        let original = if turn.mode == Mode::Reader {
+        let original = if turn.mode == Mode::Reader || sample.captured.is_some() {
             ensure!(
                 intent.normalized_source.is_none(),
-                "Reader correction source mismatch"
+                "Request correction source mismatch"
             );
             turn.text
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("Reader interpretation absent"))?
+                .ok_or_else(|| anyhow::anyhow!("Request interpretation absent"))?
         } else {
             let (id, revision) = intent
                 .normalized_source

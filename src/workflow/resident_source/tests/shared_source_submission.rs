@@ -6755,6 +6755,14 @@ fn check_ordinary_submissions(
                     && (turn.outcome == Outcome::Completed) == complete)
             }));
         }
+        if submission == Submission::CurrentPage
+            && failure.is_none()
+            && !reuse
+            && only_mode.is_none()
+            && !edit_preference
+        {
+            check_explicit_writer_correction(&ledger, &config, conversation, document, opened)?;
+        }
         drop((live, workflow, dispatch, ledger, store));
         if cleanup_settled {
             crate::conversation_maintenance::tests::assert_installed_orphan_cleanup(
@@ -7018,6 +7026,117 @@ fn check_reopened_replacement(
         "Writer history must stay text-only"
     );
     assert!(super::super::super::resident_client::attempts(&store)?.is_empty());
+    Ok(())
+}
+
+fn check_explicit_writer_correction(
+    ledger: &Ledger,
+    config: &crate::config::Config,
+    conversation: ConversationId,
+    document: ConversationId,
+    page: ConversationId,
+) -> Result<()> {
+    use crate::conversation::receiving::{corrected_request, original_handwriting};
+    use crate::workflow::conversation_dispatch::handwriting::followup::confirmed_question;
+
+    let records = ledger.inspect(conversation, false)?;
+    let question = records
+        .iter()
+        .find_map(|record| match record {
+            Record::Turn(turn)
+                if turn.role == Role::User
+                    && turn.mode == Mode::Writer
+                    && turn.outcome == Outcome::Interpreted
+                    && turn.text.as_deref() == Some(NOTE) =>
+            {
+                Some(turn)
+            }
+            _ => None,
+        })
+        .context("missing interpreted Writer request")?;
+    assert_eq!(question.id, crate::writer::stage(question.exchange, "user"));
+    let capture = original_handwriting(question, &records)?;
+    let capture_owner = crate::writer::stage(question.exchange, "source-capture");
+    assert_eq!(capture.turn, capture_owner);
+    assert_ne!(capture.turn, question.id);
+    assert_eq!(
+        capture.id,
+        crate::writer::stage(question.exchange, "source-evidence")
+    );
+    let mut missing_sibling = records.clone();
+    missing_sibling.retain(|r| !matches!(r, Record::Turn(turn) if turn.id == capture_owner));
+    assert!(original_handwriting(question, &missing_sibling).is_err());
+
+    let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
+        ledger.inspect_page_association(conversation, document, page)?
+    else {
+        anyhow::bail!("expected the current Writer conversation page");
+    };
+    let visit = SourceObservation {
+        page,
+        visit: "fixture-writer-correction".into(),
+        content_revision: Some(crate::storage::digest(b"writer-correction-scene")),
+        evidence_procedure: "installed-saved-draft-v1".into(),
+        ..binding.receipt().source.clone()
+    };
+    let exchange = ConversationId::new_v4();
+    let message = "Actually I meant summary, not note.";
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?;
+    let submitted = ledger.submit_composer_draft_at(
+        crate::conversation::ExpectedHeads([binding.root_revision()].into()),
+        Turn {
+            id: crate::writer::stage(exchange, "composer-user"),
+            conversation,
+            exchange,
+            sequence: 0,
+            role: Role::User,
+            mode: Mode::Reader,
+            outcome: Outcome::Interpreted,
+            text: Some(message.into()),
+            sources: vec![],
+            correction_of: None,
+            created_ms: timestamp,
+            updated_ms: timestamp,
+            completion: None,
+        },
+        message,
+        document,
+        page,
+        &visit.visit,
+    )?;
+    let corrected = "Make a summary from this page.";
+    assert_eq!(
+        corrected_request(question, submitted.turn(), "note", "summary")?,
+        corrected
+    );
+    let (scope, confirmation) =
+        confirmed_question(ledger, &submitted, &visit, question.id, "note", "summary")?;
+    assert_eq!(confirmation.image.turn, question.id);
+    assert_eq!(confirmation.image.source, capture.id);
+    assert_eq!(confirmation.corrected_text, corrected);
+
+    let mut config = config.clone();
+    config.handwriting.enabled = true;
+    config.handwriting.profile = Some(ConversationId::new_v4());
+    let mut dispatch = Dispatch::local(&config, ledger)?;
+    let result = dispatch
+        .prepare_handwriting_confirmation(ledger, &confirmation, &scope, &mut || Ok(visit.clone()))?
+        .execute(ledger, &mut || Ok(visit.clone()))?;
+    assert_eq!(result.report.status, crate::handwriting::Status::Complete);
+    let [fact] = result.report.facts.as_slice() else {
+        anyhow::bail!("expected one explicitly confirmed Writer sample");
+    };
+    let saved = fact.value.as_ref().context("missing Writer correction")?;
+    assert_eq!(saved.original_text.as_deref(), Some(NOTE));
+    assert_eq!(saved.corrected_text, corrected);
+    assert_eq!(saved.sample, capture.original_png);
+    assert_eq!(
+        saved.provenance.source,
+        Some([conversation, question.id, capture.id])
+    );
     Ok(())
 }
 

@@ -258,6 +258,71 @@ pub struct FrozenRequestContext {
 /// Derive origins from the already admitted snapshot, independently of the
 /// images selected for this particular model call.
 pub(crate) fn handwritten_inputs(turns: &[Turn], records: &[Record]) -> BTreeSet<Uuid> {
+    let capture = input_capture(records);
+    turns
+        .iter()
+        .filter_map(|turn| capture(turn).map(|_| turn.id))
+        .collect()
+}
+
+/// A displayed note and its source instruction have different text. Confirm
+/// only the original request, paired with its actual retained editor image.
+pub(crate) fn original_handwriting<'a>(
+    question: &Turn,
+    records: impl IntoIterator<Item = &'a Record>,
+) -> Result<&'a super::ResidentCaptureHistory> {
+    match input_capture(records)(question) {
+        Some(Record::ResidentCapture(capture)) => Ok(capture),
+        _ => anyhow::bail!("Original handwritten request unavailable"),
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn correction_stage(mode: &Mode) -> &'static str {
+    match mode {
+        Mode::Reader => "reader-handwriting-correction",
+        Mode::Writer => "writer-handwriting-correction",
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn corrected_request(
+    question: &Turn,
+    message: &Turn,
+    misread: &str,
+    intended: &str,
+) -> Result<String> {
+    use anyhow::Context;
+    super::SubmittedUser::require_reader(message)?;
+    ensure!(
+        question.role == Role::User
+            && question.outcome == Outcome::Interpreted
+            && question.conversation == message.conversation
+            && question.sequence < message.sequence,
+        "Not an earlier request in this conversation"
+    );
+    let text = message.text.as_deref().context("Missing clarification")?;
+    ensure!(
+        !misread.trim().is_empty()
+            && !intended.trim().is_empty()
+            && misread != intended
+            && text.contains(intended),
+        "Missing corrected wording in the submitted message"
+    );
+    let transcription = question.text.as_deref().context("Missing transcription")?;
+    let start = transcription
+        .find(misread)
+        .context("Original words absent")?;
+    ensure!(
+        transcription.rfind(misread) == Some(start),
+        "Ambiguous correction"
+    );
+    Ok(transcription.replacen(misread, intended, 1))
+}
+
+fn input_capture<'a>(
+    records: impl IntoIterator<Item = &'a Record>,
+) -> impl Fn(&Turn) -> Option<&'a Record> {
     let mut sources = BTreeMap::new();
     let mut prepared = BTreeMap::new();
     for record in records {
@@ -279,14 +344,11 @@ pub(crate) fn handwritten_inputs(turns: &[Turn], records: &[Record]) -> BTreeSet
         };
         sources.insert(id, record);
     }
-    let mut inputs = BTreeSet::new();
-    for turn in turns {
+    move |turn| {
         if turn.role != Role::User || turn.outcome != Outcome::Interpreted {
-            continue;
+            return None;
         }
-        let Some(source) = turn.sources.first().and_then(|id| sources.get(id)).copied() else {
-            continue;
-        };
+        let source = *sources.get(turn.sources.first()?)?;
         let owns_ink = match turn.mode {
             Mode::Reader => match source {
                 Record::ResidentCapture(c) => c.owns_reader_question(turn),
@@ -298,21 +360,18 @@ pub(crate) fn handwritten_inputs(turns: &[Turn], records: &[Record]) -> BTreeSet
                 }
                 _ => false,
             },
-            Mode::Writer => handwritten_writer(turn, source, &sources, &prepared),
+            Mode::Writer => return handwritten_writer(turn, source, &sources, &prepared),
         };
-        if owns_ink {
-            inputs.insert(turn.id);
-        }
+        owns_ink.then_some(source)
     }
-    inputs
 }
 
-fn handwritten_writer(
+fn handwritten_writer<'a>(
     turn: &Turn,
-    source: &Record,
-    sources: &BTreeMap<Uuid, &Record>,
+    source: &'a Record,
+    sources: &BTreeMap<Uuid, &'a Record>,
     prepared: &BTreeMap<Uuid, &Turn>,
-) -> bool {
+) -> Option<&'a Record> {
     let stage = |name| crate::writer::stage(turn.exchange, name);
     let user = stage("user");
     let owner = stage("source-capture");
@@ -320,7 +379,7 @@ fn handwritten_writer(
         || turn.text.as_deref().is_none_or(|s| s.trim().is_empty())
         || turn.correction_of.is_some()
     {
-        return false;
+        return None;
     }
 
     let capture = |record: &Record| match record {
@@ -342,14 +401,15 @@ fn handwritten_writer(
     };
     let ordinary = stage("source-evidence");
     if let Some((id, original, _)) = capture(source) {
-        return original == turn.id
-            && (id == ordinary || (original == user && id == stage("fresh-capture")));
+        return (original == turn.id
+            && (id == ordinary || (original == user && id == stage("fresh-capture"))))
+        .then_some(source);
     }
 
     // Ordinary page and notebook drafts store the capture on a separate
     // preparation turn. The interpreted request owns the normalized source.
     if turn.id != user || turn.sources.len() != 1 {
-        return false;
+        return None;
     }
     let document = match source {
         Record::NormalizedText(s) if s.turn == user && s.conversation == turn.conversation => {
@@ -360,13 +420,15 @@ fn handwritten_writer(
         {
             s.document
         }
-        _ => return false,
+        _ => return None,
     };
-    prepared.get(&owner).is_some_and(|t| {
-        t.exchange == turn.exchange
-            && t.conversation == turn.conversation
-            && t.sources == [ordinary]
-    }) && sources.get(&ordinary).copied().and_then(capture) == Some((ordinary, owner, document))
+    let t = prepared.get(&owner)?;
+    let image = *sources.get(&ordinary)?;
+    (t.exchange == turn.exchange
+        && t.conversation == turn.conversation
+        && t.sources == [ordinary]
+        && capture(image) == Some((ordinary, owner, document)))
+    .then_some(image)
 }
 
 impl fmt::Debug for FrozenRequestContext {
