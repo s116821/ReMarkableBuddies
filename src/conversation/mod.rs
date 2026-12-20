@@ -2855,8 +2855,22 @@ impl Ledger {
         }
         let (turns, _) =
             Self::context_turns(&records, selection, budget, Some(&token_count), purpose)?;
+        // The bound page selects attachments separately. Retain only the
+        // capture metadata needed to identify handwritten questions in history.
+        let resident_captures = records
+            .into_iter()
+            .filter_map(|record| match record {
+                Record::ResidentCapture(capture)
+                    if turns.iter().any(|turn| turn.id == capture.turn) =>
+                {
+                    Some(*capture)
+                }
+                _ => None,
+            })
+            .collect();
         Ok(ContextView {
             turns,
+            resident_captures,
             ..Default::default()
         })
     }

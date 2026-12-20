@@ -2987,6 +2987,7 @@ fn check_installed_selected_first_page_using(
                 assert_eq!(capture.turn, user.id);
                 assert_eq!(capture.before.page, source);
                 assert!(user.sources.contains(&capture.id));
+                assert_eq!(prepared.context.handwritten, BTreeSet::from([user.id]));
                 assert!(
                     matches!(prepared.context.source(), SourceAssociation::CapturedPage {
                     origin_turn,
@@ -3284,6 +3285,7 @@ fn check_installed_selected_first_page_using(
                     [(*user).clone(), (*answer).clone(), submitted.user().clone()]
                 );
                 assert_eq!(next.context.source(), prepared.context.source());
+                assert_eq!(next.context.handwritten, prepared.context.handwritten);
                 assert_eq!(
                     next.source.resident_captures.as_slice(),
                     std::slice::from_ref(capture)
@@ -4196,6 +4198,7 @@ fn check_shared_clarification(
     let request = submitted.context(&reader, &policy, &binding)?;
     assert_eq!(request.context.request(), submitted.user());
     assert!(request.context.history().is_empty());
+    assert!(request.context.handwritten.is_empty());
     assert_eq!(request.source.resident_captures, [capture.as_ref().clone()]);
     let mut seen = BTreeSet::new();
     let expected_images: Vec<_> = capture
