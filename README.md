@@ -34,7 +34,7 @@ Use the signed resident installation or the stock notebook Reader preview
 described in [Firmware and installation](#installation).
 
 1. Start with a one-page portrait Blank notebook. Circle `24 / 6` and write “What is the answer to this?” beside it.
-2. Hold one finger in the **lower-right corner** for three seconds, then release once.
+2. Hold one finger in the **lower-right corner** for two seconds, then release once.
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
 With the complete resident installation, Buddy captures your source page, then
@@ -65,16 +65,37 @@ call. [Combined preview results](https://github.com/s116821/ReMarkableBuddies/pu
 
 ## Using Writer on the tablet
 
-Handwritten Writer requests require the combined Reader/Writer development
-preview on reMarkable 2 with Writer enabled. The `v0.78.3` release predates
-this input. With automatic page insertion enabled, a one-page notebook is enough.
+For a local draft in the stock notebook preview, enable Writer with local
+storage. Enable Reader as well to ask reading questions. Write “Make a note
+from this page,” or circle a passage or diagram
+and write “Make a note about only the circled part.” Use the same lower-right
+hold. Buddy saves the editable Markdown in the conversation and displays it on
+the adjacent page when it fits. Larger drafts get a short notice there. For a
+circled request, check the **About** line to see what Buddy selected.
+To send a note from the whole current page, write “Save a note from this
+page” and use the same hold. Buddy keeps the draft and shows whether the
+configured destination confirmed the save. A later save from the same page
+updates the linked note. Ask for a separate note to create another one.
 
-1. Open the notebook page you want to use. Write “Make a note from this page” for a whole-page draft. To use one passage or drawing, circle it and write “Make a note about the circled part” beside it.
-2. Hold one finger in the **lower-right corner** for three seconds, then release once.
-3. On a successful run, the adjacent Buddy page shows the request Buddy read and the draft beneath it. For a circled note, check the **About** line against the content you selected.
+The resident Reader/Writer preview also supports the full set of handwritten
+requests below. Enable Writer and set up a supported destination before saving.
 
-This gesture saves a draft in Buddy. Export to a connected notes service is
-a separate action.
+| Source | Draft for review | Save to the configured destination |
+| --- | --- | --- |
+| Open page | “Make a note from this page.” | “Save a note from this page.” |
+| One selection | Circle it and write “Make a note about the circled part.” | Circle it and write “Save a note about only the circled part.” |
+| Entire notebook | “Make a note from this entire notebook.” | “Save a note from this entire notebook.” |
+
+Write the request on the open source page. Hold one finger in the
+**lower-right corner** for two seconds, then release. On a successful run,
+the adjacent Buddy page shows what Buddy read and the draft or save result.
+Check the **About** line on a circled note to confirm the selection. Ask to
+review the draft first if you want to decide whether to send it later. If
+Buddy cannot match a selection to an earlier save, it keeps the draft and asks
+you to check the earlier note or request a separate one.
+
+The installed save paths are covered by host tests with a test destination.
+Physical tablet and live Capacities verification are pending.
 
 ## Undo and redo the latest answer
 
@@ -542,7 +563,7 @@ Set the environment variable: `export OPENAI_API_KEY=your-key`
 
 The default target is the lower-right corner of the display, roughly the last
 9% of its width and the bottom 7% of its height. If you chose a different
-corner, use that one. Keep one fingertip there for three seconds, then lift it
+corner, use that one. Keep one fingertip there for two seconds, then lift it
 to trigger the request. Starting with Buddy v0.78.4, your finger can shift
 within the corner during the hold.
 
