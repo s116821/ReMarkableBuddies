@@ -2,7 +2,7 @@
 use super::{open_at, Asset, Directory, SourceProgress, INSTALLED_ROOT, TABLE_BYTES};
 use crate::{
     conversation::{Ledger, SourceObservation},
-    device::native_page::ordered_pages,
+    device::native_page::{ordered_pages, page_deleted},
 };
 use anyhow::{ensure, Context, Result};
 use nix::libc;
@@ -488,7 +488,7 @@ fn acquire(
         .remove("pages")
         .context("Missing saved page rows")?;
     for row in source_rows.as_array().context("Missing saved page rows")? {
-        if row["deleted"]["value"] != true {
+        if !page_deleted(row)? {
             let id = row["id"].as_str().context("Missing saved page ID")?;
             ensure!(
                 page_rows.insert(id, row.clone()).is_none(),
