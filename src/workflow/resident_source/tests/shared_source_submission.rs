@@ -6182,7 +6182,8 @@ fn check_ordinary_submissions(
             let body = saved
                 .strip_prefix(&format!("{title}\n"))
                 .context("no saved Buddy title")?;
-            let native_text = format!("{title}\n{UNSENT_READER_DRAFT}{body}");
+            let draft = "I meant 24/6\n\n";
+            let native_text = format!("{title}\n{draft}{body}");
             let bytes = staged_question_scene(&native_text);
             scene
                 .as_ref()
@@ -6214,7 +6215,7 @@ fn check_ordinary_submissions(
             assert_eq!(binding.before + &binding.after, saved);
             assert_eq!(
                 armed.clone().saved_draft(&scene)?,
-                Some((visit.clone(), UNSENT_READER_DRAFT.to_owned()))
+                Some((visit.clone(), draft.to_owned()))
             );
             assert_eq!(written.borrow().len(), write_count);
             assert_eq!(ledger.inspect(conversation, false)?, records);
@@ -6236,11 +6237,7 @@ fn check_ordinary_submissions(
                     }
                 }
                 assert!(!images.is_empty());
-                let submitted = armed.retain_live(
-                    &ledger,
-                    ConversationId::new_v4(),
-                    "I meant the equation inside the circle.",
-                )?;
+                let submitted = armed.retain_live(&ledger, ConversationId::new_v4(), draft)?;
                 super::installed_reader_memory::check_submitted_reader(
                     &ledger,
                     &config,

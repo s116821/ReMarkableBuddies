@@ -78,11 +78,47 @@ impl Ledger {
             return Ok(None);
         }
         let records = self.inspect(request.conversation, false)?;
-        Ok(
-            Self::resident_reader_capture_from(&records, request, binding, preferred_capture)
-                .cloned()
-                .map(Box::new),
+        let missed = Self::missed_selection(&records, request);
+        Ok(Self::resident_reader_capture_from(
+            &records,
+            request,
+            binding,
+            preferred_capture,
+            missed,
         )
+        .cloned()
+        .map(Box::new))
+    }
+
+    /// A typed reply to the saved selection notice needs its image, not a
+    /// guessed transcription or the previous exchange's selected subject.
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn missed_selection(records: &[Record], request: &Turn) -> Option<Uuid> {
+        if request.id != crate::writer::stage(request.exchange, "composer-user") {
+            return None;
+        }
+        // Ordinary inspect returns turns in sequence order.
+        let mut previous = records.iter().rev().filter_map(|record| match record {
+            Record::Turn(turn) if turn.sequence < request.sequence => Some(turn),
+            _ => None,
+        });
+        let notice = previous.next()?;
+        let question = previous.next()?;
+        (question.role == Role::User
+            && question.mode == Mode::Reader
+            && question.outcome == Outcome::Failed
+            && question.text.is_none()
+            && question.exchange == notice.exchange
+            && notice.outcome == Outcome::Failed
+            && notice.mode == Mode::Reader
+            && crate::conversation_feedback::is_opened_reply(notice)
+            && records.iter().any(|record| {
+                matches!(record,
+                Record::OutcomeFact(fact) if fact.turn == question.id
+                    && fact.outcome == Outcome::Failed
+                    && fact.reason == super::AttemptReason::NoSelection)
+            }))
+        .then_some(question.id)
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -91,25 +127,9 @@ impl Ledger {
         request: &Turn,
         binding: &super::BindingReceipt,
         preferred_capture: Option<Uuid>,
+        missed: Option<Uuid>,
     ) -> Option<&'a super::ResidentCaptureHistory> {
-        use std::collections::{BTreeMap, BTreeSet};
-
-        // A typed clarification can point back to the image even when the
-        // first read found no selection. No transcription was accepted.
-        let mut unread = BTreeSet::new();
-        if request.id == crate::writer::stage(request.exchange, "composer-user") {
-            for record in records {
-                let Record::OutcomeFact(fact) = record else {
-                    continue;
-                };
-                if fact.conversation == request.conversation
-                    && fact.outcome == Outcome::Failed
-                    && fact.reason == super::AttemptReason::NoSelection
-                {
-                    unread.insert(fact.turn);
-                }
-            }
-        }
+        use std::collections::BTreeMap;
 
         // Scope each turn from the binding and retained captures. An older
         // request may have searched a whole file or used a different page.
@@ -118,11 +138,8 @@ impl Ledger {
             .filter_map(|record| match record {
                 Record::Turn(turn)
                     if turn.role == Role::User
-                        && (turn.outcome == Outcome::Interpreted
-                            || (turn.mode == Mode::Reader
-                                && turn.outcome == Outcome::Failed
-                                && turn.text.is_none()
-                                && unread.contains(&turn.id)))
+                        && missed
+                            .map_or(turn.outcome == Outcome::Interpreted, |id| turn.id == id)
                         && turn.sequence < request.sequence =>
                 {
                     Some((turn.id, turn))
@@ -160,7 +177,7 @@ impl Ledger {
             SourceResolutionRefusal::InvalidSource
         );
         let original =
-            Self::resident_reader_capture_from(records, request, binding, preferred_capture)
+            Self::resident_reader_capture_from(records, request, binding, preferred_capture, None)
                 .ok_or(SourceResolutionRefusal::InvalidSource)?;
         let source = RequestSource::CapturedPage {
             origin_turn: original.turn,
