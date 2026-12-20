@@ -1856,6 +1856,7 @@ fn installed_selected_native_submit_uses_the_saved_answer_and_original_capture()
         NativeSubmitVisit::Current,
         NativeSubmitVisit::Reopened,
         NativeSubmitVisit::ReturnedReply,
+        NativeSubmitVisit::Correction,
     ] {
         check_installed_selected_first_page_using(None, false, false, Some(visit))?;
     }
@@ -1977,6 +1978,7 @@ enum NativeSubmitVisit {
     Current,
     Reopened,
     ReturnedReply,
+    Correction,
     Writer,
     MarkedWriter,
 }
@@ -2559,10 +2561,13 @@ fn check_installed_selected_first_page_using(
         scope,
         path,
         wire,
-    } = shared_reader_fixture_with_writer(matches!(
-        native_submit,
-        Some(NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter)
-    ))?;
+    } = shared_reader_fixture_with_handwriting(
+        matches!(
+            native_submit,
+            Some(NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter)
+        ),
+        matches!(native_submit, Some(NativeSubmitVisit::Correction)),
+    )?;
 
     let source = Uuid::new_v4();
     let observed = std::rc::Rc::new(std::cell::Cell::new(None));
@@ -2878,7 +2883,9 @@ fn check_installed_selected_first_page_using(
 
                 let mut observation = completion.observation.clone();
                 let candidate = match visit {
-                    NativeSubmitVisit::Current | NativeSubmitVisit::ReturnedReply => *initial,
+                    NativeSubmitVisit::Current
+                    | NativeSubmitVisit::ReturnedReply
+                    | NativeSubmitVisit::Correction => *initial,
                     NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter => {
                         let marked = matches!(visit, NativeSubmitVisit::MarkedWriter);
                         if marked {
@@ -2961,7 +2968,12 @@ fn check_installed_selected_first_page_using(
                     store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap().token,
                     token
                 );
-                let submitted = submit(&candidate, &observation, "double that")?;
+                let typed = if matches!(visit, NativeSubmitVisit::Correction) {
+                    "I meant 3, not 6."
+                } else {
+                    "double that"
+                };
+                let submitted = submit(&candidate, &observation, typed)?;
                 assert_eq!(submitted.visit(), &observation);
                 let prepared = submitted.context(&reader, &policy, &candidate)?;
                 assert_eq!(prepared.context.request(), submitted.user());
@@ -2995,6 +3007,54 @@ fn check_installed_selected_first_page_using(
                     .collect::<std::result::Result<std::collections::BTreeSet<_>, _>>()?;
                 assert_eq!(actual, expected);
                 assert!(prepared.images.associations.len() >= capture.images.len());
+                if matches!(visit, NativeSubmitVisit::Correction) {
+                    use crate::handwriting::{selected::Owner, ProvenanceKind, Request};
+
+                    let confirmation = submitted
+                        .confirmed_handwriting(&reader, &policy, &candidate, user.id, "6", "3")?;
+                    assert!(submitted
+                        .confirmed_handwriting(&reader, &policy, &candidate, answer.id, "6", "3")
+                        .is_err());
+                    let Request::Confirm(input) = confirmation.request() else {
+                        anyhow::bail!("expected a new handwriting confirmation");
+                    };
+                    let correction = confirmation.correction().context("correction absent")?;
+                    assert_eq!(correction.original_text.as_deref(), Some("24 / 6"));
+                    assert_eq!(correction.corrected_text, "24 / 3");
+                    assert!(matches!(
+                        correction.provenance.kind,
+                        ProvenanceKind::CallerConfirmedSample
+                    ));
+                    assert_eq!(
+                        correction.provenance.source,
+                        Some([binding.conversation, user.id, capture.id])
+                    );
+                    let sample = confirmation.sample().context("correction PNG absent")?;
+                    assert_eq!(correction.sample, capture.original_png);
+                    assert_eq!(digest(sample), capture.original_png.sha256);
+
+                    let correction_scope = Owner::new(input.profile, input.correction)
+                        .and_then(|owner| {
+                            owner.scope(group_binding.group, group_binding.digest.clone())
+                        })
+                        .map_err(|_| anyhow::anyhow!("invalid confirmation scope"))?;
+                    assert!(store
+                        .selected_snapshot(&correction_scope, MAX_ITEMS)?
+                        .is_none());
+                    let after = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
+                    assert_eq!(&after.token, submitted.token());
+                    let selected = SelectedDomainProjection::from_snapshot(&after)?
+                        .inspect(binding.conversation)?;
+                    let turns = selected
+                        .iter()
+                        .filter_map(|record| match record {
+                            Record::Turn(turn) => Some(turn),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(turns, [*user, *answer, submitted.user()]);
+                    return Ok(());
+                }
                 assert!(submit(&candidate, &observation, "double again").is_err());
                 let current = bound(submitted.token())?;
                 assert!(submit(&current, &observation, "double again").is_err());

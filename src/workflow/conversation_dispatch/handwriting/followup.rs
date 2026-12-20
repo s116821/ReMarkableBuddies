@@ -20,19 +20,10 @@ pub(in crate::workflow) fn confirmed_question(
     intended: &str,
 ) -> Result<(RequestScope, ConfirmIntent)> {
     let message = submitted.turn();
-    SubmittedUser::require_reader(message)?;
     submitted.check_current(ledger)?;
     ensure!(
         submitted.composer_visit() == Some((visit.document, visit.page, visit.visit.as_str())),
         "Correction belongs to a different conversation page"
-    );
-    let text = message.text.as_deref().context("Missing clarification")?;
-    ensure!(
-        !misread.trim().is_empty()
-            && !intended.trim().is_empty()
-            && misread != intended
-            && text.contains(intended),
-        "Missing corrected wording in the submitted message"
     );
     let stored = ledger
         .store()
@@ -52,21 +43,10 @@ pub(in crate::workflow) fn confirmed_question(
         anyhow::bail!("Missing original Reader capture");
     };
     ensure!(
-        capture.owns_reader_question(&question)
-            && question.conversation == message.conversation
-            && question.sequence < message.sequence
-            && capture.before.document == visit.document,
-        "Not an earlier handwritten question in this conversation"
+        capture.before.document == visit.document,
+        "Question belongs to a different document"
     );
-    let transcription = question.text.as_deref().context("Missing transcription")?;
-    let start = transcription
-        .find(misread)
-        .context("Original words absent")?;
-    ensure!(
-        transcription.rfind(misread) == Some(start),
-        "Ambiguous correction"
-    );
-    let corrected_text = transcription.replacen(misread, intended, 1);
+    let corrected_text = capture.corrected_question(&question, message, misread, intended)?;
     let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
         ledger.inspect_page_association(message.conversation, visit.document, visit.page)?
     else {

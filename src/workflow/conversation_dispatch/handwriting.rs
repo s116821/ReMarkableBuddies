@@ -617,55 +617,30 @@ impl Dispatch<'_> {
         sample: ConfirmationSample,
         observe: &mut dyn FnMut() -> Result<SourceObservation>,
     ) -> Result<PreparedConfirmation> {
-        use base64::{engine::general_purpose::STANDARD, Engine};
         let profile = self
             .config
             .handwriting
             .profile
             .ok_or_else(|| anyhow::anyhow!("profile absent"))?;
-        let correction = Uuid::new_v5(
-            &profile,
-            format!(
-                "runtime-confirmed-v1:{}:{}:{}",
+        let enrollment = original.is_none();
+        let mut confirm = handwriting::ConfirmInput::from_runtime(
+            profile,
+            admitted.operation,
+            [
+                admitted.conversation,
                 intent.image.turn,
                 intent.image.source,
-                crate::storage::digest(&sample.png)
-            )
-            .as_bytes(),
-        );
-        let record = handwriting::record_id(profile, correction)
+            ],
+            original,
+            intent.corrected_text.clone(),
+            &sample.png,
+        )?;
+        let record = handwriting::record_id(profile, confirm.correction)
             .map_err(|_| anyhow::anyhow!("invalid correction identity"))?;
         let heads = ledger.store().heads(Namespace::Handwriting, record)?;
         ensure!(heads.len() <= 1, "conflicted correction");
-        let expected = heads.iter().map(|e| e.revision_id).collect::<Vec<_>>();
-        let confirmed_ms: u64 = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis()
-            .try_into()?;
-        let kind = if original.is_some() {
-            handwriting::ProvenanceKind::CallerConfirmedSample
-        } else {
-            handwriting::ProvenanceKind::CallerConfirmedAfterAbstention
-        };
-        let enrollment = original.is_none();
-        let first = expected.is_empty();
-        let confirm = Box::new(handwriting::ConfirmInput {
-            handwriting_version: 1,
-            profile,
-            correction,
-            operation: admitted.operation,
-            expected_heads: expected,
-            confirmation: "user-confirmed".into(),
-            original_text: original,
-            corrected_text: intent.corrected_text.clone(),
-            confirmed_ms,
-            provenance: handwriting::Provenance {
-                kind,
-                description: "Explicit runtime handwriting confirmation; source IDs are caller assertions, not native revision authority.".into(),
-                source: Some([admitted.conversation, intent.image.turn, intent.image.source]),
-            },
-            sample_png_base64: STANDARD.encode(&sample.png),
-        });
+        confirm.expected_heads = heads.iter().map(|e| e.revision_id).collect();
+        let first = confirm.expected_heads.is_empty();
         #[cfg(test)]
         let input = {
             let mut value = serde_json::to_value(&confirm)?;

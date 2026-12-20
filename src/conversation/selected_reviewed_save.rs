@@ -184,6 +184,77 @@ impl SelectedSubmission<false> {
         })
     }
 
+    /// Prepare a first example for an explicitly confirmed correction. Ordinary
+    /// Submit never enrolls handwriting or changes the conversation history.
+    #[allow(dead_code)]
+    pub(crate) fn confirmed_handwriting(
+        &self,
+        reader: &SelectedAdmission,
+        policy: &ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        original: Uuid,
+        misread: &str,
+        intended: &str,
+    ) -> Result<crate::handwriting::ValidatedInput> {
+        use crate::handwriting::{self, ConfirmInput, Request};
+        let settings = &policy.config().handwriting;
+        ensure!(self.native && settings.enabled, "Handwriting unavailable");
+        let profile = settings.profile.context("Handwriting profile absent")?;
+        let [catalog, preference] = policy.gates();
+        let mut reads = policy.reads(ReaderPhase::Submission)?;
+        let (mut snapshot, capture, transcription, corrected) =
+            SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+                let snapshot =
+                    policy.verify_snapshot_locked(store, reader, &self.token, &mut reads)?;
+                let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                self.require_current(&projection, binding)?;
+                let Some((_, Some(Record::Turn(question)))) =
+                    projection.head(Namespace::Conversation, original)
+                else {
+                    bail!("Original question absent");
+                };
+                let [source] = question.sources.as_slice() else {
+                    bail!("No single handwritten source");
+                };
+                let Some((_, Some(Record::ResidentCapture(capture)))) =
+                    projection.head(Namespace::Source, *source)
+                else {
+                    bail!("Original capture absent");
+                };
+                ensure!(
+                    capture.before.document == self.visit.document
+                        && capture.before.page == binding.receipt().source.page
+                        && capture.original_png.bytes <= handwriting::MAX_SAMPLE as u64,
+                    "Original handwriting unavailable on this page"
+                );
+                let corrected =
+                    capture.corrected_question(question, &self.user, misread, intended)?;
+                Ok((snapshot, capture.clone(), question.text.clone(), corrected))
+            })?;
+        let media = &capture.original_png;
+        let png = notebook::selected::read_selected_media(
+            &mut snapshot,
+            &crate::storage::ObjectRef {
+                sha256: media.sha256.clone(),
+                bytes: media.bytes,
+            },
+            &mut reads,
+        )?;
+        drop(reads);
+        let [width, height] = capture.original_dimensions;
+        Ledger::validate_image_bytes(media, &png, width, height)?;
+        let input = ConfirmInput::from_runtime(
+            profile,
+            crate::writer::stage(self.user.exchange, "reader-handwriting-correction"),
+            [self.user.conversation, original, capture.id],
+            transcription,
+            corrected,
+            &png,
+        )?;
+        handwriting::validate_request(Request::Confirm(input))
+            .map_err(|_| anyhow::anyhow!("Confirmed handwriting sample refused"))
+    }
+
     pub(super) fn native_followup_page(
         &self,
         projection: &SelectedDomainProjection,
