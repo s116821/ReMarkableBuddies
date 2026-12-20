@@ -401,6 +401,51 @@ pub struct ConfirmInput {
     pub provenance: Provenance,
     pub sample_png_base64: String,
 }
+
+impl ConfirmInput {
+    /// Build the same sample identity for local and shared notebooks. Only the
+    /// store that owns a previous confirmation can supply its expected heads.
+    pub(crate) fn from_runtime(
+        profile: Uuid,
+        operation: Uuid,
+        source: [Uuid; 3],
+        original_text: Option<String>,
+        corrected_text: String,
+        png: &[u8],
+    ) -> anyhow::Result<Box<Self>> {
+        let [_, turn, capture] = source;
+        let correction = Uuid::new_v5(
+            &profile,
+            format!("runtime-confirmed-v1:{turn}:{capture}:{}", digest(png)).as_bytes(),
+        );
+        let kind = if original_text.is_some() {
+            ProvenanceKind::CallerConfirmedSample
+        } else {
+            ProvenanceKind::CallerConfirmedAfterAbstention
+        };
+        Ok(Box::new(Self {
+            handwriting_version: 1,
+            profile,
+            correction,
+            operation,
+            expected_heads: Vec::new(),
+            confirmation: "user-confirmed".into(),
+            original_text,
+            corrected_text,
+            confirmed_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?,
+            provenance: Provenance {
+                kind,
+                description: "Explicit runtime handwriting confirmation; source IDs are caller assertions, not native revision authority.".into(),
+                source: Some(source),
+            },
+            sample_png_base64: STANDARD.encode(png),
+        }))
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KeyInput {
