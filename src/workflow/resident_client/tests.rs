@@ -508,9 +508,15 @@ fn v1_bytes_and_reservations_survive_upgrade_restart_and_append() {
             assert!(claim(&store, conversation, &request(70, 14)).is_err());
             assert_eq!(fs::read(&path).unwrap(), before);
         }
-        claim(&store, Uuid::new_v4(), &request(71, 15)).unwrap();
+        let next = request(71, 15);
+        ATTEMPT_DECODES.set(0);
+        claim(&store, Uuid::new_v4(), &next).unwrap();
         let appended: serde_json::Value =
             serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let count = appended["attempts"].as_array().unwrap().len();
+        assert_eq!(ATTEMPT_DECODES.replace(0), count);
+        finish(&store, &next, Outcome::NotDispatched {}).unwrap();
+        assert_eq!(ATTEMPT_DECODES.get(), count + 1);
         assert_eq!(appended["format"], 2);
         assert_eq!(appended["attempts"][0], first["attempts"][0]);
         assert_eq!(
