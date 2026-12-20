@@ -53,6 +53,14 @@ described in [Firmware and installation](#installation).
 2. Hold one finger in the **lower-right corner** for two seconds, then release once.
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
+**Typed follow-up (combined preview only).** If the
+[Return shortcut is enabled for the keyboard trial](https://github.com/s116821/ReMarkableBuddies/blob/3813dce95229e5623399a23691974a509587e50a/docs/package-build-inputs.md#L246-L258),
+type `double that` on the blank line just below **ReMarkableBuddies**.
+Press Return at the end of the draft. Look for **8** above **4** on the same
+page. By default, Return adds a line break. Saving alone never sends a
+question. Both the on-screen keyboard and the Type Folio still need testing
+on the tablet.
+
 With the complete resident installation, Buddy captures your source page, then
 opens the linked conversation or inserts one immediately to its right. Only
 then does it ask the model to read your handwriting and answer. This order
@@ -687,7 +695,7 @@ killall reader-buddy
 - **Single Question Per Trigger**: Processes one outline-question pair per trigger
 - **Outline Detection**: Currently LLM-based (future: add local CV algorithms as optimization)
 - **Internet Required**: Requires connection for ChatGPT API
-- **No Context Retention**: Each trigger is independent (no follow-up question support)
+- **Standalone Reader**: Each trigger starts an independent question.
 
 ## Pull request titles
 
