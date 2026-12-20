@@ -53,12 +53,21 @@ described in [Firmware and installation](#installation).
 2. Hold one finger in the **lower-right corner** for two seconds, then release once.
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
-### Continuing a conversation in the combined preview
-
-**Ask a follow-up.** With the [Return shortcut](docs/package-build-inputs.md#return-shortcut)
-enabled, type `double that` on the blank line just below **ReMarkableBuddies**.
+**Typed follow-up (combined preview only).** If the
+[Return shortcut is enabled for the keyboard trial](https://github.com/s116821/ReMarkableBuddies/blob/3813dce95229e5623399a23691974a509587e50a/docs/package-build-inputs.md#L246-L258),
+type `double that` on the blank line just below **ReMarkableBuddies**.
 Press Return at the end of the draft. Look for **8** above **4** on the same
-page. By default, Return adds a line break. Saving alone never sends a question.
+page. By default, Return adds a line break. Saving alone never sends a
+question. Both the on-screen keyboard and the Type Folio still need testing
+on the tablet.
+
+With the complete resident installation, Buddy captures your source page, then
+opens the linked conversation or inserts one immediately to its right. Only
+then does it ask the model to read your handwriting and answer. This order
+shipped in v0.80.1 and also applies to the combined Reader/Writer preview.
+[v0.80.1 release](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.80.1) · [Page-opening checks](https://github.com/s116821/ReMarkableBuddies/pull/364)
+
+### Continuing a conversation in the combined preview
 
 **Correct a misreading.** If Buddy reads the divisor as 8, send “I wrote
 24 divided by 6” as a new message. The original exchange stays below it.
@@ -69,19 +78,11 @@ handwriting example.
 place three fingers together on the open notebook page. Hold still for two
 seconds, then lift them together. Buddy opens the linked conversation if one
 exists. Otherwise it inserts an empty conversation immediately to the right.
-Opening it sends nothing to the model. With the shortcut enabled, type your
-first question under the heading and press Return.
+Opening it sends nothing to the model. With the [Return shortcut](docs/package-build-inputs.md#return-shortcut)
+enabled, type your first question under the heading and press Return.
+The three-finger gesture still needs verification on the tablet.
 
-The three-finger gesture and both keyboards (on-screen and Type Folio) still
-need verification on the tablet.
-
-### How Reader opens a page
-
-With the complete resident installation, Buddy captures your source page, then
-opens the linked conversation or inserts one immediately to its right. Only
-then does it ask the model to read your handwriting and answer. This order
-shipped in v0.80.1 and also applies to the combined Reader/Writer preview.
-[v0.80.1 release](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.80.1) · [Page-opening checks](https://github.com/s116821/ReMarkableBuddies/pull/364)
+### Switching notebooks and using standalone Reader
 
 In the combined preview, if you switch notebooks after Buddy accepts the
 question, it saves the reply with the original conversation. This behavior
