@@ -3,7 +3,8 @@
 use super::{ConfirmIntent, ImagePart, ImageRef, RequestScope};
 use crate::{
     conversation::{
-        HistoricalPageAssociationInspection, Ledger, Record, SourceObservation, SubmittedUser,
+        receiving, HistoricalPageAssociationInspection, Ledger, Record, SourceObservation,
+        SubmittedUser,
     },
     storage::{Namespace, Uuid},
 };
@@ -32,29 +33,50 @@ pub(in crate::workflow) fn confirmed_question(
     let Record::Turn(question) = Ledger::decode(&stored)? else {
         anyhow::bail!("Original question absent");
     };
-    let [source] = question.sources.as_slice() else {
-        anyhow::bail!("No single handwritten source");
+    let corrected_text = receiving::corrected_request(&question, message, misread, intended)?;
+    // Read and pin only the request's own evidence. A normalized Writer
+    // source and the image of the instruction have different owners.
+    let read = |namespace, id| -> Result<_> {
+        let record = ledger
+            .store()
+            .value(namespace, id)?
+            .context("Missing handwriting evidence")?;
+        Ok((Ledger::decode(&record)?, (id, record.revision_id)))
     };
-    let record = ledger
-        .store()
-        .value(Namespace::Source, *source)?
-        .context("Original question image absent")?;
-    let Record::ResidentCapture(capture) = Ledger::decode(&record)? else {
-        anyhow::bail!("Missing original Reader capture");
-    };
-    ensure!(
-        capture.before.document == visit.document,
-        "Question belongs to a different document"
-    );
-    let corrected_text = capture.corrected_question(&question, message, misread, intended)?;
+    let first = question.sources.first().context("Missing request source")?;
+    let (record, first_id) = read(Namespace::Source, *first)?;
     let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
         ledger.inspect_page_association(message.conversation, visit.document, visit.page)?
     else {
         anyhow::bail!("No matching conversation page");
     };
+    let binding_revision = binding.binding_revision();
+    let (inputs, (source, revision), part) = match record {
+        Record::NormalizedText(_) | Record::ArchivedNormalizedSource(_) => {
+            let stage = |name| crate::writer::stage(question.exchange, name);
+            let (owner, preparation) = read(Namespace::Conversation, stage("source-capture"))?;
+            let (image, image_id) = read(Namespace::Source, stage("source-evidence"))?;
+            (
+                vec![record, owner, image],
+                image_id,
+                ImagePart::WriterInstruction {
+                    binding_revision,
+                    preparation,
+                    normalized: first_id,
+                },
+            )
+        }
+        _ => (
+            vec![record],
+            first_id,
+            ImagePart::ResidentOriginal { binding_revision },
+        ),
+    };
+    let capture = receiving::original_handwriting(&question, &inputs)?;
     let (root, _) = submitted.heads();
     ensure!(
         root.0.contains(&binding.root_revision())
+            && capture.before.document == visit.document
             && binding.receipt().source.page == capture.before.page,
         "Original page binding changed"
     );
@@ -66,20 +88,21 @@ pub(in crate::workflow) fn confirmed_question(
         .context("Original page not in captured notebook")?;
     Ok((
         RequestScope {
-            operation: crate::writer::stage(message.exchange, "reader-handwriting-correction"),
+            operation: crate::writer::stage(
+                message.exchange,
+                receiving::correction_stage(&question.mode),
+            ),
             conversation: message.conversation,
             root,
             source: visit.clone(),
         },
         ConfirmIntent {
             image: ImageRef {
-                source: *source,
-                revision: record.revision_id,
+                source,
+                revision,
                 turn: original,
                 turn_revision: stored.revision_id,
-                part: ImagePart::ResidentOriginal {
-                    binding_revision: binding.binding_revision(),
-                },
+                part,
                 page: u32::try_from(index + 1)?,
             },
             corrected_text,

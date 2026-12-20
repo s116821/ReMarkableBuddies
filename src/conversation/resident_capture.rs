@@ -397,40 +397,6 @@ impl ResidentCaptureHistory {
             && turn.text.as_deref().is_some_and(|s| !s.trim().is_empty())
     }
 
-    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn corrected_question(
-        &self,
-        question: &Turn,
-        message: &Turn,
-        misread: &str,
-        intended: &str,
-    ) -> Result<String> {
-        SubmittedUser::require_reader(message)?;
-        ensure!(
-            self.owns_reader_question(question)
-                && question.conversation == message.conversation
-                && question.sequence < message.sequence,
-            "Not an earlier handwritten question in this conversation"
-        );
-        let text = message.text.as_deref().context("Missing clarification")?;
-        ensure!(
-            !misread.trim().is_empty()
-                && !intended.trim().is_empty()
-                && misread != intended
-                && text.contains(intended),
-            "Missing corrected wording in the submitted message"
-        );
-        let transcription = question.text.as_deref().context("Missing transcription")?;
-        let start = transcription
-            .find(misread)
-            .context("Original words absent")?;
-        ensure!(
-            transcription.rfind(misread) == Some(start),
-            "Ambiguous correction"
-        );
-        Ok(transcription.replacen(misread, intended, 1))
-    }
-
     pub(super) fn validate(&self) -> Result<()> {
         ensure!(
             matches!(
