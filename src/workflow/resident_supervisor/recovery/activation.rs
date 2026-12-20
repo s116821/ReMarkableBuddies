@@ -1,6 +1,8 @@
 //! Installed service handoff. The product caller still owns qualified source
 //! admission/reacquisition. No native page or mutation capability is fabricated.
 use super::*;
+#[cfg(feature = "installed-resident-output")]
+use crate::workflow::resident_runtime::ConnectionCheck;
 use crate::{
     device::request_input::RequestInput,
     storage::Store,
@@ -922,18 +924,47 @@ impl Session {
             &mut dyn FnMut() -> Result<()>,
         ) -> Result<T>,
     ) -> Result<T> {
+        self.editor_exchange(health, start, ConnectionCheck::Session, action)
+    }
+
+    /// Receiving an offer copies text from the existing subscription. It
+    /// cannot accept or clear the draft. Those edits still use with_editor.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn finish_wait_for_draft(
+        &mut self,
+        health: &mut ServiceHealth,
+    ) -> Result<Option<Reply>> {
+        self.editor_exchange(
+            health,
+            false,
+            ConnectionCheck::Poll,
+            |client, deadline, progress| client.finish_wait_for_draft(deadline, progress),
+        )
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn editor_exchange<T>(
+        &mut self,
+        health: &mut ServiceHealth,
+        start: bool,
+        during: ConnectionCheck,
+        action: impl FnOnce(
+            &mut crate::workflow::resident_client::ResidentConnection,
+            Instant,
+            &mut dyn FnMut() -> Result<()>,
+        ) -> Result<T>,
+    ) -> Result<T> {
         let Self { pending, runtime } = self;
         let identity = runtime.identity().clone();
         // Use the same bounded exchange as other resident reads. No lease or
         // operation deadline spans the time the user spends typing.
         let deadline = Instant::now() + Duration::from_secs(10);
-        use crate::workflow::resident_runtime::ConnectionCheck;
         let mut check = |step| match step {
             ConnectionCheck::Session => {
                 pending.session_current(&identity, health, &mut || Ok(()), deadline)
             }
-            ConnectionCheck::BrokerPoll => {
-                // A broker poll must not recursively query the service manager.
+            ConnectionCheck::Poll => {
+                // Socket progress must not recursively query the service manager.
                 check_deadline(deadline)?;
                 pending.installation.require_selected_profile()?;
                 pending.pulse(Some(&identity), health)?;
@@ -944,7 +975,7 @@ impl Session {
         if start {
             runtime.reconnect_with_checks(deadline, &mut check)?;
         }
-        runtime.with_connection_checks(deadline, &mut check, |connection, progress| {
+        runtime.with_connection_checks(deadline, &mut check, during, |connection, progress| {
             action(connection, deadline, progress)
         })
     }
