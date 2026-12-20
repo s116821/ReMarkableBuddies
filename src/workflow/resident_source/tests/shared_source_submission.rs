@@ -5429,8 +5429,8 @@ fn check_ordinary_submissions(
                 crate::device::screenshot::Screenshot::reader_image_derivations() - derivations;
             eprintln!("Fresh installed Reader full image derivations: {performed}");
             assert_eq!(
-                performed, 2,
-                "derive at capture and for the frozen answer audit"
+                performed, 1,
+                "the answer must reuse the verified images prepared at capture"
             );
         }
         let opened = ConversationId::parse_str(&std::fs::read_to_string(observed_open_page)?)?;
