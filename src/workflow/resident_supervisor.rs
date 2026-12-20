@@ -576,7 +576,7 @@ impl Lease {
             Err(error) => return Err(error.into()),
         };
         let file_metadata = file.metadata()?;
-        let bytes = read_record(&directory)?;
+        let bytes = read_record(&directory, &file, &file_metadata)?;
         let record: LeaseRecord = serde_json::from_slice(&bytes)?;
         record.validate()?;
         ensure!(
@@ -627,12 +627,11 @@ impl Lease {
     }
 
     pub fn current(&self) -> Result<()> {
+        let named = open_at(&self.directory, LEASE_NAME, false, false)?;
+        let before = named.metadata()?;
         ensure!(
             same_file(&self.file_metadata, &self.file.metadata()?)
-                && same_file(
-                    &self.file_metadata,
-                    &open_at(&self.directory, LEASE_NAME, false, false)?.metadata()?
-                ),
+                && same_file(&self.file_metadata, &before),
             "lease inode changed"
         );
         ensure!(
@@ -641,7 +640,7 @@ impl Lease {
             "lease directory changed"
         );
         ensure!(
-            read_record(&self.directory)? == self.bytes,
+            read_record(&self.directory, &named, &before)? == self.bytes,
             "lease bytes changed"
         );
         ensure!(
@@ -674,9 +673,9 @@ fn absent_record(path: &Path, directory: &File, identity: &Identity) -> Result<(
     current()
 }
 
-fn read_record(directory: &File) -> Result<Vec<u8>> {
-    let mut file = open_at(directory, LEASE_NAME, false, false)?;
-    let before = file.metadata()?;
+// Read the fresh descriptor whose identity was just checked. Reopen the
+// name after the read to detect replacement while the descriptor was held.
+fn read_record(directory: &File, file: &File, before: &Metadata) -> Result<Vec<u8>> {
     ensure!(
         before.is_file()
             && before.nlink() == 1
@@ -686,12 +685,12 @@ fn read_record(directory: &File) -> Result<Vec<u8>> {
             && before.len() <= RECORD_LIMIT,
         "lease file metadata refused"
     );
-    let mut bytes = Vec::new();
-    (&mut file).take(RECORD_LIMIT + 1).read_to_end(&mut bytes)?;
+    let mut bytes = Vec::with_capacity(before.len() as usize + 1);
+    file.take(before.len() + 1).read_to_end(&mut bytes)?;
     let after = file.metadata()?;
     ensure!(
         bytes.len() as u64 == before.len()
-            && same_file(&before, &after)
+            && same_file(before, &after)
             && same_file(
                 &after,
                 &open_at(directory, LEASE_NAME, false, false)?.metadata()?

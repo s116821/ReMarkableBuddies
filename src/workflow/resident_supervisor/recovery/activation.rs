@@ -1137,15 +1137,15 @@ impl Pending {
         ensure!(
             owner.unit() == BUDDY
                 && owner.mount_path == self.installation.profile.vendor().mount()
-                && owner.parent == ProcessIdentity::current()?,
+                && owner.parent.pid == std::process::id(),
             "lease caller mismatch"
         );
         let child = identity.map(|id| ProcessIdentity {
             pid: id.pid,
             start_ticks: id.start_ticks,
         });
-        // Both live processes belong to the same admitted group. Bracket its
-        // population check with fresh PID, namespace and membership checks.
+        // check_member reads the full process identity, including start ticks,
+        // on both sides of the population check for the caller and the child.
         owner.check_member(&owner.parent)?;
         let membership = child.as_ref().map(|p| owner.check_member(p)).transpose()?;
         let (buddy, stock, companion) = if let Some(vendor) = &self.vendor {
