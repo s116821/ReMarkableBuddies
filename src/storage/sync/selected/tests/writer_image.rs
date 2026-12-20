@@ -1701,7 +1701,7 @@ fn check_installed_selected_native_writer_save(
     inherited.sources = vec![capture.id];
     assert!(crate::conversation::receiving::original_handwriting(
         &inherited,
-        projection.current_records(),
+        &projection.inspect(draft.conversation)?,
     )
     .is_err());
     assert_eq!(snapshot()?.token, claimed, "preparation modified history");
