@@ -221,8 +221,8 @@ sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
 Use the OpenSDK revision pinned in [Cargo.toml](../Cargo.toml). Staging checks
 the candidate against the current Buddy revision and the archive against
 `QT_EDITOR_POLICY["sdk_bundle_sha256"]` in the [payload builder](../cicd/deploy/rm2-resident/build_payload.py).
-The editor distinguishes a submitted correction from a new draft. Corrections
-stay in the draft until submission and answer presentation are connected.
+Submit corrections as new messages in the composer. Editing a displayed
+question does not submit it or teach Buddy a handwriting example.
 The editor uses the QML library
 facade to look up the open document on 3.29. If the first observation fails, check
 the `Buddy editor refused` line in `stderr.log`. A `library-facade` refusal

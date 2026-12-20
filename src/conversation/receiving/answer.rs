@@ -223,9 +223,20 @@ pub(crate) fn followup_payload(
     request: &str,
     images: &super::images::Images,
 ) -> Result<String> {
+    // Use the actual origin, never the typed request that inherited the image.
+    let mut turns = super::model_history(history);
+    for (turn, entry) in history.iter().zip(&mut turns) {
+        if source_view
+            .resident_captures
+            .iter()
+            .any(|capture| capture.owns_reader_question(turn))
+        {
+            entry.input = Some("handwriting");
+        }
+    }
     let mut payload = serde_json::json!({
         "request":request,
-        "history":super::model_history(history),
+        "history":turns,
         "normalized_text":source_view.normalized_text,
         "archived_sources":source_view.archived_sources,
         "historical_images":images.associations,

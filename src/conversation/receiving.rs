@@ -36,6 +36,8 @@ pub(crate) struct ModelHistoryTurn<'a> {
     #[serde(serialize_with = "serialize_model_outcome")]
     outcome: &'a Outcome,
     text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input: Option<&'static str>,
     sources: &'a [Uuid],
     correction_of: Option<Uuid>,
     created_ms: u64,
@@ -65,6 +67,7 @@ pub(crate) fn model_history(turns: &[Turn]) -> Vec<ModelHistoryTurn<'_>> {
             mode: &turn.mode,
             outcome: &turn.outcome,
             text: turn.text.as_deref(),
+            input: None,
             sources: &turn.sources,
             correction_of: turn.correction_of,
             created_ms: turn.created_ms,

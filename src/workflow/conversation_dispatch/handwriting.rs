@@ -1,6 +1,6 @@
 //! Typed source receiving. The application owns shortcut activation and presentation.
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-pub(in crate::workflow) mod saved_question;
+pub(in crate::workflow) mod followup;
 use super::*;
 use crate::{
     conversation::{Record, TextScope},
@@ -185,11 +185,8 @@ fn confirmation_image(
         anyhow::bail!("original Reader page capture absent");
     };
     ensure!(
-        turn.mode == Mode::Reader
-            && turn.outcome == Outcome::Interpreted
-            && turn.sources.as_slice() == [image.source]
-            && capture.turn == turn.id
-            && capture.conversation == scope.conversation
+        capture.owns_reader_question(&turn)
+            && capture.id == image.source
             && capture.before.document == scope.source.document
             && capture.before.page != scope.source.page
             && capture.before.order.get((image.page - 1) as usize) == Some(&capture.before.page),

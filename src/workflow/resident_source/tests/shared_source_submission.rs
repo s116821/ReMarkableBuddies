@@ -6587,6 +6587,7 @@ fn check_ordinary_submissions(
                     after,
                     (QUESTION, Some(("Four.", "completed"))),
                     None,
+                    None,
                 )?;
                 drop(reopened);
                 std::fs::remove_dir_all(base)?;
@@ -6603,8 +6604,7 @@ fn check_ordinary_submissions(
                 let saved = scene.borrow();
                 let saved = saved.last().context("missing saved Reader exchange")?;
                 check_explicit_question_correction(&ledger, &config, opened, capture, saved)?;
-            }
-            if !cleanup_settled && !confirms_deletion_writes {
+            } else if !cleanup_settled && !confirms_deletion_writes {
                 super::installed_reader_memory::check_typed_reader_on_bound_page(
                     &ledger,
                     &config,
@@ -6880,11 +6880,10 @@ fn check_explicit_question_correction(
     saved: &str,
 ) -> Result<()> {
     use crate::workflow::conversation_dispatch::{
-        handwriting::{ConfirmIntent, ImagePart, ImageRef},
+        handwriting::{followup::confirmed_question, ConfirmIntent, ImagePart, ImageRef},
         RequestScope,
     };
     use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
-    use remarkable_open_sdk::{native_adapter::Reply, OperationId};
     let mut config = config.clone();
     config.handwriting.enabled = true;
     config.handwriting.profile = Some(ConversationId::new_v4());
@@ -6932,43 +6931,24 @@ fn check_explicit_question_correction(
         binding.root_revision(),
         crate::device::native_text::read(&bytes)?,
     )?;
-    let target = baseline.saved_question(ledger)?;
-    let (_, after) = baseline.draft_boundary()?;
-    let span = target.span();
-    let start = usize::from(span.start);
-    let end = usize::from(span.end);
-    assert_eq!(after.get(start..end), Some(QUESTION));
-    assert!(after
-        .get(..start)
-        .is_some_and(|prefix| prefix.ends_with("Q: ")));
+    assert!(capture.owns_reader_question(question));
     let operation = ConversationId::new_v4();
-    let submission = OperationId(
-        remarkable_open_sdk::Uuid::parse(&operation.to_string())
-            .context("invalid replacement operation fixture")?,
-    );
-    let corrected_text = "What does the calculation on this page mean?";
-    assert!(target
-        .submitted(Reply::DraftSubmitted {
-            draft: submission,
-            revision: 7,
-            text: corrected_text.into(),
-        })
-        .is_err());
-    assert!(target
-        .submitted(Reply::ReplacementSubmitted {
-            submission,
-            revision: 7,
-            text: QUESTION.into(),
-        })
-        .is_err());
-    let (scope, confirmation) = target.submitted(Reply::ReplacementSubmitted {
-        submission,
-        revision: 7,
-        text: corrected_text.into(),
-    })?;
+    let message = "Actually I meant that, not this.";
+    let submitted = baseline.retain_live(ledger, operation, message)?;
+    let mut inherited = submitted.turn().clone();
+    inherited.sources.push(capture.id);
+    assert!(!capture.owns_reader_question(&inherited));
+    let confirm =
+        |turn, old: &str, new: &str| confirmed_question(ledger, &submitted, &visit, turn, old, new);
+    assert!(confirm(submitted.turn().id, "this", "that").is_err());
+    assert!(confirm(question.id, "this", "unmentioned").is_err());
+    assert!(confirm(question.id, "this", "this").is_err());
+    assert!(confirm(question.id, "t", "that").is_err());
+    let (scope, confirmation) = confirm(question.id, "this", "that")?;
+    let corrected_text = "What's that?";
     assert_eq!(scope.conversation, conversation);
-    assert_eq!(scope.operation, operation);
-    assert!(scope.root.0.contains(&binding.root_revision()));
+    assert_ne!(scope.operation, operation);
+    assert_eq!(scope.root, submitted.heads().0);
     assert_eq!(scope.source, visit);
     assert_eq!(confirmation.corrected_text, corrected_text);
     let revision = |namespace, id| -> Result<ConversationId> {
@@ -7109,5 +7089,13 @@ fn check_explicit_question_correction(
             .len(),
         1
     );
-    Ok(())
+    super::installed_reader_memory::check_submitted_reader(
+        ledger,
+        &config,
+        submitted,
+        visit,
+        (QUESTION, Some(("Four.", "completed"))),
+        None,
+        Some(question.id),
+    )
 }

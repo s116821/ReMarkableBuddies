@@ -87,38 +87,6 @@ fn claim(
     saved: &StockTypedBaseline,
     opened: &Selection,
 ) -> Result<(OwnedSpan, PresentationReceipt)> {
-    let shown = presented(ledger, saved)?;
-    let span = TextSpan {
-        page: opened.facts.page(),
-        before: shown.receipt.page.content.header.clone(),
-        text: shown.question + &shown.answer,
-        after: shown.after,
-    };
-    Ok((
-        OwnedSpan {
-            conversation: shown.conversation,
-            span,
-            state: shown.receipt.page.clone(),
-        },
-        shown.receipt,
-    ))
-}
-
-pub(in crate::workflow) struct Presentation {
-    pub conversation: Uuid,
-    pub receipt: PresentationReceipt,
-    // The exact question block includes the optional source label.
-    pub question: String,
-    answer: String,
-    after: String,
-}
-
-// Undo and an explicit correction use the same verified presentation. Neither
-// finds a question by searching for text that might also occur in an answer.
-pub(in crate::workflow) fn presented(
-    ledger: &Ledger,
-    saved: &StockTypedBaseline,
-) -> Result<Presentation> {
     let observation = saved.observation();
     let binding = saved.current_native_binding(ledger)?;
     let conversation = binding.receipt().conversation;
@@ -164,7 +132,12 @@ pub(in crate::workflow) fn presented(
     let after = remainder
         .strip_prefix(&tail)
         .context("Latest answer changed")?;
-    let question = body[..body.len() - remainder.len()].to_owned();
+    let span = TextSpan {
+        page: opened.facts.page(),
+        before: header.clone(),
+        text: body[..body.len() - after.len()].to_owned(),
+        after: after.to_owned(),
+    };
     let state = PageState {
         owner,
         content: Content {
@@ -179,18 +152,19 @@ pub(in crate::workflow) fn presented(
             .clone()
             .context("Missing presentation revision")?,
     };
-    Ok(Presentation {
-        conversation,
-        receipt: PresentationReceipt {
+    Ok((
+        OwnedSpan {
+            conversation,
+            span,
+            state: state.clone(),
+        },
+        PresentationReceipt {
             operation: completion.native_operation,
             page: state,
             root_revision: view.root,
             binding_revision: view.binding,
         },
-        question,
-        answer: tail,
-        after: after.to_owned(),
-    })
+    ))
 }
 
 struct Page<'a> {
