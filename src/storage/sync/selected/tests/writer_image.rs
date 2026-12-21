@@ -2234,7 +2234,10 @@ fn check_installed_selected_first_page_using(
     replace_deleted: bool,
     native_submit: Option<NativeSubmitVisit>,
 ) -> Result<()> {
-    use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
+    use crate::{
+        conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection},
+        workflow::resident_source::tests::{bound_writer_fixture_in_session, BoundFixtureSession},
+    };
     use std::{cell::RefCell, rc::Rc};
 
     type ProgressEvents = Rc<RefCell<Vec<&'static str>>>;
@@ -2334,12 +2337,16 @@ fn check_installed_selected_first_page_using(
                     {
                         assert!(writes.is_empty());
                     } else {
-                        let question = if self.replacement { "16 / 2" } else { "24 / 6" };
+                        let (title, question) = if self.follow_up {
+                            ("", "double that")
+                        } else if self.replacement {
+                            ("ReMarkableBuddies\n\n", "16 / 2")
+                        } else {
+                            ("ReMarkableBuddies\n\n", "24 / 6")
+                        };
                         assert_eq!(
                             writes.as_slice(),
-                            [format!(
-                                "ReMarkableBuddies\n\nAbout: arithmetic\nQ: {question}\n"
-                            )]
+                            [format!("{title}About: arithmetic\nQ: {question}\n")]
                         );
                     }
                 }
@@ -2817,9 +2824,11 @@ fn check_installed_selected_first_page_using(
     let observed = std::rc::Rc::new(std::cell::Cell::new(None));
     let mut pages = vec![source];
     let mut original = None;
-    let visible = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let verify_second_save = timing.is_none() && native_submit.is_none();
+    let mut session = BoundFixtureSession::default();
     for follow_up in [false, true] {
+        let visible = Rc::new(RefCell::new(Vec::new()));
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
         let (mut policy, token) = ReaderPreferences::from_binding(
             store.clone(),
@@ -2841,37 +2850,54 @@ fn check_installed_selected_first_page_using(
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let progress_events = (!follow_up && timing.is_none() && native_submit.is_none())
             .then(|| Rc::new(RefCell::new(vec!["progress available"])));
-        let result = crate::workflow::bound_writer_fixture_using(
-            reader,
-            policy,
-            token,
-            document,
-            &pages,
-            (true, None),
-            (!follow_up).then(|| crate::workflow::FirstAnswerFixture {
-                writes: visible.clone(),
-                saved: Some(saved.clone()),
-                notice: None,
-                early_draft: matches!(native_submit, Some(NativeSubmitVisit::Current))
-                    .then_some("double that"),
-                depart_during_question: false,
-                progress_events: progress_events.clone(),
-            }),
-            |observation| ReaderModel {
-                observation,
-                calls: calls.clone(),
-                selected: observed.clone(),
-                follow_up,
-                replacement: false,
-                recognition_timing,
-                prior_outcome: Outcome::Completed,
-                first_question_output: (!follow_up).then(|| FirstQuestionOutput {
+        let output = crate::workflow::FirstAnswerFixture {
+            writes: visible.clone(),
+            saved: Some(saved.clone()),
+            notice: None,
+            early_draft: matches!(native_submit, Some(NativeSubmitVisit::Current))
+                .then_some("double that"),
+            depart_during_question: false,
+            progress_events: progress_events.clone(),
+        };
+        let model = |observation| ReaderModel {
+            observation,
+            calls: calls.clone(),
+            selected: observed.clone(),
+            follow_up,
+            replacement: false,
+            recognition_timing,
+            prior_outcome: Outcome::Completed,
+            first_question_output: (!follow_up || verify_second_save).then(|| {
+                FirstQuestionOutput {
                     writes: visible.clone(),
                     progress_events: progress_events.clone(),
-                }),
-                parts: Vec::new(),
-            },
-        );
+                }
+            }),
+            parts: Vec::new(),
+        };
+        let result = if verify_second_save {
+            bound_writer_fixture_in_session(
+                reader,
+                policy,
+                token,
+                document,
+                &pages,
+                output,
+                &mut session,
+                model,
+            )
+        } else {
+            crate::workflow::bound_writer_fixture_using(
+                reader,
+                policy,
+                token,
+                document,
+                &pages,
+                (true, None),
+                (!follow_up).then_some(output),
+                model,
+            )
+        };
         if let Some((timing, acquisition)) = recognition_timing {
             eprintln!(
                 "{timing:?}: request ended at {:?}, provider calls {}",
@@ -2929,7 +2955,10 @@ fn check_installed_selected_first_page_using(
                 "closed pending-label peer was reused"
             );
         }
-        if timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
+        if follow_up {
+            drop(std::mem::take(&mut session));
+        }
+        if follow_up || timing.is_some_and(FirstRecognitionTiming::leaves_foreground) {
             let paths = store.paths.clone();
             drop(store);
             store = Arc::new(Store::open(paths)?);
@@ -3029,6 +3058,46 @@ fn check_installed_selected_first_page_using(
             assert_eq!(user.exchange, answer.exchange);
             assert_eq!(user.text.as_deref(), Some("double that"));
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
+            assert_eq!(answer.outcome, Outcome::Completed);
+            let second = answer
+                .completion
+                .as_ref()
+                .context("second answer save absent")?;
+            assert_ne!(second.native_operation, completion.native_operation);
+            assert_eq!(second.observation.page, target);
+            assert_eq!(second.observation.document, document);
+            assert_eq!(second.observation.session, completion.observation.session);
+            assert_eq!(
+                visible.borrow().as_slice(),
+                ["About: arithmetic\nQ: double that\n", "\nA: 8\n"],
+            );
+            assert_eq!(
+                saved.borrow().as_slice(),
+                [concat!(
+                    "ReMarkableBuddies\n\n",
+                    "About: arithmetic\nQ: double that\n\nA: 8\n",
+                    "About: arithmetic\nQ: 24 / 6\n\nA: 4\n",
+                )],
+            );
+            let original = reopened_reader
+                .recover_original_intent(second.native_operation)?
+                .context("second original output intent absent")?;
+            assert_eq!(
+                original
+                    .receipt
+                    .admitted_intent
+                    .as_ref()
+                    .context("second output pins absent")?
+                    .turn,
+                answer.id,
+            );
+            assert!(records.iter().any(|record| matches!(
+                record,
+                Record::OutcomeFact(fact)
+                    if fact.turn == answer.id && fact.settlement.as_ref().is_some_and(|settlement|
+                        settlement.state == crate::conversation::IntentSettlementState::VerifiedSubmitted
+                        && settlement.original_receipt == original.receipt_reference)
+            )));
         } else {
             let [user, answer] = turns.as_slice() else {
                 panic!("expected first exchange");
@@ -3504,9 +3573,6 @@ fn check_installed_selected_first_page_using(
             }
             original = Some(binding.conversation);
             pages.push(target);
-            let paths = store.paths.clone();
-            drop(store);
-            store = Arc::new(Store::open(paths)?);
         }
     }
     let middle = Uuid::new_v4();

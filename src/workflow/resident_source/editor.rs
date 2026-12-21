@@ -91,7 +91,7 @@ impl std::fmt::Display for Submitted {
 impl std::error::Error for Submitted {}
 
 // Protocol v4 also covers older plugins without draft or ink commands.
-pub(super) fn matches_preview(identity: &RuntimeIdentity) -> bool {
+pub(in crate::workflow) fn matches_preview(identity: &RuntimeIdentity) -> bool {
     runtime_fingerprint(&identity.adapter_sha256)
         == include_str!("../../../cicd/deploy/rm2-resident/qt-editor-plugin.sha256").trim()
 }

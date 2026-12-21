@@ -1229,6 +1229,69 @@ impl NativeOutputBackend {
 
 impl ResidentOutputBackend for NativeOutputBackend {
     #[cfg(feature = "installed-resident-output")]
+    fn prepare_selected_reused_question(
+        &mut self,
+        runtime: &RuntimeIdentity,
+        target: &ReaderFacts,
+        binding: &crate::conversation::SelectedBindingCandidate,
+        reader: &crate::conversation::SelectedAdmission,
+    ) -> Result<Option<SelectedReusedRenderer>> {
+        use crate::workflow::{
+            orchestrator::stock_reader::StockTypedBaseline,
+            resident_source::SelectedFirstOutputTarget,
+        };
+        let OutputPin::Installed(pin) = self.pin.as_ref() else {
+            return Ok(None);
+        };
+        pin.current()?;
+        if self.runtime.as_ref() != Some(runtime)
+            || !pin.admits(runtime)
+            || !crate::workflow::resident_source::editor::matches_preview(runtime)
+            || self.pin.new_page_display().for_receipt(binding.receipt()) != DisplayFormat::Unified
+            || runtime_session(runtime) != binding.receipt().source.session
+        {
+            return Ok(None);
+        }
+        let opened = crate::device::stock_reader::Notebook::installed()?
+            .for_typed_reply()
+            .select_in(&format!("{}:{}", runtime.pid, runtime.start_ticks))?;
+        if &opened.facts != target {
+            return Ok(None);
+        }
+        let (live, scene) = saved_reader::draft_scene(runtime, target)?;
+        let Some((before, after)) = StockTypedBaseline::shared_handwritten_boundary(
+            reader,
+            binding,
+            &live,
+            &opened.order(),
+            &scene,
+        )?
+        else {
+            return Ok(None);
+        };
+        let admission = SelectedFirstOutputTarget::for_reused_native(
+            binding,
+            &opened,
+            &crate::storage::digest(&scene),
+            &live,
+        )?;
+        let watch = saved_reader::Watch::new(runtime, target, None, false)?;
+        watch.require_reused_scene(&live)?;
+        Ok(Some(SelectedReusedRenderer {
+            admission,
+            output: SelectedFirstRenderer {
+                renderer: Box::new(SharedInsertion {
+                    conversation: binding.receipt().conversation,
+                    page: target.page(),
+                    before,
+                    after,
+                }),
+                watch: Box::new(watch),
+            },
+        }))
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn prepare_selected_first_answer(
         &mut self,
         runtime: &RuntimeIdentity,
@@ -2088,6 +2151,56 @@ struct FirstNotebookScene {
     revision: String,
 }
 
+/// Both edits compare the full live text in the editor. No caret assumption
+/// or keyboard navigation can displace a draft or replace an older exchange.
+#[cfg(feature = "installed-resident-output")]
+struct SharedInsertion {
+    conversation: Uuid,
+    page: remarkable_open_sdk::PageKey,
+    before: String,
+    after: String,
+}
+
+#[cfg(feature = "installed-resident-output")]
+impl ResidentRenderer for SharedInsertion {
+    fn render(&mut self, text: &str, lease: &mut DevelopmentTargetLease<'_>) -> Result<()> {
+        lease.insert_shared(
+            self.conversation,
+            remarkable_open_sdk::native_adapter::TextInsertion {
+                page: self.page,
+                before: self.before.clone(),
+                after: self.after.clone(),
+                text: text.to_owned(),
+            },
+        )?;
+        self.before.push_str(text);
+        Ok(())
+    }
+
+    fn render_output(
+        &mut self,
+        text: ResidentOutputText<'_>,
+        lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<Option<String>> {
+        ensure!(
+            matches!(text, ResidentOutputText::ReaderQuestion { .. }),
+            "Expected a Reader question"
+        );
+        let prefix = unified_stock_reader_text(false, text, |_| true);
+        self.render(&prefix, lease)?;
+        Ok(Some(prefix))
+    }
+
+    fn render_reader_tail(
+        &mut self,
+        text: &str,
+        lease: &mut DevelopmentTargetLease<'_>,
+    ) -> Result<Option<String>> {
+        self.render(text, lease)?;
+        Ok(Some(text.to_owned()))
+    }
+}
+
 struct Renderer {
     keyboard: Rc<RefCell<Keyboard>>,
     pin: Rc<OutputPin>,
@@ -2513,6 +2626,16 @@ pub(in crate::workflow) mod saved_reader {
     }
 
     impl Watch {
+        pub(super) fn require_reused_scene(&self, live: &SourceObservation) -> Result<()> {
+            ensure!(
+                self.owner.visit == live.visit
+                    && self.baseline == live.content_revision
+                    && self.previous.is_some(),
+                "Shared Reader page changed before observation"
+            );
+            Ok(())
+        }
+
         pub(super) fn new(
             runtime: &RuntimeIdentity,
             target: &ReaderFacts,
@@ -2929,7 +3052,7 @@ pub(in crate::workflow) mod saved_reader {
                 .map(|_| ())
         }
 
-        fn confirm_writer_draft(
+        fn confirm_saved_prefix(
             &mut self,
             expected: &str,
             deadline: Instant,
@@ -2952,6 +3075,15 @@ pub(in crate::workflow) mod saved_reader {
         }
 
         fn observe_selected_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+            if self.previous.is_some() {
+                let Some(saved) = self.observe_submitted_reply(expected)? else {
+                    return Ok(None);
+                };
+                let opened = crate::device::stock_reader::Notebook::installed()?
+                    .for_typed_reply()
+                    .select_in(&self.owner.session)?;
+                return saved.on_reused_page(&opened).map(Some);
+            }
             ensure!(
                 self.first_notebook && self.previous.is_none(),
                 "Shared first answer requires a fresh notebook page"

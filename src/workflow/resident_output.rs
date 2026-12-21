@@ -55,6 +55,31 @@ pub struct ReaderReplySave {
     pub baseline: Option<crate::device::native_text::NativeText>,
 }
 
+#[cfg(feature = "installed-resident-output")]
+impl ReaderReplySave {
+    pub(in crate::workflow) fn on_reused_page(
+        mut self,
+        opened: &crate::device::stock_reader::Selection,
+    ) -> Result<Self> {
+        let saved = &mut self.observation;
+        ensure!(
+            saved.document == opened.document()
+                && saved.page == opened.page()
+                && saved.visit == opened.visit
+                && saved
+                    .session
+                    .split_once(':')
+                    .is_some_and(|(_, editor)| editor == opened.session),
+            "Shared Reader save no longer matches the open page"
+        );
+        saved.order_revision = Some(crate::storage::digest(&serde_json::to_vec(
+            &opened.order(),
+        )?));
+        saved.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
+        Ok(self)
+    }
+}
+
 /// A nonblocking saved-scene observation armed before typing.
 #[cfg(feature = "installed-resident-output")]
 pub trait ReaderSaveObservation {
@@ -117,8 +142,8 @@ pub trait ReaderSaveObservation {
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()>;
 
-    /// Confirm the full Writer draft and retain the exact scene when available.
-    fn confirm_writer_draft(
+    /// Confirm a staged Reader question or Writer draft and retain its exact scene.
+    fn confirm_saved_prefix(
         &mut self,
         expected: &str,
         deadline: Instant,
@@ -239,12 +264,30 @@ pub struct SelectedFirstRenderer {
 }
 
 #[cfg(feature = "installed-resident-output")]
+pub struct SelectedReusedRenderer {
+    pub(super) output: SelectedFirstRenderer,
+    pub(super) admission: super::resident_source::SelectedFirstOutputTarget,
+}
+
+#[cfg(feature = "installed-resident-output")]
 pub type ReplyKeyboard = std::rc::Rc<std::cell::RefCell<crate::device::keyboard::Keyboard>>;
 
 /// Trusted native adapter seam, analogous to DeviceBackend, not an authority
 /// minted by ReaderFacts. No production implementation is supplied here.
 /// Implementations must resolve page ownership through existing Ledger bindings.
 pub trait ResidentOutputBackend {
+    /// Inspect the previous delivered exchange before publishing the new question.
+    #[cfg(feature = "installed-resident-output")]
+    fn prepare_selected_reused_question(
+        &mut self,
+        _runtime: &RuntimeIdentity,
+        _target: &ReaderFacts,
+        _binding: &crate::conversation::SelectedBindingCandidate,
+        _reader: &crate::conversation::SelectedAdmission,
+    ) -> Result<Option<SelectedReusedRenderer>> {
+        Ok(None)
+    }
+
     /// A native reply runs under the observer that was opened with this
     /// keyboard present. Creating another input device invalidates that guard.
     #[cfg(feature = "installed-resident-output")]
