@@ -204,6 +204,9 @@ impl<'a> Question<'a> {
         self.output
             .write(workflow, target, input, &tail, Some(&self.revision))?;
         let expected = format!("{}{tail}", self.prefix);
+        if native.is_some() && pending.is_some() {
+            workflow.listen_for_typed_save(target.opened, &scope.previous, &expected);
+        }
         let end = scope
             .policy
             .deadline()
@@ -320,6 +323,7 @@ impl<'a> Question<'a> {
         self.output
             .write(workflow, target, input, tail, Some(&self.revision))?;
         let expected = format!("{}{tail}", self.prefix);
+        workflow.listen_for_typed_save(target.opened, &scope.previous, &expected);
         let end = scope
             .policy
             .deadline()

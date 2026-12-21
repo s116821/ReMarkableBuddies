@@ -34,6 +34,19 @@ enum Subscription {
     Ordinary,
 }
 
+impl Subscription {
+    fn confirm(&mut self, saved: Option<&StockTypedBaseline>) -> bool {
+        let Self::WaitingForSave(offered) = self else {
+            return false;
+        };
+        if saved.and_then(|page| page.subscription().ok()).as_ref() != Some(offered) {
+            return false;
+        }
+        *self = Self::VerifiedEarly;
+        true
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DraftInput {
     corner: Option<TriggerCorner>,
@@ -243,13 +256,17 @@ impl StockTypedBaseline {
     pub(super) fn subscription(&self) -> Result<DraftBinding> {
         let (before, after) = self.draft_boundary()?;
         let source = self.observation();
-        let key = |id: Uuid| NativeId::parse(&id.to_string()).context("Invalid editor page ID");
-        let page = PageKey {
-            document: key(source.document)?,
-            page: key(source.page)?,
-        };
+        let page = page_key(source.document, source.page)?;
         Ok(draft_binding(page, before, after))
     }
+}
+
+fn page_key(document: Uuid, page: Uuid) -> Result<PageKey> {
+    let key = |id: Uuid| NativeId::parse(&id.to_string()).context("Invalid editor page ID");
+    Ok(PageKey {
+        document: key(document)?,
+        page: key(page)?,
+    })
 }
 
 fn draft_binding(page: PageKey, before: String, after: String) -> DraftBinding {
@@ -260,6 +277,13 @@ fn draft_binding(page: PageKey, before: String, after: String) -> DraftBinding {
         before,
         after,
     }
+}
+
+fn exchange_binding(page: PageKey, previous: &str, exchange: &str) -> Option<DraftBinding> {
+    let (before, mut after) = StockTypedBaseline::composer_boundary(previous)?;
+    // Prepend the new exchange after the empty input line, ahead of history.
+    after.insert_str(1, exchange);
+    Some(draft_binding(page, before, after))
 }
 
 impl super::ReaderSave {
@@ -277,15 +301,10 @@ impl super::ReaderSave {
             return None;
         }
         let page = self.released_page.take()?;
-        let (before, after) = if let Some(previous) = self.watch.prior_transcript() {
-            let (before, mut after) = StockTypedBaseline::composer_boundary(&previous)?;
-            // The blank input line ends at the first newline in `after`.
-            // The renderer prepends the new exchange just below that line.
-            after.insert_str(1, &self.expected);
-            (before, after)
-        } else {
-            StockTypedBaseline::composer_boundary(&self.expected)?
-        };
+        if let Some(previous) = self.watch.prior_transcript() {
+            return exchange_binding(page, &previous, &self.expected);
+        }
+        let (before, after) = StockTypedBaseline::composer_boundary(&self.expected)?;
         Some(draft_binding(page, before, after))
     }
 }
@@ -416,21 +435,28 @@ impl ResidentSourceOwner {
     }
 
     pub(super) fn keep_early_subscription(&mut self) -> bool {
-        let Some(Subscription::WaitingForSave(offered)) = &self.editor.subscription else {
+        let Some(listener @ Subscription::WaitingForSave(_)) = self.editor.subscription.as_mut()
+        else {
             return false;
         };
-        let verified = self
-            .editor
-            .baseline
-            .as_ref()
-            .and_then(|b| b.subscription().ok());
-        if verified.as_ref() == Some(offered) {
-            self.editor.subscription = Some(Subscription::VerifiedEarly);
+        if listener.confirm(self.editor.baseline.as_ref()) {
             return true;
         }
         // Keep any freshly verified history and baseline for a normal wait.
         self.retire_subscription();
         false
+    }
+
+    fn finish_typed_listener(&mut self, next: Option<&StockTypedBaseline>) {
+        if !self
+            .editor
+            .subscription
+            .as_mut()
+            .is_some_and(|listener| listener.confirm(next))
+        {
+            // Also retire offers rejected before the previous draft cleared.
+            self.cancel_editor();
+        }
     }
 
     fn check_visit(
@@ -502,6 +528,18 @@ impl ResidentSourceOwner {
         }
     }
 
+    fn listen_while_saving(
+        &mut self,
+        health: &mut ServiceHealth,
+        binding: DraftBinding,
+    ) -> Result<()> {
+        self.editor.subscription = Some(Subscription::WaitingForSave(binding.clone()));
+        self.editor_session()?
+            .with_editor(health, true, |client, deadline, progress| {
+                client.start_wait_for_draft(operation(), binding, deadline, progress)
+            })
+    }
+
     fn poll_editor(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
         if self.editor.subscription.is_none() {
             let binding = if let Some(armed) = self.editor.baseline.as_ref() {
@@ -516,8 +554,8 @@ impl ResidentSourceOwner {
                 else {
                     return Ok(false);
                 };
-                self.editor.subscription = Some(Subscription::WaitingForSave(binding.clone()));
-                binding
+                self.listen_while_saving(health, binding)?;
+                return Ok(false);
             } else {
                 return Ok(false);
             };
@@ -712,6 +750,36 @@ impl ResidentSourceOwner {
 }
 
 impl Workflow {
+    /// The keys are released. Queue Return on this connection until the
+    /// saved reply provides the matching page, transcript and revision.
+    pub(in crate::workflow) fn listen_for_typed_save(
+        &mut self,
+        selected: &Selection,
+        previous: &crate::device::native_text::NativeText,
+        exchange: &str,
+    ) {
+        let (Some(owner), Some(health)) = (&mut self.resident_source, &mut self.service_health)
+        else {
+            return;
+        };
+        if !owner.editor.enabled()
+            || owner.editor.subscription.is_some()
+            || owner.editor.offer.is_some()
+        {
+            return;
+        }
+        let Ok(page) = page_key(selected.document(), selected.page()) else {
+            return;
+        };
+        let Some(binding) = exchange_binding(page, &previous.text(), exchange) else {
+            return;
+        };
+        if let Err(error) = owner.listen_while_saving(health, binding) {
+            owner.retire_subscription();
+            log::warn!("Submit will wait for the saved reply: {error:#}");
+        }
+    }
+
     pub(in crate::workflow) fn defer_shared_answer(&mut self, answer: revisit::SharedReturn) {
         if let Some(owner) = self.resident_source.as_mut() {
             // A service follows one selected document. A later generated
@@ -739,8 +807,12 @@ impl Workflow {
             .resident_source
             .as_mut()
             .context("Selected Reader ended")?;
-        // Also release a rejected offer that never reached the clear.
-        owner.cancel_editor();
+        let next = result
+            .as_ref()
+            .ok()
+            .filter(|reply| healthy && matches!(reply.delivery, Ok(TypedReplyDelivery::Confirmed)))
+            .and_then(|reply| reply.next.as_ref());
+        owner.finish_typed_listener(next);
         let reply = result?;
         if healthy && matches!(reply.delivery?, TypedReplyDelivery::Confirmed) {
             owner.editor.arm_selected(conversation, reply.next);
@@ -850,12 +922,34 @@ impl Workflow {
     ) -> Result<()> {
         let healthy = !self.runtime_failed();
         let editor = self.resident_source.as_mut().and_then(|owner| {
-            // Dropping the peer also cancels offers rejected before retention.
-            owner.cancel_editor();
+            let next = reply
+                .as_ref()
+                .ok()
+                .filter(|_| healthy)
+                .and_then(|r| r.next.as_ref());
+            owner.finish_typed_listener(next);
             healthy.then_some(&mut owner.editor)
         });
         reply?.finish(editor)
     }
+}
+
+#[cfg(test)]
+pub(in crate::workflow) fn check_typed_listener(
+    previous: &str,
+    exchange: &str,
+    saved: &StockTypedBaseline,
+) -> Result<()> {
+    let expected = saved.subscription()?;
+    let offered = exchange_binding(expected.page, previous, exchange)
+        .context("Missing early Submit boundary")?;
+    let mut changed = offered.clone();
+    changed.after.push('!');
+    assert!(!Subscription::WaitingForSave(changed).confirm(Some(saved)));
+    let mut listener = Subscription::WaitingForSave(offered);
+    assert!(listener.confirm(Some(saved)));
+    assert!(matches!(listener, Subscription::VerifiedEarly));
+    Ok(())
 }
 
 #[cfg(test)]
