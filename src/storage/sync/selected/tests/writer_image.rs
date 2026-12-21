@@ -1413,17 +1413,13 @@ fn check_installed_selected_writer_first_draft(
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-fn claim_reused_scene(
-    reader: &SelectedAdmission,
-    policy: &ReaderPreferences,
+fn reused_editor(
     binding: &crate::conversation::SelectedBindingCandidate,
-    followup: &crate::conversation::selected_reviewed_save::SelectedSubmittedReader,
     visit: &crate::conversation::SourceObservation,
 ) -> Result<(
-    crate::storage::selection::SelectionToken,
+    crate::workflow::resident_source::SelectedFirstOutputTarget,
     crate::device::stock_reader::Selection,
 )> {
-    use crate::conversation::selected_reader_output::reader_scene_operation;
     use crate::workflow::resident_source::SelectedFirstOutputTarget;
     use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as PageUuid};
 
@@ -1462,6 +1458,22 @@ fn claim_reused_scene(
             .context("cleared scene absent")?,
         visit,
     )?;
+    Ok((proof, opened))
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn claim_reused_scene(
+    reader: &SelectedAdmission,
+    policy: &ReaderPreferences,
+    binding: &crate::conversation::SelectedBindingCandidate,
+    followup: &crate::conversation::selected_reviewed_save::SelectedSubmittedReader,
+    visit: &crate::conversation::SourceObservation,
+) -> Result<(
+    crate::storage::selection::SelectionToken,
+    crate::device::stock_reader::Selection,
+)> {
+    use crate::conversation::selected_reader_output::reader_scene_operation;
+    let (proof, opened) = reused_editor(binding, visit)?;
     let operation = reader_scene_operation(binding, followup.user_ref(), &proof);
     let [catalog, preference] = policy.gates();
     let claimed = SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
@@ -2075,12 +2087,48 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
     let submitted = crate::workflow::SharedStockReader::check_shared_blank_return(
         &reader, &policy, &binding, &live, &heading,
     )?;
-    let request = submitted.context(&reader, &policy, &binding)?;
-    assert_eq!(request.context.request(), submitted.user());
+    let (proof, opened) = reused_editor(&binding, &live)?;
+    let (editor, request, claimed) = crate::workflow::SharedStockReader::claimed_editor_question(
+        &reader, policy, *binding, submitted, &proof,
+    )?;
+    assert_eq!(request.context.request(), editor.user());
     assert!(request.context.history().is_empty());
     assert!(request.context.handwritten.is_empty());
     assert!(request.source.resident_captures.is_empty());
     assert!(request.images.attachments.is_empty());
+    editor.check_blank_answer(
+        &claimed,
+        &request,
+        &opened,
+        &live,
+        &fixture.storage.0.join("blank-answer"),
+    )?;
+
+    let saved = store
+        .selected_snapshot(scope, MAX_ITEMS)?
+        .context("Missing first answer")?;
+    let records = SelectedDomainProjection::from_snapshot(&saved)?.inspect(attempt.conversation)?;
+    let turns: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect();
+    let [question, answer] = turns.as_slice() else {
+        anyhow::bail!("Expected one typed question and one answer");
+    };
+    assert_eq!(*question, editor.user());
+    assert_eq!(answer.exchange, question.exchange);
+    assert_eq!(answer.outcome, crate::conversation::Outcome::Completed);
+    assert_eq!(answer.text.as_deref(), Some("4"));
+    let shown = &answer
+        .completion
+        .as_ref()
+        .context("Missing first save")?
+        .observation;
+    assert_eq!((shown.document, shown.page), (*document, live.page));
+    assert_eq!(attempts(store)?.len(), 1);
     Ok(())
 }
 
