@@ -959,17 +959,23 @@ impl Session {
         // Use the same bounded exchange as other resident reads. No lease or
         // operation deadline spans the time the user spends typing.
         let deadline = Instant::now() + Duration::from_secs(10);
-        let mut check = |step| match step {
-            ConnectionCheck::Session => {
-                pending.session_current(&identity, health, &mut || Ok(()), deadline)
-            }
-            ConnectionCheck::Poll => {
+        let _timing = crate::measurement::Span::new("resident.editor_exchange");
+        let mut check = |step| {
+            check_deadline(deadline)?;
+            pending.installation.require_selected_profile()?;
+            match step {
+                // Use the same independent service samples as page reads. Each
+                // editor check still brackets ownership with two fresh batches.
+                ConnectionCheck::Session => {
+                    pending.source_boundary(Some(&identity), health, deadline, &mut || {
+                        pending.installation.require_selected_profile()
+                    })?;
+                    pending.installation.require_selected_profile()?;
+                }
                 // Socket progress must not recursively query the service manager.
-                check_deadline(deadline)?;
-                pending.installation.require_selected_profile()?;
-                pending.pulse(Some(&identity), health)?;
-                check_deadline(deadline)
+                ConnectionCheck::Poll => pending.pulse(Some(&identity), health)?,
             }
+            check_deadline(deadline)
         };
         check(ConnectionCheck::Session)?;
         if start {

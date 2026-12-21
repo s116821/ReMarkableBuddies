@@ -65,7 +65,12 @@ impl ReadOnlyAdmission for Admission {
         for _ in 0..2 {
             let mut local = 0;
             let batch = ServiceBatch::fixture_observe(
-                &["xochitl.service", "rm-sync.service"],
+                &[
+                    "reader-buddy.service",
+                    "reader-buddy-stock-recovery.service",
+                    "xochitl.service",
+                    "rm-sync.service",
+                ],
                 deadline,
                 self.polls,
                 &mut local,
@@ -80,6 +85,45 @@ impl ReadOnlyAdmission for Admission {
         Ok(())
     }
 }
+
+#[test]
+fn editor_exchange_refuses_changed_session_without_replaying_the_action() {
+    let fixture = Fixture::new();
+    let mut runtime = fixture.start("ready", Duration::from_secs(5)).unwrap();
+    for fail_at in [1, 2] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut admission = Admission {
+            polls: 1,
+            commands: 0,
+            pulses: 0,
+            boundaries: 0,
+        };
+        let mut actions = 0;
+        let result = runtime.with_connection_checks(
+            deadline,
+            &mut |step| {
+                ensure!(
+                    matches!(step, ConnectionCheck::Session),
+                    "expected full edit check"
+                );
+                admission.boundary(deadline)?;
+                ensure!(admission.boundaries != fail_at, "editor session changed");
+                Ok(())
+            },
+            ConnectionCheck::Session,
+            |_, _| {
+                actions += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "editor session changed");
+        assert_eq!(admission.commands, 2 * fail_at);
+        assert_eq!(actions, fail_at - 1);
+    }
+    let report = runtime.shutdown(Instant::now() + Duration::from_secs(1));
+    assert!(report.reaped && report.error.is_none(), "{report:?}");
+}
+
 #[test]
 #[ignore = "requires root for the fixed vendor process contract"]
 fn actual_owned_pair_broker_and_pid1_command_counts_are_independent_of_poll_count() {
