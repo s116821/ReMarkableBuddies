@@ -112,7 +112,7 @@ pub(in crate::workflow) fn matches_preview(identity: &RuntimeIdentity) -> bool {
 impl DraftInput {
     #[cfg(test)]
     pub(super) fn enable_history_fixture(&mut self, offered: DraftBinding) {
-        self.enable_notice_fixture();
+        self.enable_shortcut_fixture();
         self.history_supported = true;
         self.subscription = Some(Subscription::WaitingForSave(offered));
     }
@@ -129,12 +129,12 @@ impl DraftInput {
     }
 
     #[cfg(test)]
-    pub(super) fn enable_notice_fixture(&mut self) {
+    pub(super) fn enable_shortcut_fixture(&mut self) {
         self.corner = Some(TriggerCorner::LowerRight);
     }
 
     #[cfg(test)]
-    pub(super) fn blank_fixture(&self) -> Option<SourceObservation> {
+    pub(super) fn selected_input_fixture(&self) -> Option<SourceObservation> {
         self.selected?;
         let armed = self.baseline.as_ref()?;
         armed
@@ -434,17 +434,16 @@ impl ResidentSourceOwner {
         self.editor.selected = None;
     }
 
-    pub(super) fn keep_early_subscription(&mut self) -> bool {
-        let Some(listener @ Subscription::WaitingForSave(_)) = self.editor.subscription.as_mut()
-        else {
-            return false;
-        };
-        if listener.confirm(self.editor.baseline.as_ref()) {
-            return true;
+    pub(super) fn prioritize_saved_composer(&mut self) -> bool {
+        if let Some(listener @ Subscription::WaitingForSave(_)) = self.editor.subscription.as_mut()
+        {
+            if listener.confirm(self.editor.baseline.as_ref()) {
+                return true;
+            }
+            // Retire the stale offer but keep the new baseline for a normal wait.
+            self.retire_subscription();
         }
-        // Keep any freshly verified history and baseline for a normal wait.
-        self.retire_subscription();
-        false
+        self.editor.enabled() && self.editor.baseline.is_some()
     }
 
     fn finish_typed_listener(&mut self, next: Option<&StockTypedBaseline>) {

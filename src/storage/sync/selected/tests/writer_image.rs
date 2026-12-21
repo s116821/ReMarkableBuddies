@@ -2953,8 +2953,15 @@ fn check_installed_selected_first_page_using(
             (timing, policy.acquisition_deadline())
         });
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let progress_events = (!follow_up && timing.is_none() && native_submit.is_none())
-            .then(|| Rc::new(RefCell::new(vec!["progress available", "ink available"])));
+        let submit_after_save = matches!(native_submit, Some(NativeSubmitVisit::Reopened));
+        let progress_events =
+            (!follow_up && (verify_second_save || submit_after_save)).then(|| {
+                let mut events = vec!["progress available", "ink available"];
+                if submit_after_save {
+                    events.push("submit available");
+                }
+                Rc::new(RefCell::new(events))
+            });
         let output = crate::workflow::FirstAnswerFixture {
             writes: visible.clone(),
             saved: Some(saved.clone()),
@@ -3055,7 +3062,7 @@ fn check_installed_selected_first_page_using(
                 .context("answer progress was not offered")?;
             let after = &events[pending + 1..];
             assert!(!after.contains(&"progress requested"));
-            assert!(after.contains(&"ink inspected"));
+            assert_eq!(after.contains(&"ink inspected"), !submit_after_save);
             assert!(
                 after.contains(&"reconnect"),
                 "closed pending-label peer was reused"
