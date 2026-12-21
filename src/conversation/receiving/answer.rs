@@ -313,30 +313,39 @@ fn parse_followup(
     route_composer: bool,
     reader_enabled: bool,
 ) -> Result<FollowupAnswer> {
-    // Only the composer can interpret a routing control. An ordinary answer
-    // (including a number or set in braces) is already the text to show.
+    // Reserve only a top-level kind for routing. Don't activate a command
+    // quoted in a code block, or mistake a nested example for a command.
+    ensure!(response.len() <= 96 * 1024, AnswerRefusal::InvalidOutput);
+    let text = response.trim();
+    let fenced = text
+        .strip_prefix("```")
+        .and_then(|block| block.split_once('\n'));
+    let body = fenced.map_or(text, |(_, body)| body.trim_end_matches("```").trim());
     if route_composer
-        && (!reader_enabled
-            || (response.trim_start().starts_with('{') && response.contains(r#""kind""#)))
+        && body
+            .strip_prefix('{')
+            .is_some_and(|rest| rest.trim_start().starts_with('"'))
     {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Route<'a> {
-            kind: &'a str,
+        let object = strict_json(body.as_bytes()).context(AnswerRefusal::InvalidOutput)?;
+        if let Some(kind) = object.get("kind") {
+            ensure!(
+                fenced.is_none() && object.as_object().is_some_and(|fields| fields.len() == 1),
+                AnswerRefusal::InvalidOutput
+            );
+            return Ok(match kind.as_str() {
+                Some("conversation-draft") => FollowupAnswer::ConversationDraft,
+                Some("conversation-refinement") => FollowupAnswer::ConversationRefinement,
+                Some("marked-draft") => FollowupAnswer::MarkedDraft,
+                Some("reader-request") if !reader_enabled => FollowupAnswer::ReaderRequest,
+                _ => return Err(AnswerRefusal::InvalidOutput.into()),
+            });
         }
-        ensure!(response.len() <= 96 * 1024, AnswerRefusal::InvalidOutput);
-        let route: Route<'_> =
-            serde_json::from_str(&response).context(AnswerRefusal::InvalidOutput)?;
-        return Ok(match route.kind {
-            "conversation-draft" => FollowupAnswer::ConversationDraft,
-            "conversation-refinement" => FollowupAnswer::ConversationRefinement,
-            "marked-draft" => FollowupAnswer::MarkedDraft,
-            "reader-request" if !reader_enabled => FollowupAnswer::ReaderRequest,
-            _ => return Err(AnswerRefusal::InvalidOutput.into()),
-        });
     }
     ensure!(
-        !response.trim().is_empty() && response.len() <= 16 * 1024 && !response.contains('\0'),
+        reader_enabled
+            && !text.is_empty()
+            && response.len() <= 16 * 1024
+            && !response.contains('\0'),
         AnswerRefusal::InvalidOutput
     );
     Ok(FollowupAnswer::ReaderAnswer { text: response })
@@ -1089,7 +1098,16 @@ mod guarded_tests {
 
     #[test]
     fn typed_reader_keeps_plain_replies_separate_from_composer_controls() {
-        for text in ["8", "{2, 4, 8}", "Which one?"] {
+        assert!(matches!(
+            parse_followup(r#"{"k\u0069nd":"conversation-draft"}"#.into(), true, true),
+            Ok(FollowupAnswer::ConversationDraft)
+        ));
+        for text in [
+            "8",
+            "{2, 4, 8}",
+            "Which one?",
+            r#"{"sample":{"kind":"word"}}"#,
+        ] {
             assert!(
                 matches!(parse_followup(text.into(), true, true), Ok(FollowupAnswer::ReaderAnswer { text: answer }) if answer == text)
             );
@@ -1100,6 +1118,7 @@ mod guarded_tests {
             r#"{"kind":"conversation-refinement""#,
             r#"{"kind":"reader-request"}"#,
             r#"{"kind":"export"}"#,
+            "```json\n{\"kind\":\"marked-draft\"}\n```",
             " ",
         ] {
             assert!(parse_followup(invalid.into(), true, true).is_err());
