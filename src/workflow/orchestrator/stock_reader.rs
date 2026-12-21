@@ -3766,9 +3766,14 @@ ANSWER: Deferred"#;
             bytes.extend_from_slice(payload);
             bytes
         }
-        let length = u8::try_from(text.len()).unwrap();
-        assert!(length < 128);
-        let mut string = vec![length, 1];
+        // RMv6 prefixes UTF-8 text with a variable-length byte count.
+        let mut length = text.len();
+        let mut string = Vec::new();
+        while length >= 128 {
+            string.push((length as u8 & 0x7f) | 0x80);
+            length >>= 7;
+        }
+        string.extend([length as u8, 1]);
         string.extend_from_slice(text.as_bytes());
         let mut item = vec![0x2f, 1, 1, 0x3f, 0, 0, 0x4f, 0, 0, 0x54, 0, 0, 0, 0];
         item.extend(field(0x6c, &string));
