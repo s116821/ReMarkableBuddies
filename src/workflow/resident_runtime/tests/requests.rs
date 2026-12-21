@@ -509,7 +509,7 @@ impl ReadOnlyAdmission for ReadOnlyProbe {
     fn boundary(&mut self, deadline: Instant) -> Result<()> {
         self.boundaries += 1;
         self.pulse(deadline)?;
-        if self.fail == "policy" {
+        if self.fail == "policy" || (self.received && self.fail == "reply-policy") {
             return Err(resident_request::authority_error(anyhow::anyhow!(
                 "changed loaded policy"
             )));
@@ -551,6 +551,7 @@ fn closed_read_only_actual_peer_has_fixed_boundaries_and_preserves_api_retention
     for fault in [
         "none",
         "policy",
+        "reply-policy",
         "cancel",
         "entry-expiry",
         "closing",
@@ -581,7 +582,7 @@ fn closed_read_only_actual_peer_has_fixed_boundaries_and_preserves_api_retention
         match fault {
             "none" => {
                 assert!(matches!(result.unwrap(), Reply::Observed(_)));
-                assert_eq!(guard.boundaries, 3);
+                assert_eq!(guard.boundaries, 2);
                 assert_eq!(guard.closing, [(true, true)]);
             }
             "entry-expiry" => {
@@ -591,7 +592,13 @@ fn closed_read_only_actual_peer_has_fixed_boundaries_and_preserves_api_retention
             "closing" => {
                 assert!(result.is_err());
                 assert_eq!(guard.closing, [(true, false)]);
+                assert_eq!(guard.boundaries, 1);
+            }
+            "reply-policy" => {
+                let failure = resident_request::finish(&mut runtime, result).unwrap_err();
+                assert_eq!(failure.kind, resident_request::FailureKind::Integrity);
                 assert_eq!(guard.boundaries, 2);
+                assert_eq!(guard.closing, [(true, true)]);
             }
             "missing" => {
                 assert!(result.is_err());
@@ -647,6 +654,7 @@ fn read_only_actual_peer_poll_growth_never_multiplies_full_admission() {
         let Reply::Observed(facts) = first else {
             panic!("wrong response")
         };
+        assert_eq!(guard.boundaries, 2);
         runtime
             .request_read_only(
                 OperationId(nonce()),
@@ -655,7 +663,7 @@ fn read_only_actual_peer_poll_growth_never_multiplies_full_admission() {
                 &mut guard,
             )
             .unwrap();
-        assert_eq!(guard.boundaries, 6);
+        assert_eq!(guard.boundaries, 4);
         assert!(guard.pulses >= inflate * 6);
         assert_eq!(guard.closing, [(true, true), (true, true)]);
         assert!(resident_client::attempts(&runtime.store)
