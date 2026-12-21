@@ -2648,6 +2648,7 @@ pub(in crate::workflow) mod saved_reader {
         Exact(&'a str),
         // After the final key release the next edit can share the answer save.
         SubmittedReply(&'a str),
+        FirstSharedReply(&'a str),
     }
 
     #[derive(Debug)]
@@ -2689,7 +2690,7 @@ pub(in crate::workflow) mod saved_reader {
         };
         let expected = match expected {
             SavedText::Exact(text) => text,
-            SavedText::SubmittedReply(text) => {
+            SavedText::SubmittedReply(text) | SavedText::FirstSharedReply(text) => {
                 let complete = previous.map_or(0, scene_characters) + text.chars().count();
                 TopInsertion::Draft.project(&mut saved, complete)?;
                 text
@@ -2935,7 +2936,7 @@ pub(in crate::workflow) mod saved_reader {
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> Result<Option<ReaderReplySave>> {
             let (revision, page) = self.confirm_exact_scene(expected, deadline, progress)?;
-            self.saved_reply(revision, page, false).map(Some)
+            self.saved_reply(revision, page, None).map(Some)
         }
 
         fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
@@ -2951,7 +2952,14 @@ pub(in crate::workflow) mod saved_reader {
         }
 
         fn observe_selected_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
-            self.read_saved(SavedText::Exact(expected), SaveScope::CurrentVisit)
+            ensure!(
+                self.first_notebook && self.previous.is_none(),
+                "Shared first answer requires a fresh notebook page"
+            );
+            self.read_saved(
+                SavedText::FirstSharedReply(expected),
+                SaveScope::CurrentVisit,
+            )
         }
 
         fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
@@ -3003,7 +3011,15 @@ pub(in crate::workflow) mod saved_reader {
             if !self.scene.ready()? {
                 return Ok(None);
             }
-            let submitted = matches!(expected, SavedText::SubmittedReply(_));
+            let procedure = match expected {
+                SavedText::Exact(_) => None,
+                SavedText::SubmittedReply(_) => {
+                    Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
+                }
+                SavedText::FirstSharedReply(_) => {
+                    Some(crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK)
+                }
+            };
             let readback = self.read_scene(expected, scope);
             if !self.scene.stable()? {
                 return Ok(None);
@@ -3013,17 +3029,17 @@ pub(in crate::workflow) mod saved_reader {
                 Ok(None) => return Ok(None),
                 // A partial reply and an early draft cannot be split yet.
                 // Only a new save event can advance this observation.
-                Err(error) if submitted && error.is::<InexactSave>() => return Ok(None),
+                Err(error) if procedure.is_some() && error.is::<InexactSave>() => return Ok(None),
                 Err(error) => return Err(error),
             };
-            self.saved_reply(revision, page, submitted).map(Some)
+            self.saved_reply(revision, page, procedure).map(Some)
         }
 
         fn saved_reply(
             &self,
             revision: String,
             page: NativeText,
-            submitted: bool,
+            procedure: Option<&str>,
         ) -> Result<ReaderReplySave> {
             let observation = SourceObservation {
                 document: self.owner.document.parse()?,
@@ -3033,8 +3049,8 @@ pub(in crate::workflow) mod saved_reader {
                 content_revision: Some(revision),
                 order_revision: None,
                 capability_revision: hex(&self.runtime.profile_sha256),
-                evidence_procedure: if submitted {
-                    crate::conversation::INSTALLED_SUBMITTED_READBACK
+                evidence_procedure: if let Some(procedure) = procedure {
+                    procedure
                 } else if self.previous.is_some() {
                     "installed-quiet-reused-scene-exact-readback-v1"
                 } else {

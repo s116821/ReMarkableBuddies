@@ -251,7 +251,9 @@ impl super::ReaderSave {
             self.pending,
             Some(
                 super::ReaderSavePending::Ordinary(_)
-                    | super::ReaderSavePending::Selected(super::SelectedSave::Blank { .. })
+                    | super::ReaderSavePending::Selected(
+                        super::SelectedSave::Blank { .. } | super::SelectedSave::Answer(_)
+                    )
             )
         ) {
             return None;
@@ -271,6 +273,57 @@ impl super::ReaderSave {
 }
 
 impl ResidentSourceOwner {
+    #[cfg(test)]
+    pub(super) fn check_shared_first_draft(
+        &mut self,
+        health: &mut ServiceHealth,
+        draft: &str,
+        mut save: impl FnMut(String),
+    ) -> Result<()> {
+        use crate::workflow::orchestrator::stock_reader::staged_question_scene;
+
+        assert!(self.editor.selected.is_none() && self.selected_editor_ready());
+        let pending = self.reader_save.as_mut().context("Missing first answer")?;
+        let offered = pending.early_subscription().context("No early listener")?;
+        assert!(pending.early_subscription().is_none());
+        assert_eq!(
+            format!("{}{}", offered.before, offered.after),
+            pending.expected
+        );
+        let text = format!("{}{draft}{}", offered.before, offered.after);
+        self.editor.subscription = Some(Subscription::WaitingForSave(offered));
+        for wrong in [
+            text.trim_end().trim_end_matches('4').to_owned(),
+            text.replace("A: 4", "A: 9"),
+        ] {
+            assert_ne!(wrong, text);
+            save(wrong);
+            self.progress_idle(health)?;
+            assert!(self.reader_save.is_some() && self.editor.baseline.is_none());
+        }
+        save(text.clone());
+        self.progress_idle(health)?;
+        assert!(matches!(
+            self.editor.subscription,
+            Some(Subscription::VerifiedEarly)
+        ));
+        let scene = staged_question_scene(&text);
+        let (observed, recovered) = self
+            .editor
+            .baseline
+            .take()
+            .context("No shared input line")?
+            .saved_draft(&scene)?
+            .context("First draft lost")?;
+        assert!(self.editor.selected.is_some());
+        assert_eq!(
+            observed.content_revision,
+            Some(crate::storage::digest(&scene))
+        );
+        assert_eq!(recovered, draft);
+        Ok(())
+    }
+
     pub(in crate::workflow) fn handle_exchange_history(
         &mut self,
         health: &mut ServiceHealth,
@@ -599,6 +652,15 @@ impl ResidentSourceOwner {
         self.editor.recheck_visit();
     }
 
+    fn selected_editor_ready(&self) -> bool {
+        self.editor.selected.is_some()
+            || (self.editor.enabled()
+                && self
+                    .reader_save
+                    .as_ref()
+                    .is_some_and(|save| save.released_page.is_some()))
+    }
+
     pub(in crate::workflow) fn check_selected_editor(
         &mut self,
         health: &mut ServiceHealth,
@@ -612,9 +674,7 @@ impl ResidentSourceOwner {
         }) {
             self.check_visit(health, true, Some(reader));
         }
-        if (self.editor.selected.is_some() || self.shared_heading_pending())
-            && self.editor_submitted(health, DraftWait::Idle)?
-        {
+        if self.selected_editor_ready() && self.editor_submitted(health, DraftWait::Idle)? {
             return Err(Submitted.into());
         }
         Ok(())

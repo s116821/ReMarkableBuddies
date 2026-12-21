@@ -509,13 +509,6 @@ enum ReaderSavePending {
 }
 
 #[cfg(feature = "installed-resident-output")]
-impl ReaderSavePending {
-    fn accepts_followup_input(&self) -> bool {
-        !matches!(self, Self::Selected(SelectedSave::Answer(_)))
-    }
-}
-
-#[cfg(feature = "installed-resident-output")]
 pub(super) enum SelectedSave {
     Answer(Box<crate::conversation::selected_reader_output::Pending>),
     Blank {
@@ -1090,14 +1083,7 @@ impl ResidentSourceOwner {
         {
             // The next release can arrive before the idle loop sees the save.
             // Drain a ready reply once, without waiting or writing more keys.
-            if self
-                .reader_save
-                .as_ref()
-                .and_then(|s| s.pending.as_ref())
-                .is_some_and(ReaderSavePending::accepts_followup_input)
-            {
-                self.check_reader_save(None);
-            }
+            self.check_reader_save(None);
             self.reader_save = None;
             self.cancel_editor();
         }
@@ -1270,35 +1256,29 @@ impl ResidentSourceOwner {
             .context("Reader save pending acknowledgment absent")?;
         // A draft or navigation can flush a notice after the final key.
         // Keep input loss fatal even when the original page verifies exactly.
-        let (reply, listen_here) = if pending.accepts_followup_input() {
+        input.poll()?;
+        let observed = match pending {
+            ReaderSavePending::Notice(_)
+            | ReaderSavePending::Selected(
+                SelectedSave::Notice { .. } | SelectedSave::Blank { .. },
+            ) => save.watch.observe_notice(&save.expected)?,
+            ReaderSavePending::Selected(SelectedSave::Answer(_)) => save
+                .watch
+                .observe_selected_reply(&save.expected)?
+                .map(|reply| (reply, true)),
+            _ => save
+                .watch
+                .observe_submitted_reply(&save.expected)?
+                .map(|reply| (reply, true)),
+        };
+        let Some((reply, listen_here)) = observed else {
+            return Ok(false);
+        };
+        if reply.baseline.is_some() {
             input.poll()?;
-            let observed = match pending {
-                ReaderSavePending::Notice(_)
-                | ReaderSavePending::Selected(
-                    SelectedSave::Notice { .. } | SelectedSave::Blank { .. },
-                ) => save.watch.observe_notice(&save.expected)?,
-                _ => save
-                    .watch
-                    .observe_submitted_reply(&save.expected)?
-                    .map(|reply| (reply, true)),
-            };
-            let Some((reply, here)) = observed else {
-                return Ok(false);
-            };
-            if reply.baseline.is_some() {
-                input.poll()?;
-            } else {
-                input.require_quiet()?;
-            }
-            (reply, here)
         } else {
             input.require_quiet()?;
-            let Some(reply) = save.watch.observe_selected_reply(&save.expected)? else {
-                return Ok(false);
-            };
-            input.require_quiet()?;
-            (reply, true)
-        };
+        }
         let (observation, baseline) = (reply.observation, reply.baseline);
         ensure!(
             observation.session == save.render_session
@@ -1868,12 +1848,7 @@ impl ResidentSourceOwner {
         let edited_after_reply = !self.canceled
             && result
                 .as_ref()
-                .is_err_and(|e| e.is::<ForegroundInterrupted>())
-            && self
-                .reader_save
-                .as_ref()
-                .and_then(|s| s.pending.as_ref())
-                .is_some_and(ReaderSavePending::accepts_followup_input);
+                .is_err_and(|e| e.is::<ForegroundInterrupted>());
         #[cfg(feature = "installed-resident-output")]
         if let Some(save) = &mut self.reader_save {
             if (result.is_ok() || edited_after_reply) && save.pending.is_some() {
@@ -3879,6 +3854,7 @@ impl ResidentSourceOwner {
         let blank_heading = self.blank_start_requested()
             && prefix.is_none()
             && matches!(text, ResidentOutputText::Plain(""));
+        let first_answer = matches!(text, ResidentOutputText::Reader { .. });
         let staged_question = match text {
             ResidentOutputText::ReaderQuestion { question, .. } => Some(question),
             _ => None,
@@ -3946,7 +3922,7 @@ impl ResidentSourceOwner {
             before_input: Some(&mut before_input),
             observe_after_first_claim: true,
             selected_target: true,
-            reply_save: if blank_heading {
+            reply_save: if blank_heading || first_answer {
                 ReplySavePhase::Typing
             } else {
                 ReplySavePhase::Inactive
@@ -4030,13 +4006,17 @@ impl ResidentSourceOwner {
         }
         // A saved heading or notice can arm Submit without completing an answer.
         if let Some(pending) = pending {
+            ensure!(
+                !matches!(pending, SelectedSave::Answer(_)) || (first_answer && released),
+                "Shared answer did not finish releasing its keys"
+            );
             let expected = match previous {
                 Some(prefix) => prefix + &expected,
                 None => expected,
             };
             self.reader_save = Some(ReaderSave {
                 watch: output.watch,
-                released_page: (released && blank_heading).then_some(target.page()),
+                released_page: released.then_some(target.page()),
                 expected,
                 binding_revision: binding.binding_revision(),
                 render_session,
@@ -5810,6 +5790,7 @@ pub(crate) mod tests {
         pub writes: Rc<RefCell<Vec<String>>>,
         pub saved: Option<Rc<RefCell<Vec<String>>>>,
         pub notice: Option<SavedNotice>,
+        pub early_draft: Option<&'static str>,
         pub depart_during_question: bool,
         pub progress_events: Option<Rc<RefCell<Vec<&'static str>>>>,
     }
@@ -5959,7 +5940,10 @@ pub(crate) mod tests {
         let notice = first_answer
             .as_ref()
             .and_then(|fixture| fixture.notice.as_ref());
-        if notice.is_some() || blank.is_some() {
+        let early_draft = first_answer
+            .as_ref()
+            .and_then(|fixture| fixture.early_draft);
+        if notice.is_some() || blank.is_some() || early_draft.is_some() {
             owner.editor.enable_notice_fixture();
         }
         let events = first_answer
@@ -6166,8 +6150,17 @@ pub(crate) mod tests {
                             owner.reader_save.is_some(),
                             "finalization claimed an unsaved reply"
                         );
-                        saved.replace(fixture.writes.borrow().clone());
-                        if notice.is_some() || blank.is_some() {
+                        if let Some(draft) = early_draft {
+                            let owner = workflow.resident_source.as_mut().unwrap();
+                            owner.check_shared_first_draft(
+                                workflow.service_health.as_mut().unwrap(),
+                                draft,
+                                |text| {
+                                    saved.replace(vec![text]);
+                                },
+                            )?;
+                        } else if notice.is_some() || blank.is_some() {
+                            saved.replace(fixture.writes.borrow().clone());
                             assert_eq!(owner.shared_heading_pending(), blank.is_some());
                             assert!(owner.editor.notice_fixture().is_none());
                             // OwnedSession models the save, but has no live editor.
@@ -6194,6 +6187,7 @@ pub(crate) mod tests {
                                 out.replace(owner.editor.blank_fixture());
                             }
                         } else {
+                            saved.replace(fixture.writes.borrow().clone());
                             wait_for_release_using(&mut workflow, |progress| progress())?;
                         }
                         assert!(
@@ -7043,9 +7037,7 @@ pub(crate) mod tests {
                 self.scene.borrow_mut().push(typed.clone());
             } else {
                 self.render(&typed, lease)?;
-                if matches!(text, ResidentOutputText::Plain("")) {
-                    lease.after_text_release(Ok(()))?;
-                }
+                lease.after_text_release(Ok(()))?;
                 if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
                     self.scene.borrow_mut().push(typed.clone());
                 }
@@ -7059,6 +7051,7 @@ pub(crate) mod tests {
             lease: &mut DevelopmentTargetLease<'_>,
         ) -> Result<Option<String>> {
             self.render(text, lease)?;
+            lease.after_text_release(Ok(()))?;
             Ok(Some(text.to_owned()))
         }
     }
@@ -7117,7 +7110,9 @@ pub(crate) mod tests {
                         session: runtime_session(runtime),
                         document: binding.observed_document,
                         page: binding.observed_page,
-                        evidence_procedure: if matches!(text, ResidentOutputText::Plain("")) {
+                        evidence_procedure: if fixture.early_draft.is_some() {
+                            crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK
+                        } else if matches!(text, ResidentOutputText::Plain("")) {
                             crate::conversation::INSTALLED_SUBMITTED_READBACK
                         } else {
                             "installed-quiet-fresh-scene-exact-readback-v1"
