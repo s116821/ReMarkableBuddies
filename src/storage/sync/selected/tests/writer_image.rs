@@ -1208,6 +1208,9 @@ fn installed_selected_native_writer_draft_can_be_saved_and_followed_up() -> Resu
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+const UNSENT_WRITER_REVISION: &str = "Make the note shorter.";
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn check_installed_selected_writer_first_draft(
     oversized_cases: &[bool],
     native_save: bool,
@@ -1295,7 +1298,7 @@ fn check_installed_selected_writer_first_draft(
             writes: writes.clone(),
             saved: Some(saved.clone()),
             notice: None,
-            early_draft: None,
+            early_draft: native_save.then_some(UNSENT_WRITER_REVISION),
             depart_during_question: false,
             progress_events: None,
         });
@@ -1340,7 +1343,15 @@ fn check_installed_selected_writer_first_draft(
             "ReMarkableBuddies\n\nQ: make a note from this page\n\nA: Draft\n\nx = 7\n"
         };
         assert_eq!(writes.borrow().as_slice(), &[expected]);
-        assert_eq!(saved.borrow().as_slice(), &[expected]);
+        let first_save = saved.borrow().concat();
+        if native_save {
+            assert_eq!(
+                first_save,
+                expected.replacen("\n\n", &format!("\n{UNSENT_WRITER_REVISION}\n"), 1)
+            );
+        } else {
+            assert_eq!(first_save, expected);
+        }
 
         let paths = store.paths.clone();
         drop(store);
@@ -1404,7 +1415,8 @@ fn check_installed_selected_writer_first_draft(
                 group_binding,
                 &binding.receipt,
                 draft,
-                &saved.borrow().concat(),
+                expected,
+                &first_save,
             )?;
             assert_eq!(calls.get(), 3);
         }
@@ -1505,6 +1517,7 @@ fn check_installed_selected_native_writer_save(
     receipt: &crate::conversation::BindingReceipt,
     draft: &crate::conversation::Turn,
     saved: &str,
+    first_save: &str,
 ) -> Result<()> {
     use crate::conversation::{
         selected_note_export::SelectedNoteExport,
@@ -1568,6 +1581,14 @@ fn check_installed_selected_native_writer_save(
         .revision_id;
     let (policy, token) = open_policy()?;
     let binding = bound(&token)?;
+    crate::workflow::SharedStockReader::check_shared_writer_return(
+        reader,
+        &binding,
+        draft_revision,
+        first_save,
+        UNSENT_WRITER_REVISION,
+    )?;
+    assert_eq!(snapshot()?.token, original.token);
     let observation = SourceObservation {
         document: receipt.observed_document,
         page: receipt.observed_page,

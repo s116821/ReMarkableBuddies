@@ -98,7 +98,8 @@ impl SharedEditor<'_> {
                 next.binding_revision() == binding.binding_revision(),
                 "Writer binding changed during export"
             );
-            StockTypedBaseline::saved_selected_writer(
+            StockTypedBaseline::remember_shared_writer(
+                &reader,
                 saved,
                 next.binding_revision(),
                 next.root_revision(),

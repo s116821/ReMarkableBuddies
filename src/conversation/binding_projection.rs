@@ -76,19 +76,19 @@ impl SelectedAdmission {
         live: &super::SourceObservation,
         order: &[Uuid],
     ) -> Result<Option<SelectedBindingCandidate>> {
-        self.reopened_native_reader(live, order, None, false)
+        self.reopened_native_display(live, order, None)
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(crate) fn reopened_native_reader(
+    pub(crate) fn reopened_native_display(
         &self,
         live: &super::SourceObservation,
         order: &[Uuid],
-        notice: Option<Uuid>,
-        blank: bool,
+        display: Option<super::selected_reviewed_save::WriterDisplay>,
     ) -> Result<Option<SelectedBindingCandidate>> {
         use super::selected_reviewed_save::{
-            matches_latest_native_answer, native_answer_visit, INSTALLED_SAVED_DRAFT,
+            matches_latest_native_answer, native_answer_visit, reviewed_draft, WriterDisplay,
+            INSTALLED_SAVED_DRAFT,
         };
 
         Ledger::validate_observation(live)?;
@@ -137,45 +137,68 @@ impl SelectedAdmission {
             else {
                 return Ok(None);
             };
-            let matches = if blank {
-                notice.is_none()
-                    && super::selected_reviewed_save::matches_empty_native_root(
+            let matches = match display {
+                Some(WriterDisplay::Blank) => {
+                    super::selected_reviewed_save::matches_empty_native_root(
                         &projection,
                         root,
                         live,
                         store.actor_id,
                     )?
-            } else if let Some(revision) = notice {
-                // A notice has no completed answer. Restore only the exact
-                // latest local failure whose input line was verified on save.
-                let records = projection.inspect(root.id)?;
-                let mut turns = records.iter().rev().filter_map(|record| match record {
-                    Record::Turn(turn) => Some(turn),
-                    _ => None,
-                });
-                let Some(last) = turns.next() else {
-                    return Ok(None);
-                };
-                let provider = super::selected_reviewed_save::reader_provider_notice(last)
-                    && turns.next().is_some_and(|request| {
-                        request.id == crate::writer::stage(last.exchange, "composer-user")
-                            && request.exchange == last.exchange
-                            && request.role == super::Role::User
-                            && request.mode == super::Mode::Reader
-                            && request.outcome == super::Outcome::Failed
-                            && request.sequence.checked_add(1) == Some(last.sequence)
-                    });
-                last.sequence.checked_add(1) == Some(root.next_sequence)
-                    && projection
-                        .head(Namespace::Conversation, last.id)
-                        .is_some_and(|(head, _)| {
-                            head.actor_id == store.actor_id && head.revision_id == revision
+                }
+                Some(WriterDisplay::Draft(revision)) => {
+                    let records = projection.inspect(root.id)?;
+                    let Some(turn) =
+                        crate::writer::latest_draft(&records, Some(root.next_sequence))
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(last) = records.iter().rev().find_map(|record| match record {
+                        Record::Turn(turn) => Some(turn),
+                        _ => None,
+                    }) else {
+                        return Ok(None);
+                    };
+                    last.sequence.checked_add(1) == Some(root.next_sequence)
+                        && [last.id, turn.id].into_iter().all(|id| {
+                            projection
+                                .head(Namespace::Conversation, id)
+                                .is_some_and(|(head, _)| head.actor_id == store.actor_id)
                         })
-                    && (provider
-                        || Ledger::missed_selection_before(&records, root.next_sequence)
-                            .is_some_and(|(_, notice, _)| notice.id == last.id))
-            } else {
-                matches_latest_native_answer(&projection, root, live, store.actor_id)?
+                        && reviewed_draft(&projection, turn, live.document)?
+                            .is_some_and(|draft| draft.matches_display(revision, last, live))
+                }
+                Some(WriterDisplay::Notice(revision)) => {
+                    // A notice has no completed answer. Restore only the exact
+                    // latest local failure whose input line was verified on save.
+                    let records = projection.inspect(root.id)?;
+                    let mut turns = records.iter().rev().filter_map(|record| match record {
+                        Record::Turn(turn) => Some(turn),
+                        _ => None,
+                    });
+                    let Some(last) = turns.next() else {
+                        return Ok(None);
+                    };
+                    let provider = super::selected_reviewed_save::reader_provider_notice(last)
+                        && turns.next().is_some_and(|request| {
+                            request.id == crate::writer::stage(last.exchange, "composer-user")
+                                && request.exchange == last.exchange
+                                && request.role == super::Role::User
+                                && request.mode == super::Mode::Reader
+                                && request.outcome == super::Outcome::Failed
+                                && request.sequence.checked_add(1) == Some(last.sequence)
+                        });
+                    last.sequence.checked_add(1) == Some(root.next_sequence)
+                        && projection
+                            .head(Namespace::Conversation, last.id)
+                            .is_some_and(|(head, _)| {
+                                head.actor_id == store.actor_id && head.revision_id == revision
+                            })
+                        && (provider
+                            || Ledger::missed_selection_before(&records, root.next_sequence)
+                                .is_some_and(|(_, notice, _)| notice.id == last.id))
+                }
+                None => matches_latest_native_answer(&projection, root, live, store.actor_id)?,
             };
             Ok(matches.then_some(*candidate))
         })

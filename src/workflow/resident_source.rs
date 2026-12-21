@@ -1347,7 +1347,11 @@ impl ResidentSourceOwner {
                         save.binding_revision,
                         *root,
                         &scene,
-                        Some(*revision),
+                        Some(
+                            crate::conversation::selected_reviewed_save::WriterDisplay::Notice(
+                                *revision,
+                            ),
+                        ),
                     );
                     if !listen_here {
                         return Ok(true);
@@ -3805,7 +3809,10 @@ impl ResidentSourceOwner {
         health: &mut ServiceHealth,
         mut page: super::selected_resident_reader::bound::FirstAnswerPage,
         text: &str,
-        draft: Option<&crate::conversation::SelectedWriterAcknowledgment>,
+        draft: Option<(
+            &crate::conversation::SelectedAdmission,
+            &crate::conversation::SelectedWriterAcknowledgment,
+        )>,
         end: Instant,
         start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<()>,
     ) -> Result<()> {
@@ -3839,7 +3846,10 @@ impl ResidentSourceOwner {
         text: super::resident_output::ResidentOutputText<'_>,
         end: Instant,
         start: &mut dyn FnMut(&SelectedFirstOutputTarget) -> Result<Option<SelectedSave>>,
-        draft: Option<&crate::conversation::SelectedWriterAcknowledgment>,
+        draft: Option<(
+            &crate::conversation::SelectedAdmission,
+            &crate::conversation::SelectedWriterAcknowledgment,
+        )>,
     ) -> Result<()> {
         use super::resident_output::{exact, format_answer_after_question, ResidentOutputText};
 
@@ -4034,7 +4044,7 @@ impl ResidentSourceOwner {
             let saved = if confirm_draft {
                 output
                     .watch
-                    .confirm_saved_prefix(&expected, end, &mut progress)?
+                    .confirm_writer_draft(&expected, end, &mut progress)?
             } else {
                 output
                     .watch
@@ -4044,7 +4054,7 @@ impl ResidentSourceOwner {
             let observed = self.output_observe(health, end)?;
             self.foreground_interrupted |= observed != target;
             exact(&observed, &target)?;
-            if let (Some(draft), Some(save)) = (draft, saved) {
+            if let (Some((reader, draft)), Some(save)) = (draft, saved) {
                 let observation = save.observation;
                 ensure!(
                     observation.document == receipt.observed_document
@@ -4059,7 +4069,8 @@ impl ResidentSourceOwner {
                     "Writer save differs from its render visit"
                 );
                 if let Some(page) = save.baseline {
-                    let armed = StockTypedBaseline::saved_selected_writer(
+                    let armed = StockTypedBaseline::remember_shared_writer(
+                        reader,
                         observation,
                         binding.binding_revision(),
                         draft.root.revision_id,
@@ -7306,6 +7317,7 @@ pub(crate) mod tests {
         scene: Rc<RefCell<Vec<String>>>,
         depart: Option<std::path::PathBuf>,
         previous: Option<String>,
+        writer_edit: Option<&'static str>,
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -7405,7 +7417,11 @@ pub(crate) mod tests {
                 self.render(&typed, lease)?;
                 lease.after_text_release(Ok(()))?;
                 if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
-                    self.scene.borrow_mut().push(typed.clone());
+                    let saved = match self.writer_edit {
+                        Some(edit) => typed.replacen("\n\n", &format!("\n{edit}\n"), 1),
+                        None => typed.clone(),
+                    };
+                    self.scene.borrow_mut().push(saved);
                 }
             }
             Ok(Some(typed))
@@ -7460,6 +7476,7 @@ pub(crate) mod tests {
                             && !matches!(text, ResidentOutputText::Plain(_)),
                         scene: scene.clone(),
                         previous: None,
+                        writer_edit: fixture.early_draft,
                         depart: fixture.depart_during_question.then(|| {
                             self.successor
                                 .as_ref()
@@ -7552,6 +7569,7 @@ pub(crate) mod tests {
                         scene: scene.clone(),
                         depart: None,
                         previous: Some(previous.clone()),
+                        writer_edit: None,
                     }),
                     watch: Box::new(ReusedQuestionSave(
                         shared_source_submission::SavedScene {

@@ -207,6 +207,42 @@ pub(in crate::workflow) fn shared(
 
 #[cfg(test)]
 impl SharedStockReader {
+    pub(crate) fn check_shared_writer_return(
+        reader: &SelectedAdmission,
+        binding: &SelectedBindingCandidate,
+        draft_revision: Uuid,
+        saved: &str,
+        revision: &str,
+    ) -> Result<()> {
+        let receipt = binding.receipt();
+        let scene = staged_question_scene(saved);
+        let live = SourceObservation {
+            document: receipt.observed_document,
+            page: receipt.observed_page,
+            session: receipt.source.session.clone(),
+            visit: "fixture-return-to-writer".into(),
+            content_revision: Some(digest(&scene)),
+            order_revision: None,
+            capability_revision: receipt.source.capability_revision.clone(),
+            evidence_procedure: "installed-saved-draft-v1".into(),
+        };
+        let (conversation, armed) =
+            StockTypedBaseline::reopen_shared(reader, &live, &receipt.observed_order, &scene)?
+                .context("Writer draft did not restore its composer on return")?;
+        assert_eq!(conversation, receipt.conversation);
+        assert_eq!(armed.observation().content_revision, live.content_revision);
+        assert_eq!(
+            armed.writer_display.and_then(|display| display.draft()),
+            Some(draft_revision)
+        );
+        let (visit, recovered) = armed
+            .saved_draft(&scene)?
+            .context("Missing unsent Writer revision")?;
+        assert_eq!(visit.visit, live.visit);
+        assert_eq!(recovered, revision);
+        Ok(())
+    }
+
     pub(crate) fn check_shared_blank_return(
         reader: &SelectedAdmission,
         policy: &ReaderPreferences,
