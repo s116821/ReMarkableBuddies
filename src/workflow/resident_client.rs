@@ -65,7 +65,8 @@ pub(super) fn fail_next_outcome_publication(after: bool) {
 #[derive(Clone, Debug)]
 pub struct HistoricalAttempt {
     pub conversation: Uuid,
-    /// Original wire revision/bytes/digest; never re-encode to validate history.
+    /// Original wire request, or a scene comparison projection when
+    /// `composer_omitted()` is true. Projection bytes are not wire evidence.
     pub request: HistoricalFrame,
     /// A local client proof, never reconstructed from lack of a native reply.
     pub known_not_dispatched: bool,
@@ -84,6 +85,10 @@ pub(super) struct HistorySave {
     // Equality with original_sha256 records an unchanged disk image after
     // editor replacement. It makes no claim about dispatch or the live reply.
     saved_sha256: Option<String>,
+    // Present only when the stored frame omits a nonempty composer. The
+    // response identifies the transmitted request by this original digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    composer_omitted_request_sha256: Option<[u8; 32]>,
 }
 
 #[cfg(any(all(target_os = "linux", feature = "installed-resident-output"), test))]
@@ -93,6 +98,7 @@ impl HistorySave {
             original_sha256,
             shorter_sha256,
             saved_sha256: None,
+            composer_omitted_request_sha256: None,
         }
     }
 }
@@ -164,7 +170,11 @@ fn digest(frame: &Frame) -> Result<String> {
             .map_err(|_| anyhow::anyhow!("invalid native frame"))?,
     ))
 }
-fn validate_reply(original: &HistoricalFrame, response: &HistoricalFrame) -> Result<Reply> {
+fn validate_reply(
+    original: &HistoricalFrame,
+    transmitted_sha256: [u8; 32],
+    response: &HistoricalFrame,
+) -> Result<Reply> {
     ensure!(
         original.wire_revision() == response.wire_revision(),
         "native reply revision mismatch"
@@ -185,7 +195,7 @@ fn validate_reply(original: &HistoricalFrame, response: &HistoricalFrame) -> Res
         bail!("expected native response")
     };
     ensure!(
-        original.fingerprint() == *request_sha256,
+        transmitted_sha256 == *request_sha256,
         "native reply digest mismatch"
     );
     let Message::Request(command) = &request.message else {
@@ -247,11 +257,30 @@ impl Attempt {
             crate::storage::digest(request.encoded()) == self.sha256,
             "native attempt digest mismatch"
         );
+        let transmitted_sha256 = self
+            .history
+            .as_ref()
+            .and_then(|proof| proof.composer_omitted_request_sha256);
+        if let Some(transmitted_sha256) = transmitted_sha256 {
+            let span = match &request.frame().message {
+                Message::Request(Command::RemoveText(span) | Command::InsertText(span)) => span,
+                _ => bail!("composer projection requires a history text edit"),
+            };
+            ensure!(
+                span.before == format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE)
+                    && transmitted_sha256 != request.fingerprint(),
+                "invalid history composer projection"
+            );
+        }
         let reply = match &self.outcome {
             Outcome::HistoricalReply { frame }
             | Outcome::SupersededDraft {
                 frame: Some(frame), ..
-            } => Some(validate_reply(&request, &decode(frame)?)?),
+            } => Some(validate_reply(
+                &request,
+                transmitted_sha256.unwrap_or_else(|| request.fingerprint()),
+                &decode(frame)?,
+            )?),
             _ => None,
         };
         if let Outcome::SupersededDraft { by, .. } = &self.outcome {
@@ -303,6 +332,12 @@ fn is_editor_effect(frame: &Frame) -> bool {
 }
 
 impl HistoricalAttempt {
+    pub fn composer_omitted(&self) -> bool {
+        self.history
+            .as_ref()
+            .is_some_and(|proof| proof.composer_omitted_request_sha256.is_some())
+    }
+
     fn known_no_effect(&self) -> bool {
         self.known_not_dispatched || matches!(self.reply, Some(Reply::Rejected(_)))
     }
@@ -355,7 +390,7 @@ impl HistoricalAttempt {
 impl State {
     fn validate(&self, actor: Uuid) -> Result<Vec<HistoricalAttempt>> {
         ensure!(
-            matches!(self.format, 1..=3) && self.actor == actor && !actor.is_nil(),
+            matches!(self.format, 1..=4) && self.actor == actor && !actor.is_nil(),
             "native journal owner/schema mismatch"
         );
         ensure!(
@@ -376,6 +411,10 @@ impl State {
         // Editor edits and navigation have independent effect reservations.
         let mut reserved = std::collections::HashMap::<(Uuid, bool), &HistoricalAttempt>::new();
         for value in history {
+            ensure!(
+                !value.composer_omitted() || self.format >= 4,
+                "History composer projection requires journal format 4"
+            );
             ensure!(
                 !value.draft_superseded || self.format >= 3,
                 "Superseded draft requires journal format 3"
@@ -492,7 +531,7 @@ pub(super) fn supersede_draft_clear(
             Outcome::HistoricalReply { frame } => Some(frame.clone()),
             _ => bail!("Draft clear already resolved"),
         };
-        state.format = 3;
+        state.format = state.format.max(3);
         state.attempts[index].outcome = Outcome::SupersededDraft { by: next, frame };
         persist(&path, &state)
     })
@@ -505,7 +544,7 @@ pub(super) fn settle_history(
     store: &Store,
     conversation: Uuid,
     expected: Option<remarkable_open_sdk::OperationId>,
-    verify: impl FnOnce(&Frame, &str, &str) -> Result<String>,
+    verify: impl FnOnce(&Frame, &str, &str, bool) -> Result<String>,
 ) -> Result<()> {
     let Some(prior) = attempts(store)?.into_iter().find(|entry| {
         entry.conversation == conversation
@@ -524,7 +563,12 @@ pub(super) fn settle_history(
         .history
         .as_ref()
         .context("Missing history comparison")?;
-    let saved = verify(frame, &baseline.original_sha256, &baseline.shorter_sha256)?;
+    let saved = verify(
+        frame,
+        &baseline.original_sha256,
+        &baseline.shorter_sha256,
+        prior.composer_omitted(),
+    )?;
     store.with_owned_local_io(|root, actor| {
         let path = root.join(JOURNAL_FILE);
         let (mut state, history) = load_validated(&path, actor)?;
@@ -560,16 +604,33 @@ fn reserve(
     conversation: Uuid,
     request: &Frame,
     expected: [u8; 32],
-    history: Option<HistorySave>,
+    mut history: Option<HistorySave>,
 ) -> Result<()> {
     ensure!(
         request.fingerprint().ok() == Some(expected),
         "journal callback digest mismatch"
     );
+    let mut projection = std::borrow::Cow::Borrowed(request);
+    if let Some(proof) = &mut history {
+        let span = match &mut projection.to_mut().message {
+            Message::Request(Command::RemoveText(span) | Command::InsertText(span)) => span,
+            _ => bail!("history save requires a history text edit"),
+        };
+        let title_line = format!("{}\n", crate::conversation_layout::CONVERSATION_TITLE);
+        let composer = span
+            .before
+            .strip_prefix(&title_line)
+            .and_then(|rest| rest.strip_suffix('\n'))
+            .context("history text edit requires a composer boundary")?;
+        if !composer.is_empty() {
+            span.before = format!("{title_line}\n");
+            proof.composer_omitted_request_sha256 = Some(expected);
+        }
+    }
     let attempt = Attempt {
         conversation,
-        frame: encode(request)?,
-        sha256: digest(request)?,
+        frame: encode(&projection)?,
+        sha256: digest(&projection)?,
         outcome: Outcome::Reserved {},
         history,
     };
@@ -593,7 +654,9 @@ fn reserve(
                 "native conversation requires original-target reconciliation"
             );
         }
-        state.format = state.format.max(2);
+        state.format = state
+            .format
+            .max(if next.composer_omitted() { 4 } else { 2 });
         state.attempts.push(attempt);
         #[cfg(test)]
         publication_fault(PublicationPoint::Reservation)?;
@@ -606,10 +669,26 @@ fn finish(store: &Store, request: &Frame, outcome: Outcome) -> Result<()> {
         let path = root.join(JOURNAL_FILE);
         let (mut state, mut history) = load_validated(&path, actor)?;
         let original = encode(request)?;
-        let index = state
-            .attempts
+        let transmitted_sha256 = std::cell::LazyCell::new(|| request.fingerprint().ok());
+        let index = history
             .iter()
-            .position(|attempt| attempt.frame == original)
+            .zip(&state.attempts)
+            .position(|(prior, attempt)| {
+                match prior
+                    .history
+                    .as_ref()
+                    .and_then(|proof| proof.composer_omitted_request_sha256)
+                {
+                    Some(digest) => {
+                        let projection = prior.request.frame();
+                        projection.operation == request.operation
+                            && projection.scope == request.scope
+                            && projection.sequence == request.sequence
+                            && Some(digest) == *transmitted_sha256
+                    }
+                    None => attempt.frame == original,
+                }
+            })
             .context("native reservation missing")?;
         let attempt = &mut state.attempts[index];
         ensure!(

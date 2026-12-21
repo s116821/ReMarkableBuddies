@@ -265,16 +265,30 @@ fn observed_and_unknown_replies_never_release_conversation() {
 fn interrupted_exchange_requires_readback_even_with_an_editor_receipt() {
     let fixture = Fixture::new();
     let conversation = Uuid::new_v4();
+    let title = crate::conversation_layout::CONVERSATION_TITLE;
+    let secret = "unsent composer draft á";
     let span = TextSpan {
         page: facts().page(),
-        before: "Buddy\n\n".into(),
+        before: format!("{title}\n\n"),
         text: "Q: double that\n\nA: 8\n".into(),
         after: "Q: first\n\nA: 4\n".into(),
     };
     let baseline = "a".repeat(64);
-    for (n, command) in [Command::RemoveText(span.clone()), Command::InsertText(span)]
-        .into_iter()
-        .enumerate()
+    let with_draft = TextSpan {
+        before: format!("{title}\n{secret}\n"),
+        ..span.clone()
+    };
+    for (n, (command, editor_reply, composer_omitted)) in [
+        (Command::RemoveText(span), Reply::TextRemoved, false),
+        (
+            Command::InsertText(with_draft.clone()),
+            Reply::TextInserted,
+            true,
+        ),
+        (Command::RemoveText(with_draft), Reply::TextRemoved, true),
+    ]
+    .into_iter()
+    .enumerate()
     {
         let edit = Frame {
             message: Message::Request(command),
@@ -290,12 +304,39 @@ fn interrupted_exchange_requires_readback_even_with_an_editor_receipt() {
                 Some(HistorySave::new("c".repeat(64), baseline.clone())),
             )
             .unwrap();
+            let mut journal: State =
+                files::json(&store.paths.data.join(JOURNAL_FILE), MAX_JOURNAL as u64).unwrap();
+            let saved_request = decode(&journal.attempts[n].frame).unwrap();
+            let saved_span = match &saved_request.frame().message {
+                Message::Request(Command::InsertText(span) | Command::RemoveText(span)) => span,
+                _ => panic!("saved request is not a history edit"),
+            };
+            assert_eq!(saved_span.before, format!("{title}\n\n"));
+            assert!(!String::from_utf8_lossy(saved_request.encoded()).contains(secret));
+            assert_eq!(
+                saved_request.fingerprint() != edit.fingerprint().unwrap(),
+                composer_omitted
+            );
+            assert_eq!(journal.format, if composer_omitted { 4 } else { 2 });
+            if composer_omitted {
+                journal.format = 3;
+                assert!(journal.validate(journal.actor).is_err());
+                journal.format = 4;
+                let proof = journal.attempts[n].history.as_mut().unwrap();
+                proof.composer_omitted_request_sha256 = Some(saved_request.fingerprint());
+                assert!(journal.validate(journal.actor).is_err());
+            }
             if n == 1 {
+                let projected_response = Outcome::HistoricalReply {
+                    frame: encode(&response(saved_request.frame(), editor_reply.clone())).unwrap(),
+                };
+                assert!(finish(&store, &edit, projected_response).is_err());
+                assert!(attempts(&store).unwrap()[n].reply.is_none());
                 finish(
                     &store,
                     &edit,
                     Outcome::HistoricalReply {
-                        frame: encode(&response(&edit, Reply::TextInserted)).unwrap(),
+                        frame: encode(&response(&edit, editor_reply)).unwrap(),
                     },
                 )
                 .unwrap();
@@ -303,21 +344,32 @@ fn interrupted_exchange_requires_readback_even_with_an_editor_receipt() {
         }
         let store = fixture.open();
         let prior = attempts(&store).unwrap().pop().unwrap();
+        assert_eq!(prior.composer_omitted(), composer_omitted);
+        assert_eq!(prior.reply, (n == 1).then_some(Reply::TextInserted));
         assert!(!prior.editor_effect_resolved());
         assert!(
-            settle_history(&store, conversation, None, |_, _, _| bail!("changed scene")).is_err()
+            settle_history(&store, conversation, None, |_, _, _, _| bail!(
+                "changed scene"
+            ))
+            .is_err()
         );
         assert!(!attempts(&store)
             .unwrap()
             .last()
             .unwrap()
             .editor_effect_resolved());
-        settle_history(&store, conversation, None, |frame, original, shorter| {
-            assert_eq!(original, "c".repeat(64));
-            assert_eq!(frame.operation, edit.operation);
-            assert_eq!(shorter, baseline);
-            Ok("b".repeat(64))
-        })
+        settle_history(
+            &store,
+            conversation,
+            None,
+            |frame, original, shorter, omitted| {
+                assert_eq!(original, "c".repeat(64));
+                assert_eq!(frame.operation, edit.operation);
+                assert_eq!(shorter, baseline);
+                assert_eq!(omitted, composer_omitted);
+                Ok("b".repeat(64))
+            },
+        )
         .unwrap();
         drop(store);
         let reopened = fixture.open();
@@ -325,7 +377,7 @@ fn interrupted_exchange_requires_readback_even_with_an_editor_receipt() {
         assert!(settled.editor_effect_resolved());
         assert_eq!(settled.reply, prior.reply);
         assert!(claim(&reopened, conversation, &edit).is_err());
-        settle_history(&reopened, conversation, None, |_, _, _| {
+        settle_history(&reopened, conversation, None, |_, _, _, _| {
             panic!("already settled")
         })
         .unwrap();

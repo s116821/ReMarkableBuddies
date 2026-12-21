@@ -416,16 +416,25 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
             text: format!("{}{tail}", format_question(question)),
             after: history.into(),
         };
-        assert_eq!(project_history(&page, &span, true)?.as_ref(), &shorter);
-        assert_eq!(project_history(&shorter, &span, false)?.as_ref(), &shorter);
-        assert!(project_history(&shorter, &span, true).is_err());
+        assert_eq!(
+            project_history(&page, &span, true, false)?.0.as_ref(),
+            &shorter
+        );
+        assert_eq!(
+            project_history(&shorter, &span, false, false)?.0.as_ref(),
+            &shorter
+        );
+        assert!(project_history(&shorter, &span, true, false).is_err());
         let without_ink = native_text::read(&staged_question_scene(&shorter.text()))?;
-        assert_ne!(project_history(&page, &span, true)?.as_ref(), &without_ink);
+        assert_ne!(
+            project_history(&page, &span, true, false)?.0.as_ref(),
+            &without_ink
+        );
         let edited = native_text::read(&scene(&format!(
             "{title}\n\n{}",
             history.replace("A: 4", "A: 5")
         )))?;
-        assert!(project_history(&edited, &span, false).is_err());
+        assert!(project_history(&edited, &span, false, false).is_err());
         assert_eq!(revision, digest(&saved));
         let binding_revision = Uuid::new_v4();
         let baseline = super::StockTypedBaseline {
@@ -457,6 +466,32 @@ fn stock_typed_return_targets_the_top_question_and_preserves_history_and_ink() -
         let (seal, projected) = readback()?.expect("answer and next edit saved together");
         assert_eq!(seal, digest(&edited));
         assert_eq!(projected, baseline.page);
+        let together = StockTypedBaseline {
+            observation: super::SourceObservation {
+                content_revision: Some(seal.clone()),
+                ..baseline.observation.clone()
+            },
+            ..baseline.clone()
+        };
+        let (full, composer) = together.history_scene(together.observation(), &edited)?;
+        assert_eq!(composer, draft);
+        assert!(baseline
+            .history_scene(together.observation(), &edited)
+            .is_err());
+        let live = remarkable_open_sdk::native_adapter::TextSpan {
+            before: format!("{title}\n{composer}\n"),
+            ..span.clone()
+        };
+        let undone = native_text::read(&scene(&format!("{title}\n{draft}\n{history}")))?;
+        for (shown, complete) in [(&full, true), (&undone, false)] {
+            let (prior, _) = project_history(shown, &live, complete, false)?;
+            assert_eq!(prior.as_ref(), &undone);
+            let (recovered, draft_chars) = project_history(shown, &span, complete, true)?;
+            assert_eq!(recovered, prior);
+            assert_eq!(draft_chars, draft.chars().count());
+            assert!(project_history(shown, &span, complete, false).is_err());
+        }
+        assert!(project_history(&shorter, &span, false, true).is_err());
         // An uninterrupted turn verifies the whole exchange against the older
         // history, rather than just the answer against the staged question.
         let older = scene(&format!("{title}\n\n{history}"));

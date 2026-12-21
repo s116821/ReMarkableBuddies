@@ -245,7 +245,7 @@ fn format_upgrade_preserves_records_and_rejects_invalid_chronology() {
     let mut format1 = valid.clone();
     format1["format"] = 1.into();
     let mut future = valid.clone();
-    future["format"] = 4.into();
+    future["format"] = 5.into();
     let mut chronology = valid.clone();
     chronology["attempts"][0]["outcome"] = serde_json::json!({"state":"reserved"});
     let mut hidden = valid.clone();

@@ -50,9 +50,11 @@ impl LiveExchange {
         input.require_quiet()?;
         let book = Notebook::installed()?.for_typed_reply();
         let opened = StockTypedBaseline::submitted_page(&book, runtime, self.saved.observation())?;
+        let (current, bytes) = draft_scene(runtime, &opened.facts)?;
+        let (page, composer) = self.saved.history_scene(&current, &bytes)?;
         let mut receipt = None;
         if self.armed.is_none() {
-            let (owned, delivered) = claim(ledger, &self.saved, &opened)?;
+            let (owned, delivered) = claim(ledger, &self.saved, &opened, composer)?;
             receipt = Some(delivered);
             self.armed = Some(owned);
         }
@@ -66,6 +68,8 @@ impl LiveExchange {
             input,
             book,
             opened,
+            first_read: Some(current),
+            page,
             receipt,
             saved: &mut self.saved,
             owned,
@@ -86,6 +90,7 @@ fn claim(
     ledger: &Ledger,
     saved: &StockTypedBaseline,
     opened: &Selection,
+    composer: String,
 ) -> Result<(OwnedSpan, PresentationReceipt)> {
     let observation = saved.observation();
     let binding = saved.current_native_binding(ledger)?;
@@ -96,7 +101,7 @@ fn claim(
         session: observation.session.clone(),
         visit: observation.visit.clone(),
     };
-    let view = exchange_history::project(ledger, conversation, &owner, "")?;
+    let view = exchange_history::project(ledger, conversation, &owner, &composer)?;
     ensure!(
         view.root == binding.root_revision() && view.binding == binding.binding_revision(),
         "Conversation changed during presentation lookup"
@@ -134,7 +139,10 @@ fn claim(
         .context("Latest answer changed")?;
     let span = TextSpan {
         page: opened.facts.page(),
-        before: header.clone(),
+        before: format!(
+            "{}\n{composer}\n",
+            crate::conversation_layout::CONVERSATION_TITLE
+        ),
         text: body[..body.len() - after.len()].to_owned(),
         after: after.to_owned(),
     };
@@ -142,7 +150,7 @@ fn claim(
         owner,
         content: Content {
             header,
-            composer: String::new(),
+            composer,
             status: String::new(),
             unrelated: String::new(),
             exchanges: view.exchanges,
@@ -175,6 +183,8 @@ struct Page<'a> {
     input: &'a mut RequestInput,
     book: Notebook,
     opened: Selection,
+    first_read: Option<SourceObservation>,
+    page: native_text::NativeText,
     receipt: Option<PresentationReceipt>,
     saved: &'a mut StockTypedBaseline,
     owned: &'a mut OwnedSpan,
@@ -187,11 +197,15 @@ impl PageBackend for Page<'_> {
 
     fn observe(&mut self) -> Result<PageState> {
         self.input.require_quiet()?;
-        let (observation, bytes) = draft_scene(self.runtime, &self.opened.facts)?;
+        // The first read supplied the exact live editor prefix. Subsequent
+        // observations must match the seal, including every draft byte.
+        let observation = match self.first_read.take() {
+            Some(current) => current,
+            None => draft_scene(self.runtime, &self.opened.facts)?.0,
+        };
         ensure!(
             observation.visit == self.opened.visit
-                && observation.content_revision.as_deref() == Some(self.owned.state.seal.as_str())
-                && native_text::read(&bytes)? == self.saved.page,
+                && observation.content_revision.as_deref() == Some(self.owned.state.seal.as_str()),
             "History page changed"
         );
         Ok(self.owned.state.clone())
@@ -230,7 +244,8 @@ impl Page<'_> {
 
         let proof = crate::workflow::resident_client::HistorySave::new(
             self.owned.state.seal.clone(),
-            self.saved.history_baseline(self.ledger, span, remove)?,
+            self.saved
+                .history_baseline(self.ledger, &self.page, span, remove)?,
         );
         let conversation = self.owned.conversation;
         crate::workflow::resident_client::require_draft_available(
@@ -285,20 +300,21 @@ impl Page<'_> {
                     }
                 })?;
         let binding = self.saved.current_native_binding(self.ledger)?;
-        StockTypedBaseline::confirm_history(
+        let transcript = StockTypedBaseline::confirm_history(
             self.ledger,
             &binding,
             &current,
             Some(operation),
-            || Ok(std::borrow::Cow::Borrowed(&page)),
-        )?;
+            || Ok(page),
+        )?
+        .context("History save missing")?;
         self.owned.state.seal = current
             .content_revision
             .clone()
             .context("History save missing")?;
         self.owned.state.content = edit.expected.clone();
         self.saved.observation = current;
-        self.saved.page = page;
+        self.saved.page = transcript;
         Ok(())
     }
 }
