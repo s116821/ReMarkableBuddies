@@ -162,12 +162,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         let destination = dispatch.config.export_destination();
         let prompt = if interpret_reader {
             let targets = self.ledger.store().source_target_generation()?.is_some();
-            let mut reading = super::ordinary_pdf::analysis_prompt(true, targets, true);
-            if targets {
-                reading.push('\n');
-                reading.push_str(crate::conversation::target::GEOMETRY_CONTRACT);
-            }
-            routing_with_reader_prompt(destination, &reading)
+            routing_with_reader_prompt(destination, targets)
         } else {
             routing_prompt(destination)
         };

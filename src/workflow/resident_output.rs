@@ -413,6 +413,11 @@ pub trait ResidentOutputBackend {
         Ok(false)
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    fn resume_blank_notebook(&mut self, _facts: &ReaderFacts, _bound: &str) -> Result<bool> {
+        Ok(false)
+    }
+
     fn selected_conversation_request(&self) -> Result<Option<SelectedConversationRequest>> {
         Ok(None)
     }

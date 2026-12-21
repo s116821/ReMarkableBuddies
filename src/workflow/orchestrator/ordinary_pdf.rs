@@ -40,44 +40,9 @@ use std::{
 
 type Acquisition = (AcquiredEvidence, Result<Option<OrdinaryBookSource>>);
 
-const QUESTION_VERIFICATION_SCOPE: &str = "Use the page layout to distinguish the handwritten request from its subject. A circle, outline, or highlight can mark the material the request refers to. When a separate question is written nearby, transcribe only that question, even when it refers to the marked content as 'this'. A marked equation, label, or passage is source material even when handwritten. If the request itself is inside the outline, transcribe only the writing that forms the request.";
+pub(super) const QUESTION_VERIFICATION_SCOPE: &str = "Use the page layout to distinguish the handwritten request from its subject. A circle, outline, or highlight can mark the material the request refers to. When a separate question is written nearby, transcribe only that question, even when it refers to the marked content as 'this'. A marked equation, label, or passage is source material even when handwritten. If the request itself is inside the outline, transcribe only the writing that forms the request.";
 
-pub(in crate::workflow) fn analysis_prompt(
-    source_page: bool,
-    targets: bool,
-    single_pass: bool,
-) -> String {
-    if single_pass {
-        // This call only identifies the request. The answer is composed from
-        // the accepted reading and context in the next step.
-        let subject = if targets {
-            "TARGET_JSON: [one object following the geometry contract]"
-        } else {
-            "SELECTION_SUBJECT: [Describe the selected subject in a short ASCII phrase of at most 120 characters. Use NONE if uncertain.]"
-        };
-        return format!(
-            "Transcribe the handwritten request exactly, including shorthand and punctuation. \
-             Leave the answer for the next step. All views belong to one page.\n\
-             {QUESTION_VERIFICATION_SCOPE}\n\
-             Associate the request with a deliberate outline or highlight using proximity or an arrow. \
-             Ignore printed shading and unrelated marks. Never guess unreadable words.\n\
-             {INTENT_INSTRUCTIONS}\n\
-             Write exactly these lines. Use integer pixel coordinates in the 768x1024 full page, \
-             measured from the top left. The box encloses the question. The center is inside the marked subject.\n\
-             QUESTION: [verbatim question]\n\
-             QUESTION_BOX: x,y,width,height\n\
-             HANDWRITTEN_QUESTION_MARK: [one of present, absent, unclear for this question only]\n\
-             REQUEST_WEB_JSON: {{\"version\":1,\"intent\":\"no-restriction\"}}\n\
-             SELECTION_CENTER: x,y\n\
-             {subject}\n\
-             ---\n\
-             ANSWER: Deferred\n\
-             Replace the intent as needed. Include quote only for no-internet. \
-             If a readable question has its own handwritten question mark but no clear selection, \
-             keep the first four fields, omit all selection and target fields, then write --- on its own line and ANSWER: NONE. \
-             Otherwise, if there is no usable request, return only NONE."
-        );
-    }
+fn analysis_prompt(source_page: bool, targets: bool) -> String {
     let mut prompt = format!(
         "{}\n{INTENT_INSTRUCTIONS}\nTranscribe and locate the request only. Use ANSWER: Deferred as the format placeholder. The actual answer is generated later.",
         ANALYSIS_PROMPT.replace(
@@ -88,9 +53,12 @@ pub(in crate::workflow) fn analysis_prompt(
     if source_page {
         prompt.push_str(&format!("\n{MARKED_QUESTION_PROMPT}\nIf a readable marked fragment has no usable selection, retain it with ANSWER: NONE. Otherwise use ANSWER: Deferred."));
     }
-    if !targets {
-        prompt.push_str(&format!("\n{SOURCE_SUBJECT_PROMPT}"));
-    }
+    prompt.push('\n');
+    prompt.push_str(if targets {
+        crate::conversation::target::GEOMETRY_CONTRACT
+    } else {
+        SOURCE_SUBJECT_PROMPT
+    });
     prompt
 }
 
@@ -396,9 +364,20 @@ impl<M: LLMEngine> Orchestrator<M> {
                 proposed
             }
             FirstReading::Images(images) => {
-                let prompt =
-                    analysis_prompt(source_page, attempt.source_target_enabled(), single_pass);
-                self.read_ordinary_source(attempt, prepared, source, &prompt, images, false)?
+                let targets = attempt.source_target_enabled();
+                let prompt = if single_pass {
+                    super::source_recognition::reader_metadata_prompt(targets)
+                } else {
+                    analysis_prompt(source_page, targets)
+                };
+                let reply =
+                    self.read_ordinary_source(attempt, prepared, source, &prompt, images, false)?;
+                if single_pass {
+                    super::source_recognition::parse_reader_metadata(&reply)
+                        .map_err(|_| RefusedSubmission(AttemptReason::NoSelection))?
+                } else {
+                    reply
+                }
             }
         };
         if proposed.trim().eq_ignore_ascii_case("NONE") {
@@ -422,8 +401,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             .then(|| Self::parse_marked_fragment(&proposed))
             .flatten();
         let proposed_answer = (|| -> Result<_> {
-            let separator =
-                Self::analysis_separator(&proposed).context("Reader question header absent")?;
+            let separator = Self::analysis_separator(&proposed)
+                .context("Reader interpretation delimiter absent")?;
             let analysis = reader_intent::parse_ordinary_pdf_header(&proposed[..separator])?;
             let result = Self::parse_analysis_response(&proposed)
                 .context("Reader question or selection unavailable")?;
@@ -557,7 +536,12 @@ impl<M: LLMEngine> Orchestrator<M> {
         let images = if source.book.is_some() {
             AnswerImages::History
         } else {
-            AnswerImages::Original(attempt.interpreted_images(&interpreted)?)
+            let proof = attempt.interpreted_images(&interpreted)?;
+            if single_pass {
+                AnswerImages::InstalledPage(proof)
+            } else {
+                AnswerImages::Original(proof)
+            }
         };
         let display_answer_space =
             if source.book.is_none() && self.workflow.opened_submission().is_some() {
@@ -712,11 +696,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             for png in images {
                 model.0.add_png_content(&png);
             }
-        }
-        if !verification && attempt.source_target_enabled() {
-            model
-                .0
-                .add_text_content(crate::conversation::target::GEOMETRY_CONTRACT);
         }
         if !verification {
             source.check_file()?;

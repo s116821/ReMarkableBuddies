@@ -92,6 +92,15 @@ fn stock_fixture_binding(
 }
 
 #[cfg(feature = "installed-resident-output")]
+fn stock_reading(question: &str, subject: &str) -> Value {
+    json!({
+        "status":"complete","question":question,"question_box":[10,24,60,20],
+        "handwritten_question_mark":"absent","selection_center":[36,25],
+        "selection_subject":subject,"request_web":{"version":1,"intent":"no-restriction"}
+    })
+}
+
+#[cfg(feature = "installed-resident-output")]
 #[test]
 fn selected_stock_reader_retains_the_marked_region_on_reopen() -> Result<()> {
     check_selected_stock_marked_question(false)
@@ -145,19 +154,16 @@ fn check_selected_stock_marked_question(answerable: bool) -> Result<()> {
             if self.handoffs == 2 {
                 return Ok(format!("ANSWER: {ANSWER}"));
             }
-            let header = format!("QUESTION: {QUESTION}\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present");
+            let mut reading = json!({
+                "status":"marked-only","question":QUESTION,"question_box":[12,24,48,16],
+                "handwritten_question_mark":"present","request_web":{"version":1,"intent":"no-restriction"}
+            });
             if self.answerable {
-                Ok(format!(
-                    r#"{header}
-SELECTION_CENTER: 36,25
-SELECTION_SUBJECT: acceleration
-REQUEST_WEB_JSON: {{"version":1,"intent":"no-restriction"}}
----
-ANSWER: Deferred"#
-                ))
-            } else {
-                Ok(format!("{header}\n---\nANSWER: NONE"))
+                reading["status"] = "complete".into();
+                reading["selection_center"] = json!([36, 25]);
+                reading["selection_subject"] = "acceleration".into();
             }
+            Ok(reading.to_string())
         }
     }
 
@@ -336,9 +342,7 @@ fn selected_stock_reader_uses_only_other_confirmed_handwriting_examples() -> Res
                 Ok(())
             })?;
             match self.handoffs {
-                1 => Ok(format!(
-                    "QUESTION: {QUESTION}\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {{\"version\":1,\"intent\":\"no-restriction\"}}\n---\nANSWER: Deferred"
-                )),
+                1 => Ok(stock_reading(QUESTION, "acceleration").to_string()),
                 2 => Ok("ANSWER: Use the alpha convention.".into()),
                 _ => panic!("extra stock Reader handoff"),
             }
@@ -544,10 +548,18 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             }
             match self.submissions {
                 1 => match self.recognition {
-                    Answer::Valid => Ok("QUESTION: What is the alpha acceleration convention?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: acceleration\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
+                    Answer::Valid => Ok(stock_reading(
+                        "What is the alpha acceleration convention?",
+                        "acceleration",
+                    )
+                    .to_string()),
                     Answer::Refused => Err(crate::llm::ProviderRefused.into()),
-                    Answer::Math => Ok("QUESTION: Under the alpha convention, what is 2 × 3?\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: multiplication\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
-                    Answer::Division => Ok("QUESTION: 24 / 6\nQUESTION_BOX: 10,24,60,20\nSELECTION_CENTER: 36,25\nSELECTION_SUBJECT: arithmetic\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred".into()),
+                    Answer::Math => Ok(stock_reading(
+                        "Under the alpha convention, what is 2 × 3?",
+                        "multiplication",
+                    )
+                    .to_string()),
+                    Answer::Division => Ok(stock_reading("24 / 6", "arithmetic").to_string()),
                     Answer::Long => unreachable!("fixture recognition variant"),
                     Answer::Invalid(raw) => Ok(raw.into()),
                 },
@@ -556,7 +568,9 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                         change();
                     }
                     match self.answer {
-                        Answer::Valid if matches!(self.recognition, Answer::Math) => Ok("ANSWER: 6.".into()),
+                        Answer::Valid if matches!(self.recognition, Answer::Math) => {
+                            Ok("ANSWER: 6.".into())
+                        }
                         Answer::Division => Ok("ANSWER: 4".into()),
                         Answer::Valid => Ok("ANSWER: Use the alpha convention.".into()),
                         Answer::Long => Ok(format!("ANSWER: {}", "a".repeat(513))),
@@ -1370,16 +1384,9 @@ fn selected_stock_reader_honors_research_policy_on_its_bound_page() -> Result<()
             match self.handoffs {
                 1 => {
                     assert_eq!(self.images.len(), 4);
-                    Ok(format!(
-                        "QUESTION: {}
-QUESTION_BOX: 10,24,60,20
-SELECTION_CENTER: 36,25
-SELECTION_SUBJECT: acceleration
-REQUEST_WEB_JSON: {}
----
-ANSWER: Deferred",
-                        self.question, self.intent
-                    ))
+                    let mut reading = stock_reading(self.question, "acceleration");
+                    reading["request_web"] = self.intent.clone();
+                    Ok(reading.to_string())
                 }
                 2 if self.researches => {
                     assert_eq!(self.images.len(), 1);

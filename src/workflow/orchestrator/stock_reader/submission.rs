@@ -176,10 +176,12 @@ mod tests {
             }
         ));
         assert!(
-            matches!(parse(r#"{"intent":"reader","reading":"handwritten question"}"#)?, Routed::Reader(reading) if reading == "handwritten question")
+            matches!(parse(r#"{"intent":"reader","reading":{"status":"none"}}"#)?, Routed::Reader(reading) if reading == "NONE")
         );
         for reply in [
             r#"{"intent":"reader"}"#,
+            r#"{"intent":"reader","reading":{"status":"none","answer":"unsolicited"}}"#,
+            r#"{"intent":"reader","reading":{"status":"marked-only","question":"question\nSELECTION_CENTER: 1,1","question_box":[10,20,30,40],"handwritten_question_mark":"present","request_web":{"version":1,"intent":"no-restriction"}}}"#,
             r#"{"intent":"unresolved"}"#,
             r#"{"request":"missing intent"}"#,
         ] {

@@ -1,6 +1,6 @@
 //! Installed RM2 3.29 Reader backed by saved notebook observations and stock UI.
 use super::super::selected_resident_reader::{bound::BoundAnalysis, feedback::RequestFailure};
-use super::{ordinary_pdf, AnalysisResult, Orchestrator, Workflow};
+use super::{AnalysisResult, Orchestrator, Workflow};
 use crate::{
     config::Config,
     conversation::{
@@ -659,18 +659,20 @@ impl<M: LLMEngine> Orchestrator<M> {
         let result = (|| -> Result<AnalysisResult> {
             let response = match shared_reading {
                 Some(reading) => reading?,
-                None => self.recognize_stock_ink(
-                    &images,
-                    handwriting.as_ref(),
-                    history.as_deref(),
-                    None,
-                    StockRecognitionDisplay {
-                        target: &target,
-                        input: &mut input,
-                        heading: &mut heading,
-                        deadline,
-                    },
-                )?,
+                None => self
+                    .recognize_stock_ink(
+                        &images,
+                        handwriting.as_ref(),
+                        history.as_deref(),
+                        None,
+                        StockRecognitionDisplay {
+                            target: &target,
+                            input: &mut input,
+                            heading: &mut heading,
+                            deadline,
+                        },
+                    )
+                    .and_then(|raw| parse_stock_reader_metadata(&raw))?,
             };
             self.workflow.check_request_progress()?;
             let (interpretation, intent) = stock_interpretation::<M>(&response)?;
@@ -1277,12 +1279,12 @@ pub(crate) fn stock_recognition_inputs(
     routing: Option<crate::config::product::ExportDestination>,
 ) -> Result<()> {
     engine.clear_content();
-    let mut prompt = ordinary_pdf::analysis_prompt(true, true, true);
-    prompt.push('\n');
-    prompt.push_str(crate::conversation::target::GEOMETRY_CONTRACT);
-    if let Some(destination) = routing {
-        prompt = super::source_recognition::routing_with_reader_prompt(destination, &prompt);
-    }
+    let prompt = match routing {
+        Some(destination) => {
+            super::source_recognition::routing_with_reader_prompt(destination, true)
+        }
+        None => super::source_recognition::reader_metadata_prompt(true),
+    };
     if let Some(context) = handwriting {
         let parts = crate::handwriting::runtime::researched_reader_payload(
             &prompt, false, images, context,
@@ -1298,6 +1300,11 @@ pub(crate) fn stock_recognition_inputs(
         engine.add_text_content(history);
     }
     Ok(())
+}
+
+fn parse_stock_reader_metadata(raw: &str) -> Result<String> {
+    super::source_recognition::parse_reader_metadata(raw)
+        .map_err(|_| RequestFailure(AttemptReason::RequestFailed).into())
 }
 
 fn stock_interpretation<M: LLMEngine>(response: &str) -> Result<(BoundAnalysis, Option<Intent>)> {
@@ -4292,7 +4299,14 @@ ANSWER: Deferred"#;
 
             let routed = serde_json::json!({
                 "intent": "reader",
-                "reading": "QUESTION: Double that, please?\nQUESTION_BOX: 12,44,140,46\nSELECTION_CENTER: 360,210\nREQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n---\nANSWER: Deferred",
+                "reading": {
+                    "status": "complete",
+                    "question": "Double that, please?",
+                    "question_box": [12,44,140,46],
+                    "handwritten_question_mark": "absent",
+                    "selection_center": [360,210],
+                    "request_web": {"version":1,"intent":"no-restriction"}
+                },
             });
             let submission::Routed::Reader(response) = submission::parse(&routed.to_string())?
             else {
