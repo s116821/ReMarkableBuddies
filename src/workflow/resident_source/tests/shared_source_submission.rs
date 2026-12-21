@@ -6628,10 +6628,10 @@ fn check_ordinary_submissions(
                 );
                 assert!(binding.after.starts_with('\n'));
                 let displayed = displayed_page();
-                assert_eq!(binding.before + &binding.after, displayed);
+                assert_eq!(format!("{}{}", binding.before, binding.after), displayed);
                 assert_eq!(resumed.observation(), &visit);
                 assert_eq!(
-                    resumed.saved_draft(&saved)?,
+                    resumed.clone().saved_draft(&saved)?,
                     Some((visit.clone(), UNSENT_READER_DRAFT.to_owned())),
                 );
                 let (old, new) = if reuse {
@@ -6662,43 +6662,20 @@ fn check_ordinary_submissions(
                 .is_err());
 
                 let original = staged_question_scene(&displayed);
-                let cleared = Cell::new(false);
-                let (submitted, after, cleared_scene) = StockTypedBaseline::submit_native(
-                    &reopened,
-                    operation,
-                    &visit,
-                    || {
-                        if !cleared.get() {
-                            return Ok((visit.clone(), bytes.clone()));
-                        }
-                        let mut after = visit.clone();
-                        after.content_revision = Some(crate::storage::digest(&original));
-                        Ok((after, original.clone()))
-                    },
-                    |expected, draft| {
-                        assert_eq!(expected, &visit);
-                        assert_eq!(draft, UNSENT_READER_DRAFT);
-                        let user = crate::writer::stage(operation, "composer-user");
-                        assert!(reopened.inspect(conversation, false)?.iter().any(
-                            |r| matches!(r, Record::Turn(t) if t.id == user && t.text.as_deref() == Some(draft))
-                        ));
-                        assert!(!cleared.replace(true));
-                        Ok(())
-                    },
-                )?;
-                assert_eq!(cleared_scene, original);
-                assert!(StockTypedBaseline::submit_native(
-                    &reopened,
-                    ConversationId::new_v4(),
-                    &visit,
-                    || Ok((visit.clone(), bytes.clone())),
-                    |_, _| panic!("a replay must not clear anything"),
-                )
-                .is_err());
                 let (reopened, submitted, after) = if interrupt {
-                    // Lose the fresh dispatch handle after retention. The last
-                    // saved scene may still show the previously submitted edit.
-                    drop((submitted, reopened));
+                    use crate::workflow::resident_client::{attempts, submit_draft};
+                    use remarkable_open_sdk::native_adapter::{Command, Message, Reply};
+
+                    assert!(submit_draft(
+                        &reopened,
+                        binding,
+                        operation,
+                        UNSENT_READER_DRAFT,
+                        true,
+                        |id, text| resumed.retain_live(&reopened, id, text),
+                    )?
+                    .is_none());
+                    drop(reopened);
                     let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
                     // A focus change alone can preserve the draft. The page
                     // and visit may still be the ones that submitted it.
@@ -6731,11 +6708,43 @@ fn check_ordinary_submissions(
                         || Ok((stale.clone(), changed.clone())),
                     )?
                     .is_none());
-                    let replacement = listener.retain_live(
+                    let next = ConversationId::new_v4();
+                    let replacement = submit_draft(
                         &reopened,
-                        ConversationId::new_v4(),
+                        listener.subscription()?,
+                        next,
                         "Actually, triple that.",
-                    )?;
+                        false,
+                        |id, text| listener.retain_live(&reopened, id, text),
+                    )?
+                    .context("Replacement clear unconfirmed")?;
+                    assert_eq!(
+                        replacement.turn().text.as_deref(),
+                        Some("Actually, triple that.")
+                    );
+                    let journal = attempts(reopened.store())?;
+                    let clears: Vec<_> = journal
+                        .iter()
+                        .filter(|entry| {
+                            entry.conversation == conversation
+                                && matches!(
+                                    entry.request.frame().message,
+                                    Message::Request(Command::AcknowledgeDraft { .. })
+                                )
+                        })
+                        .map(|entry| {
+                            (
+                                ConversationId::from_bytes(
+                                    *entry.request.frame().operation.0.as_bytes(),
+                                ),
+                                entry.reply.as_ref(),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(
+                        clears,
+                        [(operation, None), (next, Some(&Reply::DraftCleared))]
+                    );
                     assert_eq!(
                         reopened
                             .inspect(conversation, false)?
@@ -6744,10 +6753,42 @@ fn check_ordinary_submissions(
                             .count(),
                         1
                     );
-                    let mut cleared = after.clone();
-                    cleared.visit = next_visit.visit;
-                    (reopened, replacement, cleared)
+                    next_visit.content_revision = Some(crate::storage::digest(&original));
+                    (reopened, replacement, next_visit)
                 } else {
+                    let cleared = Cell::new(false);
+                    let (submitted, after, cleared_scene) = StockTypedBaseline::submit_native(
+                        &reopened,
+                        operation,
+                        &visit,
+                        || {
+                            if !cleared.get() {
+                                return Ok((visit.clone(), bytes.clone()));
+                            }
+                            let mut after = visit.clone();
+                            after.content_revision = Some(crate::storage::digest(&original));
+                            Ok((after, original.clone()))
+                        },
+                        |expected, draft| {
+                            assert_eq!(expected, &visit);
+                            assert_eq!(draft, UNSENT_READER_DRAFT);
+                            let user = crate::writer::stage(operation, "composer-user");
+                            assert!(reopened.inspect(conversation, false)?.iter().any(
+                                |r| matches!(r, Record::Turn(t) if t.id == user && t.text.as_deref() == Some(draft))
+                            ));
+                            assert!(!cleared.replace(true));
+                            Ok(())
+                        },
+                    )?;
+                    assert_eq!(cleared_scene, original);
+                    assert!(StockTypedBaseline::submit_native(
+                        &reopened,
+                        ConversationId::new_v4(),
+                        &visit,
+                        || Ok((visit.clone(), bytes.clone())),
+                        |_, _| panic!("a replay must not clear anything"),
+                    )
+                    .is_err());
                     (reopened, submitted, after)
                 };
                 super::installed_reader_memory::check_submitted_reader(
