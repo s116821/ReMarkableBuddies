@@ -2231,7 +2231,7 @@ fn scene_edges(previous: &str) -> (&str, &str) {
     )
 }
 
-fn scene_with_exchange(previous: &str, inserted: &str) -> String {
+pub(super) fn scene_with_exchange(previous: &str, inserted: &str) -> String {
     let (heading, history) = scene_edges(previous);
     format!("{heading}{inserted}{history}")
 }

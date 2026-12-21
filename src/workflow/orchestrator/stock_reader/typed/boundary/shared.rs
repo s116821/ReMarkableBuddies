@@ -173,11 +173,46 @@ impl StockTypedBaseline {
         Ok(armed)
     }
 
+    /// Compare to the previous confirmed exchange while it is still the tip.
+    /// An empty first line alone cannot exclude a multiline unsent draft.
+    pub(in crate::workflow) fn shared_handwritten_boundary(
+        reader: &SelectedAdmission,
+        binding: &SelectedBindingCandidate,
+        live: &SourceObservation,
+        order: &[Uuid],
+        scene: &[u8],
+    ) -> Result<Option<(String, String)>> {
+        let Some((conversation, saved)) =
+            Self::reopen_shared_input(reader, live, order, scene, true)?
+        else {
+            return Ok(None);
+        };
+        if conversation != binding.receipt().conversation
+            || saved.binding_revision != binding.binding_revision()
+            || saved.root_revision != Some(binding.root_revision())
+            || saved.observation.content_revision != live.content_revision
+            || saved.page.text() != native_text::read(scene)?.text()
+        {
+            return Ok(None);
+        }
+        saved.history_boundary().map(Some)
+    }
+
     pub(in crate::workflow::orchestrator::stock_reader) fn reopen_shared(
         reader: &SelectedAdmission,
         live: &SourceObservation,
         order: &[Uuid],
         scene: &[u8],
+    ) -> Result<Option<(Uuid, Self)>> {
+        Self::reopen_shared_input(reader, live, order, scene, false)
+    }
+
+    fn reopen_shared_input(
+        reader: &SelectedAdmission,
+        live: &SourceObservation,
+        order: &[Uuid],
+        scene: &[u8],
+        require_boundary: bool,
     ) -> Result<Option<(Uuid, Self)>> {
         // Keep the fresh editor visit. Only the scene digest belongs to
         // the earlier save. checked_edit will verify the actual edit again.
@@ -218,6 +253,11 @@ impl StockTypedBaseline {
                     return Ok(None);
                 }
             }
+        }
+        // An unchanged file can still include a draft saved with its last reply.
+        // Never insert a new handwritten exchange ahead of that text.
+        if require_boundary {
+            return Ok(None);
         }
         // No usable hint. An unchanged file still carries its own evidence.
         let Some(binding) = reader.reopened_native_answer(live, order)? else {

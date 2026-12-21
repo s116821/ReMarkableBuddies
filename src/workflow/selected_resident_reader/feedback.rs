@@ -74,7 +74,14 @@ pub(in crate::workflow) fn present(
         policy.deadline(),
         &mut |target| {
             ensure!(
-                receipt.conversation == target.conversation() && &receipt.source == target.source(),
+                receipt.conversation == target.conversation()
+                    && (&receipt.source == target.source()
+                        || (target.source().evidence_procedure
+                            == crate::conversation::INSTALLED_REUSED_PREWRITE
+                            && crate::conversation::matches_reader_output_source(
+                                &receipt,
+                                target.source()
+                            ))),
                 "selected failure target differs from the opened request"
             );
             let mut reads = policy.reads(ReaderPhase::Result)?;

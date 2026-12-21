@@ -1574,6 +1574,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         }
         let mut pin = None;
         let mut claim = None;
+        let reused = page.reused.is_some();
         let staged = owner.render_selected_first_output(
             health,
             page,
@@ -1590,7 +1591,18 @@ impl<M: LLMEngine> Orchestrator<M> {
             },
         );
         drop(pin);
-        if !owner.selected_foreground_interrupted() || health.failed() {
+        if reused
+            && !health.failed()
+            && staged.as_ref().is_err_and(|error| {
+                error
+                    .chain()
+                    .any(|cause| cause.is::<super::resident_output::ReaderTextUnavailable>())
+            })
+        {
+            // A saved edit or a live draft prevented insertion. Keep answering
+            // in history, without offering an answer-only edit or a retry.
+            self.selected_first_answer = None;
+        } else if !owner.selected_foreground_interrupted() || health.failed() {
             staged?;
         }
         if let Some(token) = claim {

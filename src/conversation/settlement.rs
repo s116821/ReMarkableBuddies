@@ -59,7 +59,7 @@ pub(crate) const STOCK_SUBMITTED_READBACK: &str = "rm2-3.29-stock-submitted-scen
 pub(crate) const STOCK_REUSED_PREWRITE: &str = "rm2-3.29-stock-reused-prewrite-v1";
 pub(crate) const STOCK_REUSED_READBACK: &str = "rm2-3.29-stock-reused-exact-readback-v1";
 
-pub(super) fn matches_reader_output_source(
+pub(crate) fn matches_reader_output_source(
     binding: &BindingReceipt,
     source: &SourceObservation,
 ) -> bool {

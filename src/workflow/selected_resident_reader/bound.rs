@@ -59,6 +59,7 @@ pub(in crate::workflow) struct FirstAnswerPage {
     pub binding: SelectedBindingCandidate,
     pub target: ReaderFacts,
     pub backend: Box<dyn super::super::resident_output::ResidentOutputBackend>,
+    pub reused: Option<Box<super::super::resident_output::SelectedReusedRenderer>>,
     pub(in crate::workflow) prefix: Option<resident_source::SelectedReaderPrefix>,
 }
 
@@ -99,7 +100,8 @@ pub(in crate::workflow) struct Opened {
     binding: SelectedBindingCandidate,
     target: ReaderFacts,
     history: Option<String>,
-    first_backend: Option<Box<dyn super::super::resident_output::ResidentOutputBackend>>,
+    backend: Option<Box<dyn super::super::resident_output::ResidentOutputBackend>>,
+    first: bool,
     context_only: bool,
 }
 
@@ -188,7 +190,8 @@ pub(in crate::workflow) fn open_using(
         binding,
         target,
         history,
-        first_backend: None,
+        backend: Some(backend),
+        first: false,
         context_only,
     }))
 }
@@ -203,7 +206,8 @@ impl Opened {
             binding,
             target,
             history: None,
-            first_backend: Some(backend),
+            backend: Some(backend),
+            first: true,
             context_only: false,
         }
     }
@@ -247,6 +251,41 @@ impl Opened {
             Intent::Writer { request, .. } => Some(request.clone()),
             Intent::Reader(_) => None,
         };
+        // The last completed reply still owns the saved input boundary here.
+        // Publishing the new capture will advance the conversation root.
+        let reused = match &intent {
+            Intent::Reader(reading)
+                if !self.first
+                    && !self.context_only
+                    && self.binding.binding_actor() == reader.writer_store().actor_id
+                    && matches!(reading.analysis, BoundAnalysis::Answer { .. }) =>
+            {
+                let mut backend = self
+                    .backend
+                    .take()
+                    .context("shared output backend absent")?;
+                let owner = workflow
+                    .resident_source
+                    .as_ref()
+                    .context("shared source absent")?;
+                owner
+                    .prepare_selected_reuse(backend.as_mut(), &self.target, &self.binding, reader)
+                    .unwrap_or_else(|_| {
+                        // No effect was claimed. A changed editor must not discard
+                        // a question that has already been recognized.
+                        log::debug!("Shared page unavailable for a new handwritten exchange");
+                        None
+                    })
+                    .map(|output| FirstAnswerPage {
+                        binding: self.binding.clone(),
+                        target: self.target.clone(),
+                        backend,
+                        reused: Some(Box::new(output)),
+                        prefix: None,
+                    })
+            }
+            _ => None,
+        };
         let (token, acknowledgment) = self.publish(
             workflow,
             &policy,
@@ -258,7 +297,7 @@ impl Opened {
         )?;
         match intent {
             Intent::Reader(mut reading) => {
-                reading.first_answer = self.take_first_page();
+                reading.first_answer = self.take_first_page().or(reused);
                 Ok(Some((policy, token, acknowledgment, Some(*reading))))
             }
             Intent::Writer { request, guidance } => {
@@ -364,10 +403,14 @@ impl Opened {
     }
 
     fn take_first_page(&mut self) -> Option<FirstAnswerPage> {
-        self.first_backend.take().map(|backend| FirstAnswerPage {
+        if !self.first {
+            return None;
+        }
+        self.backend.take().map(|backend| FirstAnswerPage {
             binding: self.binding.clone(),
             target: self.target.clone(),
             backend,
+            reused: None,
             prefix: None,
         })
     }
@@ -517,7 +560,7 @@ impl Opened {
         policy.finish_model_wait();
         engine.clear_content();
         let reply = reply.map_err(|error| {
-            if self.first_backend.is_some() && submitted.get() && !progress_failed.get() {
+            if self.first && submitted.get() && !progress_failed.get() {
                 super::feedback::RequestFailure::after_handoff(&error).into()
             } else {
                 error
@@ -544,7 +587,7 @@ impl Opened {
                 },
                 _,
             ) => {
-                if self.first_backend.is_some()
+                if self.first
                     && policy.config().reader_enabled()
                     && !progress_failed.get()
                     && text.trim().eq_ignore_ascii_case("NONE")
