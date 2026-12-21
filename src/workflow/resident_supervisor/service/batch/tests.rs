@@ -36,6 +36,12 @@ fn coherent_batches_keep_complete_vendor_policy_and_refuse_bad_shapes() {
     for units in [
         vec!["reader-buddy.service", "xochitl.service"],
         vec!["reader-buddy.service", "xochitl.service", "rm-sync.service"],
+        vec![
+            "reader-buddy.service",
+            "reader-buddy-stock-recovery.service",
+            "xochitl.service",
+            "rm-sync.service",
+        ],
     ] {
         let mut rows = records(&units);
         rows.reverse();
@@ -62,7 +68,12 @@ fn coherent_batches_keep_complete_vendor_policy_and_refuse_bad_shapes() {
 #[test]
 fn batch_read_count_does_not_multiply_with_internal_poll_count() {
     for polls in [0, 1, 1000] {
-        let units = ["xochitl.service", "rm-sync.service"];
+        let units = [
+            "reader-buddy.service",
+            "reader-buddy-stock-recovery.service",
+            "xochitl.service",
+            "rm-sync.service",
+        ];
         let mut calls = 0;
         let mut live_checks = 0;
         let mut input_checks = 0;
