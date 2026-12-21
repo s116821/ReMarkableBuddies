@@ -653,7 +653,7 @@ impl SharedStockReader {
                     self.0 = true;
                     Ok(())
                 })?;
-                Ok(r#"{"kind":"reader-answer","text":"4"}"#.into())
+                Ok("4".into())
             }
         }
         let title = crate::conversation_layout::CONVERSATION_TITLE;
