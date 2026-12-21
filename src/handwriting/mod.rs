@@ -412,7 +412,8 @@ impl ConfirmInput {
         original_text: Option<String>,
         corrected_text: String,
         png: &[u8],
-    ) -> anyhow::Result<Box<Self>> {
+        confirmed_ms: u64,
+    ) -> Box<Self> {
         let [_, turn, capture] = source;
         let correction = Uuid::new_v5(
             &profile,
@@ -423,7 +424,7 @@ impl ConfirmInput {
         } else {
             ProvenanceKind::CallerConfirmedAfterAbstention
         };
-        Ok(Box::new(Self {
+        Box::new(Self {
             handwriting_version: 1,
             profile,
             correction,
@@ -432,17 +433,14 @@ impl ConfirmInput {
             confirmation: "user-confirmed".into(),
             original_text,
             corrected_text,
-            confirmed_ms: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis()
-                .try_into()?,
+            confirmed_ms,
             provenance: Provenance {
                 kind,
                 description: "Explicit runtime handwriting confirmation; source IDs are caller assertions, not native revision authority.".into(),
                 source: Some(source),
             },
             sample_png_base64: STANDARD.encode(png),
-        }))
+        })
     }
 }
 

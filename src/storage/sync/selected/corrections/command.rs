@@ -50,8 +50,25 @@ pub(in crate::storage::sync::selected) fn admitted(
     input: ValidatedInput,
     transport: impl FnOnce() -> Result<GoogleDrive>,
 ) -> Report {
+    admitted_with_source(store, policy, binding, input, transport, &[], |_, _| Ok(()))
+}
+
+/// A live first confirmation also pins its document and preferences. Ordinary
+/// command input has no originating editor and keeps its existing admission.
+pub(in crate::storage::sync::selected) fn admitted_with_source(
+    store: Arc<Store>,
+    policy: SyncPolicy,
+    binding: Binding,
+    input: ValidatedInput,
+    transport: impl FnOnce() -> Result<GoogleDrive>,
+    source: &[&SelectedAdmission],
+    verify: impl FnOnce(&Store, &mut SelectedReadBudget) -> Result<()>,
+) -> Report {
     let mut report = Report::new(Some(input.request()));
     let outcome = (|| -> handwriting::Result<_> {
+        if !source.is_empty() && !matches!(input.request(), handwriting::Request::Confirm(_)) {
+            return Err(Failure::UnsupportedMode);
+        }
         let profile = input.request().profile();
         let current = local(store.sync_mode_snapshot())?;
         require_mode(&current, &binding).map_err(|_| Failure::UnsupportedMode)?;
@@ -91,10 +108,36 @@ pub(in crate::storage::sync::selected) fn admitted(
             owner,
             epoch,
         };
-        local(SelectedAdmission::with_gates(
-            &[&catalog_gate, &correction_gate],
-            |_| Ok(context.execute(input, &mut report, transport)),
-        ))??;
+        let gates = [&catalog_gate, &correction_gate];
+        let mut held = Some(local(SelectedAdmission::lock_gates(&gates))?);
+        let open = || {
+            // Live Reader also needs this catalog to open a conversation.
+            if !source.is_empty() {
+                drop(held.take());
+            }
+            transport()
+        };
+        context.execute(input, &mut report, open, |engine, reads| {
+            if source.is_empty() {
+                return Ok(None);
+            }
+            // Reacquire the full set in order after the network read.
+            let mut all = gates.to_vec();
+            all.extend_from_slice(source);
+            let guards = SelectedAdmission::lock_gates(&all)?;
+            let checkpoint = store.selected_checkpoint_read()?;
+            let saved = files::read_with_budget(
+                &store.paths.data.join("sync/state.json"),
+                MAX_METADATA as u64,
+                Some(reads),
+            )?;
+            ensure!(
+                Some(digest(&saved)) == engine.state_sha,
+                "Shared catalog changed before handwriting confirmation"
+            );
+            verify(&store, reads)?;
+            Ok(Some((guards, checkpoint)))
+        })?;
         Ok(lease)
     })();
     match outcome {
@@ -118,11 +161,12 @@ struct Admission<'a> {
 }
 
 impl Admission<'_> {
-    fn execute(
+    fn execute<G>(
         self,
         input: ValidatedInput,
         report: &mut Report,
         transport: impl FnOnce() -> Result<GoogleDrive>,
+        before_initialize: impl FnOnce(&Engine, &mut SelectedReadBudget) -> Result<G>,
     ) -> handwriting::Result<()> {
         let command = input.request().command();
         let generation = local(catalog::current_generation(self.store))?;
@@ -235,7 +279,7 @@ impl Admission<'_> {
                 Failure::StoreUnavailable
             });
         }
-        if checkpoint.as_ref().is_some_and(|cp| {
+        let reserved = |cp: &Checkpoint| {
             let key = &self.scope.key_sha256;
             cp.scopes.contains_key(key)
                 || cp.retired_catalog.iter().any(|p| &p.key == key)
@@ -243,7 +287,8 @@ impl Admission<'_> {
                     .catalog_pending
                     .as_ref()
                     .is_some_and(|p| p.key().as_ref().map_or(true, |k| k == key))
-        }) {
+        };
+        if checkpoint.as_ref().is_some_and(reserved) {
             return Err(Failure::StoreUnavailable);
         }
         let mutation = mutation.ok_or(Failure::InvalidJson)?;
@@ -264,12 +309,14 @@ impl Admission<'_> {
             .ok_or(Failure::StoreUnavailable)?;
         self.require_owner(&view)?;
         if !view.complete
+            || reserved(&engine.checkpoint)
             || engine.checkpoint.catalog.is_empty()
             || view.entries.contains_key(&self.scope.key_sha256)
         {
             return Err(Failure::StoreUnavailable);
         }
         let (envelope, media) = mutation.into_parts();
+        let _source = local(before_initialize(&engine, &mut budget))?;
         let publication = publish(report, self.initialize(&view, &envelope, media))?;
         self.observe(report, &publication, &envelope, &mut budget)
     }
