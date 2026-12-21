@@ -98,6 +98,24 @@ pub(in crate::workflow) fn matches_preview(identity: &RuntimeIdentity) -> bool {
 
 impl DraftInput {
     #[cfg(test)]
+    pub(super) fn enable_history_fixture(&mut self, offered: DraftBinding) {
+        self.enable_notice_fixture();
+        self.history_supported = true;
+        self.subscription = Some(Subscription::WaitingForSave(offered));
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_fixture_binding(&self) -> bool {
+        let armed = self.baseline.is_some();
+        assert_eq!(self.history.is_some(), armed);
+        assert!(matches!(
+            (&self.subscription, armed),
+            (Some(Subscription::VerifiedEarly), true) | (None, false)
+        ));
+        armed
+    }
+
+    #[cfg(test)]
     pub(super) fn enable_notice_fixture(&mut self) {
         self.corner = Some(TriggerCorner::LowerRight);
     }

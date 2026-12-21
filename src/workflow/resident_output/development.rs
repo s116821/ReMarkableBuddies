@@ -1275,8 +1275,8 @@ impl ResidentOutputBackend for NativeOutputBackend {
             &crate::storage::digest(&scene),
             &live,
         )?;
-        let watch = saved_reader::Watch::new(runtime, target, None, false)?;
-        watch.require_reused_scene(&live)?;
+        let mut watch = saved_reader::Watch::new(runtime, target, None, false)?;
+        watch.bind_reused_scene(&live, opened)?;
         Ok(Some(SelectedReusedRenderer {
             admission,
             output: SelectedFirstRenderer {
@@ -2465,6 +2465,7 @@ pub(in crate::workflow) mod saved_reader {
         baseline: Option<String>,
         previous: Option<NativeText>,
         first_notebook: bool,
+        shared_target: Option<crate::device::stock_reader::Selection>,
     }
 
     #[derive(Debug)]
@@ -2626,13 +2627,18 @@ pub(in crate::workflow) mod saved_reader {
     }
 
     impl Watch {
-        pub(super) fn require_reused_scene(&self, live: &SourceObservation) -> Result<()> {
+        pub(super) fn bind_reused_scene(
+            &mut self,
+            live: &SourceObservation,
+            opened: crate::device::stock_reader::Selection,
+        ) -> Result<()> {
             ensure!(
                 self.owner.visit == live.visit
                     && self.baseline == live.content_revision
                     && self.previous.is_some(),
                 "Shared Reader page changed before observation"
             );
+            self.shared_target = Some(opened);
             Ok(())
         }
 
@@ -2664,6 +2670,7 @@ pub(in crate::workflow) mod saved_reader {
                 baseline,
                 previous,
                 first_notebook,
+                shared_target: None,
             })
         }
 
@@ -3074,39 +3081,70 @@ pub(in crate::workflow) mod saved_reader {
                 .map(|save| save.observation))
         }
 
-        fn observe_selected_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
-            if self.previous.is_some() {
-                let Some(saved) = self.observe_submitted_reply(expected)? else {
-                    return Ok(None);
-                };
-                let opened = crate::device::stock_reader::Notebook::installed()?
-                    .for_typed_reply()
-                    .select_in(&self.owner.session)?;
-                return saved.on_reused_page(&opened).map(Some);
-            }
-            ensure!(
-                self.first_notebook && self.previous.is_none(),
-                "Shared first answer requires a fresh notebook page"
-            );
-            self.read_saved(
-                SavedText::FirstSharedReply(expected),
-                SaveScope::CurrentVisit,
-            )
-        }
-
-        fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
-            self.read_saved(SavedText::SubmittedReply(expected), SaveScope::CurrentVisit)
-        }
-
-        fn observe_notice(&mut self, expected: &str) -> Result<Option<(ReaderReplySave, bool)>> {
-            let Some(save) =
-                self.read_saved(SavedText::SubmittedReply(expected), SaveScope::OriginalPage)?
-            else {
+        fn observe_released(
+            &mut self,
+            expected: &str,
+            shared_answer: bool,
+        ) -> Result<Option<(ReaderReplySave, bool)>> {
+            let text = if shared_answer && self.shared_target.is_none() {
+                ensure!(
+                    self.first_notebook && self.previous.is_none(),
+                    "Shared first answer requires a fresh notebook page"
+                );
+                SavedText::FirstSharedReply(expected)
+            } else {
+                SavedText::SubmittedReply(expected)
+            };
+            let Some(mut save) = self.read_saved(text, SaveScope::OriginalPage)? else {
                 return Ok(None);
             };
+            // The original visit authorized the keys. A different foreground
+            // page cannot supply either the saved order or the next listener.
+            if let Some(opened) = &self.shared_target {
+                crate::device::stock_reader::Notebook::installed()?
+                    .for_typed_reply()
+                    .check_saved_target(opened)?;
+                if shared_answer {
+                    save = save.on_reused_page(opened)?;
+                }
+            }
             let here = current_owner(&self.runtime).is_ok_and(|owner| owner == self.owner);
+            if !here {
+                if self.shared_target.is_none() {
+                    // A deleted page can leave its old scene file behind.
+                    check_saved_page(Path::new(NATIVE_ROOT), &self.owner, (0, 0))?;
+                }
+                current_session(&self.runtime)?;
+            }
             Ok(Some((save, here)))
         }
+    }
+
+    fn check_saved_page(
+        root: &Path,
+        owner: &crate::workflow::history::Owner,
+        file_owner: (u32, u32),
+    ) -> Result<()> {
+        let read = |suffix: &str| -> Result<_> {
+            let path = root.join(format!("{}.{suffix}", owner.document));
+            let data =
+                NativeOutputBackend::read_native_asset(&path, 1024 * 1024, file_owner, false)?
+                    .context("Original document metadata missing")?;
+            Ok(crate::config::inspection::strict_json(&data)?)
+        };
+        let metadata = read("metadata")?;
+        ensure!(
+            metadata["type"] == "DocumentType"
+                && metadata["deleted"] != true
+                && metadata["parent"] != "trash"
+                && native_page::saved_page_order(&read("content")?)?
+                    .iter()
+                    .filter(|(_, id)| *id == owner.page)
+                    .count()
+                    == 1,
+            "Original Reader page is no longer present"
+        );
+        Ok(())
     }
 
     impl Watch {
@@ -3271,6 +3309,29 @@ pub(in crate::workflow) mod saved_reader {
                 read_revision(&path, owner, Some(&revision), Some(&before), added, false).is_err()
             );
             assert_eq!(std::fs::read(&path)?, appended_bytes.as_slice());
+            // A late scene alone is insufficient when the page was deleted.
+            let target = crate::workflow::history::Owner {
+                document: Uuid::new_v4().to_string(),
+                page: Uuid::new_v4().to_string(),
+                visit: "1:2".into(),
+                session: "17:2".into(),
+            };
+            std::fs::write(
+                root.join(format!("{}.metadata", target.document)),
+                br#"{"type":"DocumentType"}"#,
+            )?;
+            let table = root.join(format!("{}.content", target.document));
+            for deleted in [0, 1] {
+                let row = serde_json::json!({
+                    "id": target.page, "idx": {"value": "a"}, "deleted": {"value": deleted}
+                });
+                let content = serde_json::json!({"cPages": {"pages": [row]}});
+                std::fs::write(&table, serde_json::to_vec(&content)?)?;
+                assert_eq!(
+                    check_saved_page(&root, &target, owner).is_ok(),
+                    deleted == 0
+                );
+            }
             Ok::<_, anyhow::Error>(())
         })();
         std::fs::remove_dir_all(&root)?;
