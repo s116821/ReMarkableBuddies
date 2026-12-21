@@ -81,6 +81,8 @@ pub trait ReaderSaveObservation {
     }
 
     /// Preserve the exact saved page for an installed shared follow-up.
+    /// After final key release, the first shared answer can save together
+    /// with an edit on its input line. The verified baseline excludes the edit.
     fn observe_selected_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
         Ok(self.observe(expected)?.map(|observation| ReaderReplySave {
             observation,

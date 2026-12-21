@@ -1171,7 +1171,9 @@ pub(crate) fn native_answer_visit(
         && observation.capability_revision == binding.source.capability_revision
         && (matches!(
             observation.evidence_procedure.as_str(),
-            settlement::INSTALLED_FIRST_READER_READBACK | settlement::INSTALLED_REUSED_READBACK
+            settlement::INSTALLED_FIRST_READER_READBACK
+                | settlement::INSTALLED_FIRST_COMPOSER_READBACK
+                | settlement::INSTALLED_REUSED_READBACK
         ) || (observation.evidence_procedure == INSTALLED_SAVED_DRAFT
             && binding.acquisition.is_inserted()
             && observation.order_revision.is_none()))
@@ -1234,6 +1236,7 @@ pub(super) fn matches_latest_native_answer(
                         matches!(
                             saved.evidence_procedure.as_str(),
                             settlement::INSTALLED_FIRST_READER_READBACK
+                                | settlement::INSTALLED_FIRST_COMPOSER_READBACK
                                 | settlement::INSTALLED_REUSED_READBACK
                         ) && saved.document == observation.document
                             && saved.page == observation.page

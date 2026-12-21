@@ -44,6 +44,9 @@ pub enum IntentUncertainty {
 }
 pub(crate) const INSTALLED_FIRST_READER_READBACK: &str =
     "installed-quiet-fresh-scene-exact-readback-v1";
+// Only the current visit's first shared answer watcher can verify this
+// transcript while the input line already contains the user's next draft.
+pub(crate) const INSTALLED_FIRST_COMPOSER_READBACK: &str = "installed-first-composer-readback-v1";
 pub(crate) const INSTALLED_REUSED_PREWRITE: &str = "installed-reused-prewrite-v1";
 pub(crate) const INSTALLED_REUSED_READBACK: &str = "installed-reused-exact-readback-v1";
 // Ordinary installed output can share a file save with a subsequent edit.
@@ -103,6 +106,7 @@ fn installed_reader_readback(procedure: &str) -> bool {
     matches!(
         procedure,
         INSTALLED_FIRST_READER_READBACK
+            | INSTALLED_FIRST_COMPOSER_READBACK
             | INSTALLED_REUSED_READBACK
             | STOCK_READER_READBACK
             | STOCK_REUSED_READBACK
@@ -142,9 +146,15 @@ pub(super) fn matches_installed_first_readback(
             && saved.content_revision != source.content_revision;
     }
     let procedure_matches = match binding.evidence_origin.as_str() {
-        "installed-native-guarded-v1" => {
-            saved.evidence_procedure == INSTALLED_FIRST_READER_READBACK
-        }
+        "installed-native-guarded-v1" => match saved.evidence_procedure.as_str() {
+            INSTALLED_FIRST_READER_READBACK => true,
+            INSTALLED_FIRST_COMPOSER_READBACK => {
+                source == &binding.source
+                    && !saved.visit.is_empty()
+                    && saved.order_revision.is_none()
+            }
+            _ => false,
+        },
         STOCK_READER_ORIGIN => {
             matches!(
                 saved.evidence_procedure.as_str(),
@@ -686,6 +696,11 @@ mod tests {
             },
             SourceObservation {
                 evidence_procedure: INSTALLED_SUBMITTED_READBACK.into(),
+                ..saved.clone()
+            },
+            SourceObservation {
+                evidence_procedure: INSTALLED_FIRST_COMPOSER_READBACK.into(),
+                order_revision: None,
                 ..saved.clone()
             },
             SourceObservation {

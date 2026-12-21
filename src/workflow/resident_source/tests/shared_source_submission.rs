@@ -3023,6 +3023,13 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         Ok(Some(self.observation(&saved, self.evidence_procedure)))
     }
 
+    fn observe_selected_reply(
+        &mut self,
+        expected: &str,
+    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+        self.observe_submitted_reply(expected)
+    }
+
     fn observe_submitted_reply(
         &mut self,
         expected: &str,
@@ -3068,7 +3075,10 @@ impl SavedScene {
             workflow::resident_output::{development::saved_reader::TopInsertion, ReaderReplySave},
         };
 
-        if self.evidence_procedure != INSTALLED_SUBMITTED_READBACK {
+        if !matches!(
+            self.evidence_procedure,
+            INSTALLED_SUBMITTED_READBACK | crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK
+        ) {
             return Ok(self.observe(expected)?.map(|observation| ReaderReplySave {
                 observation,
                 baseline: None,
@@ -3093,7 +3103,7 @@ impl SavedScene {
         if added != expected {
             return Ok(None);
         }
-        let mut observation = self.observation(saved, INSTALLED_SUBMITTED_READBACK);
+        let mut observation = self.observation(saved, self.evidence_procedure);
         observation.content_revision = Some(crate::storage::digest(&bytes));
         Ok(Some(ReaderReplySave {
             observation,
