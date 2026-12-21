@@ -341,6 +341,16 @@ impl Selected {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn saved_question_region(&self) -> Option<[i32; 4]> {
+        let interpretation = self.interpretation.as_ref()?;
+        interpretation.acknowledged.as_ref()?;
+        match &interpretation.request.kind {
+            SelectedReaderText::InterpretMarked { region, .. } => Some(*region),
+            _ => None,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
     pub(in crate::workflow) fn handwritten_return(
         &self,
         binding: &crate::conversation::SelectedBindingCandidate,
