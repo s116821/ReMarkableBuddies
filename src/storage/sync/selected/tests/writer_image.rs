@@ -1677,6 +1677,7 @@ fn check_installed_selected_native_writer_save(
         capture.turn,
         ("page", "section"),
     )?;
+    let confirmation = confirmation.input();
     let crate::handwriting::Request::Confirm(input) = confirmation.request() else {
         anyhow::bail!("expected a new Writer handwriting confirmation");
     };
@@ -3420,14 +3421,18 @@ fn check_installed_selected_first_page_using(
                 if matches!(visit, NativeSubmitVisit::Correction) {
                     use crate::handwriting::{selected::Owner, ProvenanceKind, Request};
 
-                    let confirmation = submitted.confirmed_handwriting(
-                        &reader,
-                        &fresh_policy,
-                        &candidate,
-                        &claimed,
-                        user.id,
-                        ("6", "3"),
-                    )?;
+                    let prepare = || {
+                        submitted.confirmed_handwriting(
+                            &reader,
+                            &fresh_policy,
+                            &candidate,
+                            &claimed,
+                            user.id,
+                            ("6", "3"),
+                        )
+                    };
+                    let prepared_confirmation = prepare()?;
+                    let confirmation = prepared_confirmation.input();
                     assert!(submitted
                         .confirmed_handwriting(
                             &reader,
@@ -3464,6 +3469,23 @@ fn check_installed_selected_first_page_using(
                     assert!(store
                         .selected_snapshot(&correction_scope, MAX_ITEMS)?
                         .is_none());
+                    assert_eq!(input.confirmed_ms, submitted.user().created_ms);
+                    let saved = prepared_confirmation.save(|live| {
+                        assert!(std::ptr::eq(live, store.as_ref()));
+                        reader.fixture_require_idle_gate()?;
+                        for gate in fresh_policy.gates() {
+                            gate.fixture_require_idle_gate()?;
+                        }
+                        Ok(wire.client(
+                            live.paths.credentials.join("drive.json"),
+                            group_binding.group,
+                        ))
+                    })?;
+                    assert!(!saved.historical);
+                    let revision = super::corrections::observed(saved);
+                    let replay = prepare()?.save(|_| panic!("replay contacted Drive"))?;
+                    assert!(replay.historical);
+                    assert_eq!(super::corrections::observed(replay), revision);
                     let after = store.selected_snapshot(&scope, MAX_ITEMS)?.unwrap();
                     assert_eq!(after.token, claimed);
                     let selected = SelectedDomainProjection::from_snapshot(&after)?
@@ -3476,6 +3498,47 @@ fn check_installed_selected_first_page_using(
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(turns, [*user, *answer, submitted.user()]);
+
+                    // Let the ordinary Worker register the example. The same PNG
+                    // must not supply its own answer on the next recognition.
+                    let mut worker = fixture_engine(&wire, store.clone(), group_binding.group, 32);
+                    for _ in 0..24 {
+                        worker.step()?;
+                        if worker.view()?.is_some_and(|view| {
+                            view.entries.contains_key(&correction_scope.key_sha256)
+                        }) {
+                            break;
+                        }
+                    }
+                    worker.refresh_root_catalog(&mut 32)?;
+                    let (next, token) = ReaderPreferences::from_binding(
+                        store.clone(),
+                        path.clone(),
+                        &reader,
+                        Instant::now(),
+                        group_binding.clone(),
+                        |_| panic!("unexpected preference transport"),
+                    )?;
+                    let examples = |target: &str| -> Result<_> {
+                        let captured = next
+                            .capture_handwriting(
+                                &reader,
+                                &token,
+                                &BTreeSet::from([target.to_owned()]),
+                            )?
+                            .context("missing handwriting context")?;
+                        Ok(captured.context.identity().examples.clone())
+                    };
+                    let available = examples(&digest(b"different handwriting"))?;
+                    let example = available
+                        .iter()
+                        .find(|e| e.revision == revision)
+                        .context("registered confirmation absent")?;
+                    assert_eq!(example.sample_sha256, capture.original_png.sha256);
+                    assert_eq!(example.corrected_text_sha256, digest(b"24 / 3"));
+                    assert!(!examples(&capture.original_png.sha256)?
+                        .iter()
+                        .any(|e| e.revision == revision));
                     return Ok(());
                 }
                 if matches!(

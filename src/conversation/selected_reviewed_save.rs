@@ -97,6 +97,30 @@ pub(super) fn target_pin(reference: &target::RecordRef) -> IntentRecordRef {
     }
 }
 
+/// Keep an explicit confirmation attached to the same open Reader until save.
+pub(crate) struct ConfirmedHandwriting<'a> {
+    reader: &'a SelectedAdmission,
+    policy: &'a ReaderPreferences,
+    claimed: &'a SelectionToken,
+    input: crate::handwriting::ValidatedInput,
+}
+
+impl ConfirmedHandwriting<'_> {
+    #[cfg(test)]
+    pub(crate) fn input(&self) -> &crate::handwriting::ValidatedInput {
+        &self.input
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn save(
+        self,
+        transport: impl FnOnce(&Store) -> Result<crate::storage::drive::GoogleDrive>,
+    ) -> Result<crate::handwriting::Report> {
+        self.policy
+            .save_handwriting(self.reader, self.claimed, self.input, transport)
+    }
+}
+
 impl SelectedSubmission<false> {
     pub(super) fn typed_editor_root<'a>(
         &self,
@@ -187,15 +211,15 @@ impl SelectedSubmission<false> {
     /// Prepare a first example for an explicitly confirmed correction. Ordinary
     /// Submit never enrolls handwriting or changes the conversation history.
     #[allow(dead_code)]
-    pub(crate) fn confirmed_handwriting(
+    pub(crate) fn confirmed_handwriting<'a>(
         &self,
-        reader: &SelectedAdmission,
-        policy: &ReaderPreferences,
+        reader: &'a SelectedAdmission,
+        policy: &'a ReaderPreferences,
         binding: &SelectedBindingCandidate,
-        claimed: &SelectionToken,
+        claimed: &'a SelectionToken,
         original: Uuid,
         (misread, intended): (&str, &str),
-    ) -> Result<crate::handwriting::ValidatedInput> {
+    ) -> Result<ConfirmedHandwriting<'a>> {
         use crate::handwriting::{self, ConfirmInput, Request};
         let settings = &policy.config().handwriting;
         ensure!(settings.enabled, "Handwriting unavailable");
@@ -250,9 +274,16 @@ impl SelectedSubmission<false> {
             transcription,
             corrected,
             &png,
-        )?;
-        handwriting::validate_request(Request::Confirm(input))
-            .map_err(|_| anyhow::anyhow!("Confirmed handwriting sample refused"))
+            self.user.created_ms,
+        );
+        let input = handwriting::validate_request(Request::Confirm(input))
+            .map_err(|_| anyhow::anyhow!("Confirmed handwriting sample refused"))?;
+        Ok(ConfirmedHandwriting {
+            reader,
+            policy,
+            claimed,
+            input,
+        })
     }
 
     pub(super) fn native_followup_page(

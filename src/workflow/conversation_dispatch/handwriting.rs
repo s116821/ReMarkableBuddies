@@ -680,7 +680,11 @@ impl Dispatch<'_> {
             original,
             intent.corrected_text.clone(),
             &sample.png,
-        )?;
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis()
+                .try_into()?,
+        );
         let record = handwriting::record_id(profile, confirm.correction)
             .map_err(|_| anyhow::anyhow!("invalid correction identity"))?;
         let heads = ledger.store().heads(Namespace::Handwriting, record)?;

@@ -328,6 +328,34 @@ impl ReaderPreferences {
         .map(Some)
     }
 
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn save_handwriting(
+        &self,
+        reader: &SelectedAdmission,
+        claimed: &SelectionToken,
+        input: crate::handwriting::ValidatedInput,
+        transport: impl FnOnce(&Store) -> Result<GoogleDrive>,
+    ) -> Result<crate::handwriting::Report> {
+        let settings = &self.config().handwriting;
+        ensure!(
+            settings.enabled && settings.profile == Some(input.request().profile()),
+            "Handwriting profile changed"
+        );
+        self.require_result_time()?;
+        Ok(corrections::command::admitted_with_source(
+            self.inner.store.clone(),
+            self.config().sync.clone(),
+            self.inner.binding.clone(),
+            input,
+            || transport(&self.inner.store),
+            &[reader, &self.inner.admission],
+            |store, reads| {
+                self.require_result_time()?;
+                self.verify_locked(store, reader, claimed, reads)
+            },
+        ))
+    }
+
     pub(crate) fn deadline(&self) -> Instant {
         self.inner.deadline
     }
