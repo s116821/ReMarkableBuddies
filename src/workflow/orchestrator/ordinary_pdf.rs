@@ -613,7 +613,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             marked_region.filter(|_| single_pass),
             self.workflow.resident_source.as_mut(),
         ) {
-            owner.attach_question_region(region);
+            owner.attach_question_region(region, source.deadline);
         }
         Ok(())
     }

@@ -148,6 +148,10 @@ trait SourceSession {
     fn supports_editor_order(&self) -> bool {
         editor::matches_preview(&self.identity())
     }
+    #[cfg(feature = "installed-resident-output")]
+    fn supports_question_ink(&self) -> bool {
+        editor::matches_preview(self.runtime().identity())
+    }
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
@@ -2323,23 +2327,20 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn attach_question_region(&mut self, bounds: [i32; 4]) {
-        let (Some(opened), Some(source), Some(save)) = (
-            self.opened_output.as_ref(),
-            self.captured_source.as_ref(),
-            self.reader_save.as_mut(),
-        ) else {
+    pub(super) fn attach_question_region(&mut self, bounds: [i32; 4], deadline: Instant) {
+        let (Some(source), Some(save)) = (self.captured_source.as_ref(), self.reader_save.as_mut())
+        else {
             return;
         };
-        if !matches!(save.pending, Some(ReaderSavePending::Ordinary(_)))
-            || !editor::matches_preview(&opened.placement.runtime)
-        {
-            return;
-        }
-        let Some(region) = portrait_question(bounds) else {
+        let Some(
+            ReaderSavePending::Ordinary(_) | ReaderSavePending::Selected(SelectedSave::Answer(_)),
+        ) = &save.pending
+        else {
             return;
         };
-        let selected = opened.placement.target.page();
+        let (Some(selected), Some(region)) = (save.released_page, portrait_question(bounds)) else {
+            return;
+        };
         let previous = source.page();
         if selected.document != previous.document {
             return;
@@ -2349,7 +2350,7 @@ impl ResidentSourceOwner {
             previous: previous.page,
             region,
         };
-        save.question_ink = Some((request, opened.request_deadline));
+        save.question_ink = Some((request, deadline));
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -2366,7 +2367,7 @@ impl ResidentSourceOwner {
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        if Instant::now() >= end {
+        if Instant::now() >= end || !session.supports_question_ink() {
             return;
         }
         match input.poll() {
@@ -4836,6 +4837,11 @@ pub(crate) mod tests {
         }
 
         #[cfg(feature = "installed-resident-output")]
+        fn supports_question_ink(&self) -> bool {
+            self.events.borrow().contains(&"ink available")
+        }
+
+        #[cfg(feature = "installed-resident-output")]
         fn show_pending(
             &mut self,
             _health: &mut ServiceHealth,
@@ -5005,6 +5011,33 @@ pub(crate) mod tests {
             let (event, observe_file_change) = match &request {
                 Request::Observe => ("observe", self.observe_file_change.as_ref()),
                 Request::CaptureSource(_) => ("capture", None),
+                #[cfg(feature = "installed-resident-output")]
+                Request::InspectPreviousInk {
+                    selected,
+                    previous,
+                    region,
+                } => {
+                    let (opened, _) = self._fixture.opened_page_probe();
+                    let (document, source): (ConversationId, ConversationId) =
+                        serde_json::from_slice(
+                            &std::fs::read(opened.with_file_name("declared-source.json")).unwrap(),
+                        )
+                        .unwrap();
+                    assert_eq!(selected.document.as_bytes(), document.as_bytes());
+                    assert_eq!(previous.as_bytes(), source.as_bytes());
+                    assert_eq!(
+                        selected.page,
+                        Uuid::parse(&std::fs::read_to_string(opened).unwrap()).unwrap()
+                    );
+                    assert_eq!(
+                        (region.x, region.y, region.width, region.height),
+                        (18, 18, 110, 56)
+                    );
+                    let mut events = self.events.borrow_mut();
+                    assert!(!events.contains(&"ink inspected"));
+                    events.push("ink inspected");
+                    return Ok(Reply::PreviousInk(vec![]));
+                }
                 _ => panic!("effect request"),
             };
             self.events.borrow_mut().push(event);

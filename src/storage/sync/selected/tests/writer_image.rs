@@ -2536,8 +2536,13 @@ fn check_installed_selected_first_page_using(
                     };
                     let target = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
                     let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
+                    let mark = if progress_events.is_some() {
+                        "HANDWRITTEN_QUESTION_MARK: present\n"
+                    } else {
+                        ""
+                    };
                     json!({"intent":"reader","reading":format!(
-                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{target}\n{web}\n---\nANSWER: Deferred"
+                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\n{mark}SELECTION_CENTER: 153,204\n{target}\n{web}\n---\nANSWER: Deferred"
                     )}).to_string()
                 }
                 1 => format!("ANSWER: {answer}"),
@@ -2899,7 +2904,7 @@ fn check_installed_selected_first_page_using(
         });
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
         let progress_events = (!follow_up && timing.is_none() && native_submit.is_none())
-            .then(|| Rc::new(RefCell::new(vec!["progress available"])));
+            .then(|| Rc::new(RefCell::new(vec!["progress available", "ink available"])));
         let output = crate::workflow::FirstAnswerFixture {
             writes: visible.clone(),
             saved: Some(saved.clone()),
@@ -3000,6 +3005,7 @@ fn check_installed_selected_first_page_using(
                 .context("answer progress was not offered")?;
             let after = &events[pending + 1..];
             assert!(!after.contains(&"progress requested"));
+            assert!(after.contains(&"ink inspected"));
             assert!(
                 after.contains(&"reconnect"),
                 "closed pending-label peer was reused"

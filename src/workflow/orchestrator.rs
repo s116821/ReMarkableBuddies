@@ -1659,11 +1659,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                         let rendered = if owner.selected_foreground_interrupted() {
                             Ok(())
                         } else {
-                            owner.render_selected_first_answer(
+                            let deadline = selected.output_deadline()?;
+                            let rendered = owner.render_selected_first_answer(
                                 health,
                                 page,
                                 text,
-                                selected.output_deadline()?,
+                                deadline,
                                 &mut |target| {
                                     started = true;
                                     let (effect, pending) =
@@ -1673,7 +1674,13 @@ impl<M: LLMEngine> Orchestrator<M> {
                                         Box::new(pending),
                                     )))
                                 },
-                            )
+                            );
+                            if rendered.is_ok() && started {
+                                if let Some(region) = selected.saved_question_region() {
+                                    owner.attach_question_region(region, deadline);
+                                }
+                            }
+                            rendered
                         };
                         if !started && !health.failed() && owner.selected_foreground_interrupted() {
                             if let Some(saved) = saved {
