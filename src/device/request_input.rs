@@ -112,12 +112,17 @@ impl RequestInput {
                 || open(false),
                 &mut pace,
             );
-            if !use_clock || !input.lost_initial_clock_frame() {
-                return result;
+            match result {
+                Ok(Some(released)) => return Ok(released),
+                // A competing action invalidated this release. Start fresh:
+                // the old observer may already be filtering corner repeats.
+                Ok(None) => continue,
+                Err(_) if use_clock && input.lost_initial_clock_frame() => {
+                    // No gesture was observed. Reseed once without the clock.
+                    use_clock = false;
+                }
+                Err(error) => return Err(error),
             }
-            // No gesture was ever observed on this client. Drop it completely
-            // and reseed once on a fresh descriptor for the next gesture.
-            use_clock = false;
         }
     }
     fn wait_released_with(
@@ -127,7 +132,7 @@ impl RequestInput {
         progress: &mut dyn FnMut() -> Result<()>,
         mut fresh: impl FnMut() -> Result<InputObserver>,
         mut pace: impl FnMut(),
-    ) -> Result<ReleasedReaderInput> {
+    ) -> Result<Option<ReleasedReaderInput>> {
         prior.listen_for_reader(corner.clone());
         loop {
             progress()?;
@@ -161,31 +166,27 @@ impl RequestInput {
                         input.quiescent()
                     }
                 };
-                ensure!(
-                    events == [event] && clear(prior),
-                    "Resident trigger lacks a quiet complete release"
-                );
+                if events != [event] || !clear(prior) {
+                    return Ok(None);
+                }
                 let mut next = fresh()?;
                 let prior_quiet = prior.poll_request()?.is_empty() && clear(prior);
                 let history_gesture =
                     matches!(gesture, ResidentGesture::Undo | ResidentGesture::Redo);
-                if history_gesture && !prior_quiet {
-                    continue;
-                }
-                ensure!(prior_quiet, "Input changed during resident release handoff");
-                if reader {
+                if prior_quiet && reader {
                     next.continue_request(prior);
                 }
-                let next_quiet = next.poll_request()?.is_empty() && clear(&next);
-                if history_gesture && !next_quiet {
-                    continue;
+                if !prior_quiet || !next.poll_request()?.is_empty() || !clear(&next) {
+                    if history_gesture {
+                        continue;
+                    }
+                    return Ok(None);
                 }
-                ensure!(next_quiet, "New resident input observer not quiet");
                 progress()?;
                 if reader {
                     log::info!("Reader corner hold released");
                 }
-                return Ok(ReleasedReaderInput {
+                return Ok(Some(ReleasedReaderInput {
                     released_at,
                     released_boot_second,
                     gesture,
@@ -196,7 +197,7 @@ impl RequestInput {
                         first_interruption: None,
                         lost: false,
                     },
-                });
+                }));
             }
             // Idle input is not a request. It cannot authorize activation or
             // manufacture release; loss is fatal rather than a Touch fallback.
@@ -454,7 +455,8 @@ mod tests {
             || Ok(InputObserver::replay_request(vec![])),
             || panic!("completed hold did not release the Reader request"),
         )
-        .unwrap();
+        .unwrap()
+        .expect("clean Reader release");
         assert_eq!(released.gesture, ResidentGesture::Reader);
         released.input
     }
@@ -582,7 +584,9 @@ mod tests {
             if seconds == 1 || interruption.is_some() {
                 assert!(result.is_err(), "unexpected release after {interruption:?}");
             } else {
-                let mut released = result.expect("device feedback should allow the Reader hold");
+                let mut released = result
+                    .unwrap()
+                    .expect("device feedback should allow the Reader hold");
                 assert_eq!(released.gesture, ResidentGesture::Reader);
                 assert_eq!(released.input.poll().unwrap(), InputProgress::Quiet);
             }
@@ -774,19 +778,12 @@ mod tests {
     #[test]
     fn resident_release_handoff_requires_quiet_overlap_without_touch_fallback() {
         use std::cell::Cell;
-        for fault in ["none", "repeat", "held", "old", "new", "loss"] {
+        for fault in ["none", "repeat", "held", "loss"] {
             let repeat = fault == "repeat";
             let events = if fault == "loss" {
                 vec![Err(anyhow::anyhow!("lost observer"))]
             } else {
-                vec![
-                    Ok(vec![Interaction::Reader]),
-                    if fault == "old" {
-                        Ok(vec![Interaction::Invalidated])
-                    } else {
-                        quiet()
-                    },
-                ]
+                vec![Ok(vec![Interaction::Reader]), quiet()]
             };
             let mut prior = InputObserver::scripted(events);
             if repeat {
@@ -821,20 +818,12 @@ mod tests {
                             corner_down(0, 9),
                         )]));
                     }
-                    Ok(InputObserver::scripted(vec![
-                        if fault == "new" {
-                            Ok(vec![Interaction::Invalidated])
-                        } else {
-                            quiet()
-                        },
-                        quiet(),
-                        quiet(),
-                    ]))
+                    Ok(InputObserver::scripted(vec![quiet(), quiet(), quiet()]))
                 },
                 || {},
             );
             if fault == "none" || repeat {
-                let mut input = result.unwrap().input;
+                let mut input = result.unwrap().expect("quiet handoff").input;
                 assert_eq!(input.poll().unwrap(), InputProgress::Quiet);
                 if repeat {
                     assert!(input.observer.reader_repeat_down());
@@ -845,6 +834,52 @@ mod tests {
             } else {
                 assert!(result.is_err(), "{fault}");
             }
+        }
+
+        // Competing input can arrive with the lift or on either observer
+        // during handoff. Only the next independent hold may start a request.
+        for conflict in ["lift", "old", "new", "blank"] {
+            let mut first = InputObserver::replay_corner_release(Duration::from_secs(2), vec![]);
+            let mut observers = match conflict {
+                "lift" => {
+                    first.queue_request(false, vec![(1, 28, 1), (0, 0, 0)]);
+                    vec![first]
+                }
+                "blank" => vec![InputObserver::scripted(vec![Ok(vec![
+                    Interaction::BlankStart,
+                    Interaction::Invalidated,
+                ])])],
+                _ => vec![
+                    InputObserver::scripted(vec![
+                        Ok(vec![Interaction::Reader]),
+                        if conflict == "old" {
+                            Ok(vec![Interaction::Invalidated])
+                        } else {
+                            quiet()
+                        },
+                    ]),
+                    InputObserver::scripted(vec![Ok(vec![Interaction::Invalidated])]),
+                ],
+            };
+            observers.push(InputObserver::replay_corner_release(
+                Duration::from_secs(2),
+                vec![],
+            ));
+            observers.push(InputObserver::replay_request(vec![]));
+            let mut observers = observers.into_iter();
+            let mut release = RequestInput::wait_for_gesture_with(
+                TriggerCorner::LowerRight,
+                true,
+                false,
+                false,
+                &mut || Ok(()),
+                |_| Ok(observers.next().expect("unexpected observer open")),
+                || panic!("expected a complete release"),
+            )
+            .unwrap();
+            assert!(observers.next().is_none(), "{conflict}");
+            assert_eq!(release.gesture, ResidentGesture::Reader);
+            assert_eq!(release.input.poll().unwrap(), InputProgress::Quiet);
         }
 
         for (event, gesture) in [
@@ -884,7 +919,7 @@ mod tests {
                     || idle_polls.set(idle_polls.get() + 1),
                 );
                 if history && !mixed && !interrupted {
-                    let mut released = result.unwrap();
+                    let mut released = result.unwrap().expect("quiet history release");
                     assert_eq!(released.gesture, gesture);
                     assert_eq!(released.input.poll().unwrap(), InputProgress::Quiet);
                 } else {
