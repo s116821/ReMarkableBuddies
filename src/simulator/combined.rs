@@ -53,19 +53,9 @@ impl LLMEngine for Model {
         if let Some(action) = self.after_execute.take() {
             action()?;
         }
-        let reply = self
-            .replies
+        self.replies
             .pop_front()
-            .ok_or_else(|| anyhow::anyhow!("scripted reply exhausted"))?;
-        if self
-            .text
-            .iter()
-            .any(|part| part.contains(r#"{"kind":"reader-answer","text":"#))
-            && !reply.starts_with(r#"{"kind":"#)
-        {
-            return Ok(json!({"kind": "reader-answer", "text": reply}).to_string());
-        }
-        Ok(reply)
+            .ok_or_else(|| anyhow::anyhow!("scripted reply exhausted"))
     }
 }
 
@@ -2370,6 +2360,7 @@ fn typed_conversation_draft_reuses_the_committed_turn_and_shows_the_saved_note()
         }
         let Some(draft_reply) = draft_reply else {
             assert_eq!(model.0.seen.len(), 1);
+            assert!(model.0.seen[0].0[0].contains("plain answer or clarification"));
             let [question, reply] = page.state.content.exchanges[0].turns.as_slice() else {
                 anyhow::bail!("expected one visible Reader exchange");
             };
