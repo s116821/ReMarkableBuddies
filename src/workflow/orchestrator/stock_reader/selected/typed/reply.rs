@@ -599,6 +599,7 @@ impl SharedStockReader {
     ) -> Result<(
         SourceObservation,
         crate::conversation::selected_reviewed_save::WriterDisplay,
+        String,
     )> {
         use super::super::super::tests::staged_question_scene;
         let mut route = |allowed: bool| {
@@ -641,14 +642,33 @@ impl SharedStockReader {
         let saved = save(true);
         assert!(matches!(saved.delivery?, TypedReplyDelivery::Confirmed));
         let armed = saved.next.context("Notice did not arm another edit")?;
-        assert_eq!(
-            armed.history_boundary()?.1,
-            format_exchange(question, message)
-        );
-        Ok((
-            armed.observation().clone(),
-            armed.writer_display.context("Missing notice")?,
-        ))
+        let history = format_exchange(question, message);
+        assert_eq!(armed.history_boundary()?.1, history);
+        let title = crate::conversation_layout::CONVERSATION_TITLE;
+        let draft = "Another one?";
+        let scene = staged_question_scene(&format!("{title}\n{draft}\n{history}"));
+        let order = &self.binding.receipt().observed_order;
+        let mut live = armed.observation().clone();
+        live.visit = Uuid::new_v4().to_string();
+        let edited = staged_question_scene(&format!(
+            "{title}\n{draft}\n{}",
+            history.replace("could", "would")
+        ));
+        live.content_revision = Some(digest(&edited));
+        assert!(StockTypedBaseline::reopen_shared(&self.reader, &live, order, &edited)?.is_none());
+        live.content_revision = Some(digest(&scene));
+        let (conversation, reopened) =
+            StockTypedBaseline::reopen_shared(&self.reader, &live, order, &scene)?
+                .context("Verified provider notice did not reopen")?;
+        assert_eq!(conversation, self.user().conversation);
+        assert_eq!(reopened.saved_notice_revision(), Some(revision));
+        let display = reopened.writer_display.context("Missing notice")?;
+        let (visit, recovered) = reopened
+            .saved_draft(&scene)?
+            .context("Missing unsent draft")?;
+        assert_eq!(recovered, draft);
+        assert_eq!(visit.visit, live.visit);
+        Ok((visit, display, recovered))
     }
 
     fn send(

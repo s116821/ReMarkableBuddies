@@ -986,19 +986,6 @@ fn commit<const SAVE: bool>(
                 );
                 match display {
                     WriterDisplay::Notice(revision) => {
-                        let reader_failure = |reason| {
-                            last.mode == Mode::Reader
-                                && last.completion.is_none()
-                                && crate::conversation_feedback::is_opened_reply(last)
-                                && last.text.as_deref()
-                                    == Some(
-                                        crate::conversation_feedback::describe_reason(
-                                            &reason, false,
-                                        )
-                                        .2,
-                                    )
-                        };
-                        let provider_failure = reader_failure(AttemptReason::ProviderFailure);
                         let selection_notice =
                             unread.is_some_and(|(_, notice, _)| notice.id == last.id);
                         ensure!(
@@ -1014,7 +1001,7 @@ fn commit<const SAVE: bool>(
                                     || (last.role == Role::Assistant
                                         && last.outcome == Outcome::Failed
                                         && (last.mode == Mode::Writer
-                                            || provider_failure
+                                            || reader_provider_notice(last)
                                             || selection_notice))),
                             "Notice does not match its original turn"
                         );
@@ -1188,6 +1175,21 @@ pub(crate) fn native_answer_visit(
         ) || (observation.evidence_procedure == INSTALLED_SAVED_DRAFT
             && binding.acquisition.is_inserted()
             && observation.order_revision.is_none()))
+}
+
+pub(super) fn reader_provider_notice(turn: &Turn) -> bool {
+    turn.mode == Mode::Reader
+        && turn.outcome == Outcome::Failed
+        && turn.completion.is_none()
+        && crate::conversation_feedback::is_opened_reply(turn)
+        && turn.text.as_deref()
+            == Some(
+                crate::conversation_feedback::describe_reason(
+                    &AttemptReason::ProviderFailure,
+                    false,
+                )
+                .2,
+            )
 }
 
 pub(super) fn matches_empty_native_root(

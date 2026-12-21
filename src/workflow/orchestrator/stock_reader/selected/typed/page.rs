@@ -367,6 +367,17 @@ pub(super) fn save_notice(
         page,
         revision,
     )?;
+    if message
+        == crate::conversation_feedback::describe_reason(&AttemptReason::ProviderFailure, false).2
+    {
+        scope.reader.remember_shared_input(
+            armed.observation(),
+            current.binding_revision(),
+            current.root_revision(),
+            &armed.page,
+            Some(revision),
+        );
+    }
     Ok(Some(armed))
 }
 

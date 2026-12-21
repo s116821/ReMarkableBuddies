@@ -477,7 +477,7 @@ pub(super) fn exercise(
         .iter()
         .any(|turn| turn.text.as_deref() == Some(SHORT)));
 
-    let (saved, notice) = scope.check_failed_followup(&claimed, &prepared, &mut model)?;
+    let (saved, notice, draft) = scope.check_failed_followup(&claimed, &prepared, &mut model)?;
     assert_eq!(model.calls, 5);
     let current = reader
         .writer_store()
@@ -503,7 +503,7 @@ pub(super) fn exercise(
     assert!(notice.draft().is_none());
     let (policy, token) = open()?;
     let binding = bound(&token)?;
-    let next = "Give another example";
+    let next = draft.as_str();
     let submit = |display| {
         submit_native_after_writer(reader, &policy, &binding, &saved, user(next), next, display)
     };
