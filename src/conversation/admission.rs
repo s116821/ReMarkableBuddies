@@ -242,25 +242,7 @@ impl SelectedAdmission {
         })
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    pub(crate) fn capture_images_locked(
-        store: &Store,
-        accepted: &SelectionToken,
-        capture_id: Uuid,
-        reads: &mut crate::storage::selection::SelectedReadBudget,
-    ) -> Result<super::SelectedCaptureImages> {
-        let snapshot = store
-            .selected_snapshot_with_budget(accepted.scope(), MAX_ITEMS, reads)?
-            .context("selected Reader capture unavailable")?
-            .snapshot;
-        ensure!(
-            snapshot.token == *accepted,
-            "selected Reader capture changed"
-        );
-        Self::capture_images_from_snapshot(&snapshot, capture_id, Some(reads))
-    }
-
-    fn capture_images_from_snapshot(
+    pub(crate) fn capture_images_from_snapshot(
         snapshot: &crate::storage::selection::SelectedSnapshot,
         capture_id: Uuid,
         mut reads: Option<&mut crate::storage::selection::SelectedReadBudget>,

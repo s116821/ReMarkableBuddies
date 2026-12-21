@@ -547,19 +547,7 @@ impl Selected {
         };
         #[cfg(any(target_os = "linux", test))]
         if let Some(policy) = &self.resident {
-            return self.with_resident(policy, ReaderPhase::Result, |store, reads| {
-                let snapshot = store
-                    .selected_snapshot_with_budget(
-                        self.admission.scope(),
-                        crate::storage::MAX_ITEMS,
-                        reads,
-                    )?
-                    .context("selected Reader document unavailable")?
-                    .snapshot;
-                anyhow::ensure!(
-                    snapshot.token == self.token,
-                    "selected Reader document changed"
-                );
+            return self.with_resident_snapshot(policy, ReaderPhase::Result, |_, _, snapshot| {
                 document(&snapshot)
             });
         }
@@ -631,9 +619,17 @@ impl Selected {
     fn capture_images(&self) -> Result<SelectedCaptureImages> {
         #[cfg(any(target_os = "linux", test))]
         if let Some(policy) = &self.resident {
-            return self.with_resident(policy, ReaderPhase::Result, |store, reads| {
-                SelectedAdmission::capture_images_locked(store, &self.token, self.capture, reads)
-            });
+            return self.with_resident_snapshot(
+                policy,
+                ReaderPhase::Result,
+                |_, reads, snapshot| {
+                    SelectedAdmission::capture_images_from_snapshot(
+                        &snapshot,
+                        self.capture,
+                        Some(reads),
+                    )
+                },
+            );
         }
         self.check()?;
         let images = self.admission.capture_images(&self.token, self.capture)?;
@@ -724,19 +720,7 @@ impl Selected {
             acknowledgment.user,
             acknowledgment.capture.record_id,
         )?;
-        let turn = selected.with_resident(&policy, phase, |store, reads| {
-            let snapshot = store
-                .selected_snapshot_with_budget(
-                    selected.admission.scope(),
-                    crate::storage::MAX_ITEMS,
-                    reads,
-                )?
-                .context("selected Reader Prepared input absent")?
-                .snapshot;
-            anyhow::ensure!(
-                snapshot.token == selected.token,
-                "selected Reader Prepared input changed"
-            );
+        let turn = selected.with_resident_snapshot(&policy, phase, |_, _, snapshot| {
             let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
             anyhow::ensure!(
                 projection.current_reference(acknowledgment.capture.namespace, selected.capture)?
@@ -905,12 +889,33 @@ impl Selected {
         phase: ReaderPhase,
         consume: impl FnOnce(&Store, &mut crate::storage::selection::SelectedReadBudget) -> Result<T>,
     ) -> Result<T> {
+        self.with_resident_snapshot(policy, phase, |store, reads, snapshot| {
+            // Release media handles before a mutation opens its own view.
+            drop(snapshot);
+            consume(store, reads)
+        })
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn with_resident_snapshot<T>(
+        &self,
+        policy: &ReaderPreferences,
+        phase: ReaderPhase,
+        consume: impl FnOnce(
+            &Store,
+            &mut crate::storage::selection::SelectedReadBudget,
+            crate::storage::selection::SelectedSnapshot,
+        ) -> Result<T>,
+    ) -> Result<T> {
         let mut reads = policy.reads(phase)?;
         let [catalog, preference] = policy.gates();
         SelectedAdmission::with_gates(&[self.admission.as_ref(), catalog, preference], |store| {
-            policy.verify_locked(store, &self.admission, &self.token, &mut reads)?;
+            // Use this exact verified document while all three gates are held.
+            // The next boundary still acquires and verifies its own snapshot.
+            let snapshot =
+                policy.verify_snapshot_locked(store, &self.admission, &self.token, &mut reads)?;
             policy.require_phase_time(phase)?;
-            consume(store, &mut reads)
+            consume(store, &mut reads, snapshot)
         })
     }
 
@@ -1048,37 +1053,27 @@ impl Selected {
             "Selected Reader source context requires fresh Interpret"
         );
         research.pending.set(ResearchProgress::Failed);
-        let context = self.with_resident(policy, ReaderPhase::Result, |store, reads| {
-            let snapshot = store
-                .selected_snapshot_with_budget(
-                    self.admission.scope(),
-                    crate::storage::MAX_ITEMS,
-                    reads,
-                )?
-                .context("Selected Reader research selection absent")?
-                .snapshot;
-            anyhow::ensure!(
-                snapshot.token == self.token,
-                "Selected Reader research selection changed"
-            );
-            let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
-            let user = self.project_user(&projection)?;
-            anyhow::ensure!(
-                user.outcome == Outcome::Interpreted
-                    && user.text.as_deref() == Some(question.as_str())
-                    && projection.current_reference(research.capture.namespace, self.capture)?
-                        == research.capture,
-                "Selected Reader research context changed"
-            );
-            Ok(ResearchContext {
-                conversation: self.root.record_id,
-                user: user.id,
-                capture: self.capture,
-                key: research.key.clone(),
-                records: projection.inspect(user.conversation)?,
-                media: snapshot.transaction.selected.media.clone(),
-            })
-        })?;
+        let context =
+            self.with_resident_snapshot(policy, ReaderPhase::Result, |_, _, snapshot| {
+                let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                let user = self.project_user(&projection)?;
+                anyhow::ensure!(
+                    user.outcome == Outcome::Interpreted
+                        && user.text.as_deref() == Some(question.as_str())
+                        && projection
+                            .current_reference(research.capture.namespace, self.capture)?
+                            == research.capture,
+                    "Selected Reader research context changed"
+                );
+                Ok(ResearchContext {
+                    conversation: self.root.record_id,
+                    user: user.id,
+                    capture: self.capture,
+                    key: research.key.clone(),
+                    records: projection.inspect(user.conversation)?,
+                    media: snapshot.transaction.selected.media.clone(),
+                })
+            })?;
         research.pending.set(ResearchProgress::ContextReady);
         Ok(context)
     }
