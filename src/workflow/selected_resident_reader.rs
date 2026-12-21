@@ -253,12 +253,12 @@ pub(crate) fn run(
             feature = "development-resident-bootstrap",
             feature = "development-input-diagnostics"
         ))]
-        if !blank_start {
+        {
             let pending = workflow
                 .resident_source
                 .as_ref()
                 .unwrap()
-                .peek_regional_writer();
+                .regional_writer_for_release(release.gesture);
             match pending {
                 // Editor-only startup must not turn a queued Writer request
                 // into permission to acquire a fresh handwritten page.

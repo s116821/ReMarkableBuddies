@@ -1061,10 +1061,11 @@ impl ResidentSourceOwner {
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
     ))]
-    pub(super) fn peek_regional_writer(
+    pub(super) fn regional_writer_for_release(
         &self,
+        gesture: ResidentGesture,
     ) -> Result<Option<super::resident_supervisor::writer_request::RegionalPin>> {
-        if !self.selection.has_installed_output() {
+        if gesture != ResidentGesture::Reader || !self.selection.has_installed_output() {
             return Ok(None);
         }
         self.session
@@ -4729,7 +4730,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::workflow::resident_runtime::tests::Fixture;
     #[cfg(feature = "installed-resident-output")]
-    use crate::workflow::resident_supervisor::writer_request::RefinementFixtureSlot;
+    use crate::workflow::resident_supervisor::writer_request::{
+        FixtureSlot, RefinementFixtureSlot, RegionalPin,
+    };
     use crate::workflow::{
         resident_client,
         resident_output::{
@@ -4777,7 +4780,7 @@ pub(crate) mod tests {
         delivery_fault: bool,
         observe_file_change: Option<ObserveFileChange>,
         #[cfg(feature = "installed-resident-output")]
-        writer_slot: Option<Rc<super::super::resident_supervisor::writer_request::FixtureSlot>>,
+        writer_slot: Option<Rc<FixtureSlot>>,
         #[cfg(feature = "installed-resident-output")]
         writer_slot_fault: bool,
         #[cfg(feature = "installed-resident-output")]
@@ -4868,6 +4871,14 @@ pub(crate) mod tests {
             } else {
                 Ok(())
             })
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn peek_regional_writer(&self) -> Result<Option<RegionalPin>> {
+            match &self.writer_slot {
+                Some(slot) => slot.peek_region(),
+                None => Ok(None),
+            }
         }
 
         #[cfg(feature = "installed-resident-output")]
@@ -6025,7 +6036,10 @@ pub(crate) mod tests {
 
     #[cfg(feature = "installed-resident-output")]
     pub(crate) enum StockFirstFixture {
-        Blank(Rc<RefCell<Option<crate::conversation::SourceObservation>>>),
+        Blank {
+            observed: Rc<RefCell<Option<crate::conversation::SourceObservation>>>,
+            queued: Rc<FixtureSlot>,
+        },
         Append {
             target: ConversationId,
             confirms_append: bool,
@@ -6113,11 +6127,11 @@ pub(crate) mod tests {
                 deleted_page,
             }) => (Some((*target, *confirms_append)), *deleted_page),
             Some(StockFirstFixture::Native { deleted_page }) => (None, *deleted_page),
-            Some(StockFirstFixture::Blank(_)) | None => (None, None),
+            Some(StockFirstFixture::Blank { .. }) | None => (None, None),
         };
-        let blank = match &stock {
-            Some(StockFirstFixture::Blank(observed)) => Some(observed),
-            _ => None,
+        let (blank, queued) = match &stock {
+            Some(StockFirstFixture::Blank { observed, queued }) => (Some(observed), Some(queued)),
+            _ => (None, None),
         };
         let mode = if append.is_some() {
             "reconnect-source-handoff-open-first-stock-notebook"
@@ -6168,7 +6182,7 @@ pub(crate) mod tests {
                         callback: RefCell::new(Some(callback)),
                     }
                 }),
-                writer_slot: None,
+                writer_slot: queued.cloned(),
                 writer_slot_fault: false,
                 refinement_slot: None,
             });
@@ -6194,7 +6208,10 @@ pub(crate) mod tests {
         owner.reconnect = reused;
         let mut release = released(Instant::now());
         if blank.is_some() {
-            release.gesture = crate::device::request_input::ResidentGesture::BlankStart;
+            release.gesture = ResidentGesture::BlankStart;
+            assert!(owner
+                .regional_writer_for_release(release.gesture)?
+                .is_none());
         }
         owner.begin_with_check(release, workflow.service_health.as_mut().unwrap(), || {
             verify_acquisition(&policy, &reader, &token)
@@ -6489,6 +6506,31 @@ pub(crate) mod tests {
         }
         if pages.len() > 1 && !confirm_target && !has_prior {
             assert!(position.is_file(), "one swipe should have been dispatched");
+        }
+        if let Some(slot) = queued {
+            finish?;
+            assert!(slot.pending(), "Blank Start consumed the Writer request");
+            if has_prior {
+                // Return from the blank page to its source, now in a two-page notebook.
+                std::fs::remove_file(&position)?;
+                let release = released(Instant::now());
+                let owner = workflow.resident_source.as_mut().unwrap();
+                let pin = owner
+                    .regional_writer_for_release(release.gesture)?
+                    .context("missing queued Writer request after Blank Start")?;
+                let health = workflow.service_health.as_mut().unwrap();
+                owner.begin(release, health)?;
+                let capture = owner.acquire(health)?;
+                assert_eq!(capture.notebook_source().0.order().len(), pages.len());
+                let claim = pin.claim(capture.document(), capture.page())?;
+                assert_eq!(&claim.request, slot.pin.request());
+                claim.consume()?;
+                assert!(owner
+                    .regional_writer_for_release(ResidentGesture::Reader)?
+                    .is_none());
+                finish_selected_request(&mut workflow)?;
+            }
+            return Ok(());
         }
         if let Some(slot) = retained_session {
             let session = workflow

@@ -669,6 +669,18 @@ impl FixtureSlot {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(crate) fn peek_region(&self) -> Result<Option<RegionalPin>> {
+        let path = self.pin.fixture_path.as_ref().unwrap();
+        let lease = Lease::reopen(path)?;
+        lock(&lease)?;
+        let mut pin = peek_locked(&lease)?;
+        if let Some(pin) = &mut pin {
+            pin.fixture_path = Some(path.clone());
+        }
+        Ok(pin)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(crate) fn at_release(&self, released: u64) -> Result<WriterAtRelease> {
         let lease = Lease::reopen(self.pin.fixture_path.as_ref().unwrap())?;
         observe_slot(&lease, released)

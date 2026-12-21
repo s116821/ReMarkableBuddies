@@ -2008,6 +2008,7 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Result<()> {
+    use crate::workflow::resident_supervisor::writer_request::{FixtureSlot, RegionalRequest};
     use crate::{
         conversation::{Record, SelectedBindingInspection, SelectedDomainProjection},
         workflow::{
@@ -2016,7 +2017,7 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
     };
     use std::{cell::RefCell, rc::Rc};
 
-    let fixture = shared_reader_fixture()?;
+    let fixture = shared_reader_fixture_with_writer(true)?;
     let SharedReaderFixture {
         store,
         document,
@@ -2035,6 +2036,13 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
         )
     };
     let source = Uuid::new_v4();
+    let queued = Rc::new(FixtureSlot::new(RegionalRequest {
+        document: *document,
+        page: source,
+        operation: Uuid::new_v4(),
+        request: "Make a note from this region".into(),
+        guidance: None,
+    }));
     let observed = Rc::new(RefCell::new(None));
     let saved = Rc::new(RefCell::new(Vec::new()));
     let (policy, token) = open_editor()?;
@@ -2044,7 +2052,10 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
         token,
         *document,
         &[source],
-        StockFirstFixture::Blank(observed.clone()),
+        StockFirstFixture::Blank {
+            observed: observed.clone(),
+            queued: queued.clone(),
+        },
         Some(FirstAnswerFixture {
             writes: Rc::default(),
             saved: Some(saved.clone()),
@@ -2084,10 +2095,14 @@ fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Res
         token,
         *document,
         &[source, live.page],
-        StockFirstFixture::Blank(observed),
+        StockFirstFixture::Blank {
+            observed,
+            queued: queued.clone(),
+        },
         None,
         |_| writer::command::NoModel,
     )?;
+    assert!(!queued.pending());
     assert_eq!(attempts(store)?.len(), 1);
     let (policy, token) = open_editor()?;
     assert_eq!(token, snapshot.token);
