@@ -128,6 +128,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         guidance: Option<String>,
         capture: &ResidentSourceCapture,
         dispatch: &Dispatch<'_>,
+        handwriting: Option<crate::handwriting::runtime::Capture>,
         export: Option<NoteExport>,
     ) -> Result<()> {
         dispatch.require_ledger(&self.ledger)?;
@@ -142,12 +143,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             association,
             conversation,
             expected,
-            capture:
-                PreparedResidentCapture {
-                    original_png,
-                    evidence,
-                    ..
-                },
+            capture: PreparedResidentCapture { original_png, .. },
             deadline,
         } = self.prepare_installed_writer_capture(
             capture,
@@ -159,7 +155,6 @@ impl<M: LLMEngine> Orchestrator<M> {
                 WriterCapture::Draft
             },
         )?;
-        let source_sha256 = evidence.original_png.sha256;
 
         let recognition_deadline = deadline - Duration::from_secs(150);
         let mut progress = || {
@@ -177,13 +172,6 @@ impl<M: LLMEngine> Orchestrator<M> {
             Ok(())
         };
         let page_image = notebook::admit_target(page, original_png, &mut |_| progress())?;
-        let handwriting = dispatch.handwriting_runtime(&self.ledger)?.map(|runtime| {
-            runtime.capture(
-                &store,
-                &std::collections::BTreeSet::from([source_sha256]),
-                &mut || progress().map_err(|_| crate::handwriting::ContextFailure::Canceled),
-            )
-        });
         ensure!(
             handwriting
                 .as_ref()

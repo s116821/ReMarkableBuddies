@@ -591,7 +591,11 @@ impl<M: LLMEngine> Orchestrator<M> {
                         || receipt.observed_page != capture.page()
                 }) && dispatch.config.reader_enabled()
                     && observed_book.as_ref().is_ok_and(Option::is_none);
-                let (intent, guidance) = self.classify_source_submission(
+                let source_submission::ClassifiedSubmission {
+                    intent,
+                    guidance,
+                    current_page_handwriting,
+                } = self.classify_source_submission(
                     capture,
                     dispatch,
                     opened.as_deref_mut(),
@@ -628,7 +632,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                     }
                     SourceIntent::WriterCurrentPage { request, .. } => {
                         return self.run_resident_current_page_writer(
-                            request, guidance, capture, dispatch, None,
+                            request,
+                            guidance,
+                            capture,
+                            dispatch,
+                            current_page_handwriting,
+                            None,
                         );
                     }
                     SourceIntent::WriterExportCurrentPage {
@@ -643,6 +652,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                             guidance,
                             capture,
                             dispatch,
+                            current_page_handwriting,
                             Some(export),
                         );
                     }

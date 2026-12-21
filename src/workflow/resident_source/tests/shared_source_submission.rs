@@ -441,6 +441,7 @@ impl GuidanceMark {
     }
 }
 struct SubmissionModel {
+    reference: Option<String>,
     guidance: Option<GuidanceMark>,
     submission: Submission,
     last_visible_text: Option<String>,
@@ -509,6 +510,7 @@ pub(in crate::workflow) fn current_page_save_model(
 
 fn routed_draft_model(png: &[u8], submission: Submission) -> SubmissionModel {
     SubmissionModel {
+        reference: None,
         guidance: None,
         submission,
         last_visible_text: None,
@@ -596,6 +598,20 @@ impl crate::LLMEngine for SubmissionModel {
                 } else {
                     assert!(source.contains(GUIDE_TEXT));
                 }
+            }
+        }
+        if let Some(reference) = &self.reference {
+            if step < 2 {
+                let [example, target] = self.images.as_slice() else {
+                    panic!("expected one confirmed example followed by the source");
+                };
+                assert_eq!(example, reference);
+                assert_ne!(example, target);
+                let descriptor: serde_json::Value = serde_json::from_str(&self.text[2])?;
+                assert_eq!(descriptor["kind"], "confirmed-example");
+                assert_eq!(descriptor["corrected_text"], "Reference handwriting only");
+            } else {
+                assert!(!self.text.join("\n").contains("Reference handwriting only"));
             }
         }
         let reply = self.scripted_reply()?;
@@ -744,7 +760,7 @@ impl SubmissionModel {
         }
         match (step, self.submission.expects_writer_output()) {
             (0, writer) => {
-                let [image] = self.images.as_slice() else {
+                let [image] = &self.images[usize::from(self.reference.is_some())..] else {
                     panic!("expected exactly one original page at intent intake");
                 };
                 assert!(self.text[0].contains("circled or highlighted"));
@@ -780,7 +796,8 @@ impl SubmissionModel {
                         (&Role::Assistant, &Mode::Reader, "Earlier answer")
                     );
                 } else {
-                    assert_eq!(self.text.len(), 1, "fresh notebook has no history part");
+                    let parts = if self.reference.is_some() { 4 } else { 1 };
+                    assert_eq!(self.text.len(), parts, "fresh notebook has no history part");
                 }
                 if self.submission == Submission::Unclear {
                     return Ok(r#"{"intent":"unresolved"}"#.into());
@@ -848,7 +865,7 @@ impl SubmissionModel {
             }
             (1, true) => {
                 assert_eq!(
-                    self.images.as_slice(),
+                    &self.images[usize::from(self.reference.is_some())..],
                     &[self.source.borrow().clone().unwrap()]
                 );
                 let manifest: serde_json::Value =
@@ -1148,6 +1165,7 @@ fn installed_circled_save_keeps_an_exact_region_association() -> Result<()> {
         );
         let steps = Rc::new(Cell::new(0));
         let model = SubmissionModel {
+            reference: None,
             guidance: None,
             submission: Submission::SaveRegion(action, shape, index),
             last_visible_text: None,
@@ -1443,6 +1461,7 @@ fn check_installed_notebook_save(
         let revision = format!("Draft revision {}.", index + 1);
         let draft = complete_notebook_draft(&revision);
         let model = SubmissionModel {
+            reference: None,
             guidance,
             submission: Submission::SaveNotebook(save),
             last_visible_text: Some(revision),
@@ -1607,6 +1626,7 @@ fn installed_source_page_saves_reuse_the_note_after_placement_refusal() -> Resul
         );
         let steps = Rc::new(Cell::new(0));
         let model = SubmissionModel {
+            reference: None,
             guidance: None,
             submission: Submission::Save(save),
             last_visible_text: None,
@@ -1804,7 +1824,7 @@ fn check_shared_lower_right_submissions(
             _ => "reconnect-source-handoff",
         };
         let base = std::env::temp_dir().join(format!("shared-source-{}", ConversationId::new_v4()));
-        let config: crate::config::Config = serde_json::from_value(serde_json::json!({
+        let mut config: crate::config::Config = serde_json::from_value(serde_json::json!({
             "paths": StorePaths {
                 data: base.join("data"),
                 cache: base.join("cache"),
@@ -1822,6 +1842,35 @@ fn check_shared_lower_right_submissions(
                 .map_err(|report| report.into_ordinary_startup_error())?
         } else {
             Arc::new(Store::open(config.paths.clone())?)
+        };
+        let reference = if !reader_enabled
+            && submission == Submission::PageVisual(PageVisual::Mixed)
+        {
+            use crate::handwriting::{self, LocalCorrections, Provider};
+            let profile = ConversationId::new_v4();
+            config.handwriting = handwriting::Configuration {
+                enabled: true,
+                profile: Some(profile),
+            };
+            let sample = STANDARD.encode(PageVisual::DrawingOnly.display_png()?);
+            let command = serde_json::json!({
+                "handwriting_version": 1, "command": "confirm", "profile": profile,
+                "correction": ConversationId::new_v4(), "operation": ConversationId::new_v4(),
+                "expected_heads": [], "confirmation": "user-confirmed", "confirmed_ms": 1,
+                "original_text": "Earlier reading", "corrected_text": "Reference handwriting only",
+                "provenance": {"kind": "caller-confirmed-sample", "description": "Synthetic Writer instruction", "source": null},
+                "sample_png_base64": sample,
+            });
+            let input =
+                handwriting::parse(&mut std::io::Cursor::new(serde_json::to_vec(&command)?))
+                    .unwrap();
+            let result = LocalCorrections::new(store.clone(), &config)
+                .unwrap()
+                .execute(input);
+            assert_eq!(result.status, handwriting::Status::Complete);
+            Some(sample)
+        } else {
+            None
         };
         let (mut workflow, events, _notify) =
             workflow_with_store(mode, vec![], Duration::ZERO, &store);
@@ -1888,6 +1937,7 @@ fn check_shared_lower_right_submissions(
         let steps = Rc::new(Cell::new(0));
         let source = Rc::new(RefCell::new(None));
         let model = SubmissionModel {
+            reference,
             guidance,
             submission,
             last_visible_text,
@@ -4702,6 +4752,7 @@ fn check_ordinary_submissions(
                 edited: saved_readback == Some(SavedReadback::EditedWhileAnswering),
             }),
             inner: SubmissionModel {
+                reference: None,
                 guidance: None,
                 submission,
                 last_visible_text: None,
@@ -7007,6 +7058,7 @@ fn check_reopened_replacement(
     let model = PageFirstModel {
         case: "cold reopened replacement".into(),
         inner: SubmissionModel {
+            reference: None,
             guidance: None,
             submission: Submission::Reader,
             last_visible_text: None,
