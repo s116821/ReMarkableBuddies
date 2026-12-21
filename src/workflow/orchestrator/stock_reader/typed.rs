@@ -1010,6 +1010,28 @@ impl<'a> StockTypedPage<'a> {
         Ok(())
     }
 
+    fn observe_source_scene(&mut self) -> Result<(SourceObservation, Vec<u8>)> {
+        Self::read_progress(self.workflow, self.input)?;
+        let owner = &self.state.owner;
+        let editor = self.visit.editor(owner);
+        let active =
+            self.notebook
+                .submitted_scene(owner.document, owner.page, editor, &owner.visit);
+        let left = || crate::workflow::conversation_dispatch::LeftSubmittedPage(owner.clone());
+        let (selected, scene) = match active {
+            Err(error)
+                if error
+                    .downcast_ref::<crate::device::native_page::NoOpenDocument>()
+                    .is_some_and(|closed| closed.session == editor) =>
+            {
+                return Err(anyhow::Error::msg(left()))
+            }
+            result => result?.with_context(left)?,
+        };
+        let observation = self.visit.observation(&selected, digest(&scene), false)?;
+        Ok((observation, scene))
+    }
+
     fn settled_readback(mut self, delivery: &Result<TypedReplyDelivery>) -> TypedReadback {
         // Dispatch can report a provider failure even after it successfully
         // showed a notice. Recheck that save without masking the original error.
@@ -1234,6 +1256,10 @@ impl<'a> StockTypedPage<'a> {
             edit.action,
             EditAction::PresentAnswer | EditAction::PresentFeedback
         ) {
+            if matches!(self.visit, TypedVisit::Native { .. }) {
+                self.workflow
+                    .listen_for_typed_save(&selected, &self.previous, &expected);
+            }
             output.wait_for_submitted_text(
                 &target,
                 Some(&self.previous),
@@ -1363,13 +1389,21 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
         ledger: &Ledger,
         binding: &HistoricalPageAssociation,
     ) -> Result<SourceObservation> {
-        let current = self.observe_source()?;
+        let (current, scene) = self.observe_source_scene()?;
         if let TypedVisit::Native { config, .. } = self.visit {
             let question = self
                 .question
                 .take()
-                .filter(|_| self.state.matches_source(&current))
+                .filter(|confirmed| {
+                    self.state.matches_source(&current)
+                        || (self.state.owner.matches_source(&current)
+                            && native_text::read(&scene)
+                                .and_then(|saved| TopInsertion::Draft.read(confirmed, &saved))
+                                .is_ok_and(|draft| !draft.is_empty()))
+                })
                 .map(|page| StockTypedBaseline {
+                    // Arm against the confirmed history, while the reply keeps
+                    // its original write seal. Only Submit can accept the draft.
                     observation: current.clone(),
                     binding_revision: binding.binding_revision(),
                     root_revision: Some(binding.root_revision()),
@@ -1407,24 +1441,8 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
     }
 
     fn observe_source(&mut self) -> Result<SourceObservation> {
-        Self::read_progress(self.workflow, self.input)?;
-        let owner = &self.state.owner;
-        let editor = self.visit.editor(owner);
-        let active =
-            self.notebook
-                .submitted_scene(owner.document, owner.page, editor, &owner.visit);
-        let left = || crate::workflow::conversation_dispatch::LeftSubmittedPage(owner.clone());
-        let (selected, scene) = match active {
-            Err(error)
-                if error
-                    .downcast_ref::<crate::device::native_page::NoOpenDocument>()
-                    .is_some_and(|closed| closed.session == editor) =>
-            {
-                return Err(anyhow::Error::msg(left()))
-            }
-            result => result?.with_context(left)?,
-        };
-        self.visit.observation(&selected, digest(&scene), false)
+        self.observe_source_scene()
+            .map(|(observation, _)| observation)
     }
 
     fn begin_typed_edit<'a>(&'a mut self, edit: &'a Edit) -> TypedPageEdit<'a> {
@@ -1536,6 +1554,9 @@ mod tests {
             },
         );
         assert_eq!(Draft.read(&previous, &separated)?, format!("{text}\n"));
+        let mut changed_ink = separated.clone();
+        changed_ink.scene_records.push(vec![0]);
+        assert!(Draft.read(&previous, &changed_ink).is_err());
 
         let mut stale = inline.clone();
         let old_character = stale.paragraphs[3..]

@@ -667,7 +667,7 @@ impl SharedStockReader {
             page::claim_answer(self, &proof, &accepted, &generated, |_| true)?;
         fs::DirBuilder::new().mode(0o700).create(directory)?;
         let path = directory.join("answer.rm");
-        let saved = staged_question_scene(&format!("{heading}{prefix}{tail}"));
+        let saved = staged_question_scene(&format!("{title}\ndouble that\n{prefix}{tail}"));
         fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -693,9 +693,22 @@ impl SharedStockReader {
         let mut observed = proof.source().clone();
         observed.content_revision = Some(revision);
         observed.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
-        pending
+        let root = pending
             .context("First answer not claimed")?
             .complete_editor_answer(&observed, Some(&page))?;
+        let next = StockTypedBaseline::saved_selected_reply(
+            observed,
+            self.binding.binding_revision(),
+            root,
+            page,
+        )?;
+        crate::workflow::resident_source::editor::check_typed_listener(
+            &heading,
+            &format!("{prefix}{tail}"),
+            &next,
+        )?;
+        let (_, draft) = next.saved_draft(&saved)?.context("Missing next draft")?;
+        assert_eq!(draft, "double that");
         Ok(())
     }
 
