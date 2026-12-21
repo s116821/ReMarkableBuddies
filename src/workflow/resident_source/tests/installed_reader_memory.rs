@@ -103,6 +103,27 @@ impl crate::LLMEngine for ReaderModel {
             .first()
             .is_some_and(|part| part.contains("return one line: TRANSCRIPTION:"));
         Ok(match calls.len() {
+            1 if self.parts[0].contains("question_box") => {
+                let mut reading = json!({
+                    "status":"complete", "question":self.question,
+                    "question_box":[130,35,200,50],
+                    "handwritten_question_mark": if self.case.has_mark() || self.case == Case::MarkedOnly { "present" } else { "absent" },
+                    "request_web": self.intent,
+                });
+                if self.case == Case::MarkedOnly {
+                    reading["status"] = "marked-only".into();
+                } else {
+                    reading["selection_center"] = json!([385,230]);
+                    reading["selection_subject"] = "compass".into();
+                }
+                reading.to_string()
+            }
+            2 | 3 if self.parts[0].contains("Return only the answer text") => {
+                if self.case == Case::ProviderRefused {
+                    return Err(crate::llm::ProviderRefused.into());
+                }
+                NOTEBOOK.to_owned()
+            }
             1 if legacy_analysis => format!(
                 "QUESTION: {}\nQUESTION_BOX: 130,35,200,50\nSELECTION_CENTER: 385,230\nSELECTION_SUBJECT: compass\n---\nANSWER: {NOTEBOOK}",
                 self.question

@@ -2,7 +2,6 @@
 use super::super::{
     conversation_dispatch::followup_research,
     orchestrator::{
-        ordinary_pdf::analysis_prompt,
         source_recognition::{parse_source_submission, routing_with_reader_prompt, SourceIntent},
         AnalysisResult, Orchestrator,
     },
@@ -514,13 +513,7 @@ impl Opened {
             })
         };
         let targets = reader.writer_store().source_target_generation()?.is_some();
-        let mut reading_prompt = analysis_prompt(true, targets, true);
-        if targets {
-            reading_prompt.push('\n');
-            reading_prompt.push_str(crate::conversation::target::GEOMETRY_CONTRACT);
-        }
-        let prompt =
-            routing_with_reader_prompt(policy.config().export_destination(), &reading_prompt);
+        let prompt = routing_with_reader_prompt(policy.config().export_destination(), targets);
         engine.clear_content();
         if let Some(context) = &handwriting {
             let parts = crate::handwriting::runtime::researched_reader_payload(

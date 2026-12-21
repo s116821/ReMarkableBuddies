@@ -463,6 +463,18 @@ fn matches_runtime(
 }
 
 #[cfg(feature = "installed-resident-output")]
+fn tracks_first_notebook_output(binding: &crate::conversation::HistoricalPageAssociation) -> bool {
+    use super::resident_output::development::{UNIFIED_BINDING_PROCEDURE, UNWRITTEN_SCENE};
+
+    let receipt = binding.receipt();
+    binding.locally_installed()
+        && receipt.acquisition.is_inserted()
+        && receipt.source.evidence_procedure == UNIFIED_BINDING_PROCEDURE
+        && (receipt.persisted_revision == UNWRITTEN_SCENE
+            || crate::storage::valid_digest(&receipt.persisted_revision))
+}
+
+#[cfg(feature = "installed-resident-output")]
 struct DisplayedReaderPrefix {
     question: Option<String>,
     typed: String,
@@ -2924,39 +2936,45 @@ impl ResidentSourceOwner {
         else {
             anyhow::bail!("opened Buddy page binding unavailable");
         };
+        let receipt = binding.receipt();
+        let unwritten =
+            receipt.persisted_revision == super::resident_output::development::UNWRITTEN_SCENE;
+        let initial_display = if placement.newly_created || placement.recovered {
+            true
+        } else if tracks_first_notebook_output(&binding) {
+            if ledger.first_scene_output_available(&binding)? {
+                let blank = backend
+                    .resume_blank_notebook(&placement.target, &receipt.persisted_revision)?;
+                if !blank {
+                    ledger.close_unwritten_scene(&binding)?;
+                }
+                blank
+            } else {
+                ensure!(
+                    !unwritten || !backend.observes_unwritten_scene(&placement.target)?,
+                    "unwritten Reader scene baseline has already closed"
+                );
+                false
+            }
+        } else {
+            false
+        };
         let reopened_watch = if !matches_runtime(&binding, &placement.runtime) {
             ensure!(
                 binding.locally_installed() && binding.receipt().acquisition.is_inserted(),
                 "upgraded Reader page lacks a local installed binding"
             );
             // Preserve the current scene, including any edits saved after the last answer.
-            let watch = backend
-                .watch_reused_reader_save(&placement.runtime, &placement.target, &binding)?
-                .context("upgraded Reader page has no current scene watch")?;
+            let watch = if initial_display {
+                backend.watch_reader_save(&placement.runtime, &placement.target, &binding)?
+            } else {
+                backend.watch_reused_reader_save(&placement.runtime, &placement.target, &binding)?
+            }
+            .context("upgraded Reader page has no current scene watch")?;
             super::resident_output::exact(&self.output_observe(health, end)?, &placement.target)?;
             Some(watch)
         } else {
             None
-        };
-        let initial_display = if !placement.newly_created
-            && binding.receipt().persisted_revision
-                == super::resident_output::development::UNWRITTEN_SCENE
-        {
-            let unwritten = backend.observes_unwritten_scene(&placement.target)?;
-            let available = ledger.first_scene_output_available(&binding)?;
-            if unwritten {
-                ensure!(
-                    available,
-                    "unwritten Reader scene baseline has already closed"
-                );
-            } else if available {
-                // An independently materialized scene may contain user edits.
-                // Later absence cannot restore the unwritten baseline.
-                ledger.close_unwritten_scene(&binding)?;
-            }
-            unwritten
-        } else {
-            placement.newly_created || placement.recovered
         };
         let stage_title = continue_captured_reader
             && placement.newly_created
@@ -4364,6 +4382,7 @@ impl ResidentSourceOwner {
                     }
                     Err(error)
                         if retained_root.is_some()
+                            || (!initial_display && tracks_first_notebook_output(binding))
                             || binding.receipt().persisted_revision
                                 == super::resident_output::development::UNWRITTEN_SCENE
                             || error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -4433,8 +4452,9 @@ impl ResidentSourceOwner {
         #[cfg(feature = "installed-resident-output")]
         let mut scene_claim = if let Some(binding) = association.filter(|binding| {
             !append
-                && binding.receipt().persisted_revision
+                && (binding.receipt().persisted_revision
                     == super::resident_output::development::UNWRITTEN_SCENE
+                    || (initial_display && tracks_first_notebook_output(binding)))
         }) {
             if ledger.first_scene_output_available(binding)? {
                 Some(binding)
@@ -4449,7 +4469,8 @@ impl ResidentSourceOwner {
             None
         };
         #[cfg(feature = "installed-resident-output")]
-        let mut verify_reopened_scene = reopened && !append;
+        // First-display input revalidates the pinned blank revision in the renderer.
+        let mut verify_reopened_scene = reopened && !append && !initial_display;
         #[cfg(feature = "installed-resident-output")]
         let check_before_input = bound_input || scene_claim.is_some();
         #[cfg(feature = "installed-resident-output")]
@@ -7824,6 +7845,20 @@ pub(crate) mod tests {
                 test_observe_notebook_revision, UNWRITTEN_SCENE,
             };
             Ok(test_observe_notebook_revision(root, facts)? == UNWRITTEN_SCENE)
+        }
+
+        #[cfg(feature = "installed-resident-output")]
+        fn resume_blank_notebook(&mut self, facts: &ReaderFacts, bound: &str) -> Result<bool> {
+            use std::os::unix::fs::MetadataExt;
+
+            let Some(root) = &self.unwritten_scene_root else {
+                return Ok(false);
+            };
+            let meta = std::fs::metadata(root)?;
+            let revision = super::super::resident_output::development::NativeOutputBackend::resumable_blank_revision(
+                root, facts, (meta.uid(), meta.gid()), bound,
+            )?;
+            Ok(revision.is_some())
         }
 
         fn supports_page_text(&self, text: ResidentOutputText<'_>, new_page: bool) -> Result<bool> {

@@ -2336,22 +2336,18 @@ fn answer_that_only_fits_without_legacy_markers() -> String {
     answer.trim_end().to_owned()
 }
 
-const UNCLEAR_WEB_READING: &str = "\
-QUESTION: What is the answer to this?\n\
-REQUEST_WEB_JSON: {\"version\":1,\"intent\":\"unclear\"}\n\
-QUESTION_BOX: 130,496,438,33\n\
-SELECTION_CENTER: 356,266\n\
-SELECTION_SUBJECT: division expression 24 / 6\n\
----\n\
-ANSWER: Deferred";
+const UNCLEAR_WEB_READING: &str = r#"{
+    "status":"complete","question":"What is the answer to this?",
+    "question_box":[130,496,438,33],"handwritten_question_mark":"present",
+    "request_web":{"version":1,"intent":"unclear"},
+    "selection_center":[356,266],"selection_subject":"division expression 24 / 6"
+}"#;
 
-const READABLE_QUESTION_WITHOUT_SELECTION: &str = "\
-QUESTION: Explain this?\n\
-QUESTION_BOX: 130,35,200,50\n\
-HANDWRITTEN_QUESTION_MARK: present\n\
-REQUEST_WEB_JSON: {\"version\":1,\"intent\":\"no-restriction\"}\n\
----\n\
-ANSWER: NONE";
+const READABLE_QUESTION_WITHOUT_SELECTION: &str = r#"{
+    "status":"marked-only","question":"Explain this?",
+    "question_box":[130,35,200,50],"handwritten_question_mark":"present",
+    "request_web":{"version":1,"intent":"no-restriction"}
+}"#;
 
 impl crate::LLMEngine for PageFirstModel {
     fn guarded_timeout(&self) -> Option<Duration> {
@@ -2705,13 +2701,14 @@ impl crate::LLMEngine for PageFirstModel {
         if interpreting {
             let prompt = &self.inner.text[0];
             assert!(prompt.contains("When a separate question is written nearby"));
-            assert!(prompt.contains("ANSWER: Deferred"));
-            assert!(!prompt.contains("ANSWER: [concise answer"));
+            assert!(prompt.contains("question_box"));
+            assert!(!prompt.contains("QUESTION:"));
+            assert!(!prompt.contains("ANSWER:"));
             assert!(prompt.contains("A marked equation, label, or passage is source material"));
             if self.target_geometry {
-                assert!(prompt.contains(crate::conversation::target::GEOMETRY_CONTRACT));
+                assert!(prompt.contains(crate::conversation::target::candidate_geometry_contract()));
             } else {
-                assert!(prompt.contains("Describe the selected subject"));
+                assert!(prompt.contains("selection_subject"));
             }
             assert!(!prompt.contains(QUESTION));
             if self.writer_enabled
@@ -2737,29 +2734,30 @@ impl crate::LLMEngine for PageFirstModel {
                 );
                 self.inner.text.pop();
             }
-            let reply = self.inner.execute()?;
-            if self.writer_enabled {
-                let reading = self.reader_proposal.map(str::to_owned).unwrap_or_else(|| {
-                    let intent = serde_json::json!({"version":1,"intent":"no-restriction"});
-                    let subject = if self.target_geometry {
-                        let target = serde_json::json!({
-                            "subject": "24 / 6",
-                            "geometry": {
-                                "components": [[[450000,180000],[550000,180000],[550000,270000],[450000,270000]]]
-                            },
-                            "understanding": {"status": "interpreted"}
-                        });
-                        format!("TARGET_JSON: {target}")
-                    } else {
-                        "SELECTION_SUBJECT: 24 / 6".to_owned()
-                    };
-                    let mark = if self.marked_question {
-                        "HANDWRITTEN_QUESTION_MARK: present\n"
-                    } else {
-                        ""
-                    };
-                    format!("QUESTION: {QUESTION}\nQUESTION_BOX: 130,35,200,50\n{mark}SELECTION_CENTER: 385,230\n{subject}\nREQUEST_WEB_JSON: {intent}\n---\nANSWER: Deferred")
+            self.inner.execute()?;
+            let reading = if let Some(proposal) = self.reader_proposal {
+                serde_json::from_str::<serde_json::Value>(proposal)?
+            } else {
+                let mut value = serde_json::json!({
+                    "status":"complete", "question":QUESTION, "question_box":[130,35,200,50],
+                    "handwritten_question_mark": if self.marked_question {"present"} else {"absent"},
+                    "request_web":{"version":1,"intent":"no-restriction"},
+                    "selection_center":[385,230],
                 });
+                if self.target_geometry {
+                    value["target"] = serde_json::json!({
+                        "subject": "24 / 6",
+                        "geometry": {
+                            "components": [[[450000,180000],[550000,180000],[550000,270000],[450000,270000]]]
+                        },
+                        "understanding": {"status": "interpreted"}
+                    });
+                } else {
+                    value["selection_subject"] = "24 / 6".into();
+                }
+                value
+            };
+            if self.writer_enabled {
                 assert_eq!(
                     self.inner.images.len(),
                     1,
@@ -2772,10 +2770,14 @@ impl crate::LLMEngine for PageFirstModel {
                 4,
                 "Reader-only input keeps the detail views"
             );
-            return Ok(self.reader_proposal.map_or(reply, str::to_owned));
+            return Ok(reading.to_string());
         }
         if answering {
             self.inner.steps.set(step + 1);
+            if self.inner.text[0].contains("Return only the answer text") {
+                assert!(!self.inner.text[0].contains("Return only one JSON object"));
+                return Ok(self.answer.to_owned());
+            }
             return Ok(
                 serde_json::json!({"status":"answered","text":self.answer,"citations":[]})
                     .to_string(),
@@ -3456,18 +3458,25 @@ fn installed_reader_stock_adjacent_navigation_requires_a_binding_and_waits_for_s
 
 #[test]
 fn installed_reader_reuses_an_unwritten_page_after_saving_an_answer_while_away() -> Result<()> {
-    check_ordinary_submissions(
-        [(
-            None,
-            Submission::Reader,
+    for timing in [
+        FirstSceneSave::Absent,
+        FirstSceneSave::BeforeBinding,
+        FirstSceneSave::BeforeInput,
+    ] {
+        check_ordinary_submissions(
+            [(
+                None,
+                Submission::Reader,
+                false,
+                false,
+                Some(SubmissionFailure::DepartAfterOpening),
+                None,
+            )],
             false,
-            false,
-            Some(SubmissionFailure::DepartAfterOpening),
-            None,
-        )],
-        false,
-        Some(SavedReadback::FirstScene(FirstSceneSave::Absent)),
-    )
+            Some(SavedReadback::FirstScene(timing)),
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -4000,7 +4009,7 @@ fn check_ordinary_submissions(
             _ => None,
         };
         let reader_proposal = match failure {
-            Some(SubmissionFailure::UnclearSelection) => Some("NONE"),
+            Some(SubmissionFailure::UnclearSelection) => Some(r#"{"status":"none"}"#),
             Some(SubmissionFailure::UnclearWebIntent) => Some(UNCLEAR_WEB_READING),
             Some(SubmissionFailure::ReadableQuestionWithoutSelection) => {
                 Some(READABLE_QUESTION_WITHOUT_SELECTION)
@@ -5459,6 +5468,14 @@ fn check_ordinary_submissions(
                     anyhow::bail!("the unwritten page lost its original binding");
                 };
                 assert!(ledger.first_scene_output_available(&binding)?);
+                let scene_path = base
+                    .join("stock-notebook")
+                    .join(document.to_string())
+                    .join(format!("{target}.rm"));
+                if saved_readback == Some(SavedReadback::FirstScene(FirstSceneSave::BeforeInput)) {
+                    // Stock materializes the blank page while the user is away.
+                    std::fs::write(&scene_path, EMPTY_FIRST_SCENE)?;
+                }
                 std::fs::write(
                     observed_open_page.with_file_name("returned-to-insertion-source"),
                     [],
@@ -5506,19 +5523,26 @@ fn check_ordinary_submissions(
                     .any(|record| matches!(record, Record::Turn(turn)
                     if turn.exchange != answer.exchange && turn.outcome == Outcome::Completed
                         && turn.text.as_deref() == Some("Four."))));
-                std::fs::remove_file(&position)?;
-                std::fs::remove_file(&observed_open_page)?;
-                let model_calls = steps.get();
-                let error = service
-                    .run_iteration_with_trigger(true, Some(&dispatch), Some(&config))
-                    .expect_err("a missing scene after confirmed output must refuse");
-                assert!(
-                    format!("{error:#}")
-                        .contains("unwritten Reader scene baseline has already closed"),
-                    "{error:#}"
-                );
-                assert_eq!(steps.get(), model_calls);
-                assert_eq!(written.borrow().len(), 2);
+                if binding.receipt().persisted_revision
+                    == super::super::super::resident_output::development::UNWRITTEN_SCENE
+                {
+                    if scene_path.exists() {
+                        std::fs::remove_file(&scene_path)?;
+                    }
+                    std::fs::remove_file(&position)?;
+                    std::fs::remove_file(&observed_open_page)?;
+                    let model_calls = steps.get();
+                    let error = service
+                        .run_iteration_with_trigger(true, Some(&dispatch), Some(&config))
+                        .expect_err("a missing scene after confirmed output must refuse");
+                    assert!(
+                        format!("{error:#}")
+                            .contains("unwritten Reader scene baseline has already closed"),
+                        "{error:#}"
+                    );
+                    assert_eq!(steps.get(), model_calls);
+                    assert_eq!(written.borrow().len(), 2);
+                }
                 Some(evidence_ids)
             } else {
                 None

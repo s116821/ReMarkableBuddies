@@ -25,6 +25,27 @@ mod selected_note_save;
 #[path = "typed_note.rs"]
 mod typed_note;
 
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn routed_reader_fixture(question: &str, marked: bool) -> String {
+    json!({
+        "intent": "reader",
+        "reading": {
+            "status": "complete",
+            "question": question,
+            "question_box": [10,10,60,30],
+            "handwritten_question_mark": if marked { "present" } else { "absent" },
+            "selection_center": [153,204],
+            "target": {
+                "subject": "arithmetic",
+                "geometry": {"components": [[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},
+                "understanding": {"status": "interpreted"}
+            },
+            "request_web": {"version":1,"intent":"no-restriction"}
+        }
+    })
+    .to_string()
+}
+
 struct Model<'a> {
     writer: &'a SelectedAdmission,
     store: &'a Store,
@@ -840,11 +861,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
                     } else {
                         "24 / 6"
                     };
-                    let center = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
-                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
-                    return Ok(json!({"intent":"reader","reading":format!(
-                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\nSELECTION_CENTER: 153,204\n{center}\n{web}\n---\nANSWER: Deferred"
-                    )}).to_string());
+                    return Ok(routed_reader_fixture(question, false));
                 }
                 (Request::InitialReader, 1) => "ANSWER: 4",
                 (Request::FollowUp, 1) => "ANSWER: 8",
@@ -1004,7 +1021,7 @@ fn installed_bound_writer_opens_before_any_model_and_publishes_one_turn() -> Res
         }
         if request == Request::MalformedReader {
             let error = result.expect_err("malformed reading was accepted");
-            assert!(format!("{error:#}").contains("bound Reader question header absent"));
+            assert!(format!("{error:#}").contains("Source intent result unreadable"));
             assert_eq!(calls.get(), 1);
             assert_eq!(snapshot.token, token);
             continue;
@@ -1821,10 +1838,14 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
                 assert!(history.next().is_none());
                 Ok(())
             })?;
-            Ok(json!({"intent":"reader","reading":format!(
-                "QUESTION: {}\nQUESTION_BOX: 12,24,48,16\nHANDWRITTEN_QUESTION_MARK: present\nREQUEST_WEB_JSON: {{\"version\":1,\"intent\":\"no-restriction\"}}\n---\nANSWER: NONE",
-                self.question
-            )}).to_string())
+            Ok(json!({"intent":"reader","reading":{
+                "status":"marked-only",
+                "question":self.question,
+                "question_box":[12,24,48,16],
+                "handwritten_question_mark":"present",
+                "request_web":{"version":1,"intent":"no-restriction"}
+            }})
+            .to_string())
         }
     }
 
@@ -2584,16 +2605,7 @@ fn check_installed_selected_first_page_using(
                     } else {
                         "24 / 6"
                     };
-                    let target = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
-                    let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
-                    let mark = if progress_events.is_some() {
-                        "HANDWRITTEN_QUESTION_MARK: present\n"
-                    } else {
-                        ""
-                    };
-                    json!({"intent":"reader","reading":format!(
-                        "QUESTION: {question}\nQUESTION_BOX: 10,10,60,30\n{mark}SELECTION_CENTER: 153,204\n{target}\n{web}\n---\nANSWER: Deferred"
-                    )}).to_string()
+                    routed_reader_fixture(question, progress_events.is_some())
                 }
                 1 => format!("ANSWER: {answer}"),
                 _ => panic!("multiple model submissions"),
@@ -4319,7 +4331,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             self.provider_calls.set(self.provider_calls.get() + 1);
             if call == self.fail_at {
                 if self.failure == Failure::NoSelection {
-                    return Ok(json!({"intent":"reader","reading":"NONE"}).to_string());
+                    return Ok(json!({"intent":"reader","reading":{"status":"none"}}).to_string());
                 }
                 if self.switch_page {
                     std::fs::write(
@@ -4337,11 +4349,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 return Ok("ANSWER: 4".into());
             }
             assert_eq!(call, 1);
-            let geometry = r#"TARGET_JSON: {"subject":"arithmetic","geometry":{"components":[[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},"understanding":{"status":"interpreted"}}"#;
-            let web = r#"REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}"#;
-            Ok(json!({"intent":"reader","reading":format!(
-                "QUESTION: 24 / 6\nQUESTION_BOX: 10,10,60,30\nHANDWRITTEN_QUESTION_MARK: present\nSELECTION_CENTER: 153,204\n{geometry}\n{web}\n---\nANSWER: Deferred"
-            )}).to_string())
+            Ok(routed_reader_fixture("24 / 6", true))
         }
     }
 

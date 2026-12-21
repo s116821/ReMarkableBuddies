@@ -760,6 +760,37 @@ impl NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn resumable_blank_revision(
+        root: &Path,
+        target: &ReaderFacts,
+        owner: (u32, u32),
+        bound: &str,
+    ) -> Result<Option<String>> {
+        let path = Self::scene_path(root, target);
+        let revision = match Self::read_native_asset(&path, SCENE_LIMIT, owner, true)? {
+            Some(bytes) => {
+                let revision = crate::storage::digest(&bytes);
+                if (bound != UNWRITTEN_SCENE && bound != revision)
+                    || !matches!(
+                        crate::device::native_text::recognizes_empty_scene(&bytes),
+                        Ok(true)
+                    )
+                {
+                    return Ok(None);
+                }
+                revision
+            }
+            None if bound == UNWRITTEN_SCENE => bound.to_owned(),
+            None => return Ok(None),
+        };
+        ensure!(
+            Self::blank_notebook_revision(root, target, owner, true)? == revision,
+            "first notebook scene changed on return"
+        );
+        Ok(Some(revision))
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn require_blank_canvas(pixels: &[u8]) -> Result<()> {
         let image = image::load_from_memory(pixels)?.into_rgba8();
         ensure!(
@@ -1215,14 +1246,18 @@ impl NativeOutputBackend {
         };
         pin.current()?;
         ensure!(pin.admits(runtime), "Reader save runtime differs");
-        let first_notebook = self.first_notebook.as_ref().is_some_and(|scene| {
-            &scene.target == target && Some(scene.revision.as_str()) == fresh_revision
+        let first_notebook = self.first_notebook.as_ref().filter(|scene| {
+            &scene.target == target
+                && fresh_revision
+                    .is_some_and(|bound| bound == UNWRITTEN_SCENE || bound == scene.revision)
         });
         Ok(Some(Box::new(saved_reader::Watch::new(
             runtime,
             target,
-            fresh_revision,
-            first_notebook,
+            first_notebook
+                .map(|scene| scene.revision.as_str())
+                .or(fresh_revision),
+            first_notebook.is_some(),
         )?)))
     }
 }
@@ -1540,6 +1575,21 @@ impl ResidentOutputBackend for NativeOutputBackend {
             return Ok(false);
         }
         Self::blank_notebook_revision(Path::new(NATIVE_ROOT), facts, (0, 0), false)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn resume_blank_notebook(&mut self, target: &ReaderFacts, bound: &str) -> Result<bool> {
+        self.pin.current()?;
+        let Some(revision) =
+            Self::resumable_blank_revision(Path::new(NATIVE_ROOT), target, (0, 0), bound)?
+        else {
+            return Ok(false);
+        };
+        self.first_notebook = Some(FirstNotebookScene {
+            target: target.clone(),
+            revision,
+        });
         Ok(true)
     }
 

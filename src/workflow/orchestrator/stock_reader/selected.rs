@@ -1090,7 +1090,10 @@ fn recognize_for_display<M: LLMEngine>(
         )
     };
     engine.clear_content();
-    match response.and_then(|raw| stock_interpretation::<M>(&raw)) {
+    match response
+        .and_then(|raw| parse_stock_reader_metadata(&raw))
+        .and_then(|reading| stock_interpretation::<M>(&reading))
+    {
         Ok((interpretation, intent)) => {
             let question = interpretation.question();
             if let Some(region) = interpretation.marked_region() {

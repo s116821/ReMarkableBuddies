@@ -637,15 +637,37 @@ pub fn session_matches(proc_root: &Path, session: &str) -> Result<bool> {
     );
     let expected: u64 = expected.parse()?;
     let path = proc_root.join(pid);
-    ensure!(
-        bounded(&path.join("comm"), 256)? == b"xochitl\n",
-        "Native process identity changed"
-    );
+    let comm = bounded(&path.join("comm"), 256)?;
     let stat = String::from_utf8(bounded(&path.join("stat"), 16384)?)?;
     let fields = stat
         .rsplit_once(')')
         .context("Invalid native process stat")?
         .1;
+    match comm.as_slice() {
+        b"xochitl\n" => {}
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        b"reader\n" => {
+            // The supervisor starts its pinned copy under this name. Only
+            // recheck an existing session here, never discover one by name.
+            use crate::workflow::resident_supervisor::recovery::LEASE_DIRECTORY;
+            let parent = fields
+                .split_whitespace()
+                .nth(1)
+                .and_then(|pid| pid.parse::<u32>().ok());
+            let exe = fs::read_link(path.join("exe"))?;
+            let session = exe
+                .strip_prefix(LEASE_DIRECTORY)
+                .ok()
+                .and_then(|relative| relative.to_str())
+                .and_then(|tail| tail.strip_prefix("session-"))
+                .and_then(|leaf| leaf.strip_suffix("/reader"));
+            ensure!(
+                parent == Some(std::process::id()) && session.is_some_and(uuid),
+                "Native reader is not the supervised editor"
+            );
+        }
+        _ => anyhow::bail!("Native process identity changed"),
+    }
     let start: u64 = fields
         .split_whitespace()
         .nth(19)
@@ -1145,6 +1167,42 @@ mod tests {
         assert!(parse_last_open("LastOpen=../escape").is_err());
         assert!(parse_last_open("LastOpen=@ByteArray()\nLastOpen=@ByteArray()").is_err());
         assert!(parse_last_open("[Other]\nLastOpen=@ByteArray()").is_err());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    #[test]
+    fn saved_session_accepts_only_the_supervised_reader_copy() -> Result<()> {
+        use crate::workflow::resident_supervisor::recovery::LEASE_DIRECTORY;
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("buddy-proc-{}", uuid::Uuid::new_v4()));
+        let pid = root.join("17");
+        fs::create_dir_all(&pid)?;
+        let stat = |parent: u32| {
+            fs::write(
+                pid.join("stat"),
+                format!("17 (reader) S {parent} {}42\n", "0 ".repeat(17)),
+            )
+        };
+        stat(std::process::id())?;
+        fs::write(pid.join("comm"), "reader\n")?;
+        symlink(
+            format!("{LEASE_DIRECTORY}/session-{DOC}/reader"),
+            pid.join("exe"),
+        )?;
+        assert!(session_matches(&root, "17:42")?);
+        assert!(!session_matches(&root, "17:41")?);
+        assert!(xochitl_session(&root).is_err());
+        stat(0)?;
+        assert!(session_matches(&root, "17:42").is_err());
+        stat(std::process::id())?;
+        fs::remove_file(pid.join("exe"))?;
+        symlink("/tmp/reader", pid.join("exe"))?;
+        assert!(session_matches(&root, "17:42").is_err());
+        fs::write(pid.join("comm"), "xochitl\n")?;
+        assert!(session_matches(&root, "17:42")?);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[test]
