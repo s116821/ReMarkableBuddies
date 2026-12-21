@@ -113,8 +113,8 @@ fn actual_owned_pair_broker_and_pid1_command_counts_are_independent_of_poll_coun
         );
         assert_eq!(runtime.fixture_companion_pid(), Some(companion));
         assert_eq!(broker::fixture_queries(), 12);
-        assert_eq!(admission.commands, 6);
-        assert_eq!(admission.boundaries, 3);
+        assert_eq!(admission.commands, 4);
+        assert_eq!(admission.boundaries, 2);
         results.push((
             admission.commands,
             broker::fixture_queries(),

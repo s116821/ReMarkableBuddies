@@ -2686,7 +2686,10 @@ impl ResidentSourceOwner {
         }
         let expected = ReaderFacts::new(target, after_order.clone())
             .map_err(|error| anyhow::anyhow!("inserted target facts: {error:?}"))?;
-        let observed = self.output_observe(health, end)?;
+        let observed = {
+            let _timing = crate::measurement::Span::new("resident.selection_after_insert");
+            self.output_observe(health, end)?
+        };
         if observed != expected {
             let source_after = ReaderFacts::new(source, after_order)
                 .map_err(|error| anyhow::anyhow!("source facts after insertion: {error:?}"))?;
@@ -2909,6 +2912,7 @@ impl ResidentSourceOwner {
             // Insertion and selection are already verified. Leaving the page
             // revokes foreground output, but the confirmed binding must survive.
             admitted_progress(end, || self.captured_progress(health))?;
+            let _timing = crate::measurement::Span::new("resident.bind_opened_page");
             backend.bind_opened_page(
                 ledger,
                 placement.conversation,
