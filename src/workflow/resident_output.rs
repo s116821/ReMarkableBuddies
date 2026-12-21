@@ -105,29 +105,14 @@ pub trait ReaderSaveObservation {
         self.observe(expected)
     }
 
-    /// Preserve the exact saved page for an installed shared follow-up.
-    /// After final key release, the first shared answer can save together
-    /// with an edit on its input line. The verified baseline excludes the edit.
-    fn observe_selected_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
-        Ok(self.observe(expected)?.map(|observation| ReaderReplySave {
-            observation,
-            baseline: None,
-        }))
-    }
-
-    /// Called only after the last answer key. Exact-only observers still
-    /// require quiet input and cannot supply a boundary for a new draft.
-    fn observe_submitted_reply(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
-        self.observe_selected_reply(expected)
-    }
-
-    /// A notice can save as the user leaves. Only the original visit may
-    /// attach its listener directly. Other visits must reopen the saved scene.
-    fn observe_notice(&mut self, expected: &str) -> Result<Option<(ReaderReplySave, bool)>> {
-        Ok(self
-            .observe_submitted_reply(expected)?
-            .map(|save| (save, true)))
-    }
+    /// After the final key, verify the original file even if the user left.
+    /// The boolean is true only while the original visit can still take input.
+    /// A shared answer requires its own first-write or reused-page evidence.
+    fn observe_released(
+        &mut self,
+        expected: &str,
+        shared_answer: bool,
+    ) -> Result<Option<(ReaderReplySave, bool)>>;
 
     /// Check the exact already-submitted prefix without waiting for a save.
     fn check_prefix(&mut self, expected: &str) -> Result<bool> {

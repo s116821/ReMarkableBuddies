@@ -44,7 +44,7 @@ pub enum IntentUncertainty {
 }
 pub(crate) const INSTALLED_FIRST_READER_READBACK: &str =
     "installed-quiet-fresh-scene-exact-readback-v1";
-// Only the current visit's first shared answer watcher can verify this
+// Only the original visit's first shared answer watcher can verify this
 // transcript while the input line already contains the user's next draft.
 pub(crate) const INSTALLED_FIRST_COMPOSER_READBACK: &str = "installed-first-composer-readback-v1";
 pub(crate) const INSTALLED_REUSED_PREWRITE: &str = "installed-reused-prewrite-v1";

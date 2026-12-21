@@ -3023,27 +3023,10 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         Ok(Some(self.observation(&saved, self.evidence_procedure)))
     }
 
-    fn observe_selected_reply(
+    fn observe_released(
         &mut self,
         expected: &str,
-    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
-        self.observe_submitted_reply(expected)
-    }
-
-    fn observe_submitted_reply(
-        &mut self,
-        expected: &str,
-    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
-        ensure!(
-            !self.switch.as_ref().is_some_and(|switch| switch.is_file()),
-            "fixture Reader save visit changed"
-        );
-        self.submitted_scene(expected)
-    }
-
-    fn observe_notice(
-        &mut self,
-        expected: &str,
+        _shared_answer: bool,
     ) -> Result<Option<(crate::workflow::resident_output::ReaderReplySave, bool)>> {
         let here = !self.switch.as_ref().is_some_and(|switch| switch.is_file());
         let saved = if self.native_scene {
@@ -3079,9 +3062,11 @@ impl SavedScene {
             self.evidence_procedure,
             INSTALLED_SUBMITTED_READBACK | crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK
         ) {
-            return Ok(self.observe(expected)?.map(|observation| ReaderReplySave {
-                observation,
-                baseline: None,
+            return Ok(self.observe_original_prefix(expected)?.map(|observation| {
+                ReaderReplySave {
+                    observation,
+                    baseline: None,
+                }
             }));
         }
         let scene = self.scene.borrow();
@@ -3190,7 +3175,11 @@ enum SavedReadback {
     DuringRenderThenCleanup,
     FirstScene(FirstSceneSave),
     ConfirmedBeforeLeaving,
-    WithUnsentDraft { interrupt: bool, marked: bool },
+    WithUnsentDraft {
+        interrupt: bool,
+        marked: bool,
+        depart: bool,
+    },
     EditedWhileAnswering,
     DestinationDeleted,
     Exact,
@@ -3572,10 +3561,12 @@ fn installed_reader_followup_distinguishes_exact_and_unconfirmed_saves() -> Resu
         SavedReadback::WithUnsentDraft {
             interrupt: false,
             marked: true,
+            depart: false,
         },
         SavedReadback::WithUnsentDraft {
             interrupt: true,
             marked: false,
+            depart: false,
         },
         SavedReadback::Edited,
         SavedReadback::Missing,
@@ -3598,6 +3589,12 @@ fn revisited_buddy_page_carries_answer_with_its_actual_delivery_status() -> Resu
         SavedReadback::WithUnsentDraft {
             interrupt: false,
             marked: false,
+            depart: false,
+        },
+        SavedReadback::WithUnsentDraft {
+            interrupt: false,
+            marked: false,
+            depart: true,
         },
         SavedReadback::Edited,
         SavedReadback::PriorSession,
@@ -3900,6 +3897,10 @@ fn check_ordinary_submissions(
             saved_readback
         };
         let notice_readback = saved_readback == Some(SavedReadback::ReaderNotice);
+        let depart_before_save = matches!(
+            saved_readback,
+            Some(SavedReadback::WithUnsentDraft { depart: true, .. })
+        );
         let legacy_answer_binding = matches!(failure, Some(SubmissionFailure::LegacyAnswerTooLong));
         let upgraded_binding = match failure {
             Some(SubmissionFailure::UpgradedBinding(edit)) => Some(edit),
@@ -4598,7 +4599,8 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
-            reader_switch: (leave_after_title || notice_readback).then(|| switch.clone()),
+            reader_switch: (leave_after_title || notice_readback || depart_before_save)
+                .then(|| switch.clone()),
             saved_reader_procedure: match saved_readback {
                 Some(SavedReadback::WithUnsentDraft { .. } | SavedReadback::ReaderNotice) => {
                     Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
@@ -6438,6 +6440,13 @@ fn check_ordinary_submissions(
                         } else {
                             format!("{title}\n{UNSENT_READER_DRAFT}\n{partial}Fo")
                         };
+                        if depart_before_save {
+                            // The original page can flush after the last key and the visit changes.
+                            std::fs::write(
+                                &switch,
+                                serde_json::to_vec(&[other_document, other_page])?,
+                            )?;
+                        }
                         scene.borrow_mut().push(partial_save);
                         workflow
                             .resident_source
@@ -6490,8 +6499,25 @@ fn check_ordinary_submissions(
                         crate::conversation::AttemptReason::SubmittedUnverified,
                     )?;
                 }
-                assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
-                workflow.finish_request()?;
+                if reuse && matches!(readback, SavedReadback::WithUnsentDraft { .. }) {
+                    let owner = workflow.resident_source.as_mut().unwrap();
+                    owner.editor.enable_history_fixture(
+                        early_subscription.clone().context("Missing early offer")?,
+                    );
+                    owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
+                    assert!(
+                        owner.reader_save.is_none(),
+                        "the original page did not settle"
+                    );
+                    assert_eq!(
+                        owner.editor.has_fixture_binding(),
+                        !depart_before_save,
+                        "the draft boundary may arm only on the original visit"
+                    );
+                } else {
+                    assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
+                    workflow.finish_request()?;
+                }
             }
             if upgraded_binding == Some(UpgradeEdit::BeforeBaseline) {
                 assert!(scene
@@ -6516,7 +6542,10 @@ fn check_ordinary_submissions(
                     | SavedReadback::Exact
                     | SavedReadback::WithUnsentDraft { .. }
             );
-            if let SavedReadback::WithUnsentDraft { interrupt, marked } = readback {
+            if let SavedReadback::WithUnsentDraft {
+                interrupt, marked, ..
+            } = readback
+            {
                 use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
                 // No new touch gesture or retained source capture is needed for a reply.
@@ -6553,6 +6582,7 @@ fn check_ordinary_submissions(
                         _ => None,
                     })
                     .context("ordinary answer did not settle with the unsent draft present")?;
+                assert_eq!((current.document, current.page), (document, opened));
                 assert_eq!(
                     current.content_revision.as_deref(),
                     Some(raw_digest.as_str())
@@ -6566,10 +6596,15 @@ fn check_ordinary_submissions(
                 let mut visit = current.clone();
                 visit.visit = "reopened-editor".into();
                 visit.evidence_procedure = "installed-saved-draft-v1".into();
+                let (unbound_document, unbound_page) = if depart_before_save {
+                    (other_document, other_page)
+                } else {
+                    (visit.document, ConversationId::new_v4())
+                };
                 assert!(StockTypedBaseline::reopen_native(
                     &reopened,
-                    visit.document,
-                    ConversationId::new_v4(),
+                    unbound_document,
+                    unbound_page,
                     || panic!("an unbound page must not be read"),
                 )?
                 .is_none());

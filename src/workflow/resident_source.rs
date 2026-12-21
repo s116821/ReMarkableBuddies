@@ -1276,23 +1276,14 @@ impl ResidentSourceOwner {
             .pending
             .as_ref()
             .context("Reader save pending acknowledgment absent")?;
-        // A draft or navigation can flush a notice after the final key.
+        // A draft or navigation can flush a reply after the final key.
         // Keep input loss fatal even when the original page verifies exactly.
         input.poll()?;
-        let observed = match pending {
-            ReaderSavePending::Notice(_)
-            | ReaderSavePending::Selected(
-                SelectedSave::Notice { .. } | SelectedSave::Blank { .. },
-            ) => save.watch.observe_notice(&save.expected)?,
-            ReaderSavePending::Selected(SelectedSave::Answer(_)) => save
-                .watch
-                .observe_selected_reply(&save.expected)?
-                .map(|reply| (reply, true)),
-            _ => save
-                .watch
-                .observe_submitted_reply(&save.expected)?
-                .map(|reply| (reply, true)),
-        };
+        let shared_answer = matches!(
+            pending,
+            ReaderSavePending::Selected(SelectedSave::Answer(_))
+        );
+        let observed = save.watch.observe_released(&save.expected, shared_answer)?;
         let Some((reply, listen_here)) = observed else {
             return Ok(false);
         };
@@ -1307,6 +1298,13 @@ impl ResidentSourceOwner {
                 && observation.capability_revision == save.render_profile,
             "Reader save differs from its render session"
         );
+        if !listen_here {
+            // The saved text can settle the original operation, but its early
+            // listener and adjacent ink query belong to the departed visit.
+            self.cancel_editor();
+            save.question_ink = None;
+            self.editor.recheck_visit();
+        }
         let ledger = crate::conversation::Ledger::new(self.store.clone());
         let root = match pending {
             ReaderSavePending::DraftBoundary(root) | ReaderSavePending::Notice(root) => *root,
@@ -1348,7 +1346,6 @@ impl ResidentSourceOwner {
                         Some(*revision),
                     );
                     if !listen_here {
-                        self.editor.recheck_visit();
                         return Ok(true);
                     }
                     let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_notice(
@@ -1366,15 +1363,13 @@ impl ResidentSourceOwner {
                     if listen_here {
                         self.editor
                             .arm_selected(binding.receipt().conversation, Some(armed));
-                    } else {
-                        self.editor.recheck_visit();
                     }
                 }
                 return Ok(true);
             }
             ReaderSavePending::Selected(SelectedSave::Answer(selected)) => {
                 let root = selected.complete_editor_answer(&observation, baseline.as_ref())?;
-                if let Some(page) = baseline {
+                if let Some(page) = baseline.filter(|_| listen_here) {
                     let armed = super::orchestrator::stock_reader::StockTypedBaseline::saved_selected_reply(
                         observation, selected.binding_revision(), root, page,
                     ).ok();
@@ -1385,9 +1380,7 @@ impl ResidentSourceOwner {
         };
         if let Some(page) = baseline {
             use super::orchestrator::stock_reader::StockTypedBaseline;
-            if !listen_here {
-                self.editor.recheck_visit();
-            } else if self.editor.supports_history() {
+            if listen_here && self.editor.supports_history() {
                 let armed = StockTypedBaseline::native_arm(
                     &ledger,
                     observation.clone(),
@@ -7282,13 +7275,15 @@ pub(crate) mod tests {
             Ok(Some(observation))
         }
 
-        fn observe_selected_reply(
+        fn observe_released(
             &mut self,
             expected: &str,
-        ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+            shared_answer: bool,
+        ) -> Result<Option<(crate::workflow::resident_output::ReaderReplySave, bool)>> {
+            ensure!(shared_answer, "Expected a shared reused answer");
             self.0
-                .observe_submitted_reply(expected)?
-                .map(|reply| reply.on_reused_page(&self.1))
+                .observe_released(expected, true)?
+                .map(|(reply, here)| reply.on_reused_page(&self.1).map(|saved| (saved, here)))
                 .transpose()
         }
     }
