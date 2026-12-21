@@ -321,24 +321,23 @@ fn parse_followup(
         .strip_prefix("```")
         .and_then(|block| block.split_once('\n'));
     let body = fenced.map_or(text, |(_, body)| body.trim_end_matches("```").trim());
-    if route_composer
-        && body
-            .strip_prefix('{')
-            .is_some_and(|rest| rest.trim_start().starts_with('"'))
-    {
-        let object = strict_json(body.as_bytes()).context(AnswerRefusal::InvalidOutput)?;
-        if let Some(kind) = object.get("kind") {
-            ensure!(
-                fenced.is_none() && object.as_object().is_some_and(|fields| fields.len() == 1),
-                AnswerRefusal::InvalidOutput
-            );
-            return Ok(match kind.as_str() {
-                Some("conversation-draft") => FollowupAnswer::ConversationDraft,
-                Some("conversation-refinement") => FollowupAnswer::ConversationRefinement,
-                Some("marked-draft") => FollowupAnswer::MarkedDraft,
-                Some("reader-request") if !reader_enabled => FollowupAnswer::ReaderRequest,
-                _ => return Err(AnswerRefusal::InvalidOutput.into()),
-            });
+    if route_composer && body.starts_with('{') {
+        match strict_json(body.as_bytes()) {
+            Ok(serde_json::Value::Object(fields)) if fields.contains_key("kind") => {
+                ensure!(
+                    fenced.is_none() && fields.len() == 1,
+                    AnswerRefusal::InvalidOutput
+                );
+                return Ok(match fields["kind"].as_str() {
+                    Some("conversation-draft") => FollowupAnswer::ConversationDraft,
+                    Some("conversation-refinement") => FollowupAnswer::ConversationRefinement,
+                    Some("marked-draft") => FollowupAnswer::MarkedDraft,
+                    Some("reader-request") if !reader_enabled => FollowupAnswer::ReaderRequest,
+                    _ => return Err(AnswerRefusal::InvalidOutput.into()),
+                });
+            }
+            Err(_) if body.contains(r#""kind""#) => return Err(AnswerRefusal::InvalidOutput.into()),
+            _ => {}
         }
     }
     ensure!(
@@ -1105,6 +1104,7 @@ mod guarded_tests {
         for text in [
             "8",
             "{2, 4, 8}",
+            r#"{"red", "blue"}"#,
             "Which one?",
             r#"{"sample":{"kind":"word"}}"#,
         ] {
