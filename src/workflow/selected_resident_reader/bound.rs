@@ -179,7 +179,11 @@ pub(in crate::workflow) fn open_using(
     SelectedAdmission::with_gates(&gates, |store| {
         policy.verify_locked(store, reader, token, &mut reads)
     })?;
-    let history = history.reader_history_prompt()?;
+    let history = if owner.blank_start_requested() {
+        None
+    } else {
+        history.reader_history_prompt()?
+    };
     Ok(Some(Opened {
         binding,
         target,
@@ -273,6 +277,90 @@ impl Opened {
                 Ok(None)
             }
         }
+    }
+
+    pub(in crate::workflow) fn start_blank(
+        mut self,
+        workflow: &mut Workflow,
+        policy: &ReaderPreferences,
+        reader: &Arc<SelectedAdmission>,
+    ) -> Result<()> {
+        use crate::{
+            conversation::{Record, SelectedDomainProjection},
+            storage::Namespace,
+            workflow::resident_output::ResidentOutputText,
+        };
+
+        let page = self.take_first_page();
+        let owner = workflow
+            .resident_source
+            .as_mut()
+            .context("selected source owner absent")?;
+        ensure!(owner.blank_start_requested(), "Blank Start gesture absent");
+        let Some(page) = page else {
+            owner.revisit_shared_blank();
+            return Ok(());
+        };
+        let health = workflow
+            .service_health
+            .as_mut()
+            .context("selected service health absent")?;
+        let binding = page.binding.clone();
+        let receipt = binding.receipt();
+        let store_owner = reader.writer_store();
+        let [catalog, preference] = policy.gates();
+        let mut pin = None;
+        owner.render_selected_first_answer(
+            health,
+            page,
+            ResidentOutputText::Plain(""),
+            policy.result_deadline(),
+            &mut |target| {
+                ensure!(
+                    target.conversation() == receipt.conversation
+                        && target.source() == &receipt.source,
+                    "Blank Start output differs from the opened page"
+                );
+                let mut reads = policy.reads(ReaderPhase::Result)?;
+                pin = Some(SelectedAdmission::with_gates(
+                    &[reader, catalog, preference],
+                    |store| {
+                        let snapshot = policy.verify_snapshot_locked(
+                            store,
+                            reader,
+                            binding.selection(),
+                            &mut reads,
+                        )?;
+                        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+                        ensure!(
+                            binding.binding_actor() == store.actor_id
+                                && matches!(
+                                    projection.head(Namespace::Conversation, receipt.conversation),
+                                    Some((head, Some(Record::Root(root))))
+                                        if head.revision_id == binding.root_revision()
+                                            && root.next_sequence == 0
+                                            && root.binding == Some(Ledger::binding_id(
+                                                receipt.observed_document, receipt.observed_page,
+                                            ))
+                                ),
+                            "Blank Start requires its unchanged empty conversation"
+                        );
+                        store_owner.pin_selected_effect(
+                            binding.selection(),
+                            crate::writer::stage(receipt.operation, "selected-blank-heading"),
+                            &[catalog.scope(), preference.scope()],
+                            &mut reads,
+                        )
+                    },
+                )?);
+                Ok(Some(resident_source::SelectedSave::Blank {
+                    reader: reader.clone(),
+                    binding: Box::new(binding.clone()),
+                }))
+            },
+        )?;
+        drop(pin);
+        Ok(())
     }
 
     fn take_first_page(&mut self) -> Option<FirstAnswerPage> {

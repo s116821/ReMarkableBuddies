@@ -74,7 +74,7 @@ shipped in v0.80.1 and also applies to the combined Reader/Writer preview.
 Editing the old question sends nothing. A follow-up alone does not save a
 handwriting example.
 
-**Start without a handwritten question.** In the local RM2 editor preview,
+**Start without a handwritten question.** In a local or shared notebook in the RM2 editor preview,
 place three fingers together on the open notebook page. Hold still for two
 seconds, then lift them together. Buddy opens the linked conversation if one
 exists. Otherwise it inserts an empty conversation immediately to the right.

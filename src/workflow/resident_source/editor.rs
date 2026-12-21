@@ -103,6 +103,16 @@ impl DraftInput {
     }
 
     #[cfg(test)]
+    pub(super) fn blank_fixture(&self) -> Option<SourceObservation> {
+        self.selected?;
+        let armed = self.baseline.as_ref()?;
+        armed
+            .subscription()
+            .expect("blank page has no draft boundary");
+        Some(armed.observation().clone())
+    }
+
+    #[cfg(test)]
     pub(super) fn notice_fixture(&self) -> Option<(SourceObservation, Uuid)> {
         self.selected?;
         let armed = self.baseline.as_ref()?;
@@ -237,7 +247,13 @@ fn draft_binding(page: PageKey, before: String, after: String) -> DraftBinding {
 impl super::ReaderSave {
     // Offer once. Only an exact match after save can authorize a clear.
     pub(super) fn early_subscription(&mut self) -> Option<DraftBinding> {
-        if !matches!(self.pending, Some(super::ReaderSavePending::Ordinary(_))) {
+        if !matches!(
+            self.pending,
+            Some(
+                super::ReaderSavePending::Ordinary(_)
+                    | super::ReaderSavePending::Selected(super::SelectedSave::Blank { .. })
+            )
+        ) {
             return None;
         }
         let page = self.released_page.take()?;
@@ -579,6 +595,10 @@ impl ResidentSourceOwner {
             .check_handwritten_tail(saved)
     }
 
+    pub(in crate::workflow) fn revisit_shared_blank(&mut self) {
+        self.editor.recheck_visit();
+    }
+
     pub(in crate::workflow) fn check_selected_editor(
         &mut self,
         health: &mut ServiceHealth,
@@ -592,7 +612,9 @@ impl ResidentSourceOwner {
         }) {
             self.check_visit(health, true, Some(reader));
         }
-        if self.editor.selected.is_some() && self.editor_submitted(health, DraftWait::Idle)? {
+        if (self.editor.selected.is_some() || self.shared_heading_pending())
+            && self.editor_submitted(health, DraftWait::Idle)?
+        {
             return Err(Submitted.into());
         }
         Ok(())

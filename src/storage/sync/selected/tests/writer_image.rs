@@ -1978,6 +1978,110 @@ fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
+fn shared_blank_start_arms_the_first_typed_question_without_reading_ink() -> Result<()> {
+    use crate::{
+        conversation::{Record, SelectedBindingInspection, SelectedDomainProjection},
+        workflow::{
+            resident_client::attempts, stock_first_fixture, FirstAnswerFixture, StockFirstFixture,
+        },
+    };
+    use std::{cell::RefCell, rc::Rc};
+
+    let fixture = shared_reader_fixture()?;
+    let SharedReaderFixture {
+        store,
+        document,
+        scope,
+        ..
+    } = &fixture;
+    let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
+    let open_editor = || {
+        ReaderPreferences::from_editor_binding(
+            store.clone(),
+            fixture.path.clone(),
+            &reader,
+            Instant::now(),
+            fixture.group_binding.clone(),
+            |_| panic!("Blank Start unexpectedly opened a transport"),
+        )
+    };
+    let source = Uuid::new_v4();
+    let observed = Rc::new(RefCell::new(None));
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let (policy, token) = open_editor()?;
+    stock_first_fixture(
+        reader.clone(),
+        policy,
+        token,
+        *document,
+        &[source],
+        StockFirstFixture::Blank(observed.clone()),
+        Some(FirstAnswerFixture {
+            writes: Rc::default(),
+            saved: Some(saved.clone()),
+            notice: None,
+            depart_during_question: false,
+            progress_events: None,
+        }),
+        |_| writer::command::NoModel,
+    )?;
+    let heading = format!("{}\n\n", crate::conversation_layout::CONVERSATION_TITLE);
+    assert_eq!(saved.borrow().as_slice(), std::slice::from_ref(&heading));
+    let mut live = observed
+        .borrow_mut()
+        .take()
+        .context("Missing first draft boundary")?;
+    let inserted = attempts(store)?;
+    let [attempt] = inserted.as_slice() else {
+        anyhow::bail!("expected exactly one new conversation page");
+    };
+    let snapshot = store
+        .selected_snapshot(scope, MAX_ITEMS)?
+        .context("missing blank page")?;
+    assert!(reader.current_native_conversation(&snapshot, *document, live.page)?);
+    let records =
+        SelectedDomainProjection::from_snapshot(&snapshot)?.inspect(attempt.conversation)?;
+    assert!(!records
+        .iter()
+        .any(|record| matches!(record, Record::Turn(_) | Record::ResidentCapture(_))));
+
+    // The same gesture from the source reuses the empty page. No renderer
+    // is supplied on revisit, so a second title write would fail.
+    let (policy, token) = open_editor()?;
+    stock_first_fixture(
+        reader.clone(),
+        policy,
+        token,
+        *document,
+        &[source, live.page],
+        StockFirstFixture::Blank(observed),
+        None,
+        |_| writer::command::NoModel,
+    )?;
+    assert_eq!(attempts(store)?.len(), 1);
+    let (policy, token) = open_editor()?;
+    assert_eq!(token, snapshot.token);
+    let SelectedBindingInspection::HistoricalCandidate(binding) =
+        reader.inspect_buddy_binding(&token, attempt.conversation, *document, live.page)?
+    else {
+        anyhow::bail!("lost blank conversation binding");
+    };
+    live.evidence_procedure = "installed-saved-draft-v1".into();
+    live.order_revision = None;
+    let submitted = crate::workflow::SharedStockReader::check_shared_blank_return(
+        &reader, &policy, &binding, &live, &heading,
+    )?;
+    let request = submitted.context(&reader, &policy, &binding)?;
+    assert_eq!(request.context.request(), submitted.user());
+    assert!(request.context.history().is_empty());
+    assert!(request.context.handwritten.is_empty());
+    assert!(request.source.resident_captures.is_empty());
+    assert!(request.images.attachments.is_empty());
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[test]
 fn installed_selected_native_submit_uses_the_saved_answer_and_original_capture() -> Result<()> {
     for visit in [
         NativeSubmitVisit::Current,

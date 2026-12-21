@@ -207,6 +207,70 @@ pub(in crate::workflow) fn shared(
 
 #[cfg(test)]
 impl SharedStockReader {
+    pub(crate) fn check_shared_blank_return(
+        reader: &SelectedAdmission,
+        policy: &ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        live: &SourceObservation,
+        heading: &str,
+    ) -> Result<crate::conversation::selected_reviewed_save::SelectedSubmittedReader> {
+        use crate::conversation::selected_reviewed_save::{
+            submit_native_after_writer, WriterDisplay,
+        };
+
+        let order = &binding.receipt().observed_order;
+        let scene = staged_question_scene(heading);
+        let wrong = staged_question_scene("Other heading\n\n");
+        let mut changed = live.clone();
+        changed.content_revision = Some(digest(&wrong));
+        assert!(StockTypedBaseline::reopen_shared(reader, &changed, order, &wrong)?.is_none());
+        let mut moved = live.clone();
+        moved.page = Uuid::new_v4();
+        assert!(StockTypedBaseline::reopen_shared(reader, &moved, order, &scene)?.is_none());
+
+        let message = "What is two plus two?";
+        let drafted = staged_question_scene(&format!(
+            "{}\n{message}\n\n",
+            crate::conversation_layout::CONVERSATION_TITLE
+        ));
+        let mut draft_visit = live.clone();
+        draft_visit.content_revision = Some(digest(&drafted));
+        let (conversation, armed) =
+            StockTypedBaseline::reopen_shared(reader, &draft_visit, order, &drafted)?
+                .context("Verified blank heading did not restore its draft boundary")?;
+        assert_eq!(conversation, binding.receipt().conversation);
+        assert!(matches!(armed.writer_display, Some(WriterDisplay::Blank)));
+        let (visit, draft) = armed
+            .saved_draft(&drafted)?
+            .context("Unsent first draft was not recovered")?;
+        assert_eq!(draft, message);
+        let exchange = Uuid::new_v4();
+        let mut user = turn(
+            conversation,
+            exchange,
+            Role::User,
+            Outcome::Interpreted,
+            Some(draft.clone()),
+        )?;
+        user.id = crate::writer::stage(exchange, "composer-user");
+        let submit = || {
+            submit_native_after_writer(
+                reader,
+                policy,
+                binding,
+                &visit,
+                user.clone(),
+                &draft,
+                WriterDisplay::Blank,
+            )
+        };
+        let submitted = submit()?;
+        assert_eq!(submitted.user().sequence, 0);
+        assert!(submit().is_err());
+        assert!(StockTypedBaseline::reopen_shared(reader, live, order, &scene)?.is_none());
+        Ok(submitted)
+    }
+
     pub(crate) fn check_shared_notice_return(
         reader: &SelectedAdmission,
         binding: &SelectedBindingCandidate,

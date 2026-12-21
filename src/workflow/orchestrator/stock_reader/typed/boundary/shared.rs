@@ -1,7 +1,11 @@
-//! A local hint for the input line after a verified shared answer or notice.
-//! The selected conversation still has to confirm the corresponding turn.
+//! A local hint for the input line after verified shared editor output.
+//! The selected conversation still has to confirm the corresponding history.
 use super::*;
-use crate::conversation::{selected_reader_output::Pending, SelectedAdmission};
+use crate::conversation::{
+    selected_reader_output::Pending,
+    selected_reviewed_save::{native_answer_visit, WriterDisplay, INSTALLED_SAVED_DRAFT},
+    SelectedAdmission, SelectedBindingCandidate,
+};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -11,6 +15,8 @@ struct SharedBoundary {
     fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notice: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    blank: bool,
 }
 
 fn cache_path(reader: &SelectedAdmission, source: &SourceObservation) -> PathBuf {
@@ -28,7 +34,7 @@ fn fingerprint(
     binding: Uuid,
     root: Uuid,
     page: &native_text::NativeText,
-    notice: Option<Uuid>,
+    (notice, blank): (Option<Uuid>, bool),
 ) -> Result<String> {
     let mut hash = Sha256::new();
     serde_json::to_writer(
@@ -49,6 +55,9 @@ fn fingerprint(
     if let Some(revision) = notice {
         hash.update(revision.as_bytes());
     }
+    if blank {
+        hash.update(b"shared-blank-heading");
+    }
     Ok(format!("{:x}", hash.finalize()))
 }
 
@@ -68,8 +77,9 @@ impl SelectedAdmission {
                     .clone()
                     .context("Missing saved scene digest")?,
                 characters: scene_characters(page),
-                fingerprint: fingerprint(self, saved, binding, root, page, notice)?,
+                fingerprint: fingerprint(self, saved, binding, root, page, (notice, false))?,
                 notice,
+                blank: false,
             };
             files::atomic_json(&cache_path(self, saved), &boundary)
         };
@@ -100,6 +110,69 @@ impl Pending {
 }
 
 impl StockTypedBaseline {
+    /// Called only after native readback verifies the full title and projects
+    /// away any unsent text from the designated draft line.
+    pub(in crate::workflow) fn remember_shared_blank(
+        reader: &SelectedAdmission,
+        binding: &SelectedBindingCandidate,
+        mut saved: SourceObservation,
+        page: native_text::NativeText,
+    ) -> Result<Self> {
+        let receipt = binding.receipt();
+        ensure!(
+            saved.evidence_procedure == crate::conversation::INSTALLED_SUBMITTED_READBACK
+                && saved.document == receipt.observed_document
+                && saved.page == receipt.observed_page
+                && binding.binding_actor() == reader.writer_store().actor_id
+                && binding.selection().scope() == reader.scope(),
+            "Shared blank heading readback differs from its binding"
+        );
+        saved.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
+        saved.order_revision = None;
+        ensure!(
+            native_answer_visit(receipt, &saved),
+            "Shared blank editor changed"
+        );
+        let revision = binding.binding_revision();
+        let root = binding.root_revision();
+        let current = reader
+            .reopened_native_reader(&saved, &receipt.observed_order, None, true)?
+            .context("Shared blank heading no longer has an empty local conversation")?;
+        ensure!(
+            current.binding_revision() == revision && current.root_revision() == root,
+            "Shared blank heading binding changed during save"
+        );
+        let boundary = SharedBoundary {
+            completion: saved
+                .content_revision
+                .clone()
+                .filter(|digest| crate::storage::valid_digest(digest))
+                .context("Missing saved heading digest")?,
+            characters: scene_characters(&page),
+            fingerprint: fingerprint(reader, &saved, revision, root, &page, (None, true))?,
+            notice: None,
+            blank: true,
+        };
+        let armed = Self::saved_shared_blank(saved, revision, root, page)?;
+        files::atomic_json(&cache_path(reader, armed.observation()), &boundary)?;
+        Ok(armed)
+    }
+
+    fn saved_shared_blank(
+        saved: SourceObservation,
+        binding: Uuid,
+        root: Uuid,
+        page: native_text::NativeText,
+    ) -> Result<Self> {
+        ensure!(
+            Self::composer_boundary(&page.text()).is_some_and(|(_, after)| after == "\n"),
+            "Shared blank heading contains conversation content"
+        );
+        let mut armed = Self::saved_selected_reply(saved, binding, root, page)?;
+        armed.writer_display = Some(WriterDisplay::Blank);
+        Ok(armed)
+    }
+
     pub(in crate::workflow::orchestrator::stock_reader) fn reopen_shared(
         reader: &SelectedAdmission,
         live: &SourceObservation,
@@ -111,23 +184,37 @@ impl StockTypedBaseline {
         if let Ok(hint) = files::json::<SharedBoundary>(&cache_path(reader, live), 256) {
             let mut saved = live.clone();
             saved.content_revision = Some(hint.completion);
-            if let Some(binding) = reader.reopened_native_reader(&saved, order, hint.notice)? {
+            if let Some(binding) =
+                reader.reopened_native_reader(&saved, order, hint.notice, hint.blank)?
+            {
                 let mut page = native_text::read(scene)?;
                 let revision = binding.binding_revision();
                 let root = binding.root_revision();
                 if TopInsertion::Draft
                     .project(&mut page, hint.characters)
                     .is_ok()
-                    && fingerprint(reader, &saved, revision, root, &page, hint.notice)?
-                        == hint.fingerprint
+                    && fingerprint(
+                        reader,
+                        &saved,
+                        revision,
+                        root,
+                        &page,
+                        (hint.notice, hint.blank),
+                    )? == hint.fingerprint
                 {
                     let armed = match hint.notice {
                         Some(id) => Self::saved_selected_notice(saved, revision, root, page, id)?,
+                        None if hint.blank => {
+                            Self::saved_shared_blank(saved, revision, root, page)?
+                        }
                         None => Self::saved_selected_reply(saved, revision, root, page)?,
                     };
                     return Ok(Some((binding.receipt().conversation, armed)));
                 }
-                if hint.notice.is_some() || saved.content_revision != live.content_revision {
+                if hint.blank
+                    || hint.notice.is_some()
+                    || saved.content_revision != live.content_revision
+                {
                     return Ok(None);
                 }
             }

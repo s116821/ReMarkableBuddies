@@ -166,7 +166,11 @@ impl ResidentSourceOwner {
             Ok(())
         };
         ordinary_binding_absent(&self.store, capture.page())?;
-        backend.admit_selected_first_source(source, capture.original_source_png())?;
+        if self.blank_start_requested() {
+            backend.admit_selected_blank_source(source, capture.original_source_png())?;
+        } else {
+            backend.admit_selected_first_source(source, capture.original_source_png())?;
+        }
         exact(&self.output_observe(health, end)?, source)?;
         let check_receipt = |receipt: &BindingReceipt,
                              target: &ReaderFacts,
