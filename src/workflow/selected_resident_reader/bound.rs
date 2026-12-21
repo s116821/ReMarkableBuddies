@@ -780,7 +780,7 @@ fn present_first_writer(
         ResidentOutputText::WriterSourceDraft(&full),
         true,
     )? {
-        (full.as_str(), Some(acknowledgment))
+        (full.as_str(), Some((reader, acknowledgment)))
     } else {
         ("Full draft saved in Buddy history.\n", None)
     };

@@ -127,7 +127,17 @@ pub trait ReaderSaveObservation {
         progress: &mut dyn FnMut() -> Result<()>,
     ) -> Result<()>;
 
-    /// Confirm a staged Reader question or Writer draft and retain its exact scene.
+    /// A finished note may share its first save with the next unsent edit.
+    fn confirm_writer_draft(
+        &mut self,
+        expected: &str,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<ReaderReplySave>> {
+        self.confirm_saved_prefix(expected, deadline, progress)
+    }
+
+    /// Confirm a staged Reader question before appending its answer.
     fn confirm_saved_prefix(
         &mut self,
         expected: &str,

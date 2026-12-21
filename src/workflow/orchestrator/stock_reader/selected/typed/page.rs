@@ -280,7 +280,8 @@ impl<'a> Question<'a> {
         if !fits {
             return Ok(None);
         }
-        Ok(Some(StockTypedBaseline::saved_selected_writer(
+        Ok(Some(StockTypedBaseline::remember_shared_writer(
+            &scope.reader,
             saved,
             scope.binding.binding_revision(),
             draft.root.revision_id,
@@ -379,7 +380,7 @@ pub(super) fn save_notice(
             current.binding_revision(),
             current.root_revision(),
             &armed.page,
-            Some(revision),
+            armed.writer_display,
         );
     }
     Ok(Some(armed))

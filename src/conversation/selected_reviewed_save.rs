@@ -15,6 +15,28 @@ pub(crate) struct ReviewedDraft {
     pub(crate) can_refine: bool,
 }
 
+impl ReviewedDraft {
+    // A confirmed Save notice leaves its command last. An unrelated turn
+    // cannot borrow the draft's input line on the same visit or on return.
+    pub(super) fn matches_display(
+        &self,
+        revision: Uuid,
+        last: &Turn,
+        observation: &SourceObservation,
+    ) -> bool {
+        let after_save = last.role == Role::User
+            && last.id == crate::writer::stage(last.exchange, "composer-user")
+            && last
+                .text
+                .as_deref()
+                .is_some_and(crate::writer::is_reviewed_save_command)
+            && observation.evidence_procedure == INSTALLED_SAVED_DRAFT;
+        self.turn.revision_id == revision
+            && self.request.is_some()
+            && (last == &self.written || after_save)
+    }
+}
+
 /// Only a fresh append can issue either proof. A Reader turn cannot authorize export.
 pub(crate) type SelectedReviewedSave = SelectedSubmission<true>;
 pub(crate) type SelectedSubmittedReader = SelectedSubmission<false>;
@@ -1083,20 +1105,9 @@ fn commit<const SAVE: bool>(
                     }
                     WriterDisplay::Draft(revision) => {
                         let saved = draft.as_ref().context("Displayed Writer draft absent")?;
-                        // A confirmed Save notice leaves its command last. A later
-                        // unrelated turn cannot borrow this draft's editor boundary.
-                        let after_save = last.role == Role::User
-                            && last.id == crate::writer::stage(last.exchange, "composer-user")
-                            && last
-                                .text
-                                .as_deref()
-                                .is_some_and(crate::writer::is_reviewed_save_command)
-                            && observation.evidence_procedure == INSTALLED_SAVED_DRAFT;
                         ensure!(
-                            saved.turn.revision_id == revision
-                                && saved.request.is_some()
-                                && local(saved.written.id)
-                                && (last == &saved.written || after_save),
+                            local(saved.written.id)
+                                && saved.matches_display(revision, last, observation),
                             "Displayed Writer draft or last turn changed"
                         );
                     }
@@ -1328,7 +1339,7 @@ pub(super) fn matches_latest_native_answer(
     }))
 }
 
-fn reviewed_draft(
+pub(super) fn reviewed_draft(
     p: &SelectedDomainProjection,
     turn: &Turn,
     document: Uuid,

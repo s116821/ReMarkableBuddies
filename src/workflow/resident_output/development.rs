@@ -2774,6 +2774,7 @@ pub(in crate::workflow) mod saved_reader {
         .map(|(revision, _)| revision))
     }
 
+    #[derive(Clone, Copy)]
     pub(in crate::workflow) enum SavedText<'a> {
         Exact(&'a str),
         // After the final key release the next edit can share the answer save.
@@ -3055,8 +3056,24 @@ pub(in crate::workflow) mod saved_reader {
             deadline: Instant,
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> Result<()> {
-            self.confirm_exact_scene(expected, deadline, progress)
+            self.confirm_scene(SavedText::Exact(expected), deadline, progress)
                 .map(|_| ())
+        }
+
+        fn confirm_writer_draft(
+            &mut self,
+            expected: &str,
+            deadline: Instant,
+            progress: &mut dyn FnMut() -> Result<()>,
+        ) -> Result<Option<ReaderReplySave>> {
+            let (revision, page) =
+                self.confirm_scene(SavedText::SubmittedReply(expected), deadline, progress)?;
+            let procedure = if self.previous.is_some() {
+                crate::conversation::INSTALLED_REUSED_READBACK
+            } else {
+                crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK
+            };
+            self.saved_reply(revision, page, Some(procedure)).map(Some)
         }
 
         fn confirm_saved_prefix(
@@ -3065,7 +3082,8 @@ pub(in crate::workflow) mod saved_reader {
             deadline: Instant,
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> Result<Option<ReaderReplySave>> {
-            let (revision, page) = self.confirm_exact_scene(expected, deadline, progress)?;
+            let (revision, page) =
+                self.confirm_scene(SavedText::Exact(expected), deadline, progress)?;
             self.saved_reply(revision, page, None).map(Some)
         }
 
@@ -3148,9 +3166,9 @@ pub(in crate::workflow) mod saved_reader {
     }
 
     impl Watch {
-        fn confirm_exact_scene(
+        fn confirm_scene(
             &mut self,
-            expected: &str,
+            expected: SavedText<'_>,
             deadline: Instant,
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> Result<(String, NativeText)> {
@@ -3158,10 +3176,10 @@ pub(in crate::workflow) mod saved_reader {
                 progress()?;
                 crate::workflow::resident_request::before(
                     deadline,
-                    "Reader question save deadline expired",
+                    "Conversation page save deadline expired",
                 )?;
                 self.scene.drain()?;
-                let snapshot = self.read_scene(SavedText::Exact(expected), SaveScope::CurrentVisit);
+                let snapshot = self.read_scene(expected, SaveScope::CurrentVisit);
                 if !self.scene.stable()? {
                     continue;
                 }

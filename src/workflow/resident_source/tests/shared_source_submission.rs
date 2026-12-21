@@ -3040,6 +3040,17 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         progress()
     }
 
+    fn confirm_writer_draft(
+        &mut self,
+        expected: &str,
+        deadline: Instant,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
+        progress()?;
+        ensure!(Instant::now() < deadline, "Writer save timed out");
+        self.submitted_scene(expected)
+    }
+
     fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
         ensure!(
             !self.switch.as_ref().is_some_and(|switch| switch.is_file()),
