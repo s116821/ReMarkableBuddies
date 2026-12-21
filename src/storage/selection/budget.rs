@@ -130,6 +130,11 @@ impl SelectedReadBudget {
             };
             Ok(())
         } else {
+            #[cfg(test)]
+            eprintln!(
+                "Selected read limit: used {:?}, requested ({aggregates}, {work_items}, {metadata_bytes}, {media_bytes}), limit {:?}",
+                self.usage, self.limits
+            );
             self.exhausted = true;
             anyhow::bail!("selected read budget exhausted")
         }

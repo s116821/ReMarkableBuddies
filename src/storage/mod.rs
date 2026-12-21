@@ -786,6 +786,9 @@ impl Store {
         }
         let mut records = Vec::new();
         let mut descriptors = BTreeMap::new();
+        // All target records in this manifest use the same generation root.
+        // Validate it once here, but still check each record and its author.
+        let mut ready_target = None;
         for item in &manifest.records {
             ensure!(item.bytes <= MAX_RECORD as u64, "record exceeds bound");
             let encoded = files::read_with_budget(
@@ -811,10 +814,17 @@ impl Store {
                         notebook_archive_actor.is_none(),
                         "target records require explicit archive format6"
                     );
-                    let (kind, owner) = target_generation::validate_ready_root_with_budget(
-                        root,
-                        budget.as_deref_mut(),
-                    )?;
+                    let (kind, owner) = match ready_target {
+                        Some(ready) => ready,
+                        None => {
+                            let ready = target_generation::validate_ready_root_with_budget(
+                                root,
+                                budget.as_deref_mut(),
+                            )?;
+                            ready_target = Some(ready);
+                            ready
+                        }
+                    };
                     if kind == target_generation::BaseKind::OrdinaryNotebook
                         && envelope.actor_id != owner
                     {

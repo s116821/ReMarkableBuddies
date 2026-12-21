@@ -2266,12 +2266,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
             Ok(())
         };
-        attempt.check_selected()?;
-        progress_check(&mut self.workflow)?;
         let retrieved = self
             .memory
             .as_ref()
             .map(|memory| -> Result<_> {
+                attempt.check_selected()?;
+                progress_check(&mut self.workflow)?;
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_millis()
