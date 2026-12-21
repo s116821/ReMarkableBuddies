@@ -229,10 +229,9 @@ impl SharedStockReader {
         assert!(StockTypedBaseline::reopen_shared(reader, &moved, order, &scene)?.is_none());
 
         let message = "What is two plus two?";
-        let drafted = staged_question_scene(&format!(
-            "{}\n{message}\n\n",
-            crate::conversation_layout::CONVERSATION_TITLE
-        ));
+        let (before, after) = StockTypedBaseline::composer_boundary(heading)
+            .context("Blank heading has no input line")?;
+        let drafted = staged_question_scene(&format!("{before}{message}{after}"));
         let mut draft_visit = live.clone();
         draft_visit.content_revision = Some(digest(&drafted));
         let (conversation, armed) =
