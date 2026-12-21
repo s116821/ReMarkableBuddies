@@ -1230,9 +1230,9 @@ impl ResidentSourceOwner {
             match self.observe_reader_save(&mut save) {
                 Ok(false) => self.reader_save = Some(save),
                 Ok(true) => {
-                    // The optional ink read would reconnect and drop a Submit
-                    // already waiting on this editor connection.
-                    if self.keep_early_subscription() {
+                    // The optional ink read would disconnect an early Submit
+                    // or delay starting the first listener on a fast save.
+                    if self.prioritize_saved_composer() {
                         return;
                     }
                     if let (Some(health), Some(input), Some((request, end))) =
@@ -6161,6 +6161,7 @@ pub(crate) mod tests {
             .as_ref()
             .and_then(|fixture| fixture.progress_events.clone())
             .unwrap_or_default();
+        let submit_after_save = events.borrow().contains(&"submit available");
         let (session, position, observation) = if let Some(retained) = retained {
             let (_, position, observation) = &retained;
             std::fs::write(position.with_file_name("returned-to-insertion-source"), [])?;
@@ -6210,8 +6211,8 @@ pub(crate) mod tests {
         workflow.enable_service_health(ServiceHealth::fixture(notify))?;
         workflow.configure_resident_source(profile, store.clone())?;
         let owner = workflow.resident_source.as_mut().unwrap();
-        if notice.is_some() || blank.is_some() || early_draft.is_some() {
-            owner.editor.enable_notice_fixture();
+        if notice.is_some() || blank.is_some() || early_draft.is_some() || submit_after_save {
+            owner.editor.enable_shortcut_fixture();
         }
         owner.session = Some(session);
         owner.reconnect = reused;
@@ -6296,7 +6297,7 @@ pub(crate) mod tests {
                 }),
                 selected_first_answer: first_answer.clone(),
                 selected_previous: previous.clone(),
-                selected_native_fixture: retained_session.is_some(),
+                selected_native_fixture: retained_session.is_some() || submit_after_save,
                 ..RecognitionProbe::default()
             };
             let opened =
@@ -6410,6 +6411,14 @@ pub(crate) mod tests {
                                     saved.replace(vec![text]);
                                 },
                             )?;
+                        } else if submit_after_save {
+                            // Save before the first idle poll can open an early listener.
+                            let save = owner.reader_save.as_ref().unwrap();
+                            assert!(save.question_ink.is_some() && save.released_page.is_some());
+                            saved.replace(vec![fixture.writes.borrow().concat()]);
+                            let owner = workflow.resident_source.as_mut().unwrap();
+                            owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
+                            assert!(owner.editor.selected_input_fixture().is_some());
                         } else if notice.is_some() || blank.is_some() {
                             saved.replace(fixture.writes.borrow().clone());
                             assert_eq!(owner.shared_heading_pending(), blank.is_some());
@@ -6435,7 +6444,7 @@ pub(crate) mod tests {
                                 out.replace(owner.editor.notice_fixture());
                             }
                             if let Some(out) = blank {
-                                out.replace(owner.editor.blank_fixture());
+                                out.replace(owner.editor.selected_input_fixture());
                             }
                         } else {
                             if let Some(previous) = previous.as_deref() {
