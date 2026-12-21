@@ -274,12 +274,12 @@ impl SharedStockReader {
         reader: &SelectedAdmission,
         binding: &SelectedBindingCandidate,
         mut saved: SourceObservation,
-        message: &str,
+        saved_reply: &str,
         question: &str,
     ) -> Result<(SourceObservation, Uuid)> {
         let order = &binding.receipt().observed_order;
         let title = crate::conversation_layout::CONVERSATION_TITLE;
-        let scene = staged_question_scene(&format!("{title}\n{question}\nA: {message}\n"));
+        let scene = staged_question_scene(&format!("{title}\n{question}\n{saved_reply}"));
         saved.visit = Uuid::new_v4().to_string();
         let mut current = saved.clone();
         current.content_revision = Some(digest(&scene));

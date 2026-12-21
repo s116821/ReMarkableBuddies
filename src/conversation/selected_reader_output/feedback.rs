@@ -6,7 +6,7 @@ pub(crate) struct FailureReply {
     pub(crate) question: Option<String>,
     pub(crate) reason: AttemptReason,
     pub(crate) locally_owned_binding: bool,
-    /// Accepted root and notice revisions for an unread first recognition.
+    /// Accepted root and reply revisions for a first-page clarification.
     pub(crate) recognition_notice: Option<(Uuid, Uuid)>,
 }
 
@@ -186,6 +186,11 @@ impl SelectedAdmission {
         )?;
         let [assistant, fact] = records;
         let revision = assistant.revision_id;
+        // A legible question with no target keeps its interpreted User turn.
+        // Verify the saved clarification before accepting a new message.
+        let recognition_notice = (reason == AttemptReason::UnclearRequest
+            && opening.receipt().evidence_origin == "installed-native-guarded-v1")
+            .then_some((root.revision_id, revision));
         let publication = store.commit_selected(
             accepted,
             operation,
@@ -202,7 +207,7 @@ impl SelectedAdmission {
                 question,
                 reason,
                 locally_owned_binding,
-                recognition_notice: None,
+                recognition_notice,
             },
             revision,
         ))

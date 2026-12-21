@@ -5773,7 +5773,7 @@ fn check_ordinary_submissions(
                     } else {
                         (
                             None,
-                            "I couldn't tell what you wanted. Clarify your request on the source page and try again.",
+                            "I'm not sure what you meant. Could you rephrase that?",
                         )
                     }
                 }
@@ -5786,7 +5786,7 @@ fn check_ordinary_submissions(
                     let message = if matches!(failure, Some(SubmissionFailure::UnclearSelection)) {
                         "No usable source selection was found."
                     } else {
-                        "I couldn't tell what you wanted. Clarify your request on the source page and try again."
+                        "I'm not sure what you meant. Could you rephrase that?"
                     };
                     let request = if matches!(
                         failure,

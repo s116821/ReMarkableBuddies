@@ -327,11 +327,13 @@ pub(crate) fn eligible(
                         .get(&e.revision_id)
                         .context("opened failure identity")?;
                     let manifests = membership.get(hash).context("opened failure manifest")?;
-                    let message = crate::conversation_feedback::describe_reason(reason, false).2;
-                    let matches_message = a.text.as_deref() == Some(message)
-                        || (*reason == AttemptReason::NativeOutputUnavailable
-                            && a.text.as_deref()
-                                == Some(crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE));
+                    let matches_message =
+                        crate::conversation_feedback::matches_saved_reason(a, reason)
+                            || (*reason == AttemptReason::NativeOutputUnavailable
+                                && a.text.as_deref()
+                                    == Some(
+                                        crate::conversation_feedback::SAVED_ANSWER_UNDISPLAYABLE,
+                                    ));
                     ensure!(
                         user.mode == Mode::Reader
                             && user.outcome == Outcome::Failed

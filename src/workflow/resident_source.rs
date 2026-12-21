@@ -7415,7 +7415,7 @@ pub(crate) mod tests {
                             pages: None,
                             target: target.page(),
                         },
-                        // A terminal clarification has no answer-save watcher.
+                        // A clarification can have a notice watcher without an answer.
                         lose_ack: fixture.saved.is_none()
                             && !matches!(text, ResidentOutputText::Plain(_)),
                         scene: scene.clone(),

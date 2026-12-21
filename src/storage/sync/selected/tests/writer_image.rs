@@ -1793,8 +1793,9 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
                     let previous: Vec<serde_json::Value> = serde_json::from_str(
                         history.next().context("reopened question context absent")?,
                     )?;
-                    assert_eq!(previous.len(), 1);
+                    assert_eq!(previous.len(), 2);
                     assert_eq!(previous[0]["text"], prior);
+                    assert_eq!(previous[1]["text"], TYPED_CLARIFICATION);
                 }
                 assert!(history.next().is_none());
                 Ok(())
@@ -1833,6 +1834,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
     };
     let (reader, policy, token) = writer(&store)?;
     let writes = Rc::new(RefCell::new(Vec::new()));
+    let notice = Rc::new(RefCell::new(None));
     crate::workflow::stock_first_fixture(
         reader,
         policy,
@@ -1846,8 +1848,8 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
         },
         Some(crate::workflow::FirstAnswerFixture {
             writes: writes.clone(),
-            saved: None,
-            notice: None,
+            saved: Some(Default::default()),
+            notice: Some(notice.clone()),
             early_draft: None,
             depart_during_question: false,
             progress_events: None,
@@ -1861,8 +1863,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             submitted: false,
         },
     )?;
-    let clarification =
-        "I couldn't tell what you wanted. Clarify your request on the source page and try again.";
+    let clarification = "I'm not sure what you meant. Could you rephrase that?";
     assert_eq!(
         writes.borrow().as_slice(),
         [format!(
@@ -1926,6 +1927,17 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
     );
     assert_eq!(first_mark["capture"]["object"], json!(old_capture.object));
 
+    check_shared_clarification(
+        &store,
+        &scope,
+        (&path, group_binding.clone()),
+        notice
+            .take()
+            .context("saved marked question did not arm Submit")?,
+        (question, reply),
+        &records,
+    )?;
+
     let (reader, policy, token) = writer(&store)?;
     let reused_writes = Rc::new(RefCell::new(Vec::new()));
     crate::workflow::bound_writer_fixture_using(
@@ -1971,9 +1983,10 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             _ => None,
         })
         .collect::<Vec<_>>();
-    let [_, reply, follow_up] = turns.as_slice() else {
-        anyhow::bail!("expected the two marked questions and the first page clarification");
+    let [_, reply, typed, follow_up] = turns.as_slice() else {
+        anyhow::bail!("expected two handwritten questions with a clarification in between");
     };
+    assert_eq!(typed.text.as_deref(), Some(TYPED_CLARIFICATION));
     assert!(crate::conversation_feedback::is_opened_reply(reply));
     assert_eq!(follow_up.role, Role::User);
     assert_eq!(follow_up.outcome, Outcome::Interpreted);
@@ -4558,6 +4571,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+const TYPED_CLARIFICATION: &str =
+    "Actually, I meant the handwritten division on the original page.";
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 fn check_shared_clarification(
     store: &Arc<Store>,
     scope: &SelectionScope,
@@ -4571,7 +4588,7 @@ fn check_shared_clarification(
         Mode, Outcome, Record, Role, SelectedBindingInspection, SelectedDomainProjection, Turn,
     };
 
-    const QUESTION: &str = "Actually, I meant the handwritten division on the original page.";
+    const QUESTION: &str = TYPED_CLARIFICATION;
 
     let capture = records
         .iter()
@@ -4589,7 +4606,12 @@ fn check_shared_clarification(
         group_binding,
         |_| panic!("clarification unexpectedly opened a transport"),
     )?;
-    assert!(policy.writer_preferences().config().handwriting.enabled);
+    // The readable case runs without personalization. The unread case
+    // checks that its previously seeded examples stay untouched.
+    assert_eq!(
+        policy.writer_preferences().config().handwriting.enabled,
+        original.text.is_none()
+    );
     let SelectedBindingInspection::HistoricalCandidate(binding) =
         reader.inspect_buddy_binding(&token, original.conversation, saved.document, saved.page)?
     else {
@@ -4598,12 +4620,13 @@ fn check_shared_clarification(
     // The Submit owner reads the same saved boundary through the editor.
     saved.evidence_procedure = "installed-saved-draft-v1".into();
     saved.order_revision = None;
+    let message = notice.text.as_deref().context("missing selection notice")?;
+    let body = match original.text.as_deref() {
+        Some(text) => format!("Q: {text}\n\nA: {message}\n"),
+        None => format!("A: {message}\n"),
+    };
     let (saved, reopened) = crate::workflow::SharedStockReader::check_shared_notice_return(
-        &reader,
-        &binding,
-        saved,
-        notice.text.as_deref().context("missing selection notice")?,
-        QUESTION,
+        &reader, &binding, saved, &body, QUESTION,
     )?;
     assert_eq!(reopened, revision);
     let exchange = Uuid::new_v4();
@@ -4646,8 +4669,13 @@ fn check_shared_clarification(
     assert!(submitted.user().correction_of.is_none());
     let request = submitted.context(&reader, &policy, &binding)?;
     assert_eq!(request.context.request(), submitted.user());
-    assert!(request.context.history().is_empty());
-    assert!(request.context.handwritten.is_empty());
+    if original.text.is_some() {
+        assert_eq!(request.context.history(), std::slice::from_ref(original));
+        assert_eq!(request.context.handwritten, BTreeSet::from([original.id]));
+    } else {
+        assert!(request.context.history().is_empty());
+        assert!(request.context.handwritten.is_empty());
+    }
     assert_eq!(request.source.resident_captures, [capture.as_ref().clone()]);
     let mut seen = BTreeSet::new();
     let expected_images: Vec<_> = capture

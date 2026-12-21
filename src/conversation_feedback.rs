@@ -140,7 +140,14 @@ pub(crate) fn is_opened_reply(turn: &Turn) -> bool {
                 AttemptReason::DeviceUncertain,
             ]
             .iter()
-            .any(|reason| turn.text.as_deref() == Some(describe_reason(reason, false).2)))
+            .any(|reason| matches_saved_reason(turn, reason)))
+}
+
+// Previously saved notices keep their exact wording in history and backups.
+pub(crate) fn matches_saved_reason(turn: &Turn, reason: &AttemptReason) -> bool {
+    turn.text.as_deref() == Some(describe_reason(reason, false).2)
+        || (*reason == AttemptReason::UnclearRequest
+            && turn.text.as_deref() == Some("I couldn't tell what you wanted. Clarify your request on the source page and try again."))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -232,7 +239,7 @@ pub(crate) fn describe_reason(
         AttemptReason::NoSelection => ("RMB-NO-SELECTION", "No usable source selection was found."),
         AttemptReason::UnclearRequest => (
             "RMB-REQUEST-UNCLEAR",
-            "I couldn't tell what you wanted. Clarify your request on the source page and try again.",
+            "I'm not sure what you meant. Could you rephrase that?",
         ),
         AttemptReason::TranscriptionDisagreement => (
             "RMB-READ-UNCERTAIN",
