@@ -190,18 +190,44 @@ pub(super) fn project_history<'a>(
     page: &'a native_text::NativeText,
     span: &remarkable_open_sdk::native_adapter::TextSpan,
     complete: bool,
-) -> Result<Cow<'a, native_text::NativeText>> {
-    let mut page = Cow::Borrowed(page);
-    let shorter = format!("{}{}", span.before, span.after);
+    composer_omitted: bool,
+) -> Result<(Cow<'a, native_text::NativeText>, usize)> {
+    let text = page.text();
+    let prefix = text
+        .strip_suffix(&span.after)
+        .and_then(|rest| {
+            if complete {
+                rest.strip_suffix(&span.text)
+            } else {
+                Some(rest)
+            }
+        })
+        .context("History exchange or older text changed")?;
+    let title = crate::conversation_layout::CONVERSATION_TITLE;
+    let composer = prefix
+        .strip_prefix(title)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .context("History composer missing")?;
+    ensure!(
+        if composer_omitted {
+            !composer.is_empty() && span.before == format!("{title}\n\n")
+        } else {
+            prefix == span.before
+        },
+        "History prefix changed"
+    );
+    // Only whole exchange paragraphs are Buddy's. The composer may have
+    // any number of lines, including empty ones and text resembling a turn.
+    let mut shorter = Cow::Borrowed(page);
     if complete {
-        ensure!(
-            page.text() == format!("{}{}{}", span.before, span.text, span.after),
-            "History exchange changed"
-        );
-        TopInsertion::Exchange.project(page.to_mut(), shorter.chars().count())?;
+        ensure!(span.text.ends_with('\n'), "History exchange incomplete");
+        let start = prefix.lines().count();
+        let end = start + span.text.lines().count();
+        ensure!(end < page.paragraphs.len(), "History range changed");
+        shorter.to_mut().paragraphs.drain(start..end);
     }
-    ensure!(page.text() == shorter, "History surroundings changed");
-    Ok(page)
+    Ok((shorter, composer.chars().count()))
 }
 
 impl StockTypedBaseline {
@@ -226,33 +252,52 @@ impl StockTypedBaseline {
         files::atomic_json(&path(ledger, &self.observation), &boundary)
     }
 
+    /// Only the original answer save can supply a composer for this grant.
+    pub(in crate::workflow::orchestrator::stock_reader) fn history_scene(
+        &self,
+        current: &SourceObservation,
+        bytes: &[u8],
+    ) -> Result<(native_text::NativeText, String)> {
+        ensure!(
+            self.matches_visit(self.binding_revision, current)
+                && current.content_revision.is_some()
+                && current.content_revision == self.observation.content_revision,
+            "History page changed"
+        );
+        let page = native_text::read(bytes)?;
+        let composer = TopInsertion::Draft.read(&self.page, &page)?;
+        Ok((page, composer))
+    }
+
     /// Fingerprint the common page with the newest span absent. Include
     /// the local actor, selection, binding, paragraph metadata and every
     /// opaque record, using the same projection as a live history edit.
     pub(in crate::workflow::orchestrator::stock_reader) fn history_baseline(
         &self,
         ledger: &Ledger,
+        page: &native_text::NativeText,
         span: &remarkable_open_sdk::native_adapter::TextSpan,
         remove: bool,
     ) -> Result<String> {
         let binding = self.current_native_binding(ledger)?;
-        let page = project_history(&self.page, span, remove)?;
-        fingerprint(ledger, &binding, &page)
+        let (shorter, _) = project_history(page, span, remove, false)?;
+        fingerprint(ledger, &binding, &shorter)
     }
 
-    pub(in crate::workflow::orchestrator::stock_reader) fn confirm_history<'a>(
+    pub(in crate::workflow::orchestrator::stock_reader) fn confirm_history(
         ledger: &Ledger,
         binding: &HistoricalPageAssociation,
         current: &SourceObservation,
         expected: Option<remarkable_open_sdk::OperationId>,
-        read: impl FnOnce() -> Result<Cow<'a, native_text::NativeText>>,
-    ) -> Result<()> {
+        read: impl FnOnce() -> Result<native_text::NativeText>,
+    ) -> Result<Option<native_text::NativeText>> {
         use remarkable_open_sdk::native_adapter::{Command, Message};
+        let mut transcript = None;
         crate::workflow::resident_client::settle_history(
             ledger.store(),
             binding.receipt().conversation,
             expected,
-            |frame, original, baseline| {
+            |frame, original, baseline, composer_omitted| {
                 let (span, complete) = match &frame.message {
                     Message::Request(Command::RemoveText(span)) => (span, false),
                     Message::Request(Command::InsertText(span)) => (span, true),
@@ -267,7 +312,7 @@ impl StockTypedBaseline {
                     .content_revision
                     .clone()
                     .context("History save missing")?;
-                let page = read()?;
+                let mut page = read()?;
 
                 // The old process can still save after a disconnect. Only a
                 // different live editor may confirm the exact original file.
@@ -282,17 +327,23 @@ impl StockTypedBaseline {
                         "History edit may still save"
                     );
                 }
-                let shorter = project_history(&page, span, complete != unchanged)?;
+                let (shorter, draft_chars) =
+                    project_history(&page, span, complete != unchanged, composer_omitted)?;
                 ensure!(
                     fingerprint(ledger, binding, &shorter)? == baseline,
                     "History save changed layout, ink, binding or older text"
                 );
+                drop(shorter);
                 // Rebuild the draft boundary before releasing the reservation.
                 // A restart here may repeat this cache write, never the edit.
+                let characters = scene_characters(&page) - draft_chars;
+                TopInsertion::Draft.project(&mut page, characters)?;
                 save_boundary(ledger, binding, current, &page)?;
+                transcript = Some(page);
                 Ok(seal)
             },
-        )
+        )?;
+        Ok(transcript)
     }
 
     pub(in crate::workflow) fn native_arm(
@@ -474,7 +525,7 @@ impl StockTypedBaseline {
             "Native draft page changed"
         );
         Self::confirm_history(ledger, &binding, &current, None, || {
-            native_text::read(&scene).map(Cow::Owned)
+            native_text::read(&scene)
         })?;
         Ok(Some((binding, current, scene)))
     }
