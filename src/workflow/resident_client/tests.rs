@@ -705,7 +705,7 @@ fn original_v2_and_v3_insert_and_select_history_survives_current_append() {
     }
 }
 #[cfg(target_os = "linux")]
-mod sockets {
+pub(super) mod sockets {
     use super::*;
     use std::{
         fs::{File, Permissions},
@@ -775,6 +775,92 @@ mod sockets {
         ready.scope.server_nonce = Some(id(6));
         send(&mut stream, &ready);
         stream
+    }
+
+    // Use the installed client's draft protocol and journal. Drop the first
+    // connection after the editor receives the clear, before it confirms it.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn submit_draft(
+        ledger: &crate::conversation::Ledger,
+        binding: DraftBinding,
+        operation: Uuid,
+        text: &'static str,
+        disconnect: bool,
+        retain: impl FnOnce(Uuid, &str) -> Result<crate::conversation::SubmittedUser>,
+    ) -> Result<Option<crate::conversation::SubmittedUser>> {
+        let f = Fixture::new();
+        fs::create_dir(&f.0)?;
+        let (listener, directory, uid) = endpoint(&f);
+        let draft = OperationId(SdkUuid::parse(&operation.to_string()).unwrap());
+        let expected = binding.clone();
+        let (sent, ready) = std::sync::mpsc::channel();
+        let peer = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            let wait = read(&mut stream);
+            assert_eq!(
+                wait.message,
+                Message::Request(Command::WaitForDraft(expected))
+            );
+            send(
+                &mut stream,
+                &response(
+                    &wait,
+                    Reply::DraftSubmitted {
+                        draft,
+                        revision: 1,
+                        text: text.into(),
+                    },
+                ),
+            );
+            sent.send(()).unwrap();
+            let ack = read(&mut stream);
+            assert_eq!(ack.operation, draft);
+            assert_eq!(
+                ack.message,
+                Message::Request(Command::AcknowledgeDraft {
+                    draft,
+                    retained: true,
+                })
+            );
+            if !disconnect {
+                send(&mut stream, &response(&ack, Reply::DraftCleared));
+            }
+        });
+        let mut client = ResidentConnection::connect(
+            ledger.store().clone(),
+            directory,
+            uid,
+            runtime_scope(),
+            OperationId(id(61)),
+            end(),
+        )?;
+        client.start_wait_for_draft(OperationId(id(62)), binding, end(), &mut || Ok(()))?;
+        ready.recv_timeout(Duration::from_secs(3))?;
+        let Some(Reply::DraftSubmitted { draft, text, .. }) =
+            client.finish_wait_for_draft(end(), &mut || Ok(()))?
+        else {
+            bail!("Expected an explicit editor submission");
+        };
+        let user = retain(Uuid::from_bytes(*draft.0.as_bytes()), &text)?;
+        user.check_current(ledger)?;
+        let result = client.acknowledge_draft_with_progress(
+            user.turn().conversation,
+            draft,
+            draft,
+            true,
+            end(),
+            &mut || Ok(()),
+        );
+        peer.join().unwrap();
+        if disconnect {
+            let error = result.unwrap_err().downcast::<EffectFailure>()?;
+            assert!(
+                matches!(error.lost, LostRequest::Indeterminate { operation, .. } if operation == draft)
+            );
+            return Ok(None);
+        }
+        assert_eq!(result?, Reply::DraftCleared);
+        Ok(Some(user))
     }
 
     #[test]
