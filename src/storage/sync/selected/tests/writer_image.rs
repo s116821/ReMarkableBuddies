@@ -2139,6 +2139,7 @@ fn installed_selected_native_submit_uses_the_saved_answer_and_original_capture()
         NativeSubmitVisit::Current,
         NativeSubmitVisit::Reopened,
         NativeSubmitVisit::ReturnedReply,
+        NativeSubmitVisit::QueuedSubmit,
         NativeSubmitVisit::Correction,
     ] {
         check_installed_selected_first_page_using(None, false, false, Some(visit))?;
@@ -2261,6 +2262,7 @@ enum NativeSubmitVisit {
     Current,
     Reopened,
     ReturnedReply,
+    QueuedSubmit,
     Correction,
     Writer,
     MarkedWriter,
@@ -3173,7 +3175,9 @@ fn check_installed_selected_first_page_using(
             if let Some(visit) = &native_submit {
                 use crate::conversation::{
                     receiving::SourceAssociation,
-                    selected_reviewed_save::{submit_native_reader, submit_native_successor},
+                    selected_reviewed_save::{
+                        submit_native_reader, submit_native_successor, LiveReaderQuestion,
+                    },
                     Mode, SelectedBindingInspection, Turn,
                 };
                 let reader = SelectedAdmission::new(store.clone(), scope.clone())?;
@@ -3245,6 +3249,7 @@ fn check_installed_selected_first_page_using(
                 let candidate = match visit {
                     NativeSubmitVisit::Current
                     | NativeSubmitVisit::ReturnedReply
+                    | NativeSubmitVisit::QueuedSubmit
                     | NativeSubmitVisit::Correction => *initial,
                     NativeSubmitVisit::Writer | NativeSubmitVisit::MarkedWriter => {
                         let marked = matches!(visit, NativeSubmitVisit::MarkedWriter);
@@ -3385,7 +3390,11 @@ fn check_installed_selected_first_page_using(
                     &displayed,
                     replacement.clone(),
                     "actually, triple that",
-                    (&submitted, submitted.token()),
+                    LiveReaderQuestion {
+                        request: &submitted,
+                        claim: submitted.token(),
+                        answer: None,
+                    },
                 )
                 .err()
                 .context("successor was accepted without a scene claim")?;
@@ -3463,7 +3472,10 @@ fn check_installed_selected_first_page_using(
                     assert_eq!(turns, [*user, *answer, submitted.user()]);
                     return Ok(());
                 }
-                if matches!(visit, NativeSubmitVisit::ReturnedReply) {
+                if matches!(
+                    visit,
+                    NativeSubmitVisit::ReturnedReply | NativeSubmitVisit::QueuedSubmit
+                ) {
                     let (accepted, generated) = submitted.retain_answer(
                         &reader,
                         &fresh_policy,
@@ -3482,6 +3494,59 @@ fn check_installed_selected_first_page_using(
                         |_| panic!("unexpected transport"),
                     )?;
                     assert_eq!(token, accepted);
+                    if matches!(visit, NativeSubmitVisit::QueuedSubmit) {
+                        let published = (accepted, generated);
+                        let live = bound(&token)?;
+                        let followup = question("double that again");
+                        let queued = |claim| {
+                            submit_native_successor(
+                                &reader,
+                                &reopened_policy,
+                                &live,
+                                &displayed,
+                                followup.clone(),
+                                "double that again",
+                                LiveReaderQuestion {
+                                    request: &submitted,
+                                    claim,
+                                    answer: Some(&published),
+                                },
+                            )
+                        };
+                        assert!(queued(submitted.token()).is_err());
+                        let successor = queued(&claimed)?;
+                        assert!(queued(&claimed).is_err());
+                        let next = successor.context(&reader, &reopened_policy, &live)?;
+                        assert_eq!(next.context.request(), successor.user());
+                        assert_eq!(
+                            next.context.history(),
+                            [
+                                (*user).clone(),
+                                (*answer).clone(),
+                                submitted.user().clone(),
+                                published.1.written.clone()
+                            ]
+                        );
+                        assert_eq!(next.context.handwritten, prepared.context.handwritten);
+                        assert_eq!(next.images.attachments, prepared.images.attachments);
+                        let (next_claim, _) = claim_reused_scene(
+                            &reader,
+                            &reopened_policy,
+                            &live,
+                            &successor,
+                            &displayed,
+                        )?;
+                        let (_, result) = successor.retain_answer(
+                            &reader,
+                            &reopened_policy,
+                            &live,
+                            &next_claim,
+                            "16",
+                            None,
+                        )?;
+                        assert_eq!(result.written.text.as_deref(), Some("16"));
+                        return Ok(());
+                    }
                     crate::workflow::SharedStockReader::check_shared_return(
                         &reader,
                         &reopened_policy,
@@ -3535,7 +3600,11 @@ fn check_installed_selected_first_page_using(
                             observation,
                             user,
                             text,
-                            (&submitted, token),
+                            LiveReaderQuestion {
+                                request: &submitted,
+                                claim: token,
+                                answer: None,
+                            },
                         )
                     };
                 assert!(supersede(

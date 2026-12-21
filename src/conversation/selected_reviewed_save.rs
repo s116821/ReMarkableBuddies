@@ -751,6 +751,15 @@ pub(crate) fn submit_native_after_writer(
     )
 }
 
+/// Only the live question listener can supply this handoff. The answer may
+/// have been published while the editor was sending the next Submit.
+#[derive(Clone, Copy)]
+pub(crate) struct LiveReaderQuestion<'a> {
+    pub request: &'a SelectedSubmittedReader,
+    pub claim: &'a SelectionToken,
+    pub answer: Option<&'a (SelectionToken, SelectedReaderAcknowledgment)>,
+}
+
 /// Retain a new Submit on a live, claimed question in the same installed editor visit.
 /// The editor owner must verify that the saved observation is the displayed question.
 pub(crate) fn submit_native_successor(
@@ -760,9 +769,10 @@ pub(crate) fn submit_native_successor(
     observation: &SourceObservation,
     user: Turn,
     text: &str,
-    active: (&SelectedSubmittedReader, &SelectionToken),
+    active: LiveReaderQuestion<'_>,
 ) -> Result<SelectedSubmittedReader> {
-    let (pending, claimed) = active;
+    let pending = active.request;
+    let selected = active.answer.map_or(active.claim, |(token, _)| token);
     let opened = pending.visit();
     ensure!(
         policy.admits_editor() && !crate::writer::is_reviewed_save_command(text),
@@ -770,8 +780,8 @@ pub(crate) fn submit_native_successor(
     );
     ensure!(
         pending.native
-            && claimed == binding.selection()
-            && claimed.scope() == pending.token.scope()
+            && selected == binding.selection()
+            && active.claim.scope() == pending.token.scope()
             && observation.evidence_procedure == INSTALLED_SAVED_DRAFT
             && observation.document == opened.document
             && observation.page == opened.page
@@ -787,14 +797,14 @@ pub(crate) fn submit_native_successor(
         observation,
         user,
         text,
-        Submission::NativeSuccessor(pending),
+        Submission::NativeSuccessor(active),
     )
 }
 
 enum Submission<'a> {
     Stock,
     Native,
-    NativeSuccessor(&'a SelectedSubmittedReader),
+    NativeSuccessor(LiveReaderQuestion<'a>),
     DisplayedWriter(WriterDisplay),
     NativeBlank,
 }
@@ -879,12 +889,11 @@ fn commit<const SAVE: bool>(
                 binding.binding_actor() == store.actor_id,
                 "selected native Reader binding belongs to a different actor"
             );
-            if let Submission::NativeSuccessor(active) = submission {
+            if let Submission::NativeSuccessor(live) = submission {
+                let active = live.request;
                 ensure!(
-                    prior_root == active.root
-                        && bound == active.binding
+                    bound == active.binding
                         && active.user.conversation == conversation
-                        && active.user.sequence.checked_add(1) == Some(root.next_sequence)
                         && matches!(p.head(Namespace::Conversation, active.user.id),
                             Some((head, Some(Record::Turn(turn))))
                                 if head.actor_id == store.actor_id && turn == &active.user)
@@ -892,7 +901,42 @@ fn commit<const SAVE: bool>(
                             == active.user_ref,
                     "selected native Reader active question changed"
                 );
-                active.require_scene_claim(store, &current, &p, root)?;
+                if let Some((_, answer)) = live.answer {
+                    // Exactly one publication may separate the listener from
+                    // this Submit. An output claim or sync invalidates it.
+                    let tx = &current.transaction;
+                    ensure!(
+                        live.claim != active.token()
+                            && tx.mutation == crate::storage::selection::SelectionMutation::Commit
+                            && tx.previous_sha256.as_deref() == Some(live.claim.selection_sha256())
+                            && tx.operation
+                                == crate::writer::stage(
+                                    active.user_ref.revision_id,
+                                    "selected-typed-reader-answer"
+                                )
+                            && prior_root == answer.root
+                            && answer.user == active.user
+                            && answer.written.exchange == active.user.exchange
+                            && answer.written.role == Role::Assistant
+                            && answer.written.mode == Mode::Reader
+                            && answer.written.outcome == Outcome::Generated
+                            && active.user.sequence.checked_add(1) == Some(answer.written.sequence)
+                            && answer.written.sequence.checked_add(1) == Some(root.next_sequence)
+                            && p.current_reference(Namespace::Conversation, answer.written.id)?
+                                == answer.turn
+                            && matches!(p.head(Namespace::Conversation, answer.written.id),
+                                Some((head, Some(Record::Turn(turn))))
+                                    if head.actor_id == store.actor_id && turn == &answer.written),
+                        "Shared Reader answer no longer follows the displayed question"
+                    );
+                } else {
+                    ensure!(
+                        prior_root == active.root
+                            && active.user.sequence.checked_add(1) == Some(root.next_sequence),
+                        "selected native Reader active question changed"
+                    );
+                    active.require_scene_claim(store, &current, &p, root)?;
+                }
             } else if matches!(submission, Submission::Native) {
                 ensure!(
                     matches_latest_native_answer(&p, root, observation, store.actor_id)?,
@@ -1039,8 +1083,8 @@ fn commit<const SAVE: bool>(
             }
         } else if let Submission::NativeSuccessor(active) = submission {
             // A replacement keeps the same source and draft in Reader context.
-            missed_selection = active.missed_selection;
-            active.draft.clone()
+            missed_selection = active.request.missed_selection;
+            active.request.draft.clone()
         } else {
             None
         };

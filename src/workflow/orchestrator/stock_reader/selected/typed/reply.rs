@@ -3,6 +3,7 @@ use super::*;
 use crate::{
     conversation::{
         receiving::answer::{followup_payload, send_followup, AnswerRefusal, FollowupAnswer},
+        selected_reviewed_save::LiveReaderQuestion,
         SelectedReaderAcknowledgment,
     },
     memory::{Provider, QueryResult},
@@ -167,7 +168,7 @@ impl Workflow {
                                 workflow.check_request_progress()?;
                                 // An edit alone vetoes further keys but lets the answer finish.
                                 observer.borrow_mut().poll()?;
-                                replacement = editor.next_submit(workflow, &scope, &token)?;
+                                replacement = editor.next_submit(workflow, &scope, &token, None)?;
                                 if replacement.is_some() {
                                     return Err(Submitted.into());
                                 }
@@ -180,6 +181,11 @@ impl Workflow {
                             },
                         )
                     };
+                    if let Ok(Route::Answer(answer)) = &response {
+                        // The previous poll preceded the store commit. Consume
+                        // a queued Submit before retiring this question's peer.
+                        replacement = editor.next_submit(workflow, &scope, &token, Some(answer))?;
+                    }
                     if replacement.is_some() {
                         // Leave the unacknowledged offer on the same editor connection.
                         return Err(Submitted.into());
@@ -285,6 +291,7 @@ impl SharedEditor<'_> {
         workflow: &mut Workflow,
         scope: &SharedStockReader,
         token: &SelectionToken,
+        answer: Option<&(SelectionToken, SelectedReaderAcknowledgment)>,
     ) -> Result<Option<(Offer, SharedStockReader)>> {
         if !workflow.poll_next_submit(None)? {
             return Ok(None);
@@ -292,13 +299,26 @@ impl SharedEditor<'_> {
         let mut next = workflow
             .take_editor_offer()
             .context("Missing shared edit")?;
+        if let Some((_, generated)) = answer {
+            ensure!(
+                next.armed.root_revision == Some(scope.submitted.root().revision_id),
+                "Queued Submit belongs to a different question"
+            );
+            // Only the store advanced. The saved question, page and visit
+            // must still match the original listener in checked_edit.
+            next.armed.root_revision = Some(generated.root.revision_id);
+        }
         match self.retain(
             workflow,
             &mut next.input,
             &next.armed,
             next.draft,
             &next.text,
-            Some((&scope.submitted, token)),
+            Some(LiveReaderQuestion {
+                request: &scope.submitted,
+                claim: token,
+                answer,
+            }),
         ) {
             Ok((saved, _, _)) => Ok(Some((next, saved))),
             Err(error) => {
@@ -329,7 +349,7 @@ impl SharedEditor<'_> {
         armed: &StockTypedBaseline,
         draft: OperationId,
         text: &str,
-        active: Option<(&SelectedSubmittedReader, &SelectionToken)>,
+        active: Option<LiveReaderQuestion<'_>>,
     ) -> Result<(SharedStockReader, Selection, SourceObservation)> {
         use crate::conversation::selected_reviewed_save::{
             submit_native_after_writer, submit_native_reader, submit_native_save_clarification,
