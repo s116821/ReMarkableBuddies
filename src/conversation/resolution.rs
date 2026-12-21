@@ -119,30 +119,31 @@ impl Ledger {
             next = Some(turn);
         };
         let notice = next?;
+        // An unread selection failed the request. A readable question stays
+        // interpreted, and the clarification owns the failure instead.
+        let (reason, failed) = match (&question.outcome, question.text.as_deref()) {
+            (Outcome::Failed, None) => (super::AttemptReason::NoSelection, question.id),
+            (Outcome::Interpreted, Some(text)) if !text.trim().is_empty() => {
+                (super::AttemptReason::UnclearRequest, notice.id)
+            }
+            _ => return None,
+        };
         if question.mode != Mode::Reader
-            || question.outcome != Outcome::Failed
-            || question.text.is_some()
             || question.exchange != notice.exchange
             || question.sequence.checked_add(1) != Some(notice.sequence)
             || notice.outcome != Outcome::Failed
             || notice.mode != Mode::Reader
             || !crate::conversation_feedback::is_opened_reply(notice)
             || notice.text.as_deref()
-                != Some(
-                    crate::conversation_feedback::describe_reason(
-                        &super::AttemptReason::NoSelection,
-                        false,
-                    )
-                    .2,
-                )
+                != Some(crate::conversation_feedback::describe_reason(&reason, false).2)
         {
             return None;
         }
         let fact = records.iter().find_map(|record| match record {
             Record::OutcomeFact(fact)
-                if fact.turn == question.id
+                if fact.turn == failed
                     && fact.outcome == Outcome::Failed
-                    && fact.reason == super::AttemptReason::NoSelection =>
+                    && fact.reason == reason =>
             {
                 Some(fact)
             }
