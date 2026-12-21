@@ -34,6 +34,12 @@ impl std::fmt::Display for OpenedReaderFailureAt {
     }
 }
 
+pub(super) struct ClassifiedSubmission {
+    pub(super) intent: SourceIntent,
+    pub(super) guidance: Option<String>,
+    pub(super) current_page_handwriting: Option<crate::handwriting::runtime::Capture>,
+}
+
 pub(super) struct OpenedRequest {
     pub(super) exchange: crate::storage::Uuid,
     pub(super) mode: crate::conversation::Mode,
@@ -48,7 +54,7 @@ impl<M: LLMEngine> Orchestrator<M> {
         dispatch: &Dispatch<'_>,
         opened: Option<&mut OpenedRequest>,
         interpret_reader: bool,
-    ) -> Result<(SourceIntent, Option<String>)> {
+    ) -> Result<ClassifiedSubmission> {
         dispatch.require_ledger(&self.ledger)?;
         let association = self
             .workflow
@@ -119,20 +125,17 @@ impl<M: LLMEngine> Orchestrator<M> {
             }
         };
 
-        let handwriting = if interpret_reader {
-            self.handwriting.as_ref().map(|runtime| {
-                runtime.capture(
-                    self.ledger.store(),
-                    &[crate::storage::digest(png)].into_iter().collect(),
-                    &mut || {
-                        progress(&mut self.workflow)
-                            .map_err(|_| crate::handwriting::ContextFailure::Canceled)
-                    },
-                )
-            })
-        } else {
-            None
-        };
+        // Writer also reads the handwritten instruction here, even when Reader is off.
+        let handwriting = dispatch.handwriting_runtime(&self.ledger)?.map(|runtime| {
+            runtime.capture(
+                self.ledger.store(),
+                &[crate::storage::digest(png)].into_iter().collect(),
+                &mut || {
+                    progress(&mut self.workflow)
+                        .map_err(|_| crate::handwriting::ContextFailure::Canceled)
+                },
+            )
+        });
         if let Some(failure) = handwriting
             .as_ref()
             .and_then(|capture| capture.failure.as_ref())
@@ -148,9 +151,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 | ContextFailure::Stale
                 | ContextFailure::Conflict
                 | ContextFailure::Unavailable => {
-                    log::debug!(
-                        "Optional Reader handwriting examples unavailable for shared submission"
-                    );
+                    log::debug!("Optional handwriting examples unavailable for source submission");
                 }
             }
         }
@@ -240,7 +241,20 @@ impl<M: LLMEngine> Orchestrator<M> {
         } else {
             self.require_same_resident_source(deadline)?;
         }
-        Ok((intent, guidance))
+        // Only these two routes normalize the same unmodified image. Release the
+        // profile before other routes select examples for their own target images.
+        let current_page_handwriting = handwriting.filter(|_| {
+            matches!(
+                intent,
+                SourceIntent::WriterCurrentPage { .. }
+                    | SourceIntent::WriterExportCurrentPage { .. }
+            )
+        });
+        Ok(ClassifiedSubmission {
+            intent,
+            guidance,
+            current_page_handwriting,
+        })
     }
     pub(super) fn present_opened_failure(
         &mut self,
