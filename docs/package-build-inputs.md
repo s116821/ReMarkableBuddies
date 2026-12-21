@@ -252,16 +252,17 @@ For a keyboard trial in the RM2 Qt editor preview, set
 `REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in the service environment.
 Leave it unset for ordinary line breaks. See the [tablet instructions](../README.md#continuing-a-conversation-in-the-combined-preview).
 
-In a local conversation, Buddy can accept the first draft after it verifies
-the saved Blank Start heading. It can also queue a follow-up while a handwritten
+In local and shared notebooks, Buddy can accept the first draft after it verifies
+the saved Blank Start heading. Repeating the gesture opens the linked page
+without writing another heading. Opening the page sends nothing to the model.
+Buddy can also queue a follow-up while a handwritten
 answer is saving. Buddy processes that submission only when the saved page
 and text match the expected conversation. A verified failure notice can also
 allow a new question.
 
 On return or service restart, Buddy checks the saved conversation before
 listening again. Shared notebooks require the same running tablet editor
-and matching saved content from this tablet. The shared Qt preview supports
-follow-ups on an existing conversation but has no three-finger Blank Start.
+and matching saved content from this tablet.
 
 For a physical key with a native scan code, the editor sends the unchanged
 draft on release. Committed newline

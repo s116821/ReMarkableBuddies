@@ -202,6 +202,7 @@ impl Ledger {
         binding: &super::BindingReceipt,
         preferred_capture: Option<Uuid>,
         missed: Option<Uuid>,
+        started_with_typed_question: bool,
     ) -> Result<(super::ContextView, RequestSource)> {
         ensure!(
             resident_source_is_bound(request, binding)?,
@@ -213,8 +214,14 @@ impl Ledger {
             binding,
             preferred_capture,
             missed,
-        )
-        .ok_or(SourceResolutionRefusal::InvalidSource)?;
+        );
+        let Some(original) = original else {
+            ensure!(
+                started_with_typed_question && preferred_capture.is_none() && missed.is_none(),
+                SourceResolutionRefusal::InvalidSource
+            );
+            return Ok((super::ContextView::default(), RequestSource::NoDocument));
+        };
         let source = RequestSource::CapturedPage {
             origin_turn: original.turn,
             source_record: original.id,

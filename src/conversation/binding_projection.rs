@@ -76,7 +76,7 @@ impl SelectedAdmission {
         live: &super::SourceObservation,
         order: &[Uuid],
     ) -> Result<Option<SelectedBindingCandidate>> {
-        self.reopened_native_reader(live, order, None)
+        self.reopened_native_reader(live, order, None, false)
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -85,6 +85,7 @@ impl SelectedAdmission {
         live: &super::SourceObservation,
         order: &[Uuid],
         notice: Option<Uuid>,
+        blank: bool,
     ) -> Result<Option<SelectedBindingCandidate>> {
         use super::selected_reviewed_save::{
             matches_latest_native_answer, native_answer_visit, INSTALLED_SAVED_DRAFT,
@@ -136,7 +137,15 @@ impl SelectedAdmission {
             else {
                 return Ok(None);
             };
-            let matches = if let Some(revision) = notice {
+            let matches = if blank {
+                notice.is_none()
+                    && super::selected_reviewed_save::matches_empty_native_root(
+                        &projection,
+                        root,
+                        live,
+                        store.actor_id,
+                    )?
+            } else if let Some(revision) = notice {
                 // A missed selection has no completed answer. Only its own
                 // latest local notice can restore the verified input line.
                 let records = projection.inspect(root.id)?;
@@ -175,10 +184,41 @@ impl SelectedAdmission {
         document: Uuid,
         page: Uuid,
     ) -> Result<bool> {
+        self.current_conversation(
+            snapshot,
+            document,
+            page,
+            crate::device::stock_reader::PROCEDURE,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(crate) fn current_native_conversation(
+        &self,
+        snapshot: &SelectedSnapshot,
+        document: Uuid,
+        page: Uuid,
+    ) -> Result<bool> {
+        self.current_conversation(snapshot, document, page, "installed-native-guarded-v1")
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn current_conversation(
+        &self,
+        snapshot: &SelectedSnapshot,
+        document: Uuid,
+        page: Uuid,
+        origin: &str,
+    ) -> Result<bool> {
+        let route = if origin == crate::device::stock_reader::PROCEDURE {
+            "stock"
+        } else {
+            "native"
+        };
         ensure!(
             snapshot.token.scope() == self.scope()
                 && crate::memory::catalog::document_key(document)? == self.scope().key_sha256,
-            "foreign selected stock document"
+            "foreign selected {route} document"
         );
         let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
         let Some((_, record)) =
@@ -187,10 +227,10 @@ impl SelectedAdmission {
             return Ok(false);
         };
         let Some(Record::Binding(binding)) = record else {
-            anyhow::bail!("selected stock page has an unresolved binding");
+            anyhow::bail!("selected {route} page has an unresolved binding");
         };
         ensure!(
-            binding.receipt.evidence_origin == crate::device::stock_reader::PROCEDURE
+            binding.receipt.evidence_origin == origin
                 && matches!(
                     inspect_projection(
                         snapshot,
@@ -201,7 +241,7 @@ impl SelectedAdmission {
                     )?,
                     SelectedBindingInspection::HistoricalCandidate(_)
                 ),
-            "current page is not a compatible shared stock conversation"
+            "current page is not a compatible shared {route} conversation"
         );
         Ok(true)
     }

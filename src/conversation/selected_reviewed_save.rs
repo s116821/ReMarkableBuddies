@@ -269,12 +269,28 @@ impl SelectedSubmission<false> {
         let preferred_capture = target
             .as_ref()
             .map(|(_, view)| view.target.source.record.record);
+        // A provider failure changes the user turn to Failed, but does not
+        // change how the conversation started or attach a page to a retry.
+        let started_with_typed_question = records.iter().any(|record| {
+            matches!(record, Record::Turn(first)
+                if first.sequence == 0
+                    && first.conversation == self.user.conversation
+                    && first.role == Role::User
+                    && first.mode == Mode::Reader
+                    && matches!(first.outcome, Outcome::Interpreted | Outcome::Failed)
+                    && first.sources.is_empty()
+                    && first.id == crate::writer::stage(first.exchange, "composer-user")
+                    && projection.head(Namespace::Conversation, first.id)
+                        .zip(projection.head(Namespace::Conversation, self.user.id))
+                        .is_some_and(|((first, _), (current, _))| first.actor_id == current.actor_id))
+        });
         let (mut source, association) = Ledger::selected_native_followup_page(
             records,
             &self.user,
             binding,
             preferred_capture,
             self.missed_selection,
+            started_with_typed_question,
         )?;
         if let Some((used, view)) = target {
             if matches!(&view.source, Record::ResidentCapture(capture)
@@ -670,13 +686,14 @@ pub(crate) fn submit_native_save(
 pub(crate) enum WriterDisplay {
     Draft(Uuid),
     Notice(Uuid),
+    Blank,
 }
 
 impl WriterDisplay {
     pub(crate) fn draft(self) -> Option<Uuid> {
         match self {
             Self::Draft(revision) => Some(revision),
-            Self::Notice(_) => None,
+            Self::Notice(_) | Self::Blank => None,
         }
     }
 }
@@ -705,7 +722,7 @@ pub(crate) fn submit_native_save_clarification(
         observation,
         user,
         text,
-        display.map_or(Submission::Native, Submission::DisplayedWriter),
+        display.map_or(Submission::Native, Submission::after_display),
     )
 }
 
@@ -730,7 +747,7 @@ pub(crate) fn submit_native_after_writer(
         observation,
         user,
         text,
-        Submission::DisplayedWriter(display),
+        Submission::after_display(display),
     )
 }
 
@@ -779,6 +796,16 @@ enum Submission<'a> {
     Native,
     NativeSuccessor(&'a SelectedSubmittedReader),
     DisplayedWriter(WriterDisplay),
+    NativeBlank,
+}
+
+impl Submission<'_> {
+    fn after_display(display: WriterDisplay) -> Self {
+        match display {
+            WriterDisplay::Blank => Self::NativeBlank,
+            display => Self::DisplayedWriter(display),
+        }
+    }
 }
 
 fn commit<const SAVE: bool>(
@@ -870,6 +897,11 @@ fn commit<const SAVE: bool>(
                 ensure!(
                     matches_latest_native_answer(&p, root, observation, store.actor_id)?,
                     "selected native Submit does not match the latest saved Reader answer"
+                );
+            } else if matches!(submission, Submission::NativeBlank) {
+                ensure!(
+                    !SAVE && matches_empty_native_root(&p, root, observation, store.actor_id)?,
+                    "Shared blank heading no longer belongs to an empty conversation"
                 );
             }
         }
@@ -1006,6 +1038,7 @@ fn commit<const SAVE: bool>(
                             "Displayed Writer draft or last turn changed"
                         );
                     }
+                    WriterDisplay::Blank => bail!("Expected a displayed Writer turn"),
                 }
             }
             if retain_draft {
@@ -1035,11 +1068,15 @@ fn commit<const SAVE: bool>(
                 match submission {
                     Submission::Stock => "selected-typed-reader-v1",
                     Submission::Native => "selected-native-typed-reader-v1",
+                    Submission::NativeBlank => "selected-native-typed-reader-blank-v1",
                     Submission::DisplayedWriter(WriterDisplay::Draft(_)) => {
                         "selected-native-reader-after-writer-v1"
                     }
                     Submission::DisplayedWriter(WriterDisplay::Notice(_)) => {
                         "selected-native-reader-after-notice-v1"
+                    }
+                    Submission::DisplayedWriter(WriterDisplay::Blank) => {
+                        bail!("Expected a displayed Writer turn")
                     }
                     Submission::NativeSuccessor(_) => "selected-native-typed-reader-successor-v1",
                 }
@@ -1136,9 +1173,9 @@ fn commit<const SAVE: bool>(
     }
 }
 
-pub(super) const INSTALLED_SAVED_DRAFT: &str = "installed-saved-draft-v1";
+pub(crate) const INSTALLED_SAVED_DRAFT: &str = "installed-saved-draft-v1";
 
-pub(super) fn native_answer_visit(
+pub(crate) fn native_answer_visit(
     binding: &BindingReceipt,
     observation: &SourceObservation,
 ) -> bool {
@@ -1151,6 +1188,23 @@ pub(super) fn native_answer_visit(
         ) || (observation.evidence_procedure == INSTALLED_SAVED_DRAFT
             && binding.acquisition.is_inserted()
             && observation.order_revision.is_none()))
+}
+
+pub(super) fn matches_empty_native_root(
+    projection: &SelectedDomainProjection,
+    root: &Root,
+    observation: &SourceObservation,
+    actor: Uuid,
+) -> Result<bool> {
+    Ok(observation.evidence_procedure == INSTALLED_SAVED_DRAFT
+        && root.next_sequence == 0
+        && projection
+            .head(Namespace::Conversation, root.id)
+            .is_some_and(|(head, _)| head.actor_id == actor)
+        && !projection
+            .inspect(root.id)?
+            .iter()
+            .any(|record| matches!(record, Record::Turn(_))))
 }
 
 pub(super) fn matches_latest_native_answer(

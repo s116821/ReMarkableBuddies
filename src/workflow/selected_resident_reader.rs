@@ -81,6 +81,33 @@ pub(crate) fn verify_acquisition(
     verify_phase(policy, reader, token, ReaderPhase::Acquisition)
 }
 
+/// Blank Start on a conversation is a no-op. The editor checks the live
+/// visit and saved input separately before it can accept any draft.
+#[cfg(feature = "installed-resident-output")]
+pub(in crate::workflow) fn blank_on_current(
+    workflow: &mut Workflow,
+    policy: &ReaderPreferences,
+    reader: &SelectedAdmission,
+    token: &SelectionToken,
+    capture: &crate::conversation::ResidentSourceCapture,
+) -> Result<bool> {
+    let [catalog, preference] = policy.gates();
+    let current = SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
+        let mut reads = policy.reads(ReaderPhase::Acquisition)?;
+        let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
+        policy.require_acquisition_time()?;
+        reader.current_native_conversation(&snapshot, capture.document(), capture.page())
+    })?;
+    if current {
+        let owner = workflow
+            .resident_source
+            .as_mut()
+            .context("selected source owner absent")?;
+        owner.revisit_shared_blank();
+    }
+    Ok(current)
+}
+
 pub(super) fn verify_prepared_handoff(
     workflow: &mut Workflow,
     policy: &ReaderPreferences,
@@ -148,6 +175,10 @@ pub(crate) fn run(
         feature = "development-input-diagnostics"
     ))]
     let preactivate = installation.has_installed_output();
+    #[cfg(feature = "installed-resident-output")]
+    let allow_blank_start = installation.has_installed_editor();
+    #[cfg(not(feature = "installed-resident-output"))]
+    let allow_blank_start = false;
     #[cfg(all(
         feature = "development-resident-bootstrap",
         feature = "development-input-diagnostics"
@@ -181,7 +212,7 @@ pub(crate) fn run(
 
     loop {
         let release = match wait_for_release_using(&mut workflow, |progress| {
-            RequestInput::wait_released_reader(corner.clone(), false, false, progress)
+            RequestInput::wait_released_reader(corner.clone(), allow_blank_start, false, progress)
         }) {
             Ok(release) => release,
             #[cfg(feature = "installed-resident-output")]
@@ -206,11 +237,23 @@ pub(crate) fn run(
             }
             Err(error) => return Err(error),
         };
+        let blank_start =
+            release.gesture == crate::device::request_input::ResidentGesture::BlankStart;
+        #[cfg(feature = "installed-resident-output")]
+        if blank_start
+            && workflow
+                .resident_source
+                .as_ref()
+                .is_some_and(|owner| owner.shared_heading_pending())
+        {
+            // A repeat must not discard the save that arms the first draft.
+            continue;
+        }
         #[cfg(all(
             feature = "development-resident-bootstrap",
             feature = "development-input-diagnostics"
         ))]
-        {
+        if !blank_start {
             let pending = workflow
                 .resident_source
                 .as_ref()
@@ -253,7 +296,15 @@ pub(crate) fn run(
                 store.sync_mode_snapshot()?.token == mode,
                 "selected Reader service mode changed"
             );
-            let (policy, token) = ReaderPreferences::open(
+            #[cfg(feature = "installed-resident-output")]
+            let open = if blank_start {
+                ReaderPreferences::open_editor
+            } else {
+                ReaderPreferences::open
+            };
+            #[cfg(not(feature = "installed-resident-output"))]
+            let open = ReaderPreferences::open;
+            let (policy, token) = open(
                 store.clone(),
                 config_path.to_owned(),
                 &reader,
@@ -289,6 +340,7 @@ pub(crate) fn run(
                 .reader
                 .researched_pdf
                 .as_ref()
+                .filter(|_| !blank_start)
                 .map(|setting| {
                     config::researched_reader::Selection::admit(
                         policy.config(),
@@ -345,6 +397,10 @@ pub(crate) fn run(
                 source.pin.check(policy.acquisition_deadline())?;
             }
             #[cfg(feature = "installed-resident-output")]
+            if blank_start && blank_on_current(&mut workflow, &policy, &reader, &token, &capture)? {
+                return Ok(None);
+            }
+            #[cfg(feature = "installed-resident-output")]
             let opened = if pdf.is_none()
                 && workflow
                     .resident_source
@@ -363,6 +419,13 @@ pub(crate) fn run(
             };
             #[cfg(not(feature = "installed-resident-output"))]
             let opened: Option<()> = None;
+            if blank_start {
+                #[cfg(feature = "installed-resident-output")]
+                opened
+                    .context("Blank Start requires a supported shared notebook")?
+                    .start_blank(&mut workflow, &policy, &reader)?;
+                return Ok(None);
+            }
             let timestamp = SystemTime::now()
                 .duration_since(UNIX_EPOCH)?
                 .as_millis()

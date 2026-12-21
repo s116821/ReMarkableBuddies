@@ -867,20 +867,27 @@ impl NativeOutputBackend {
         let scene = Self::scene_path(root, facts);
         let ordinary = match page {
             #[cfg(feature = "installed-resident-output")]
-            OrdinaryPage::Notebook if plan.is_none() && !blank_start_source => {
-                Self::stable_scene(&scene, owner, false, |saved| {
-                    if crate::device::native_text::recognizes_ink_only(saved)? {
-                        return Ok(
-                            heading_clear() || Self::heading_matches_saved_ink(&image, saved)?
-                        );
-                    }
-                    // The editor capture already includes text and ink together.
-                    // Comparing it with an ink-only rendering would discard typed subjects.
-                    Ok(
-                        crate::retrieval::notebook::saved_render::text_scene_strokes(saved)?
-                            .is_some_and(|strokes| strokes > 0),
-                    )
-                })?
+            OrdinaryPage::Notebook if plan.is_none() => {
+                // Blank Start also works on ordinary written pages. Only a
+                // visibly empty page may lack a saved scene.
+                Self::stable_scene(
+                    &scene,
+                    owner,
+                    blank_start_source && clear(110, 1720),
+                    |saved| {
+                        if crate::device::native_text::recognizes_ink_only(saved)? {
+                            return Ok(
+                                heading_clear() || Self::heading_matches_saved_ink(&image, saved)?
+                            );
+                        }
+                        // The editor capture already includes text and ink together.
+                        // Comparing it with an ink-only rendering would discard typed subjects.
+                        Ok(
+                            crate::retrieval::notebook::saved_render::text_scene_strokes(saved)?
+                                .is_some_and(|strokes| strokes > 0),
+                        )
+                    },
+                )?
             }
             OrdinaryPage::Notebook if plan.is_none_or(|plan| plan.recognize_plain_notebook) => {
                 heading_clear()
@@ -1168,6 +1175,35 @@ impl NativeOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn admit_selected_notebook_source(
+        &mut self,
+        source: &ReaderFacts,
+        png: &[u8],
+        blank_start: bool,
+    ) -> Result<()> {
+        self.pin.current()?;
+        ensure!(
+            matches!(self.pin.as_ref(), OutputPin::Installed(_))
+                && self.runtime.is_some()
+                && self.original.is_none(),
+            "selected first page requires the admitted installed output"
+        );
+        ensure!(
+            Self::recognizes_ordinary_page(
+                Path::new(NATIVE_ROOT),
+                (0, 0),
+                None,
+                source,
+                image::load_from_memory(png)?,
+                blank_start,
+            )?,
+            "selected first page requires an ordinary source"
+        );
+        self.original = Some(source.clone());
+        Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     fn reader_save_watch(
         &self,
         runtime: &RuntimeIdentity,
@@ -1240,26 +1276,12 @@ impl ResidentOutputBackend for NativeOutputBackend {
 
     #[cfg(feature = "installed-resident-output")]
     fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
-        self.pin.current()?;
-        ensure!(
-            matches!(self.pin.as_ref(), OutputPin::Installed(_))
-                && self.runtime.is_some()
-                && self.original.is_none(),
-            "selected first page requires the admitted installed output"
-        );
-        ensure!(
-            Self::recognizes_ordinary_page(
-                Path::new(NATIVE_ROOT),
-                (0, 0),
-                None,
-                source,
-                image::load_from_memory(png)?,
-                false,
-            )?,
-            "selected first page requires an ordinary source"
-        );
-        self.original = Some(source.clone());
-        Ok(())
+        self.admit_selected_notebook_source(source, png, false)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn admit_selected_blank_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
+        self.admit_selected_notebook_source(source, png, true)
     }
 
     #[cfg(feature = "installed-resident-output")]

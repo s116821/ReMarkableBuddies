@@ -310,6 +310,11 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn admit_selected_blank_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
+        self.admit_selected_first_source(source, png)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     /// The neighbor comes from the live ordered inventory, not a page turn.
     /// This can only authorize leaving it untouched during insertion.
     fn saved_neighbor_is_ordinary(&self, _neighbor: &ReaderFacts) -> Result<bool> {

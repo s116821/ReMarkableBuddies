@@ -518,6 +518,10 @@ impl ReaderSavePending {
 #[cfg(feature = "installed-resident-output")]
 pub(super) enum SelectedSave {
     Answer(Box<crate::conversation::selected_reader_output::Pending>),
+    Blank {
+        reader: Arc<crate::conversation::SelectedAdmission>,
+        binding: Box<crate::conversation::SelectedBindingCandidate>,
+    },
     Notice {
         reader: crate::conversation::SelectedAdmission,
         conversation: crate::storage::Uuid,
@@ -892,6 +896,16 @@ impl ResidentSourceOwner {
         self.gesture == Some(ResidentGesture::BlankStart)
     }
 
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn shared_heading_pending(&self) -> bool {
+        matches!(
+            self.reader_save
+                .as_ref()
+                .and_then(|save| save.pending.as_ref()),
+            Some(ReaderSavePending::Selected(SelectedSave::Blank { .. }))
+        )
+    }
+
     pub(super) fn admits_release(
         &mut self,
         released: &ReleasedReaderInput,
@@ -1260,9 +1274,9 @@ impl ResidentSourceOwner {
             input.poll()?;
             let observed = match pending {
                 ReaderSavePending::Notice(_)
-                | ReaderSavePending::Selected(SelectedSave::Notice { .. }) => {
-                    save.watch.observe_notice(&save.expected)?
-                }
+                | ReaderSavePending::Selected(
+                    SelectedSave::Notice { .. } | SelectedSave::Blank { .. },
+                ) => save.watch.observe_notice(&save.expected)?,
                 _ => save
                     .watch
                     .observe_submitted_reply(&save.expected)?
@@ -1339,6 +1353,20 @@ impl ResidentSourceOwner {
                         observation, save.binding_revision, *root, scene, *revision,
                     )?;
                     self.editor.arm_selected(*conversation, Some(armed));
+                }
+                return Ok(true);
+            }
+            ReaderSavePending::Selected(SelectedSave::Blank { reader, binding }) => {
+                if let Some(page) = baseline {
+                    let armed = super::orchestrator::stock_reader::StockTypedBaseline::remember_shared_blank(
+                        reader, binding, observation, page,
+                    )?;
+                    if listen_here {
+                        self.editor
+                            .arm_selected(binding.receipt().conversation, Some(armed));
+                    } else {
+                        self.editor.recheck_visit();
+                    }
                 }
                 return Ok(true);
             }
@@ -3848,6 +3876,9 @@ impl ResidentSourceOwner {
         let observed = self.output_observe(health, end)?;
         self.foreground_interrupted |= observed != target;
         exact(&observed, &target)?;
+        let blank_heading = self.blank_start_requested()
+            && prefix.is_none()
+            && matches!(text, ResidentOutputText::Plain(""));
         let staged_question = match text {
             ResidentOutputText::ReaderQuestion { question, .. } => Some(question),
             _ => None,
@@ -3915,7 +3946,11 @@ impl ResidentSourceOwner {
             before_input: Some(&mut before_input),
             observe_after_first_claim: true,
             selected_target: true,
-            reply_save: ReplySavePhase::Inactive,
+            reply_save: if blank_heading {
+                ReplySavePhase::Typing
+            } else {
+                ReplySavePhase::Inactive
+            },
         };
         let expected = if let Some(tail) = tail {
             output.renderer.render_reader_tail(tail, &mut lease)?
@@ -3923,7 +3958,10 @@ impl ResidentSourceOwner {
             output.renderer.render_output(text, &mut lease)?
         }
         .context("selected Reader output had no exact keyboard text")?;
-        lease.current()?;
+        let released = matches!(lease.reply_save, ReplySavePhase::Released);
+        if !released {
+            lease.current()?;
+        }
         let render_session = runtime_session(&lease.runtime);
         let render_profile = runtime_fingerprint(&lease.runtime.profile_sha256);
         drop(lease);
@@ -3990,7 +4028,7 @@ impl ResidentSourceOwner {
             }
             return Ok(());
         }
-        // A saved notice can arm a new Submit without completing an answer.
+        // A saved heading or notice can arm Submit without completing an answer.
         if let Some(pending) = pending {
             let expected = match previous {
                 Some(prefix) => prefix + &expected,
@@ -3998,7 +4036,7 @@ impl ResidentSourceOwner {
             };
             self.reader_save = Some(ReaderSave {
                 watch: output.watch,
-                released_page: None,
+                released_page: (released && blank_heading).then_some(target.page()),
                 expected,
                 binding_revision: binding.binding_revision(),
                 render_session,
@@ -5818,6 +5856,7 @@ pub(crate) mod tests {
 
     #[cfg(feature = "installed-resident-output")]
     pub(crate) enum StockFirstFixture {
+        Blank(Rc<RefCell<Option<crate::conversation::SourceObservation>>>),
         Append {
             target: ConversationId,
             confirms_append: bool,
@@ -5892,7 +5931,11 @@ pub(crate) mod tests {
                 deleted_page,
             }) => (Some((*target, *confirms_append)), *deleted_page),
             Some(StockFirstFixture::Native { deleted_page }) => (None, *deleted_page),
-            None => (None, None),
+            Some(StockFirstFixture::Blank(_)) | None => (None, None),
+        };
+        let blank = match &stock {
+            Some(StockFirstFixture::Blank(observed)) => Some(observed),
+            _ => None,
         };
         let mode = if append.is_some() {
             "reconnect-source-handoff-open-first-stock-notebook"
@@ -5916,7 +5959,7 @@ pub(crate) mod tests {
         let notice = first_answer
             .as_ref()
             .and_then(|fixture| fixture.notice.as_ref());
-        if notice.is_some() {
+        if notice.is_some() || blank.is_some() {
             owner.editor.enable_notice_fixture();
         }
         let events = first_answer
@@ -5942,11 +5985,13 @@ pub(crate) mod tests {
             writer_slot_fault: false,
             refinement_slot: None,
         }));
-        owner.begin_with_check(
-            released(Instant::now()),
-            workflow.service_health.as_mut().unwrap(),
-            || verify_acquisition(&policy, &reader, &token),
-        )?;
+        let mut release = released(Instant::now());
+        if blank.is_some() {
+            release.gesture = crate::device::request_input::ResidentGesture::BlankStart;
+        }
+        owner.begin_with_check(release, workflow.service_health.as_mut().unwrap(), || {
+            verify_acquisition(&policy, &reader, &token)
+        })?;
         workflow.begin_iteration()?;
         let mut engine = model(observation.clone());
         let result = (|| {
@@ -5958,6 +6003,17 @@ pub(crate) mod tests {
                     verify_acquisition(&policy, &reader, &token)
                 })
                 .context("acquire the bound sender source")?;
+            if blank.is_some()
+                && super::super::selected_resident_reader::blank_on_current(
+                    &mut workflow,
+                    &policy,
+                    &reader,
+                    &token,
+                    &capture,
+                )?
+            {
+                return Ok(None);
+            }
             let stock_root = position.with_file_name("shared-stock-scenes");
             let source = capture.notebook_source().0;
             let ink = include_bytes!("../../tests/fixtures/notebook-ink/pens-small.rm");
@@ -6046,6 +6102,10 @@ pub(crate) mod tests {
                     .selected_receipt(reader.scope(), binding.receipt.operation)?
                     .is_some());
             }
+            if blank.is_some() {
+                opened.start_blank(&mut workflow, &policy, &reader)?;
+                return Ok(None);
+            }
             let received = opened
                 .receive(
                     &mut workflow,
@@ -6065,7 +6125,7 @@ pub(crate) mod tests {
             }
             Ok(received)
         })();
-        let writer_draft_only = matches!(&result, Ok(None));
+        let writer_draft_only = blank.is_none() && matches!(&result, Ok(None));
         let result = match result {
             Ok(Some((policy, token, prepared, reading))) => {
                 let mut receiver = Orchestrator::new(workflow, engine, Ledger::new(store.clone()));
@@ -6107,14 +6167,32 @@ pub(crate) mod tests {
                             "finalization claimed an unsaved reply"
                         );
                         saved.replace(fixture.writes.borrow().clone());
-                        if let Some(out) = notice {
+                        if notice.is_some() || blank.is_some() {
+                            assert_eq!(owner.shared_heading_pending(), blank.is_some());
                             assert!(owner.editor.notice_fixture().is_none());
                             // OwnedSession models the save, but has no live editor.
                             // Inspect the verified boundary before a subscription
                             // attempt would retire it for lack of a connection.
                             let owner = workflow.resident_source.as_mut().unwrap();
+                            if blank.is_some() {
+                                let save = owner.reader_save.as_mut().unwrap();
+                                let offered = save
+                                    .early_subscription()
+                                    .context("heading input not offered")?;
+                                assert!(save.early_subscription().is_none());
+                                assert_eq!(
+                                    offered.before,
+                                    format!("{}\n", crate::conversation_layout::CONVERSATION_TITLE)
+                                );
+                                assert_eq!(offered.after, "\n");
+                            }
                             owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
-                            out.replace(owner.editor.notice_fixture());
+                            if let Some(out) = notice {
+                                out.replace(owner.editor.notice_fixture());
+                            }
+                            if let Some(out) = blank {
+                                out.replace(owner.editor.blank_fixture());
+                            }
                         } else {
                             wait_for_release_using(&mut workflow, |progress| progress())?;
                         }
@@ -6965,6 +7043,9 @@ pub(crate) mod tests {
                 self.scene.borrow_mut().push(typed.clone());
             } else {
                 self.render(&typed, lease)?;
+                if matches!(text, ResidentOutputText::Plain("")) {
+                    lease.after_text_release(Ok(()))?;
+                }
                 if matches!(text, ResidentOutputText::WriterSourceDraft(_)) {
                     self.scene.borrow_mut().push(typed.clone());
                 }
@@ -7036,7 +7117,11 @@ pub(crate) mod tests {
                         session: runtime_session(runtime),
                         document: binding.observed_document,
                         page: binding.observed_page,
-                        evidence_procedure: "installed-quiet-fresh-scene-exact-readback-v1",
+                        evidence_procedure: if matches!(text, ResidentOutputText::Plain("")) {
+                            crate::conversation::INSTALLED_SUBMITTED_READBACK
+                        } else {
+                            "installed-quiet-fresh-scene-exact-readback-v1"
+                        },
                     }),
                 },
             ))
