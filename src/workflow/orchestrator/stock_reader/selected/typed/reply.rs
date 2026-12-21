@@ -591,6 +591,115 @@ impl SharedStockReader {
     }
 
     #[cfg(test)]
+    pub(crate) fn check_blank_answer(
+        &self,
+        token: &SelectionToken,
+        request: &SelectedReaderRequest,
+        opened: &Selection,
+        live: &SourceObservation,
+        directory: &Path,
+    ) -> Result<()> {
+        use super::super::super::tests::staged_question_scene;
+        use crate::workflow::resident_source::SelectedFirstOutputTarget;
+        use std::{
+            fs,
+            io::Write,
+            os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        };
+
+        // Script only the provider and editor. Use the normal composer
+        // handoff, answer claim and save on the page opened by Blank Start.
+        struct FirstAnswer(bool);
+        impl LLMEngine for FirstAnswer {
+            fn guarded_timeout(&self) -> Option<Duration> {
+                Some(Duration::from_secs(1))
+            }
+            fn add_text_content(&mut self, _: &str) {}
+            fn add_image_content(&mut self, _: &str) {
+                panic!("Blank Start sent an image")
+            }
+            fn clear_content(&mut self) {}
+            fn execute(&mut self) -> Result<String> {
+                panic!("unguarded first answer")
+            }
+            fn execute_with_handoff(
+                &mut self,
+                progress: &mut dyn FnMut() -> Result<()>,
+                handoff: &mut crate::llm::ModelHandoff<'_>,
+            ) -> Result<String> {
+                progress()?;
+                handoff(&mut || {
+                    assert!(!self.0);
+                    self.0 = true;
+                    Ok(())
+                })?;
+                Ok(r#"{"kind":"reader-answer","text":"4"}"#.into())
+            }
+        }
+        let title = crate::conversation_layout::CONVERSATION_TITLE;
+        let question = self
+            .user()
+            .text
+            .as_deref()
+            .context("Missing typed question")?;
+        let heading = format!("{title}\n\n");
+        let prefix = crate::workflow::resident_output::format_question(question);
+        let revision = digest(&staged_question_scene(&format!("{heading}{prefix}")));
+        let mut shown = live.clone();
+        shown.content_revision = Some(revision.clone());
+        let proof =
+            SelectedFirstOutputTarget::for_reused_native(&self.binding, opened, &revision, &shown)?;
+        let mut model = FirstAnswer(false);
+        let Route::Answer(reply) = self.route(
+            token,
+            request,
+            &mut model,
+            true,
+            &mut || Ok(()),
+            &mut || Ok(()),
+        )?
+        else {
+            anyhow::bail!("First typed question did not reach Reader");
+        };
+        assert!(model.0);
+        let (accepted, generated) = *reply;
+        let (pin, pending, tail) =
+            page::claim_answer(self, &proof, &accepted, &generated, |_| true)?;
+        fs::DirBuilder::new().mode(0o700).create(directory)?;
+        let path = directory.join("answer.rm");
+        let saved = staged_question_scene(&format!("{heading}{prefix}{tail}"));
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?
+            .write_all(&saved)?;
+        let meta = fs::metadata(&path)?;
+        let (revision, page) = read_revision_at(
+            &path,
+            (meta.uid(), meta.gid()),
+            Some(&revision),
+            Some(&native_text::read(&staged_question_scene(&heading))?),
+            SavedText::SubmittedReply(&format!("{prefix}{tail}")),
+            false,
+            2,
+        )?
+        .context("First answer did not pass installed readback")?;
+        drop(pin);
+        assert_eq!(
+            page.text(),
+            format!("{heading}Q: What is two plus two?\n\nA: 4\n")
+        );
+        let mut observed = proof.source().clone();
+        observed.content_revision = Some(revision);
+        observed.evidence_procedure = crate::conversation::INSTALLED_REUSED_READBACK.into();
+        pending
+            .context("First answer not claimed")?
+            .complete_editor_answer(&observed, Some(&page))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(crate) fn check_failed_followup(
         &self,
         token: &SelectionToken,
