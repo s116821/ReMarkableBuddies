@@ -1105,6 +1105,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 &full,
                 &receipt,
                 association.as_ref(),
+                &selected.root,
             );
         }
         let text = format_exchange(request, draft_text);
@@ -1118,6 +1119,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             conversation,
             output,
             association.as_ref(),
+            &selected.root,
         )
     }
 

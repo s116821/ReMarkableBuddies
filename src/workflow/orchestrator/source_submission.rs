@@ -475,7 +475,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                     &self.ledger,
                     conversation,
                     if reader {
-                        ResidentReply::ReaderNotice { body, root }
+                        ResidentReply::Retained {
+                            text: ResidentOutputText::Plain(body),
+                            root,
+                        }
                     } else {
                         ResidentOutputText::Plain(body).into()
                     },

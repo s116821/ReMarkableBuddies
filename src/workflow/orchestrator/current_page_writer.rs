@@ -291,6 +291,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             prepared.conversation,
             ResidentOutputText::WriterSourceDraft(&text),
             prepared.association.as_ref(),
+            &prepared.expected,
         )
     }
 

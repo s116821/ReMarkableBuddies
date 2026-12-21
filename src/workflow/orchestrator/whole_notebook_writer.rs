@@ -159,6 +159,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             conversation,
             ResidentOutputText::WriterSourceDraft(&text),
             association.as_ref(),
+            pending.root(),
         )
     }
 }

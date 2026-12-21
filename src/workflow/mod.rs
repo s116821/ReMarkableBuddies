@@ -520,6 +520,7 @@ impl Workflow {
         full: &str,
         receipt: &str,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
+        expected: &crate::conversation::ExpectedHeads,
     ) -> Result<()> {
         use resident_output::ResidentOutputText::WriterSourceDraft;
 
@@ -542,7 +543,7 @@ impl Workflow {
         } else {
             WriterSourceDraft(receipt)
         };
-        self.place_resident_writer_draft(ledger, conversation, output, association)
+        self.place_resident_writer_draft(ledger, conversation, output, association, expected)
     }
 
     #[cfg(target_os = "linux")]
@@ -552,6 +553,7 @@ impl Workflow {
         conversation: crate::storage::Uuid,
         text: resident_output::ResidentOutputText<'_>,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
+        expected: &crate::conversation::ExpectedHeads,
     ) -> Result<()> {
         use resident_output::ResidentOutputOutcome;
 
@@ -563,6 +565,23 @@ impl Workflow {
             backend.supports_page_text(text, false)?,
             "Writer draft cannot be typed on the tablet"
         );
+        // The binding was opened before generation. Only the revision that
+        // authorized this result can establish the next composer boundary.
+        #[cfg(feature = "installed-resident-output")]
+        let text = if self.opened_submission().is_some() {
+            anyhow::ensure!(
+                expected.0.len() == 1,
+                "Writer result has no unique revision"
+            );
+            resident_source::ResidentReply::Retained {
+                text,
+                root: *expected.0.first().expect("one Writer revision"),
+            }
+        } else {
+            text.into()
+        };
+        #[cfg(not(feature = "installed-resident-output"))]
+        let _ = expected;
         match self.render_resident_answer(
             ledger,
             conversation,

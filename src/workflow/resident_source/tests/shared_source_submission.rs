@@ -3239,6 +3239,7 @@ enum SavedReadback {
     StalePending,
     PriorSession,
     ReaderNotice,
+    WriterDraft,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3690,7 +3691,6 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
                 None,
                 None,
             ),
-            (None, Submission::CurrentPage, false, false, None, None),
             (None, Submission::Reader, false, true, None, None),
             (
                 None,
@@ -3751,6 +3751,11 @@ fn ordinary_submission_opens_before_provider_and_writes_only_to_the_observed_pag
         ],
         false,
         None,
+    )?;
+    check_ordinary_submissions(
+        [(None, Submission::CurrentPage, false, false, None, None)],
+        false,
+        Some(SavedReadback::WriterDraft),
     )
 }
 
@@ -3947,6 +3952,7 @@ fn check_ordinary_submissions(
             saved_readback
         };
         let notice_readback = saved_readback == Some(SavedReadback::ReaderNotice);
+        let writer_readback = saved_readback == Some(SavedReadback::WriterDraft);
         let depart_before_save = matches!(
             saved_readback,
             Some(SavedReadback::WithUnsentDraft { depart: true, .. })
@@ -4649,12 +4655,17 @@ fn check_ordinary_submissions(
             unavailable_title_watch: Cell::new(title_save == Some(TitleSave::NoWatch)),
             fail_title_input: title_save == Some(TitleSave::PartialInput),
             saved_reader_scene: scene.clone(),
-            reader_switch: (leave_after_title || notice_readback || depart_before_save)
+            reader_switch: (leave_after_title
+                || notice_readback
+                || writer_readback
+                || depart_before_save)
                 .then(|| switch.clone()),
             saved_reader_procedure: match saved_readback {
-                Some(SavedReadback::WithUnsentDraft { .. } | SavedReadback::ReaderNotice) => {
-                    Some(crate::conversation::INSTALLED_SUBMITTED_READBACK)
-                }
+                Some(
+                    SavedReadback::WithUnsentDraft { .. }
+                    | SavedReadback::ReaderNotice
+                    | SavedReadback::WriterDraft,
+                ) => Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
                 _ if blank_start => Some(crate::conversation::INSTALLED_SUBMITTED_READBACK),
                 _ => cleanup_settled.then_some("installed-quiet-fresh-scene-exact-readback-v1"),
             },
@@ -6295,19 +6306,16 @@ fn check_ordinary_submissions(
         }
         let mut workflow = service.into_workflow();
         let displayed_page = || scene_with_exchange(previous, &written.borrow().concat());
-        if notice_readback {
+        if notice_readback || writer_readback {
             use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
             let owner = workflow.resident_source.as_mut().unwrap();
             assert!(
                 owner.reader_save.is_some(),
-                "clarification has no save witness"
+                "retained reply has no save witness"
             );
             owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
-            assert!(
-                owner.reader_save.is_some(),
-                "the clarification has not saved yet"
-            );
+            assert!(owner.reader_save.is_some(), "the reply has not saved yet");
             let current = owner
                 .native_reply_identity()
                 .context("no retained Reader session")?;
@@ -6316,29 +6324,33 @@ fn check_ordinary_submissions(
             let body = saved
                 .strip_prefix(&format!("{title}\n"))
                 .context("no saved Buddy title")?;
-            let draft = "I meant 24/6\n\n";
+            let draft = if writer_readback {
+                "Actually I meant summary, not note."
+            } else {
+                "I meant 24/6\n\n"
+            };
             let native_text = format!("{title}\n{draft}{body}");
             let bytes = staged_question_scene(&native_text);
             if !reuse {
-                // Leaving flushes the notice and unsent draft together.
+                // Leaving flushes the reply and unsent draft together.
                 std::fs::write(&switch, serde_json::to_vec(&[other_document, other_page])?)?;
             }
             scene
                 .as_ref()
-                .context("no clarification scene fixture")?
+                .context("no retained reply scene fixture")?
                 .borrow_mut()
                 .push(native_text);
             owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
             assert!(
                 owner.reader_save.is_none(),
-                "the exact clarification did not settle"
+                "the exact reply did not settle"
             );
 
             let visit = SourceObservation {
                 document,
                 page: opened,
                 session: runtime_session(&current),
-                visit: "fixture-return-to-clarify".into(),
+                visit: "fixture-return-to-reply".into(),
                 content_revision: Some(crate::storage::digest(&bytes)),
                 order_revision: None,
                 capability_revision: crate::storage::digest(b"profile"),
@@ -6348,7 +6360,7 @@ fn check_ordinary_submissions(
                 StockTypedBaseline::reopen_native(&ledger, document, opened, || {
                     Ok((visit.clone(), bytes))
                 })?
-                .context("saved clarification did not arm the draft")?;
+                .context("saved reply did not arm the draft")?;
             let binding = armed.subscription()?;
             assert_eq!(binding.before + &binding.after, saved);
             assert_eq!(
@@ -6357,7 +6369,11 @@ fn check_ordinary_submissions(
             );
             assert_eq!(written.borrow().len(), write_count);
             assert_eq!(ledger.inspect(conversation, false)?, records);
-            if !reuse {
+            if writer_readback {
+                let submitted = armed.retain_live(&ledger, ConversationId::new_v4(), draft)?;
+                assert_eq!(submitted.turn().text.as_deref(), Some(draft));
+                check_explicit_writer_correction(&ledger, &config, submitted, visit)?;
+            } else if !reuse {
                 let capture = records
                     .iter()
                     .find_map(|record| match record {
@@ -6387,9 +6403,10 @@ fn check_ordinary_submissions(
                 )?;
             }
         }
-        if let (Some(scene), Some(readback)) =
-            (scene, saved_readback.filter(|_| !switch_page && !refuse))
-        {
+        if let (Some(scene), Some(readback)) = (
+            scene,
+            saved_readback.filter(|_| !switch_page && !refuse && !writer_readback),
+        ) {
             let mut early_subscription = None;
             let mut answer = records
                 .iter()
@@ -6535,7 +6552,8 @@ fn check_ordinary_submissions(
                     | SavedReadback::ConfirmedBeforeLeaving
                     | SavedReadback::EditedWhileAnswering
                     | SavedReadback::DestinationDeleted
-                    | SavedReadback::ReaderNotice => {
+                    | SavedReadback::ReaderNotice
+                    | SavedReadback::WriterDraft => {
                         unreachable!()
                     }
                 }
@@ -6892,14 +6910,6 @@ fn check_ordinary_submissions(
                     && (turn.outcome == Outcome::Completed) == complete)
             }));
         }
-        if submission == Submission::CurrentPage
-            && failure.is_none()
-            && !reuse
-            && only_mode.is_none()
-            && !edit_preference
-        {
-            check_explicit_writer_correction(&ledger, &config, conversation, document, opened)?;
-        }
         drop((live, workflow, dispatch, ledger, store));
         if cleanup_settled {
             crate::conversation_maintenance::tests::assert_installed_orphan_cleanup(
@@ -7170,13 +7180,13 @@ fn check_reopened_replacement(
 fn check_explicit_writer_correction(
     ledger: &Ledger,
     config: &crate::config::Config,
-    conversation: ConversationId,
-    document: ConversationId,
-    page: ConversationId,
+    submitted: crate::conversation::SubmittedUser,
+    visit: SourceObservation,
 ) -> Result<()> {
     use crate::conversation::receiving::{corrected_request, original_handwriting};
     use crate::workflow::conversation_dispatch::handwriting::followup::confirmed_question;
 
+    let conversation = submitted.turn().conversation;
     let records = ledger.inspect(conversation, false)?;
     let question = records
         .iter()
@@ -7205,46 +7215,6 @@ fn check_explicit_writer_correction(
     missing_sibling.retain(|r| !matches!(r, Record::Turn(turn) if turn.id == capture_owner));
     assert!(original_handwriting(question, &missing_sibling).is_err());
 
-    let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
-        ledger.inspect_page_association(conversation, document, page)?
-    else {
-        anyhow::bail!("expected the current Writer conversation page");
-    };
-    let visit = SourceObservation {
-        page,
-        visit: "fixture-writer-correction".into(),
-        content_revision: Some(crate::storage::digest(b"writer-correction-scene")),
-        evidence_procedure: "installed-saved-draft-v1".into(),
-        ..binding.receipt().source.clone()
-    };
-    let exchange = ConversationId::new_v4();
-    let message = "Actually I meant summary, not note.";
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_millis()
-        .try_into()?;
-    let submitted = ledger.submit_composer_draft_at(
-        crate::conversation::ExpectedHeads([binding.root_revision()].into()),
-        Turn {
-            id: crate::writer::stage(exchange, "composer-user"),
-            conversation,
-            exchange,
-            sequence: 0,
-            role: Role::User,
-            mode: Mode::Reader,
-            outcome: Outcome::Interpreted,
-            text: Some(message.into()),
-            sources: vec![],
-            correction_of: None,
-            created_ms: timestamp,
-            updated_ms: timestamp,
-            completion: None,
-        },
-        message,
-        document,
-        page,
-        &visit.visit,
-    )?;
     let corrected = "Make a summary from this page.";
     assert_eq!(
         corrected_request(question, submitted.turn(), "note", "summary")?,
