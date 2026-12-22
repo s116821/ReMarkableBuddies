@@ -1083,7 +1083,8 @@ mod gesture_clock_tests {
     fn held_reader_repeat_survives_handoff_but_cannot_trigger_again_on_return_to_idle() {
         let mut active = InputObserver::replay_request(vec![]);
         active.follow_reader(TriggerCorner::LowerRight);
-        let down = vec![(3, 57, 7), (3, 53, 1390), (3, 54, 15), (0, 0, 0)];
+        // RM2 (1262, 143) lands at (690, 946) in the wider corner.
+        let down = vec![(3, 57, 7), (3, 53, 1262), (3, 54, 143), (0, 0, 0)];
         active.queue_request(true, down.clone());
         assert!(active.poll_request().unwrap().is_empty());
         let reopen = || {
