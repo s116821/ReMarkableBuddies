@@ -4,6 +4,7 @@ use crate::workflow::exchange_history::PageBackend;
 use crate::{
     device::{
         backend::{DeviceBackend, Frame},
+        interaction::{Contact, ContactReducer, Interaction},
         screenshot::{Screenshot, SCREENSHOT_VIRTUAL_HEIGHT, SCREENSHOT_VIRTUAL_WIDTH},
         touch::HoldTimer,
     },
@@ -161,6 +162,7 @@ pub struct State {
     pub used_faults: usize,
     pub gestures: VecDeque<Vec<GestureFrame>>,
     pub corner: TriggerCorner,
+    trigger_on_release: bool,
     pub last: Frame,
     pub visit: u64,
     pub session: u64,
@@ -315,6 +317,7 @@ impl State {
             used_faults: 0,
             gestures: scenario.gestures.clone().into(),
             corner: TriggerCorner::from_string(&scenario.trigger_corner)?,
+            trigger_on_release: scenario.trigger_on_release,
             last: Frame::default(),
             visit: 0,
             session: 0,
@@ -806,6 +809,9 @@ impl DeviceBackend for SimDevice {
             .context("Simulator gesture sequence exhausted")?;
         let base = state.clock;
         let mut hold = HoldTimer::default();
+        let mut reader = state
+            .trigger_on_release
+            .then(|| ContactReducer::new(state.corner.clone()));
         for frame in frames {
             let now = Duration::from_millis(frame.at_ms);
             if hold.triggered(now) {
@@ -818,10 +824,26 @@ impl DeviceBackend for SimDevice {
                 "gesture_frame",
                 format!("contact={} x={} y={}", frame.contact, frame.x, frame.y),
             );
-            hold.contact(
-                frame.contact && state.corner.contains(frame.x, frame.y),
-                now,
-            );
+            if let Some(reader) = &mut reader {
+                let contact = frame.contact.then_some(Contact {
+                    slot: 0,
+                    tracking: 1,
+                    x: frame.x,
+                    y: frame.y,
+                });
+                if reader
+                    .frame(contact.as_slice(), now)
+                    .contains(&Interaction::Reader)
+                {
+                    state.event("hold_triggered", "corner hold released");
+                    return Ok(());
+                }
+            } else {
+                hold.contact(
+                    frame.contact && state.corner.contains(frame.x, frame.y),
+                    now,
+                );
+            }
         }
         if let Some(deadline) = hold.deadline() {
             state.clock = base + deadline.as_millis() as u64;

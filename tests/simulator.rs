@@ -494,17 +494,34 @@ fn stationary_hold_uses_virtual_deadline() {
         .any(|event| event.action == "dismiss_trigger"));
 }
 #[test]
-fn interrupted_hold_discards_elapsed_time() {
+fn interrupted_hold_requires_a_fresh_corner_press_and_release() {
     let run = run("interrupted-hold");
     assert_eq!(
         run.report
             .trace
             .iter()
-            .find(|e| e.action == "hold_triggered")
-            .unwrap()
-            .at_ms,
-        4000
+            .filter(|e| e.action == "hold_triggered")
+            .map(|e| e.at_ms)
+            .collect::<Vec<_>>(),
+        [6600]
     );
+
+    // The last down frame is already past two seconds. Only the lift can start Reader.
+    let mut unfinished = load("interrupted-hold");
+    unfinished.gestures[0].pop();
+    unfinished.replies.clear();
+    unfinished.expect = load("short-tap").expect;
+    let pending = execute(&unfinished, &root()).unwrap();
+    assert!(
+        pending.report.assertion_failures.is_empty(),
+        "{:?}",
+        pending.report.assertion_failures
+    );
+    assert!(!pending
+        .report
+        .trace
+        .iter()
+        .any(|e| e.action == "hold_triggered"));
 }
 #[test]
 fn reports_and_pixels_are_deterministic() {
