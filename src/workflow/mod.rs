@@ -663,18 +663,22 @@ impl Workflow {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    fn show_title_during_recognition(
-        &mut self,
-        ledger: &crate::conversation::Ledger,
-    ) -> Result<()> {
+    fn show_recognition_feedback(&mut self, ledger: &crate::conversation::Ledger) -> Result<()> {
         if let (Some(owner), Some(health), Some(backend)) = (
             self.resident_source.as_mut(),
             self.service_health.as_mut(),
             self.device.resident_output_backend(),
         ) {
-            owner.show_title_during_recognition(health, backend, ledger)?;
+            owner.show_recognition_feedback(health, backend, ledger)?;
         }
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    fn finish_recognition_feedback(&mut self) {
+        if let Some(owner) = self.resident_source.as_mut() {
+            owner.finish_recognition_feedback();
+        }
     }
 
     fn check_captured_reader_progress(&mut self) -> Result<()> {

@@ -408,13 +408,19 @@ struct PlacedOutput {
     stock_append: Option<crate::storage::Uuid>,
 }
 
+#[cfg(feature = "installed-resident-output")]
+enum RecognitionFeedback {
+    Title,
+    ReusedHeading,
+}
+
 // A request-local binding to the page already opened, never a live write lease.
 #[cfg(feature = "installed-resident-output")]
 struct OpenedOutput {
     placement: PlacedOutput,
     association: crate::conversation::HistoricalPageAssociation,
     initial_display: bool,
-    title_pending: bool,
+    recognition_feedback: Option<RecognitionFeedback>,
     request_deadline: Instant,
     render_started: bool,
     answer_retained: bool,
@@ -2994,15 +3000,31 @@ impl ResidentSourceOwner {
         } else {
             None
         };
-        let stage_title = continue_captured_reader
-            && placement.newly_created
-            && !self.foreground_interrupted
-            && backend.can_stage_title(&placement.target);
+        let feedback = if !continue_captured_reader || self.foreground_interrupted {
+            None
+        } else if placement.newly_created && backend.can_stage_title(&placement.target) {
+            Some(RecognitionFeedback::Title)
+        } else if from_distinct_source
+            && !initial_display
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.supports_editor_order())
+        {
+            Some(RecognitionFeedback::ReusedHeading)
+        } else {
+            None
+        };
+        // Only a reused heading can use the current peer for one last,
+        // nonblocking display request after the provider starts.
+        if !matches!(feedback, Some(RecognitionFeedback::ReusedHeading)) {
+            self.retire_capture_peer();
+        }
         self.opened_output = Some(OpenedOutput {
             placement,
             association: *binding,
             initial_display,
-            title_pending: stage_title,
+            recognition_feedback: feedback,
             // Source delivery consumes the acquisition deadline before the model runs.
             request_deadline: self.ordinary_book_deadline()?,
             render_started: false,
@@ -3010,17 +3032,12 @@ impl ResidentSourceOwner {
             prefix: None,
             reopened_watch,
         });
-        self.session
-            .as_mut()
-            .context("resident Session absent")?
-            .finish();
-        self.reconnect = true;
         log::info!("Buddy conversation page observed before model submission");
         Ok(())
     }
 
     #[cfg(feature = "installed-resident-output")]
-    pub(super) fn show_title_during_recognition(
+    pub(super) fn show_recognition_feedback(
         &mut self,
         health: &mut ServiceHealth,
         backend: &mut dyn super::resident_output::ResidentOutputBackend,
@@ -3029,8 +3046,18 @@ impl ResidentSourceOwner {
         let Some(opened) = &mut self.opened_output else {
             return Ok(());
         };
-        if !std::mem::take(&mut opened.title_pending) || self.foreground_interrupted {
+        if self.foreground_interrupted {
             return Ok(());
+        }
+        match opened.recognition_feedback {
+            Some(RecognitionFeedback::ReusedHeading) => {
+                let page = opened.placement.target.page();
+                let deadline = opened.request_deadline;
+                self.offer_reader_progress(health, page, deadline);
+                return Ok(());
+            }
+            Some(RecognitionFeedback::Title) => opened.recognition_feedback = None,
+            None => return Ok(()),
         }
         let binding = opened.association.clone();
         if let Err(error) = self.render_answer(
@@ -3051,6 +3078,22 @@ impl ResidentSourceOwner {
             log::debug!("Optional Reader title was not confirmed: {error:#}");
         }
         Ok(())
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn finish_recognition_feedback(&mut self) {
+        let Some(opened) = &mut self.opened_output else {
+            return;
+        };
+        if matches!(
+            opened.recognition_feedback,
+            Some(RecognitionFeedback::ReusedHeading)
+        ) {
+            opened.recognition_feedback = None;
+            // Even a skipped display must leave the next write on a fresh peer.
+            self.pending_label = false;
+            self.retire_capture_peer();
+        }
     }
 
     fn check_opened_binding(
@@ -4933,8 +4976,10 @@ pub(crate) mod tests {
             let selected = std::fs::read_to_string(selected).unwrap();
             assert_eq!(page.page, Uuid::parse(&selected).unwrap());
             events.push("progress requested");
-            // A display peer can close during a long answer.
-            self.runtime.retire_connection();
+            if !events.contains(&"keep progress attached") {
+                // A display peer can close during a long answer.
+                self.runtime.retire_connection();
+            }
             Some(if events.contains(&"progress refused") {
                 Err(anyhow::anyhow!("progress unavailable"))
             } else {
@@ -5212,6 +5257,12 @@ pub(crate) mod tests {
         }
         fn finish(&mut self) {
             self.runtime.retire_connection();
+            let mut events = self.events.borrow_mut();
+            if events.last() == Some(&"progress requested")
+                && events.contains(&"keep progress attached")
+            {
+                events.push("progress detached");
+            }
         }
     }
     struct OwnedFactory {

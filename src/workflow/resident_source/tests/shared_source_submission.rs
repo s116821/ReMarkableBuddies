@@ -2297,6 +2297,7 @@ struct PageFirstModel {
     inner: SubmissionModel,
     case: String,
     title_save: Option<TitleSave>,
+    reading_progress: Option<Events>,
     question_display: Option<QuestionDisplay>,
     observed_open_page: std::path::PathBuf,
     preserved_neighbor: Option<ConversationId>,
@@ -2379,6 +2380,10 @@ impl crate::LLMEngine for PageFirstModel {
         progress()?;
         let step = self.inner.steps.get();
         let mut result = None;
+        let reading = self.reading_progress.take();
+        if let Some(events) = &reading {
+            assert!(!events.borrow().contains(&"progress requested"));
+        }
         if self.title_save.is_some() && self.first {
             let writes = self.question_display.as_ref().unwrap().writes.clone();
             let mut submitted = false;
@@ -2398,6 +2403,13 @@ impl crate::LLMEngine for PageFirstModel {
                 result = Some(self.execute());
                 Ok(())
             })?;
+        }
+        if let Some(events) = reading {
+            let events = events.borrow();
+            let captured = events.iter().position(|e| *e == "capture").unwrap();
+            let opening = &events[captured + 1..];
+            assert!(!opening.contains(&"reconnect"), "{opening:?}");
+            assert_eq!(opening.last(), Some(&"progress requested"), "{opening:?}");
         }
         if let Some(switch) = &self.switch_notebook {
             if step == switch.step && switch.confirm_save_first {
@@ -4500,10 +4512,20 @@ fn check_ordinary_submissions(
         let ledger = Ledger::new(store.clone());
         let (mut workflow, events, _notify) =
             workflow_with_store(mode, vec![], Duration::ZERO, &store);
-        if long_order.is_some()
+        let reading_progress = upgraded_binding.is_some();
+        if reading_progress
+            || long_order.is_some()
             || matches!(after_oversized, Some(OversizedObservation::EditorFullOrder))
         {
             events.borrow_mut().push("long Reader editor");
+        }
+        if reading_progress {
+            events.borrow_mut().push("progress available");
+            if notice_readback {
+                events.borrow_mut().push("progress refused");
+            } else {
+                events.borrow_mut().push("keep progress attached");
+            }
         }
         if let Some(timing) = title_save {
             events.borrow_mut().push("progress available");
@@ -4785,6 +4807,7 @@ fn check_ordinary_submissions(
         let model = PageFirstModel {
             case: case.clone(),
             title_save,
+            reading_progress: reading_progress.then(|| events.clone()),
             question_display: scene.clone().map(|scene| QuestionDisplay {
                 writes: written.clone(),
                 scene,
@@ -4875,6 +4898,18 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if reading_progress && !notice_readback {
+            let events = events.borrow();
+            let offer = events
+                .iter()
+                .position(|e| *e == "progress requested")
+                .unwrap();
+            assert_eq!(
+                events.get(offer + 1),
+                Some(&"progress detached"),
+                "{case}: {events:?}"
+            );
+        }
         // The editor case after rejecting an oversized source starts a new
         // one-page notebook. The long ink case inserts in the middle.
         let editor_append = matches!(after_oversized, Some(OversizedObservation::EditorFullOrder));
@@ -7115,6 +7150,7 @@ fn check_reopened_replacement(
     let steps = Rc::new(Cell::new(0));
     let model = PageFirstModel {
         case: "cold reopened replacement".into(),
+        reading_progress: None,
         inner: SubmissionModel {
             reference: None,
             guidance: None,
