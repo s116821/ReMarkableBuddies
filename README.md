@@ -54,8 +54,10 @@ described in [Firmware and installation](#installation).
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
 **Typed follow-up (combined preview only).** If the
-[Return shortcut is enabled for the keyboard trial](https://github.com/s116821/ReMarkableBuddies/blob/3813dce95229e5623399a23691974a509587e50a/docs/package-build-inputs.md#L246-L258),
+[Return shortcut is enabled for the keyboard trial](docs/package-build-inputs.md#return-shortcut),
 type `double that` on the blank line just below **ReMarkableBuddies**.
+When there’s room, **Type below · Return to send** can appear beside the
+title until you tap the field or start typing.
 Press Return at the end of the draft. Look for **8** above **4** on the same
 page. By default, Return adds a line break. Saving alone never sends a
 question. Both the on-screen keyboard and the Type Folio still need testing

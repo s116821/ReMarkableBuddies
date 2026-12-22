@@ -951,20 +951,25 @@ mod linux {
                 .map_err(|error| self.transport_failure(error).into())
         }
 
-        /// During an answer the same listener also owns the transient heading label.
+        /// One subscription owns the heading while the Return trial is active.
         #[cfg(feature = "installed-resident-output")]
-        pub(in crate::workflow) fn start_wait_for_draft_with_progress(
+        pub(in crate::workflow) fn start_wait_for_draft_with_feedback(
             &mut self,
             operation: OperationId,
             binding: DraftBinding,
+            show_progress: bool,
             deadline: Instant,
             progress: &mut dyn FnMut() -> Result<()>,
         ) -> Result<()> {
-            self.client
-                .start_wait_for_draft_with_progress(operation, binding, deadline, &mut || {
-                    progress().map_err(progress_error)
-                })
-                .map_err(|error| self.transport_failure(error).into())
+            let subscribe = if show_progress {
+                Client::start_wait_for_draft_with_progress
+            } else {
+                Client::start_wait_for_draft_with_hint
+            };
+            subscribe(&mut self.client, operation, binding, deadline, &mut || {
+                progress().map_err(progress_error)
+            })
+            .map_err(|error| self.transport_failure(error).into())
         }
 
         pub fn draft_ready(&mut self) -> Result<bool> {

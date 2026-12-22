@@ -799,7 +799,7 @@ pub(super) mod sockets {
             let wait = read(&mut stream);
             assert_eq!(
                 wait.message,
-                Message::Request(Command::WaitForDraft(expected))
+                Message::Request(Command::WaitForDraftWithHint(expected))
             );
             send(
                 &mut stream,
@@ -834,7 +834,13 @@ pub(super) mod sockets {
             OperationId(id(61)),
             end(),
         )?;
-        client.start_wait_for_draft(OperationId(id(62)), binding, end(), &mut || Ok(()))?;
+        client.start_wait_for_draft_with_feedback(
+            OperationId(id(62)),
+            binding,
+            false,
+            end(),
+            &mut || Ok(()),
+        )?;
         ready.recv_timeout(Duration::from_secs(3))?;
         let Some(Reply::DraftSubmitted { draft, text, .. }) =
             client.finish_wait_for_draft(end(), &mut || Ok(()))?
