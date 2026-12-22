@@ -9,7 +9,7 @@ not select execution.
 For a separately approved operation, select the exact reviewed producer workflow
 commit, published stable Buddy tag and full release commit. The workflow uses
 normal full standalone Linux checkouts for producer, release source and the
-independent SDK v0.2.0 proof. Checkout does not create safe-directory exceptions
+independent SDK release proof. Checkout does not create safe-directory exceptions
 or persist credentials. It reuses the maintained pinned Cross, stable toolchain
 and immutable images. Strict host/container ownership, normal Git configuration,
 raw source inventory, SDK/Cargo, compiler, executed-binary and pre/post checks
@@ -21,8 +21,21 @@ The build-only entry is `cicd/release/apk_build_inputs.py`. It requires explicit
 and external to all three checkouts. It builds ARMv7 resident then ordinary
 AArch64, using the existing producer rather than a new compiler wrapper.
 
+Select the SDK consumed by the Buddy release with the workflow's `sdk_tag`
+choice or the producer's `--sdk-tag`. Both default to `v0.2.0`.
+
+| OpenSDK | RM2 firmware | Archive required for packaging |
+| --- | --- | --- |
+| `v0.2.0` | 3.28.0.172 | [Original resident bundle](../cicd/deploy/rm2-resident/policy.json) |
+| `v0.21.3` | 3.29.2.1 | [Qt editor bundle](../cicd/deploy/rm2-resident/qt-editor-policy.json) |
+
+Both architectures must resolve the same [reviewed commit](../cicd/release/apk_contract.py)
+in Cargo and the independent SDK checkout. Only ARMv7 carries the RM2 editor.
+The ARMv7 ABI check still uses the 3.28.0.172 baseline. Passing it does not
+establish runtime compatibility on 3.29.2.1.
+
 For an RM2 firmware change, start with the [SDK firmware qualification guide](https://github.com/s116821/ReMarkableOpenSDK/blob/main/docs/native/resident-components.md#qualify-the-next-firmware-update).
-The [resident policy](../cicd/deploy/rm2-resident/policy.json) supplies the exact
+The selected policy supplies the exact
 firmware version for the recovery profile and APK dependency, and the SDK bundle
 digest for both payload verification and package metadata. Payload assembly also
 checks that the SDK and recovery policy identify the same stock UI build. Change
@@ -107,7 +120,13 @@ python -B cicd/release/apk_package_inputs.py --build-inputs INPUTS --expected-re
 The external receipt digest binds accepted provenance; adjacent files cannot
 establish it. Both original producer and packaging executor must be clean full
 canonical checkouts. They remain distinct and the original inputs are read-only.
-Actual source/tag/raw-file/license identity must still match accepted evidence.
+Keep the original release and SDK checkouts in place. Recreating them on
+another machine from a hosted artifact cannot reproduce the recorded paths
+and filesystem identities. The retained ARMv7 record selects the bundle.
+For a direct build with `apk_builder.py`, pass `--sdk-tag v0.21.3`,
+`--sdk-tag-source SDK_RELEASE_SOURCE` and `--rm2-native-bundle QT_ARCHIVE`
+for the Qt editor. Both paths compare the staged profile and plugin hashes
+with those compiled into Buddy from the selected release.
 The consumer compares every field and type in the complete historical and newly
 observed independent SDK proofs. Equal proofs are recorded as
 `historical-proof-equal`. Exactly a Git-directory ctime-only difference may be
@@ -220,7 +239,7 @@ sh cicd/deploy/rm2-stock/stage.sh "$artifact_dir" "$new_payload_dir" \
 
 Use the OpenSDK revision pinned in [Cargo.toml](../Cargo.toml). Staging checks
 the candidate against the current Buddy revision and the archive against
-`QT_EDITOR_POLICY["sdk_bundle_sha256"]` in the [payload builder](../cicd/deploy/rm2-resident/build_payload.py).
+`sdk_bundle_sha256` in the [Qt editor policy](../cicd/deploy/rm2-resident/qt-editor-policy.json).
 Submit corrections as new messages in the composer. Editing a displayed
 question does not submit it or teach Buddy a handwriting example.
 If focus changes before Buddy can clear a saved local draft, enter a different
@@ -274,8 +293,19 @@ its separately approved SDK release.
 
 #### Staging the Qt editor bundle
 
-Update the Qt preview archive digest in [the payload builder](../cicd/deploy/rm2-resident/build_payload.py)
-(`QT_EDITOR_POLICY["sdk_bundle_sha256"]`) from the exact compressed archive.
+To reproduce the archive, use the [OpenSDK v0.21.3 build script](https://github.com/s116821/ReMarkableOpenSDK/blob/v0.21.3/native/qt_editor/build.sh)
+from a clean checkout of commit `02059aad5a001b43dfbae49ad7a750a531c45ad5`
+with the RM2 Qt 6.10.3 toolchain (ARM hard-float GCC 13.4.0).
+
+```sh
+QT_PROBE_SDK_ENV="$sdk_environment_file" BUDDY_EDITOR_OUTPUT="$new_output_directory" \
+    sh native/qt_editor/build.sh
+sha256sum "$new_output_directory/remarkable-open-sdk-rm2-3.29.2.1-qt-editor.tar.gz"
+```
+
+Compare the digest with the [Qt editor policy](../cicd/deploy/rm2-resident/qt-editor-policy.json).
+Investigate a mismatch before packaging. Only when adopting a reviewed new
+editor build, update `sdk_bundle_sha256` from its exact compressed archive.
 In the same change, copy the reviewed `profile.json` and
 `generic/libbuddyeditor.so` hashes from the SDK’s `SHA256SUMS` into
 [qt-editor-profile.sha256](../cicd/deploy/rm2-resident/qt-editor-profile.sha256)

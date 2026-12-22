@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from apk_contract import (DRIVE_CLIENT_ID_ENV,RM1_BINARY,RM1_PROFILE,RM2_BINARY,RM2_FEATURE,RM2_PROFILE,RM2_SDK_SHA,
-                          SDK_REPOSITORY,canonical,dependencies,parse_build,rm2_tools,tags,verify_tags,
+                          RM2_QT_TAG,RM2_SDK_RELEASES,SDK_REPOSITORY,canonical,dependencies,parse_build,rm2_tools,tags,verify_tags,
                           Refusal,REPOSITORY)
 
 PUBLIC_TEST_ID='synthetic-release-check.apps.googleusercontent.com'
@@ -91,6 +91,19 @@ class Serialization(unittest.TestCase):
   ]:
    changed=copy.deepcopy(data);changed[section][key]=wrong
    with self.subTest(section=section,key=key),self.assertRaises(Refusal):canonical(changed)
+
+ def test_qt_editor_requires_matching_release_and_firmware(self):
+  data=resident_specimen()
+  data['sdk'].update(ref_kind='tagged-git',tag=RM2_QT_TAG,sha=RM2_SDK_RELEASES[RM2_QT_TAG])
+  self.assertEqual(parse_build(canonical(data)),data)
+  self.assertEqual(dependencies(data),['remarkable-os=3.29.2.1-r0','rm2'])
+  policy=json.loads((rm2_tools()/'qt-editor-policy.json').read_bytes())
+  signed=tags(data,0)
+  self.assertIn('remarkable-buddies:firmware=3.29.2.1',signed)
+  self.assertIn('remarkable-buddies:sdk-bundle-sha256='+policy['sdk_bundle_sha256'],signed)
+  for change in (dict(sha=RM2_SDK_SHA),dict(tag='v0.2.0'),dict(ref_kind='commit-pinned',tag=None)):
+   with self.subTest(change=change),self.assertRaises(Refusal):
+    canonical(dict(data,sdk={**data['sdk'],**change}))
 
  def test_staged_policy_controls_resident_metadata_only(self):
   data=resident_specimen()

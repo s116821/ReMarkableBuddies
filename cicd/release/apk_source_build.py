@@ -2,7 +2,7 @@
 import hashlib,json,os,re,shutil,stat,subprocess,tomllib,threading,time,queue
 from pathlib import Path
 from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM1_BINARY, RM1_PROFILE, RM2_BINARY, RM2_FEATURE,
-                          RM2_PROFILE, RM2_SDK_SHA, REPOSITORY, SDK_REPOSITORY,
+                          RM2_PROFILE, approved_rm2_sdk, REPOSITORY, SDK_REPOSITORY,
                           TARGETS, Refusal, drive_client_build_input, require, stable)
 from process_guard import OwnedProcess
 
@@ -523,7 +523,7 @@ def build(repo,tag,target,target_dir,cross_configuration,sdk_tag=None,rm2_reside
  configurations=cargo_configuration(repo);before_cargo=cargo_identity(repo,target,sdk_tag,private_cargo,rm2_resident,sdk_tag_source)
  if rm2_resident:
   sdk=before_cargo['sdk']
-  require(sdk is not None and sdk['sha']==RM2_SDK_SHA and RM2_FEATURE in before_cargo['features'],'approved resident Cargo selection')
+  require(approved_rm2_sdk(sdk) and RM2_FEATURE in before_cargo['features'],'approved resident Cargo selection')
  metadata=private_cargo[0]
  require(Path(metadata['workspace_root']).resolve()==repo,'actual Cross workspace root')
  require('cross' not in (metadata.get('metadata') or {}) and all(
