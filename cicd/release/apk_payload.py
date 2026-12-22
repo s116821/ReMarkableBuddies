@@ -5,19 +5,36 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import runpy
+import shutil
 import tempfile
 
 from abi import verify_drive_client_id
 from apk_contract import (DRIVE_CLIENT_ID_ENV, ORDINARY_BINARY, RM1_BINARY, RM1_PROFILE,
-                          RM2_PROFILE, canonical, require, rm2_tools)
+                          RM2_PROFILE, RM2_QT_TAG, canonical, require, rm2_tools)
 
 
 LICENSE = "usr/share/remarkable-buddies/LICENSE"
 METADATA = "usr/share/remarkable-buddies/build.json"
 ORDINARY_FILES = {ORDINARY_BINARY: 0o755, LICENSE: 0o644, METADATA: 0o644}
+QT_PINS = ("qt-editor-profile.sha256", "qt-editor-plugin.sha256")
 TOOL_FILES = ("build_payload.py", "policy.json", "reader-buddy.service",
-              "reader-buddy-stock-recovery.service")
+              "reader-buddy-stock-recovery.service", "qt-editor-policy.json", *QT_PINS)
 BUNDLE_FILE = "rm2-native-bundle.tar.gz"
+
+
+def stage_resident_tools(modules, source, sdk_tag):
+    tools = rm2_tools()
+    staged = modules / "rm2-resident"
+    staged.mkdir()
+    for name in TOOL_FILES:
+        shutil.copyfile(tools / name, staged / name)
+    if sdk_tag == RM2_QT_TAG:
+        # These two hashes are compiled into the selected Buddy executable.
+        for name in QT_PINS:
+            pin = source / "cicd" / "deploy" / "rm2-resident" / name
+            require(pin.is_file() and not pin.is_symlink() and
+                    pin.read_text(encoding="ascii").strip() == (staged / name).read_text(encoding="ascii").strip(),
+                    f"release and staged Qt editor pins disagree: {name}")
 
 
 def selected_bundle(inputs, build):
@@ -69,7 +86,8 @@ def prepare(source, build, bundle, tree):
         assemble = runpy.run_path(str(rm2_tools() / "build_payload.py"))["build"]
         with tempfile.TemporaryDirectory(dir=tree.parent) as temporary:
             output = Path(temporary) / "payload"
-            assemble(source / "reader-buddy", binary["sha256"], bundle, output)
+            assemble(source / "reader-buddy", binary["sha256"], bundle, output,
+                     qt_editor_preview=build["sdk"]["tag"] == RM2_QT_TAG)
             files = json.loads((output / "payload.json").read_bytes())["files"]
             for path, record in files.items():
                 mode = record["mode"]

@@ -5,8 +5,8 @@ import stat
 from pathlib import Path
 from abi import verify_drive_client_id
 from apk_builder import copy_verified
-from apk_contract import (DRIVE_CLIENT_ID_ENV, HEX40, REPOSITORY, RM2_FEATURE, RM2_SDK_SHA,
-                          canonical, parse_build, require, stable)
+from apk_contract import (DRIVE_CLIENT_ID_ENV, HEX40, REPOSITORY, RM2_FEATURE, RM2_SDK_RELEASES,
+                          approved_rm2_sdk, canonical, parse_build, require, stable)
 from apk_source_build import build, sha, source_git, source_snapshot, sdk_release_source
 
 TARGETS = [('armv7', 'armv7-unknown-linux-gnueabihf'),
@@ -71,8 +71,8 @@ def _verify(directory, tag, commit, producer_commit, completion):
         require(metadata['binary']['sha256'] == receipt['files'][f'{arch}/reader-buddy']['sha256'] and
                 metadata['binary']['bytes'] == receipt['files'][f'{arch}/reader-buddy']['bytes'], 'binary correspondence')
         current_sdk = metadata['sdk']
-        require(current_sdk is not None and current_sdk['ref_kind'] == 'tagged-git' and
-                current_sdk['tag'] == 'v0.2.0' and current_sdk['sha'] == RM2_SDK_SHA, 'selected SDK correspondence')
+        require(approved_rm2_sdk(current_sdk) and current_sdk['ref_kind'] == 'tagged-git',
+                'selected SDK correspondence')
         require(sdk is None or sdk == current_sdk, 'cross-target SDK changed')
         sdk = current_sdk
         evidence = json.loads(read_regular(folder / 'private-evidence.json', MAX_EVIDENCE))
@@ -101,6 +101,8 @@ def producer_identity(producer, expected):
             source_git(producer, 'remote', 'get-url', 'origin').removesuffix('.git') == REPOSITORY, 'exact clean producer checkout')
 
 def produce(args):
+    sdk_tag = getattr(args, 'sdk_tag', 'v0.2.0')
+    require(sdk_tag in RM2_SDK_RELEASES, 'unapproved resident SDK tag')
     source, sdk = args.source.resolve(), args.sdk_source.resolve()
     target, output = args.target_dir.resolve(), args.output.resolve()
     producer = Path(__file__).resolve().parents[2]
@@ -122,10 +124,12 @@ def produce(args):
     sdk_proof = None
     for arch, rust_target in TARGETS:
         binary, metadata, private = build(source, args.tag, rust_target, target / arch,
-            producer / 'cicd/release/Cross.apk.toml', sdk_tag='v0.2.0',
+            producer / 'cicd/release/Cross.apk.toml', sdk_tag=sdk_tag,
             rm2_resident=arch == 'armv7', sdk_tag_source=sdk,
             diagnostics=target / 'diagnostics' / arch)
         require(metadata['source'] == identity, 'build source changed')
+        require(metadata['sdk'] is not None and metadata['sdk']['tag'] == sdk_tag and
+                metadata['sdk']['sha'] == RM2_SDK_RELEASES[sdk_tag], 'selected SDK correspondence')
         proof = private.get('sdk_release_source')
         require(proof is not None and (sdk_proof is None or sdk_proof == proof), 'SDK release source changed across targets')
         sdk_proof = proof
@@ -143,7 +147,7 @@ def produce(args):
     # The final check also rehashes every retained file after publication.
     producer_identity(producer, args.producer_sha)
     require(source_snapshot(source, args.tag) == source_proof, 'release source changed before completion')
-    require(sdk_release_source(sdk, 'v0.2.0', RM2_SDK_SHA, metadata['sdk']['manifest_sha256']) == sdk_proof,
+    require(sdk_release_source(sdk, sdk_tag, RM2_SDK_RELEASES[sdk_tag], metadata['sdk']['manifest_sha256']) == sdk_proof,
             'SDK release source changed before completion')
     pending = output / 'completion-pending.json'
     write_new(pending, encoded(receipt))
@@ -160,6 +164,7 @@ if __name__ == '__main__':
     parser.add_argument('--source-sha', required=True)
     parser.add_argument('--tag', required=True)
     parser.add_argument('--sdk-source', type=Path, required=True)
+    parser.add_argument('--sdk-tag', choices=RM2_SDK_RELEASES, default='v0.2.0')
     parser.add_argument('--producer-sha', required=True)
     parser.add_argument('--target-dir', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
