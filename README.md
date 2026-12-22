@@ -54,10 +54,8 @@ described in [Firmware and installation](#installation).
 3. On the adjacent Buddy page, look for your question and the answer **4**. The circle and expression stay on the original page.
 
 **Typed follow-up (combined preview only).** If the
-[Return shortcut is enabled for the keyboard trial](docs/package-build-inputs.md#return-shortcut),
+[Return shortcut is enabled for the keyboard trial](https://github.com/s116821/ReMarkableBuddies/blob/3813dce95229e5623399a23691974a509587e50a/docs/package-build-inputs.md#L246-L258),
 type `double that` on the blank line just below **ReMarkableBuddies**.
-When there’s room, **Type below · Return to send** can appear beside the
-title until you tap the field or start typing.
 Press Return at the end of the draft. Look for **8** above **4** on the same
 page. By default, Return adds a line break. Saving alone never sends a
 question. Both the on-screen keyboard and the Type Folio still need testing
@@ -70,6 +68,11 @@ shipped in v0.80.1 and also applies to the combined Reader/Writer preview.
 [v0.80.1 release](https://github.com/s116821/ReMarkableBuddies/releases/tag/v0.80.1) · [Page-opening checks](https://github.com/s116821/ReMarkableBuddies/pull/364)
 
 ### Continuing a conversation in the combined preview
+
+**Find the input.** With the [Return shortcut](docs/package-build-inputs.md#return-shortcut)
+enabled, **Type below · Return to send** can appear beside the title when
+the input is empty and there’s room. Type on the line below the title.
+The hint can disappear as soon as you tap the field or start typing.
 
 **Correct a misreading.** If Buddy reads the divisor as 8, send “I wrote
 24 divided by 6” as a new message. The original exchange stays below it.
