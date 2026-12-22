@@ -262,6 +262,7 @@ impl Companion {
         let fixture = self.broker_file.clone();
         #[cfg(test)]
         let command_probe = self.broker_commands;
+        let owner_required = self.owner.is_some();
         let mut checked = |step| {
             before(deadline)?;
             progress(step)?;
@@ -275,7 +276,7 @@ impl Companion {
             if let Some(path) = fixture {
                 poll()?;
                 if command_probe {
-                    return broker::fixture_observe_owner(&path, deadline, poll);
+                    return broker::fixture_observe_owner(&path, deadline, owner_required, poll);
                 }
                 return match fs::read_to_string(path) {
                     Ok(value) => Ok(Some(BrokerOwner {
@@ -287,7 +288,7 @@ impl Companion {
                     Err(error) => Err(error.into()),
                 };
             }
-            broker::sample_in_session(deadline, poll)
+            broker::sample_in_session(deadline, owner_required, poll)
         })?;
         let Some(observed) = observed else {
             ensure!(self.owner.is_none(), "companion lost broker ownership");
