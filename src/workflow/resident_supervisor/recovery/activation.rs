@@ -927,6 +927,31 @@ impl Session {
         self.editor_exchange(health, start, ConnectionCheck::Session, action)
     }
 
+    /// Subscribing cannot acknowledge or clear a draft. Only the socket
+    /// callbacks use pulses. Reconnect and both sides of the send stay full.
+    #[cfg(feature = "installed-resident-output")]
+    pub(in crate::workflow) fn start_wait_for_draft(
+        &mut self,
+        health: &mut ServiceHealth,
+        operation: OperationId,
+        binding: remarkable_open_sdk::native_adapter::DraftBinding,
+        show_progress: bool,
+    ) -> Result<()> {
+        self.editor_exchange(
+            health,
+            true,
+            ConnectionCheck::Poll,
+            |client, deadline, progress| {
+                if show_progress {
+                    client
+                        .start_wait_for_draft_with_progress(operation, binding, deadline, progress)
+                } else {
+                    client.start_wait_for_draft(operation, binding, deadline, progress)
+                }
+            },
+        )
+    }
+
     /// Receiving an offer copies text from the existing subscription. It
     /// cannot accept or clear the draft. Those edits still use with_editor.
     #[cfg(feature = "installed-resident-output")]

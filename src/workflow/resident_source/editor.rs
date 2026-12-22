@@ -534,9 +534,7 @@ impl ResidentSourceOwner {
     ) -> Result<()> {
         self.editor.subscription = Some(Subscription::WaitingForSave(binding.clone()));
         self.editor_session()?
-            .with_editor(health, true, |client, deadline, progress| {
-                client.start_wait_for_draft(operation(), binding, deadline, progress)
-            })
+            .start_wait_for_draft(health, operation(), binding, false)
     }
 
     fn poll_editor(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
@@ -558,18 +556,12 @@ impl ResidentSourceOwner {
             } else {
                 return Ok(false);
             };
-            self.editor_session()?
-                .with_editor(health, true, |client, deadline, progress| match wait {
-                    DraftWait::Idle => {
-                        client.start_wait_for_draft(operation(), binding, deadline, progress)
-                    }
-                    DraftWait::Answering => client.start_wait_for_draft_with_progress(
-                        operation(),
-                        binding,
-                        deadline,
-                        progress,
-                    ),
-                })?;
+            self.editor_session()?.start_wait_for_draft(
+                health,
+                operation(),
+                binding,
+                matches!(wait, DraftWait::Answering),
+            )?;
             return Ok(false);
         }
         // Leave the offer on the original peer until the saved page agrees.
