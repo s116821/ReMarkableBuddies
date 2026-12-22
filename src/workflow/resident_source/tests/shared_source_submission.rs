@@ -4523,6 +4523,8 @@ fn check_ordinary_submissions(
             events.borrow_mut().push("progress available");
             if notice_readback {
                 events.borrow_mut().push("progress refused");
+            } else {
+                events.borrow_mut().push("keep progress attached");
             }
         }
         if let Some(timing) = title_save {
@@ -4896,6 +4898,18 @@ fn check_ordinary_submissions(
             Some(&dispatch),
             Some(&config),
         );
+        if reading_progress && !notice_readback {
+            let events = events.borrow();
+            let offer = events
+                .iter()
+                .position(|e| *e == "progress requested")
+                .unwrap();
+            assert_eq!(
+                events.get(offer + 1),
+                Some(&"progress detached"),
+                "{case}: {events:?}"
+            );
+        }
         // The editor case after rejecting an oversized source starts a new
         // one-page notebook. The long ink case inserts in the middle.
         let editor_append = matches!(after_oversized, Some(OversizedObservation::EditorFullOrder));

@@ -4976,8 +4976,10 @@ pub(crate) mod tests {
             let selected = std::fs::read_to_string(selected).unwrap();
             assert_eq!(page.page, Uuid::parse(&selected).unwrap());
             events.push("progress requested");
-            // A display peer can close during a long answer.
-            self.runtime.retire_connection();
+            if !events.contains(&"keep progress attached") {
+                // A display peer can close during a long answer.
+                self.runtime.retire_connection();
+            }
             Some(if events.contains(&"progress refused") {
                 Err(anyhow::anyhow!("progress unavailable"))
             } else {
@@ -5255,6 +5257,12 @@ pub(crate) mod tests {
         }
         fn finish(&mut self) {
             self.runtime.retire_connection();
+            let mut events = self.events.borrow_mut();
+            if events.last() == Some(&"progress requested")
+                && events.contains(&"keep progress attached")
+            {
+                events.push("progress detached");
+            }
         }
     }
     struct OwnedFactory {
