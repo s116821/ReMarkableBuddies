@@ -2948,6 +2948,12 @@ impl ResidentSourceOwner {
         else {
             anyhow::bail!("opened Buddy page binding unavailable");
         };
+        // This post-selection snapshot also supplies the root for the new turn.
+        ensure!(
+            association
+                .is_none_or(|expected| expected.binding_revision() == binding.binding_revision()),
+            "Buddy page opening: Unresolved"
+        );
         let receipt = binding.receipt();
         let unwritten =
             receipt.persisted_revision == super::resident_output::development::UNWRITTEN_SCENE;
@@ -3509,7 +3515,9 @@ impl ResidentSourceOwner {
                     if current.binding_revision() == expected.binding_revision()
             ))
         };
-        if !association_current()? {
+        // A captured Reader checks the exact binding in the neighbor lookup
+        // immediately before navigating. Current-page reuse needs no page turn.
+        if !recover_confirmed && !association_current()? {
             return Ok(Err(Outcome::Unresolved));
         }
         let blank_start_source = self.blank_start_requested();
@@ -3640,18 +3648,24 @@ impl ResidentSourceOwner {
                         StoredUuid::from_bytes(*original.page().document.as_bytes()),
                         StoredUuid::from_bytes(*next.page().page.as_bytes()),
                     )? {
-                        HistoricalCandidate(_) => Some(next),
-                        Unresolved(BindingMissing) if backend.requires_stock_append()? => {
-                            return Ok(Err(Outcome::Unavailable));
+                        HistoricalCandidate(current)
+                            if association.is_none_or(|expected| {
+                                expected.binding_revision() == current.binding_revision()
+                            }) =>
+                        {
+                            Some(next)
                         }
                         Unresolved(BindingMissing) if association.is_none() => {
+                            if backend.requires_stock_append()? {
+                                return Ok(Err(Outcome::Unavailable));
+                            }
                             if backend.saved_neighbor_is_ordinary(&next)? {
                                 None
                             } else {
                                 Some(next)
                             }
                         }
-                        Unresolved(_) => return Ok(Err(Outcome::Unresolved)),
+                        _ => return Ok(Err(Outcome::Unresolved)),
                     }
                 }
                 other => other,
@@ -3805,8 +3819,10 @@ impl ResidentSourceOwner {
             }
         };
         if let Some(expected) = association {
+            // Open checks the revision in open_submission_page's fresh read.
+            // Direct rendering still has to check it here before writing.
             if expected.receipt().observed_page.as_bytes() != target.page().page.as_bytes()
-                || !association_current()?
+                || (!opening && !association_current()?)
             {
                 return Ok(Err(Outcome::Unresolved));
             }
