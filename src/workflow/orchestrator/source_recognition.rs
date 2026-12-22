@@ -322,12 +322,25 @@ pub(in crate::workflow) fn routing_prompt(destination: ExportDestination) -> Str
 pub(super) fn reader_metadata_prompt(targets: bool) -> String {
     format!(
         "Return exactly one JSON metadata object without Markdown or surrounding prose. {}",
-        reader_metadata_fields(targets)
+        reader_metadata_fields(targets, false)
     )
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-fn reader_metadata_fields(targets: bool) -> String {
+fn reader_metadata_fields(targets: bool, routed: bool) -> String {
+    // Show exactly the object the caller will decode, including the outer
+    // intent when this request is shared with Writer.
+    let example = |reading: &str| {
+        if routed {
+            format!(r#"{{"intent":"reader","reading":{reading}}}"#)
+        } else {
+            reading.to_owned()
+        }
+    };
+    let complete = example(
+        r#"{"status":"complete","question":"...","question_box":[12,24,140,32],"handwritten_question_mark":"present","request_web":{"version":1,"intent":"no-restriction"},"selection_center":[120,180]}"#,
+    );
+    let none = example(r#"{"status":"none"}"#);
     let selection = if targets {
         format!(
             "Include a target field that follows this geometry contract: {}",
@@ -339,15 +352,15 @@ fn reader_metadata_fields(targets: bool) -> String {
     let scope = super::ordinary_pdf::QUESTION_VERIFICATION_SCOPE;
     let intent = super::researched::INTENT_INSTRUCTIONS;
     format!(
-        "Use this shape for a clear request, adding the selection field described below. Replace the example values with observations from the page. \
-         {{\"status\":\"complete\",\"question\":\"...\",\"question_box\":[12,24,140,32],\"handwritten_question_mark\":\"present\",\"request_web\":{{\"version\":1,\"intent\":\"no-restriction\"}},\"selection_center\":[120,180]}}\n\
+        "Use this entire object for a clear reading question. Add the selection field described below alongside selection_center. Replace the example values with observations from the page.\n\
+         {complete}\n\
          Transcribe the handwritten request verbatim into question, including shorthand and punctuation. {scope} \
          Associate the request with a deliberate outline or highlight using proximity or an arrow. Ignore printed shading and unrelated marks. Never guess unreadable words. \
          Set question_box to [x,y,width,height] enclosing the question and selection_center to [x,y] inside the marked subject. Use integer pixels in the 768 by 1024 full-page overview, measured from the top left. \
          Set handwritten_question_mark to present, absent, or unclear for this question only. Put web intent metadata in the request_web object. {intent}\n\
          Set status to complete when the request and selection are clear. {selection}\n\
          If a readable question has its own handwritten question mark but no clear selection, set status to marked-only and include only question, question_box, handwritten_question_mark, and request_web with it. \
-         Otherwise, if there is no usable request, use {{\"status\":\"none\"}}. Do not answer the question."
+         Otherwise, if there is no usable request, use {none}. Do not answer the question."
     )
 }
 
@@ -358,11 +371,11 @@ pub(in crate::workflow) fn routing_with_reader_prompt(
 ) -> String {
     let routing = routing_prompt(destination).replace(
         r#"For a reading or research question, return {"intent":"reader"}."#,
-        r#"For a reading or research question, set intent to reader and reading to the metadata object described below."#,
+        "For a reading or research question, return exactly two top-level fields, intent and reading. Set intent to reader and put all recognition fields inside reading.",
     );
     format!(
         "{routing}\nReader metadata fields: {}",
-        reader_metadata_fields(targets)
+        reader_metadata_fields(targets, true)
     )
 }
 

@@ -560,11 +560,17 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                     )
                     .to_string()),
                     Answer::Division => {
-                        assert!(self
+                        let mut example = self
                             .parts
                             .iter()
-                            .any(|part| part.contains("Reader metadata fields:")));
-                        Ok(json!({"intent":"reader","reading":stock_reading("24 / 6", "arithmetic")}).to_string())
+                            .filter(|part| part.contains("Reader metadata fields:"))
+                            .flat_map(|part| part.lines())
+                            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                            .find(|value| value["reading"]["status"] == "complete")
+                            .context("missing complete Reader response example")?;
+                        assert_eq!(example["intent"], "reader");
+                        example["reading"] = stock_reading("24 / 6", "arithmetic");
+                        Ok(example.to_string())
                     }
                     Answer::Long => unreachable!("fixture recognition variant"),
                     Answer::Invalid(raw) => Ok(raw.into()),
