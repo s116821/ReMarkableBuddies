@@ -22,6 +22,8 @@ pub struct Scenario {
     pub verified_navigation: bool,
     #[serde(default = "corner")]
     pub trigger_corner: String,
+    #[serde(default)]
+    pub trigger_on_release: bool,
     pub iterations: Vec<Iteration>,
     #[serde(default)]
     pub gestures: Vec<Vec<GestureFrame>>,

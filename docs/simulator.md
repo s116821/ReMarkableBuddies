@@ -170,7 +170,8 @@ based; operation call numbers are one based and span the whole scenario.
 | `verified_navigation` | Default false retains legacy delays; true models an already verified backend completion result, not native rendering proof. |
 | `iterations` | 1–100 bounded Reader iterations. Optional `page` models the user selecting a source between iterations. `wait_for_trigger` defaults false. |
 | `trigger_corner` | UR/UL/LR/LL, default LR (lower-right). |
-| `gestures` | One sequence per trigger wait. Frames contain increasing `at_ms` (within 60 seconds), `contact`, `x`, `y`. Coordinates represent complete slot-zero frames. A final active contact can reach its deadline without further movement. |
+| `gestures` | One sequence per trigger wait. Frames contain increasing `at_ms` (within 60 seconds), `contact`, `x`, `y`. Coordinates represent complete slot-zero frames. |
+| `trigger_on_release` | Set to `true` to follow the installed Reader. A qualifying hold needs a final frame with `contact: false`. Omit it for the standalone timer. |
 | `replies` | Ordered objects containing exactly one `text` or `error`. Proposal and independent reading consume separate entries. Every declared reply must be consumed. |
 | `faults` | Objects with `operation`, `call`, `effect`. Every fault must be reached. |
 | `output` | Directory for results. Asset and output paths resolve relative to the scenario file, independently of the launch directory. |
@@ -197,7 +198,7 @@ technical PDF and handwriting inputs; existing pen-path fixtures can be overlaid
 | Behavior | Simulator treatment |
 |---|---|
 | Overview | 768x1024, same production masks and thresholds: source 0.999, prepared blank 0.998. |
-| Hold | Same timer and 68-pixel corner predicate; short/released/out-of-zone contact resets it, stationary hold triggers at two seconds. |
+| Hold | [Interrupted hold](simulator/scenarios/interrupted-hold.json) uses the [Reader contact reducer](../src/device/interaction.rs). Leaving the corner disqualifies that press even if the finger returns. A fresh two-second hold fires on release. [Standalone hold](simulator/scenarios/stationary-hold.json) fires at its virtual deadline without a lift. |
 | Navigation | Ordered pages, no implicit page at document end, 700 ms modeled swipe/transition; legacy completion retains caller waits, while verified completion skips them. |
 | Prepared blank | The screen check and empty page contents must agree. An occupied unbound successor is preserved. |
 | Rendering | Deterministic bitmap lettering and line strokes; exact case/text in JSON, uppercase approximate lettering in PNG. Overflow is clipped visually but retained in the report. |
