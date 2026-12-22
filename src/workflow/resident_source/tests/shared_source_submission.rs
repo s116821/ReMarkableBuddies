@@ -4648,6 +4648,7 @@ fn check_ordinary_submissions(
             }),
             stock_content_after_append,
             stock_navigation: stock_navigation.clone(),
+            stock_swipe_events: reuse_long.then(|| events.clone()),
             native_insert_with_swipes: insert_before_neighbor || reuse_long,
             reject_stock_neighbor,
             ordinary_neighbor: native_deleted || insert_before_neighbor,
@@ -5668,8 +5669,12 @@ fn check_ordinary_submissions(
                 .iter()
                 .position(|event| *event == "reconnect")
                 .unwrap();
-            assert!(!after_source[..reconnect].contains(&"capture"));
-            assert_eq!(after_source.first(), Some(&"observe"), "{case}");
+            let opening = &after_source[..reconnect];
+            assert!(!opening.contains(&"capture"));
+            assert!(
+                opening.starts_with(&["observe", "stock swipe"]),
+                "{case}: {opening:?}"
+            );
             let HistoricalPageAssociationInspection::HistoricalCandidate(binding) =
                 ledger.inspect_page_association(conversation, document, opened)?
             else {
