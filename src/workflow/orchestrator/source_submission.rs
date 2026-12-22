@@ -207,11 +207,11 @@ impl<M: LLMEngine> Orchestrator<M> {
             let submit = |call: &mut dyn FnMut() -> Result<()>| {
                 check()?;
                 call()?;
-                // The owned transport worker can start before the optional write.
+                // Start the owned transport worker before optional feedback.
                 if interpret_reader {
                     workflow
                         .borrow_mut()
-                        .show_title_during_recognition(&self.ledger)?;
+                        .show_recognition_feedback(&self.ledger)?;
                 }
                 Ok(())
             };
@@ -219,8 +219,10 @@ impl<M: LLMEngine> Orchestrator<M> {
                 model
                     .0
                     .execute_with_deadline(&mut || check(), handoff, deadline)
-            })?
+            })
         };
+        self.workflow.finish_recognition_feedback();
+        let reply = reply?;
         if let Some((conversation, root, _)) = &history {
             ensure!(
                 self.ledger

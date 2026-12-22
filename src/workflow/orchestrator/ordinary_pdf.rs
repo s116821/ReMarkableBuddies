@@ -725,7 +725,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             if !verification {
                 workflow
                     .borrow_mut()
-                    .show_title_during_recognition(&self.ledger)?;
+                    .show_recognition_feedback(&self.ledger)?;
             }
             Ok(())
         };
@@ -733,7 +733,9 @@ impl<M: LLMEngine> Orchestrator<M> {
             model
                 .0
                 .execute_with_deadline(&mut || progress(), handoff, source.deadline)
-        })?;
+        });
+        workflow.borrow_mut().finish_recognition_feedback();
+        let reply = reply?;
         progress()?;
         Ok(reply)
     }

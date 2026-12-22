@@ -522,7 +522,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                 current_page_writer::source_conversation(capture),
                 continue_captured_reader,
             );
-            self.workflow.retire_capture_peer();
+            if opening.is_err() || self.workflow.opened_submission().is_none() {
+                self.workflow.retire_capture_peer();
+            }
             opening?;
         }
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -547,6 +549,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 request.as_mut(),
             );
             if let (Some(binding), Some(request), Err(error)) = (opened, request, &result) {
+                self.workflow.finish_recognition_feedback();
                 if let Err(feedback_error) = self.present_opened_failure(&binding, request, error) {
                     return Err(anyhow::anyhow!(
                         "{error:#}; Buddy feedback could not be saved: {feedback_error:#}"
