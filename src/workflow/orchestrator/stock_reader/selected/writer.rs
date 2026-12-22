@@ -42,23 +42,22 @@ pub(super) fn recognize(
     workflow: &mut Workflow,
     policy: &ReaderPreferences,
     reader: &SelectedAdmission,
-    notebook: &Notebook,
-    opened: &Opened,
-    (display, engine): (&mut Display<'_, '_>, &mut dyn LLMEngine),
+    check_session: impl Fn() -> Result<()>,
+    (token, history): (&SelectionToken, Option<&str>),
+    (heading, engine): (impl FnMut(&mut Workflow), &mut dyn LLMEngine),
     (images, handwriting): (&[String], Option<&ConfirmedContext>),
 ) -> Result<submission::Routed> {
-    let token = opened.binding.selection();
     let submitted = Cell::new(false);
     let interrupted = Cell::new(false);
     let runtime = RefCell::new(workflow);
-    let display = RefCell::new(display);
+    let heading = RefCell::new(heading);
     let submit = |send: &mut dyn FnMut() -> Result<()>| {
         submit_before_heading(
             || {
                 let mut reads = policy.reads(ReaderPhase::Submission)?;
                 with_ink_context(reader, policy, token, handwriting, &mut reads, |_, _| {
                     policy.require_acquisition_time()?;
-                    notebook.check_session(&opened.selection.session)?;
+                    check_session()?;
                     runtime.borrow_mut().check_request_progress()?;
                     policy.start_model_wait()?;
                     send()?;
@@ -66,22 +65,14 @@ pub(super) fn recognize(
                     Ok(())
                 })
             },
-            || {
-                display.borrow_mut().start_heading(
-                    &mut runtime.borrow_mut(),
-                    &opened.binding,
-                    policy,
-                    reader,
-                    token,
-                );
-            },
+            || heading.borrow_mut()(&mut runtime.borrow_mut()),
         )
     };
     stock_recognition_inputs(
         engine,
         images,
         handwriting.filter(|context| !context.identity().examples.is_empty()),
-        opened.history.as_deref(),
+        history,
         Some(policy.config().export_destination()),
     )?;
     let reply =
@@ -91,7 +82,7 @@ pub(super) fn recognize(
                     runtime
                         .borrow_mut()
                         .check_request_progress()
-                        .and_then(|()| notebook.check_session(&opened.selection.session))
+                        .and_then(|()| check_session())
                         .and_then(|()| policy.check_progress(reader, token))
                         .inspect_err(|_| interrupted.set(true))
                 },

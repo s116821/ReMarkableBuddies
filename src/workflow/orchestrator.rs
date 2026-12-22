@@ -2330,6 +2330,11 @@ impl<M: LLMEngine> Orchestrator<M> {
         #[cfg(any(target_os = "linux", test))]
         if attempt.selected_resident() {
             let joined = self.memory.as_deref().zip(retrieved.as_ref());
+            let target = if require_answer {
+                crate::memory::context::AnswerTarget::BoundReader
+            } else {
+                crate::memory::context::AnswerTarget::Ascii
+            };
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             let mut request_failure = None;
             let workflow = std::cell::RefCell::new(workflow);
@@ -2339,7 +2344,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                 images,
                 usable,
                 preference,
-                (prior_history, crate::memory::context::AnswerTarget::Ascii),
+                (prior_history, target),
                 &mut || {
                     attempt
                         .model_progress()

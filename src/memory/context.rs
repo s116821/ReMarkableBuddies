@@ -94,6 +94,9 @@ type AnswerExecution<'a> =
 #[derive(PartialEq, Eq)]
 pub(crate) enum AnswerTarget {
     Ascii,
+    /// A routed handwritten request in the resident editor uses plain ASCII.
+    #[cfg(any(target_os = "linux", test))]
+    BoundReader,
     /// Saves the complete reply before reporting any keyboard limitation.
     StockNotebook,
 }
@@ -209,10 +212,13 @@ fn answer_payload(
     };
     progress()?;
     model.clear_content();
-    model.add_text_content(ANSWER_POLICY);
-    let stock = target == AnswerTarget::StockNotebook;
-    if stock {
+    let notebook = target != AnswerTarget::Ascii;
+    if notebook {
+        model.add_text_content("Answer the exact CURRENT_REQUEST using the original source images. Return just the answer without a heading. If evidence is insufficient or contradictory, return only NONE.");
+        model.add_text_content(LOCAL_SNAPSHOT_POLICY);
         model.add_text_content(crate::conversation::receiving::answer::TABLET_ANSWER_STYLE);
+    } else {
+        model.add_text_content(ANSWER_POLICY);
     }
     model.add_text_content(&format!(
         "CURRENT_REQUEST: {}",
@@ -242,15 +248,16 @@ fn answer_payload(
         }
     })?;
     progress()?;
-    let answer = answer
-        .trim()
-        .strip_prefix("ANSWER:")
-        .ok_or(InvalidAnswer)?
-        .trim();
+    let answer = answer.trim();
+    let answer = match answer.strip_prefix("ANSWER:") {
+        Some(body) => body.trim(),
+        None if notebook => answer,
+        None => return Err(InvalidAnswer.into()),
+    };
     ensure!(
         !answer.is_empty()
             && answer.len() <= 16_384
-            && (stock || answer.is_ascii())
+            && (target == AnswerTarget::StockNotebook || answer.is_ascii())
             && !answer.eq_ignore_ascii_case("NONE")
             && !answer
                 .chars()

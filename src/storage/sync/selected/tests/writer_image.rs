@@ -2607,7 +2607,7 @@ fn check_installed_selected_first_page_using(
                     };
                     routed_reader_fixture(question, progress_events.is_some())
                 }
-                1 => format!("ANSWER: {answer}"),
+                1 => answer.to_owned(),
                 _ => panic!("multiple model submissions"),
             })
         }
