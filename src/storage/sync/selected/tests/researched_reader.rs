@@ -559,7 +559,13 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                         "multiplication",
                     )
                     .to_string()),
-                    Answer::Division => Ok(stock_reading("24 / 6", "arithmetic").to_string()),
+                    Answer::Division => {
+                        assert!(self
+                            .parts
+                            .iter()
+                            .any(|part| part.contains("Reader metadata fields:")));
+                        Ok(json!({"intent":"reader","reading":stock_reading("24 / 6", "arithmetic")}).to_string())
+                    }
                     Answer::Long => unreachable!("fixture recognition variant"),
                     Answer::Invalid(raw) => Ok(raw.into()),
                 },
@@ -571,7 +577,10 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
                         Answer::Valid if matches!(self.recognition, Answer::Math) => {
                             Ok("ANSWER: 6.".into())
                         }
-                        Answer::Division => Ok("ANSWER: 4".into()),
+                        Answer::Division => {
+                            assert!(self.parts.iter().all(|part| !part.contains("ANSWER:")));
+                            Ok("4".into())
+                        }
                         Answer::Valid => Ok("ANSWER: Use the alpha convention.".into()),
                         Answer::Long => Ok(format!("ANSWER: {}", "a".repeat(513))),
                         Answer::Math => Ok("ANSWER: 2 × 3 = 6.".into()),
@@ -602,13 +611,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
             Answer::Valid,
             Answer::Invalid("ANSWER: NONE"),
         ),
-        (
-            true,
-            false,
-            false,
-            Answer::Valid,
-            Answer::Invalid("invalid reply frame"),
-        ),
+        (true, false, false, Answer::Valid, Answer::Invalid(" \n\t ")),
         (true, false, false, Answer::Refused, Answer::Valid),
         (
             true,
@@ -623,7 +626,7 @@ fn selected_stock_reader_uses_current_memory_and_retains_its_stock_capture() -> 
         } else {
             MemoryMode::Off
         };
-        let setup = Setup::new(mode, true, false);
+        let setup = Setup::with_writer(mode, true, false, matches!(recognition, Answer::Division));
         if foreign {
             let mut saved: Value = serde_json::from_slice(&fs::read(&setup.path)?)?;
             saved["memory"]["selection"]["binding_sha256"] =
@@ -903,7 +906,8 @@ fn ordinary_stock_reader_research_uses_exact_bound_image_and_saved_policy() -> R
             if let Some(error) = self.plain_failure.take() {
                 return Err(error);
             }
-            Ok("ANSWER: 24 ÷ 6 = 4".into())
+            assert!(self.texts.iter().all(|part| !part.contains("ANSWER:")));
+            Ok("24 ÷ 6 = 4".into())
         }
         fn execute_with_deadline(
             &mut self,
@@ -1722,6 +1726,10 @@ struct Setup {
 }
 impl Setup {
     fn new(mode: MemoryMode, disabled: bool, search: bool) -> Self {
+        Self::with_writer(mode, disabled, search, false)
+    }
+
+    fn with_writer(mode: MemoryMode, disabled: bool, search: bool, writer: bool) -> Self {
         let f = CorrectionFixture::new();
         let identity = catalog::Identity {
             group: f.binding.group,
@@ -1805,7 +1813,7 @@ impl Setup {
             &path,
             f.binding.clone(),
             &f.wire,
-            json!({"product_settings":{"reader_enabled":true,"writer_enabled":false}}),
+            json!({"product_settings":{"reader_enabled":true,"writer_enabled":writer}}),
         )
         .unwrap();
         let reader = Arc::new(SelectedAdmission::new(f.a.clone(), scope.clone()).unwrap());

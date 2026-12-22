@@ -628,13 +628,17 @@ fn receive<M: LLMEngine>(
         heading: None,
     };
     let routed = if policy.config().admits_writer(false) {
+        let token = opened.binding.selection();
+        let heading = |workflow: &mut Workflow| {
+            display.start_heading(workflow, &opened.binding, &policy, &reader, token);
+        };
         match writer::recognize(
             workflow,
             &policy,
             &reader,
-            notebook,
-            &opened,
-            (&mut display, engine),
+            || notebook.check_session(&opened.selection.session),
+            (token, opened.history.as_deref()),
+            (heading, engine),
             (&images, handwriting.as_ref()),
         ) {
             Ok(submission::Routed::Reader(reading)) => Some(Ok(reading)),
@@ -1051,6 +1055,7 @@ fn recognize_for_display<M: LLMEngine>(
     mut heading: impl FnMut(&ReaderPreferences, &SelectedAdmission, &SelectionToken),
 ) -> Result<StockRecognition> {
     let response = if let Some(routed) = routed {
+        // The shared router already decoded the reading from its intent object.
         routed
     } else {
         stock_recognition_inputs(
@@ -1061,7 +1066,7 @@ fn recognize_for_display<M: LLMEngine>(
             None,
         )?;
         let selected = attempt.selected_first_answer()?;
-        selected.run_model_with_guard(
+        let raw = selected.run_model_with_guard(
             &mut || {
                 attempt.model_progress()?;
                 progress()
@@ -1087,13 +1092,11 @@ fn recognize_for_display<M: LLMEngine>(
                     deadline,
                 )
             },
-        )
+        );
+        raw.and_then(|raw| parse_stock_reader_metadata(&raw))
     };
     engine.clear_content();
-    match response
-        .and_then(|raw| parse_stock_reader_metadata(&raw))
-        .and_then(|reading| stock_interpretation::<M>(&reading))
-    {
+    match response.and_then(|reading| stock_interpretation::<M>(&reading)) {
         Ok((interpretation, intent)) => {
             let question = interpretation.question();
             if let Some(region) = interpretation.marked_region() {
@@ -1605,6 +1608,23 @@ pub(crate) fn run_selected_stock_fixture(
         .into_iter()
         .map(|bytes| STANDARD.encode(bytes))
         .collect::<Vec<_>>();
+    let routed = if policy.config().admits_writer(false) {
+        let submission::Routed::Reader(reading) = writer::recognize(
+            &mut workflow,
+            &policy,
+            &reader,
+            || Ok(()),
+            (binding.selection(), None),
+            (|_: &mut Workflow| {}, engine),
+            (&images, handwriting.as_ref()),
+        )?
+        else {
+            anyhow::bail!("expected a routed Reader question");
+        };
+        Some(Ok(reading))
+    } else {
+        None
+    };
     let mut attempt = prepare(
         &mut workflow,
         &ledger,
@@ -1612,7 +1632,7 @@ pub(crate) fn run_selected_stock_fixture(
         (policy, handwriting),
         &binding,
         &source,
-        (png, false),
+        (png, routed.is_some()),
     )
     .context("prepare stock fixture request")?;
     let (reading, intent) = match recognize(
@@ -1620,7 +1640,7 @@ pub(crate) fn run_selected_stock_fixture(
         engine,
         &mut attempt,
         &binding,
-        (&images, None, None),
+        (&images, None, routed),
         &mut || Ok(()),
         validate_handoff,
     )
