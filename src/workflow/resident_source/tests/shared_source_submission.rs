@@ -2763,9 +2763,9 @@ impl crate::LLMEngine for PageFirstModel {
                     1,
                     "interpret the retained original"
                 );
-                // On a repeat hold the provider can return the same complete
-                // transcription it would give Reader alone.
-                if !self.fresh_page && self.reader_proposal.is_none() {
+                // A repeat hold can return the Reader-only transcription, even
+                // when only the question is legible.
+                if !self.fresh_page && reading["status"] != "none" {
                     return Ok(reading.to_string());
                 }
                 return Ok(serde_json::json!({"intent":"reader","reading":reading}).to_string());
@@ -3825,12 +3825,15 @@ fn unclear_reader_input_explains_the_failure_on_the_open_conversation_page() -> 
     use SubmissionFailure::{ReadableQuestionWithoutSelection, UnclearSelection, UnclearWebIntent};
     check_ordinary_submissions(
         [
-            (None, UnclearSelection),
-            (None, UnclearWebIntent),
-            (None, ReadableQuestionWithoutSelection),
-            (Some(Mode::Reader), ReadableQuestionWithoutSelection),
+            (None, false, UnclearSelection),
+            (None, false, UnclearWebIntent),
+            (None, false, ReadableQuestionWithoutSelection),
+            (None, true, ReadableQuestionWithoutSelection),
+            (Some(Mode::Reader), false, ReadableQuestionWithoutSelection),
         ]
-        .map(|(mode, failure)| (mode, Submission::Reader, false, false, Some(failure), None)),
+        .map(|(mode, reuse, failure)| {
+            (mode, Submission::Reader, reuse, false, Some(failure), None)
+        }),
         false,
         None,
     )?;
