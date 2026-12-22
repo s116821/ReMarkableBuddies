@@ -2795,6 +2795,32 @@ impl ResidentSourceOwner {
     }
 
     #[cfg(feature = "installed-resident-output")]
+    fn selected_departure(&self, error: &anyhow::Error) -> bool {
+        self.selected_foreground_interrupted()
+            && (error.is::<ForegroundInterrupted>()
+                || error
+                    .downcast_ref::<RequestFailure>()
+                    .is_some_and(|failure| failure.kind == FailureKind::Canceled))
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn resume_after_recognition(
+        &mut self,
+        health: &mut ServiceHealth,
+        end: Instant,
+    ) -> Result<()> {
+        // A progress label retires its peer. Reconnect outside the store locks.
+        // A departure still lets Reader keep the question without foreground output.
+        if !self.reconnect || self.selected_foreground_interrupted() {
+            return Ok(());
+        }
+        match self.reconnect_for_observation(health, end) {
+            Err(error) if self.selected_departure(&error) => Ok(()),
+            result => result,
+        }
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     pub(super) fn continue_selected_reader_capture(
         &mut self,
         health: &mut ServiceHealth,
@@ -2838,15 +2864,7 @@ impl ResidentSourceOwner {
                 self.foreground_interrupted = true;
                 Ok(())
             }
-            Err(error)
-                if self.selected_foreground_interrupted()
-                    && (error.is::<ForegroundInterrupted>()
-                        || error
-                            .downcast_ref::<RequestFailure>()
-                            .is_some_and(|failure| failure.kind == FailureKind::Canceled)) =>
-            {
-                Ok(())
-            }
+            Err(error) if self.selected_departure(&error) => Ok(()),
             Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
             Err(error) => Err(error),
         }

@@ -2424,17 +2424,20 @@ fn check_installed_selected_first_page_using(
                 .first_question_output
                 .as_ref()
                 .and_then(|output| output.progress_events.as_ref());
+            let start = progress_events.map_or(0, |events| events.borrow().len());
             let assert_progress_count = |expected| {
                 if let Some(events) = progress_events {
+                    let events = events.borrow();
+                    let current = &events[start..];
                     assert_eq!(
-                        events
-                            .borrow()
+                        current
                             .iter()
                             .filter(|event| **event == "progress requested")
                             .count(),
                         expected,
-                        "the pending label belongs to the dispatched answer"
+                        "offer progress only after dispatch: {current:?}"
                     );
+                    assert!(!current.contains(&"progress detached"));
                 }
             };
             progress()?;
@@ -2536,7 +2539,7 @@ fn check_installed_selected_first_page_using(
                 self.calls.set(call + 1);
                 Ok(())
             })?;
-            if call == 1 && progress_events.is_some() {
+            if (call == 1 || self.follow_up) && progress_events.is_some() {
                 for _ in 0..2 {
                     progress()?;
                     assert_progress_count(1);
@@ -2633,7 +2636,7 @@ fn check_installed_selected_first_page_using(
                     {
                         marked_question_reading("And this?").to_string()
                     } else if self.follow_up {
-                        reader_metadata_fixture(question, progress_events.is_some()).to_string()
+                        reader_metadata_fixture(question, false).to_string()
                     } else {
                         routed_reader_fixture(question, progress_events.is_some())
                     }
@@ -2982,6 +2985,14 @@ fn check_installed_selected_first_page_using(
     let saved = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let verify_second_save = timing.is_none() && native_submit.is_none();
     let mut session = BoundFixtureSession::default();
+    let submit_after_save = matches!(native_submit, Some(NativeSubmitVisit::Reopened));
+    let progress_events = (verify_second_save || submit_after_save).then(|| {
+        let mut events = vec!["progress available", "ink available"];
+        if submit_after_save {
+            events.push("submit available");
+        }
+        Rc::new(RefCell::new(events))
+    });
     for follow_up in [false, true] {
         let visible = Rc::new(RefCell::new(Vec::new()));
         let reader = Arc::new(SelectedAdmission::new(store.clone(), scope.clone())?);
@@ -3003,15 +3014,12 @@ fn check_installed_selected_first_page_using(
             (timing, policy.acquisition_deadline())
         });
         let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-        let submit_after_save = matches!(native_submit, Some(NativeSubmitVisit::Reopened));
-        let progress_events =
-            (!follow_up && (verify_second_save || submit_after_save)).then(|| {
-                let mut events = vec!["progress available", "ink available"];
-                if submit_after_save {
-                    events.push("submit available");
-                }
-                Rc::new(RefCell::new(events))
-            });
+        let start = progress_events.as_ref().map_or(0, |events| {
+            if follow_up {
+                events.borrow_mut().push("keep progress attached");
+            }
+            events.borrow().len()
+        });
         let notice = (follow_up && missed_subject).then(|| Rc::new(RefCell::new(None)));
         let output = crate::workflow::FirstAnswerFixture {
             writes: visible.clone(),
@@ -3106,19 +3114,27 @@ fn check_installed_selected_first_page_using(
         }
         result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
         assert_eq!(calls.get(), if notice.is_some() { 1 } else { 2 });
-        if let Some(events) = progress_events {
+        if let Some(events) = &progress_events {
             let events = events.borrow();
-            let pending = events
+            let current = &events[start..];
+            let pending = current
                 .iter()
                 .position(|event| *event == "progress requested")
-                .context("answer progress was not offered")?;
-            let after = &events[pending + 1..];
-            assert!(!after.contains(&"progress requested"));
-            assert_eq!(after.contains(&"ink inspected"), !submit_after_save);
-            assert!(
-                after.contains(&"reconnect"),
-                "closed pending-label peer was reused"
-            );
+                .context("progress was not offered")?;
+            let after = &current[pending + 1..];
+            if follow_up {
+                assert!(
+                    after.starts_with(&["progress detached", "reconnect", "observe"]),
+                    "{current:?}"
+                );
+            } else {
+                assert!(!after.contains(&"progress requested"));
+                assert_eq!(after.contains(&"ink inspected"), !submit_after_save);
+                assert!(
+                    after.contains(&"reconnect"),
+                    "closed pending-label peer was reused"
+                );
+            }
         }
         if follow_up {
             drop(std::mem::take(&mut session));
