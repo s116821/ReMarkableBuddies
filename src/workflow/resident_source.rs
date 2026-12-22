@@ -2791,6 +2791,9 @@ impl ResidentSourceOwner {
         expected: &ReaderFacts,
         end: Instant,
     ) -> Result<()> {
+        if self.reconnect {
+            self.reconnect_for_observation(health, end)?;
+        }
         super::resident_output::exact(&self.output_observe(health, end)?, expected)
     }
 
@@ -2805,7 +2808,14 @@ impl ResidentSourceOwner {
         if self.selected_foreground_interrupted() {
             return Ok(());
         }
-        let observation = self.output_observation(health, end, None);
+        // The progress label retires its peer. Treat movement during reconnect
+        // just like movement during Observe: keep the captured question.
+        let observation = if self.reconnect {
+            self.reconnect_for_observation(health, end)
+                .and_then(|()| self.output_observation(health, end, None))
+        } else {
+            self.output_observation(health, end, None)
+        };
         admitted_progress(end, || self.captured_progress(health))?;
         match observation {
             Ok(Reply::Observed(observed))

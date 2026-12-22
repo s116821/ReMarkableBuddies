@@ -211,6 +211,12 @@ impl Opened {
         }
     }
 
+    fn owns_reused_page(&self, reader: &SelectedAdmission) -> bool {
+        !self.first
+            && !self.context_only
+            && self.binding.binding_actor() == reader.writer_store().actor_id
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::workflow) fn receive(
         mut self,
@@ -253,11 +259,7 @@ impl Opened {
         // The last completed reply still owns the saved input boundary here.
         // Publishing the new capture will advance the conversation root.
         let reused = match &intent {
-            Intent::Reader(_)
-                if !self.first
-                    && !self.context_only
-                    && self.binding.binding_actor() == reader.writer_store().actor_id =>
-            {
+            Intent::Reader(_) if self.owns_reused_page(reader) => {
                 let mut backend = self
                     .backend
                     .take()
@@ -509,7 +511,16 @@ impl Opened {
                 send()?;
                 submitted.set(true);
                 Ok(())
-            })
+            })?;
+            if self.owns_reused_page(reader) {
+                let workflow = &mut **workflow.borrow_mut();
+                if let (Some(owner), Some(health)) =
+                    (&mut workflow.resident_source, &mut workflow.service_health)
+                {
+                    owner.offer_reader_progress(health, self.target.page(), policy.deadline());
+                }
+            }
+            Ok(())
         };
         let targets = reader.writer_store().source_target_generation()?.is_some();
         let prompt = routing_with_reader_prompt(policy.config().export_destination(), targets);
@@ -550,6 +561,9 @@ impl Opened {
             )
         });
         policy.finish_model_wait();
+        if let Some(owner) = workflow.into_inner().resident_source.as_mut() {
+            owner.clear_reader_progress();
+        }
         engine.clear_content();
         let reply = reply.map_err(|error| {
             if self.first && submitted.get() && !progress_failed.get() {
