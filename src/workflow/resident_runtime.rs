@@ -34,7 +34,7 @@ const CLEANUP: Duration = Duration::from_secs(2);
 mod companion;
 pub use companion::Profile as CompanionProfile;
 
-/// Broker queries and the read of an already offered draft use ownership
+/// Broker queries, draft subscription sends and offer reads use ownership
 /// pulses inside the exchange. Both edges and all edit checks stay full.
 #[derive(Clone, Copy)]
 pub(super) enum ConnectionCheck {
