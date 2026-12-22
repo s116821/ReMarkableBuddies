@@ -34,10 +34,11 @@ pub fn observe_owner(
 // connection setup and waits need progress callbacks inside that bracket.
 pub(in crate::workflow) fn sample_in_session(
     deadline: Instant,
+    owner_required: bool,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<BrokerOwner>> {
     native_bus::with_bus(deadline, progress, |bus, progress| {
-        sample_owner(deadline, |method, argument| {
+        sample_owner(deadline, owner_required, |method, argument| {
             bus.broker(method, argument, deadline, progress)
         })
     })
@@ -55,7 +56,7 @@ fn owner_with(
 ) -> Result<Option<BrokerOwner>> {
     crate::workflow::resident_request::before(deadline, "companion broker deadline expired")?;
     progress()?;
-    let owner = sample_owner(deadline, |method, argument| {
+    let owner = sample_owner(deadline, false, |method, argument| {
         call(method, argument, deadline, progress)
     })?;
     progress()?;
@@ -65,6 +66,7 @@ fn owner_with(
 
 fn sample_owner(
     deadline: Instant,
+    owner_required: bool,
     mut call: impl FnMut(&str, Option<&str>) -> Result<zbus::Message>,
 ) -> Result<Option<BrokerOwner>> {
     let before =
@@ -75,12 +77,16 @@ fn sample_owner(
         before()?;
         Ok(reply)
     };
-    let present = query("NameHasOwner", Some(NAME))?
-        .body()
-        .deserialize::<bool>()
-        .context("Malformed companion ownership presence")?;
-    if !present {
-        return Ok(None);
+    // Startup and recovery can observe an absent name. After acquiring the
+    // owner, GetNameOwner must succeed on both sides of the PID lookup.
+    if !owner_required {
+        let present = query("NameHasOwner", Some(NAME))?
+            .body()
+            .deserialize::<bool>()
+            .context("Malformed companion ownership presence")?;
+        if !present {
+            return Ok(None);
+        }
     }
     let broker_id = broker_id(query("GetId", None)?.body().deserialize::<String>()?)?;
     let unique_name = unique_name(
@@ -327,9 +333,10 @@ pub(crate) fn fixture_queries() -> usize {
 pub(crate) fn fixture_observe_owner(
     path: &std::path::Path,
     deadline: Instant,
+    owner_required: bool,
     progress: &mut dyn FnMut() -> Result<()>,
 ) -> Result<Option<BrokerOwner>> {
-    sample_owner(deadline, |method, argument| {
+    sample_owner(deadline, owner_required, |method, argument| {
         let polls = PROBE.with(|v| {
             let (polls, count) = v.get();
             v.set((polls, count + 1));

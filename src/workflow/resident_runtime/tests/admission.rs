@@ -29,14 +29,18 @@ fn editor_broker_polls_do_not_repeat_full_session_checks() {
                 Ok(())
             },
             |poll| {
-                broker::fixture_observe_owner(&path, Instant::now() + Duration::from_secs(5), poll)
+                broker::fixture_observe_owner(
+                    &path,
+                    Instant::now() + Duration::from_secs(5),
+                    true,
+                    poll,
+                )
             },
         );
         assert_eq!(sessions, 2);
-        assert_eq!(broker::fixture_queries(), 6);
-        // Each of six queries polls while waiting and twice around fixture I/O.
-        // The two session checks already bracket the entire sample.
-        assert_eq!(progress, 6 * (polls + 2));
+        // Both broker IDs and owner names still bracket the unique-name PID.
+        assert_eq!(broker::fixture_queries(), 5);
+        assert_eq!(progress, 5 * (polls + 2));
         if polls == 1 {
             assert_eq!(result.unwrap().unwrap().pid, 1234);
         } else {
@@ -156,7 +160,7 @@ fn actual_owned_pair_broker_and_pid1_command_counts_are_independent_of_poll_coun
             "polls={polls}; result={result:?}; retained reader stderr={stderr:?}"
         );
         assert_eq!(runtime.fixture_companion_pid(), Some(companion));
-        assert_eq!(broker::fixture_queries(), 12);
+        assert_eq!(broker::fixture_queries(), 10);
         assert_eq!(admission.commands, 4);
         assert_eq!(admission.boundaries, 2);
         results.push((
