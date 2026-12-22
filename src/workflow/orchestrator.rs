@@ -227,9 +227,8 @@ impl<M: LLMEngine> Orchestrator<M> {
                 self.run_prepared_with(&mut attempt, Some((reading, history)))
             }
             BoundAnalysis::MarkedOnly { question, .. } => {
-                // A readable question with no usable target has no answer to
-                // generate. Keep the original Capture/Interpret and present
-                // only on a newly opened page that already owns first output.
+                // Keep the question and ask for clarification on the opened
+                // or verified reused page without dispatching an answer.
                 (|| {
                     attempt.interpret_with_selection(&self.ledger, &question, None)?;
                     if let Some(page) = self.selected_first_answer.take() {
