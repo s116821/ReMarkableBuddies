@@ -27,7 +27,7 @@ choice or the producer's `--sdk-tag`. Both default to `v0.2.0`.
 | OpenSDK | RM2 firmware | Archive required for packaging |
 | --- | --- | --- |
 | `v0.2.0` | 3.28.0.172 | [Original resident bundle](../cicd/deploy/rm2-resident/policy.json) |
-| `v0.21.3` | 3.29.2.1 | [Qt editor bundle](../cicd/deploy/rm2-resident/qt-editor-policy.json) |
+| `v0.21.4` | 3.29.2.1 | [Qt editor bundle](../cicd/deploy/rm2-resident/qt-editor-policy.json) |
 
 Both architectures must resolve the same [reviewed commit](../cicd/release/apk_contract.py)
 in Cargo and the independent SDK checkout. Only ARMv7 carries the RM2 editor.
@@ -123,7 +123,7 @@ canonical checkouts. They remain distinct and the original inputs are read-only.
 Keep the original release and SDK checkouts in place. Recreating them on
 another machine from a hosted artifact cannot reproduce the recorded paths
 and filesystem identities. The retained ARMv7 record selects the bundle.
-For a direct build with `apk_builder.py`, pass `--sdk-tag v0.21.3`,
+For a direct build with `apk_builder.py`, pass `--sdk-tag v0.21.4`,
 `--sdk-tag-source SDK_RELEASE_SOURCE` and `--rm2-native-bundle QT_ARCHIVE`
 for the Qt editor. Both paths compare the staged profile and plugin hashes
 with those compiled into Buddy from the selected release.
@@ -293,8 +293,8 @@ its separately approved SDK release.
 
 #### Staging the Qt editor bundle
 
-To reproduce the archive, use the [OpenSDK v0.21.3 build script](https://github.com/s116821/ReMarkableOpenSDK/blob/v0.21.3/native/qt_editor/build.sh)
-from a clean checkout of commit `02059aad5a001b43dfbae49ad7a750a531c45ad5`
+To reproduce the archive, use the [OpenSDK v0.21.4 build script](https://github.com/s116821/ReMarkableOpenSDK/blob/v0.21.4/native/qt_editor/build.sh)
+from a clean checkout of commit `e8663f685bea473adbf2bbcc15dc65898c2308c8`
 with the RM2 Qt 6.10.3 toolchain (ARM hard-float GCC 13.4.0).
 
 ```sh
