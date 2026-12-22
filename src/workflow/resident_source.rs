@@ -3399,13 +3399,16 @@ impl ResidentSourceOwner {
         #[cfg(not(feature = "installed-resident-output"))]
         let recover_confirmed = false;
         // CaptureSource already bracketed the pixels with the exact source and
-        // order. On this same Reader connection use them for planning only.
-        // InsertAfter checks both inside Qt, and a stock swipe checks the live
-        // selection in output_navigate. Neither trusts the capture to act.
+        // order. Plan on that same connection. The ledger only returns a
+        // binding for this page or its immediate successor. Keep the current
+        // page check, but let output_navigate check the source just before a
+        // stock swipe to the successor. InsertAfter checks it inside Qt.
         #[cfg(feature = "installed-resident-output")]
         let plan_from_capture = recover_confirmed
             && !self.reconnect
-            && association.is_none()
+            && association.is_none_or(|binding| {
+                binding.receipt().observed_page.as_bytes() != original.page().page.as_bytes()
+            })
             && self.installed_output_selected()
             && self
                 .session
@@ -6962,6 +6965,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         stock_navigation: Option<Rc<RefCell<Vec<LogicalDirection>>>>,
         #[cfg(feature = "installed-resident-output")]
+        stock_swipe_events: Option<Events>,
+        #[cfg(feature = "installed-resident-output")]
         native_insert_with_swipes: bool,
         #[cfg(feature = "installed-resident-output")]
         reject_stock_neighbor: bool,
@@ -8079,6 +8084,9 @@ pub(crate) mod tests {
                 .context("unexpected stock swipe")?
                 .borrow_mut()
                 .push(direction);
+            if let Some(events) = &self.stock_swipe_events {
+                events.borrow_mut().push("stock swipe");
+            }
             let input = self.navigate(input, direction, runtime, end, &mut || {
                 observation.progress()
             })?;
