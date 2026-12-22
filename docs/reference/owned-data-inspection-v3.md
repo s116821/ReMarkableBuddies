@@ -18,7 +18,13 @@ byte aggregates are strings or null when the exact sum exceeds u64. Null is
 unknown, not zero. Consumers must validate raw framing, closed fields, numeric
 spellings/ranges and relational status/totals rules, not merely JSON parsing.
 
-Current and retained supported formats1/2/3/4 are validated independently.
+The observer checks current and retained generations separately. It accepts
+formats 1 through 4 and ordinary format 6 notebooks with verified source
+metadata. A saved question and its source count toward Conversation and Source.
+Reading a generation requires its own matching preparation and ownership
+records. Shared generations, replacement histories and interrupted preparation
+cannot produce a complete format 6 total.
+
 Notebook archive/plan/stage metadata is a nonadditive subset of Source and
 Conversation metadata. Reference totals are also nonadditive. Physical totals
 count apparent file length once per owned path/generation, including hard links;
@@ -33,7 +39,7 @@ only sized, not read, hashed or decoded. Credentials, original/native documents
 and external diagnostics remain excluded. No logical liveness, media-content
 integrity, sync, restore, feature activation or native authority is implied.
 
-Use the full central `inspect-generation4-owned-data` report contract for the
-exact schema, issue codes and consumer invariants. Both Manager hosts require
-their separately coordinated report3 consumer; no automatic fallback or change
-to report1/2 semantics is authorized by the new selector.
+The central `generation4-owned-data-inspection` specification extends the
+original v3 report's format list. Older Manager builds may reject format 6.
+Use a Manager build that supports that format in its storage view. Reports
+1 and 2 keep their original behavior.

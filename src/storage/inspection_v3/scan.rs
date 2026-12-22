@@ -114,6 +114,16 @@ impl Scan {
             }
         }
     }
+    fn optional_read(&mut self, path: &Path, limit: usize) -> Option<Option<Vec<u8>>> {
+        match self.access.exists(path) {
+            Ok(true) => self.read(path, limit).map(Some),
+            Ok(false) => Some(None),
+            Err(error) => {
+                self.failure(error);
+                None
+            }
+        }
+    }
     fn json<T: DeserializeOwned>(&mut self, path: &Path, limit: usize) -> Option<T> {
         let bytes = self.read(path, limit)?;
         match serde_json::from_slice(&bytes) {
@@ -251,8 +261,13 @@ impl Scan {
         if envelope.kind == Kind::Tombstone {
             return Some(None);
         }
-        if envelope.domain_schema_version == 3
-            && (version != 4 || Some(envelope.actor_id) != self.report.owner_actor)
+        let target = version == target_generation::VERSION;
+        let owns_record = Some(envelope.actor_id) == self.report.owner_actor;
+        if (envelope.domain_schema_version == 3
+            && (!(version == notebook_generation::VERSION || target) || !owns_record))
+            || (envelope.domain_schema_version == crate::conversation::target::SCHEMA
+                && (!target || !owns_record))
+            || (target && envelope.namespace == Namespace::PortableConfiguration)
         {
             self.issue("invalid-reference");
             return None;
@@ -398,11 +413,65 @@ impl Scan {
             self.issue("invalid-reference");
         }
     }
+    fn ordinary_target(&mut self, root: &Path, actor: Uuid, id: Uuid, current: bool) -> bool {
+        let Some(data) = root.parent().and_then(Path::parent) else {
+            return false;
+        };
+        if self.exists(&root.join("target-restore-original.json"))
+            || self.exists(&root.join("target-restore-history.json"))
+        {
+            return false;
+        }
+        let Some(marker) = self.read(&root.join(target_generation::MARKER), MAX_RECORD) else {
+            return false;
+        };
+        let Some(local) =
+            self.optional_read(&root.join(target_generation::PREPARATION), MAX_RECORD)
+        else {
+            return false;
+        };
+        let Some(global) =
+            self.optional_read(&data.join(target_generation::PREPARATION), MAX_RECORD)
+        else {
+            return false;
+        };
+        let Ok(origin) = target_generation::validate_ordinary_inspection(
+            &marker,
+            local.as_deref(),
+            global.as_deref(),
+            actor,
+            id,
+        ) else {
+            return false;
+        };
+        if (origin == selection::SELECTED_STORE_FORMAT
+            && !self.exists(&root.join("selection-feature.json")))
+            || (origin == feedback_generation::VERSION
+                && !self.exists(&root.join("feedback-feature.json")))
+        {
+            return false;
+        }
+        if !current {
+            return true;
+        }
+        match self.optional_read(&data.join("sync/mode.json"), MAX_METADATA) {
+            Some(None) => true,
+            Some(Some(bytes)) => matches!(
+                sync::mode::inspect_mode(&bytes, actor),
+                Ok(sync::mode::SyncMode::LocalOnly | sync::mode::SyncMode::IsolatedBackup { .. })
+            ),
+            None => false,
+        }
+    }
+
     fn generation(&mut self, root: &Path, id: Uuid, actor: Uuid, current: bool) {
         let Some(version) = self.json::<u32>(&root.join("format.json"), 64) else {
             return;
         };
-        if !matches!(version, 1..=4) {
+        let target = version == target_generation::VERSION;
+        if !matches!(version, 1..=4 | target_generation::VERSION)
+            || (target && !self.ordinary_target(root, actor, id, current))
+        {
             self.issue("unsupported-generation");
             if current {
                 self.report.status = InspectionStatus::Unsupported;
@@ -412,12 +481,13 @@ impl Scan {
         let selection = self.exists(&root.join("selection-feature.json"));
         let feedback = self.exists(&root.join("feedback-feature.json"));
         let notebook = self.exists(&root.join("notebook-feature.json"));
+        let notebook_family = version == notebook_generation::VERSION || target;
         let valid = self.feature(root, "selection-feature.json", version == 2, actor, id)
             & self.feature(root, "feedback-feature.json", version == 3, actor, id)
-            & self.feature(root, "notebook-feature.json", version == 4, actor, id);
+            & self.feature(root, "notebook-feature.json", notebook_family, actor, id);
         if !valid
             || version == 1 && (selection || feedback || notebook)
-            || version != 4 && notebook
+            || !notebook_family && notebook
             || version < 3 && feedback
         {
             self.issue("unsupported-generation");
@@ -457,6 +527,9 @@ impl Scan {
                 | "feedback-feature.json"
                 | "notebook-feature.json"
                 | "restored-config.json" => self.file(&path, kind),
+                target_generation::MARKER | target_generation::PREPARATION if target => {
+                    self.file(&path, kind)
+                }
                 "objects" => {
                     for object in self.entries(&path) {
                         if object
@@ -481,6 +554,10 @@ impl Scan {
                 }
                 "commits" | "selections" | "selection-history" => {
                     for item in self.entries(&path) {
+                        if target && name != "commits" {
+                            self.issue("unsupported-generation");
+                            continue;
+                        }
                         if stage(&item) {
                             self.file(&item, StorageKind::Staging);
                             continue;
@@ -833,6 +910,9 @@ pub(super) fn inspect(paths: &StorePaths) -> Inspection {
             | "contract-v3.json"
             | "config.snapshot.json"
             | "effective-config.json" => scan.file(&path, StorageKind::Structural),
+            "contract-v5.json" | target_generation::PREPARATION => {
+                scan.file(&path, StorageKind::Structural)
+            }
             "generations" => {
                 for root in scan.entries(&path) {
                     let name = root.file_name().and_then(|v| v.to_str()).unwrap_or("");
@@ -871,41 +951,63 @@ pub(super) fn inspect(paths: &StorePaths) -> Inspection {
     } else {
         scan.issue("cache-owner-mismatch");
     }
-    // Notebook current capabilities are checked against the exact already
-    // delivered shape, built from admitted feature observations only.
-    if scan.report.current_generation_format == Some(4)
-        || scan.report.retained_generation_formats.contains(&4)
-    {
+    let current_format = scan.report.current_generation_format;
+    let target_version = target_generation::VERSION;
+    let notebook_version = notebook_generation::VERSION;
+    let inspected_format = |format| {
+        current_format == Some(format) || scan.report.retained_generation_formats.contains(&format)
+    };
+    let has_target = inspected_format(target_version);
+    if inspected_format(notebook_version) || has_target {
         let contract = scan.read(&paths.data.join("contract-v3.json"), MAX_RECORD);
         if contract.as_deref() != Some(include_bytes!("../contract-v3.json").as_slice()) {
             scan.issue("invalid-metadata");
         }
     }
-    if scan.report.current_generation_format == Some(4) {
+    let target_contract = paths.data.join("contract-v5.json");
+    if has_target {
+        if scan.read(&target_contract, MAX_RECORD).as_deref()
+            != Some(target_generation::CONTRACT.as_bytes())
+        {
+            scan.issue("invalid-metadata");
+        }
+    } else if scan.files.contains_key(&target_contract)
+        || scan
+            .files
+            .contains_key(&paths.data.join(target_generation::PREPARATION))
+    {
+        scan.issue("unexpected-entry");
+    }
+    if matches!(
+        current_format,
+        Some(notebook_generation::VERSION | target_generation::VERSION)
+    ) {
         let root = paths.data.join("generations").join(current.to_string());
         let feedback = scan.exists(&root.join("feedback-feature.json"));
         let selected = scan.exists(&root.join("selection-feature.json"));
-        let mut namespaces = vec![
-            "conversation",
-            "source",
-            "export-association",
-            "subject-memory",
-            "handwriting",
-        ];
-        if feedback {
-            namespaces.push("unassociated-feedback");
-        }
-        let mut expected = serde_json::json!({"contract_version":3,"schema_file":"contract-v3.json","store_versions":[1,2,3,4],"envelope_versions":[1],"config_versions":[1],"owner_actor":identity.actor,"current_generation":current,"notebook_feature":"actor-generation-bound-v1","paths":paths,"lock":"stable-inode-exclusive-os-lease","linux_lock":"flock","maintenance":"stop-confirm-lock-stage-commit-release-restart","namespaces":namespaces,"sync":"unsupported-notebook-generation"});
-        if feedback {
-            expected["unassociated_feedback_feature"] =
-                serde_json::json!("actor-generation-bound-v1");
-        }
-        if selected {
-            expected["retained_selected_feature"] = serde_json::json!("actor-generation-bound-v1");
-        }
-        if scan.json::<serde_json::Value>(&paths.data.join("capabilities.json"), MAX_RECORD)
-            != Some(expected)
-        {
+        let path = paths.data.join("capabilities.json");
+        let valid = if current_format == Some(target_version) {
+            let expected = target_generation::ordinary_inspection_capabilities(
+                paths,
+                identity.actor,
+                current,
+                feedback,
+                selected,
+            );
+            serde_json::to_vec(&expected).is_ok_and(|expected| {
+                scan.read(&path, MAX_RECORD).as_deref() == Some(expected.as_slice())
+            })
+        } else {
+            let expected = notebook_generation::capabilities_for_features(
+                paths,
+                identity.actor,
+                current,
+                feedback,
+                selected,
+            );
+            scan.json::<serde_json::Value>(&path, MAX_RECORD) == Some(expected)
+        };
+        if !valid {
             scan.issue("invalid-metadata");
         }
     }

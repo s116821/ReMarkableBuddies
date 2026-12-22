@@ -206,6 +206,23 @@ fn load_at(
     } else {
         files::json(path, MAX_METADATA as u64)?
     };
+    validate_mode_state(&state, actor)?;
+    Ok(Some(state))
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::storage) fn inspect_mode(bytes: &[u8], actor: Uuid) -> Result<SyncMode> {
+    let state: ModeState = serde_json::from_slice(bytes)?;
+    validate_mode_state(&state, actor)?;
+    state
+        .transitions
+        .into_iter()
+        .next_back()
+        .map(|receipt| receipt.mode)
+        .context("missing mode")
+}
+
+fn validate_mode_state(state: &ModeState, actor: Uuid) -> Result<()> {
     ensure!(
         state.format == FORMAT
             && state.actor == actor
@@ -299,7 +316,7 @@ fn load_at(
             "invalid isolated reservation"
         );
     }
-    Ok(Some(state))
+    Ok(())
 }
 
 /// Read-only distinction for ordinary successor consumers. Mode-handle counts
