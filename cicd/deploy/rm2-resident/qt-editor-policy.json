@@ -1,7 +1,7 @@
 {
     "companion": "rm2-3.29.2.1-qt-editor-v1",
     "firmware": "3.29.2.1",
-    "sdk_bundle_sha256": "107f0bd3a2505bbb0aaabaed7f2d1942e5822c8f905f191e013287faba0f7134",
+    "sdk_bundle_sha256": "66febdd17f860bd874fa7409bd261cca59230736d11b02c03e274dd91284c531",
     "kernel": "5.4.70-v1.6.4-rm11x",
     "stock_executable_sha256": "dec257e07b443685a612a058119a88ede6dcba5365b81e265180785851ada6cc"
 }

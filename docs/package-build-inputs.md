@@ -27,7 +27,7 @@ choice or the producer's `--sdk-tag`. Both default to `v0.2.0`.
 | OpenSDK | RM2 firmware | Archive required for packaging |
 | --- | --- | --- |
 | `v0.2.0` | 3.28.0.172 | [Original resident bundle](../cicd/deploy/rm2-resident/policy.json) |
-| `v0.21.4` | 3.29.2.1 | [Qt editor bundle](../cicd/deploy/rm2-resident/qt-editor-policy.json) |
+| `v0.22.0` | 3.29.2.1 | [Qt editor bundle](../cicd/deploy/rm2-resident/qt-editor-policy.json) |
 
 Both architectures must resolve the same [reviewed commit](../cicd/release/apk_contract.py)
 in Cargo and the independent SDK checkout. Only ARMv7 carries the RM2 editor.
@@ -123,7 +123,7 @@ canonical checkouts. They remain distinct and the original inputs are read-only.
 Keep the original release and SDK checkouts in place. Recreating them on
 another machine from a hosted artifact cannot reproduce the recorded paths
 and filesystem identities. The retained ARMv7 record selects the bundle.
-For a direct build with `apk_builder.py`, pass `--sdk-tag v0.21.4`,
+For a direct build with `apk_builder.py`, pass `--sdk-tag v0.22.0`,
 `--sdk-tag-source SDK_RELEASE_SOURCE` and `--rm2-native-bundle QT_ARCHIVE`
 for the Qt editor. Both paths compare the staged profile and plugin hashes
 with those compiled into Buddy from the selected release.
@@ -271,6 +271,11 @@ For a keyboard trial in the RM2 Qt editor preview, set
 `REMARKABLE_BUDDIES_PREVIEW_SUBMIT=return` in the service environment.
 Leave it unset for ordinary line breaks. See the [tablet instructions](../README.md#continuing-a-conversation-in-the-combined-preview).
 
+While waiting for input, the editor can show **Type below · Return to send**
+beside the title. This requires an empty, writable input and room on the line.
+The hint disappears on interaction or departure. It adds no saved text.
+While waiting for an answer, Buddy requests **Working…** instead.
+
 In local and shared notebooks, Buddy can accept the first draft after it verifies
 the saved Blank Start heading. Repeating the gesture opens the linked page
 without writing another heading. Opening the page sends nothing to the model.
@@ -293,8 +298,8 @@ its separately approved SDK release.
 
 #### Staging the Qt editor bundle
 
-To reproduce the archive, use the [OpenSDK v0.21.4 build script](https://github.com/s116821/ReMarkableOpenSDK/blob/v0.21.4/native/qt_editor/build.sh)
-from a clean checkout of commit `e8663f685bea473adbf2bbcc15dc65898c2308c8`
+To reproduce the archive, use the [OpenSDK v0.22.0 build script](https://github.com/s116821/ReMarkableOpenSDK/blob/v0.22.0/native/qt_editor/build.sh)
+from a clean checkout of commit `9a35714643850ab2cfdc5991552ec5f5be304a6e`
 with the RM2 Qt 6.10.3 toolchain (ARM hard-float GCC 13.4.0).
 
 ```sh

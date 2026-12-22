@@ -942,12 +942,13 @@ impl Session {
             true,
             ConnectionCheck::Poll,
             |client, deadline, progress| {
-                if show_progress {
-                    client
-                        .start_wait_for_draft_with_progress(operation, binding, deadline, progress)
-                } else {
-                    client.start_wait_for_draft(operation, binding, deadline, progress)
-                }
+                client.start_wait_for_draft_with_feedback(
+                    operation,
+                    binding,
+                    show_progress,
+                    deadline,
+                    progress,
+                )
             },
         )
     }

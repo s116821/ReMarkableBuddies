@@ -18,7 +18,7 @@ on:
         description: Reviewed OpenSDK release consumed by that Buddy tag
         type: choice
         default: v0.2.0
-        options: [v0.2.0, v0.21.4]
+        options: [v0.2.0, v0.22.0]
       google_desktop_client_id:
         description: Optional approved public Google Desktop client ID
         type: string
