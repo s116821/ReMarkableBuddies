@@ -3680,20 +3680,46 @@ LastOpen=@ByteArray({document})
     fn stock_reader_formats_the_recognized_target_before_the_exact_question() -> Result<()> {
         use crate::llm::openai::OpenAI;
 
-        let response = r#"QUESTION: What is the answer to this?
-QUESTION_BOX: 12,44,140,46
-SELECTION_CENTER: 360,210
-REQUEST_WEB_JSON: {"version":1,"intent":"no-restriction"}
-TARGET_JSON: {"subject":"24 / 6","geometry":{"components":[[[300000,100000],[600000,100000],[600000,300000],[300000,300000]]]},"understanding":{"status":"interpreted"}}
----
-ANSWER: Deferred"#;
+        // A combined-mode response came back with just the Reader fields.
+        let metadata = serde_json::json!({
+            "status":"complete","question":"What is the answer to this?",
+            "question_box":[12,44,140,46],"handwritten_question_mark":"present",
+            "selection_center":[360,210],"request_web":{"version":1,"intent":"no-restriction"},
+            "target":{"subject":"24 / 6","understanding":{"status":"interpreted"},
+                "geometry":{"components":[[[300000,100000],[600000,100000],[600000,300000],[300000,300000]]]}}
+        });
+        let bare = metadata.to_string();
+        let labeled = serde_json::json!({"intent":"reader","reading":metadata}).to_string();
+        let marked = parse_stock_reader_metadata(&bare)?;
+        for reply in [&bare, &labeled] {
+            let submission::Routed::Reader(decoded) = submission::parse(reply)? else {
+                anyhow::bail!("a complete reading selected Writer");
+            };
+            assert_eq!(decoded, marked);
+        }
+        for (field, value) in [
+            ("intent", serde_json::json!("writer-export-current-page")),
+            ("request", serde_json::json!("Save this note")),
+            ("guidance", serde_json::json!({"text":"Keep equations."})),
+            ("answer", serde_json::json!("4")),
+            ("separate_note", serde_json::json!(true)),
+        ] {
+            let mut mixed = metadata.clone();
+            mixed[field] = value;
+            assert!(submission::parse(&mixed.to_string()).is_err(), "{field}");
+        }
+        let mut incomplete = metadata.clone();
+        incomplete.as_object_mut().unwrap().remove("request_web");
+        assert!(submission::parse(&incomplete.to_string()).is_err());
+        assert!(submission::parse(&bare.replacen('{', r#"{"status":"complete","#, 1)).is_err());
+        let unmarked = marked.replace("HANDWRITTEN_QUESTION_MARK: present\n", "");
+        let response = unmarked.as_str();
         let (BoundAnalysis::Answer { reading, .. }, Some(Intent::NoRestriction)) =
             stock_interpretation::<OpenAI>(response)?
         else {
             anyhow::bail!("expected an interpreted question with a selection");
         };
         assert_eq!(reading.question, "What is the answer to this?");
-        let marked = response.replace("\n---", "\nHANDWRITTEN_QUESTION_MARK: present\n---");
         let invalid_box = marked.replace("12,44,140,46", "750,44,140,46");
         let unclear_mark = marked.replace("MARK: present", "MARK: unclear");
         for (input, region) in [

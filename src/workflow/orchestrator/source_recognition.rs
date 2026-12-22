@@ -217,8 +217,29 @@ impl SourceIntent {
 pub(in crate::workflow) fn parse_source_submission(
     reply: &str,
 ) -> Result<(SourceIntent, Option<String>)> {
-    let mut response = crate::config::inspection::strict_json(reply.as_bytes())
-        .map_err(|_| anyhow::anyhow!("Source intent result unreadable"))?;
+    parse_labeled_submission(source_json(reply)?)
+}
+
+fn source_json(reply: &str) -> Result<serde_json::Value> {
+    crate::config::inspection::strict_json(reply.as_bytes())
+        .map_err(|_| anyhow::anyhow!("Source intent result unreadable"))
+}
+
+pub(super) fn parse_stock_submission(reply: &str) -> Result<(SourceIntent, Option<String>)> {
+    let response = source_json(reply)?;
+    if response["status"] == "complete" {
+        // The model can return the Reader-only object even with Writer enabled.
+        // Decode before removing guidance so mixed instructions fail closed.
+        let reading = deserialize_reader_reading(&response)
+            .map_err(|_| anyhow::anyhow!("Reader interpretation metadata unreadable"))?;
+        return Ok((SourceIntent::Reader { reading }, None));
+    }
+    parse_labeled_submission(response)
+}
+
+fn parse_labeled_submission(
+    mut response: serde_json::Value,
+) -> Result<(SourceIntent, Option<String>)> {
     let guidance = response
         .as_object_mut()
         .and_then(|object| object.remove("guidance"));

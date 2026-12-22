@@ -1,6 +1,6 @@
 use super::super::{
     current_page_writer::{NoteExport, EXPORT_CLARIFICATION},
-    source_recognition::{parse_source_submission, SourceIntent},
+    source_recognition::{parse_stock_submission, SourceIntent},
 };
 use super::{AttemptReason, RequestFailure};
 use crate::conversation::target::Candidate;
@@ -76,7 +76,7 @@ pub(super) fn parse(reply: &str) -> Result<Routed> {
     if reply.len() > 8192 {
         return Err(unclear().into());
     }
-    let (intent, guidance) = parse_source_submission(reply).map_err(|_| unclear())?;
+    let (intent, guidance) = parse_stock_submission(reply).map_err(|_| unclear())?;
     match intent {
         SourceIntent::Reader {
             reading: Some(reading),
