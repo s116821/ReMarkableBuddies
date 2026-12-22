@@ -1,4 +1,4 @@
-//! One terminal reply on an admitted, newly opened selected Reader page.
+//! One terminal reply on an admitted selected Reader page.
 use super::*;
 
 pub(crate) struct FailureReply {
@@ -6,7 +6,7 @@ pub(crate) struct FailureReply {
     pub(crate) question: Option<String>,
     pub(crate) reason: AttemptReason,
     pub(crate) locally_owned_binding: bool,
-    /// Accepted root and reply revisions for a first-page clarification.
+    /// Accepted root and reply revisions for a saved clarification.
     pub(crate) recognition_notice: Option<(Uuid, Uuid)>,
 }
 

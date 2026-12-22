@@ -1778,6 +1778,18 @@ fn mark_for(records: &[crate::conversation::Record], user: Uuid) -> Result<serde
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn marked_question_fixture(question: &str) -> String {
+    json!({"intent":"reader","reading":{
+        "status":"marked-only",
+        "question":question,
+        "question_box":[12,24,48,16],
+        "handwritten_question_mark":"present",
+        "request_web":{"version":1,"intent":"no-restriction"}
+    }})
+    .to_string()
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Result<()> {
     use crate::conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection};
@@ -1839,14 +1851,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
                 assert!(history.next().is_none());
                 Ok(())
             })?;
-            Ok(json!({"intent":"reader","reading":{
-                "status":"marked-only",
-                "question":self.question,
-                "question_box":[12,24,48,16],
-                "handwritten_question_mark":"present",
-                "request_web":{"version":1,"intent":"no-restriction"}
-            }})
-            .to_string())
+            Ok(marked_question_fixture(self.question))
         }
     }
 
@@ -1979,6 +1984,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
             .context("saved marked question did not arm Submit")?,
         (question, reply),
         &records,
+        "",
     )?;
 
     let (reader, policy, token) = writer(&store)?;
@@ -2045,7 +2051,8 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 #[test]
 fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
-    check_installed_selected_first_page(None, false, false)
+    check_installed_selected_first_page(None, false, false)?;
+    check_installed_selected_first_page_using(None, false, false, FollowUp::MissedSubject)
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2214,7 +2221,7 @@ fn installed_selected_native_submit_uses_the_saved_answer_and_original_capture()
         NativeSubmitVisit::QueuedSubmit,
         NativeSubmitVisit::Correction,
     ] {
-        check_installed_selected_first_page_using(None, false, false, Some(visit))?;
+        check_installed_selected_first_page_using(None, false, false, FollowUp::Submit(visit))?;
     }
     Ok(())
 }
@@ -2326,7 +2333,19 @@ fn check_installed_selected_first_page(
     stock_append: bool,
     replace_deleted: bool,
 ) -> Result<()> {
-    check_installed_selected_first_page_using(timing, stock_append, replace_deleted, None)
+    check_installed_selected_first_page_using(
+        timing,
+        stock_append,
+        replace_deleted,
+        FollowUp::Answer,
+    )
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+enum FollowUp {
+    Answer,
+    MissedSubject,
+    Submit(NativeSubmitVisit),
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2344,7 +2363,7 @@ enum NativeSubmitVisit {
 #[test]
 fn shared_typed_writer_reuses_the_reader_exchange_for_a_note_and_revision() -> Result<()> {
     for visit in [NativeSubmitVisit::Writer, NativeSubmitVisit::MarkedWriter] {
-        check_installed_selected_first_page_using(None, false, false, Some(visit))?;
+        check_installed_selected_first_page_using(None, false, false, FollowUp::Submit(visit))?;
     }
     Ok(())
 }
@@ -2354,7 +2373,7 @@ fn check_installed_selected_first_page_using(
     timing: Option<FirstRecognitionTiming>,
     stock_append: bool,
     replace_deleted: bool,
-    native_submit: Option<NativeSubmitVisit>,
+    next: FollowUp,
 ) -> Result<()> {
     use crate::{
         conversation::{Ledger, Outcome, Record, Role, SelectedDomainProjection},
@@ -2367,6 +2386,7 @@ fn check_installed_selected_first_page_using(
     struct FirstQuestionOutput {
         writes: Rc<RefCell<Vec<String>>>,
         progress_events: Option<ProgressEvents>,
+        missed_subject: bool,
     }
 
     struct ReaderModel {
@@ -2606,7 +2626,13 @@ fn check_installed_selected_first_page_using(
                     } else {
                         "24 / 6"
                     };
-                    if self.follow_up {
+                    if self
+                        .first_question_output
+                        .as_ref()
+                        .is_some_and(|output| output.missed_subject)
+                    {
+                        marked_question_fixture("And this?")
+                    } else if self.follow_up {
                         reader_metadata_fixture(question, progress_events.is_some()).to_string()
                     } else {
                         routed_reader_fixture(question, progress_events.is_some())
@@ -2695,6 +2721,7 @@ fn check_installed_selected_first_page_using(
                         first_question_output: Some(FirstQuestionOutput {
                             writes: writes.clone(),
                             progress_events: None,
+                            missed_subject: false,
                         }),
                         parts: Vec::new(),
                     },
@@ -2849,6 +2876,7 @@ fn check_installed_selected_first_page_using(
                                     first_question_output: Some(FirstQuestionOutput {
                                         writes: writes.clone(),
                                         progress_events: None,
+                                        missed_subject: false,
                                     }),
                                     parts: Vec::new(),
                                 },
@@ -2926,6 +2954,11 @@ fn check_installed_selected_first_page_using(
         return Ok(());
     }
 
+    let missed_subject = matches!(next, FollowUp::MissedSubject);
+    let native_submit = match next {
+        FollowUp::Submit(visit) => Some(visit),
+        _ => None,
+    };
     let SharedReaderFixture {
         mut store,
         document,
@@ -2979,10 +3012,11 @@ fn check_installed_selected_first_page_using(
                 }
                 Rc::new(RefCell::new(events))
             });
+        let notice = (follow_up && missed_subject).then(|| Rc::new(RefCell::new(None)));
         let output = crate::workflow::FirstAnswerFixture {
             writes: visible.clone(),
             saved: Some(saved.clone()),
-            notice: None,
+            notice: notice.clone(),
             early_draft: matches!(native_submit, Some(NativeSubmitVisit::Current))
                 .then_some("double that"),
             depart_during_question: false,
@@ -3000,6 +3034,7 @@ fn check_installed_selected_first_page_using(
                 FirstQuestionOutput {
                     writes: visible.clone(),
                     progress_events: progress_events.clone(),
+                    missed_subject: notice.is_some(),
                 }
             }),
             parts: Vec::new(),
@@ -3070,7 +3105,7 @@ fn check_installed_selected_first_page_using(
             return Ok(());
         }
         result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
-        assert_eq!(calls.get(), 2);
+        assert_eq!(calls.get(), if notice.is_some() { 1 } else { 2 });
         if let Some(events) = progress_events {
             let events = events.borrow();
             let pending = events
@@ -3186,6 +3221,30 @@ fn check_installed_selected_first_page_using(
             assert_eq!(settlement.original_receipt, original.receipt_reference);
             assert_eq!(settlement.original_turn, intent.turn_revision);
             assert_eq!(user.exchange, answer.exchange);
+            if let Some(notice) = notice {
+                let previous = "About: arithmetic\nQ: 24 / 6\n\nA: 4\n";
+                let clarification = "I'm not sure what you meant. Could you rephrase that?";
+                let exchange = format!("Q: And this?\n\nA: {clarification}\n");
+                assert_eq!(visible.borrow().as_slice(), [exchange.as_str()]);
+                assert_eq!(
+                    saved.borrow().as_slice(),
+                    [format!("ReMarkableBuddies\n\n{exchange}{previous}")]
+                );
+                assert_eq!(user.text.as_deref(), Some("And this?"));
+                assert_eq!(answer.text.as_deref(), Some(clarification));
+                assert!(crate::conversation_feedback::is_opened_reply(answer));
+                return check_shared_clarification(
+                    &store,
+                    &scope,
+                    (&path, group_binding),
+                    notice
+                        .take()
+                        .context("reused clarification did not arm Submit")?,
+                    (user, answer),
+                    &records,
+                    previous,
+                );
+            }
             assert_eq!(user.text.as_deref(), Some("double that"));
             assert_eq!(answer.text.as_deref(), Some("About: arithmetic\n8"));
             assert_eq!(answer.outcome, Outcome::Completed);
@@ -4618,6 +4677,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 (saved, revision),
                 (user, reply),
                 &records,
+                "",
             )?;
             assert_eq!(correction_heads(&store)?, original_corrections);
         }
@@ -4635,9 +4695,10 @@ fn check_shared_clarification(
     store: &Arc<Store>,
     scope: &SelectionScope,
     (path, group_binding): (&Path, Binding),
-    (mut saved, revision): (crate::conversation::SourceObservation, Uuid),
+    (saved, revision): (crate::conversation::SourceObservation, Uuid),
     (original, notice): (&crate::conversation::Turn, &crate::conversation::Turn),
     records: &[crate::conversation::Record],
+    previous: &str,
 ) -> Result<()> {
     use crate::conversation::{
         selected_reviewed_save::{submit_native_after_writer, WriterDisplay},
@@ -4673,18 +4734,23 @@ fn check_shared_clarification(
     else {
         anyhow::bail!("selected notice lost the original conversation binding");
     };
-    // The Submit owner reads the same saved boundary through the editor.
-    saved.evidence_procedure = "installed-saved-draft-v1".into();
-    saved.order_revision = None;
+    assert_eq!(saved.evidence_procedure, "installed-saved-draft-v1");
+    assert_eq!(saved.order_revision, None);
     let message = notice.text.as_deref().context("missing selection notice")?;
     let body = match original.text.as_deref() {
         Some(text) => format!("Q: {text}\n\nA: {message}\n"),
         None => format!("A: {message}\n"),
     };
-    let (saved, reopened) = crate::workflow::SharedStockReader::check_shared_notice_return(
-        &reader, &binding, saved, &body, QUESTION,
+    let (returned, reopened) = crate::workflow::SharedStockReader::check_shared_notice_return(
+        &reader,
+        &binding,
+        saved.clone(),
+        &(body + previous),
+        QUESTION,
     )?;
     assert_eq!(reopened, revision);
+    // Exercise immediate Submit on the reused page and a fresh visit on the first page.
+    let saved = if previous.is_empty() { returned } else { saved };
     let exchange = Uuid::new_v4();
     let user = Turn {
         id: writer::stage(exchange, "composer-user"),
@@ -4725,7 +4791,12 @@ fn check_shared_clarification(
     assert!(submitted.user().correction_of.is_none());
     let request = submitted.context(&reader, &policy, &binding)?;
     assert_eq!(request.context.request(), submitted.user());
-    if original.text.is_some() {
+    if !previous.is_empty() {
+        let history = request.context.history();
+        assert_eq!(history.last(), Some(original));
+        assert!(!history.contains(notice));
+        assert!(request.context.handwritten.contains(&original.id));
+    } else if original.text.is_some() {
         assert_eq!(request.context.history(), std::slice::from_ref(original));
         assert_eq!(request.context.handwritten, BTreeSet::from([original.id]));
     } else {
@@ -4762,7 +4833,15 @@ fn check_shared_clarification(
             _ => None,
         })
         .collect();
-    assert_eq!(turns, [original, notice, submitted.user()]);
+    let mut expected = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Turn(turn) => Some(turn),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    expected.push(submitted.user());
+    assert_eq!(turns, expected);
     Ok(())
 }
 

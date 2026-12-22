@@ -1344,7 +1344,9 @@ impl ResidentSourceOwner {
                 revision,
             }) => {
                 ensure!(
-                    observation.document == *document
+                    observation.evidence_procedure
+                        == crate::conversation::INSTALLED_SUBMITTED_READBACK
+                        && observation.document == *document
                         && observation.page == *page
                         && !observation.visit.is_empty()
                         && observation
@@ -1354,6 +1356,12 @@ impl ResidentSourceOwner {
                     "Reader notice save differs from its render visit"
                 );
                 if let Some(scene) = baseline {
+                    // The watcher verified the notice and preserved the input
+                    // line. Arm the same draft boundary as a later visit.
+                    let mut observation = observation;
+                    observation.evidence_procedure =
+                        crate::conversation::selected_reviewed_save::INSTALLED_SAVED_DRAFT.into();
+                    observation.order_revision = None;
                     reader.remember_shared_input(
                         &observation,
                         save.binding_revision,
@@ -3975,12 +3983,13 @@ impl ResidentSourceOwner {
             exact(&observed, &target)?;
             (output, Some(staged.typed), Some(tail))
         } else if let Some(prepared) = reused.take() {
-            ensure!(
-                staged_question.is_some(),
-                "Expected a handwritten question before the reused answer"
-            );
+            let insertion = match text {
+                ResidentOutputText::ReaderQuestion { .. } => None,
+                ResidentOutputText::Plain(notice) if !notice.is_empty() => Some(notice),
+                _ => anyhow::bail!("Expected a handwritten question or clarification"),
+            };
             reuse_claim = Some(prepared.admission);
-            (prepared.output, None, None)
+            (prepared.output, None, insertion)
         } else {
             let Some(output) =
                 backend.prepare_selected_first_answer(&runtime, &target, receipt, text)?
@@ -4009,7 +4018,14 @@ impl ResidentSourceOwner {
                         .verify_prewrite()
                         .map_err(|_| super::resident_output::ReaderTextUnavailable)?;
                 }
-                pending = Some(start(admission)?);
+                let save = start(admission)?;
+                if reuse_claim.is_some() && previous.is_none() && tail.is_some() {
+                    ensure!(
+                        matches!(save, Some(SelectedSave::Notice { .. })),
+                        "Unstaged shared text requires a saved Reader notice"
+                    );
+                }
+                pending = Some(save);
             }
             Ok(())
         };
@@ -6448,7 +6464,14 @@ pub(crate) mod tests {
                             owner.progress_idle(workflow.service_health.as_mut().unwrap())?;
                             assert!(owner.editor.selected_input_fixture().is_some());
                         } else if notice.is_some() || blank.is_some() {
-                            saved.replace(fixture.writes.borrow().clone());
+                            if let Some(previous) = previous.as_deref() {
+                                saved.replace(vec![shared_source_submission::scene_with_exchange(
+                                    previous,
+                                    &fixture.writes.borrow().concat(),
+                                )]);
+                            } else {
+                                saved.replace(fixture.writes.borrow().clone());
+                            }
                             assert_eq!(owner.shared_heading_pending(), blank.is_some());
                             assert!(owner.editor.notice_fixture().is_none());
                             // OwnedSession models the save, but has no live editor.
@@ -7404,7 +7427,9 @@ pub(crate) mod tests {
             expected: &str,
             shared_answer: bool,
         ) -> Result<Option<(crate::workflow::resident_output::ReaderReplySave, bool)>> {
-            ensure!(shared_answer, "Expected a shared reused answer");
+            if !shared_answer {
+                return self.0.observe_released(expected, false);
+            }
             self.0
                 .observe_released(expected, true)?
                 .map(|(reply, here)| reply.on_reused_page(&self.1).map(|saved| (saved, here)))
@@ -7533,12 +7558,12 @@ pub(crate) mod tests {
                         session: runtime_session(runtime),
                         document: binding.observed_document,
                         page: binding.observed_page,
-                        evidence_procedure: if fixture.early_draft.is_some()
-                            || self.selected_native_fixture
+                        evidence_procedure: if fixture.notice.is_some()
+                            || matches!(text, ResidentOutputText::Plain(""))
                         {
-                            crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK
-                        } else if matches!(text, ResidentOutputText::Plain("")) {
                             crate::conversation::INSTALLED_SUBMITTED_READBACK
+                        } else if fixture.early_draft.is_some() || self.selected_native_fixture {
+                            crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK
                         } else {
                             "installed-quiet-fresh-scene-exact-readback-v1"
                         },

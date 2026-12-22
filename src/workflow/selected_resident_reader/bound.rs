@@ -253,11 +253,10 @@ impl Opened {
         // The last completed reply still owns the saved input boundary here.
         // Publishing the new capture will advance the conversation root.
         let reused = match &intent {
-            Intent::Reader(reading)
+            Intent::Reader(_)
                 if !self.first
                     && !self.context_only
-                    && self.binding.binding_actor() == reader.writer_store().actor_id
-                    && matches!(reading.analysis, BoundAnalysis::Answer { .. }) =>
+                    && self.binding.binding_actor() == reader.writer_store().actor_id =>
             {
                 let mut backend = self
                     .backend
