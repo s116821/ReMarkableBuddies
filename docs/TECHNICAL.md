@@ -101,7 +101,7 @@ Reads `/etc/hwrevision` to determine:
 ### Touch Detection
 
 - Monitors `/dev/input/event2` (RM2) or `/dev/input/event3` (RMPP)
-- 68x68 pixel trigger zones in corners
+- Hold one finger in the selected corner for two seconds, then lift. The target extends 88 units along each edge of the 768 × 1024 virtual screen. Small movements within it are fine.
 - Default: Lower-right (LR)
 
 ### Virtual Keyboard

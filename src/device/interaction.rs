@@ -406,12 +406,16 @@ mod tests {
         let inside = Contact {
             slot: 0,
             tracking: 1,
-            x: 704,
-            y: 970,
+            x: 684,
+            y: 940,
         };
         // Both coordinate changes are smaller than the stationary jitter allowance.
-        let outside = Contact { x: 700, ..inside };
-        let inside_jitter = Contact { x: 702, ..inside };
+        let outside = Contact { x: 680, ..inside };
+        let inside_jitter = Contact {
+            x: 681,
+            y: 937,
+            ..inside
+        };
 
         assert!(reducer.frame(&[inside], ms(0)).is_empty());
         assert_eq!(

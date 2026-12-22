@@ -46,11 +46,12 @@ pub enum TriggerCorner {
 
 impl TriggerCorner {
     pub(crate) fn contains(&self, x: i32, y: i32) -> bool {
+        const SIDE: i32 = 88;
         match self {
-            Self::UpperRight => x > 768 - 68 && y < 68,
-            Self::UpperLeft => x < 68 && y < 68,
-            Self::LowerRight => x > 768 - 68 && y > 1024 - 68,
-            Self::LowerLeft => x < 68 && y > 1024 - 68,
+            Self::UpperRight => x > 768 - SIDE && y < SIDE,
+            Self::UpperLeft => x < SIDE && y < SIDE,
+            Self::LowerRight => x > 768 - SIDE && y > 1024 - SIDE,
+            Self::LowerLeft => x < SIDE && y > 1024 - SIDE,
         }
     }
     pub fn from_string(s: &str) -> Result<Self> {
