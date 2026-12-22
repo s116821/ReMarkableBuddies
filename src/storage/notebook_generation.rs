@@ -95,6 +95,22 @@ pub(super) fn stage_compound_feature(root: &Path, actor: Uuid, generation: Uuid)
 
 pub(crate) fn capabilities(paths: &StorePaths, actor: Uuid, generation: Uuid) -> serde_json::Value {
     let root = paths.data.join("generations").join(generation.to_string());
+    capabilities_for_features(
+        paths,
+        actor,
+        generation,
+        root.join(feedback_generation::MARKER).exists(),
+        root.join("selection-feature.json").exists(),
+    )
+}
+
+pub(super) fn capabilities_for_features(
+    paths: &StorePaths,
+    actor: Uuid,
+    generation: Uuid,
+    feedback: bool,
+    selected: bool,
+) -> serde_json::Value {
     let mut namespaces = vec![
         "conversation",
         "source",
@@ -102,7 +118,7 @@ pub(crate) fn capabilities(paths: &StorePaths, actor: Uuid, generation: Uuid) ->
         "subject-memory",
         "handwriting",
     ];
-    if root.join(feedback_generation::MARKER).exists() {
+    if feedback {
         namespaces.push("unassociated-feedback");
     }
     let mut result = serde_json::json!({
@@ -114,10 +130,10 @@ pub(crate) fn capabilities(paths: &StorePaths, actor: Uuid, generation: Uuid) ->
         "maintenance": "stop-confirm-lock-stage-commit-release-restart",
         "namespaces": namespaces, "sync": "unsupported-notebook-generation"
     });
-    if root.join(feedback_generation::MARKER).exists() {
+    if feedback {
         result["unassociated_feedback_feature"] = serde_json::json!("actor-generation-bound-v1");
     }
-    if root.join("selection-feature.json").exists() {
+    if selected {
         result["retained_selected_feature"] = serde_json::json!("actor-generation-bound-v1");
     }
     result

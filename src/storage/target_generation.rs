@@ -3,8 +3,8 @@ use super::*;
 use std::sync::{atomic::Ordering, LazyLock};
 pub(crate) const VERSION: u32 = 6;
 pub(crate) const MARKER: &str = "source-target-feature.json";
-const PREPARATION: &str = "source-target-preparation.json";
-const CONTRACT: &str = include_str!("contract-v5.json");
+pub(super) const PREPARATION: &str = "source-target-preparation.json";
+pub(super) const CONTRACT: &str = include_str!("contract-v5.json");
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum BaseKind {
@@ -78,6 +78,19 @@ struct Preparation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restore_sha256: Option<String>,
 }
+impl Preparation {
+    fn validate(&self) -> Result<()> {
+        self.feature.validate()?;
+        ensure!(
+            self.restore_sha256
+                .as_ref()
+                .is_none_or(|sha| valid_digest(sha) && *sha == self.feature.source_sha256),
+            "invalid target restore original reference"
+        );
+        Ok(())
+    }
+}
+
 fn data(root: &Path) -> Result<&Path> {
     root.parent()
         .and_then(Path::parent)
@@ -95,14 +108,7 @@ fn read_preparation_with_budget(
         return Ok(None);
     }
     let original: Preparation = files::json_with_budget(path, MAX_RECORD as u64, budget)?;
-    original.feature.validate()?;
-    ensure!(
-        original
-            .restore_sha256
-            .as_ref()
-            .is_none_or(|sha| valid_digest(sha) && *sha == original.feature.source_sha256),
-        "invalid target restore original reference"
-    );
+    original.validate()?;
     Ok(Some(original))
 }
 /// New originals belong to their generation. An older global receipt can only
@@ -120,8 +126,16 @@ fn preparation_with_budget(
         .context("target generation name absent")?
         .parse()?;
     let local = read_preparation_with_budget(&root.join(PREPARATION), budget.as_deref_mut())?;
-    let global = read_preparation_with_budget(&data(root)?.join(PREPARATION), budget)?
-        .filter(|original| original.feature.generation == generation);
+    let global = read_preparation_with_budget(&data(root)?.join(PREPARATION), budget)?;
+    match_preparation(generation, local, global)
+}
+
+fn match_preparation(
+    generation: Uuid,
+    local: Option<Preparation>,
+    global: Option<Preparation>,
+) -> Result<Option<Preparation>> {
+    let global = global.filter(|original| original.feature.generation == generation);
     if let Some(local) = &local {
         ensure!(
             local.feature.generation == generation,
@@ -216,15 +230,68 @@ fn capabilities_with_budget(
 ) -> Result<serde_json::Value> {
     let root = paths.data.join("generations").join(generation.to_string());
     let value = feature_with_budget(&root, budget)?;
-    let mut result = match value.base_kind {
+    let inherited = match value.base_kind {
         BaseKind::OrdinaryNotebook => notebook_generation::capabilities(paths, actor, generation),
         BaseKind::CompoundSelected => compound_generation::capabilities(paths, actor, generation),
     };
+    Ok(target_capabilities(inherited, value.base_kind))
+}
+
+fn target_capabilities(mut result: serde_json::Value, base_kind: BaseKind) -> serde_json::Value {
     result["contract_version"] = serde_json::json!(5);
     result["schema_file"] = serde_json::json!("contract-v5.json");
     result["store_versions"] = serde_json::json!([1, 2, 3, 4, 5, 6]);
-    result["source_target_feature"] = serde_json::json!({"procedure":"same-generation-original-preparation-v1","base_kind":value.base_kind});
-    Ok(result)
+    result["source_target_feature"] = serde_json::json!({"procedure":"same-generation-original-preparation-v1","base_kind":base_kind});
+    result
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ordinary_inspection_capabilities(
+    paths: &StorePaths,
+    actor: Uuid,
+    generation: Uuid,
+    feedback: bool,
+    selected: bool,
+) -> serde_json::Value {
+    target_capabilities(
+        notebook_generation::capabilities_for_features(
+            paths, actor, generation, feedback, selected,
+        ),
+        BaseKind::OrdinaryNotebook,
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn validate_ordinary_inspection(
+    marker: &[u8],
+    local: Option<&[u8]>,
+    global: Option<&[u8]>,
+    actor: Uuid,
+    generation: Uuid,
+) -> Result<u32> {
+    let feature: Feature = serde_json::from_slice(marker)?;
+    feature.validate()?;
+    let decode = |bytes: &[u8]| -> Result<Preparation> {
+        let original: Preparation = serde_json::from_slice(bytes)?;
+        original.validate()?;
+        Ok(original)
+    };
+    let original = match_preparation(
+        generation,
+        local.map(decode).transpose()?,
+        global.map(decode).transpose()?,
+    )?
+    .context("target original preparation absent")?;
+    ensure!(
+        feature.actor == actor
+            && feature.generation == generation
+            && feature.base_kind == BaseKind::OrdinaryNotebook
+            && original.complete
+            && original.restore_sha256.is_none()
+            && original.feature == feature,
+        "unsupported ordinary target preparation"
+    );
+    Ok(feature.source_family)
 }
 pub(super) fn validate_ready_root_with_budget(
     root: &Path,

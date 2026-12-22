@@ -127,6 +127,76 @@ mod linux_controls {
         assert_eq!(serde_json::to_value(old).unwrap()["status"], "unsupported");
     }
     #[test]
+    fn source_target_accounting_requires_a_complete_ordinary_preparation() {
+        use crate::conversation::{target_source, Ledger};
+        use std::sync::Arc;
+
+        for upgrade in [false, true] {
+            let f = Fixture::new();
+            if upgrade {
+                let store = Store::open(f.paths()).unwrap();
+                store
+                    .set_sync_mode(
+                        &store.sync_mode_snapshot().unwrap().token,
+                        Uuid::new_v4(),
+                        storage::sync::mode::SyncModeChoice::LocalOnly,
+                    )
+                    .unwrap();
+                drop(store);
+                drop(Store::prepare_notebook(f.paths()).unwrap());
+            }
+            let config = crate::config::Config {
+                paths: f.paths(),
+                ..Default::default()
+            };
+            let store = Store::open_source_target_startup(&config).unwrap();
+            let ledger = Ledger::new(Arc::new(store));
+            target_source::tests::populate(&ledger);
+            drop(ledger);
+
+            let before = f.snapshot();
+            let report = f.report();
+            assert_eq!(f.snapshot(), before);
+            assert_eq!(report["status"], "complete", "{report}");
+            assert_eq!(report["current_generation_format"], 6);
+            let bytes: usize = before
+                .iter()
+                .filter(|(p, _)| {
+                    p.starts_with(&config.paths.data) || p.starts_with(&config.paths.cache)
+                })
+                .map(|(_, contents)| contents.len())
+                .sum();
+            assert_eq!(report["complete_apparent_bytes"], bytes.to_string());
+            for domain in ["conversation", "source"] {
+                let count = &report["observed_domains"][domain]["observed_record_files"];
+                assert!(count.as_str().unwrap().parse::<u64>().unwrap() > 0);
+            }
+
+            let path = f.generation().join("source-target-preparation.json");
+            if upgrade {
+                // The old notebook keeps its own preparation after CURRENT moves.
+                let next = Uuid::new_v4();
+                Store::create_generation(&config.paths.data, next).unwrap();
+                storage::files::atomic_json(&config.paths.data.join("CURRENT"), &next).unwrap();
+                drop(Store::open(f.paths()).unwrap());
+                let retained = f.report();
+                assert_eq!(retained["status"], "complete", "{retained}");
+                assert_eq!(
+                    retained["retained_generation_formats"],
+                    serde_json::json!([6])
+                );
+            }
+            let mut original: Value = serde_json::from_slice(&before[&path]).unwrap();
+            original["complete"] = false.into();
+            storage::files::atomic_json(&path, &original).unwrap();
+            let interrupted = f.snapshot();
+            let report = f.report();
+            assert_ne!(report["status"], "complete");
+            assert!(report["complete_apparent_bytes"].is_null());
+            assert_eq!(f.snapshot(), interrupted);
+        }
+    }
+    #[test]
     fn isolated_checkpoint_inventory_is_bounded_and_does_not_follow_links() {
         let f = Fixture::new();
         let store = Store::open(f.paths()).unwrap();
