@@ -2763,6 +2763,11 @@ impl crate::LLMEngine for PageFirstModel {
                     1,
                     "interpret the retained original"
                 );
+                // On a repeat hold the provider can return the same complete
+                // transcription it would give Reader alone.
+                if !self.fresh_page && self.reader_proposal.is_none() {
+                    return Ok(reading.to_string());
+                }
                 return Ok(serde_json::json!({"intent":"reader","reading":reading}).to_string());
             }
             assert_eq!(

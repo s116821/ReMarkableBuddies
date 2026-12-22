@@ -230,7 +230,7 @@ impl<M: LLMEngine> Orchestrator<M> {
             );
         }
         ensure!(reply.len() <= 8192, "Source intent result exceeds bound");
-        let (intent, guidance) = parse_source_submission(&reply)?;
+        let (intent, guidance) = parse_source_submission(&reply, interpret_reader)?;
         if interpret_reader && matches!(intent, SourceIntent::Reader { .. }) {
             progress(&mut self.workflow)?;
         } else {

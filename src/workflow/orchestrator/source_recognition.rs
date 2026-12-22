@@ -216,30 +216,17 @@ impl SourceIntent {
 
 pub(in crate::workflow) fn parse_source_submission(
     reply: &str,
+    interpret_reader: bool,
 ) -> Result<(SourceIntent, Option<String>)> {
-    parse_labeled_submission(source_json(reply)?)
-}
-
-fn source_json(reply: &str) -> Result<serde_json::Value> {
-    crate::config::inspection::strict_json(reply.as_bytes())
-        .map_err(|_| anyhow::anyhow!("Source intent result unreadable"))
-}
-
-pub(super) fn parse_stock_submission(reply: &str) -> Result<(SourceIntent, Option<String>)> {
-    let response = source_json(reply)?;
-    if response["status"] == "complete" {
+    let mut response = crate::config::inspection::strict_json(reply.as_bytes())
+        .map_err(|_| anyhow::anyhow!("Source intent result unreadable"))?;
+    if interpret_reader && response["status"] == "complete" {
         // The model can return the Reader-only object even with Writer enabled.
         // Decode before removing guidance so mixed instructions fail closed.
         let reading = deserialize_reader_reading(&response)
             .map_err(|_| anyhow::anyhow!("Reader interpretation metadata unreadable"))?;
         return Ok((SourceIntent::Reader { reading }, None));
     }
-    parse_labeled_submission(response)
-}
-
-fn parse_labeled_submission(
-    mut response: serde_json::Value,
-) -> Result<(SourceIntent, Option<String>)> {
     let guidance = response
         .as_object_mut()
         .and_then(|object| object.remove("guidance"));
@@ -318,7 +305,7 @@ fn optional_guidance_never_selects_a_route_and_requires_clear_ink() {
     });
     for intent in ["reader", "unresolved"] {
         let response = serde_json::json!({"intent":intent,"guidance":mark});
-        let (_, guidance) = parse_source_submission(&response.to_string()).unwrap();
+        let (_, guidance) = parse_source_submission(&response.to_string(), false).unwrap();
         assert!(guidance.is_none());
     }
     for guide in [
@@ -329,7 +316,7 @@ fn optional_guidance_never_selects_a_route_and_requires_clear_ink() {
         let response = serde_json::json!({
             "intent":"writer-current-page","request":"Make a note.","guidance":guide
         });
-        let (intent, guidance) = parse_source_submission(&response.to_string()).unwrap();
+        let (intent, guidance) = parse_source_submission(&response.to_string(), false).unwrap();
         assert!(matches!(intent, SourceIntent::WriterCurrentPage { .. }));
         assert!(guidance.is_none());
     }
@@ -465,7 +452,7 @@ fn live_writer_guidance_recognition() -> Result<()> {
                 }
             })?;
         ensure!(reply.len() <= 8192, "source intent exceeds request bound");
-        let (intent, guidance) = parse_source_submission(&reply)?;
+        let (intent, guidance) = parse_source_submission(&reply, false)?;
         let exact_route = matches!(intent, SourceIntent::WriterCurrentPage { request } if request == "Make a note from this page.");
         let exact_guidance = guidance.as_deref() == expected;
         println!(

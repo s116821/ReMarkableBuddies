@@ -3691,6 +3691,7 @@ LastOpen=@ByteArray({document})
         let bare = metadata.to_string();
         let labeled = serde_json::json!({"intent":"reader","reading":metadata}).to_string();
         let marked = parse_stock_reader_metadata(&bare)?;
+        assert!(super::super::source_recognition::parse_source_submission(&bare, false).is_err());
         for reply in [&bare, &labeled] {
             let submission::Routed::Reader(decoded) = submission::parse(reply)? else {
                 anyhow::bail!("a complete reading selected Writer");
