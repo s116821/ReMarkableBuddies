@@ -220,7 +220,8 @@ pub(in crate::workflow) fn parse_source_submission(
 ) -> Result<(SourceIntent, Option<String>)> {
     let mut response = crate::config::inspection::strict_json(reply.as_bytes())
         .map_err(|_| anyhow::anyhow!("Source intent result unreadable"))?;
-    if interpret_reader && response["status"] == "complete" {
+    let status = response["status"].as_str();
+    if interpret_reader && matches!(status, Some("complete" | "marked-only")) {
         // The model can return the Reader-only object even with Writer enabled.
         // Decode before removing guidance so mixed instructions fail closed.
         let reading = deserialize_reader_reading(&response)

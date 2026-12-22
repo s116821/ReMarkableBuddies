@@ -1778,15 +1778,14 @@ fn mark_for(records: &[crate::conversation::Record], user: Uuid) -> Result<serde
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-fn marked_question_fixture(question: &str) -> String {
-    json!({"intent":"reader","reading":{
+fn marked_question_reading(question: &str) -> serde_json::Value {
+    json!({
         "status":"marked-only",
         "question":question,
         "question_box":[12,24,48,16],
         "handwritten_question_mark":"present",
         "request_web":{"version":1,"intent":"no-restriction"}
-    }})
-    .to_string()
+    })
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -1851,7 +1850,8 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
                 assert!(history.next().is_none());
                 Ok(())
             })?;
-            Ok(marked_question_fixture(self.question))
+            let reading = marked_question_reading(self.question);
+            Ok(json!({"intent":"reader","reading":reading}).to_string())
         }
     }
 
@@ -2631,7 +2631,7 @@ fn check_installed_selected_first_page_using(
                         .as_ref()
                         .is_some_and(|output| output.missed_subject)
                     {
-                        marked_question_fixture("And this?")
+                        marked_question_reading("And this?").to_string()
                     } else if self.follow_up {
                         reader_metadata_fixture(question, progress_events.is_some()).to_string()
                     } else {
