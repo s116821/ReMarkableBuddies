@@ -561,7 +561,7 @@ impl Opened {
         })?;
         ensure!(submitted.get(), "selected recognition was not submitted");
         ensure!(reply.len() <= 8192, "selected source intent exceeds bound");
-        match parse_source_submission(&reply)? {
+        match parse_source_submission(&reply, true)? {
             (SourceIntent::WriterCurrentPage { request }, guidance) => {
                 ensure!(
                     !self.context_only,

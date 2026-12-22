@@ -26,24 +26,25 @@ mod selected_note_save;
 mod typed_note;
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-fn routed_reader_fixture(question: &str, marked: bool) -> String {
+fn reader_metadata_fixture(question: &str, marked: bool) -> serde_json::Value {
     json!({
-        "intent": "reader",
-        "reading": {
-            "status": "complete",
-            "question": question,
-            "question_box": [10,10,60,30],
-            "handwritten_question_mark": if marked { "present" } else { "absent" },
-            "selection_center": [153,204],
-            "target": {
-                "subject": "arithmetic",
-                "geometry": {"components": [[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},
-                "understanding": {"status": "interpreted"}
-            },
-            "request_web": {"version":1,"intent":"no-restriction"}
-        }
+        "status": "complete",
+        "question": question,
+        "question_box": [10,10,60,30],
+        "handwritten_question_mark": if marked { "present" } else { "absent" },
+        "selection_center": [153,204],
+        "target": {
+            "subject": "arithmetic",
+            "geometry": {"components": [[[100000,100000],[300000,100000],[300000,300000],[100000,300000]]]},
+            "understanding": {"status": "interpreted"}
+        },
+        "request_web": {"version":1,"intent":"no-restriction"}
     })
-    .to_string()
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+fn routed_reader_fixture(question: &str, marked: bool) -> String {
+    json!({"intent":"reader","reading":reader_metadata_fixture(question, marked)}).to_string()
 }
 
 struct Model<'a> {
@@ -2605,7 +2606,11 @@ fn check_installed_selected_first_page_using(
                     } else {
                         "24 / 6"
                     };
-                    routed_reader_fixture(question, progress_events.is_some())
+                    if self.follow_up {
+                        reader_metadata_fixture(question, progress_events.is_some()).to_string()
+                    } else {
+                        routed_reader_fixture(question, progress_events.is_some())
+                    }
                 }
                 1 => answer.to_owned(),
                 _ => panic!("multiple model submissions"),
