@@ -628,19 +628,20 @@ impl Opened {
         let token = self.binding.selection();
         let [catalog, preference] = policy.gates();
         let mut reads = policy.reads(ReaderPhase::Result)?;
+        let owner = workflow
+            .resident_source
+            .as_mut()
+            .context("selected source owner absent")?;
+        let health = workflow
+            .service_health
+            .as_mut()
+            .context("selected service health absent")?;
+        owner.resume_after_recognition(health, policy.deadline())?;
         SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
             policy.verify_locked(store, reader, token, &mut reads)?;
             if request.is_some() {
-                self.check_target(workflow, policy.deadline())?;
+                owner.confirm_selected_neighbor(health, &self.target, policy.deadline())?;
             } else {
-                let owner = workflow
-                    .resident_source
-                    .as_mut()
-                    .context("selected source owner absent")?;
-                let health = workflow
-                    .service_health
-                    .as_mut()
-                    .context("selected service health absent")?;
                 owner.continue_selected_reader_capture(health, &self.target, policy.deadline())?;
             }
             policy.require_result_time()?;

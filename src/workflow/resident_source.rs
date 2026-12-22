@@ -2791,10 +2791,33 @@ impl ResidentSourceOwner {
         expected: &ReaderFacts,
         end: Instant,
     ) -> Result<()> {
-        if self.reconnect {
-            self.reconnect_for_observation(health, end)?;
-        }
         super::resident_output::exact(&self.output_observe(health, end)?, expected)
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    fn selected_departure(&self, error: &anyhow::Error) -> bool {
+        self.selected_foreground_interrupted()
+            && (error.is::<ForegroundInterrupted>()
+                || error
+                    .downcast_ref::<RequestFailure>()
+                    .is_some_and(|failure| failure.kind == FailureKind::Canceled))
+    }
+
+    #[cfg(feature = "installed-resident-output")]
+    pub(super) fn resume_after_recognition(
+        &mut self,
+        health: &mut ServiceHealth,
+        end: Instant,
+    ) -> Result<()> {
+        // A progress label retires its peer. Reconnect outside the store locks.
+        // A departure still lets Reader keep the question without foreground output.
+        if !self.reconnect || self.selected_foreground_interrupted() {
+            return Ok(());
+        }
+        match self.reconnect_for_observation(health, end) {
+            Err(error) if self.selected_departure(&error) => Ok(()),
+            result => result,
+        }
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -2808,14 +2831,7 @@ impl ResidentSourceOwner {
         if self.selected_foreground_interrupted() {
             return Ok(());
         }
-        // The progress label retires its peer. Treat movement during reconnect
-        // just like movement during Observe: keep the captured question.
-        let observation = if self.reconnect {
-            self.reconnect_for_observation(health, end)
-                .and_then(|()| self.output_observation(health, end, None))
-        } else {
-            self.output_observation(health, end, None)
-        };
+        let observation = self.output_observation(health, end, None);
         admitted_progress(end, || self.captured_progress(health))?;
         match observation {
             Ok(Reply::Observed(observed))
@@ -2848,15 +2864,7 @@ impl ResidentSourceOwner {
                 self.foreground_interrupted = true;
                 Ok(())
             }
-            Err(error)
-                if self.selected_foreground_interrupted()
-                    && (error.is::<ForegroundInterrupted>()
-                        || error
-                            .downcast_ref::<RequestFailure>()
-                            .is_some_and(|failure| failure.kind == FailureKind::Canceled)) =>
-            {
-                Ok(())
-            }
+            Err(error) if self.selected_departure(&error) => Ok(()),
             Ok(reply) => anyhow::bail!("resident output observation refused: {reply:?}"),
             Err(error) => Err(error),
         }
