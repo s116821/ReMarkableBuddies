@@ -853,6 +853,30 @@ mod tests {
             format!("[General]\nLastOpen=@ByteArray({DOC})\n"),
         )
         .unwrap();
+        // Stock USB import assigned a page and revision to an unopened notebook
+        // while LastOpen still named the PDF. Its marker parses but cannot take
+        // the place of a visit to the selected document.
+        let notebook = "00000000-0000-0000-0000-000000000004";
+        let circle = "00000000-0000-0000-0000-000000000005";
+        let square = "00000000-0000-0000-0000-000000000006";
+        let ink_meta = root.join(format!("{notebook}.metadata"));
+        let ink_table = root.join(format!("{notebook}.content"));
+        let unopened = json!({"type":"DocumentType", "lastOpened":"0", "lastOpenedPage":0});
+        let ink = json!({"fileType":"notebook", "formatVersion":2, "cPages":{
+            "lastOpened":{"value":circle, "timestamp":"1:1"},
+            "pages":[
+                {"id":circle, "idx":{"value":"ba"}},
+                {"id":square, "idx":{"value":"bb"}}
+            ]
+        }});
+        fs::write(&ink_meta, unopened.to_string()).unwrap();
+        fs::write(&ink_table, ink.to_string()).unwrap();
+        let imported = navigation_metadata(notebook.into(), "5:6".into(), &unopened, &ink).unwrap();
+        assert!(imported.index_matches);
+        assert_eq!(imported.owner.page, circle);
+        assert_eq!(imported.owner.visit, "1:1");
+        assert!(latest(&documents(&root).unwrap()).is_err());
+
         fs::write(&metadata, meta.to_string()).unwrap();
         fs::write(&contents, pdf.to_string()).unwrap();
 
@@ -878,7 +902,7 @@ mod tests {
         assert_eq!(navigation.owner, owner);
         assert!(navigation.index_matches);
 
-        for path in [settings, metadata, contents] {
+        for path in [settings, metadata, contents, ink_meta, ink_table] {
             fs::remove_file(path).unwrap();
         }
         fs::remove_dir(root).unwrap();
