@@ -830,6 +830,60 @@ mod tests {
         assert!(latest(&[("../escape".into(), meta.clone())]).is_err());
         assert_eq!(latest(&[(DOC.into(), meta)]).unwrap(), (DOC.into(), 0));
     }
+
+    #[test]
+    fn rm1_pdf_overview_does_not_establish_a_current_page() {
+        // On RM1, Page overview retained the same LastOpen and index as page one.
+        // The format-1 table identifies both pages but records no current visit.
+        let root = std::env::temp_dir().join(format!("buddy-rm1-pdf-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let settings = root.join("xochitl.conf");
+        let metadata = root.join(format!("{DOC}.metadata"));
+        let contents = root.join(format!("{DOC}.content"));
+        let second = "00000000-0000-0000-0000-000000000003";
+        let meta = json!({"type":"DocumentType", "lastOpened":"123", "lastOpenedPage":0});
+        let pdf = json!({
+            "fileType": "pdf", "formatVersion": 1,
+            "orientation": "portrait", "customZoomOrientation": "portrait", "zoomMode": "bestFit",
+            "pageCount": 2, "originalPageCount": 2,
+            "pages": [PAGE, second], "redirectionPageMap": [0, 1]
+        });
+        fs::write(
+            &settings,
+            format!("[General]\nLastOpen=@ByteArray({DOC})\n"),
+        )
+        .unwrap();
+        fs::write(&metadata, meta.to_string()).unwrap();
+        fs::write(&contents, pdf.to_string()).unwrap();
+
+        assert_eq!(last_open(&settings).unwrap().as_deref(), Some(DOC));
+        assert_eq!(latest(&documents(&root).unwrap()).unwrap(), (DOC.into(), 0));
+        assert!(observed_owner(&root, &settings, "5:6".into()).is_err());
+        assert!(observed_navigation(&root, &settings, "5:6".into()).is_err());
+
+        // Control: the same document and index can resolve a recorded visit.
+        let visited = json!({"fileType": "pdf", "cPages": {
+            "lastOpened": {"value": PAGE, "timestamp": "1:4"},
+            "original": {"value": 2},
+            "pages": [
+                {"id": PAGE, "idx": {"value": "a"}, "redir": {"value": 0}},
+                {"id": second, "idx": {"value": "b"}, "redir": {"value": 1}}
+            ]
+        }});
+        fs::write(&contents, visited.to_string()).unwrap();
+        let owner = observed_owner(&root, &settings, "5:6".into()).unwrap();
+        let navigation = observed_navigation(&root, &settings, "5:6".into()).unwrap();
+        assert_eq!(owner.page, PAGE);
+        assert_eq!(owner.visit, "1:4");
+        assert_eq!(navigation.owner, owner);
+        assert!(navigation.index_matches);
+
+        for path in [settings, metadata, contents] {
+            fs::remove_file(path).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
     #[test]
     fn last_opened_index_and_revision_must_agree_with_ordered_page_identity() {
         let mut content = json!({"cPages":{"lastOpened":{"value":PAGE,"timestamp":"1:4"},"pages":[{"id":PAGE,"idx":{"value":"ba"}}]}});
