@@ -501,6 +501,23 @@ impl<M: LLMEngine> Orchestrator<M> {
                 log::warn!("Buddy failure reply remains in conversation history: {result:?}");
             }
         }
+        // The first evidence of a page change can arrive during the guarded
+        // render above, before the first key. Never repeat a started edit.
+        if reader
+            && !canceled
+            && !self.workflow.runtime_failed()
+            && existing.unwrap_or(&fallback).reason == AttemptReason::ProviderFailure
+        {
+            if let (Some(owner), Some(question)) = (self.workflow.resident_source.as_mut(), request)
+            {
+                owner.keep_reader_notice(
+                    generation,
+                    feedback.historical.applied_root_revision,
+                    question,
+                    message,
+                );
+            }
+        }
         Ok(())
     }
 }

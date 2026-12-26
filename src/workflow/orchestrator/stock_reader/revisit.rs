@@ -6,6 +6,58 @@ use remarkable_open_sdk::native_adapter::{Reply, RuntimeIdentity, TextInsertion}
 mod shared;
 pub(in crate::workflow) use shared::{shared, SharedReturn};
 
+// The failed turn is already durable. Only the live service that observed the
+// exact question save can offer its notice. Never rebuild it from history.
+pub(in crate::workflow) type Notices = std::collections::HashMap<Uuid, Notice>;
+
+pub(in crate::workflow) struct Notice {
+    pub generation: Uuid,
+    pub root: Uuid,
+    pub binding: Uuid,
+    pub scene: String,
+    pub question: String,
+    pub message: &'static str,
+}
+
+impl Notice {
+    fn take(
+        notices: &mut Notices,
+        binding: &HistoricalPageAssociation,
+        scene: &str,
+    ) -> Option<Self> {
+        notices
+            .remove(&binding.receipt().conversation)
+            .filter(|notice| {
+                notice.root == binding.root_revision()
+                    && notice.binding == binding.binding_revision()
+                    && notice.scene == scene
+            })
+    }
+
+    fn insert(
+        self,
+        ledger: &Ledger,
+        binding: &HistoricalPageAssociation,
+        insert: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<Reply>,
+    ) -> Result<ReaderReadback> {
+        let receipt = binding.receipt();
+        let id = Ledger::binding_id(receipt.observed_document, receipt.observed_page);
+        let result = insert(&mut || {
+            ledger.store().with_current_heads(
+                self.generation,
+                Namespace::Conversation,
+                [(receipt.conversation, self.root), (id, self.binding)],
+                || (),
+            )
+        })?;
+        ensure!(
+            matches!(result, Reply::TextInserted),
+            "Reader notice edit unconfirmed"
+        );
+        Ok(ReaderReadback::Baseline(self.root))
+    }
+}
+
 enum Completion {
     Local(ReaderReadback),
     Shared(Box<crate::conversation::selected_reader_output::Pending>),
@@ -77,6 +129,16 @@ pub(super) fn return_edit(
             2,
         ));
     }
+    question_edit(page, saved, question, answer, handwritten)
+}
+
+fn question_edit(
+    page: remarkable_open_sdk::PageKey,
+    saved: &native_text::NativeText,
+    question: &str,
+    answer: &str,
+    handwritten: bool,
+) -> Result<(TextInsertion, usize)> {
     let (before, after, paragraphs) = question_boundary(saved, question, handwritten)?;
     Ok((
         TextInsertion {
@@ -96,19 +158,68 @@ pub(in crate::workflow) fn selected(
     runtime: &RuntimeIdentity,
     reader: bool,
     listen: bool,
+    notices: &mut Notices,
     insert: impl FnOnce(Uuid, TextInsertion, &mut dyn FnMut() -> Result<()>) -> Result<Reply>,
 ) -> Result<Option<Visit>> {
     let notebook = Notebook::installed()?.for_typed_reply();
     let opened = notebook.select_in(&format!("{}:{}", runtime.pid, runtime.start_ticks))?;
+    selected_page(
+        ledger,
+        (notebook, opened),
+        reader,
+        listen,
+        notices,
+        |opened| draft_scene(runtime, &opened.facts),
+        insert,
+    )
+}
+
+fn selected_page(
+    ledger: &Ledger,
+    (notebook, opened): (Notebook, Selection),
+    reader: bool,
+    listen: bool,
+    notices: &mut Notices,
+    read: impl FnOnce(&Selection) -> Result<(SourceObservation, Vec<u8>)>,
+    insert: impl FnOnce(Uuid, TextInsertion, &mut dyn FnMut() -> Result<()>) -> Result<Reply>,
+) -> Result<Option<Visit>> {
     let Some((binding, current, bytes)) =
         StockTypedBaseline::bound_native_scene(ledger, opened.document(), opened.page(), || {
-            draft_scene(runtime, &opened.facts)
+            read(&opened)
         })?
     else {
         return Ok(None);
     };
     ensure!(current.visit == opened.visit, "Native visit changed");
     let seal = digest(&bytes);
+    if let Some(notice) = reader
+        .then(|| Notice::take(notices, &binding, &seal))
+        .flatten()
+    {
+        let previous = native_text::read(&bytes)?;
+        let edit = question_edit(
+            opened.facts.page(),
+            &previous,
+            &notice.question,
+            notice.message,
+            true,
+        )?;
+        return write_return(
+            notebook,
+            opened,
+            current,
+            (previous, &bytes),
+            edit,
+            binding.binding_revision(),
+            |request, _, _| {
+                notice
+                    .insert(ledger, &binding, |start| {
+                        insert(binding.receipt().conversation, request, start)
+                    })
+                    .map(Completion::Local)
+            },
+        );
+    }
     let reply = if reader {
         ledger.unwritten_reader_reply(&binding, &seal)?
     } else {
@@ -216,31 +327,144 @@ impl ReturnedAnswer {
         };
         let mut observation = self.rendered.clone();
         observation.content_revision = Some(revision);
-        let (pending, answer) = match &self.saved.completion {
+        let binding = self.saved.binding_revision;
+        observation.evidence_procedure = crate::conversation::INSTALLED_SUBMITTED_READBACK.into();
+        let root = match &self.saved.completion {
             Completion::Shared(pending) => {
                 observation.evidence_procedure =
                     crate::conversation::INSTALLED_REUSED_READBACK.into();
                 pending.complete_editor_answer(&observation, Some(&page))?;
                 return Ok(true);
             }
-            Completion::Local(ReaderReadback::Answer(pending, answer)) => (pending, answer),
-            Completion::Local(ReaderReadback::Baseline(_)) => {
-                anyhow::bail!("Expected a returned answer")
-            }
+            Completion::Local(ReaderReadback::Answer(pending, answer)) => ledger
+                .complete_saved_reader_output(
+                    pending,
+                    binding,
+                    &session,
+                    &self.rendered.capability_revision,
+                    observation.clone(),
+                    answer,
+                )?,
+            // The failed exchange stays failed. Its verified save only arms input.
+            Completion::Local(ReaderReadback::Baseline(root)) => *root,
         };
-        observation.evidence_procedure = crate::conversation::INSTALLED_SUBMITTED_READBACK.into();
-        let binding = self.saved.binding_revision;
-        let root = ledger.complete_saved_reader_output(
-            pending,
-            binding,
-            &session,
-            &self.rendered.capability_revision,
-            observation.clone(),
-            answer,
-        )?;
         if !StockTypedBaseline::remember_native_reply(ledger, observation, binding, root, page) {
             log::warn!("Could not cache the returned answer for draft recovery");
         }
         Ok(true)
     }
+}
+
+#[cfg(test)]
+pub(in crate::workflow) fn check_returned_error(
+    ledger: &Ledger,
+    runtime: &RuntimeIdentity,
+    notices: &mut Notices,
+    root: &std::path::Path,
+    (document, source, page): (Uuid, Uuid, Uuid),
+    saved: &str,
+) -> Result<()> {
+    use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as Id};
+    use serde_json::json;
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{MetadataExt, OpenOptionsExt},
+    };
+
+    let key = PageKey {
+        document: Id::parse(&document.to_string()).unwrap(),
+        page: Id::parse(&page.to_string()).unwrap(),
+    };
+    let opened = Selection {
+        facts: ReaderFacts::new(key, vec![Id::parse(&source.to_string()).unwrap(), key.page])
+            .unwrap(),
+        session: runtime_session(runtime),
+        visit: "return-after-failure".into(),
+        template: "Blank".into(),
+        pdf: None,
+    };
+    let notebook = || Notebook::fixture(root.to_owned()).for_typed_reply();
+    fs::create_dir_all(root.join(document.to_string()))?;
+    fs::write(
+        root.join(format!("{document}.metadata")),
+        br#"{"type":"DocumentType"}"#,
+    )?;
+    fs::write(
+        root.join(format!("{document}.content")),
+        serde_json::to_vec(&json!({
+            "fileType":"notebook", "orientation":"portrait", "zoomMode":"bestFit",
+            "cPages":{"pages":[
+               {"id":source,"idx":{"value":"0"},"template":{"value":"Blank"}},
+               {"id":page,"idx":{"value":"1"},"template":{"value":"Blank"}}
+            ]}
+        }))?,
+    )?;
+    let path = notebook().scene_path(&opened)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?
+        .write_all(&staged_question_scene(saved))?;
+    let read = |selected: &Selection| {
+        let bytes = fs::read(&path)?;
+        Ok((
+            SourceObservation {
+                document,
+                page,
+                session: selected.session.clone(),
+                visit: selected.visit.clone(),
+                content_revision: Some(digest(&bytes)),
+                order_revision: None,
+                capability_revision: digest(b"profile"),
+                evidence_procedure: "installed-saved-draft-v1".into(),
+            },
+            bytes,
+        ))
+    };
+    let visit = selected_page(
+        ledger,
+        (notebook(), opened.clone()),
+        true,
+        false,
+        notices,
+        read,
+        |_, edit, start| {
+            assert_eq!(edit.page, key);
+            assert_eq!(edit.before, saved);
+            assert!(edit.after.is_empty());
+            assert_eq!(
+                edit.text,
+                "\nA: The response service could not complete this request.\n"
+            );
+            start()?;
+            fs::write(
+                &path,
+                staged_question_scene(&format!("{saved}{}", edit.text)),
+            )?;
+            Ok(Reply::TextInserted)
+        },
+    )?;
+    let Some(Visit::Saving(mut pending)) = visit else {
+        anyhow::bail!("returning to the question did not place the provider error");
+    };
+    // The development notebook belongs to the CI runner, not tablet root.
+    let metadata = fs::metadata(&path)?;
+    pending.saved.scene.scene_owner = (metadata.uid(), metadata.gid());
+    assert!(pending.confirm(ledger, runtime)?);
+    let next = selected_page(
+        ledger,
+        (notebook(), opened),
+        true,
+        true,
+        notices,
+        read,
+        |_, _, _| anyhow::bail!("second visit repeated the error"),
+    )?;
+    let Some(Visit::Listen(_, armed)) = next else {
+        anyhow::bail!("confirmed notice did not restore the input boundary");
+    };
+    armed.subscription()?;
+    Ok(())
 }

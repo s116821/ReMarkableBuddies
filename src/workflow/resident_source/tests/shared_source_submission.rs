@@ -3584,7 +3584,17 @@ fn displayed_reader_question_gets_one_error_reply_and_no_write_after_leaving() -
         Some(SavedReadback::EditedWhileAnswering),
     )?;
     check_ordinary_submissions(
-        [(None, Submission::Reader, false, true, None, None)],
+        [
+            (None, Submission::Reader, false, true, None, None),
+            (
+                None,
+                Submission::Reader,
+                false,
+                true,
+                Some(SubmissionFailure::Provider(1)),
+                None,
+            ),
+        ],
         false,
         Some(SavedReadback::ConfirmedBeforeLeaving),
     )
@@ -4716,6 +4726,7 @@ fn check_ordinary_submissions(
                 || writer_readback
                 || depart_before_save)
                 .then(|| switch.clone()),
+            native_question_scene: saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving),
             saved_reader_procedure: match saved_readback {
                 Some(
                     SavedReadback::WithUnsentDraft { .. }
@@ -6186,7 +6197,9 @@ fn check_ordinary_submissions(
                     let scene = scene.as_ref().context("question scene fixture absent")?;
                     assert_eq!(
                         proof.scene_sha256,
-                        crate::storage::digest(scene.borrow().last().unwrap().as_bytes())
+                        crate::storage::digest(&staged_question_scene(
+                            scene.borrow().last().unwrap()
+                        ))
                     );
                 } else if saved_readback.is_none()
                     || saved_readback == Some(SavedReadback::EditedWhileAnswering)
@@ -6394,6 +6407,22 @@ fn check_ordinary_submissions(
         }
         let mut workflow = service.into_workflow();
         let displayed_page = || scene_with_exchange(previous, &written.borrow().concat());
+        if switch_page && refuse && saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) {
+            let owner = workflow.resident_source.as_mut().unwrap();
+            let current = owner
+                .native_reply_identity()
+                .context("no returning editor")?;
+            crate::workflow::orchestrator::stock_reader::revisit::check_returned_error(
+                &ledger,
+                &current,
+                &mut owner.editor.notices,
+                &base.join("return-to-question"),
+                (document, page, opened),
+                &displayed_page(),
+            )?;
+            assert_eq!(ledger.inspect(conversation, false)?, records);
+            assert_eq!(steps.get(), 1);
+        }
         if notice_readback || writer_readback {
             use crate::workflow::orchestrator::stock_reader::StockTypedBaseline;
 
@@ -7015,10 +7044,17 @@ fn check_ordinary_submissions(
         if saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving) {
             let reopened = Ledger::new(Arc::new(Store::open(config.paths.clone())?));
             let saved = reopened.inspect(conversation, false)?;
-            assert!(saved.iter().any(|record| matches!(record, Record::Turn(turn)
-                if matches!(turn.outcome, Outcome::AwaitingPage { prewrite: Some(_), .. })
-                && turn.text.as_deref() == Some("Four.")
-                && records.iter().any(|original| matches!(original, Record::Turn(old) if old == turn)))));
+            if refuse {
+                assert_eq!(
+                    saved, records,
+                    "returning must preserve the failed exchange"
+                );
+            } else {
+                assert!(saved.iter().any(|record| matches!(record, Record::Turn(turn)
+                    if matches!(turn.outcome, Outcome::AwaitingPage { prewrite: Some(_), .. })
+                    && turn.text.as_deref() == Some("Four.")
+                    && records.iter().any(|original| matches!(original, Record::Turn(old) if old == turn)))));
+            }
         }
         std::fs::remove_dir_all(base)?;
     }
