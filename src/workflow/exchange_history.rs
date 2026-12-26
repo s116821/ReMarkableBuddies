@@ -166,6 +166,20 @@ pub trait SubmittedReaderPage: PageBackend {
     ) {
     }
 
+    /// Offer saved Reader failure feedback on the original page's next visit.
+    fn defer_reader_feedback(
+        &mut self,
+        binding: &crate::conversation::HistoricalPageAssociation,
+        generation: Uuid,
+        root: Uuid,
+        shown: &PageState,
+        reason: &crate::conversation::AttemptReason,
+    ) {
+        if *reason == crate::conversation::AttemptReason::ProviderFailure {
+            self.defer_provider_feedback(binding, generation, root, shown);
+        }
+    }
+
     /// Recheck the observation used to settle a completed typed answer.
     fn observe_typed_answer(
         &mut self,

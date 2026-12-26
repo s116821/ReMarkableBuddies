@@ -15,6 +15,13 @@ use remarkable_open_sdk::{native_adapter::RuntimeIdentity, OperationId};
 mod reviewed;
 mod writer;
 
+struct PreparedFollowup {
+    payload: String,
+    preference: crate::config::PersonalizationSnapshot,
+    memory: Option<(Arc<dyn Provider>, QueryResult)>,
+    part: Option<String>,
+}
+
 enum Route {
     Answer(Box<(SelectionToken, SelectedReaderAcknowledgment)>),
     Writer(TypedNote),
@@ -457,29 +464,16 @@ impl SharedStockReader {
         }
     }
 
-    fn route(
+    fn prepare_followup(
         &self,
-        token: &SelectionToken,
         request: &SelectedReaderRequest,
-        engine: &mut dyn LLMEngine,
-        composer: bool,
-        progress: &mut dyn FnMut() -> Result<()>,
-        require_handoff: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<Route> {
+        text: &str,
+    ) -> Result<PreparedFollowup> {
         let SelectedReaderRequest {
             context,
             source,
             images,
         } = request;
-        ensure!(
-            context.request() == self.user(),
-            "Shared Reader request changed"
-        );
-        let text = self
-            .user()
-            .text
-            .as_deref()
-            .context("Missing typed question")?;
         let payload = followup_payload(
             context.history(),
             &context.handwritten,
@@ -488,9 +482,7 @@ impl SharedStockReader {
             images,
         )?;
         let preference = self.policy.config().personalization_snapshot()?;
-        let provider = stock_memory(&self.reader, &self.policy)?;
-        let memory = provider
-            .as_deref()
+        let memory = stock_memory(&self.reader, &self.policy)?
             .map(|provider| {
                 use crate::memory::{Query, Status};
                 let mut query = Query::new(text.to_owned(), self.user().created_ms);
@@ -512,8 +504,8 @@ impl SharedStockReader {
                 Ok::<_, anyhow::Error>((provider, view))
             })
             .transpose()?;
-        let joined = memory.as_ref().map(|(provider, view)| (*provider, view));
-        let part = joined
+        let part = memory
+            .as_ref()
             .map(|(_, view)| view)
             .filter(|view| !view.context.facts.is_empty())
             .map(|view| {
@@ -522,6 +514,64 @@ impl SharedStockReader {
                 })
             })
             .transpose()?;
+        Ok(PreparedFollowup {
+            payload,
+            preference,
+            memory,
+            part,
+        })
+    }
+
+    fn route(
+        &self,
+        token: &SelectionToken,
+        request: &SelectedReaderRequest,
+        engine: &mut dyn LLMEngine,
+        composer: bool,
+        progress: &mut dyn FnMut() -> Result<()>,
+        require_handoff: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Route> {
+        let SelectedReaderRequest {
+            context, images, ..
+        } = request;
+        ensure!(
+            context.request() == self.user(),
+            "Shared Reader request changed"
+        );
+        let text = self
+            .user()
+            .text
+            .as_deref()
+            .context("Missing typed question")?;
+
+        let failure = |reason, memory| {
+            let failed = self.submitted.retain_typed_failure(
+                &self.reader,
+                &self.policy,
+                &self.binding,
+                token,
+                reason,
+                memory,
+            )?;
+            Ok(Route::Failed(Box::new(failed)))
+        };
+        let PreparedFollowup {
+            payload,
+            preference,
+            memory,
+            part,
+        } = match self.prepare_followup(request, text) {
+            Ok(prepared) => prepared,
+            Err(_) if composer => {
+                // The question is already saved. Let a newer Submit take precedence.
+                progress()?;
+                return failure(AttemptReason::RequestFailed, None);
+            }
+            Err(error) => return Err(error),
+        };
+        let joined = memory
+            .as_ref()
+            .map(|(provider, view)| (provider.as_ref(), view));
         let mut dispatched = false;
         let result = send_followup(
             engine,
@@ -546,26 +596,17 @@ impl SharedStockReader {
         );
         let answer = match result {
             Ok(answer) => answer,
-            Err(error)
-                if composer
-                    && dispatched
-                    && matches!(
-                        error.downcast_ref::<AnswerRefusal>(),
-                        Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)
-                    ) =>
-            {
-                // Check for a replacement even when the model failed between progress callbacks.
+            Err(error) if composer => {
+                let reason = match (dispatched, error.downcast_ref::<AnswerRefusal>()) {
+                    (false, Some(AnswerRefusal::InputLimit)) => AttemptReason::RequestFailed,
+                    (true, Some(AnswerRefusal::EngineFailed | AnswerRefusal::InvalidOutput)) => {
+                        AttemptReason::ProviderFailure
+                    }
+                    // A refused handoff or lost ownership is not a failed answer.
+                    _ => return Err(error),
+                };
                 progress()?;
-                // The handoff already happened. A page change can prevent typing
-                // the notice, but it cannot erase a provider failure.
-                let failed = self.submitted.retain_typed_failure(
-                    &self.reader,
-                    &self.policy,
-                    &self.binding,
-                    token,
-                    joined.map(|(_, view)| view),
-                )?;
-                return Ok(Route::Failed(Box::new(failed)));
+                return failure(reason, joined.map(|(_, view)| view));
             }
             Err(error) => return Err(error),
         };
@@ -728,6 +769,7 @@ impl SharedStockReader {
         token: &SelectionToken,
         request: &SelectedReaderRequest,
         model: &mut impl LLMEngine,
+        expected: AttemptReason,
     ) -> Result<(
         SourceObservation,
         crate::conversation::selected_reviewed_save::WriterDisplay,
@@ -744,14 +786,16 @@ impl SharedStockReader {
                 Ok(())
             })
         };
-        // The engine wraps this refusal too. It must leave the question untouched.
-        assert!(route(false).is_err());
+        if expected == AttemptReason::ProviderFailure {
+            // The engine wraps this refusal too. It must leave the question untouched.
+            assert!(route(false).is_err());
+        }
         self.policy.check_progress(&self.reader, token)?;
         let Route::Failed(reply) = route(true)? else {
-            anyhow::bail!("Shared request did not end in provider feedback");
+            anyhow::bail!("Shared request did not end in failure feedback");
         };
         let (reply, revision) = *reply;
-        assert_eq!(reply.reason, AttemptReason::ProviderFailure);
+        assert_eq!(reply.reason, expected);
         assert_eq!(reply.question, self.user().text);
         assert!(pin_stock_feedback(&self.policy, &self.reader, token).is_err());
         let message = crate::conversation_feedback::describe_reason(&reply.reason, false).2;
@@ -801,7 +845,7 @@ impl SharedStockReader {
         live.content_revision = Some(digest(&scene));
         let (conversation, reopened) =
             StockTypedBaseline::reopen_shared(&self.reader, &live, order, &scene)?
-                .context("Verified provider notice did not reopen")?;
+                .context("Verified failure notice did not reopen")?;
         assert_eq!(conversation, self.user().conversation);
         assert_eq!(reopened.saved_notice_revision(), Some(revision));
         let display = reopened.writer_display.context("Missing notice")?;

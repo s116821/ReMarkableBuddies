@@ -4883,7 +4883,10 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
                 .reader_submitted(&ledger, &mut model, submission?, None, &scope, observe)
                 .err()
                 .expect("invalid preference must fail the submitted turn");
-            assert_eq!(error.to_string(), "unsupported personalization version");
+            assert_eq!(
+                error.root_cause().to_string(),
+                "unsupported personalization version"
+            );
         } else {
             assert!(submission.is_err());
         }
@@ -4948,8 +4951,23 @@ fn reader_consumes_one_fresh_submitted_turn_in_its_original_exchange() -> Result
                 _ => None,
             })
             .collect();
-        assert_eq!(answers.len(), usize::from(case == "current"));
-        if let [answer] = answers.as_slice() {
+        assert_eq!(
+            answers.len(),
+            usize::from(matches!(case, "current" | "local preparation failed"))
+        );
+        if case == "local preparation failed" {
+            let notice = answers[0];
+            assert_eq!(
+                notice.id,
+                crate::conversation_feedback::opened_reply_id(user.exchange)
+            );
+            assert_eq!(
+                notice.text.as_deref(),
+                Some("This request could not be completed.")
+            );
+            assert_eq!(notice.outcome, Outcome::Failed);
+            assert!(notice.completion.is_none());
+        } else if let [answer] = answers.as_slice() {
             assert_eq!(answer.text.as_deref(), Some("8"));
             assert_eq!(answer.outcome, Outcome::Completed);
             let completion = answer.completion.as_ref().expect("verified readback");

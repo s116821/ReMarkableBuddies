@@ -260,7 +260,7 @@ pub(crate) fn send_followup(
     send: impl FnOnce(&mut dyn LLMEngine, &mut dyn FnMut() -> Result<()>) -> Result<String>,
 ) -> Result<FollowupAnswer> {
     if let Some(part) = memory_part {
-        super::encoded(&(payload.as_str(), part), 96 * 1024)?;
+        super::encoded(&(payload.as_str(), part), 96 * 1024).context(AnswerRefusal::InputLimit)?;
     }
     progress()?;
     let owned = Content(engine);

@@ -179,22 +179,15 @@ impl SelectedAdmission {
                     let Some(last) = turns.next() else {
                         return Ok(None);
                     };
-                    let provider = super::selected_reviewed_save::reader_provider_notice(last)
-                        && turns.next().is_some_and(|request| {
-                            request.id == crate::writer::stage(last.exchange, "composer-user")
-                                && request.exchange == last.exchange
-                                && request.role == super::Role::User
-                                && request.mode == super::Mode::Reader
-                                && request.outcome == super::Outcome::Failed
-                                && request.sequence.checked_add(1) == Some(last.sequence)
-                        });
+                    let typed =
+                        super::selected_reviewed_save::typed_reader_notice(last, turns.next());
                     last.sequence.checked_add(1) == Some(root.next_sequence)
                         && projection
                             .head(Namespace::Conversation, last.id)
                             .is_some_and(|(head, _)| {
                                 head.actor_id == store.actor_id && head.revision_id == revision
                             })
-                        && (provider
+                        && (typed
                             || Ledger::handwritten_notice_before(&records, root.next_sequence)
                                 .is_some_and(|(_, notice, _)| notice.id == last.id))
                 }

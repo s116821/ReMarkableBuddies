@@ -277,7 +277,7 @@ impl Dispatch<'_> {
             Ok(answer) => answer,
             Err(error) => {
                 let (Some(feedback), Some(shown)) =
-                    (error.downcast_ref::<SavedProviderFeedback>(), shown)
+                    (error.downcast_ref::<SavedReaderFeedback>(), shown)
                 else {
                     return Err(error);
                 };
@@ -292,7 +292,13 @@ impl Dispatch<'_> {
                         (now.document, now.page) != (scope.source.document, scope.source.page)
                             && scope.confirms_foreground_change(composer_bound, now)
                     }) {
-                        page.defer_provider_feedback(&binding, generation, feedback.0, &shown);
+                        page.defer_reader_feedback(
+                            &binding,
+                            generation,
+                            feedback.root,
+                            &shown,
+                            &feedback.reason,
+                        );
                         return Ok(());
                     }
                     ensure!(
@@ -702,15 +708,21 @@ impl RequestScope {
 
 /// The same transaction saved the failed question, its outcome and its chat reply.
 #[derive(Debug)]
-pub(super) struct SavedProviderFeedback(pub(super) Uuid);
+pub(super) struct SavedReaderFeedback {
+    pub(super) root: Uuid,
+    pub(super) reason: AttemptReason,
+}
 
-impl std::fmt::Display for SavedProviderFeedback {
+impl std::fmt::Display for SavedReaderFeedback {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Reader provider failure saved")
+        f.write_str(match self.reason {
+            AttemptReason::ProviderFailure => "Reader provider failure saved",
+            _ => "Reader follow-up preparation failure saved",
+        })
     }
 }
 
-impl SavedProviderFeedback {
+impl SavedReaderFeedback {
     fn present(
         &self,
         ledger: &Ledger,
@@ -744,7 +756,8 @@ impl SavedProviderFeedback {
         ensure!(
             reply.conversation == scope.conversation
                 && reply.exchange == scope.operation
-                && crate::conversation_feedback::is_opened_reply(&reply),
+                && crate::conversation_feedback::is_opened_reply(&reply)
+                && crate::conversation_feedback::matches_saved_reason(&reply, &self.reason),
             "saved reply is not feedback for this question"
         );
         question.revision = user.revision_id;
@@ -764,7 +777,7 @@ impl SavedProviderFeedback {
             ledger,
             generation,
             [
-                (scope.conversation, self.0),
+                (scope.conversation, self.root),
                 binding,
                 (user.record_id, user.revision_id),
                 (reply_id, response.revision_id),

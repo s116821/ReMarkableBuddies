@@ -1384,12 +1384,13 @@ impl PageBackend for StockTypedPage<'_> {
 }
 
 impl SubmittedReaderPage for StockTypedPage<'_> {
-    fn defer_provider_feedback(
+    fn defer_reader_feedback(
         &mut self,
         binding: &HistoricalPageAssociation,
         generation: Uuid,
         root: Uuid,
         shown: &PageState,
+        reason: &AttemptReason,
     ) {
         if !matches!(self.visit, TypedVisit::Native { .. }) {
             return;
@@ -1404,11 +1405,7 @@ impl SubmittedReaderPage for StockTypedPage<'_> {
                     scene: shown.seal.clone(),
                     question: shown.content.exchanges[0].turns[0].text.clone(),
                     handwritten: false,
-                    message: crate::conversation_feedback::describe_reason(
-                        &AttemptReason::ProviderFailure,
-                        false,
-                    )
-                    .2,
+                    message: crate::conversation_feedback::describe_reason(reason, false).2,
                 },
             );
         }
