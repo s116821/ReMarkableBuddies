@@ -6,7 +6,7 @@ pub(crate) struct FailureReply {
     pub(crate) question: Option<String>,
     pub(crate) reason: AttemptReason,
     pub(crate) locally_owned_binding: bool,
-    /// Accepted root and reply revisions for a saved clarification.
+    /// Accepted root and reply revisions for a saved handwritten notice.
     pub(crate) recognition_notice: Option<(Uuid, Uuid)>,
 }
 
@@ -142,6 +142,7 @@ impl SelectedAdmission {
             projection.head(Namespace::Conversation, binding),
             Some((head, Some(Record::Binding(_)))) if head.actor_id == store.actor_id
         );
+        let handwritten = user.id != crate::writer::stage(user.exchange, "composer-user");
         let question = user.text.clone();
         let root = pending::new_record(
             store.actor_id,
@@ -186,9 +187,8 @@ impl SelectedAdmission {
         )?;
         let [assistant, fact] = records;
         let revision = assistant.revision_id;
-        // A legible question with no target keeps its interpreted User turn.
-        // Verify the saved clarification before accepting a new message.
-        let recognition_notice = (reason == AttemptReason::UnclearRequest
+        // A saved notice can accept a new question without completing the failed one.
+        let recognition_notice = (handwritten
             && opening.receipt().evidence_origin == "installed-native-guarded-v1")
             .then_some((root.revision_id, revision));
         let publication = store.commit_selected(

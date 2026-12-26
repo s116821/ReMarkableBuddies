@@ -51,7 +51,7 @@ pub(crate) struct SelectedSubmission<const SAVE: bool> {
     visit: SourceObservation,
     draft: Option<ReviewedDraft>,
     native: bool,
-    missed_selection: Option<Uuid>,
+    notice_source: Option<Uuid>,
 }
 
 impl<const SAVE: bool> SelectedSubmission<SAVE> {
@@ -314,7 +314,7 @@ impl SelectedSubmission<false> {
         records: &[Record],
         binding: &BindingReceipt,
     ) -> Result<(ContextView, receiving::RequestSource)> {
-        let target = if self.missed_selection.is_none() {
+        let target = if self.notice_source.is_none() {
             self.native_followup_target(projection)?
         } else {
             None
@@ -342,7 +342,7 @@ impl SelectedSubmission<false> {
             &self.user,
             binding,
             preferred_capture,
-            self.missed_selection,
+            self.notice_source,
             started_with_typed_question,
         )?;
         if let Some((used, view)) = target {
@@ -1011,7 +1011,7 @@ fn commit<const SAVE: bool>(
                     .is_none(),
             "selected Submit was already retained"
         );
-        let mut missed_selection = None;
+        let mut notice_source = None;
         let retain_draft = !SAVE
             && matches!(
                 submission,
@@ -1034,17 +1034,17 @@ fn commit<const SAVE: bool>(
                 p.head(Namespace::Conversation, id)
                     .is_some_and(|(head, _)| head.actor_id == store.actor_id)
             };
-            let unread = if matches!(
+            let handwritten_notice = if matches!(
                 submission,
                 Submission::Native | Submission::DisplayedWriter(WriterDisplay::Notice(_))
             ) {
-                Ledger::missed_selection_before(&records, root.next_sequence)
+                Ledger::handwritten_notice_before(&records, root.next_sequence)
             } else {
                 None
             };
-            if let Some((question, notice, fact)) = unread {
+            if let Some((question, notice, fact)) = handwritten_notice {
                 let [source] = question.sources.as_slice() else {
-                    bail!("Unread Reader question has no single original capture");
+                    bail!("Reader notice has no single original capture");
                 };
                 ensure!(
                     fact.id
@@ -1064,9 +1064,9 @@ fn commit<const SAVE: bool>(
                                     && capture.before.document == receipt.source.document
                                     && capture.before.page == receipt.source.page
                         ),
-                    "Unread Reader question does not match its local bound capture"
+                    "Reader notice does not match its local bound capture"
                 );
-                missed_selection = Some(question.id);
+                notice_source = Some(question.id);
             }
             if let Submission::DisplayedWriter(display) = submission {
                 let last = records
@@ -1084,7 +1084,7 @@ fn commit<const SAVE: bool>(
                 match display {
                     WriterDisplay::Notice(revision) => {
                         let selection_notice =
-                            unread.is_some_and(|(_, notice, _)| notice.id == last.id);
+                            handwritten_notice.is_some_and(|(_, notice, _)| notice.id == last.id);
                         ensure!(
                             !SAVE
                                 && observation.evidence_procedure == INSTALLED_SAVED_DRAFT
@@ -1125,7 +1125,7 @@ fn commit<const SAVE: bool>(
             }
         } else if let Submission::NativeSuccessor(active) = submission {
             // A replacement keeps the same source and draft in Reader context.
-            missed_selection = active.request.missed_selection;
+            notice_source = active.request.notice_source;
             active.request.draft.clone()
         } else {
             None
@@ -1216,7 +1216,7 @@ fn commit<const SAVE: bool>(
             visit: observation.clone(),
             draft,
             native,
-            missed_selection,
+            notice_source,
         })
     };
     if SAVE {

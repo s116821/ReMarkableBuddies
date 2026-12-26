@@ -315,8 +315,14 @@ impl SharedStockReader {
     ) -> Result<(SourceObservation, Uuid)> {
         let order = &binding.receipt().observed_order;
         let title = crate::conversation_layout::CONVERSATION_TITLE;
-        let scene = staged_question_scene(&format!("{title}\n{question}\n{saved_reply}"));
         saved.visit = Uuid::new_v4().to_string();
+        let unchanged = staged_question_scene(&format!("{title}\n\n{saved_reply}"));
+        assert_eq!(saved.content_revision, Some(digest(&unchanged)));
+        assert!(StockTypedBaseline::shared_handwritten_boundary(
+            reader, binding, &saved, order, &unchanged,
+        )?
+        .is_some());
+        let scene = staged_question_scene(&format!("{title}\n{question}\n{saved_reply}"));
         let mut current = saved.clone();
         current.content_revision = Some(digest(&scene));
         assert!(reader.reopened_native_answer(&current, order)?.is_none());
@@ -326,7 +332,7 @@ impl SharedStockReader {
         assert!(StockTypedBaseline::reopen_shared(reader, &edited, order, &changed)?.is_none());
         let (conversation, armed) =
             StockTypedBaseline::reopen_shared(reader, &current, order, &scene)?
-                .context("Missed selection did not reopen on a fresh visit")?;
+                .context("Handwritten notice did not reopen on a fresh visit")?;
         assert_eq!(conversation, binding.receipt().conversation);
         let revision = armed
             .saved_notice_revision()

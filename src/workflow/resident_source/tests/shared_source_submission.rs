@@ -3100,7 +3100,12 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
         if added != expected {
             return Ok(None);
         }
-        Ok(Some(self.observation(&saved, self.evidence_procedure)))
+        let mut observation = self.observation(&saved, self.evidence_procedure);
+        if self.native_scene {
+            observation.content_revision =
+                Some(crate::storage::digest(&staged_question_scene(&saved)));
+        }
+        Ok(Some(observation))
     }
 
     fn observe_released(

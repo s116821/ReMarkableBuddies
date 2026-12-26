@@ -79,7 +79,7 @@ impl Ledger {
         }
         let records = self.inspect(request.conversation, false)?;
         let missed = if request.id == crate::writer::stage(request.exchange, "composer-user") {
-            Self::missed_selection_before(&records, request.sequence)
+            Self::handwritten_notice_before(&records, request.sequence)
                 .map(|(question, _, _)| question.id)
         } else {
             None
@@ -95,10 +95,10 @@ impl Ledger {
         .map(Box::new))
     }
 
-    /// A typed reply to the saved selection notice needs its image, not a
+    /// A typed reply to a saved handwritten notice needs its image, not a
     /// guessed transcription or the previous exchange's selected subject.
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-    pub(super) fn missed_selection_before(
+    pub(super) fn handwritten_notice_before(
         records: &[Record],
         before: u64,
     ) -> Option<(&Turn, &Turn, &super::OutcomeFact)> {
@@ -119,35 +119,54 @@ impl Ledger {
             next = Some(turn);
         };
         let notice = next?;
-        // An unread selection failed the request. A readable question stays
-        // interpreted, and the clarification owns the failure instead.
-        let (reason, failed) = match (&question.outcome, question.text.as_deref()) {
-            (Outcome::Failed, None) => (super::AttemptReason::NoSelection, question.id),
-            (Outcome::Interpreted, Some(text)) if !text.trim().is_empty() => {
-                (super::AttemptReason::UnclearRequest, notice.id)
-            }
-            _ => return None,
-        };
         if question.mode != Mode::Reader
             || question.exchange != notice.exchange
             || question.sequence.checked_add(1) != Some(notice.sequence)
             || notice.outcome != Outcome::Failed
             || notice.mode != Mode::Reader
             || !crate::conversation_feedback::is_opened_reply(notice)
-            || notice.text.as_deref()
-                != Some(crate::conversation_feedback::describe_reason(&reason, false).2)
         {
             return None;
         }
-        let fact = records.iter().find_map(|record| match record {
-            Record::OutcomeFact(fact)
-                if fact.turn == failed
-                    && fact.outcome == Outcome::Failed
-                    && fact.reason == reason =>
-            {
-                Some(fact)
+        // A clarification is attached to the reply. A request that failed
+        // before or after transcription records the failure on the question.
+        use super::AttemptReason;
+        let fact = records.iter().find_map(|record| {
+            let Record::OutcomeFact(fact) = record else {
+                return None;
+            };
+            if fact.outcome != Outcome::Failed {
+                return None;
             }
-            _ => None,
+            let matches = match fact.reason {
+                AttemptReason::NoSelection => {
+                    fact.turn == question.id
+                        && question.outcome == Outcome::Failed
+                        && question.text.is_none()
+                }
+                AttemptReason::UnclearRequest => {
+                    fact.turn == notice.id
+                        && question.outcome == Outcome::Interpreted
+                        && question
+                            .text
+                            .as_deref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                }
+                AttemptReason::ProviderFailure | AttemptReason::RequestFailed => {
+                    fact.turn == question.id
+                        && question.outcome == Outcome::Failed
+                        && fact.id
+                            == crate::writer::stage(
+                                question.exchange,
+                                "selected-reader-request-failure",
+                            )
+                }
+                _ => false,
+            };
+            (matches
+                && notice.text.as_deref()
+                    == Some(crate::conversation_feedback::describe_reason(&fact.reason, false).2))
+            .then_some(fact)
         })?;
         Some((question, notice, fact))
     }

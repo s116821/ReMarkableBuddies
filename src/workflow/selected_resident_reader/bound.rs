@@ -441,8 +441,7 @@ impl Opened {
             )?
             .into_request_failure(store.actor_id, &reason)?;
             let (selection, acknowledgment) = prepared.publish_locked(store, token, &mut reads)?;
-            let recognition_notice = (reason == AttemptReason::NoSelection)
-                .then_some((acknowledgment.root.revision_id, notice_revision));
+            let recognition_notice = Some((acknowledgment.root.revision_id, notice_revision));
             Ok(
                 crate::conversation::selected_reader_output::feedback::FailureReply {
                     selection,
