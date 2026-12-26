@@ -363,7 +363,7 @@ pub(in crate::workflow) fn check_returned_error(
     root: &std::path::Path,
     (document, source, page): (Uuid, Uuid, Uuid),
     saved: &str,
-) -> Result<()> {
+) -> Result<Box<StockTypedBaseline>> {
     use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as Id};
     use serde_json::json;
     use std::{
@@ -465,6 +465,5 @@ pub(in crate::workflow) fn check_returned_error(
     let Some(Visit::Listen(_, armed)) = next else {
         anyhow::bail!("confirmed notice did not restore the input boundary");
     };
-    armed.subscription()?;
-    Ok(())
+    Ok(armed)
 }

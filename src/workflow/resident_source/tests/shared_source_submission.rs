@@ -6412,7 +6412,7 @@ fn check_ordinary_submissions(
             let current = owner
                 .native_reply_identity()
                 .context("no returning editor")?;
-            crate::workflow::orchestrator::stock_reader::revisit::check_returned_error(
+            let armed = crate::workflow::orchestrator::stock_reader::revisit::check_returned_error(
                 &ledger,
                 &current,
                 &mut owner.editor.notices,
@@ -6420,6 +6420,8 @@ fn check_ordinary_submissions(
                 (document, page, opened),
                 &displayed_page(),
             )?;
+            let subscription = armed.subscription()?;
+            assert_eq!(subscription.page.page.to_string(), opened.to_string());
             assert_eq!(ledger.inspect(conversation, false)?, records);
             assert_eq!(steps.get(), 1);
         }
