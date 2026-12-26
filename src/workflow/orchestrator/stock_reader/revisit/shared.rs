@@ -32,6 +32,7 @@ enum Content {
     },
     Notice {
         question: String,
+        handwritten: bool,
         message: &'static str,
         root: Uuid,
         revision: Uuid,
@@ -67,11 +68,18 @@ impl SharedReturn {
         binding: SelectedBindingCandidate,
         saved: SourceObservation,
         failed: FailureReply,
+        typed_revision: Option<Uuid>,
     ) -> Option<Self> {
         if failed.reason != AttemptReason::ProviderFailure || !failed.locally_owned_binding {
             return None;
         }
-        let (root, revision) = failed.recognition_notice?;
+        let (root, revision, handwritten) = match (failed.recognition_notice, typed_revision) {
+            (Some((root, revision)), None) => (root, revision, true),
+            (None, Some(revision)) if binding.selection() == &failed.selection => {
+                (binding.root_revision(), revision, false)
+            }
+            _ => return None,
+        };
         Some(Self {
             config: policy.config_path().to_owned(),
             mode: policy.mode_token().clone(),
@@ -81,6 +89,7 @@ impl SharedReturn {
             revision: saved.content_revision?,
             content: Content::Notice {
                 question: failed.question?,
+                handwritten,
                 message: crate::conversation_feedback::describe_reason(&failed.reason, false).2,
                 root,
                 revision,
@@ -110,13 +119,16 @@ impl SharedReturn {
                 None,
             ),
             Content::Notice {
-                question, message, ..
-            } => question_edit(page, previous, question, message, true),
+                question,
+                message,
+                handwritten,
+                ..
+            } => question_edit(page, previous, question, message, *handwritten),
         }
     }
 
     #[cfg(test)]
-    pub(in crate::workflow) fn check_handwritten_tail(&self, saved: &str) -> Result<()> {
+    pub(in crate::workflow) fn check_tail(&self, saved: &str, expected: &str) -> Result<()> {
         use remarkable_open_sdk::{PageKey, Uuid as PageUuid};
         let receipt = self.binding.receipt();
         let page = PageKey {
@@ -126,7 +138,7 @@ impl SharedReturn {
         let (edit, _) = self.edit(page, &native_text::read(&staged_question_scene(saved))?)?;
         assert_eq!(edit.before, saved);
         assert!(edit.after.is_empty());
-        assert_eq!(edit.text, format_answer_after_question("4"));
+        assert_eq!(edit.text, format_answer_after_question(expected));
         Ok(())
     }
 

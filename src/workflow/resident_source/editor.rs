@@ -749,7 +749,7 @@ impl ResidentSourceOwner {
             .deferred
             .as_ref()
             .context("Verified question has no deferred shared answer")?
-            .check_handwritten_tail(saved)
+            .check_tail(saved, "4")
     }
 
     #[cfg(test)]
