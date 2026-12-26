@@ -5194,15 +5194,21 @@ fn selected_stock_writer_saves_one_note_from_the_original_bound_page() -> Result
         let request = "Make a note from this page".to_owned();
         let (accepted, prepared) = SelectedAdmission::with_gates(&[&fixture.writer], |store| {
             let mut reads = route::allowance();
-            let token = store
+            let snapshot = store
                 .selected_snapshot_with_budget(&fixture.scope, MAX_ITEMS, &mut reads)?
                 .unwrap()
-                .snapshot
-                .token;
+                .snapshot;
+            let token = snapshot.token.clone();
+            let verified = reads.usage().aggregates;
             let (binding, _, _) = fixture
                 .writer
-                .stock_successor_locked(store, &token, &facts, &mut reads)?
+                .stock_successor_locked(store, &token, &snapshot, &facts, &mut reads)?
                 .context("intact pair did not resolve to the original conversation")?;
+            assert_eq!(
+                reads.usage().aggregates,
+                verified,
+                "reopened an already verified notebook"
+            );
             assert_eq!(binding.receipt().conversation, conversation);
             assert_eq!(binding.receipt().observed_page, answer);
             ResidentPrepared::new_stock_bound(
@@ -5459,8 +5465,12 @@ fn selected_stock_writer_drafts_from_the_mask_and_keeps_the_original_turn() -> R
         assert!(policy.writer_preferences().config().handwriting.enabled);
         let (accepted, draft, target) = SelectedAdmission::with_gates(&[&reader], |store| {
             let mut reads = route::allowance();
+            let snapshot = store
+                .selected_snapshot_with_budget(reader.scope(), MAX_ITEMS, &mut reads)?
+                .context("missing stock Writer notebook")?
+                .snapshot;
             let (binding, _, _) = reader
-                .stock_successor_locked(store, &token, &facts, &mut reads)?
+                .stock_successor_locked(store, &token, &snapshot, &facts, &mut reads)?
                 .context("existing stock Writer circle binding absent")?;
             let observed_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
