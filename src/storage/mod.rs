@@ -1124,24 +1124,56 @@ impl Store {
         limit: usize,
         matches: impl Fn(&Envelope) -> bool,
     ) -> Result<(usize, Vec<Envelope>)> {
+        self.snapshot_linked_heads(&[], namespaces, limit, matches)
+    }
+
+    /// Always include the required keys. Search for related records only when
+    /// every key has heads. A tombstone or a conflict still has heads.
+    pub(crate) fn snapshot_linked_heads(
+        &self,
+        required: &[(Namespace, Uuid)],
+        namespaces: &[Namespace],
+        limit: usize,
+        matches: impl Fn(&Envelope) -> bool,
+    ) -> Result<(usize, Vec<Envelope>)> {
         ensure!((1..=MAX_ITEMS).contains(&limit), "invalid inspection bound");
         let inner = self
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("store mutex unavailable"))?;
-        let selected = inner.index.heads.iter().filter(|((ns, _), heads)| {
-            namespaces.contains(ns)
-                && heads.iter().any(|revision| {
-                    inner
-                        .index
-                        .records
-                        .get(revision)
-                        .is_some_and(|(record, _)| matches(record))
-                })
+        let index = &inner.index;
+        if required
+            .iter()
+            .any(|key| index.heads.get(key).is_none_or(BTreeSet::is_empty))
+        {
+            return Self::collect_snapshot(
+                index,
+                limit,
+                required.iter().filter_map(|key| index.heads.get(key)),
+            );
+        }
+        let selected = index.heads.iter().filter_map(|(key, heads)| {
+            (required.contains(key)
+                || (namespaces.contains(&key.0)
+                    && heads.iter().any(|revision| {
+                        index
+                            .records
+                            .get(revision)
+                            .is_some_and(|(record, _)| matches(record))
+                    })))
+            .then_some(heads)
         });
+        Self::collect_snapshot(index, limit, selected)
+    }
+
+    fn collect_snapshot<'a>(
+        index: &Index,
+        limit: usize,
+        selected: impl Iterator<Item = &'a BTreeSet<Uuid>>,
+    ) -> Result<(usize, Vec<Envelope>)> {
         let mut result = Vec::new();
         let mut metadata_bytes = 0usize;
-        for (_, heads) in selected {
+        for heads in selected {
             ensure!(
                 result
                     .len()
@@ -1150,8 +1182,7 @@ impl Store {
                 "inspection exceeds explicit bound"
             );
             for revision in heads {
-                let record = &inner
-                    .index
+                let record = &index
                     .records
                     .get(revision)
                     .context("head record unavailable")?
@@ -1166,7 +1197,7 @@ impl Store {
                 result.push(record.clone());
             }
         }
-        Ok((inner.index.unavailable, result))
+        Ok((index.unavailable, result))
     }
     /// Check exact revision provenance in the active replacement generation.
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
