@@ -350,13 +350,21 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn admit_selected_first_source(&mut self, _source: &ReaderFacts, _png: &[u8]) -> Result<()> {
+    fn admit_selected_first_source(
+        &mut self,
+        _source: &ReaderFacts,
+        _capture: &HistoricalCapture,
+    ) -> Result<()> {
         anyhow::bail!("selected first-page source unavailable")
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn admit_selected_blank_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
-        self.admit_selected_first_source(source, png)
+    fn admit_selected_blank_source(
+        &mut self,
+        source: &ReaderFacts,
+        capture: &HistoricalCapture,
+    ) -> Result<()> {
+        self.admit_selected_first_source(source, capture)
     }
 
     #[cfg(feature = "installed-resident-output")]
@@ -367,7 +375,11 @@ pub trait ResidentOutputBackend {
     }
 
     #[cfg(feature = "installed-resident-output")]
-    fn selected_neighbor_is_ordinary(&self, _facts: &ReaderFacts, _png: &[u8]) -> Result<bool> {
+    fn selected_neighbor_is_ordinary(
+        &self,
+        _facts: &ReaderFacts,
+        _capture: &HistoricalCapture,
+    ) -> Result<bool> {
         Ok(false)
     }
 
@@ -476,7 +488,7 @@ pub trait ResidentOutputBackend {
     fn owned_keyboard(&mut self) -> Result<Option<std::path::PathBuf>> {
         Ok(None)
     }
-    /// Pixels may be omitted only for a previously bound neighbor. Recheck its
+    /// Use the fully validated SDK capture, omitted only for a bound neighbor. Recheck its
     /// binding against live facts. Never identify an ordinary page by absence.
     #[allow(clippy::too_many_arguments)]
     fn classify(
@@ -485,7 +497,7 @@ pub trait ResidentOutputBackend {
         conversation: Uuid,
         runtime: &RuntimeIdentity,
         facts: &ReaderFacts,
-        pixels: Option<&[u8]>,
+        pixels: Option<&HistoricalCapture>,
         blank_start_source: bool,
         deadline: Instant,
         progress: &mut dyn FnMut() -> Result<()>,

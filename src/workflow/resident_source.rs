@@ -43,7 +43,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use remarkable_open_sdk::{
-    native_adapter::{ReaderFacts, Reply, RuntimeIdentity},
+    native_adapter::{HistoricalCapture, ReaderFacts, Reply, RuntimeIdentity},
     OperationId, Uuid,
 };
 use std::{
@@ -380,7 +380,7 @@ impl<'a> From<super::resident_output::ResidentOutputText<'a>> for ResidentReply<
 enum OutputPurpose<'a> {
     #[cfg(feature = "installed-resident-output")]
     Open {
-        retained: &'a [u8],
+        retained: &'a HistoricalCapture,
         recover_confirmed: bool,
     },
     Render(super::resident_output::ResidentOutputText<'a>),
@@ -2495,7 +2495,7 @@ impl ResidentSourceOwner {
         health: &mut ServiceHealth,
         expected: &remarkable_open_sdk::native_adapter::ReaderFacts,
         end: Instant,
-    ) -> Result<remarkable_open_sdk::native_adapter::HistoricalCapture> {
+    ) -> Result<HistoricalCapture> {
         let result = self
             .session
             .as_mut()
@@ -2531,7 +2531,7 @@ impl ResidentSourceOwner {
         expected: &remarkable_open_sdk::native_adapter::ReaderFacts,
         blank_start_source: bool,
         protect_source: bool,
-        pixels: Option<&[u8]>,
+        pixels: Option<&HistoricalCapture>,
         end: Instant,
     ) -> Result<super::resident_output::PageUse> {
         let runtime = self.session.as_ref().unwrap().identity();
@@ -2919,7 +2919,7 @@ impl ResidentSourceOwner {
         ledger: &crate::conversation::Ledger,
         conversation: crate::storage::Uuid,
         association: Option<&crate::conversation::HistoricalPageAssociation>,
-        retained: &[u8],
+        retained: &HistoricalCapture,
         continue_captured_reader: bool,
     ) -> Result<()> {
         use crate::conversation::HistoricalPageAssociationInspection::HistoricalCandidate;
@@ -3610,12 +3610,12 @@ impl ResidentSourceOwner {
         let blank_start_source = self.blank_start_requested();
         let current = {
             let captured;
-            let source_png = match purpose {
+            let source_capture = match purpose {
                 #[cfg(feature = "installed-resident-output")]
                 OutputPurpose::Open { retained, .. } => retained,
                 OutputPurpose::Render(_) => {
                     captured = self.output_capture(health, &original, end)?;
-                    captured.png()
+                    &captured
                 }
             };
             self.output_role(
@@ -3629,7 +3629,7 @@ impl ResidentSourceOwner {
                     purpose,
                     OutputPurpose::Render(ResidentOutputText::WriterSourceDraft(_))
                 ),
-                Some(source_png),
+                Some(source_capture),
                 end,
             )?
         };
@@ -3788,7 +3788,7 @@ impl ResidentSourceOwner {
                         &expected,
                         false,
                         false,
-                        capture.as_ref().map(|image| image.png()),
+                        capture.as_ref(),
                         end,
                     )?
                 };
@@ -7778,9 +7778,12 @@ pub(crate) mod tests {
         }
 
         #[cfg(feature = "installed-resident-output")]
-        fn admit_selected_first_source(&mut self, source: &ReaderFacts, png: &[u8]) -> Result<()> {
-            assert!(source.order().contains(&source.page().page));
-            image::load_from_memory(png)?;
+        fn admit_selected_first_source(
+            &mut self,
+            source: &ReaderFacts,
+            capture: &HistoricalCapture,
+        ) -> Result<()> {
+            assert_eq!(source, capture.before());
             if self.stock_notebook_page.is_some() {
                 self.early_source = Some((source.clone(), Rc::new(RefCell::new(None))));
             }
@@ -7854,8 +7857,12 @@ pub(crate) mod tests {
         }
 
         #[cfg(feature = "installed-resident-output")]
-        fn selected_neighbor_is_ordinary(&self, _facts: &ReaderFacts, png: &[u8]) -> Result<bool> {
-            image::load_from_memory(png)?;
+        fn selected_neighbor_is_ordinary(
+            &self,
+            facts: &ReaderFacts,
+            capture: &HistoricalCapture,
+        ) -> Result<bool> {
+            assert_eq!(facts, capture.before());
             Ok(true)
         }
         #[cfg(feature = "installed-resident-output")]
@@ -8085,7 +8092,7 @@ pub(crate) mod tests {
             conversation: ConversationId,
             _: &RuntimeIdentity,
             _facts: &ReaderFacts,
-            _pixels: Option<&[u8]>,
+            _pixels: Option<&HistoricalCapture>,
             _blank_start_source: bool,
             _: Instant,
             _: &mut dyn FnMut() -> Result<()>,
@@ -8113,7 +8120,7 @@ pub(crate) mod tests {
                     || (self.unwritten_scene_root.is_some() && source.page() == _facts.page())
                 {
                     *captured.borrow_mut() = Some(crate::storage::digest(
-                        _pixels.context("source image missing")?,
+                        _pixels.context("source image missing")?.png(),
                     ));
                     return Ok(ordinary());
                 }

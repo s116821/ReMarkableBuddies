@@ -43,6 +43,7 @@ remarkable-open-sdk = { git = "https://github.com/s116821/ReMarkableOpenSDK", re
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+png = { version = "0.18", optional = true }
 evdev = "0.13"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 nix = { version = "0.29", features = ["ioctl", "poll"] }
@@ -55,7 +56,7 @@ path = "src/lib.rs"
 [features]
 drive-slot-qualification = []
 development-input-diagnostics = []
-development-resident-bootstrap = []
+development-resident-bootstrap = ["dep:png"]
 development-native-close = ["development-resident-bootstrap", "remarkable-open-sdk/development-native-close"]
 installed-resident-output = ["development-resident-bootstrap", "development-input-diagnostics", "nix/inotify"]
 stock-pdf-qualification = ["installed-resident-output", "dep:hayro"]

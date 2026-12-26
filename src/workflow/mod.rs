@@ -403,7 +403,7 @@ impl Workflow {
             ledger,
             conversation,
             association.as_ref(),
-            capture.original_source_png(),
+            capture.original_capture(),
             continue_captured_reader,
         )
     }
