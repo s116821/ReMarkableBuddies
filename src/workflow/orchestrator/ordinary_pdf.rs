@@ -852,7 +852,8 @@ impl<M: LLMEngine> Orchestrator<M> {
             timestamp,
             prepared,
         )?;
-        attempt.advance_pdf_evidence(ledger, &expected, evidence.root())?;
+        let request_root = evidence.root();
+        attempt.advance_pdf_evidence(ledger, &expected, request_root.clone())?;
         let answer = {
             let workflow = RefCell::new(&mut self.workflow);
             let offered = std::cell::Cell::new(false);
@@ -862,6 +863,17 @@ impl<M: LLMEngine> Orchestrator<M> {
             };
             let check = || {
                 progress()?;
+                // Do not wait for a save before starting the provider or hold
+                // the evidence lock while committing a new user message.
+                if offered.get() {
+                    if let Some(root) = request_root.0.first() {
+                        workflow.borrow_mut().check_handwritten_submit(
+                            ledger,
+                            dispatch.config,
+                            *root,
+                        )?;
+                    }
+                }
                 evidence.with_current(ledger, || Ok(()))
             };
             let submit = |call: &mut dyn FnMut() -> Result<()>| {
@@ -895,8 +907,16 @@ impl<M: LLMEngine> Orchestrator<M> {
                 submit,
             )
         };
+        if self.workflow.has_editor_successor() {
+            // The provider has unwound. Leave the draft and peer together for
+            // the ordinary typed loop rather than publishing a late failure.
+            return Err(crate::workflow::resident_source::editor::Submitted.into());
+        }
         if let Some(owner) = self.workflow.resident_source.as_mut() {
             owner.clear_reader_progress();
+        }
+        if source.book.is_none() {
+            self.workflow.end_next_message_wait();
         }
         let opened = self.workflow.opened_submission().is_some();
         let guard_failure = |error: anyhow::Error, root| {

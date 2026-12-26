@@ -1135,6 +1135,10 @@ impl Workflow {
             );
             self.invalidate_history();
             anyhow::ensure!(!self.runtime_failed(), "Resident source health failed");
+            #[cfg(feature = "installed-resident-output")]
+            if self.has_editor_successor() {
+                return Ok(true);
+            }
             let health = self.service_health.as_mut().expect("selected health owner");
             let owner = self.resident_source.as_mut().unwrap();
             let writer_enabled = config.is_none_or(|settings| settings.admits_writer(false));

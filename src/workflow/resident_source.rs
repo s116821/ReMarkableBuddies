@@ -487,7 +487,7 @@ struct DisplayedReaderPrefix {
     // Confirm all staged text and the final answer against the original scene.
     watch: Box<dyn super::resident_output::ReaderSaveObservation>,
     // A missing save event can be retried. A lost or conflicting witness is final.
-    prewrite: Result<Option<String>, ()>,
+    prewrite: Result<Option<super::resident_output::ReaderReplySave>, ()>,
 }
 
 #[cfg(feature = "installed-resident-output")]
@@ -1906,7 +1906,12 @@ impl ResidentSourceOwner {
                 self.reader_save = None;
             }
         }
-        if let Some(session) = &mut self.session {
+        // The accepted draft must be cleared on the connection that offered it.
+        #[cfg(feature = "installed-resident-output")]
+        let keep_editor = self.editor.has_successor() && (result.is_ok() || edited_after_reply);
+        #[cfg(not(feature = "installed-resident-output"))]
+        let keep_editor = false;
+        if let Some(session) = self.session.as_mut().filter(|_| !keep_editor) {
             session.finish();
             self.reconnect = true;
         }
@@ -1928,6 +1933,11 @@ impl ResidentSourceOwner {
         }
         self.canceled = false;
         self.foreground_interrupted = false;
+        // Input that submitted the successor ended the previous foreground
+        // write. It is not an error for the newly accepted request.
+        if keep_editor {
+            return Ok(());
+        }
         // Only a distinct release can begin another request.
         if canceled {
             #[cfg(feature = "installed-resident-output")]
@@ -3229,17 +3239,21 @@ impl ResidentSourceOwner {
         let receipt = opened.association.receipt();
         prefix.prewrite = match prefix.watch.observe_original_prefix(&prefix.typed) {
             Ok(None) => Ok(None),
-            Ok(Some(observation))
-                if observation.document == receipt.observed_document
-                    && observation.page == receipt.observed_page
-                    && observation.session == runtime_session(&opened.placement.runtime)
-                    && !observation.visit.is_empty() =>
+            Ok(Some(mut save))
+                if save.observation.document == receipt.observed_document
+                    && save.observation.page == receipt.observed_page
+                    && save.observation.session == runtime_session(&opened.placement.runtime)
+                    && !save.observation.visit.is_empty()
+                    && save
+                        .observation
+                        .content_revision
+                        .as_deref()
+                        .is_some_and(crate::storage::valid_digest) =>
             {
-                observation
-                    .content_revision
-                    .filter(|revision| crate::storage::valid_digest(revision))
-                    .map(Some)
-                    .ok_or(())
+                if !self.editor.enabled() || prefix.question.is_none() {
+                    save.baseline = None;
+                }
+                Ok(Some(save))
             }
             _ => Err(()),
         };
@@ -3315,7 +3329,7 @@ impl ResidentSourceOwner {
                 }
             })
             .and_then(|shown| shown.prewrite.as_ref().ok())
-            .and_then(|revision| revision.as_deref());
+            .and_then(|saved| saved.as_ref()?.observation.content_revision.as_deref());
         attempt.retain_answer_for_page(ledger, &opened.association, scene_sha256)?;
         opened.answer_retained = true;
         Ok(())

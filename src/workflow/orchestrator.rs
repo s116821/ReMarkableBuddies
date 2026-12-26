@@ -548,6 +548,11 @@ impl<M: LLMEngine> Orchestrator<M> {
                 config,
                 request.as_mut(),
             );
+            // Progress errors can be normalized by the model transport. Only a
+            // retained successor, not arbitrary input, replaces this request.
+            if self.workflow.has_editor_successor() {
+                return Ok(());
+            }
             if let (Some(binding), Some(request), Err(error)) = (opened, request, &result) {
                 self.workflow.finish_recognition_feedback();
                 if let Err(feedback_error) = self.present_opened_failure(&binding, request, error) {

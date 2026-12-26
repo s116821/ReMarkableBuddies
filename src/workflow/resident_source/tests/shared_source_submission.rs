@@ -2307,7 +2307,7 @@ struct PageFirstModel {
     answer: String,
     legacy_answer_binding: bool,
     refuse_at: Option<usize>,
-    submit_during_answer: Option<Box<dyn FnOnce() -> Result<()>>>,
+    submit_during_answer: bool,
     fail_source_readback: Option<(Arc<Store>, usize)>,
     reader_enabled: bool,
     writer_enabled: bool,
@@ -2418,11 +2418,8 @@ impl crate::LLMEngine for PageFirstModel {
                 std::fs::write(&switch.signal, serde_json::to_vec(&switch.destination)?)?;
             }
         }
-        if step == 1 {
-            if let Some(submit) = self.submit_during_answer.take() {
-                submit()?;
-                progress()?;
-            }
+        if step == 1 && self.submit_during_answer {
+            progress()?;
         }
         // Fault the next read after the model handoff releases Store locks.
         if self
@@ -3075,10 +3072,15 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
             !self.switch.as_ref().is_some_and(|switch| switch.is_file()),
             "fixture Reader save visit changed"
         );
-        self.observe_original_prefix(expected)
+        Ok(self
+            .observe_original_prefix(expected)?
+            .map(|save| save.observation))
     }
 
-    fn observe_original_prefix(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
+    fn observe_original_prefix(
+        &mut self,
+        expected: &str,
+    ) -> Result<Option<crate::workflow::resident_output::ReaderReplySave>> {
         let scene = self.scene.borrow();
         let saved = if self.immediate_writes {
             scene.concat()
@@ -3101,11 +3103,17 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
             return Ok(None);
         }
         let mut observation = self.observation(&saved, self.evidence_procedure);
-        if self.native_scene {
-            observation.content_revision =
-                Some(crate::storage::digest(&staged_question_scene(&saved)));
-        }
-        Ok(Some(observation))
+        let baseline = if self.native_scene {
+            let bytes = staged_question_scene(&saved);
+            observation.content_revision = Some(crate::storage::digest(&bytes));
+            Some(crate::device::native_text::read(&bytes)?)
+        } else {
+            None
+        };
+        Ok(Some(crate::workflow::resident_output::ReaderReplySave {
+            observation,
+            baseline,
+        }))
     }
 
     fn observe_released(
@@ -3115,15 +3123,7 @@ impl crate::workflow::resident_output::ReaderSaveObservation for SavedScene {
     ) -> Result<Option<(crate::workflow::resident_output::ReaderReplySave, bool)>> {
         let here = !self.switch.as_ref().is_some_and(|switch| switch.is_file());
         let saved = if self.native_scene {
-            let Some(observation) = self.observe_original_prefix(expected)? else {
-                return Ok(None);
-            };
-            Some(crate::workflow::resident_output::ReaderReplySave {
-                observation,
-                baseline: Some(crate::device::native_text::read(&staged_question_scene(
-                    expected,
-                ))?),
-            })
+            self.observe_original_prefix(expected)?
         } else {
             self.submitted_scene(expected)?
         };
@@ -3147,12 +3147,7 @@ impl SavedScene {
             self.evidence_procedure,
             INSTALLED_SUBMITTED_READBACK | crate::conversation::INSTALLED_FIRST_COMPOSER_READBACK
         ) {
-            return Ok(self.observe_original_prefix(expected)?.map(|observation| {
-                ReaderReplySave {
-                    observation,
-                    baseline: None,
-                }
-            }));
+            return self.observe_original_prefix(expected);
         }
         let scene = self.scene.borrow();
         let Some(saved) = scene.last().filter(|saved| *saved != &self.previous) else {
@@ -3549,7 +3544,7 @@ fn installed_reader_leaves_later_submit_current_when_its_answer_is_superseded() 
             None,
         )],
         false,
-        None,
+        Some(SavedReadback::DuringRender),
     )
 }
 
@@ -4645,6 +4640,11 @@ fn check_ordinary_submissions(
                 .borrow_mut()
                 .push("interrupt before observing insertion");
         }
+        let submit_during_answer = matches!(failure, Some(SubmissionFailure::SupersededAnswer));
+        if submit_during_answer {
+            owner.editor.enable_shortcut_fixture();
+            owner.editor.scripted_followup = Some("double that");
+        }
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
         let rendered_pages = Rc::new(RefCell::new(Vec::new()));
@@ -4726,7 +4726,8 @@ fn check_ordinary_submissions(
                 || writer_readback
                 || depart_before_save)
                 .then(|| switch.clone()),
-            native_question_scene: saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving),
+            native_question_scene: submit_during_answer
+                || saved_readback == Some(SavedReadback::ConfirmedBeforeLeaving),
             saved_reader_procedure: match saved_readback {
                 Some(
                     SavedReadback::WithUnsentDraft { .. }
@@ -4782,44 +4783,7 @@ fn check_ordinary_submissions(
         let dispatch =
             Dispatch::local(&config, &ledger)?.with_regional_writer_model("fixture".into());
         let steps = Rc::new(Cell::new(usize::from(!writer_enabled)));
-        let accepted = Rc::new(RefCell::new(None));
-        let submit_during_answer = matches!(failure, Some(SubmissionFailure::SupersededAnswer))
-            .then(|| {
-                let accepted = accepted.clone();
-                let ledger = Ledger::new(store.clone());
-                let conversation = was_classified.clone();
-                let opened_page = observed_open_page.clone();
-                Box::new(move || -> Result<()> {
-                    let conversation = conversation.get().context("Reader binding missing")?;
-                    let target = ConversationId::parse_str(&std::fs::read_to_string(opened_page)?)?;
-                    let exchange = ConversationId::new_v4();
-                    let text = "double that";
-                    let submitted = ledger.submit_composer_draft_at(
-                        ledger.expected(Namespace::Conversation, conversation)?,
-                        Turn {
-                            id: crate::writer::stage(exchange, "composer-user"),
-                            conversation,
-                            exchange,
-                            sequence: 0,
-                            role: Role::User,
-                            mode: Mode::Reader,
-                            outcome: Outcome::Interpreted,
-                            text: Some(text.into()),
-                            sources: vec![],
-                            correction_of: None,
-                            created_ms: 1,
-                            updated_ms: 1,
-                            completion: None,
-                        },
-                        text,
-                        document,
-                        target,
-                        "test-editor-visit",
-                    )?;
-                    accepted.replace(Some(submitted));
-                    Ok(())
-                }) as Box<dyn FnOnce() -> Result<()>>
-            });
+
         let model = PageFirstModel {
             case: case.clone(),
             title_save,
@@ -5017,15 +4981,21 @@ fn check_ordinary_submissions(
             continue;
         }
         if matches!(failure, Some(SubmissionFailure::SupersededAnswer)) {
-            result.expect_err("the original answer was superseded");
+            result?;
             assert_eq!(
                 steps.get(),
                 2,
                 "recognition and the original provider request"
             );
-            let next = accepted
-                .take()
-                .context("fixture never committed the later Submit")?;
+            let mut workflow = service.into_workflow();
+            assert!(workflow.has_editor_successor());
+            assert!(workflow.wait_for_idle_batch(None, Some(&config))?);
+            let offer = workflow
+                .take_editor_offer()
+                .context("Missing draft handoff")?;
+            assert!(workflow.take_editor_offer().is_none());
+            let visit = offer.armed.observation().clone();
+            let next = offer.retained.context("Draft was not committed")?.user;
             next.check_current(&ledger)
                 .context("old failure invalidated the later Submit")?;
             let records = ledger.inspect(next.turn().conversation, false)?;
@@ -5044,7 +5014,24 @@ fn check_ordinary_submissions(
                 ]
             );
             assert!(!written.borrow().iter().any(|write| write.contains("A:")));
-            drop((service, dispatch, ledger, store));
+            let editor = &mut workflow.resident_source.as_mut().unwrap().editor;
+            let peer = editor
+                .pending_draft
+                .take()
+                .context("Lost draft connection")?;
+            let submitted = peer
+                .acknowledge(&ledger, next)?
+                .context("Draft not cleared")?;
+            super::installed_reader_memory::check_submitted_reader(
+                &ledger,
+                &config,
+                submitted,
+                visit,
+                Some((QUESTION, None)),
+                None,
+                None,
+            )?;
+            drop((workflow, dispatch, ledger, store));
             std::fs::remove_dir_all(base)?;
             continue;
         }
@@ -7215,7 +7202,7 @@ fn check_reopened_replacement(
         answer: "Four.".into(),
         legacy_answer_binding: false,
         refuse_at: None,
-        submit_during_answer: None,
+        submit_during_answer: false,
         fail_source_readback: None,
         reader_enabled: true,
         writer_enabled: true,
