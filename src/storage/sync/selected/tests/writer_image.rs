@@ -4462,10 +4462,12 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             self.provider_calls.set(self.provider_calls.get() + 1);
             if call == self.fail_at {
                 if let Some(submit) = self.submit_followup.take() {
+                    // A failure in the injected Submit must not turn into a model failure.
                     submit(
-                        self.opened.get().context("Reader page absent")?,
+                        self.opened.get().expect("Reader page absent"),
                         &self.saved_scene.borrow().concat(),
-                    )?;
+                    )
+                    .expect("Submit during the shared handwritten answer");
                     progress()?;
                     return Ok("4".into());
                 }
@@ -4573,7 +4575,8 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             let reader = reader.clone();
             let reopen = policy.fixture_reopener();
             Box::new(move |target: Uuid, saved: &str| {
-                let (policy, token) = reopen(&reader)?;
+                let (policy, token) =
+                    reopen(&reader).context("reopen shared Reader preferences")?;
                 submit_during_handwritten_answer(&reader, &policy, &token, document, target, saved)
             }) as SubmitFollowup
         });
@@ -4637,11 +4640,11 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 })
                 .collect();
             assert_eq!(turns.len(), expected.len(), "{result:?}");
-            assert!(turns.iter().zip(expected).all(|(turn, text)| {
-                turn.role == Role::User
-                    && turn.outcome == Outcome::Interpreted
-                    && turn.text.as_deref() == Some(text)
-            }));
+            for (turn, text) in turns.iter().zip(expected) {
+                assert_eq!(turn.role, Role::User, "{result:?}");
+                assert_eq!(turn.outcome, Outcome::Interpreted, "{result:?}");
+                assert_eq!(turn.text.as_deref(), Some(text), "{result:?}");
+            }
             assert_eq!(
                 fixture.writes.borrow().as_slice(),
                 ["ReMarkableBuddies\n\nAbout: arithmetic\nQ: 24 / 6\n"]
@@ -4918,7 +4921,7 @@ fn submit_during_handwritten_answer(
     observed.visit = "stale-fixture-visit".into();
     assert!(submit(EARLY_CLARIFICATION, &observed).is_err());
     observed.visit.clone_from(&saved.visit);
-    let submitted = submit(EARLY_CLARIFICATION, &observed)?;
+    let submitted = submit(EARLY_CLARIFICATION, &observed).context("retain the clarification")?;
     assert_eq!(submitted.user().text.as_deref(), Some(EARLY_CLARIFICATION));
     assert!(submitted.user().sources.is_empty());
     assert!(submit(EARLY_CLARIFICATION, &observed).is_err());
