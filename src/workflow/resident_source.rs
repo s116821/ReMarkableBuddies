@@ -491,6 +491,14 @@ struct DisplayedReaderPrefix {
 }
 
 #[cfg(feature = "installed-resident-output")]
+impl DisplayedReaderPrefix {
+    fn saved_revision(&self) -> Option<&str> {
+        let saved = self.prewrite.as_ref().ok()?.as_ref()?;
+        saved.observation.content_revision.as_deref()
+    }
+}
+
+#[cfg(feature = "installed-resident-output")]
 pub(in crate::workflow) struct SelectedReaderPrefix {
     reused: Option<SelectedFirstOutputTarget>,
     pub(in crate::workflow) question: String,
@@ -3328,8 +3336,7 @@ impl ResidentSourceOwner {
                     }
                 }
             })
-            .and_then(|shown| shown.prewrite.as_ref().ok())
-            .and_then(|saved| saved.as_ref()?.observation.content_revision.as_deref());
+            .and_then(DisplayedReaderPrefix::saved_revision);
         attempt.retain_answer_for_page(ledger, &opened.association, scene_sha256)?;
         opened.answer_retained = true;
         Ok(())
