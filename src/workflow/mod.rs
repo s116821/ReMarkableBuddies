@@ -1150,18 +1150,21 @@ impl Workflow {
                 });
             #[cfg(not(feature = "installed-resident-output"))]
             let history = false;
-            let released = match self.device.wait_for_resident_reader(
+            let released = match self.device.wait_for_resident_activity(
                 writer_enabled,
                 None,
                 history,
-                &mut || {
+                &mut |idle| {
                     owner.progress_idle(health)?;
                     #[cfg(feature = "installed-resident-output")]
                     if let Some(settings) = config.filter(|settings| {
                         use conversation_dispatch::RuntimeRoute;
                         RuntimeRoute::for_config(settings) == RuntimeRoute::OrdinaryLocal
                     }) {
-                        owner.check_editor(health, settings.reader_enabled())?;
+                        return owner.check_editor(health, settings.reader_enabled(), idle);
+                    }
+                    if let Some(input) = idle {
+                        input.wait_for_input(crate::device::request_input::INPUT_POLL_INTERVAL)?;
                     }
                     Ok(())
                 },

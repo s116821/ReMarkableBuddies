@@ -912,35 +912,66 @@ impl ResidentSourceOwner {
                     .is_some_and(|save| save.released_page.is_some()))
     }
 
+    fn wait_when_idle(
+        &self,
+        idle: Option<&crate::device::input_observer::InputObserver>,
+        watch_visits: bool,
+    ) -> Result<()> {
+        let Some(input) = idle else { return Ok(()) };
+        // A held gesture, unconfirmed save or live composer still needs
+        // short checks. A queued Submit must not wake us until its save.
+        if !input.quiescent()
+            || self.reader_save.is_some()
+            || !self.editor.returned.is_empty()
+            || self.editor.subscription.is_some()
+            || self.editor.baseline.is_some()
+            || (watch_visits && self.editor.visit_pending)
+        {
+            return input.wait_for_input(crate::device::request_input::INPUT_POLL_INTERVAL);
+        }
+        // Input and visit events wake immediately. Bound silent periods so
+        // the service still checks its owner and the input device inventory.
+        let visits = self.editor.visits.as_ref().filter(|_| watch_visits);
+        input
+            .wait_for_activity(
+                std::time::Duration::from_millis(250),
+                visits.map(VisitEvents::descriptor),
+            )
+            .map(|_| ())
+    }
+
     pub(in crate::workflow) fn check_selected_editor(
         &mut self,
         health: &mut ServiceHealth,
         reader: Option<&SelectedAdmission>,
+        idle: Option<&crate::device::input_observer::InputObserver>,
     ) -> Result<()> {
         // A saved handwritten reply needs the live editor but no shortcut.
-        if let Some(reader) = reader.filter(|_| {
+        let watching = reader.filter(|_| {
             self.editor.enabled()
                 || self.editor.deferred.is_some()
                 || !self.editor.returned.is_empty()
-        }) {
+        });
+        if let Some(reader) = watching {
             self.check_visit(health, true, Some(reader));
         }
         if self.selected_editor_ready() && self.editor_submitted(health, DraftWait::Idle)? {
             return Err(Submitted.into());
         }
-        Ok(())
+        self.wait_when_idle(idle, watching.is_some())
     }
 
     pub(in crate::workflow) fn check_editor(
         &mut self,
         health: &mut ServiceHealth,
         reader: bool,
+        idle: Option<&crate::device::input_observer::InputObserver>,
     ) -> Result<()> {
         self.check_visit(health, reader, None);
         if self.editor_submitted(health, DraftWait::Idle)? {
             return Err(Submitted.into());
         }
-        Ok(())
+        self.wait_when_idle(idle, true)
     }
 }
 

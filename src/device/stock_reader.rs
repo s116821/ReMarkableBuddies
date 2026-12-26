@@ -205,6 +205,10 @@ pub(crate) struct VisitEvents {
 }
 
 impl VisitEvents {
+    pub(crate) fn descriptor(&self) -> std::os::fd::BorrowedFd<'_> {
+        std::os::fd::AsFd::as_fd(&self.events)
+    }
+
     pub(crate) fn new(notebook: &Notebook) -> Result<Self> {
         let events = Inotify::init(InitFlags::IN_NONBLOCK | InitFlags::IN_CLOEXEC)?;
         let mask = Event::IN_ONLYDIR
@@ -1043,12 +1047,18 @@ mod tests {
             let successor = Uuid::new_v4();
             let notebook = Notebook::fixture(root.clone());
             let visits = VisitEvents::new(&notebook)?;
+            let input = crate::device::input_observer::InputObserver::scripted(vec![]);
+            let visit_ready =
+                || input.wait_for_activity(std::time::Duration::ZERO, Some(visits.descriptor()));
+            assert!(!visit_ready()?);
             assert!(!visits.changed()?);
             fs::write(
                 &notebook.settings,
                 format!("[General]\nLastOpen=@ByteArray({document})\n"),
             )?;
+            assert!(visit_ready()?);
             assert!(visits.changed()?);
+            assert!(!visit_ready()?);
             let meta = root.join(format!("{document}.metadata"));
             let content = root.join(format!("{document}.content"));
             let active = |selected| {

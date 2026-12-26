@@ -35,7 +35,7 @@ type BoundReading = ();
 
 pub(super) fn wait_for_release_using<T>(
     workflow: &mut Workflow,
-    wait: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
+    wait: impl FnOnce(&mut crate::device::request_input::ResidentProgress<'_>) -> Result<T>,
 ) -> Result<T> {
     // A replacement offered during generation owns the current editor peer.
     // Drain it before idle processing can start a new visit or gesture.
@@ -56,11 +56,19 @@ pub(super) fn wait_for_release_using<T>(
         .service_health
         .as_mut()
         .context("selected service health absent")?;
-    wait(&mut || {
+    wait(&mut |idle| {
         owner.progress_idle(health)?;
         #[cfg(feature = "installed-resident-output")]
-        owner.check_selected_editor(health, reader.as_deref())?;
-        Ok(())
+        {
+            owner.check_selected_editor(health, reader.as_deref(), idle)
+        }
+        #[cfg(not(feature = "installed-resident-output"))]
+        {
+            if let Some(input) = idle {
+                input.wait_for_input(crate::device::request_input::INPUT_POLL_INTERVAL)?;
+            }
+            Ok(())
+        }
     })
 }
 
