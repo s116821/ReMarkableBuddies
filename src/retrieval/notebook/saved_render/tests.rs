@@ -146,8 +146,10 @@ fn saved_page(id: Uuid, bytes: &[u8]) -> SavedPage<'_> {
     SavedPage {
         id,
         scene: bytes,
-        template_svg: Some(WHITE),
-        template_png: None,
+        paper: SavedPaper::Graphics {
+            svg: Some(WHITE),
+            png: None,
+        },
     }
 }
 
@@ -160,7 +162,14 @@ fn saved_render_keeps_blank_page_and_full_extent_in_native_order() -> Result<()>
     let last_y = MAX_HEIGHT - 24;
     let mut raster = NotebookRaster::default();
     for id in originals {
-        raster.push(saved_page(id, &scene(None)), &mut || Ok(()))?;
+        raster.push(
+            SavedPage {
+                id,
+                scene: &scene(None),
+                paper: SavedPaper::BuiltInBlank,
+            },
+            &mut || Ok(()),
+        )?;
     }
     raster.push(
         saved_page(last, &scene(Some((last_y as f32, Pen::FinelinerV2 as u32)))),
@@ -223,15 +232,22 @@ const DOTS: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14
 fn saved_render_excludes_stock_ruling_and_keeps_paper_only_pages() -> Result<()> {
     let ink = scene(Some((340.0, Pen::FinelinerV2 as u32)));
     let blank = scene(None);
-    for template in [RULED, GRID, DOTS] {
+    for template in [Some(RULED), Some(GRID), Some(DOTS), None] {
+        let paper = || match template {
+            Some(svg) => SavedPaper::Graphics {
+                svg: Some(svg),
+                png: None,
+            },
+            None => SavedPaper::NativePattern,
+        };
         let mut raster = NotebookRaster::default();
         let ink_page = Uuid::new_v4();
         let paper_only = Uuid::new_v4();
         let mut page = saved_page(ink_page, &ink);
-        page.template_svg = Some(template);
+        page.paper = paper();
         raster.push(page, &mut || Ok(()))?;
         let mut page = saved_page(paper_only, &blank);
-        page.template_svg = Some(template);
+        page.paper = paper();
         raster.push(page, &mut || Ok(()))?;
 
         let painted = image::load_from_memory(&raster.originals[0].1)?.to_rgba8();
@@ -291,8 +307,10 @@ fn saved_render_omits_printed_heading_and_keeps_black_and_white_ink() -> Result<
             SavedPage {
                 id,
                 scene: &bytes,
-                template_svg: None,
-                template_png: Some(&png),
+                paper: SavedPaper::Graphics {
+                    svg: None,
+                    png: Some(&png),
+                },
             },
             &mut || Ok(()),
         )?;
@@ -349,12 +367,17 @@ fn saved_render_checks_pinned_paper_variants_and_refuses_pattern_stretch() -> Re
     let blank = scene(None);
     let mut raster = NotebookRaster::default();
     let mut page = saved_page(Uuid::new_v4(), &blank);
-    page.template_svg = Some(RULED);
-    page.template_png = Some(&png);
+    page.paper = SavedPaper::Graphics {
+        svg: Some(RULED),
+        png: Some(&png),
+    };
     raster.push(page, &mut || Ok(()))?;
 
     let mut mismatch = saved_page(Uuid::new_v4(), &blank);
-    mismatch.template_png = Some(&png);
+    mismatch.paper = SavedPaper::Graphics {
+        svg: Some(WHITE),
+        png: Some(&png),
+    };
     let err = raster.push(mismatch, &mut || Ok(())).unwrap_err();
     assert_eq!(err.to_string(), "saved paper SVG and PNG variants disagree");
 
@@ -363,8 +386,10 @@ fn saved_render_checks_pinned_paper_variants_and_refuses_pattern_stretch() -> Re
         Pen::FinelinerV2 as u32,
     )));
     let mut page = saved_page(Uuid::new_v4(), &extended);
-    page.template_svg = None;
-    page.template_png = Some(&png);
+    page.paper = SavedPaper::Graphics {
+        svg: None,
+        png: Some(&png),
+    };
     let err = raster.push(page, &mut || Ok(())).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -390,10 +415,16 @@ fn saved_render_refuses_partial_interpretation() -> Result<()> {
     }
     let blank = scene(None);
     let mut page = saved_page(id, &blank);
-    page.template_svg = Some(NONWHITE);
+    page.paper = SavedPaper::Graphics {
+        svg: Some(NONWHITE),
+        png: None,
+    };
     assert!(raster.push(page, &mut || Ok(())).is_err());
     let mut page = saved_page(id, &blank);
-    page.template_svg = None;
+    page.paper = SavedPaper::Graphics {
+        svg: None,
+        png: None,
+    };
     assert!(raster.push(page, &mut || Ok(())).is_err());
     assert!(raster.originals.is_empty());
     Ok(())

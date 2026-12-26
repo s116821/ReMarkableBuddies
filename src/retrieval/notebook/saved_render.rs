@@ -35,8 +35,16 @@ pub(crate) use stock_text::text_scene_strokes;
 pub(crate) struct SavedPage<'a> {
     pub id: Uuid,
     pub scene: &'a [u8],
-    pub template_svg: Option<&'a [u8]>,
-    pub template_png: Option<&'a [u8]>,
+    pub paper: SavedPaper<'a>,
+}
+
+pub(crate) enum SavedPaper<'a> {
+    BuiltInBlank,
+    NativePattern,
+    Graphics {
+        svg: Option<&'a [u8]>,
+        png: Option<&'a [u8]>,
+    },
 }
 
 /// The installed editor has already rendered the paper, text and ink together.
@@ -228,7 +236,17 @@ impl NotebookRaster {
         );
         progress()?;
         let (scene, height) = saved_scene(page.scene)?;
-        let patterned = paper::is_patterned(page.template_svg, page.template_png, height)?;
+        let patterned = match page.paper {
+            SavedPaper::BuiltInBlank => false,
+            SavedPaper::NativePattern => {
+                ensure!(
+                    height == DEFAULT_HEIGHT,
+                    "patterned saved paper cannot extend beyond its native canvas"
+                );
+                true
+            }
+            SavedPaper::Graphics { svg, png } => paper::is_patterned(svg, png, height)?,
+        };
         progress()?;
 
         // Keep white strokes visible while leaving all template pixels out of OCR.
