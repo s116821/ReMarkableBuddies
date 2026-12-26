@@ -56,6 +56,7 @@ pub(super) struct DraftInput {
     history: Option<Box<LiveExchange>>,
     returned: Vec<revisit::ReturnedAnswer>,
     deferred: Option<Box<revisit::SharedReturn>>,
+    pub(super) notices: revisit::Notices,
     baseline: Option<StockTypedBaseline>,
     subscription: Option<Subscription>,
     offer: Option<Offer>,
@@ -458,6 +459,48 @@ impl ResidentSourceOwner {
         }
     }
 
+    pub(in crate::workflow) fn keep_reader_notice(
+        &mut self,
+        generation: Uuid,
+        root: Uuid,
+        question: &str,
+        message: &'static str,
+    ) {
+        if !self.opened_foreground_interrupted() {
+            return;
+        }
+        self.observe_saved_reader_prefix();
+        let Some(opened) = self
+            .opened_output
+            .as_ref()
+            .filter(|page| !page.render_started)
+        else {
+            return;
+        };
+        let Some(prefix) = opened
+            .prefix
+            .as_ref()
+            .filter(|p| p.question.as_deref() == Some(question))
+        else {
+            return;
+        };
+        let Ok(Some(scene)) = &prefix.prewrite else {
+            return;
+        };
+        self.editor.notices.insert(
+            opened.association.receipt().conversation,
+            revisit::Notice {
+                generation,
+                root,
+                binding: opened.association.binding_revision(),
+                scene: scene.clone(),
+                question: question.to_owned(),
+                message,
+            },
+        );
+        self.editor.visit_pending = true;
+    }
+
     fn check_visit(
         &mut self,
         health: &mut ServiceHealth,
@@ -493,6 +536,7 @@ impl ResidentSourceOwner {
         let mut attempted = false;
         let listen = self.editor.enabled();
         let mut deferred = self.editor.deferred.take();
+        let mut notices = std::mem::take(&mut self.editor.notices);
         let insert = |conversation: Uuid, insertion, start: &mut dyn FnMut() -> Result<()>| {
             attempted = true;
             self.reconnect = true;
@@ -512,9 +556,17 @@ impl ResidentSourceOwner {
         };
         let visit = match shared {
             Some(admission) => revisit::shared(admission, &identity, &mut deferred, insert),
-            None => revisit::selected(&Ledger::new(store), &identity, reader, listen, insert),
+            None => revisit::selected(
+                &Ledger::new(store),
+                &identity,
+                reader,
+                listen,
+                &mut notices,
+                insert,
+            ),
         };
         self.editor.deferred = deferred;
+        self.editor.notices = notices;
         match visit {
             Ok(Some(revisit::Visit::Listen(conversation, armed))) if shared.is_some() => {
                 self.editor.arm_selected(conversation, Some(*armed));

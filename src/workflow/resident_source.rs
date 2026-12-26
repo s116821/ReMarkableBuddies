@@ -7043,6 +7043,8 @@ pub(crate) mod tests {
         #[cfg(feature = "installed-resident-output")]
         saved_reader_procedure: Option<&'static str>,
         #[cfg(feature = "installed-resident-output")]
+        native_question_scene: bool,
+        #[cfg(feature = "installed-resident-output")]
         fail_after_answer_input: bool,
         #[cfg(feature = "installed-resident-output")]
         legacy_answer_binding: bool,
@@ -7870,7 +7872,7 @@ pub(crate) mod tests {
             };
             Ok(Some(Box::new(shared_source_submission::SavedScene {
                 switch: self.reader_switch.clone(),
-                native_scene: false,
+                native_scene: self.native_question_scene,
                 scene: scene.clone(),
                 immediate_writes: self
                     .rendered_text
