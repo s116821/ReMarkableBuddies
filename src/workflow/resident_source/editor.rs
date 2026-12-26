@@ -660,7 +660,9 @@ impl ResidentSourceOwner {
                 )?;
                 probe.events.borrow_mut().push("draft offered");
                 self.editor.pending_draft = Some(Box::new(peer));
-                return self.receive_offer(RequestInput::scripted(vec![Ok(vec![])]), Some(reply));
+                // Sample input once when receiving the offer and again before retention.
+                let input = RequestInput::scripted(vec![Ok(vec![]), Ok(vec![])]);
+                return self.receive_offer(input, Some(reply));
             }
             self.editor_session()?.start_wait_for_draft(
                 health,
