@@ -130,16 +130,6 @@ impl Workflow {
                         Some(scope.policy.deadline()),
                         |workflow, input| workflow.clear_editor_draft(input, conversation, draft),
                     )?;
-                    let request = if crate::writer::is_reviewed_save_command(&text) {
-                        None
-                    } else {
-                        let context = scope.submitted.context(
-                            &scope.reader,
-                            &scope.policy,
-                            &scope.binding,
-                        )?;
-                        Some((context, scope.engine()?))
-                    };
                     let target = StockOutputTarget {
                         notebook: &notebook,
                         opened: &opened,
@@ -153,7 +143,7 @@ impl Workflow {
                         input,
                         Some((&cleared, keyboard)),
                     )?;
-                    let Some((request, mut engine)) = request else {
+                    if crate::writer::is_reviewed_save_command(&text) {
                         workflow.end_next_message_wait();
                         return Ok(displayed(question.finish_notice(
                             &scope,
@@ -163,30 +153,44 @@ impl Workflow {
                             (scope.user_revision(), CHOOSE_DRAFT),
                             identity,
                         )));
-                    };
+                    }
+                    // Preserve the question on the page even if its source image or
+                    // provider settings are unavailable. Save commands never need either.
+                    let mut prepared = scope
+                        .editor_context(&token)
+                        .and_then(|request| Ok((request, scope.engine()?)));
                     let response = {
                         let observer = RefCell::new(&mut *input);
-                        scope.route(
-                            &token,
-                            &request,
-                            &mut engine,
-                            true,
-                            &mut || {
-                                workflow.check_request_progress()?;
-                                // An edit alone vetoes further keys but lets the answer finish.
-                                observer.borrow_mut().poll()?;
-                                replacement = editor.next_submit(workflow, &scope, &token, None)?;
-                                if replacement.is_some() {
-                                    return Err(Submitted.into());
-                                }
-                                Ok(())
-                            },
-                            &mut || {
-                                observer.borrow_mut().require_quiet()?;
-                                question.require_native_current(identity)?;
-                                observer.borrow_mut().require_quiet()
-                            },
-                        )
+                        let mut progress = || {
+                            workflow.check_request_progress()?;
+                            // An edit alone vetoes further keys but lets the answer finish.
+                            observer.borrow_mut().poll()?;
+                            replacement = editor.next_submit(workflow, &scope, &token, None)?;
+                            if replacement.is_some() {
+                                return Err(Submitted.into());
+                            }
+                            Ok(())
+                        };
+                        match prepared.as_mut() {
+                            Ok((request, engine)) => scope.route(
+                                &token,
+                                request,
+                                engine,
+                                true,
+                                &mut progress,
+                                &mut || {
+                                    observer.borrow_mut().require_quiet()?;
+                                    question.require_native_current(identity)?;
+                                    observer.borrow_mut().require_quiet()
+                                },
+                            ),
+                            Err(_) => scope.failed_route(
+                                &token,
+                                AttemptReason::RequestFailed,
+                                None,
+                                &mut progress,
+                            ),
+                        }
                     };
                     if let Ok(Route::Answer(answer)) = &response {
                         // The previous poll preceded the store commit. Consume
@@ -224,14 +228,17 @@ impl Workflow {
                                 });
                             Ok(displayed(result))
                         }
-                        Route::Writer(note) => editor.write_note(
-                            workflow,
-                            input,
-                            &scope,
-                            question,
-                            &token,
-                            (&request, note),
-                        ),
+                        Route::Writer(note) => {
+                            let (request, _) = prepared?;
+                            editor.write_note(
+                                workflow,
+                                input,
+                                &scope,
+                                question,
+                                &token,
+                                (&request, note),
+                            )
+                        }
                         Route::Failed(failure) => Ok(displayed(
                             question.finish_failure(&scope, workflow, input, *failure, identity),
                         )),
@@ -464,6 +471,31 @@ impl SharedStockReader {
         }
     }
 
+    pub(crate) fn editor_context(&self, claim: &SelectionToken) -> Result<SelectedReaderRequest> {
+        self.submitted
+            .context_at(&self.reader, &self.policy, &self.binding, Some(claim))
+    }
+
+    fn failed_route(
+        &self,
+        token: &SelectionToken,
+        reason: AttemptReason,
+        memory: Option<&QueryResult>,
+        progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Route> {
+        // A queued Submit can replace this question before any failure is saved.
+        progress()?;
+        let failed = self.submitted.retain_typed_failure(
+            &self.reader,
+            &self.policy,
+            &self.binding,
+            token,
+            reason,
+            memory,
+        )?;
+        Ok(Route::Failed(Box::new(failed)))
+    }
+
     fn prepare_followup(
         &self,
         request: &SelectedReaderRequest,
@@ -544,17 +576,6 @@ impl SharedStockReader {
             .as_deref()
             .context("Missing typed question")?;
 
-        let failure = |reason, memory| {
-            let failed = self.submitted.retain_typed_failure(
-                &self.reader,
-                &self.policy,
-                &self.binding,
-                token,
-                reason,
-                memory,
-            )?;
-            Ok(Route::Failed(Box::new(failed)))
-        };
         let PreparedFollowup {
             payload,
             preference,
@@ -563,9 +584,7 @@ impl SharedStockReader {
         } = match self.prepare_followup(request, text) {
             Ok(prepared) => prepared,
             Err(_) if composer => {
-                // The question is already saved. Let a newer Submit take precedence.
-                progress()?;
-                return failure(AttemptReason::RequestFailed, None);
+                return self.failed_route(token, AttemptReason::RequestFailed, None, progress);
             }
             Err(error) => return Err(error),
         };
@@ -605,8 +624,7 @@ impl SharedStockReader {
                     // A refused handoff or lost ownership is not a failed answer.
                     _ => return Err(error),
                 };
-                progress()?;
-                return failure(reason, joined.map(|(_, view)| view));
+                return self.failed_route(token, reason, joined.map(|(_, view)| view), progress);
             }
             Err(error) => return Err(error),
         };
@@ -767,7 +785,7 @@ impl SharedStockReader {
     pub(crate) fn check_failed_followup(
         &self,
         token: &SelectionToken,
-        request: &SelectedReaderRequest,
+        request: Option<&SelectedReaderRequest>,
         model: &mut impl LLMEngine,
         expected: AttemptReason,
     ) -> Result<(
@@ -776,22 +794,38 @@ impl SharedStockReader {
         String,
     )> {
         use super::super::super::tests::staged_question_scene;
-        let mut route = |mut allowed: bool| {
-            self.route(token, request, model, true, &mut || Ok(()), &mut || {
-                // The user leaves after the one permitted handoff.
-                ensure!(
-                    std::mem::take(&mut allowed),
-                    "Editor is no longer on the question"
-                );
-                Ok(())
-            })
-        };
-        if expected == AttemptReason::ProviderFailure {
-            // The engine wraps this refusal too. It must leave the question untouched.
-            assert!(route(false).is_err());
-        }
         self.policy.check_progress(&self.reader, token)?;
-        let Route::Failed(reply) = route(true)? else {
+        let result = if let Some(request) = request {
+            let mut route = |mut allowed: bool| {
+                self.route(token, request, model, true, &mut || Ok(()), &mut || {
+                    // The user leaves after the one permitted handoff.
+                    ensure!(
+                        std::mem::take(&mut allowed),
+                        "Editor is no longer on the question"
+                    );
+                    Ok(())
+                })
+            };
+            if expected == AttemptReason::ProviderFailure {
+                assert!(route(false).is_err());
+                self.policy.check_progress(&self.reader, token)?;
+            }
+            route(true)?
+        } else {
+            // Fail the context read, leaving the separate result budget intact.
+            let mut reads = self.policy.reads(ReaderPhase::Submission)?;
+            assert!(reads.charge(u64::MAX, 0, 0, 0).is_err());
+            drop(reads);
+            let error = self
+                .editor_context(token)
+                .err()
+                .context("unexpected context")?;
+            assert!(error
+                .chain()
+                .any(|cause| cause.to_string() == "selected read budget exhausted"));
+            self.failed_route(token, AttemptReason::RequestFailed, None, &mut || Ok(()))?
+        };
+        let Route::Failed(reply) = result else {
             anyhow::bail!("Shared request did not end in failure feedback");
         };
         let (reply, revision) = *reply;

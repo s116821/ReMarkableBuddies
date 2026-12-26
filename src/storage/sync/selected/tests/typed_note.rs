@@ -477,9 +477,9 @@ pub(super) fn exercise(
         .iter()
         .any(|turn| turn.text.as_deref() == Some(SHORT)));
 
-    let (saved, notice, draft) = scope.check_failed_followup(
+    let (mut saved, mut notice, mut draft) = scope.check_failed_followup(
         &claimed,
-        &prepared,
+        Some(&prepared),
         &mut model,
         crate::conversation::AttemptReason::ProviderFailure,
     )?;
@@ -506,57 +506,79 @@ pub(super) fn exercise(
     assert_eq!(reply.text.as_deref(), Some(message));
     assert_eq!(reply.sequence, question.sequence + 1);
     assert!(notice.draft().is_none());
-    let (policy, token) = open()?;
-    let binding = bound(&token)?;
-    let next = draft.as_str();
-    let submit = |display| {
-        submit_native_after_writer(reader, &policy, &binding, &saved, user(next), next, display)
-    };
-    assert!(submit(WriterDisplay::Notice(revision)).is_err());
-    let submitted = submit(notice)?;
-    let reopened = crate::device::stock_reader::Selection {
-        visit: saved.visit.clone(),
-        ..opened
-    };
-    let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
-        &binding,
-        &reopened,
-        saved
-            .content_revision
-            .as_deref()
-            .context("missing saved notice")?,
-        &saved,
-    )?;
-    let (scope, mut following, token) =
-        SharedStockReader::claimed_editor_question(reader, policy, binding, submitted, &proof)?;
-    assert_eq!(following.context.request().text.as_deref(), Some(next));
-    assert_eq!(following.images.attachments, model.original);
-    assert!(following
-        .context
-        .history()
-        .iter()
-        .all(|turn| turn.exchange != question.exchange));
-    assert!(following
-        .context
-        .history()
-        .iter()
-        .any(|turn| turn.text.as_deref() == Some(SHORT)));
-
-    // Oversize only the attached history metadata. Keep the real question and claim.
-    let first = following
-        .images
-        .associations
-        .first()
-        .context("missing image association")?
-        .clone();
-    following.images.associations.resize(1024, first);
-    let (saved, notice, draft) = scope.check_failed_followup(
-        &token,
-        &following,
-        &mut model,
-        crate::conversation::AttemptReason::RequestFailed,
-    )?;
-    assert_eq!(model.calls, 5, "preparation must not send a request");
+    let mut failed = vec![question.exchange];
+    let mut reopened = opened;
+    // The next two requests fail at different points, first during encoding,
+    // then while reading the selected context. Both keep the saved question.
+    for oversized in [true, false] {
+        let (policy, token) = open()?;
+        let binding = bound(&token)?;
+        let submit = |display| {
+            submit_native_after_writer(
+                reader,
+                &policy,
+                &binding,
+                &saved,
+                user(&draft),
+                &draft,
+                display,
+            )
+        };
+        assert!(submit(WriterDisplay::Notice(revision)).is_err());
+        let submitted = submit(notice)?;
+        reopened.visit = saved.visit.clone();
+        let proof = SelectedFirstOutputTarget::for_reused_native_fixture(
+            &binding,
+            &reopened,
+            saved
+                .content_revision
+                .as_deref()
+                .context("missing saved notice")?,
+            &saved,
+        )?;
+        let (scope, token) =
+            SharedStockReader::claim_editor(reader, policy, binding, submitted, &proof)?;
+        let following = if oversized {
+            assert!(
+                scope.editor_context(&claimed).is_err(),
+                "accepted an older page write"
+            );
+            let mut following = scope.editor_context(&token)?;
+            assert_eq!(
+                following.context.request().text.as_deref(),
+                Some(draft.as_str())
+            );
+            assert_eq!(following.images.attachments, model.original);
+            assert!(following
+                .context
+                .history()
+                .iter()
+                .all(|turn| !failed.contains(&turn.exchange)));
+            assert!(following
+                .context
+                .history()
+                .iter()
+                .any(|turn| turn.text.as_deref() == Some(SHORT)));
+            let first = following
+                .images
+                .associations
+                .first()
+                .context("missing image association")?
+                .clone();
+            following.images.associations.resize(1024, first);
+            Some(following)
+        } else {
+            None
+        };
+        (saved, notice, draft) = scope.check_failed_followup(
+            &token,
+            following.as_ref(),
+            &mut model,
+            crate::conversation::AttemptReason::RequestFailed,
+        )?;
+        failed.push(scope.user().exchange);
+        assert_eq!(model.calls, 5, "preparation must not send a request");
+    }
     let (policy, token) = open()?;
     let binding = bound(&token)?;
     let resumed = submit_native_after_writer(
@@ -573,6 +595,6 @@ pub(super) fn exercise(
         .context
         .history()
         .iter()
-        .all(|turn| turn.exchange != scope.user().exchange && turn.exchange != question.exchange));
+        .all(|turn| !failed.contains(&turn.exchange)));
     Ok(())
 }
