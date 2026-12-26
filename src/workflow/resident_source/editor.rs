@@ -506,7 +506,7 @@ impl ResidentSourceOwner {
         else {
             return;
         };
-        let Ok(Some(scene)) = &prefix.prewrite else {
+        let Some(scene) = prefix.saved_revision() else {
             return;
         };
         self.keep_notice(
@@ -515,7 +515,7 @@ impl ResidentSourceOwner {
                 generation,
                 root,
                 binding: opened.association.binding_revision(),
-                scene: scene.clone(),
+                scene: scene.to_owned(),
                 question: question.to_owned(),
                 handwritten: true,
                 message,
