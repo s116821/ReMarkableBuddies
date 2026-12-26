@@ -4882,7 +4882,9 @@ fn submit_during_handwritten_answer(
         evidence_procedure: INSTALLED_SAVED_DRAFT.into(),
         ..saved.clone()
     };
-    let submit = |text: &str, observation: &SourceObservation| {
+    let submit = |text: &str,
+                  observation: &SourceObservation,
+                  interpreted: &crate::storage::selection::SelectionToken| {
         let exchange = Uuid::new_v4();
         submit_handwritten_successor(
             reader,
@@ -4909,7 +4911,7 @@ fn submit_during_handwritten_answer(
                 deadline: policy.deadline(),
                 root: &root,
                 user: &user,
-                interpreted: &interpreted,
+                interpreted,
                 claim,
                 opening: &opening,
                 reused: false,
@@ -4917,14 +4919,17 @@ fn submit_during_handwritten_answer(
             },
         )
     };
-    assert!(submit("save that note", &observed).is_err());
+    assert!(submit("save that note", &observed, &interpreted).is_err());
     observed.visit = "stale-fixture-visit".into();
-    assert!(submit(EARLY_CLARIFICATION, &observed).is_err());
+    assert!(submit(EARLY_CLARIFICATION, &observed, &interpreted).is_err());
     observed.visit.clone_from(&saved.visit);
-    let submitted = submit(EARLY_CLARIFICATION, &observed).context("retain the clarification")?;
+    // The display claim cannot stand in for its predecessor.
+    assert!(submit(EARLY_CLARIFICATION, &observed, claim).is_err());
+    let submitted =
+        submit(EARLY_CLARIFICATION, &observed, &interpreted).context("retain the clarification")?;
     assert_eq!(submitted.user().text.as_deref(), Some(EARLY_CLARIFICATION));
     assert!(submitted.user().sources.is_empty());
-    assert!(submit(EARLY_CLARIFICATION, &observed).is_err());
+    assert!(submit(EARLY_CLARIFICATION, &observed, &interpreted).is_err());
     let request = submitted.context(reader, policy, &opening)?;
     assert!(request.context.history().contains(question));
     assert_eq!(request.context.request(), submitted.user());
