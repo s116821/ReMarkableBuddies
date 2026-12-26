@@ -3819,7 +3819,7 @@ mod tests {
             test_lined_paper(&root, &target)?;
             assert_eq!(
                 test_observe_notebook_revision(&root, &target)?,
-                (UNWRITTEN_SCENE.into(), true)
+                UNWRITTEN_SCENE
             );
             let inserted = std::fs::read(&table)?;
             let mut mismatch: serde_json::Value = serde_json::from_slice(&inserted)?;
