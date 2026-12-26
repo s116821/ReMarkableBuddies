@@ -225,20 +225,9 @@ impl Workflow {
                             &token,
                             (&request, note),
                         ),
-                        Route::Failed(failure) => {
-                            let (reply, revision) = *failure;
-                            let message =
-                                crate::conversation_feedback::describe_reason(&reply.reason, false)
-                                    .2;
-                            Ok(displayed(question.finish_notice(
-                                &scope,
-                                workflow,
-                                input,
-                                &reply.selection,
-                                (revision, message),
-                                identity,
-                            )))
-                        }
+                        Route::Failed(failure) => Ok(displayed(
+                            question.finish_failure(&scope, workflow, input, *failure, identity),
+                        )),
                         Route::Notice(message) => Ok(displayed(question.finish_notice(
                             &scope,
                             workflow,
@@ -567,7 +556,8 @@ impl SharedStockReader {
             {
                 // Check for a replacement even when the model failed between progress callbacks.
                 progress()?;
-                require_handoff()?;
+                // The handoff already happened. A page change can prevent typing
+                // the notice, but it cannot erase a provider failure.
                 let failed = self.submitted.retain_typed_failure(
                     &self.reader,
                     &self.policy,
@@ -744,9 +734,13 @@ impl SharedStockReader {
         String,
     )> {
         use super::super::super::tests::staged_question_scene;
-        let mut route = |allowed: bool| {
+        let mut route = |mut allowed: bool| {
             self.route(token, request, model, true, &mut || Ok(()), &mut || {
-                ensure!(allowed, "Editor changed before dispatch");
+                // The user leaves after the one permitted handoff.
+                ensure!(
+                    std::mem::take(&mut allowed),
+                    "Editor is no longer on the question"
+                );
                 Ok(())
             })
         };
@@ -762,18 +756,24 @@ impl SharedStockReader {
         assert!(pin_stock_feedback(&self.policy, &self.reader, token).is_err());
         let message = crate::conversation_feedback::describe_reason(&reply.reason, false).2;
         let question = self.user().text.as_deref().context("Missing question")?;
+        let heading = format!(
+            "{}\n\n{}",
+            crate::conversation_layout::CONVERSATION_TITLE,
+            crate::workflow::resident_output::format_question(question),
+        );
+        let selected = reply.selection.clone();
+        let deferred = self
+            .failed_return(digest(&staged_question_scene(&heading)), reply, revision)?
+            .context("Shared typed error was not eligible for return")?;
+        deferred.check_tail(&heading, message)?;
         let save = |confirmed: bool| {
             displayed(page::save_notice(
                 self,
-                &reply.selection,
+                &selected,
                 (revision, message),
                 |tail| {
                     ensure!(confirmed, "Save unconfirmed");
-                    let page = staged_question_scene(&format!(
-                        "{}\n\n{}{tail}",
-                        crate::conversation_layout::CONVERSATION_TITLE,
-                        crate::workflow::resident_output::format_question(question),
-                    ));
+                    let page = staged_question_scene(&format!("{heading}{tail}"));
                     let mut observed = self.submitted.visit().clone();
                     observed.content_revision = Some(digest(&page));
                     Ok((observed, native_text::read(&page)?))

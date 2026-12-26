@@ -276,7 +276,8 @@ impl<'a> Question<'a> {
             format_answer_after_question(crate::conversation_feedback::SAVED_DRAFT_NOTICE)
         };
         let _pin = pin_writer_output(scope, token, draft)?;
-        let (saved, page) = self.write_native_tail(scope, workflow, input, &tail, identity)?;
+        self.confirm_tail(scope, input, identity)?;
+        let (saved, page) = self.write_confirmed_tail(scope, workflow, input, &tail, identity)?;
         if !fits {
             return Ok(None);
         }
@@ -290,6 +291,52 @@ impl<'a> Question<'a> {
         )?))
     }
 
+    pub(super) fn finish_failure(
+        self,
+        scope: &SharedStockReader,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        (reply, revision): (FailureReply, Uuid),
+        identity: &RuntimeIdentity,
+    ) -> Result<Option<StockTypedBaseline>> {
+        let target = self.target;
+        let mut interrupted = None;
+        let message = crate::conversation_feedback::describe_reason(&reply.reason, false).2;
+        let result = save_notice(scope, &reply.selection, (revision, message), |tail| {
+            if let Err(error) = self.confirm_tail(scope, input, identity) {
+                // Only this pre-write interruption is eligible. A failed send
+                // or an uncertain editor save can never offer a second edit.
+                interrupted = Some(self.revision);
+                return Err(error);
+            }
+            self.write_confirmed_tail(scope, workflow, input, tail, identity)
+        });
+        let Some(scene) = interrupted else {
+            return result;
+        };
+        workflow.check_request_progress()?;
+        input.poll()?;
+        let opened = target.opened;
+        let left = match target.notebook.submitted_scene(
+            opened.document(),
+            opened.page(),
+            &opened.session,
+            &opened.visit,
+        ) {
+            Ok(current) => current.is_none(),
+            Err(err) => err
+                .downcast_ref::<crate::device::native_page::NoOpenDocument>()
+                .is_some_and(|closed| closed.session == opened.session),
+        };
+        if !left {
+            return result;
+        }
+        if let Some(notice) = scope.failed_return(scene, reply, revision)? {
+            workflow.defer_shared_answer(notice);
+        }
+        Ok(None)
+    }
+
     pub(super) fn finish_notice(
         self,
         scope: &SharedStockReader,
@@ -300,18 +347,17 @@ impl<'a> Question<'a> {
         identity: &RuntimeIdentity,
     ) -> Result<Option<StockTypedBaseline>> {
         save_notice(scope, token, (revision, message), |tail| {
-            self.write_native_tail(scope, workflow, input, tail, identity)
+            self.confirm_tail(scope, input, identity)?;
+            self.write_confirmed_tail(scope, workflow, input, tail, identity)
         })
     }
 
-    fn write_native_tail(
-        mut self,
+    fn confirm_tail(
+        &self,
         scope: &SharedStockReader,
-        workflow: &mut Workflow,
         input: &mut RequestInput,
-        tail: &str,
         identity: &RuntimeIdentity,
-    ) -> Result<(SourceObservation, native_text::NativeText)> {
+    ) -> Result<()> {
         let target = self.target;
         confirm_stock(target.notebook, target.opened, input)?;
         let current = native_observation(identity, target, &self.revision)?;
@@ -321,6 +367,18 @@ impl<'a> Question<'a> {
             &self.revision,
             &current,
         )?;
+        Ok(())
+    }
+
+    fn write_confirmed_tail(
+        mut self,
+        scope: &SharedStockReader,
+        workflow: &mut Workflow,
+        input: &mut RequestInput,
+        tail: &str,
+        identity: &RuntimeIdentity,
+    ) -> Result<(SourceObservation, native_text::NativeText)> {
+        let target = self.target;
         self.output
             .write(workflow, target, input, tail, Some(&self.revision))?;
         let expected = format!("{}{tail}", self.prefix);
@@ -347,6 +405,35 @@ impl<'a> Question<'a> {
         let saved = native_observation(identity, target, &revision)?;
         input.poll()?;
         Ok((saved, page))
+    }
+}
+
+impl SharedStockReader {
+    pub(super) fn failed_return(
+        &self,
+        scene: String,
+        reply: FailureReply,
+        revision: Uuid,
+    ) -> Result<Option<revisit::SharedReturn>> {
+        let mut saved = self.submitted.visit().clone();
+        saved.content_revision = Some(scene);
+        let binding = bound_page(
+            &self.reader,
+            &reply.selection,
+            self.user().conversation,
+            &saved,
+        )?;
+        ensure!(
+            binding.binding_revision() == self.binding.binding_revision(),
+            "Shared Reader binding changed after provider failure"
+        );
+        Ok(revisit::SharedReturn::provider_notice(
+            &self.policy,
+            binding,
+            saved,
+            reply,
+            Some(revision),
+        ))
     }
 }
 
