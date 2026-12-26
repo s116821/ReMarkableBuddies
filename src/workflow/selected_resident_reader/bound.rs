@@ -149,9 +149,9 @@ pub(in crate::workflow) fn open_using(
     let [catalog, preference] = policy.gates();
     let gates = [reader, catalog, preference];
     let Some((binding, history, context_only)) = SelectedAdmission::with_gates(&gates, |store| {
-        policy.verify_locked(store, reader, token, &mut reads)?;
+        let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
         policy.require_acquisition_time()?;
-        reader.selected_successor_locked(store, token, source, &mut reads)
+        reader.selected_successor_locked(store, token, &snapshot, source, &mut reads)
     })?
     else {
         return Ok(None);

@@ -282,7 +282,13 @@ fn open_bound(
         let mut reads = policy.reads(ReaderPhase::Acquisition)?;
         SelectedAdmission::with_gates(&gates, |store| {
             let snapshot = policy.verify_snapshot_locked(store, reader, token, &mut reads)?;
-            let bound = reader.stock_successor_locked(store, token, &source.facts, &mut reads)?;
+            let bound = reader.stock_successor_locked(
+                store,
+                token,
+                &snapshot,
+                &source.facts,
+                &mut reads,
+            )?;
             let history = if bound.is_none() {
                 policy.require_unfenced_document()?;
                 let neighbor = source
@@ -1528,7 +1534,7 @@ pub(crate) fn run_selected_stock_fixture(
             SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
                 let snapshot = policy.verify_snapshot_locked(store, &reader, &token, &mut reads)?;
                 if let Some((candidate, _, _)) =
-                    reader.stock_successor_locked(store, &token, &order, &mut reads)?
+                    reader.stock_successor_locked(store, &token, &snapshot, &order, &mut reads)?
                 {
                     ensure!(
                         candidate.receipt() == &receipt,
@@ -1555,9 +1561,9 @@ pub(crate) fn run_selected_stock_fixture(
             let [catalog, preference] = policy.gates();
             SelectedAdmission::with_gates(&[reader.as_ref(), catalog, preference], |store| {
                 let token = binding.selection();
-                policy.verify_locked(store, &reader, token, &mut reads)?;
+                let snapshot = policy.verify_snapshot_locked(store, &reader, token, &mut reads)?;
                 let (reused, history, _) = reader
-                    .stock_successor_locked(store, token, &order, &mut reads)?
+                    .stock_successor_locked(store, token, &snapshot, &order, &mut reads)?
                     .context("same adjacent stock page ignored after unrelated order change")?;
                 assert_eq!(reused.binding_revision(), binding.binding_revision());
                 assert!(history.turns.is_empty());

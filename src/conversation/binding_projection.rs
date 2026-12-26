@@ -202,10 +202,18 @@ impl SelectedAdmission {
         &self,
         store: &crate::storage::Store,
         token: &SelectionToken,
+        snapshot: &SelectedSnapshot,
         source: &remarkable_open_sdk::native_adapter::ReaderFacts,
         reads: &mut crate::storage::selection::SelectedReadBudget,
     ) -> Result<Option<(SelectedBindingCandidate, super::ContextView, bool)>> {
-        self.successor_locked(store, token, source, "installed-native-guarded-v1", reads)
+        self.successor_locked(
+            store,
+            token,
+            snapshot,
+            source,
+            "installed-native-guarded-v1",
+            reads,
+        )
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -282,12 +290,14 @@ impl SelectedAdmission {
         &self,
         store: &crate::storage::Store,
         token: &SelectionToken,
+        snapshot: &SelectedSnapshot,
         source: &remarkable_open_sdk::native_adapter::ReaderFacts,
         reads: &mut crate::storage::selection::SelectedReadBudget,
     ) -> Result<Option<(SelectedBindingCandidate, super::ContextView, bool)>> {
         self.successor_locked(
             store,
             token,
+            snapshot,
             source,
             crate::device::stock_reader::PROCEDURE,
             reads,
@@ -295,10 +305,13 @@ impl SelectedAdmission {
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    // Reuse the complete document verified inside the same gate acquisition.
+    // Navigation and later writes still require their own current selection.
     fn successor_locked(
         &self,
         store: &crate::storage::Store,
         token: &SelectionToken,
+        snapshot: &SelectedSnapshot,
         source: &remarkable_open_sdk::native_adapter::ReaderFacts,
         origin: &str,
         reads: &mut crate::storage::selection::SelectedReadBudget,
@@ -321,12 +334,8 @@ impl SelectedAdmission {
             return Ok(None);
         };
         let target = Uuid::from_bytes(*target.as_bytes());
-        let snapshot = store
-            .selected_snapshot_with_budget(self.scope(), crate::storage::MAX_ITEMS, reads)?
-            .ok_or_else(|| anyhow::anyhow!("selected document absent"))?
-            .snapshot;
         ensure!(&snapshot.token == token, "selected document changed");
-        let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
+        let projection = SelectedDomainProjection::from_snapshot(snapshot)?;
         if origin == crate::device::stock_reader::PROCEDURE {
             let page = Uuid::from_bytes(*source.page().page.as_bytes());
             ensure!(
@@ -343,7 +352,7 @@ impl SelectedAdmission {
             return Ok(None);
         };
         let SelectedBindingInspection::HistoricalCandidate(candidate) = inspect_projection(
-            &snapshot,
+            snapshot,
             &projection,
             binding.conversation,
             document,
@@ -368,7 +377,7 @@ impl SelectedAdmission {
             return Ok(None);
         }
         let context_only =
-            super::reader_uncertainty::bound_reader_context(store, &snapshot, receipt, reads)?;
+            super::reader_uncertainty::bound_reader_context(store, snapshot, receipt, reads)?;
         let records = projection.inspect(receipt.conversation)?;
         let history = Ledger::source_page_history(&records, receipt)?;
         Ok(Some((*candidate, history, context_only)))
