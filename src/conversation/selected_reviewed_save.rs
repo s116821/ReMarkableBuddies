@@ -936,14 +936,13 @@ pub(crate) fn submit_handwritten_successor(
                 "installed-quiet-fresh-scene-exact-readback-v1"
                     | "installed-quiet-reused-scene-exact-readback-v1"
             )
+            // Each publication gets a new aggregate generation. The scene claim
+            // must name the interpretation as its exact predecessor in commit().
             && active.claim == binding.selection()
             && active.interpreted.scope() == active.claim.scope()
             && active.interpreted.store_generation() == active.claim.store_generation()
-            && active.interpreted.aggregate_generation() == active.claim.aggregate_generation()
             && active.opening.selection().scope() == active.claim.scope()
             && active.opening.selection().store_generation() == active.claim.store_generation()
-            && active.opening.selection().aggregate_generation()
-                == active.claim.aggregate_generation()
             && active.opening.binding_revision() == binding.binding_revision()
             && active.opening.binding_actor() == binding.binding_actor()
             && active.opening.receipt() == binding.receipt(),
