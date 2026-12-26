@@ -2052,7 +2052,14 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
 #[test]
 fn installed_selected_reader_opens_and_reuses_its_first_page() -> Result<()> {
     check_installed_selected_first_page(None, false, false)?;
-    check_installed_selected_first_page_using(None, false, false, FollowUp::MissedSubject)
+    for notice in [
+        SharedNotice::Clarification,
+        SharedNotice::NoSelection,
+        SharedNotice::ProviderFailure,
+    ] {
+        check_installed_selected_first_page_using(None, false, false, FollowUp::Notice(notice))?;
+    }
+    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2344,8 +2351,16 @@ fn check_installed_selected_first_page(
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 enum FollowUp {
     Answer,
-    MissedSubject,
+    Notice(SharedNotice),
     Submit(NativeSubmitVisit),
+}
+
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SharedNotice {
+    Clarification,
+    NoSelection,
+    ProviderFailure,
 }
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -2386,7 +2401,7 @@ fn check_installed_selected_first_page_using(
     struct FirstQuestionOutput {
         writes: Rc<RefCell<Vec<String>>>,
         progress_events: Option<ProgressEvents>,
-        missed_subject: bool,
+        notice: Option<SharedNotice>,
     }
 
     struct ReaderModel {
@@ -2629,16 +2644,24 @@ fn check_installed_selected_first_page_using(
                     } else {
                         "24 / 6"
                     };
-                    if self
+                    match self
                         .first_question_output
                         .as_ref()
-                        .is_some_and(|output| output.missed_subject)
+                        .and_then(|output| output.notice)
                     {
-                        marked_question_reading("And this?").to_string()
-                    } else if self.follow_up {
-                        reader_metadata_fixture(question, false).to_string()
-                    } else {
-                        routed_reader_fixture(question, progress_events.is_some())
+                        Some(SharedNotice::Clarification) => {
+                            marked_question_reading("And this?").to_string()
+                        }
+                        Some(SharedNotice::ProviderFailure) => {
+                            return Err(crate::llm::ProviderRefused.into())
+                        }
+                        Some(SharedNotice::NoSelection) => {
+                            json!({"intent":"reader","reading":{"status":"none"}}).to_string()
+                        }
+                        None if self.follow_up => {
+                            reader_metadata_fixture(question, false).to_string()
+                        }
+                        None => routed_reader_fixture(question, progress_events.is_some()),
                     }
                 }
                 1 => answer.to_owned(),
@@ -2724,7 +2747,7 @@ fn check_installed_selected_first_page_using(
                         first_question_output: Some(FirstQuestionOutput {
                             writes: writes.clone(),
                             progress_events: None,
-                            missed_subject: false,
+                            notice: None,
                         }),
                         parts: Vec::new(),
                     },
@@ -2879,7 +2902,7 @@ fn check_installed_selected_first_page_using(
                                     first_question_output: Some(FirstQuestionOutput {
                                         writes: writes.clone(),
                                         progress_events: None,
-                                        missed_subject: false,
+                                        notice: None,
                                     }),
                                     parts: Vec::new(),
                                 },
@@ -2957,10 +2980,10 @@ fn check_installed_selected_first_page_using(
         return Ok(());
     }
 
-    let missed_subject = matches!(next, FollowUp::MissedSubject);
-    let native_submit = match next {
-        FollowUp::Submit(visit) => Some(visit),
-        _ => None,
+    let (expected_notice, native_submit) = match next {
+        FollowUp::Answer => (None, None),
+        FollowUp::Notice(notice) => (Some(notice), None),
+        FollowUp::Submit(visit) => (None, Some(visit)),
     };
     let SharedReaderFixture {
         mut store,
@@ -3020,7 +3043,8 @@ fn check_installed_selected_first_page_using(
             }
             events.borrow().len()
         });
-        let notice = (follow_up && missed_subject).then(|| Rc::new(RefCell::new(None)));
+        let current_notice = if follow_up { expected_notice } else { None };
+        let notice = current_notice.map(|_| Rc::new(RefCell::new(None)));
         let output = crate::workflow::FirstAnswerFixture {
             writes: visible.clone(),
             saved: Some(saved.clone()),
@@ -3042,7 +3066,7 @@ fn check_installed_selected_first_page_using(
                 FirstQuestionOutput {
                     writes: visible.clone(),
                     progress_events: progress_events.clone(),
-                    missed_subject: notice.is_some(),
+                    notice: current_notice,
                 }
             }),
             parts: Vec::new(),
@@ -3112,7 +3136,19 @@ fn check_installed_selected_first_page_using(
                 .any(|record| matches!(record, Record::Turn(_))));
             return Ok(());
         }
-        result.with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
+        if matches!(
+            current_notice,
+            Some(SharedNotice::ProviderFailure | SharedNotice::NoSelection)
+        ) {
+            let error = result.expect_err("failed recognition reported success");
+            assert!(
+                format!("{error:#}").contains("admitted Reader request did not return a reply"),
+                "{error:#}"
+            );
+        } else {
+            result
+                .with_context(|| format!("selected one-page request, continuation={follow_up}"))?;
+        }
         assert_eq!(calls.get(), if notice.is_some() { 1 } else { 2 });
         if let Some(events) = &progress_events {
             let events = events.borrow();
@@ -3237,25 +3273,36 @@ fn check_installed_selected_first_page_using(
             assert_eq!(settlement.original_receipt, original.receipt_reference);
             assert_eq!(settlement.original_turn, intent.turn_revision);
             assert_eq!(user.exchange, answer.exchange);
-            if let Some(notice) = notice {
+            if let (Some(kind), Some(notice)) = (current_notice, notice) {
                 let previous = "About: arithmetic\nQ: 24 / 6\n\nA: 4\n";
-                let clarification = "I'm not sure what you meant. Could you rephrase that?";
-                let exchange = format!("Q: And this?\n\nA: {clarification}\n");
+                let (question, message) = match kind {
+                    SharedNotice::Clarification => (
+                        Some("And this?"),
+                        "I'm not sure what you meant. Could you rephrase that?",
+                    ),
+                    SharedNotice::NoSelection => (None, "No usable source selection was found."),
+                    SharedNotice::ProviderFailure => (
+                        None,
+                        "The response service could not complete this request.",
+                    ),
+                };
+                let exchange = match question {
+                    Some(text) => format!("Q: {text}\n\nA: {message}\n"),
+                    None => format!("A: {message}\n"),
+                };
                 assert_eq!(visible.borrow().as_slice(), [exchange.as_str()]);
                 assert_eq!(
                     saved.borrow().as_slice(),
                     [format!("ReMarkableBuddies\n\n{exchange}{previous}")]
                 );
-                assert_eq!(user.text.as_deref(), Some("And this?"));
-                assert_eq!(answer.text.as_deref(), Some(clarification));
+                assert_eq!(user.text.as_deref(), question);
+                assert_eq!(answer.text.as_deref(), Some(message));
                 assert!(crate::conversation_feedback::is_opened_reply(answer));
                 return check_shared_notice_followup(
                     &store,
                     &scope,
                     (&path, group_binding),
-                    notice
-                        .take()
-                        .context("reused clarification did not arm Submit")?,
+                    notice.take().context("reused notice did not arm Submit")?,
                     (user, answer),
                     &records,
                     previous,
@@ -4489,6 +4536,10 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             group_binding.clone(),
             |_| panic!("unexpected transport"),
         )?;
+        assert_eq!(
+            policy.writer_preferences().config().handwriting.enabled,
+            missed_selection
+        );
         let calls = Rc::new(Cell::new(0));
         let provider_calls = Rc::new(Cell::new(0));
         let opened = Rc::new(Cell::new(None));
@@ -4744,18 +4795,6 @@ fn check_shared_notice_followup(
         group_binding,
         |_| panic!("clarification unexpectedly opened a transport"),
     )?;
-    // Only the missed-selection scenario seeds handwriting examples.
-    assert_eq!(
-        policy.writer_preferences().config().handwriting.enabled,
-        notice.text.as_deref()
-            == Some(
-                crate::conversation_feedback::describe_reason(
-                    &crate::conversation::AttemptReason::NoSelection,
-                    false
-                )
-                .2
-            )
-    );
     let SelectedBindingInspection::HistoricalCandidate(binding) =
         reader.inspect_buddy_binding(&token, original.conversation, saved.document, saved.page)?
     else {
@@ -4826,9 +4865,16 @@ fn check_shared_notice_followup(
     assert_eq!(request.context.request(), submitted.user());
     if !previous.is_empty() {
         let history = request.context.history();
-        assert_eq!(history.last(), Some(original));
+        let interpreted = original.outcome == Outcome::Interpreted;
+        assert_eq!(history.contains(original), interpreted);
         assert!(!history.contains(notice));
-        assert!(request.context.handwritten.contains(&original.id));
+        assert_eq!(
+            request.context.handwritten.contains(&original.id),
+            interpreted
+        );
+        assert!(history
+            .iter()
+            .any(|turn| turn.text.as_deref() == Some("About: arithmetic\n4")));
     } else if original.outcome == Outcome::Interpreted {
         assert_eq!(request.context.history(), std::slice::from_ref(original));
         assert_eq!(request.context.handwritten, BTreeSet::from([original.id]));

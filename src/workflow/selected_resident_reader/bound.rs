@@ -233,7 +233,7 @@ impl Opened {
             Ok(intent) => intent,
             Err(error) => {
                 if let Some(failure) = error.downcast_ref::<super::feedback::RequestFailure>() {
-                    if let Some(page) = self.take_first_page() {
+                    if let Some(page) = self.take_reader_page(workflow, reader)? {
                         let failed = self.retain_recognition_failure(
                             &policy,
                             reader,
@@ -252,39 +252,9 @@ impl Opened {
                 return Err(error);
             }
         };
-        let writer_request = match &intent {
-            Intent::Writer { request, .. } => Some(request.clone()),
-            Intent::Reader(_) => None,
-        };
-        // The last completed reply still owns the saved input boundary here.
-        // Publishing the new capture will advance the conversation root.
-        let reused = match &intent {
-            Intent::Reader(_) if self.owns_reused_page(reader) => {
-                let mut backend = self
-                    .backend
-                    .take()
-                    .context("shared output backend absent")?;
-                let owner = workflow
-                    .resident_source
-                    .as_ref()
-                    .context("shared source absent")?;
-                owner
-                    .prepare_selected_reuse(backend.as_mut(), &self.target, &self.binding, reader)
-                    .unwrap_or_else(|_| {
-                        // No effect was claimed. A changed editor must not discard
-                        // a question that has already been recognized.
-                        log::debug!("Shared page unavailable for a new handwritten exchange");
-                        None
-                    })
-                    .map(|output| FirstAnswerPage {
-                        binding: self.binding.clone(),
-                        target: self.target.clone(),
-                        backend,
-                        reused: Some(Box::new(output)),
-                        prefix: None,
-                    })
-            }
-            _ => None,
+        let (writer_request, page) = match &intent {
+            Intent::Writer { request, .. } => (Some(request.clone()), None),
+            Intent::Reader(_) => (None, self.take_reader_page(workflow, reader)?),
         };
         let (token, acknowledgment) = self.publish(
             workflow,
@@ -297,7 +267,7 @@ impl Opened {
         )?;
         match intent {
             Intent::Reader(mut reading) => {
-                reading.first_answer = self.take_first_page().or(reused);
+                reading.first_answer = page;
                 Ok(Some((policy, token, acknowledgment, Some(*reading))))
             }
             Intent::Writer { request, guidance } => {
@@ -400,6 +370,40 @@ impl Opened {
         )?;
         drop(pin);
         Ok(())
+    }
+
+    // A new exchange and a recognition notice both need the previous saved
+    // input boundary before publishing the next conversation revision.
+    fn take_reader_page(
+        &mut self,
+        workflow: &Workflow,
+        reader: &SelectedAdmission,
+    ) -> Result<Option<FirstAnswerPage>> {
+        if !self.owns_reused_page(reader) {
+            return Ok(self.take_first_page());
+        }
+        let mut backend = self
+            .backend
+            .take()
+            .context("shared output backend absent")?;
+        let owner = workflow
+            .resident_source
+            .as_ref()
+            .context("shared source absent")?;
+        let output = owner
+            .prepare_selected_reuse(backend.as_mut(), &self.target, &self.binding, reader)
+            .unwrap_or_else(|_| {
+                // A changed editor cannot authorize typing. Keep a recognized question.
+                log::debug!("Shared page unavailable for a new handwritten exchange");
+                None
+            });
+        Ok(output.map(|output| FirstAnswerPage {
+            binding: self.binding.clone(),
+            target: self.target.clone(),
+            backend,
+            reused: Some(Box::new(output)),
+            prefix: None,
+        }))
     }
 
     fn take_first_page(&mut self) -> Option<FirstAnswerPage> {
@@ -564,8 +568,11 @@ impl Opened {
             owner.clear_reader_progress();
         }
         engine.clear_content();
+        let can_report = (self.first || self.owns_reused_page(reader))
+            && submitted.get()
+            && !progress_failed.get();
         let reply = reply.map_err(|error| {
-            if self.first && submitted.get() && !progress_failed.get() {
+            if can_report {
                 super::feedback::RequestFailure::after_handoff(&error).into()
             } else {
                 error
@@ -592,9 +599,8 @@ impl Opened {
                 },
                 _,
             ) => {
-                if self.first
+                if can_report
                     && policy.config().reader_enabled()
-                    && !progress_failed.get()
                     && text.trim().eq_ignore_ascii_case("NONE")
                 {
                     return Err(super::feedback::RequestFailure(AttemptReason::NoSelection).into());
