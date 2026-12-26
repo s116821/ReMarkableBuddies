@@ -30,22 +30,98 @@ fn portrait_best_fit(content: &Value) -> bool {
     content["orientation"] == "portrait" && content["zoomMode"] == "bestFit"
 }
 
-/// This unbound neighbor stays in place. Its paper is neither rendered nor written.
+/// A neighbor that stays in place needs only an explicit, valid assignment.
+/// Reading or creating a patterned page additionally requires installed paper.
 #[cfg(feature = "installed-resident-output")]
-pub(super) fn preservable_neighbor(content: &Value, facts: &ReaderFacts) -> Result<bool> {
+pub(super) fn notebook_template<'a>(
+    content: &'a Value,
+    facts: &ReaderFacts,
+) -> Result<Option<&'a str>> {
     use crate::workflow::resident_source::original_pdf::saved_notebook::valid_template_stem;
 
     if content["fileType"] != "notebook" || !portrait_best_fit(content) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some((_, page)) = visible_page(content, facts, true)? else {
+        return Ok(None);
+    };
+    if crate::device::native_page::page_deleted(page)? || page.get("redir").is_some() {
+        return Ok(None);
+    }
+    Ok(page["template"]["value"]
+        .as_str()
+        .filter(|stem| valid_template_stem(stem)))
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(super) fn installed_paper<'a>(
+    _root: &std::path::Path,
+    owner: (u32, u32),
+    content: &'a Value,
+    facts: &ReaderFacts,
+) -> Result<Option<&'a str>> {
+    let Some(stem) = notebook_template(content, facts)? else {
+        return Ok(None);
+    };
+    if stem == "Blank" {
+        return Ok(Some(stem));
+    }
+
+    // The editor supplies the rendered pixels. Firmware 3.29 installs native
+    // .template files rather than the SVG/PNG assets used for offline rendering.
+    #[cfg(not(test))]
+    let dir = std::path::Path::new(
+        crate::workflow::resident_source::original_pdf::saved_notebook::TEMPLATES,
+    );
+    #[cfg(test)]
+    let dir = _root.join("templates");
+    let load = |name: &str| -> Result<Value> {
+        let bytes = super::NativeOutputBackend::read_native_asset(
+            &dir.join(name),
+            1024 * 1024,
+            owner,
+            false,
+        )?
+        .context("installed notebook paper missing")?;
+        Ok(crate::config::inspection::strict_json(&bytes)?)
+    };
+    let registry = load("templates.json")?;
+    if !registry["templates"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|entry| entry["filename"] == stem))
+    {
+        return Ok(None);
+    }
+    let paper = load(&format!("{stem}.template"))?;
+    Ok((paper["orientation"] == "portrait").then_some(stem))
+}
+
+#[cfg(feature = "installed-resident-output")]
+pub(super) fn inherited_paper(
+    root: &std::path::Path,
+    owner: (u32, u32),
+    content: &Value,
+    target: &ReaderFacts,
+) -> Result<bool> {
+    let Some(stem) = installed_paper(root, owner, content, target)? else {
         return Ok(false);
     };
-    Ok(!crate::device::native_page::page_deleted(page)?
-        && page.get("redir").is_none()
-        && page["template"]["value"]
-            .as_str()
-            .is_some_and(valid_template_stem))
+    let Some(pair) = target
+        .order()
+        .windows(2)
+        .find(|pair| pair[1] == target.page().page)
+    else {
+        return Ok(false);
+    };
+    let left = ReaderFacts::new(
+        remarkable_open_sdk::PageKey {
+            document: target.page().document,
+            page: pair[0],
+        },
+        target.order().to_vec(),
+    )
+    .map_err(|error| anyhow::anyhow!("inserted page source: {error:?}"))?;
+    Ok(notebook_template(content, &left)? == Some(stem))
 }
 
 fn visible_page<'a>(
