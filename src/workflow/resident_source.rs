@@ -6643,7 +6643,7 @@ pub(crate) mod tests {
                             } else {
                                 saved.replace(fixture.writes.borrow().clone());
                             }
-                            wait_for_release_using(&mut workflow, |progress| progress())?;
+                            wait_for_release_using(&mut workflow, |progress| progress(None))?;
                         }
                         assert!(
                             workflow

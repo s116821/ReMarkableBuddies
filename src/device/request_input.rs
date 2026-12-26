@@ -10,6 +10,10 @@ use std::{
 
 pub(crate) const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Run the service checks. Some(observer) permits an event wait after
+/// a quiet pass. None marks setup or a release and must never park.
+pub type ResidentProgress<'a> = dyn FnMut(Option<&InputObserver>) -> Result<()> + 'a;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputProgress {
     Quiet,
@@ -66,7 +70,7 @@ impl RequestInput {
         corner: TriggerCorner,
         blank_start: bool,
         timestamp_release: bool,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut ResidentProgress<'_>,
     ) -> Result<ReleasedReaderInput> {
         Self::wait_released(corner, blank_start, timestamp_release, false, progress)
     }
@@ -76,7 +80,7 @@ impl RequestInput {
         blank_start: bool,
         timestamp_release: bool,
         history: bool,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut ResidentProgress<'_>,
     ) -> Result<ReleasedReaderInput> {
         Self::wait_for_gesture_with(
             corner.clone(),
@@ -85,7 +89,6 @@ impl RequestInput {
             history,
             progress,
             |clock| InputObserver::open(corner.clone(), None, clock),
-            || std::thread::sleep(INPUT_POLL_INTERVAL),
         )
     }
 
@@ -94,9 +97,8 @@ impl RequestInput {
         blank_start: bool,
         timestamp_release: bool,
         history: bool,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut ResidentProgress<'_>,
         mut open: impl FnMut(bool) -> Result<InputObserver>,
-        mut pace: impl FnMut(),
     ) -> Result<ReleasedReaderInput> {
         let mut use_clock = timestamp_release;
         loop {
@@ -104,14 +106,10 @@ impl RequestInput {
             if blank_start {
                 input.enable_blank_start();
             }
-            let result = Self::wait_released_with(
-                &mut input,
-                corner.clone(),
-                history,
-                progress,
-                || open(false),
-                &mut pace,
-            );
+            let result =
+                Self::wait_released_with(&mut input, corner.clone(), history, progress, || {
+                    open(false)
+                });
             match result {
                 Ok(Some(released)) => return Ok(released),
                 // A competing action invalidated this release. Start fresh:
@@ -129,13 +127,12 @@ impl RequestInput {
         prior: &mut InputObserver,
         corner: TriggerCorner,
         history: bool,
-        progress: &mut dyn FnMut() -> Result<()>,
+        progress: &mut ResidentProgress<'_>,
         mut fresh: impl FnMut() -> Result<InputObserver>,
-        mut pace: impl FnMut(),
     ) -> Result<Option<ReleasedReaderInput>> {
         prior.listen_for_reader(corner.clone());
+        progress(None)?;
         loop {
-            progress()?;
             let events = prior.poll_request()?;
             let primary = events.iter().copied().find_map(|event| match event {
                 Interaction::Reader => Some((event, ResidentGesture::Reader)),
@@ -154,7 +151,7 @@ impl RequestInput {
             if let Some((event, gesture)) = gesture {
                 let released_at = Instant::now();
                 let released_boot_second = prior.reader_release_second();
-                progress()?;
+                progress(None)?;
                 let reader = gesture == ResidentGesture::Reader;
                 if reader {
                     prior.follow_reader(corner.clone());
@@ -182,7 +179,7 @@ impl RequestInput {
                     }
                     return Ok(None);
                 }
-                progress()?;
+                progress(None)?;
                 if reader {
                     log::info!("Reader corner hold released");
                 }
@@ -201,8 +198,9 @@ impl RequestInput {
             }
             // Idle input is not a request. It cannot authorize activation or
             // manufacture release; loss is fatal rather than a Touch fallback.
-            progress()?;
-            pace();
+            // One fresh progress check for this poll. Only an idle pass
+            // may park on the input descriptors. A release never waits.
+            progress(Some(prior))?;
         }
     }
     /// Construct a guard for a released request or explicitly selected activation.
@@ -451,9 +449,14 @@ mod tests {
             &mut prior,
             TriggerCorner::LowerRight,
             false,
-            &mut || Ok(()),
+            &mut |idle| {
+                assert!(
+                    idle.is_none(),
+                    "completed hold did not release the Reader request"
+                );
+                Ok(())
+            },
             || Ok(InputObserver::replay_request(vec![])),
-            || panic!("completed hold did not release the Reader request"),
         )
         .unwrap()
         .expect("clean Reader release");
@@ -541,7 +544,6 @@ mod tests {
     #[test]
     fn resident_corner_release_distinguishes_feedback_from_input_and_loss() {
         use evdev::{EventType, MiscCode};
-        use std::cell::Cell;
 
         let key_down = (EventType::KEY.0, 28, 1);
         let key_repeat = (EventType::KEY.0, 28, 2);
@@ -564,13 +566,12 @@ mod tests {
             reports.push((0, 0, 0));
             let mut prior =
                 InputObserver::replay_corner_release(Duration::from_secs(seconds), reports.clone());
-            let end_of_gesture = Cell::new(false);
             let result = RequestInput::wait_released_with(
                 &mut prior,
                 TriggerCorner::LowerRight,
                 false,
-                &mut || {
-                    ensure!(!end_of_gesture.get(), "gesture ended without a request");
+                &mut |idle| {
+                    ensure!(idle.is_none(), "gesture ended without a request");
                     Ok(())
                 },
                 || {
@@ -579,7 +580,6 @@ mod tests {
                         passive.clone(),
                     )]))
                 },
-                || end_of_gesture.set(true),
             );
             if seconds == 1 || interruption.is_some() {
                 assert!(result.is_err(), "unexpected release after {interruption:?}");
@@ -777,13 +777,12 @@ mod tests {
     }
     #[test]
     fn resident_release_handoff_requires_quiet_overlap_without_touch_fallback() {
-        use std::cell::Cell;
         for fault in ["none", "repeat", "held", "loss"] {
             let repeat = fault == "repeat";
             let events = if fault == "loss" {
                 vec![Err(anyhow::anyhow!("lost observer"))]
             } else {
-                vec![Ok(vec![Interaction::Reader]), quiet()]
+                vec![quiet(), quiet(), Ok(vec![Interaction::Reader]), quiet()]
             };
             let mut prior = InputObserver::scripted(events);
             if repeat {
@@ -797,7 +796,7 @@ mod tests {
                     vec![(3, 47, 0), (3, 57, 1), (3, 53, 80), (3, 54, 90)],
                 )]);
             }
-            let polls = Cell::new(0);
+            let mut polls = Vec::new();
             let result = RequestInput::wait_released_with(
                 &mut prior,
                 if repeat {
@@ -806,9 +805,9 @@ mod tests {
                     TriggerCorner::LowerLeft
                 },
                 false,
-                &mut || {
-                    polls.set(polls.get() + 1);
-                    ensure!(polls.get() < 20, "bounded fixture idle");
+                &mut |idle| {
+                    polls.push(idle.is_some());
+                    ensure!(polls.len() < 20, "bounded fixture idle");
                     Ok(())
                 },
                 || {
@@ -820,8 +819,11 @@ mod tests {
                     }
                     Ok(InputObserver::scripted(vec![quiet(), quiet(), quiet()]))
                 },
-                || {},
             );
+            if fault == "none" {
+                // Setup, two quiet polls, release, handoff. Only quiet polls may wait.
+                assert_eq!(polls, [false, true, true, false, false]);
+            }
             if fault == "none" || repeat {
                 let mut input = result.unwrap().expect("quiet handoff").input;
                 assert_eq!(input.poll().unwrap(), InputProgress::Quiet);
@@ -872,9 +874,11 @@ mod tests {
                 true,
                 false,
                 false,
-                &mut || Ok(()),
+                &mut |idle| {
+                    assert!(idle.is_none(), "expected a complete release");
+                    Ok(())
+                },
                 |_| Ok(observers.next().expect("unexpected observer open")),
-                || panic!("expected a complete release"),
             )
             .unwrap();
             assert!(observers.next().is_none(), "{conflict}");
@@ -897,13 +901,12 @@ mod tests {
                     events.push(Interaction::Invalidated);
                 }
                 let mut prior = InputObserver::scripted(vec![Ok(events), quiet(), quiet()]);
-                let idle_polls = Cell::new(0);
                 let result = RequestInput::wait_released_with(
                     &mut prior,
                     TriggerCorner::LowerLeft,
                     history,
-                    &mut || {
-                        ensure!(idle_polls.get() == 0, "No history gesture accepted");
+                    &mut |idle| {
+                        ensure!(idle.is_none(), "No history gesture accepted");
                         Ok(())
                     },
                     || {
@@ -916,7 +919,6 @@ mod tests {
                             quiet(),
                         ]))
                     },
-                    || idle_polls.set(idle_polls.get() + 1),
                 );
                 if history && !mixed && !interrupted {
                     let mut released = result.unwrap().expect("quiet history release");
@@ -947,7 +949,7 @@ mod tests {
                 &mut prior,
                 TriggerCorner::LowerLeft,
                 false,
-                &mut || {
+                &mut |_| {
                     polls += 1;
                     ensure!(polls < 10, "bounded raw input fixture");
                     Ok(())
@@ -956,7 +958,6 @@ mod tests {
                     opens += 1;
                     Ok(InputObserver::scripted(vec![]))
                 },
-                || {}
             )
             .is_err());
             assert_eq!(opens, 0);

@@ -312,16 +312,27 @@ impl InputObserver {
             .is_some_and(|repeat| std::mem::take(&mut repeat.since_swipe_check))
     }
 
-    #[cfg(feature = "installed-resident-output")]
-    pub(super) fn wait_for_input(&self, timeout: Duration) -> Result<()> {
+    pub(crate) fn wait_for_input(&self, timeout: Duration) -> Result<()> {
+        self.wait_for_activity(timeout, None).map(|_| ())
+    }
+
+    pub(crate) fn wait_for_activity(
+        &self,
+        timeout: Duration,
+        visit: Option<BorrowedFd<'_>>,
+    ) -> Result<bool> {
         use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
         let mut fds = self
             .sources
             .iter()
             .map(|source| PollFd::new(source.device.as_fd(), PollFlags::POLLIN))
             .collect::<Vec<_>>();
+        if let Some(fd) = visit {
+            fds.push(PollFd::new(fd, PollFlags::POLLIN));
+        }
         match poll(&mut fds, PollTimeout::try_from(timeout)?) {
-            Ok(_) | Err(nix::errno::Errno::EINTR) => Ok(()),
+            Ok(ready) => Ok(ready > 0),
+            Err(nix::errno::Errno::EINTR) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
@@ -1137,7 +1148,7 @@ mod gesture_clock_tests {
             true,
             true,
             false,
-            &mut || Ok(()),
+            &mut |_| Ok(()),
             |clock| {
                 opened.push(clock);
                 match opened.len() {
@@ -1154,7 +1165,6 @@ mod gesture_clock_tests {
                     _ => panic!("unexpected input reopen"),
                 }
             },
-            || {},
         )
         .unwrap();
         assert_eq!(opened, [true, false, false]);

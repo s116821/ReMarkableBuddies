@@ -205,6 +205,20 @@ pub trait DeviceBackend {
     ) -> Result<super::request_input::ReleasedReaderInput> {
         anyhow::bail!("Resident released-input handoff unavailable")
     }
+    /// The real device offers its observer only on an idle pass. Backends
+    /// that already own the wait keep their existing progress callback.
+    #[cfg(target_os = "linux")]
+    fn wait_for_resident_activity(
+        &mut self,
+        timestamp_release: bool,
+        stock_blank_start: Option<bool>,
+        history: bool,
+        progress: &mut super::request_input::ResidentProgress<'_>,
+    ) -> Result<super::request_input::ReleasedReaderInput> {
+        self.wait_for_resident_reader(timestamp_release, stock_blank_start, history, &mut || {
+            progress(None)
+        })
+    }
     fn navigate(&mut self, direction: NavigationDirection) -> Result<NavigationCompletion>;
     fn render_text(&mut self, text: &str) -> Result<()>;
     fn body_mode(&mut self) -> Result<()>;
@@ -951,6 +965,28 @@ impl DeviceBackend for RealDevice {
         stock_blank_start: Option<bool>,
         history: bool,
         progress: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<super::request_input::ReleasedReaderInput> {
+        self.wait_for_resident_activity(
+            timestamp_release,
+            stock_blank_start,
+            history,
+            &mut |idle| {
+                progress()?;
+                if let Some(input) = idle {
+                    input.wait_for_input(super::request_input::INPUT_POLL_INTERVAL)?;
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn wait_for_resident_activity(
+        &mut self,
+        timestamp_release: bool,
+        stock_blank_start: Option<bool>,
+        history: bool,
+        progress: &mut super::request_input::ResidentProgress<'_>,
     ) -> Result<super::request_input::ReleasedReaderInput> {
         self.status_wait_cancellation.check()?;
         anyhow::ensure!(
