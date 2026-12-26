@@ -780,8 +780,6 @@ pub(super) mod sockets {
     // Keep the client's original connection until the superseded worker stops.
     #[cfg(feature = "installed-resident-output")]
     pub(in crate::workflow) struct DraftExchange {
-        pub draft: OperationId,
-        pub text: String,
         client: ResidentConnection,
         peer: thread::JoinHandle<()>,
         disconnect: bool,
@@ -797,7 +795,7 @@ pub(super) mod sockets {
             text: &'static str,
             disconnect: bool,
             answering: bool,
-        ) -> Result<Self> {
+        ) -> Result<(Self, Reply)> {
             let f = Fixture::new();
             fs::create_dir(&f.0)?;
             let (listener, directory, uid) = endpoint(&f);
@@ -856,33 +854,31 @@ pub(super) mod sockets {
                 &mut || Ok(()),
             )?;
             ready.recv_timeout(Duration::from_secs(3))?;
-            let Some(Reply::DraftSubmitted { draft, text, .. }) =
-                client.finish_wait_for_draft(end(), &mut || Ok(()))?
-            else {
-                bail!("Expected an explicit editor submission");
-            };
-            Ok(Self {
-                draft,
-                text,
-                client,
-                peer,
-                disconnect,
-                _fixture: f,
-            })
+            let reply = client
+                .finish_wait_for_draft(end(), &mut || Ok(()))?
+                .context("Missing editor response")?;
+            Ok((
+                Self {
+                    client,
+                    peer,
+                    disconnect,
+                    _fixture: f,
+                },
+                reply,
+            ))
         }
 
         pub(in crate::workflow) fn acknowledge(
             self,
             ledger: &crate::conversation::Ledger,
+            draft: OperationId,
             user: crate::conversation::SubmittedUser,
         ) -> Result<Option<crate::conversation::SubmittedUser>> {
             let Self {
-                draft,
                 mut client,
                 peer,
                 disconnect,
                 _fixture,
-                ..
             } = self;
             user.check_current(ledger)?;
             let result = client.acknowledge_draft_with_progress(
@@ -915,9 +911,13 @@ pub(super) mod sockets {
         disconnect: bool,
         retain: impl FnOnce(Uuid, &str) -> Result<crate::conversation::SubmittedUser>,
     ) -> Result<Option<crate::conversation::SubmittedUser>> {
-        let pending = DraftExchange::start(ledger, binding, operation, text, disconnect, false)?;
-        let user = retain(Uuid::from_bytes(*pending.draft.0.as_bytes()), &pending.text)?;
-        pending.acknowledge(ledger, user)
+        let (pending, reply) =
+            DraftExchange::start(ledger, binding, operation, text, disconnect, false)?;
+        let Reply::DraftSubmitted { draft, text, .. } = reply else {
+            bail!("Expected an explicit editor submission");
+        };
+        let user = retain(Uuid::from_bytes(*draft.0.as_bytes()), &text)?;
+        pending.acknowledge(ledger, draft, user)
     }
 
     #[test]

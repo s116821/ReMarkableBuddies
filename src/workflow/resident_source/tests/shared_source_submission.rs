@@ -4643,7 +4643,12 @@ fn check_ordinary_submissions(
         let submit_during_answer = matches!(failure, Some(SubmissionFailure::SupersededAnswer));
         if submit_during_answer {
             owner.editor.enable_shortcut_fixture();
-            owner.editor.scripted_followup = Some("double that");
+            owner.editor.scripted_followup = Some(Followup {
+                text: "double that",
+                document,
+                observed_page: observed_open_page.clone(),
+                events: events.clone(),
+            });
         }
         let was_classified = Rc::new(Cell::new(None));
         let written = Rc::new(RefCell::new(Vec::new()));
@@ -5014,13 +5019,20 @@ fn check_ordinary_submissions(
                 ]
             );
             assert!(!written.borrow().iter().any(|write| write.contains("A:")));
-            let editor = &mut workflow.resident_source.as_mut().unwrap().editor;
-            let peer = editor
+            let owner = workflow.resident_source.as_mut().unwrap();
+            assert!(
+                owner.native_reply_identity().is_some(),
+                "old request still active"
+            );
+            assert!(events.borrow().contains(&"draft offered"));
+            assert!(!events.borrow().contains(&"session closed after offer"));
+            let peer = owner
+                .editor
                 .pending_draft
                 .take()
                 .context("Lost draft connection")?;
             let submitted = peer
-                .acknowledge(&ledger, next)?
+                .acknowledge(&ledger, offer.draft, next)?
                 .context("Draft not cleared")?;
             super::installed_reader_memory::check_submitted_reader(
                 &ledger,
