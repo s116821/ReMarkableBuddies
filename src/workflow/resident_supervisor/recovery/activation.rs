@@ -924,7 +924,7 @@ impl Session {
             &mut dyn FnMut() -> Result<()>,
         ) -> Result<T>,
     ) -> Result<T> {
-        self.editor_exchange(health, start, ConnectionCheck::Session, action)
+        self.editor_exchange(health, start, ConnectionCheck::Session, None, action)
     }
 
     /// Subscribing cannot acknowledge or clear a draft. Only the socket
@@ -936,11 +936,13 @@ impl Session {
         operation: OperationId,
         binding: remarkable_open_sdk::native_adapter::DraftBinding,
         show_progress: bool,
+        active_until: Option<Instant>,
     ) -> Result<()> {
         self.editor_exchange(
             health,
             true,
             ConnectionCheck::Poll,
+            active_until,
             |client, deadline, progress| {
                 client.start_wait_for_draft_with_feedback(
                     operation,
@@ -959,11 +961,13 @@ impl Session {
     pub(in crate::workflow) fn finish_wait_for_draft(
         &mut self,
         health: &mut ServiceHealth,
+        active_until: Option<Instant>,
     ) -> Result<Option<Reply>> {
         self.editor_exchange(
             health,
             false,
             ConnectionCheck::Poll,
+            active_until,
             |client, deadline, progress| client.finish_wait_for_draft(deadline, progress),
         )
     }
@@ -974,6 +978,7 @@ impl Session {
         health: &mut ServiceHealth,
         start: bool,
         during: ConnectionCheck,
+        active_until: Option<Instant>,
         action: impl FnOnce(
             &mut crate::workflow::resident_client::ResidentConnection,
             Instant,
@@ -982,9 +987,9 @@ impl Session {
     ) -> Result<T> {
         let Self { pending, runtime } = self;
         let identity = runtime.identity().clone();
-        // Use the same bounded exchange as other resident reads. No lease or
-        // operation deadline spans the time the user spends typing.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // The ordinary editor can wait between requests. During generation,
+        // a subscription shares the running request's progress budget.
+        let deadline = active_until.unwrap_or_else(|| Instant::now() + Duration::from_secs(10));
         let _timing = crate::measurement::Span::new("resident.editor_exchange");
         let mut check = |step| {
             check_deadline(deadline)?;

@@ -1620,4 +1620,4 @@ pub use linux::{
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, target_os = "linux", feature = "installed-resident-output"))]
-pub(super) use tests::sockets::submit_draft;
+pub(super) use tests::sockets::{submit_draft, DraftExchange};

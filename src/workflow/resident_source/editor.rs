@@ -63,6 +63,10 @@ pub(super) struct DraftInput {
     selected: Option<Uuid>,
     // A listener may retire while an input observer is still open.
     pub(super) shared_keyboard: Option<ReplyKeyboard>,
+    #[cfg(test)]
+    pub(super) scripted_followup: Option<&'static str>,
+    #[cfg(test)]
+    pub(super) pending_draft: Option<Box<crate::workflow::resident_client::DraftExchange>>,
 }
 
 pub(in crate::workflow) struct Offer {
@@ -72,6 +76,18 @@ pub(in crate::workflow) struct Offer {
     pub input: RequestInput,
     // Present only when a second Submit displaced an active Reader answer.
     pub retained: Option<AcceptedTyped>,
+}
+
+impl Offer {
+    fn retain(&mut self, ledger: &Ledger, config: &crate::config::Config) -> Result<()> {
+        self.input.require_quiet()?;
+        let operation = Uuid::from_bytes(*self.draft.0.as_bytes());
+        self.retained = Some(AcceptedTyped {
+            preference: config.request_personalization()?,
+            user: self.armed.retain_live(ledger, operation, &self.text)?,
+        });
+        Ok(())
+    }
 }
 
 // A verified failure notice can delimit the next draft even on a failed turn.
@@ -190,6 +206,12 @@ impl DraftInput {
             .and_then(|book| VisitEvents::new(&book))
             .inspect_err(|err| log::warn!("Editor visit notifications unavailable: {err}"))
             .ok();
+    }
+
+    pub(super) fn has_successor(&self) -> bool {
+        self.offer
+            .as_ref()
+            .is_some_and(|offer| offer.retained.is_some())
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -591,10 +613,15 @@ impl ResidentSourceOwner {
     ) -> Result<()> {
         self.editor.subscription = Some(Subscription::WaitingForSave(binding.clone()));
         self.editor_session()?
-            .start_wait_for_draft(health, operation(), binding, false)
+            .start_wait_for_draft(health, operation(), binding, false, None)
     }
 
     fn poll_editor(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
+        let active_until = self.opened_output.as_ref().map(|opened| {
+            opened
+                .request_deadline
+                .min(std::time::Instant::now() + crate::workflow::indicator::CADENCE)
+        });
         if self.editor.subscription.is_none() {
             let binding = if let Some(armed) = self.editor.baseline.as_ref() {
                 let binding = armed.subscription()?;
@@ -618,6 +645,7 @@ impl ResidentSourceOwner {
                 operation(),
                 binding,
                 matches!(wait, DraftWait::Answering),
+                active_until,
             )?;
             return Ok(false);
         }
@@ -633,7 +661,9 @@ impl ResidentSourceOwner {
         }
         let corner = self.editor.corner.clone().context("Shortcut not enabled")?;
         let mut input = RequestInput::new(corner, None)?;
-        let reply = self.editor_session()?.finish_wait_for_draft(health)?;
+        let reply = self
+            .editor_session()?
+            .finish_wait_for_draft(health, active_until)?;
         match reply {
             Some(Reply::DraftSubmitted { draft, text, .. }) => {
                 input.require_quiet()?;
@@ -676,21 +706,105 @@ impl ResidentSourceOwner {
         ledger: &Ledger,
         notebook: &Notebook,
         config: &crate::config::Config,
+        identity: &RuntimeIdentity,
     ) -> Result<()> {
-        let identity = self.native_reply_identity().context("Editor visit ended")?;
         let offer = self
             .editor
             .offer
             .as_mut()
             .context("Missing submitted draft")?;
-        StockTypedBaseline::submitted_page(notebook, &identity, offer.armed.observation())?;
-        offer.input.require_quiet()?;
-        let operation = Uuid::from_bytes(*offer.draft.0.as_bytes());
-        // The replacement is accepted now, even if the previous answer is still unwinding.
-        offer.retained = Some(AcceptedTyped {
-            preference: config.request_personalization()?,
-            user: offer.armed.retain_live(ledger, operation, &offer.text)?,
-        });
+        StockTypedBaseline::submitted_page(notebook, identity, offer.armed.observation())?;
+        if let Some(opened) = &self.opened_output {
+            crate::workflow::resident_request::before(
+                opened.request_deadline,
+                "Reader request expired",
+            )?;
+        }
+        offer.retain(ledger, config)
+    }
+
+    /// Reuse the page already parsed by the save watcher. The original page
+    /// might now be in the background, so accepting an offer still requires a
+    /// fresh check of the editor visit, as it does for a typed question.
+    fn watch_handwritten_question(
+        &mut self,
+        health: &mut ServiceHealth,
+        ledger: &Ledger,
+        config: &crate::config::Config,
+        root: Uuid,
+    ) -> Result<()> {
+        if !self.editor.enabled() || self.fatal || self.canceled {
+            return Ok(());
+        }
+        let Some(opened) = &mut self.opened_output else {
+            return Ok(());
+        };
+        if self.editor.subscription.is_none() {
+            let Some(save) = opened
+                .prefix
+                .as_mut()
+                .filter(|prefix| prefix.question.is_some())
+                .and_then(|prefix| prefix.prewrite.as_mut().ok()?.as_mut())
+            else {
+                return Ok(());
+            };
+            let Some(page) = save.baseline.take() else {
+                return Ok(());
+            };
+            ensure!(
+                save.observation.capability_revision
+                    == runtime_fingerprint(&opened.placement.runtime.profile_sha256),
+                "Question save belongs to another editor profile"
+            );
+            let armed = StockTypedBaseline::native_arm(
+                ledger,
+                save.observation.clone(),
+                opened.association.binding_revision(),
+                root,
+                page,
+            )?;
+            // WaitForDraftWithProgress now owns the heading on the new peer.
+            self.clear_reader_progress();
+            #[cfg(test)]
+            if let Some(text) = self.editor.scripted_followup.take() {
+                let peer = crate::workflow::resident_client::DraftExchange::start(
+                    ledger,
+                    armed.subscription()?,
+                    Uuid::new_v4(),
+                    text,
+                    false,
+                    true,
+                )?;
+                let mut offer = Offer {
+                    armed,
+                    draft: peer.draft,
+                    text: peer.text.clone(),
+                    input: RequestInput::scripted(vec![Ok(vec![])]),
+                    retained: None,
+                };
+                offer.retain(ledger, config)?;
+                self.editor.pending_draft = Some(Box::new(peer));
+                self.editor.offer = Some(offer);
+                return Ok(());
+            }
+            self.editor.stage(Some(armed));
+        }
+        if self.poll_editor(health, DraftWait::Answering)? {
+            self.captured_progress(health)?;
+            let identity = self
+                .opened_output
+                .as_ref()
+                .context("Handwritten question closed")?
+                .placement
+                .runtime
+                .clone();
+            self.accept_next(
+                ledger,
+                &Notebook::installed()?.for_typed_reply(),
+                config,
+                &identity,
+            )?;
+        }
         Ok(())
     }
 
@@ -893,6 +1007,35 @@ impl Workflow {
         Ok(())
     }
 
+    pub(in crate::workflow) fn has_editor_successor(&self) -> bool {
+        self.resident_source
+            .as_ref()
+            .is_some_and(|owner| owner.editor.has_successor())
+    }
+
+    pub(in crate::workflow) fn check_handwritten_submit(
+        &mut self,
+        ledger: &Ledger,
+        config: &crate::config::Config,
+        root: Uuid,
+    ) -> Result<()> {
+        let (Some(owner), Some(health)) = (&mut self.resident_source, &mut self.service_health)
+        else {
+            return Ok(());
+        };
+        if !owner.editor.has_successor() {
+            if let Err(error) = owner.watch_handwritten_question(health, ledger, config, root) {
+                owner.cancel_editor();
+                owner.captured_progress(health)?;
+                log::warn!("Handwritten follow-up listener unavailable: {error:#}");
+            }
+        }
+        if owner.editor.has_successor() {
+            return Err(Submitted.into());
+        }
+        Ok(())
+    }
+
     pub(in crate::workflow) fn take_editor_offer(&mut self) -> Option<Offer> {
         self.resident_source.as_mut()?.editor.offer.take()
     }
@@ -933,7 +1076,11 @@ impl Workflow {
                 .resident_source
                 .as_mut()
                 .context("Missing editor owner")?;
-            match owner.accept_next(ledger, notebook, config) {
+            let accepted = owner
+                .native_reply_identity()
+                .context("Editor visit ended")
+                .and_then(|identity| owner.accept_next(ledger, notebook, config, &identity));
+            match accepted {
                 Ok(()) => return Err(Submitted.into()),
                 Err(error) => {
                     owner.cancel_editor();
