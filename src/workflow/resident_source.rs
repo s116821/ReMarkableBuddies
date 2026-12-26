@@ -4915,6 +4915,14 @@ pub(crate) mod tests {
     type Events = Rc<RefCell<Vec<&'static str>>>;
 
     #[cfg(feature = "installed-resident-output")]
+    pub(super) struct Followup {
+        pub text: &'static str,
+        pub document: ConversationId,
+        pub observed_page: PathBuf,
+        pub events: Events,
+    }
+
+    #[cfg(feature = "installed-resident-output")]
     type AfterNavigation = Box<dyn FnOnce() -> Result<()>>;
 
     enum ObserveFileChange {
@@ -5302,6 +5310,9 @@ pub(crate) mod tests {
         fn finish(&mut self) {
             self.runtime.retire_connection();
             let mut events = self.events.borrow_mut();
+            if events.contains(&"draft offered") {
+                events.push("session closed after offer");
+            }
             if events.last() == Some(&"progress requested")
                 && events.contains(&"keep progress attached")
             {

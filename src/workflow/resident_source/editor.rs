@@ -67,7 +67,7 @@ pub(super) struct DraftInput {
     // A listener may retire while an input observer is still open.
     pub(super) shared_keyboard: Option<ReplyKeyboard>,
     #[cfg(test)]
-    pub(super) scripted_followup: Option<&'static str>,
+    pub(super) scripted_followup: Option<super::tests::Followup>,
     #[cfg(test)]
     pub(super) pending_draft: Option<Box<crate::workflow::resident_client::DraftExchange>>,
 }
@@ -648,6 +648,20 @@ impl ResidentSourceOwner {
             } else {
                 return Ok(false);
             };
+            #[cfg(test)]
+            if let Some(probe) = &self.editor.scripted_followup {
+                let (peer, reply) = crate::workflow::resident_client::DraftExchange::start(
+                    &Ledger::new(self.store.clone()),
+                    binding,
+                    Uuid::new_v4(),
+                    probe.text,
+                    false,
+                    matches!(wait, DraftWait::Answering),
+                )?;
+                probe.events.borrow_mut().push("draft offered");
+                self.editor.pending_draft = Some(Box::new(peer));
+                return self.receive_offer(RequestInput::scripted(vec![Ok(vec![])]), Some(reply));
+            }
             self.editor_session()?.start_wait_for_draft(
                 health,
                 operation(),
@@ -668,10 +682,14 @@ impl ResidentSourceOwner {
             return Ok(false);
         }
         let corner = self.editor.corner.clone().context("Shortcut not enabled")?;
-        let mut input = RequestInput::new(corner, None)?;
+        let input = RequestInput::new(corner, None)?;
         let reply = self
             .editor_session()?
             .finish_wait_for_draft(health, active_until)?;
+        self.receive_offer(input, reply)
+    }
+
+    fn receive_offer(&mut self, mut input: RequestInput, reply: Option<Reply>) -> Result<bool> {
         match reply {
             Some(Reply::DraftSubmitted { draft, text, .. }) => {
                 input.require_quiet()?;
@@ -712,16 +730,15 @@ impl ResidentSourceOwner {
     fn accept_next(
         &mut self,
         ledger: &Ledger,
-        notebook: &Notebook,
         config: &crate::config::Config,
-        identity: &RuntimeIdentity,
+        check_page: impl FnOnce(&SourceObservation) -> Result<()>,
     ) -> Result<()> {
         let offer = self
             .editor
             .offer
             .as_mut()
             .context("Missing submitted draft")?;
-        StockTypedBaseline::submitted_page(notebook, identity, offer.armed.observation())?;
+        check_page(offer.armed.observation())?;
         if let Some(opened) = &self.opened_output {
             crate::workflow::resident_request::before(
                 opened.request_deadline,
@@ -773,28 +790,6 @@ impl ResidentSourceOwner {
             )?;
             // WaitForDraftWithProgress now owns the heading on the new peer.
             self.clear_reader_progress();
-            #[cfg(test)]
-            if let Some(text) = self.editor.scripted_followup.take() {
-                let peer = crate::workflow::resident_client::DraftExchange::start(
-                    ledger,
-                    armed.subscription()?,
-                    Uuid::new_v4(),
-                    text,
-                    false,
-                    true,
-                )?;
-                let mut offer = Offer {
-                    armed,
-                    draft: peer.draft,
-                    text: peer.text.clone(),
-                    input: RequestInput::scripted(vec![Ok(vec![])]),
-                    retained: None,
-                };
-                offer.retain(ledger, config)?;
-                self.editor.pending_draft = Some(Box::new(peer));
-                self.editor.offer = Some(offer);
-                return Ok(());
-            }
             self.editor.stage(Some(armed));
         }
         if self.poll_editor(health, DraftWait::Answering)? {
@@ -806,12 +801,26 @@ impl ResidentSourceOwner {
                 .placement
                 .runtime
                 .clone();
-            self.accept_next(
-                ledger,
-                &Notebook::installed()?.for_typed_reply(),
-                config,
-                &identity,
-            )?;
+            #[cfg(test)]
+            let probe = self.editor.scripted_followup.take();
+            self.accept_next(ledger, config, |expected| {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    let opened = std::fs::read_to_string(probe.observed_page)?;
+                    ensure!(
+                        expected.document == probe.document
+                            && expected.page == Uuid::parse_str(&opened)?,
+                        "Submitted fixture page changed"
+                    );
+                    return Ok(());
+                }
+                StockTypedBaseline::submitted_page(
+                    &Notebook::installed()?.for_typed_reply(),
+                    &identity,
+                    expected,
+                )
+                .map(|_| ())
+            })?;
         }
         Ok(())
     }
@@ -1216,7 +1225,12 @@ impl Workflow {
             let accepted = owner
                 .native_reply_identity()
                 .context("Editor visit ended")
-                .and_then(|identity| owner.accept_next(ledger, notebook, config, &identity));
+                .and_then(|identity| {
+                    owner.accept_next(ledger, config, |expected| {
+                        StockTypedBaseline::submitted_page(notebook, &identity, expected)
+                            .map(|_| ())
+                    })
+                });
             match accepted {
                 Ok(()) => return Err(Submitted.into()),
                 Err(error) => {
