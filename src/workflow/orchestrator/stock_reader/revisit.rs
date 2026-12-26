@@ -62,6 +62,11 @@ impl Notice {
 enum Completion {
     Local(ReaderReadback),
     Shared(Box<crate::conversation::selected_reader_output::Pending>),
+    SharedNotice {
+        reader: Box<crate::conversation::SelectedAdmission>,
+        root: Uuid,
+        revision: Uuid,
+    },
 }
 
 pub(in crate::workflow) enum Visit {
@@ -337,6 +342,28 @@ impl ReturnedAnswer {
                 pending.complete_editor_answer(&observation, Some(&page))?;
                 return Ok(true);
             }
+            Completion::SharedNotice {
+                reader,
+                root,
+                revision,
+            } => {
+                use crate::conversation::selected_reviewed_save::{
+                    WriterDisplay, INSTALLED_SAVED_DRAFT,
+                };
+                observation.evidence_procedure = INSTALLED_SAVED_DRAFT.into();
+                observation.order_revision = None;
+                let display = Some(WriterDisplay::Notice(*revision));
+                // A later submission may already have established a newer boundary.
+                if reader
+                    .reopened_native_display(&observation, &self.saved.opened.order(), display)?
+                    .is_some_and(|current| {
+                        current.binding_revision() == binding && current.root_revision() == *root
+                    })
+                {
+                    reader.remember_shared_input(&observation, binding, *root, &page, display);
+                }
+                return Ok(true);
+            }
             Completion::Local(ReaderReadback::Answer(pending, answer)) => ledger
                 .complete_saved_reader_output(
                     pending,
@@ -357,21 +384,15 @@ impl ReturnedAnswer {
 }
 
 #[cfg(test)]
-pub(in crate::workflow) fn check_returned_error(
-    ledger: &Ledger,
-    runtime: &RuntimeIdentity,
-    notices: &mut Notices,
+fn returned_question(
     root: &std::path::Path,
+    session: String,
     (document, source, page): (Uuid, Uuid, Uuid),
     saved: &str,
-) -> Result<Box<StockTypedBaseline>> {
+) -> Result<(Selection, std::path::PathBuf)> {
     use remarkable_open_sdk::{native_adapter::ReaderFacts, PageKey, Uuid as Id};
     use serde_json::json;
-    use std::{
-        fs,
-        io::Write,
-        os::unix::fs::{MetadataExt, OpenOptionsExt},
-    };
+    use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
 
     let key = PageKey {
         document: Id::parse(&document.to_string()).unwrap(),
@@ -380,7 +401,7 @@ pub(in crate::workflow) fn check_returned_error(
     let opened = Selection {
         facts: ReaderFacts::new(key, vec![Id::parse(&source.to_string()).unwrap(), key.page])
             .unwrap(),
-        session: runtime_session(runtime),
+        session,
         visit: "return-after-failure".into(),
         template: "Blank".into(),
         pdf: None,
@@ -408,6 +429,28 @@ pub(in crate::workflow) fn check_returned_error(
         .mode(0o600)
         .open(&path)?
         .write_all(&staged_question_scene(saved))?;
+    Ok((opened, path))
+}
+
+#[cfg(test)]
+pub(in crate::workflow) fn check_returned_error(
+    ledger: &Ledger,
+    runtime: &RuntimeIdentity,
+    notices: &mut Notices,
+    root: &std::path::Path,
+    (document, source, page): (Uuid, Uuid, Uuid),
+    saved: &str,
+) -> Result<Box<StockTypedBaseline>> {
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    let (opened, path) = returned_question(
+        root,
+        runtime_session(runtime),
+        (document, source, page),
+        saved,
+    )?;
+    let key = opened.facts.page();
+    let notebook = || Notebook::fixture(root.to_owned()).for_typed_reply();
     let read = |selected: &Selection| {
         let bytes = fs::read(&path)?;
         Ok((

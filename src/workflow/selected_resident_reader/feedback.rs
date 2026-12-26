@@ -1,6 +1,7 @@
 //! Present only a newly failed exchange on its still-owned first page.
 use super::*;
 use crate::conversation::{selected_reader_output::feedback::FailureReply, AttemptReason};
+use crate::workflow::orchestrator::stock_reader::revisit::SharedReturn;
 
 #[derive(Clone, Debug)]
 pub(in crate::workflow) struct RequestFailure(pub AttemptReason);
@@ -54,9 +55,6 @@ pub(in crate::workflow) fn present(
         .resident_source
         .as_mut()
         .context("selected source owner absent")?;
-    if owner.selected_foreground_interrupted() {
-        return Ok(());
-    }
     let health = workflow
         .service_health
         .as_mut()
@@ -66,49 +64,68 @@ pub(in crate::workflow) fn present(
     let notice = failed
         .recognition_notice
         .filter(|_| page.binding.binding_actor() == store_owner.actor_id);
+    let saved = page
+        .prefix
+        .as_ref()
+        .and_then(|prefix| prefix.saved_question())
+        .filter(|_| notice.is_some())
+        .map(|question| (page.binding.clone(), question.clone()));
     let mut pin = None;
-    owner.render_selected_first_answer(
-        health,
-        page,
-        ResidentOutputText::Plain(&text),
-        policy.deadline(),
-        &mut |target| {
-            ensure!(
-                receipt.conversation == target.conversation()
-                    && (&receipt.source == target.source()
-                        || (target.source().evidence_procedure
-                            == crate::conversation::INSTALLED_REUSED_PREWRITE
-                            && crate::conversation::matches_reader_output_source(
-                                &receipt,
-                                target.source()
-                            ))),
-                "selected failure target differs from the opened request"
-            );
-            let mut reads = policy.reads(ReaderPhase::Result)?;
-            pin = Some(SelectedAdmission::with_gates(
-                &[reader, catalog, preference],
-                |store| {
-                    policy.verify_locked(store, reader, &failed.selection, &mut reads)?;
-                    store_owner.pin_selected_effect(
-                        &failed.selection,
-                        Uuid::new_v4(),
-                        &[catalog.scope(), preference.scope()],
-                        &mut reads,
-                    )
-                },
-            )?);
-            Ok(notice.map(|(root, revision)| {
-                crate::workflow::resident_source::SelectedSave::Notice {
-                    reader: reader.clone(),
-                    conversation: receipt.conversation,
-                    document: receipt.observed_document,
-                    page: receipt.observed_page,
-                    root,
-                    revision,
-                }
-            }))
-        },
-    )?;
-    drop(pin);
-    Ok(())
+    let rendered = if owner.selected_foreground_interrupted() {
+        Ok(())
+    } else {
+        owner.render_selected_first_answer(
+            health,
+            page,
+            ResidentOutputText::Plain(&text),
+            policy.deadline(),
+            &mut |target| {
+                ensure!(
+                    receipt.conversation == target.conversation()
+                        && (&receipt.source == target.source()
+                            || (target.source().evidence_procedure
+                                == crate::conversation::INSTALLED_REUSED_PREWRITE
+                                && crate::conversation::matches_reader_output_source(
+                                    &receipt,
+                                    target.source()
+                                ))),
+                    "selected failure target differs from the opened request"
+                );
+                let mut reads = policy.reads(ReaderPhase::Result)?;
+                pin = Some(SelectedAdmission::with_gates(
+                    &[reader, catalog, preference],
+                    |store| {
+                        policy.verify_locked(store, reader, &failed.selection, &mut reads)?;
+                        store_owner.pin_selected_effect(
+                            &failed.selection,
+                            Uuid::new_v4(),
+                            &[catalog.scope(), preference.scope()],
+                            &mut reads,
+                        )
+                    },
+                )?);
+                Ok(notice.map(|(root, revision)| {
+                    crate::workflow::resident_source::SelectedSave::Notice {
+                        reader: reader.clone(),
+                        conversation: receipt.conversation,
+                        document: receipt.observed_document,
+                        page: receipt.observed_page,
+                        root,
+                        revision,
+                    }
+                }))
+            },
+        )
+    };
+    // Rendering can discover a page change on its final observation. A pin
+    // means an edit may have begun, so that case must never be offered again.
+    if pin.is_none() && !health.failed() && owner.selected_foreground_interrupted() {
+        if let Some(notice) = saved.and_then(|(binding, question)| {
+            SharedReturn::provider_notice(policy, binding, question, failed)
+        }) {
+            workflow.defer_shared_answer(notice);
+            return Ok(());
+        }
+    }
+    rendered
 }

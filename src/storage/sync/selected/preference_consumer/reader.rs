@@ -26,6 +26,24 @@ pub(crate) enum ReaderPhase {
 }
 
 impl ReaderPreferences {
+    #[cfg(all(target_os = "linux", test, feature = "installed-resident-output"))]
+    pub(crate) fn fixture_reopener(
+        &self,
+    ) -> impl FnOnce(&SelectedAdmission) -> Result<(Self, SelectionToken)> + use<> {
+        let binding = self.inner.binding.clone();
+        let path = self.config_path().to_owned();
+        move |reader| {
+            Self::from_binding(
+                reader.writer_store().clone(),
+                path,
+                reader,
+                Instant::now(),
+                binding,
+                |_| panic!("shared return unexpectedly opened a transport"),
+            )
+        }
+    }
+
     #[cfg(all(target_os = "linux", test))]
     pub(crate) fn cap_fixture_windows(&mut self, acquisition: Duration, parent: Duration) {
         let now = Instant::now();
