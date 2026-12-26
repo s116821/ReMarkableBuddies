@@ -937,50 +937,51 @@ impl NativeOutputBackend {
             return Ok(false);
         }
         use source_page::OrdinaryPage;
-        let image = if page == OrdinaryPage::Notebook && !blank_start_source {
-            Self::notebook_heading(capture)?
-        } else {
-            image::load_from_memory(capture.png())?.into_rgba8()
-        };
-        // Cover both observed heading positions independently of the toolbar/footer.
-        let clear = |top, bottom| {
-            (top..bottom).all(|y| {
+        // The SDK already checked the full PNG. Decode pixels here only for
+        // the heading or blank-page check that consumes them.
+        let full_image =
+            || image::load_from_memory(capture.png()).map(image::DynamicImage::into_rgba8);
+        let clear = |image: &image::RgbaImage, mut rows: std::ops::Range<u32>| {
+            rows.all(|y| {
                 (HEADING_COLUMNS.start..HEADING_COLUMNS.end)
                     .all(|x| blank_pixel(image.get_pixel(x, y)))
             })
         };
-        let heading_clear = || clear(HEADING_ROWS.start, HEADING_ROWS.end);
+        // Only a visibly empty notebook page may lack a saved scene on Blank Start.
+        let blank_check = (page == OrdinaryPage::Notebook && blank_start_source)
+            .then(full_image)
+            .transpose()?;
+        let blank_notebook = blank_check
+            .as_ref()
+            .is_some_and(|image| clear(image, 110..1720));
+        let notebook_image = || match blank_check {
+            Some(image) => Ok(image),
+            None => Self::notebook_heading(capture),
+        };
         let scene = Self::scene_path(root, facts);
         let ordinary = match page {
             #[cfg(feature = "installed-resident-output")]
             OrdinaryPage::Notebook if plan.is_none() => {
-                // Blank Start also works on ordinary written pages. Only a
-                // visibly empty page may lack a saved scene.
-                Self::stable_scene(
-                    &scene,
-                    owner,
-                    blank_start_source && clear(110, 1720),
-                    |saved| {
-                        if crate::device::native_text::recognizes_ink_only(saved)? {
-                            return Ok(
-                                heading_clear() || Self::heading_matches_saved_ink(&image, saved)?
-                            );
-                        }
-                        // The editor capture already includes text and ink together.
-                        // Comparing it with an ink-only rendering would discard typed subjects.
-                        Ok(
-                            crate::retrieval::notebook::saved_render::text_scene_strokes(saved)?
-                                .is_some_and(|strokes| strokes > 0),
-                        )
-                    },
-                )?
+                Self::stable_scene(&scene, owner, blank_notebook, |saved| {
+                    if crate::device::native_text::recognizes_ink_only(saved)? {
+                        let image = notebook_image()?;
+                        return Ok(clear(&image, HEADING_ROWS)
+                            || Self::heading_matches_saved_ink(&image, saved)?);
+                    }
+                    // The editor capture already includes text and ink together.
+                    // Comparing it with an ink-only rendering would discard typed subjects.
+                    Ok(
+                        crate::retrieval::notebook::saved_render::text_scene_strokes(saved)?
+                            .is_some_and(|strokes| strokes > 0),
+                    )
+                })?
             }
             OrdinaryPage::Notebook if plan.is_none_or(|plan| plan.recognize_plain_notebook) => {
-                heading_clear()
+                clear(&notebook_image()?, HEADING_ROWS)
                     && Self::stable_scene(
                         &scene,
                         owner,
-                        blank_start_source && clear(110, 1720),
+                        blank_notebook,
                         crate::device::native_text::recognizes_ink_only,
                     )?
             }
@@ -989,8 +990,11 @@ impl NativeOutputBackend {
             {
                 let allow_missing_ink = page == OrdinaryPage::OriginalPdf;
                 // A stock inserted note also needs a clear header, visible body marks and saved ink.
-                if !allow_missing_ink && (!heading_clear() || clear(330, 1720)) {
-                    return Ok(false);
+                if !allow_missing_ink {
+                    let image = full_image()?;
+                    if !clear(&image, HEADING_ROWS) || clear(&image, 330..1720) {
+                        return Ok(false);
+                    }
                 }
                 let check_ink = || {
                     Self::stable_scene(
