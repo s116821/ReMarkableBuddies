@@ -16,6 +16,7 @@ pub(in crate::workflow) struct Notice {
     pub binding: Uuid,
     pub scene: String,
     pub question: String,
+    pub handwritten: bool,
     pub message: &'static str,
 }
 
@@ -202,7 +203,7 @@ fn selected_page(
             &previous,
             &notice.question,
             notice.message,
-            true,
+            notice.handwritten,
         )?;
         return write_return(
             notebook,

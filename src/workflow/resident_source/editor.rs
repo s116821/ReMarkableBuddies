@@ -487,7 +487,7 @@ impl ResidentSourceOwner {
         let Ok(Some(scene)) = &prefix.prewrite else {
             return;
         };
-        self.editor.notices.insert(
+        self.keep_notice(
             opened.association.receipt().conversation,
             revisit::Notice {
                 generation,
@@ -495,9 +495,14 @@ impl ResidentSourceOwner {
                 binding: opened.association.binding_revision(),
                 scene: scene.clone(),
                 question: question.to_owned(),
+                handwritten: true,
                 message,
             },
         );
+    }
+
+    pub(in crate::workflow) fn keep_notice(&mut self, conversation: Uuid, notice: revisit::Notice) {
+        self.editor.notices.insert(conversation, notice);
         self.editor.visit_pending = true;
     }
 

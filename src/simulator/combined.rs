@@ -3360,6 +3360,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         BeforeAnswer,
         UnknownWrite,
         SamePageSubmit,
+        ProviderFailedAway,
     }
 
     struct SwitchedNotebook {
@@ -3368,9 +3369,10 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         original_save: Option<CompletionEvidence>,
         departure: Departure,
         departed: bool,
-        submit_ready: Rc<Cell<bool>>,
+        event_ready: Rc<Cell<bool>>,
         next: Option<SubmittedUser>,
         progress_finished: usize,
+        missed: Option<(Uuid, Uuid, Uuid)>,
     }
 
     impl PageBackend for SwitchedNotebook {
@@ -3422,6 +3424,13 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
     impl SubmittedReaderPage for SwitchedNotebook {
         fn observe_source(&mut self) -> Result<SourceObservation> {
             if self.departed {
+                if self.departure == Departure::ProviderFailedAway {
+                    return Err(anyhow::Error::msg(
+                        crate::workflow::conversation_dispatch::LeftSubmittedPage(
+                            self.original.state.owner.clone(),
+                        ),
+                    ));
+                }
                 let original = self.original.observe_source()?;
                 return Ok(SourceObservation {
                     document: self.foreground.owner.document,
@@ -3438,8 +3447,12 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             binding: &HistoricalPageAssociation,
         ) -> Result<SourceObservation> {
             let current = self.observe_source()?;
-            if self.submit_ready.take() {
+            if self.event_ready.take() {
                 assert!(!self.departed);
+                if self.departure == Departure::ProviderFailedAway {
+                    self.departed = true;
+                    return self.observe_source();
+                }
                 let content = &self.original.state.content;
                 assert_eq!(content.exchanges[0].turns.len(), 1);
                 assert_eq!(content.exchanges[0].turns[0].text, "24 / 6");
@@ -3449,6 +3462,19 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
                 anyhow::bail!("the editor committed the next question");
             }
             Ok(current)
+        }
+
+        fn defer_provider_feedback(
+            &mut self,
+            binding: &HistoricalPageAssociation,
+            generation: Uuid,
+            root: Uuid,
+            shown: &PageState,
+        ) {
+            assert_eq!(self.departure, Departure::ProviderFailedAway);
+            assert!(self.departed && self.missed.is_none());
+            assert_eq!(shown, &self.original.state);
+            self.missed = Some((generation, root, binding.binding_revision()));
         }
 
         fn finish_answer_progress(&mut self) {
@@ -3506,6 +3532,7 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         Departure::BeforeAnswer,
         Departure::UnknownWrite,
         Departure::SamePageSubmit,
+        Departure::ProviderFailedAway,
     ] {
         let files = SimulatorLedger::new();
         let ledger = files.open()?;
@@ -3543,9 +3570,10 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
             original_save: None,
             departure,
             departed: false,
-            submit_ready: Rc::new(Cell::new(false)),
+            event_ready: Rc::new(Cell::new(false)),
             next: None,
             progress_finished: 0,
+            missed: None,
         };
         let source = page.observe_source()?;
         let request = scope(&ledger, conversation, &source)?;
@@ -3556,17 +3584,21 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         };
         let submitted = submit_typed_question(&ledger, &request, question)?;
         let exchange = submitted.turn().exchange;
+        let generation = submitted.generation();
+        let failed_away = departure == Departure::ProviderFailedAway;
         let answer = "Try the next page.";
         let mut model = Model {
-            replies: if same_page_submit {
+            replies: if failed_away {
+                VecDeque::new()
+            } else if same_page_submit {
                 ["LATE".into(), "8".into()].into()
             } else {
                 [answer.to_owned()].into()
             },
-            after_execute: if same_page_submit {
-                let ready = page.submit_ready.clone();
+            after_execute: if same_page_submit || failed_away {
+                let ready = page.event_ready.clone();
                 Some(Box::new(move || {
-                    // Publish the editor event just before the late answer returns.
+                    // The user submits or switches notebooks during the call.
                     ready.set(true);
                     Ok(())
                 }))
@@ -3632,6 +3664,17 @@ fn typed_reply_settles_only_from_its_submitted_page_after_departure() -> Result<
         assert_eq!(model.seen.len(), 1);
 
         let answer_id = writer::stage(exchange, "reader-draft");
+        if failed_away {
+            assert!(result.is_err());
+            let saved = project(&ledger, conversation, &owner, "")?;
+            assert_eq!(page.missed, Some((generation, saved.root, saved.binding)));
+            assert_eq!(
+                saved.exchanges[0].turns[1].text,
+                "The response service could not complete this request."
+            );
+            assert_eq!(saved.exchanges[1..], history);
+            continue;
+        }
         let head = ledger
             .store()
             .value(Namespace::Conversation, answer_id)?

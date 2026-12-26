@@ -1384,6 +1384,36 @@ impl PageBackend for StockTypedPage<'_> {
 }
 
 impl SubmittedReaderPage for StockTypedPage<'_> {
+    fn defer_provider_feedback(
+        &mut self,
+        binding: &HistoricalPageAssociation,
+        generation: Uuid,
+        root: Uuid,
+        shown: &PageState,
+    ) {
+        if !matches!(self.visit, TypedVisit::Native { .. }) {
+            return;
+        }
+        if let Some(owner) = self.workflow.resident_source.as_mut() {
+            owner.keep_notice(
+                binding.receipt().conversation,
+                revisit::Notice {
+                    generation,
+                    root,
+                    binding: binding.binding_revision(),
+                    scene: shown.seal.clone(),
+                    question: shown.content.exchanges[0].turns[0].text.clone(),
+                    handwritten: false,
+                    message: crate::conversation_feedback::describe_reason(
+                        &AttemptReason::ProviderFailure,
+                        false,
+                    )
+                    .2,
+                },
+            );
+        }
+    }
+
     fn observe_answer_progress(
         &mut self,
         ledger: &Ledger,

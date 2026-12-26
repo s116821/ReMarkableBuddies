@@ -155,6 +155,17 @@ pub trait SubmittedReaderPage: PageBackend {
 
     fn finish_answer_progress(&mut self) {}
 
+    /// A failed reply was saved after leaving a confirmed question. Only the
+    /// original editor may offer it again, and only before any feedback edit.
+    fn defer_provider_feedback(
+        &mut self,
+        _binding: &crate::conversation::HistoricalPageAssociation,
+        _generation: Uuid,
+        _root: Uuid,
+        _shown: &PageState,
+    ) {
+    }
+
     /// Recheck the observation used to settle a completed typed answer.
     fn observe_typed_answer(
         &mut self,
