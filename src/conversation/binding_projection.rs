@@ -195,7 +195,7 @@ impl SelectedAdmission {
                                 head.actor_id == store.actor_id && head.revision_id == revision
                             })
                         && (provider
-                            || Ledger::missed_selection_before(&records, root.next_sequence)
+                            || Ledger::handwritten_notice_before(&records, root.next_sequence)
                                 .is_some_and(|(_, notice, _)| notice.id == last.id))
                 }
                 None => matches_latest_native_answer(&projection, root, live, store.actor_id)?,

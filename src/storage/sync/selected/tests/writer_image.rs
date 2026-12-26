@@ -1975,7 +1975,7 @@ fn installed_selected_marked_question_is_retained_without_an_answer_call() -> Re
     );
     assert_eq!(first_mark["capture"]["object"], json!(old_capture.object));
 
-    check_shared_clarification(
+    check_shared_notice_followup(
         &store,
         &scope,
         (&path, group_binding.clone()),
@@ -3249,7 +3249,7 @@ fn check_installed_selected_first_page_using(
                 assert_eq!(user.text.as_deref(), Some("And this?"));
                 assert_eq!(answer.text.as_deref(), Some(clarification));
                 assert!(crate::conversation_feedback::is_opened_reply(answer));
-                return check_shared_clarification(
+                return check_shared_notice_followup(
                     &store,
                     &scope,
                     (&path, group_binding),
@@ -4443,6 +4443,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         (1, false, false, Failure::NoSelection, false),
     ] {
         let missed_selection = failure == Failure::NoSelection;
+        let expect_notice = !switch_page && !edit_prefix && !depart_during_question;
         let SharedReaderFixture {
             store,
             document,
@@ -4495,7 +4496,7 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
         let fixture = crate::workflow::FirstAnswerFixture {
             writes: Default::default(),
             saved: Some(Default::default()),
-            notice: missed_selection.then(|| notice.clone()),
+            notice: expect_notice.then(|| notice.clone()),
             early_draft: None,
             depart_during_question,
             progress_events: None,
@@ -4678,15 +4679,17 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
             );
         }
         drop(writes);
-        if missed_selection {
-            assert_eq!(
-                fixture.saved.as_ref().unwrap().borrow().as_slice(),
-                [format!("ReMarkableBuddies\n\nA: {message}\n")]
-            );
+        if expect_notice {
+            let expected = if fail_at == 1 {
+                format!("ReMarkableBuddies\n\nA: {message}\n")
+            } else {
+                format!("{question}\nA: {message}\n")
+            };
+            assert_eq!(fixture.saved.as_ref().unwrap().borrow().concat(), expected);
             let (saved, revision) = notice
                 .take()
                 .context("confirmed selected notice did not arm Submit")?;
-            check_shared_clarification(
+            check_shared_notice_followup(
                 &store,
                 &scope,
                 (&path, group_binding),
@@ -4695,7 +4698,9 @@ fn installed_shared_reader_retains_and_displays_provider_failures() -> Result<()
                 &records,
                 "",
             )?;
-            assert_eq!(correction_heads(&store)?, original_corrections);
+            if missed_selection {
+                assert_eq!(correction_heads(&store)?, original_corrections);
+            }
         }
         drop((store, storage));
     }
@@ -4707,7 +4712,7 @@ const TYPED_CLARIFICATION: &str =
     "Actually, I meant the handwritten division on the original page.";
 
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
-fn check_shared_clarification(
+fn check_shared_notice_followup(
     store: &Arc<Store>,
     scope: &SelectionScope,
     (path, group_binding): (&Path, Binding),
@@ -4739,11 +4744,17 @@ fn check_shared_clarification(
         group_binding,
         |_| panic!("clarification unexpectedly opened a transport"),
     )?;
-    // The readable case runs without personalization. The unread case
-    // checks that its previously seeded examples stay untouched.
+    // Only the missed-selection scenario seeds handwriting examples.
     assert_eq!(
         policy.writer_preferences().config().handwriting.enabled,
-        original.text.is_none()
+        notice.text.as_deref()
+            == Some(
+                crate::conversation_feedback::describe_reason(
+                    &crate::conversation::AttemptReason::NoSelection,
+                    false
+                )
+                .2
+            )
     );
     let SelectedBindingInspection::HistoricalCandidate(binding) =
         reader.inspect_buddy_binding(&token, original.conversation, saved.document, saved.page)?
@@ -4752,8 +4763,14 @@ fn check_shared_clarification(
     };
     assert_eq!(saved.evidence_procedure, "installed-saved-draft-v1");
     assert_eq!(saved.order_revision, None);
-    let message = notice.text.as_deref().context("missing selection notice")?;
+    let message = notice
+        .text
+        .as_deref()
+        .context("missing handwritten notice")?;
     let body = match original.text.as_deref() {
+        Some(text) if original.outcome == Outcome::Failed => {
+            format!("About: arithmetic\nQ: {text}\n\nA: {message}\n")
+        }
         Some(text) => format!("Q: {text}\n\nA: {message}\n"),
         None => format!("A: {message}\n"),
     };
@@ -4812,7 +4829,7 @@ fn check_shared_clarification(
         assert_eq!(history.last(), Some(original));
         assert!(!history.contains(notice));
         assert!(request.context.handwritten.contains(&original.id));
-    } else if original.text.is_some() {
+    } else if original.outcome == Outcome::Interpreted {
         assert_eq!(request.context.history(), std::slice::from_ref(original));
         assert_eq!(request.context.handwritten, BTreeSet::from([original.id]));
     } else {
