@@ -322,7 +322,7 @@ impl Inputs<'_, '_> {
     }
 }
 
-fn valid_template_stem(stem: &str) -> bool {
+pub(in crate::workflow) fn valid_template_stem(stem: &str) -> bool {
     !stem.trim().is_empty()
         && stem.len() < 128
         && stem
