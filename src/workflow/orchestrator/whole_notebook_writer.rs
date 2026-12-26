@@ -10,7 +10,7 @@ use crate::{
     conversation::{Ledger, ResidentSourceCapture, SourceObservation},
     llm::LLMEngine,
     retrieval::notebook::{
-        saved_render::{NotebookRaster, SavedPage},
+        saved_render::{NotebookRaster, SavedPage, SavedPaper},
         NotebookSourceReceipt,
     },
     storage::Uuid,
@@ -192,8 +192,15 @@ impl<'a> NotebookPages<'a> {
                     SavedPage {
                         id: Uuid::from_bytes(*page.page.as_bytes()),
                         scene: page.scene,
-                        template_svg: page.template_svg,
-                        template_png: page.template_png,
+                        // Acquisition has verified the registry, saved layout and
+                        // either the native pattern or the two graphics inputs.
+                        paper: match (page.template_svg, page.template_png) {
+                            (None, None) if page.template_stem == "Blank" => {
+                                SavedPaper::BuiltInBlank
+                            }
+                            (None, None) => SavedPaper::NativePattern,
+                            (svg, png) => SavedPaper::Graphics { svg, png },
+                        },
                     },
                     &mut || {
                         ensure!(

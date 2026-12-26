@@ -2,10 +2,7 @@ use super::super::super::submission::{parse, NoteAction, Routed};
 use super::*;
 use crate::{
     conversation::{target_source::tests::Fixture, BindingReceipt, Outcome, Record},
-    retrieval::notebook::saved_render::{
-        render_stock_notebook_page,
-        tests::{scene, WHITE as PAPER},
-    },
+    retrieval::notebook::saved_render::{render_stock_notebook_page, tests::scene},
     storage::{Namespace, Store, StorePaths, Uuid},
     workflow::{saved_notebook::with_fixture_paths, selected_backend::RefusingBackend, Workflow},
     writer_flow::tests::Destination,
@@ -140,7 +137,14 @@ fn exercise(unreadable_tail: bool) -> Result<()> {
     let rows: Vec<_> = pages
         .iter()
         .zip(["a", "b", "c", "d", "e", "f"])
-        .map(|(page, idx)| json!({"id": page, "idx": {"value": idx}, "template": {"value": "Blank"}}))
+        .map(|(page, idx)| {
+            let paper = if idx == "d" {
+                "P Lines medium"
+            } else {
+                "Blank"
+            };
+            json!({"id": page, "idx": {"value": idx}, "template": {"value": paper}})
+        })
         .collect();
     private_write(
         &root.join(format!("{}.content", source.document)),
@@ -151,9 +155,13 @@ fn exercise(unreadable_tail: bool) -> Result<()> {
     )?;
     private_write(
         &templates.join("templates.json"),
-        br#"{"templates":[{"filename":"Blank","name":"Blank"}]}"#,
+        br#"{"templates":[{"filename":"Blank"},{"filename":"P Lines medium"}]}"#,
     )?;
-    private_write(&templates.join("Blank.svg"), PAPER)?;
+    // RM2 3.29 registers Blank without a background file.
+    private_write(
+        &templates.join("P Lines medium.template"),
+        br#"{"formatVersion":1,"orientation":"portrait","items":[{"type":"group","boundingBox":{"height":70}}]}"#,
+    )?;
     let blank = scene(None);
     for (index, page) in pages.iter().enumerate() {
         let bytes = match index {
@@ -224,7 +232,7 @@ fn exercise(unreadable_tail: bool) -> Result<()> {
         expected_root: ledger.expected(Namespace::Conversation, conversation)?,
         source: &source,
         page_number: 1,
-        png: render_stock_notebook_page(INK, Some(PAPER), None)?,
+        png: render_stock_notebook_page(INK, None, None)?,
         request,
         guidance,
         handwriting: None,

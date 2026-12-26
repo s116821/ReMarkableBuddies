@@ -294,11 +294,39 @@ impl Inputs<'_, '_> {
         );
         let svg = self.template_asset(dirs, dir, format!("{stem}.svg"), retain)?;
         let png = self.template_asset(dirs, dir, format!("{stem}.png"), retain)?;
-        ensure!(
-            svg.is_some() || png.is_some(),
-            "Stock template assets absent"
-        );
-        Ok(TemplateInputs { svg, png })
+        // On 3.29 Blank is registered without any background file. A native
+        // pattern is part of the revision even though Writer omits the artwork.
+        let native_sha256 = if svg.is_none() && png.is_none() {
+            let name = format!("{stem}.template");
+            if stem == "Blank" {
+                ensure!(
+                    !exists(&dirs[dir], &name)?,
+                    "Unexpected native Blank artwork"
+                );
+                self.missing.push((dir, name));
+                None
+            } else {
+                let mut bytes = Vec::new();
+                let digest = self.read(dirs, dir, name, TABLE_BYTES, Some(&mut bytes))?;
+                let paper = crate::config::inspection::strict_json(&bytes)?;
+                ensure!(
+                    paper["formatVersion"] == 1
+                        && paper["orientation"] == "portrait"
+                        && paper["items"]
+                            .as_array()
+                            .is_some_and(|items| !items.is_empty()),
+                    "Unsupported native notebook paper"
+                );
+                Some(digest)
+            }
+        } else {
+            None
+        };
+        Ok(TemplateInputs {
+            svg,
+            png,
+            native_sha256,
+        })
     }
 
     fn verify(&mut self, dirs: &[Directory]) -> Result<()> {
@@ -371,6 +399,11 @@ fn with_template_at<T>(
     let dirs = [Directory::open(path, owner, fixture, &mut inputs.work)?];
     let registry = inputs.template_registry(&dirs, 0)?;
     let assets = inputs.registered_template(&dirs, 0, &registry, stem, true)?;
+    // This separate stock Reader path needs the actual background pixels.
+    ensure!(
+        assets.svg.is_some() || assets.png.is_some(),
+        "Stock template assets absent"
+    );
     let rendered = render(
         assets.svg.as_ref().and_then(|asset| asset.bytes.as_deref()),
         assets.png.as_ref().and_then(|asset| asset.bytes.as_deref()),
@@ -387,6 +420,7 @@ struct TemplateAsset {
 struct TemplateInputs {
     svg: Option<TemplateAsset>,
     png: Option<TemplateAsset>,
+    native_sha256: Option<String>,
 }
 
 struct SourcePaths<'a> {
@@ -403,6 +437,8 @@ struct Original<'a> {
     scene_sha256: &'a str,
     template_svg_sha256: Option<&'a str>,
     template_png_sha256: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    template_native_sha256: Option<&'a str>,
 }
 
 fn acquire(
@@ -556,6 +592,7 @@ fn acquire(
                 scene_sha256: digest,
                 template_svg_sha256: assets.svg.as_ref().map(|asset| asset.digest.as_str()),
                 template_png_sha256: assets.png.as_ref().map(|asset| asset.digest.as_str()),
+                template_native_sha256: assets.native_sha256.as_deref(),
             }
         })
         .collect::<Vec<_>>();

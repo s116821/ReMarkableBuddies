@@ -1356,10 +1356,7 @@ fn check_installed_notebook_save(
         templates.join("templates.json"),
         br#"{"templates":[{"filename":"Blank","name":"Blank"}]}"#,
     )?;
-    private_write(
-        templates.join("Blank.svg"),
-        br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1404 1872"><rect width="100%" height="100%" fill="#fff"/></svg>"##,
-    )?;
+    // Built-in Blank has no companion artwork on firmware 3.29.
     let original_scene = include_bytes!("../../../../tests/fixtures/notebook-ink/pens-small.rm");
     let changed_scene = include_bytes!("../../../../tests/fixtures/native-history/applied.rm");
     for page in pages {

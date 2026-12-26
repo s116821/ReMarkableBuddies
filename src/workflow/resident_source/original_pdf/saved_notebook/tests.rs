@@ -279,6 +279,35 @@ fn saved_notebook_resolves_stock_filenames_and_lends_exact_pinned_bytes() -> Res
         PORTRAIT_SVG.replace("portrait", "Portrait"),
     )?;
     assert_ne!(rendered, f.get(order.clone(), exclude.clone())?);
+    let named = f.templates.join("P Lines medium.template");
+    fs::remove_file(f.templates.join("P Lines medium.svg"))?;
+    fs::remove_file(f.templates.join("Blank.svg"))?;
+    f.page_template(f.last, Some("Blank"))?;
+    assert!(
+        f.get(order.clone(), exclude.clone()).is_err(),
+        "patterned paper requires an asset"
+    );
+    let pattern = |spacing| {
+        serde_json::to_vec(&json!({
+            "formatVersion": 1, "orientation": "portrait",
+            "items": [{"type":"group","boundingBox":{"height":spacing}}]
+        }))
+    };
+    private_write(&named, pattern(70)?)?;
+    let native = f.get(order.clone(), exclude.clone())?;
+    assert_eq!(
+        native,
+        f.get_with_pages(
+            order.clone(),
+            exclude.clone(),
+            Some(&mut |page| {
+                assert!(page.template_svg.is_none() && page.template_png.is_none());
+                Ok(())
+            })
+        )?
+    );
+    private_write(&named, pattern(90)?)?;
+    assert_ne!(native, f.get(order.clone(), exclude.clone())?);
     for (stem, message) in [
         ("Lined medium", "Unregistered stock template asset stem"),
         ("../Blank", "Invalid stock template asset stem"),
