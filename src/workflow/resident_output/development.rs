@@ -3139,8 +3139,12 @@ pub(in crate::workflow) mod saved_reader {
 
         fn observe(&mut self, expected: &str) -> Result<Option<SourceObservation>> {
             Ok(self
-                .read_saved(SavedText::Exact(expected), SaveScope::CurrentVisit)?
+                .observe_current_prefix(expected)?
                 .map(|save| save.observation))
+        }
+
+        fn observe_current_prefix(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+            self.read_saved(SavedText::Exact(expected), SaveScope::CurrentVisit)
         }
 
         fn observe_original_prefix(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {

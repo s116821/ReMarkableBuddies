@@ -26,6 +26,7 @@ use remarkable_open_sdk::{
 enum DraftWait {
     Idle,
     Answering,
+    SharedQuestion(std::time::Instant),
 }
 
 enum Subscription {
@@ -60,6 +61,8 @@ pub(super) struct DraftInput {
     baseline: Option<StockTypedBaseline>,
     subscription: Option<Subscription>,
     offer: Option<Offer>,
+    // A replacement is already committed before the previous provider stops.
+    shared_successor: Option<Box<crate::workflow::SharedStockReader>>,
     selected: Option<Uuid>,
     // A listener may retire while an input observer is still open.
     pub(super) shared_keyboard: Option<ReplyKeyboard>,
@@ -211,7 +214,7 @@ impl DraftInput {
     pub(super) fn has_successor(&self) -> bool {
         self.offer
             .as_ref()
-            .is_some_and(|offer| offer.retained.is_some())
+            .is_some_and(|offer| offer.retained.is_some() || self.shared_successor.is_some())
     }
 
     pub(super) fn enabled(&self) -> bool {
@@ -454,6 +457,7 @@ impl ResidentSourceOwner {
         self.editor.history = None;
         self.editor.baseline = None;
         self.editor.offer = None;
+        self.editor.shared_successor = None;
         self.editor.selected = None;
     }
 
@@ -617,11 +621,15 @@ impl ResidentSourceOwner {
     }
 
     fn poll_editor(&mut self, health: &mut ServiceHealth, wait: DraftWait) -> Result<bool> {
-        let active_until = self.opened_output.as_ref().map(|opened| {
-            opened
-                .request_deadline
-                .min(std::time::Instant::now() + crate::workflow::indicator::CADENCE)
-        });
+        let request_end = match wait {
+            DraftWait::SharedQuestion(end) => Some(end),
+            _ => self
+                .opened_output
+                .as_ref()
+                .map(|opened| opened.request_deadline),
+        };
+        let active_until = request_end
+            .map(|end| end.min(std::time::Instant::now() + crate::workflow::indicator::CADENCE));
         if self.editor.subscription.is_none() {
             let binding = if let Some(armed) = self.editor.baseline.as_ref() {
                 let binding = armed.subscription()?;
@@ -644,7 +652,7 @@ impl ResidentSourceOwner {
                 health,
                 operation(),
                 binding,
-                matches!(wait, DraftWait::Answering),
+                !matches!(wait, DraftWait::Idle),
                 active_until,
             )?;
             return Ok(false);
@@ -980,15 +988,20 @@ impl Workflow {
         &mut self,
         config: &std::path::Path,
     ) -> Result<()> {
-        let conversation = self
+        let editor = &mut self
             .resident_source
-            .as_ref()
-            .and_then(|owner| owner.editor.selected)
+            .as_mut()
+            .context("Selected Reader ended")?
+            .editor;
+        let conversation = editor
+            .selected
             .context("Selected Reader conversation missing")?;
-        let offer = self
-            .take_editor_offer()
+        let offer = editor
+            .offer
+            .take()
             .context("Selected Reader offer missing")?;
-        let result = self.submit_selected_native_message(config, conversation, offer);
+        let retained = editor.shared_successor.take().map(|scope| *scope);
+        let result = self.submit_selected_native_message(config, conversation, offer, retained);
         let healthy = !self.runtime_failed();
         let owner = self
             .resident_source
@@ -1033,6 +1046,99 @@ impl Workflow {
         if owner.editor.has_successor() {
             return Err(Submitted.into());
         }
+        Ok(())
+    }
+
+    pub(in crate::workflow) fn check_shared_handwritten_submit(
+        &mut self,
+        attempt: &crate::workflow::reader_attempt::Attempt,
+        page: &mut crate::workflow::selected_resident_reader::bound::FirstAnswerPage,
+    ) -> Result<()> {
+        if self.has_editor_successor() {
+            return Err(Submitted.into());
+        }
+        if let Err(error) = self.watch_shared_handwriting(attempt, page) {
+            self.end_next_message_wait();
+            self.check_captured_selected_answer_progress()?;
+            log::warn!("Shared handwritten follow-up listener unavailable: {error:#}");
+        }
+        if self.has_editor_successor() {
+            return Err(Submitted.into());
+        }
+        Ok(())
+    }
+
+    fn watch_shared_handwriting(
+        &mut self,
+        attempt: &crate::workflow::reader_attempt::Attempt,
+        page: &mut crate::workflow::selected_resident_reader::bound::FirstAnswerPage,
+    ) -> Result<()> {
+        let (Some(owner), Some(health)) = (&mut self.resident_source, &mut self.service_health)
+        else {
+            return Ok(());
+        };
+        if !owner.editor.enabled() {
+            return Ok(());
+        }
+        let Some(prefix) = &mut page.prefix else {
+            return Ok(());
+        };
+        let Ok(Some(save)) = &mut prefix.prewrite else {
+            return Ok(());
+        };
+        let selected = attempt.selected_first_answer()?;
+        let Some(active) =
+            selected.live_question(&page.binding, prefix.reused.is_some(), &save.observation)
+        else {
+            return Ok(());
+        };
+        let (policy, _) = selected.first_output_admission()?;
+        if owner.editor.subscription.is_none() {
+            let Some(baseline) = save.baseline.take() else {
+                return Ok(());
+            };
+            // Keep the original readback for the claim. The composer uses the
+            // same exact boundary for checking the user's subsequent draft.
+            let mut observation = save.observation.clone();
+            observation.evidence_procedure =
+                crate::conversation::selected_reviewed_save::INSTALLED_SAVED_DRAFT.into();
+            observation.order_revision = None;
+            let armed = StockTypedBaseline::saved_selected_reply(
+                observation,
+                page.binding.binding_revision(),
+                active.root.revision_id,
+                baseline,
+            )?;
+            owner.clear_reader_progress();
+            owner
+                .editor
+                .arm_selected(page.binding.receipt().conversation, Some(armed));
+        }
+        if !owner.poll_editor(health, DraftWait::SharedQuestion(policy.deadline()))? {
+            return Ok(());
+        }
+        let mut offer = owner.editor.offer.take().context("Shared draft missing")?;
+        owner.captured_progress(health)?;
+        let identity = owner
+            .session
+            .as_ref()
+            .context("Shared editor closed")?
+            .identity();
+        crate::workflow::resident_request::before(policy.deadline(), "Reader request expired")?;
+        let retained = self.retain_shared_handwritten_submit(
+            policy.config_path(),
+            &identity,
+            &mut offer,
+            active,
+        )?;
+        // Only this live session can clear the draft. Keep it through finalization.
+        let editor = &mut self
+            .resident_source
+            .as_mut()
+            .context("Shared editor ended")?
+            .editor;
+        editor.shared_successor = Some(Box::new(retained));
+        editor.offer = Some(offer);
         Ok(())
     }
 

@@ -96,13 +96,18 @@ pub trait ReaderSaveObservation {
     fn observe(&mut self, expected: &str)
         -> Result<Option<crate::conversation::SourceObservation>>;
 
-    /// Witness an acknowledged prefix on its original page for later recovery.
-    /// This is never permission to type on the current page.
-    fn observe_original_prefix(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+    /// Keep the parsed text when the displayed question can accept a new draft.
+    fn observe_current_prefix(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
         Ok(self.observe(expected)?.map(|observation| ReaderReplySave {
             observation,
             baseline: None,
         }))
+    }
+
+    /// Witness an acknowledged prefix on its original page for later recovery.
+    /// This is never permission to type on the current page.
+    fn observe_original_prefix(&mut self, expected: &str) -> Result<Option<ReaderReplySave>> {
+        self.observe_current_prefix(expected)
     }
 
     /// After the final key, verify the original file even if the user left.

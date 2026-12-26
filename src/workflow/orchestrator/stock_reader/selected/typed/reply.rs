@@ -3,7 +3,7 @@ use super::*;
 use crate::{
     conversation::{
         receiving::answer::{followup_payload, send_followup, AnswerRefusal, FollowupAnswer},
-        selected_reviewed_save::LiveReaderQuestion,
+        selected_reviewed_save::{LiveHandwrittenQuestion, LiveReaderQuestion},
         SelectedReaderAcknowledgment,
     },
     memory::{Provider, QueryResult},
@@ -29,7 +29,40 @@ enum Route {
     Failed(Box<(FailureReply, Uuid)>),
 }
 
+enum ActiveQuestion<'a> {
+    Typed(LiveReaderQuestion<'a>),
+    Handwritten(LiveHandwrittenQuestion<'a>),
+}
+
 impl Workflow {
+    pub(in crate::workflow) fn retain_shared_handwritten_submit(
+        &self,
+        config_path: &Path,
+        identity: &RuntimeIdentity,
+        offer: &mut Offer,
+        active: LiveHandwrittenQuestion<'_>,
+    ) -> Result<SharedStockReader> {
+        ensure!(
+            offer.retained.is_none(),
+            "Shared Reader cannot accept a local turn"
+        );
+        let notebook = Notebook::installed()?.for_typed_reply();
+        let editor = SharedEditor {
+            config_path,
+            conversation: active.opening.receipt().conversation,
+            notebook: &notebook,
+            identity,
+        };
+        let (scope, _, _) = editor.retain(
+            self,
+            &mut offer.input,
+            &offer.armed,
+            offer.draft,
+            &offer.text,
+            Some(ActiveQuestion::Handwritten(active)),
+        )?;
+        Ok(scope)
+    }
     /// Called on a verified clear event for an explicit shared Reader Submit.
     /// A stale observation leaves the submission pending for the correct event.
     pub fn finish_shared_stock_reader(
@@ -74,9 +107,9 @@ impl Workflow {
         config_path: &Path,
         conversation: Uuid,
         mut offer: Offer,
+        mut retained: Option<SharedStockReader>,
     ) -> Result<EditorReply> {
         let notebook = Notebook::installed()?.for_typed_reply();
-        let mut retained: Option<SharedStockReader> = None;
         loop {
             let Offer {
                 armed,
@@ -110,6 +143,13 @@ impl Workflow {
                     let (scope, opened, current) = match retained.take() {
                         Some(scope) => {
                             // The old worker has joined. Do not commit the next question twice.
+                            let operation = Uuid::from_bytes(*draft.0.as_bytes());
+                            ensure!(
+                                scope.user().id == crate::writer::stage(operation, "composer-user")
+                                    && scope.user().text.as_deref() == Some(text.as_str())
+                                    && scope.submitted.visit() == expected,
+                                "Retained Shared Submit differs from the editor offer"
+                            );
                             scope
                                 .policy
                                 .check_progress(&scope.reader, scope.submitted.token())?;
@@ -317,11 +357,11 @@ impl SharedEditor<'_> {
             &next.armed,
             next.draft,
             &next.text,
-            Some(LiveReaderQuestion {
+            Some(ActiveQuestion::Typed(LiveReaderQuestion {
                 request: &scope.submitted,
                 claim: token,
                 answer,
-            }),
+            })),
         ) {
             Ok((saved, _, _)) => Ok(Some((next, saved))),
             Err(error) => {
@@ -352,11 +392,11 @@ impl SharedEditor<'_> {
         armed: &StockTypedBaseline,
         draft: OperationId,
         text: &str,
-        active: Option<LiveReaderQuestion<'_>>,
+        active: Option<ActiveQuestion<'_>>,
     ) -> Result<(SharedStockReader, Selection, SourceObservation)> {
         use crate::conversation::selected_reviewed_save::{
-            submit_native_after_writer, submit_native_reader, submit_native_save_clarification,
-            submit_native_successor,
+            submit_handwritten_successor, submit_native_after_writer, submit_native_reader,
+            submit_native_save_clarification, submit_native_successor, INSTALLED_SAVED_DRAFT,
         };
 
         let expected = armed.observation();
@@ -365,8 +405,20 @@ impl SharedEditor<'_> {
         let (opened, current) = self.checked_edit(&binding, input, armed, text)?;
         let user = self.user(draft, text)?;
         let submitted = match (active, armed.writer_display) {
-            (Some(prior), _) => {
+            (Some(ActiveQuestion::Typed(prior)), _) => {
                 submit_native_successor(&reader, &policy, &binding, expected, user, text, prior)?
+            }
+            (Some(ActiveQuestion::Handwritten(prior)), _) => {
+                ensure!(
+                    &token == prior.claim
+                        && expected.evidence_procedure == INSTALLED_SAVED_DRAFT
+                        && prior.saved.content_revision.is_some()
+                        && expected.content_revision == prior.saved.content_revision,
+                    "Shared handwritten Submit selection or saved question changed"
+                );
+                submit_handwritten_successor(
+                    &reader, &policy, &binding, expected, user, text, prior,
+                )?
             }
             (None, display) if crate::writer::is_reviewed_save_command(text) => {
                 submit_native_save_clarification(

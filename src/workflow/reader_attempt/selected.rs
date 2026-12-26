@@ -177,6 +177,8 @@ struct Frozen {
 }
 #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
 struct BoundQuestion {
+    // Remember the exact interpretation only when this request claims the display.
+    interpreted: Option<SelectionToken>,
     text: String,
     marked_region: Option<[i32; 4]>,
 }
@@ -496,8 +498,32 @@ impl Selected {
         SelectedAdmission::with_gates(&[self.admission.as_ref(), catalog, preference], |store| {
             policy.verify_locked(store, &self.admission, &token, &mut reads)
         })?;
-        self.token = token;
+        let interpreted = std::mem::replace(&mut self.token, token);
+        if let Some(question) = &mut self.bound_question {
+            question.interpreted = Some(interpreted);
+        }
         Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+    pub(in crate::workflow) fn live_question<'a>(
+        &'a self,
+        opening: &'a crate::conversation::SelectedBindingCandidate,
+        reused: bool,
+        saved: &'a crate::conversation::SourceObservation,
+    ) -> Option<crate::conversation::selected_reviewed_save::LiveHandwrittenQuestion<'a>> {
+        Some(
+            crate::conversation::selected_reviewed_save::LiveHandwrittenQuestion {
+                root: &self.root,
+                user: &self.user,
+                deadline: self.resident.as_ref()?.deadline(),
+                interpreted: self.bound_question.as_ref()?.interpreted.as_ref()?,
+                claim: &self.token,
+                opening,
+                reused,
+                saved,
+            },
+        )
     }
 
     #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
@@ -836,6 +862,7 @@ impl Selected {
         );
         self.check()?;
         self.bound_question = Some(BoundQuestion {
+            interpreted: None,
             text: analysis.question().to_owned(),
             marked_region: analysis.marked_region(),
         });

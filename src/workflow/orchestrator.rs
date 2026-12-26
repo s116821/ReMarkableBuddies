@@ -1363,6 +1363,12 @@ impl<M: LLMEngine> Orchestrator<M> {
                         shared_interpretation,
                         history.as_deref(),
                     );
+                    // A submitted replacement is already the shared winner,
+                    // even if the transport wrapped the cancellation error.
+                    #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+                    if self.workflow.has_editor_successor() {
+                        return Ok(());
+                    }
                     if let Err(error) = enriched {
                         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                         if let Some(failure) =
@@ -2275,6 +2281,8 @@ impl<M: LLMEngine> Orchestrator<M> {
         prior_history: Option<&str>,
     ) -> Result<Option<crate::memory::QueryResult>> {
         #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+        let answering = std::cell::Cell::new(false);
+        #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
         let progress_page = self
             .selected_first_answer
             .as_ref()
@@ -2289,6 +2297,9 @@ impl<M: LLMEngine> Orchestrator<M> {
                 workflow.resident_source.as_mut(),
             ) {
                 owner.observe_selected_prefix(page);
+                if answering.get() {
+                    workflow.check_shared_handwritten_submit(attempt, page)?;
+                }
             }
             Ok(())
         };
@@ -2362,6 +2373,7 @@ impl<M: LLMEngine> Orchestrator<M> {
                         attempt.execute_enrichment(engine, progress, joined, |_deadline| {
                             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
                             if let Some(page) = progress_page {
+                                answering.set(true);
                                 let workflow = &mut **workflow.borrow_mut();
                                 if let (Some(owner), Some(health)) =
                                     (&mut workflow.resident_source, &mut workflow.service_health)
@@ -2379,8 +2391,12 @@ impl<M: LLMEngine> Orchestrator<M> {
             );
             #[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
             {
-                if let Some(owner) = workflow.into_inner().resident_source.as_mut() {
+                let workflow = workflow.into_inner();
+                if let Some(owner) = workflow.resident_source.as_mut() {
                     owner.clear_reader_progress();
+                }
+                if answering.replace(false) {
+                    workflow.end_next_message_wait();
                 }
                 if let Some(failure) = request_failure {
                     return Err(failure.into());

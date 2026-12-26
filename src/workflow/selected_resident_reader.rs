@@ -37,6 +37,12 @@ pub(super) fn wait_for_release_using<T>(
     workflow: &mut Workflow,
     wait: impl FnOnce(&mut dyn FnMut() -> Result<()>) -> Result<T>,
 ) -> Result<T> {
+    // A replacement offered during generation owns the current editor peer.
+    // Drain it before idle processing can start a new visit or gesture.
+    #[cfg(feature = "installed-resident-output")]
+    if workflow.has_editor_successor() {
+        return Err(resident_source::editor::Submitted.into());
+    }
     #[cfg(feature = "installed-resident-output")]
     let reader = workflow
         .selected
