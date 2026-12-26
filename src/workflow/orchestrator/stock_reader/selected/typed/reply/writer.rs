@@ -145,7 +145,18 @@ impl SharedStockReader {
         submitted: SelectedSubmittedReader,
         proof: &crate::workflow::resident_source::SelectedFirstOutputTarget,
     ) -> Result<(Self, SelectedReaderRequest, SelectionToken)> {
-        let request = submitted.context(reader, &policy, &binding)?;
+        let (scope, token) = Self::claim_editor(reader, policy, binding, submitted, proof)?;
+        let request = scope.editor_context(&token)?;
+        Ok((scope, request, token))
+    }
+
+    pub(crate) fn claim_editor(
+        reader: &SelectedAdmission,
+        policy: ReaderPreferences,
+        binding: SelectedBindingCandidate,
+        submitted: SelectedSubmittedReader,
+        proof: &crate::workflow::resident_source::SelectedFirstOutputTarget,
+    ) -> Result<(Self, SelectionToken)> {
         let scope = Self {
             reader: Arc::new(reader.clone()),
             policy,
@@ -159,7 +170,7 @@ impl SharedStockReader {
         };
         let (pin, token) = page::claim_question(&scope, proof)?;
         drop(pin);
-        Ok((scope, request, token))
+        Ok((scope, token))
     }
 
     pub(crate) fn check_disabled_reader_notice(

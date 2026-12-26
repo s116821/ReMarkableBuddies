@@ -173,14 +173,33 @@ impl SelectedSubmission<false> {
         policy: &ReaderPreferences,
         binding: &SelectedBindingCandidate,
     ) -> Result<SelectedReaderRequest> {
+        self.context_at(reader, policy, binding, None)
+    }
+
+    pub(crate) fn context_at(
+        &self,
+        reader: &SelectedAdmission,
+        policy: &ReaderPreferences,
+        binding: &SelectedBindingCandidate,
+        claim: Option<&SelectionToken>,
+    ) -> Result<SelectedReaderRequest> {
         let [catalog, preference] = policy.gates();
         let mut reads = policy.reads(ReaderPhase::Submission)?;
         let (records, mut snapshot, source, association) =
             SelectedAdmission::with_gates(&[reader, catalog, preference], |store| {
-                let snapshot =
-                    policy.verify_snapshot_locked(store, reader, &self.token, &mut reads)?;
+                let snapshot = policy.verify_snapshot_locked(
+                    store,
+                    reader,
+                    claim.unwrap_or(&self.token),
+                    &mut reads,
+                )?;
                 let projection = SelectedDomainProjection::from_snapshot(&snapshot)?;
-                self.require_current(&projection, binding)?;
+                if claim.is_some() {
+                    // Only the editor's own write immediately after Submit can supply context.
+                    self.typed_editor_root(store, &snapshot, &projection, binding)?;
+                } else {
+                    self.require_current(&projection, binding)?;
+                }
                 let records = projection.inspect(self.user.conversation)?;
                 let (mut source, association) = if self.native {
                     self.native_followup_page(&projection, &records, binding.receipt())?
