@@ -39,6 +39,16 @@ pub(crate) struct SavedPage<'a> {
     pub template_png: Option<&'a [u8]>,
 }
 
+/// The installed editor has already rendered the paper, text and ink together.
+#[cfg(all(target_os = "linux", feature = "installed-resident-output"))]
+pub(crate) fn has_saved_handwriting(bytes: &[u8]) -> Result<bool> {
+    if let Some(strokes) = text_scene_strokes(bytes)? {
+        return Ok(strokes > 0);
+    }
+    let (scene, _) = saved_scene(bytes)?;
+    Ok(scene.layers.iter().any(|layer| !layer.lines.is_empty()))
+}
+
 #[cfg(feature = "installed-resident-output")]
 pub(crate) fn render_saved_blank_page_rows(bytes: &[u8], rows: u32) -> Result<image::RgbaImage> {
     let (scene, height) = saved_scene(bytes)?;

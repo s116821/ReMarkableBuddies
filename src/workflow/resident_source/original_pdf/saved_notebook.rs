@@ -19,7 +19,7 @@ use std::{
     time::Instant,
 };
 
-const TEMPLATES: &str = "/usr/share/remarkable/templates";
+pub(in crate::workflow) const TEMPLATES: &str = "/usr/share/remarkable/templates";
 const MAX_PAGES: usize = 256;
 const ASSET_BYTES: usize = 16 * 1024 * 1024;
 const TOTAL_BYTES: usize = 64 * 1024 * 1024;

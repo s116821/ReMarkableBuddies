@@ -2996,6 +2996,8 @@ fn restore_bound_reader_profile(config: &std::path::Path, archive: &std::path::P
 #[derive(Clone, Copy, Debug)]
 enum NotebookHeading {
     SavedInk,
+    Lined,
+    UnknownPaper,
     TextAndInk,
     UnsavedOverlay,
     SavedLegacyText,
@@ -3307,6 +3309,8 @@ fn installed_reader_opens_from_saved_ink_near_the_top_of_a_notebook() -> Result<
     check_ordinary_submissions(
         [
             NotebookHeading::SavedInk,
+            NotebookHeading::Lined,
+            NotebookHeading::UnknownPaper,
             NotebookHeading::TextAndInk,
             NotebookHeading::UnsavedOverlay,
             NotebookHeading::SavedLegacyText,
@@ -4229,6 +4233,19 @@ fn check_ordinary_submissions(
                 } else {
                     render_saved_blank_page_rows(ink, 1872)?
                 };
+                if matches!(heading, NotebookHeading::Lined | NotebookHeading::UnknownPaper) {
+                    super::super::super::resident_output::development::test_lined_paper(&root, &source_facts)?;
+                    if matches!(heading, NotebookHeading::UnknownPaper) {
+                        std::fs::write(root.join("templates/templates.json"), br#"{"templates":[]}"#)?;
+                    }
+                    for row in capture.rows_mut().skip(150).step_by(60) {
+                        for pixel in row {
+                            if pixel.0 == [255; 4] {
+                                *pixel = image::Rgba([190, 190, 190, 255]);
+                            }
+                        }
+                    }
+                }
                 if !blank_start && matches!(heading, NotebookHeading::SavedInk) {
                     let clipped = render_saved_blank_page_rows(ink, 331)?;
                     assert!(
@@ -5291,7 +5308,7 @@ fn check_ordinary_submissions(
         }
         let result = if matches!(
             notebook_heading,
-            Some(NotebookHeading::SavedInk | NotebookHeading::TextAndInk)
+            Some(NotebookHeading::SavedInk | NotebookHeading::Lined | NotebookHeading::TextAndInk)
         ) {
             result.context("saved handwriting should open the conversation before the model")?;
             let path = base
@@ -5305,7 +5322,11 @@ fn check_ordinary_submissions(
         };
         if matches!(
             notebook_heading,
-            Some(NotebookHeading::UnsavedOverlay | NotebookHeading::SavedLegacyText)
+            Some(
+                NotebookHeading::UnsavedOverlay
+                    | NotebookHeading::UnknownPaper
+                    | NotebookHeading::SavedLegacyText
+            )
         ) {
             let error = result.expect_err("ambiguous notebook heading must refuse placement");
             assert!(

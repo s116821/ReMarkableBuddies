@@ -89,6 +89,27 @@ pub(in crate::workflow) fn test_unwritten_notebook_revision(
 }
 
 #[cfg(all(test, feature = "installed-resident-output"))]
+pub(in crate::workflow) fn test_lined_paper(root: &Path, facts: &ReaderFacts) -> Result<()> {
+    let dir = root.join("templates");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join("templates.json"),
+        br#"{"templates":[{"filename":"P Lines medium"}]}"#,
+    )?;
+    std::fs::write(
+        dir.join("P Lines medium.template"),
+        br#"{"orientation":"portrait"}"#,
+    )?;
+    let path = root.join(format!("{}.content", facts.page().document));
+    let mut table: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    for row in table["cPages"]["pages"].as_array_mut().unwrap() {
+        row["template"]["value"] = serde_json::json!("P Lines medium");
+    }
+    std::fs::write(path, serde_json::to_vec(&table)?)?;
+    Ok(())
+}
+
+#[cfg(all(test, feature = "installed-resident-output"))]
 pub(in crate::workflow) fn test_observe_notebook_revision(
     root: &Path,
     facts: &ReaderFacts,
@@ -379,9 +400,10 @@ impl NativeOutputBackend {
         self.pin.current()?;
         let table = Self::saved_page_table(Path::new(NATIVE_ROOT), source, (0, 0))?;
         let content = crate::config::inspection::strict_json(&table)?;
-        Ok(content["fileType"] == "notebook"
-            && source_page::ordinary_page(&content, source, true)?
-                == Some(source_page::OrdinaryPage::Notebook))
+        Ok(
+            source_page::installed_paper(Path::new(NATIVE_ROOT), (0, 0), &content, source)?
+                .is_some(),
+        )
     }
 
     pub fn load(path: &Path, corner: TriggerCorner) -> Result<Self> {
@@ -690,10 +712,7 @@ impl NativeOutputBackend {
         target: Uuid,
     ) -> Result<bool> {
         let content = crate::config::inspection::strict_json(saved)?;
-        if content["fileType"] != "notebook"
-            || source_page::ordinary_page(&content, source, true)?
-                != Some(source_page::OrdinaryPage::Notebook)
-        {
+        if source_page::notebook_template(&content, source)?.is_none() {
             return Ok(false);
         }
         crate::device::native_page::page_marked_deleted(&content, target)
@@ -729,15 +748,19 @@ impl NativeOutputBackend {
         let metadata = Self::read_native_asset(&metadata, 1024 * 1024, owner, false)?
             .context("saved notebook metadata absent")?;
         let metadata = crate::config::inspection::strict_json(&metadata)?;
+        let supported_paper = source_page::ordinary_page(content, facts, true)?
+            == Some(source_page::OrdinaryPage::Notebook);
+        #[cfg(feature = "installed-resident-output")]
+        let supported_paper =
+            supported_paper || source_page::inherited_paper(root, owner, content, facts)?;
         ensure!(
             metadata["type"] == "DocumentType"
                 && matches!(
                     metadata.get("deleted"),
                     None | Some(serde_json::Value::Bool(false))
                 )
-                && source_page::ordinary_page(content, facts, true)?
-                    == Some(source_page::OrdinaryPage::Notebook),
-            "first scene requires the confirmed Blank notebook page"
+                && supported_paper,
+            "first scene requires confirmed Blank or inherited notebook paper"
         );
         let path = Self::scene_path(root, facts);
         let revision = if allow_empty_scene {
@@ -862,13 +885,15 @@ impl NativeOutputBackend {
         // place, including a user-typed heading that resembles a conversation.
         let saved = Self::saved_page_table(root, neighbor, owner)?;
         let content = crate::config::inspection::strict_json(&saved)?;
-        Ok(source_page::preservable_neighbor(&content, neighbor)?
-            && Self::stable_scene(&Self::scene_path(root, neighbor), owner, true, |bytes| {
-                Ok(crate::device::native_text::recognizes_ink_only(bytes)?
-                    || crate::retrieval::notebook::saved_render::text_scene_strokes(bytes)?
-                        .is_some())
-            })?
-            && saved == Self::saved_page_table(root, neighbor, owner)?)
+        Ok(
+            source_page::notebook_template(&content, neighbor)?.is_some()
+                && Self::stable_scene(&Self::scene_path(root, neighbor), owner, true, |bytes| {
+                    Ok(crate::device::native_text::recognizes_ink_only(bytes)?
+                        || crate::retrieval::notebook::saved_render::text_scene_strokes(bytes)?
+                            .is_some())
+                })?
+                && saved == Self::saved_page_table(root, neighbor, owner)?,
+        )
     }
 
     // The SDK has already decoded and verified the entire PNG. Ordinary ink
@@ -928,12 +953,26 @@ impl NativeOutputBackend {
         };
         let raw = read(&content_path, 1024 * 1024)?;
         let content = crate::config::inspection::strict_json(&raw)?;
-        let Some(page) = source_page::ordinary_page(&content, facts, plan.is_none())? else {
-            return Ok(false);
-        };
         if capture.dimensions() != [1404, 1872] {
             return Ok(false);
         }
+        let Some(page) = source_page::ordinary_page(&content, facts, plan.is_none())? else {
+            #[cfg(feature = "installed-resident-output")]
+            if plan.is_none()
+                && !blank_start_source
+                && source_page::installed_paper(root, owner, &content, facts)?.is_some()
+            {
+                // The full Qt capture includes the template. White-paper heading
+                // comparisons cannot distinguish printed lines from handwriting.
+                return Ok(Self::stable_scene(
+                    &Self::scene_path(root, facts),
+                    owner,
+                    false,
+                    crate::retrieval::notebook::saved_render::has_saved_handwriting,
+                )? && raw == read(&content_path, 1024 * 1024)?);
+            }
+            return Ok(false);
+        };
         use source_page::OrdinaryPage;
         // The SDK already checked the full PNG. Decode pixels here only for
         // the heading or blank-page check that consumes them.
@@ -3762,6 +3801,41 @@ mod tests {
             assert!(ordinary()?);
             assert_eq!(source_page::ordinary_page(&lined, &source, true)?, None);
             assert!(test_observe_notebook_revision(&root, &source).is_err());
+            assert!(read().unwrap_err().is::<StockSwipeBeforeDispatch>());
+
+            // Native insertion inherits the left page's template. A different
+            // template or existing handwriting must never authorize a first write.
+            let next =
+                remarkable_open_sdk::Uuid::parse("00000000-0000-0000-0000-000000000003").unwrap();
+            let target = ReaderFacts::new(
+                remarkable_open_sdk::PageKey {
+                    document,
+                    page: next,
+                },
+                vec![page, next],
+            )
+            .unwrap();
+            test_unwritten_notebook_revision(&root, &target)?;
+            test_lined_paper(&root, &target)?;
+            assert_eq!(
+                test_observe_notebook_revision(&root, &target)?,
+                (UNWRITTEN_SCENE.into(), true)
+            );
+            let inserted = std::fs::read(&table)?;
+            let mut mismatch: serde_json::Value = serde_json::from_slice(&inserted)?;
+            mismatch["cPages"]["pages"][0]["template"]["value"] = serde_json::json!("Blank");
+            std::fs::write(&table, serde_json::to_vec(&mismatch)?)?;
+            assert!(test_observe_notebook_revision(&root, &target).is_err());
+            std::fs::write(&table, inserted)?;
+            let target_scene = NativeOutputBackend::scene_path(&root, &target);
+            std::fs::write(
+                &target_scene,
+                include_bytes!("../../../tests/fixtures/notebook-ink/pens-small.rm"),
+            )?;
+            assert!(test_observe_notebook_revision(&root, &target)
+                .unwrap_err()
+                .is::<crate::device::native_text::PageContainsContent>());
+
             lined["cPages"]["pages"][0]["redir"] = serde_json::json!({"value": 0});
             std::fs::write(&table, serde_json::to_vec(&lined)?)?;
             assert!(!ordinary()?);
