@@ -30,6 +30,16 @@ fn status_snapshot_keeps_coupled_heads_while_a_writer_waits() {
         })
         .collect();
     store.commit(original.clone(), BTreeMap::new()).unwrap();
+    let root_key = (Namespace::Conversation, original[0].record_id);
+    let missing = (Namespace::Conversation, Uuid::new_v4());
+    let (status, root_only) = store
+        .snapshot_linked_heads(&[root_key, missing], &[Namespace::Conversation], 1, |_| {
+            panic!("missing binding should skip the history search")
+        })
+        .unwrap();
+    assert_eq!(status, 0);
+    assert_eq!(root_only.len(), 1);
+    assert_eq!(root_only[0].revision_id, original[0].revision_id);
     let replacements: Vec<_> = original
         .iter()
         .map(|old| {
@@ -58,7 +68,7 @@ fn status_snapshot_keeps_coupled_heads_while_a_writer_waits() {
     });
     let first = std::cell::Cell::new(true);
     let (status, snapshot) = store
-        .snapshot_heads_matching_with_status(&[Namespace::Conversation], 2, |_| {
+        .snapshot_linked_heads(&[root_key], &[Namespace::Conversation], 2, |_| {
             if first.replace(false) {
                 start.send(()).unwrap();
                 blocked

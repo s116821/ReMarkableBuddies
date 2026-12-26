@@ -296,7 +296,11 @@ impl Ledger {
             "association query key collision"
         );
         let identity = conversation.to_string();
-        let (unavailable_commits, snapshot) = self.store.snapshot_heads_matching_with_status(
+        let (unavailable_commits, snapshot) = self.store.snapshot_linked_heads(
+            &[
+                (Namespace::Conversation, conversation),
+                (Namespace::Conversation, binding_id),
+            ],
             &[
                 Namespace::Conversation,
                 Namespace::Source,
@@ -305,9 +309,7 @@ impl Ledger {
             MAX_ITEMS,
             |e| {
                 let record = &e.payload["record"];
-                (e.namespace == Namespace::Conversation
-                    && (e.record_id == conversation || e.record_id == binding_id))
-                    || record["conversation"].as_str() == Some(&identity)
+                record["conversation"].as_str() == Some(&identity)
                     || record["acknowledgment"]["conversation"].as_str() == Some(&identity)
             },
         )?;
